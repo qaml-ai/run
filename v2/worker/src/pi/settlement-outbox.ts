@@ -1,0 +1,184 @@
+import { consumeInfraCredit } from "../ops-metadata.ts";
+import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import type { Env } from "../types.ts";
+import { calculatePiCostUsd } from "./models.ts";
+
+/**
+ * AgentDO settlement outbox.
+ *
+ * Every platform charge an agent owes (a run, a stand-alone compaction, a dream) is first written here as a
+ * "charge owed" row — in the SAME SQLite transaction that makes the run terminal — and only then delivered to
+ * TenantDO. The row is deleted when TenantDO acknowledges; until then the periodic job retries it with backoff.
+ * `ref_id` is the idempotency key on both sides: one row here, one `credit_ledger` row in TenantDO.
+ */
+export const SETTLEMENT_OUTBOX_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS settlements (
+    ref_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    input_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    next_attempt_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_settlements_due ON settlements(next_attempt_at);
+`;
+
+export type SettlementKind = "run" | "compaction" | "dream";
+
+export interface OwedSettlement {
+  refId: string;
+  tenantId: string;
+  kind: SettlementKind;
+  /**
+   * The settlement input as the engine knew it when the work finished. For a BYOK run `costUsd` is the catalog
+   * cost and `byok` is set; the platform-paid share (VM time not covered by infra credit) is computed at delivery
+   * time by `deliverSettlement`, exactly as the engine used to do inline.
+   */
+  input: Omit<SettleUsageInput, "refId">;
+}
+
+type SettlementRow = {
+  ref_id: string;
+  tenant_id: string;
+  kind: string;
+  input_json: string;
+  attempts: number;
+};
+
+/** Deliveries claimed by one drain are invisible to another for this long (an in-flight RPC never runs twice). */
+export const SETTLEMENT_CLAIM_MS = 60_000;
+/**
+ * Retry backoff: 1 s · 2^attempts, capped at one hour. During a long TenantDO outage every AgentDO holding an owed
+ * row wakes at most hourly (a billed alarm per wake), and the charge is never dropped.
+ */
+export const SETTLEMENT_MAX_BACKOFF_EXPONENT = 12;
+export const SETTLEMENT_MAX_BACKOFF_MS = 3_600_000;
+/** A row that reached this many failed attempts (~1.1 h of retries) is reported once as `settlement_stuck`. */
+export const SETTLEMENT_STUCK_ATTEMPTS = 12;
+
+export function settlementBackoffMs(attempts: number): number {
+  return Math.min(SETTLEMENT_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), SETTLEMENT_MAX_BACKOFF_EXPONENT));
+}
+
+/** Write a charge-owed row. Call it inside the transaction that commits the terminal state it bills. */
+export function enqueueSettlement(sql: SqlStorage, owed: OwedSettlement, now = Date.now()): void {
+  sql.exec(
+    `INSERT OR IGNORE INTO settlements (ref_id, tenant_id, kind, input_json, created_at, next_attempt_at, attempts)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0)`,
+    owed.refId,
+    owed.tenantId,
+    owed.kind,
+    JSON.stringify(owed.input),
+    now,
+  );
+}
+
+export function settlementDueAt(sql: SqlStorage): number | null {
+  const row = sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM settlements").one();
+  return row.due;
+}
+
+export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
+  return sql.exec("SELECT 1 FROM settlements WHERE next_attempt_at <= ?1 LIMIT 1", now).toArray().length > 0;
+}
+
+/**
+ * Compute the platform-paid amount and settle with TenantDO. Throws when anything fails so the caller keeps the
+ * row and retries; nothing here is swallowed.
+ */
+export async function deliverSettlement(env: Env, owed: OwedSettlement): Promise<void> {
+  const tenantStub = getTenantStub(env, owed.tenantId);
+  let costUsd = owed.input.costUsd;
+  if (owed.kind === "run" && owed.input.byok === true) {
+    // BYOK runs pay the provider themselves; the platform bills only VM time, first from infra credit, then from
+    // whatever positive balance the tenant holds (never driving it negative).
+    const vmCostUsd = calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0);
+    let uncoveredInfraUsd = vmCostUsd;
+    if (vmCostUsd > 0) {
+      const infra = await consumeInfraCredit(env, owed.tenantId, vmCostUsd, owed.refId);
+      uncoveredInfraUsd = infra.uncoveredUsd;
+    }
+    if (uncoveredInfraUsd > 0) {
+      const profile = await tenantStub.getProfile();
+      const availableBalance = Math.max(0, profile?.balanceUsd ?? 0);
+      costUsd = Number(Math.min(availableBalance, uncoveredInfraUsd).toFixed(8));
+    } else {
+      costUsd = 0;
+    }
+  }
+  await tenantStub.settleUsage({ ...owed.input, refId: owed.refId, costUsd });
+}
+
+function parseRow(row: SettlementRow): OwedSettlement {
+  return {
+    refId: row.ref_id,
+    tenantId: row.tenant_id,
+    kind: row.kind as SettlementKind,
+    input: JSON.parse(row.input_json) as OwedSettlement["input"],
+  };
+}
+
+/**
+ * Drain due rows (or one specific `refId`). Each row is claimed first (its `next_attempt_at` moves out by
+ * `SETTLEMENT_CLAIM_MS`), delivered, then deleted on success or rescheduled with exponential backoff on failure.
+ * `stopping()` guards every write after an await against a destroyed or reset object.
+ */
+export async function deliverDueSettlements(
+  env: Env,
+  sql: SqlStorage,
+  now: number,
+  stopping: () => boolean,
+  options: { refId?: string; limit?: number } = {},
+): Promise<void> {
+  const limit = options.limit ?? 10;
+  const rows = options.refId
+    ? sql
+        .exec<SettlementRow>(
+          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE ref_id = ?1 AND next_attempt_at <= ?2",
+          options.refId,
+          now,
+        )
+        .toArray()
+    : sql
+        .exec<SettlementRow>(
+          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT ?2",
+          now,
+          limit,
+        )
+        .toArray();
+  if (rows.length === 0) return;
+  for (const row of rows) {
+    sql.exec(
+      "UPDATE settlements SET next_attempt_at = ?1, attempts = attempts + 1 WHERE ref_id = ?2",
+      now + SETTLEMENT_CLAIM_MS,
+      row.ref_id,
+    );
+  }
+  await Promise.all(
+    rows.map(async (row) => {
+      const owed = parseRow(row);
+      const attempt = row.attempts + 1;
+      try {
+        await deliverSettlement(env, owed);
+        if (!stopping()) sql.exec("DELETE FROM settlements WHERE ref_id = ?1", row.ref_id);
+      } catch (error) {
+        if (stopping()) return;
+        const nextAttemptAt = Date.now() + settlementBackoffMs(attempt);
+        sql.exec("UPDATE settlements SET next_attempt_at = ?1 WHERE ref_id = ?2", nextAttemptAt, row.ref_id);
+        logSettlementFailure({
+          // `attempts` only grows, so the stuck report fires exactly once per row; hourly retries continue.
+          event: attempt === SETTLEMENT_STUCK_ATTEMPTS ? "settlement_stuck" : "settlement_retry_scheduled",
+          source: `agent:${owed.kind}`,
+          tenantId: owed.tenantId,
+          refId: owed.refId,
+          costUsd: owed.input.costUsd,
+          attempt,
+          nextAttemptAt,
+          error,
+        });
+      }
+    }),
+  );
+}

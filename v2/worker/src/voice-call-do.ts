@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { redactDetail } from "./lib/voice-socket.ts";
 import { NO_USAGE, REALTIME_VOICE_FOR, realtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
 import { getAgentStub } from "./agent-do.ts";
+import { logSettlementFailure } from "./settlement.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { enqueueWebhookEvent } from "./webhooks.ts";
@@ -248,8 +249,10 @@ export class VoiceCallDO extends DurableObject<Env> {
     const inputTokens = charge.usage.inputText + charge.usage.inputAudio;
     const outputTokens = charge.usage.outputText + charge.usage.outputAudio;
     const tenantStub = getTenantStub(this.env, tenant);
-    await tenantStub
-      .settleUsage({
+    // MONEY: throw on failure. The caller keeps the persisted `charge:<id>` / `eleven-charge` key, so the
+    // CHARGE_RETRY_MS alarm retries this exact charge (same refId, so TenantDO dedupes) until it is acknowledged.
+    try {
+      await tenantStub.settleUsage({
         responseCount: 0,
         refId: charge.key,
         model: `${call.provider}/${call.model}`,
@@ -260,8 +263,19 @@ export class VoiceCallDO extends DurableObject<Env> {
         note: `voice:${call.id}`,
         agentId: row.v2AgentId ?? undefined,
         actor: call.subject ?? undefined,
-      })
-      .catch(() => {});
+      });
+    } catch (error) {
+      logSettlementFailure({
+        event: "settlement_retry_scheduled",
+        source: `voice:${call.provider}`,
+        tenantId: tenant,
+        refId: charge.key,
+        costUsd: row.platform ? cost : 0,
+        nextAttemptAt: Date.now() + CHARGE_RETRY_MS,
+        error,
+      });
+      throw error;
+    }
     await this.emitEvent(row, "usage.recorded", {
       agentId: row.v2AgentId,
       actor: call.subject,
@@ -1038,7 +1052,11 @@ export class VoiceCallDO extends DurableObject<Env> {
       }
     }
     for (const [key, charge] of await this.ctx.storage.list<VoiceCharge>({ prefix: "charge:" })) {
-      await this.settleResponse(row, key.slice("charge:".length), charge);
+      try {
+        await this.settleResponse(row, key.slice("charge:".length), charge);
+      } catch {
+        // Logged in recordCharge; the charge key stays and arm() below schedules the next CHARGE_RETRY_MS attempt.
+      }
     }
     if (row.call.state === "live" && row.call.provider === "openai" && !this.sideband && row.call.expiresAt > now) {
       await this.end(row, { reason: "error", detail: "The realtime connection closed" }, true);
@@ -1056,20 +1074,31 @@ export class VoiceCallDO extends DurableObject<Env> {
     }
     const settlement = await this.ctx.storage.get<{ charge: VoiceCharge; by: Ending }>("eleven-charge");
     if (settlement) {
-      if (row.call.state !== "ended") await this.commitEleven(row, settlement);
-      else await this.ctx.storage.delete("eleven-charge");
+      if (row.call.state !== "ended") {
+        try {
+          await this.commitEleven(row, settlement);
+        } catch {
+          // Logged in recordCharge; `eleven-charge` stays and arm() below schedules the next CHARGE_RETRY_MS attempt.
+        }
+      } else {
+        await this.ctx.storage.delete("eleven-charge");
+      }
     } else if (
       row.call.state === "ending" &&
       row.call.provider === "elevenlabs" &&
       (row.call.endedAt ?? row.call.expiresAt) + GRACE_MS <= now
     ) {
       const details = await this.conversation(row);
-      await this.settleEleven(
-        row,
-        details?.durationSeconds ?? this.elapsed(row, row.call.expiresAt),
-        { ...(row.ending ?? { reason: "max_duration" }), detail: "settled at the deadline: no post-call report" },
-        true,
-      );
+      try {
+        await this.settleEleven(
+          row,
+          details?.durationSeconds ?? this.elapsed(row, row.call.expiresAt),
+          { ...(row.ending ?? { reason: "max_duration" }), detail: "settled at the deadline: no post-call report" },
+          true,
+        );
+      } catch {
+        // Logged in recordCharge; `eleven-charge` is persisted and arm() below schedules the next CHARGE_RETRY_MS attempt.
+      }
     }
     if (row.call.state === "ending" && row.call.provider === "openai") {
       await this.end(row, row.ending ?? { reason: "error" }, true);

@@ -40,8 +40,8 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
-import { consumeInfraCredit } from "../ops-metadata.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
+import { logSettlementFailure } from "../settlement.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
 import { getTenantStub, platformCreditReserve } from "../tenant-do.ts";
 import {
@@ -62,6 +62,7 @@ import {
 } from "../types.ts";
 import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
+import { deliverDueSettlements, enqueueSettlement, type OwedSettlement } from "./settlement-outbox.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -1268,9 +1269,12 @@ export class PiAgentEngine {
         cfg.keyScope ?? null,
       );
       const costUsd = isByok ? 0 : ev.costUsd;
-      await getTenantStub(this.host.env, cfg.tenantId)
-        .settleUsage({
-          refId: `compaction:${cfg.id}:${ev.taskId}`,
+      // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
+      await this.owe({
+        refId: `compaction:${cfg.id}:${ev.taskId}`,
+        tenantId: cfg.tenantId,
+        kind: "compaction",
+        input: {
           responseCount: 0,
           model: cfg.model,
           inputTokens: ev.inputTokens,
@@ -1281,8 +1285,8 @@ export class PiAgentEngine {
           note: `Compaction ${cfg.key} (${cfg.id})`,
           agentId: cfg.id,
           ...(isByok ? { byok: true } : {}),
-        })
-        .catch(() => {});
+        },
+      });
       return;
     }
     const cfg = this.host.getConfig();
@@ -2030,62 +2034,6 @@ export class PiAgentEngine {
           this.finishTrackedRun(tracker, { status: isCancelled ? "cancelled" : "failed", error });
         }
         tracker.settled = true;
-
-        // Settle usage with TenantDO
-        const responseCount = this.countRunModelResponses(tracker);
-        if (
-          (responseCount ?? 0) > 0 ||
-          tracker.usage.inputTokens > 0 ||
-          tracker.usage.outputTokens > 0 ||
-          tracker.usage.vmMs > 0 ||
-          tracker.usage.costUsd > 0
-        ) {
-          const refId = `run:${tracker.runId}`;
-          const isByok = tracker.usage.byok === true;
-          let platformCostUsd = tracker.usage.costUsd;
-
-          if (isByok) {
-            const vmCostUsd = calculatePiCostUsd("mock", 0, 0, tracker.usage.vmMs, 0);
-            let uncoveredInfraUsd = vmCostUsd;
-            if (vmCostUsd > 0) {
-              const infra = await consumeInfraCredit(
-                this.host.env,
-                cfg.tenantId,
-                vmCostUsd,
-                refId,
-              ).catch(() => ({
-                coveredUsd: 0,
-                uncoveredUsd: vmCostUsd,
-                remainingUsd: 0,
-              }));
-              uncoveredInfraUsd = infra.uncoveredUsd;
-            }
-            if (uncoveredInfraUsd > 0) {
-              const profile = await tenantStub.getProfile().catch(() => null);
-              const availableBalance = Math.max(0, profile?.balanceUsd ?? 0);
-              platformCostUsd = Number(Math.min(availableBalance, uncoveredInfraUsd).toFixed(8));
-            } else {
-              platformCostUsd = 0;
-            }
-          }
-
-          await tenantStub
-            .settleUsage({
-              refId,
-              responseCount,
-              model: cfg.model,
-              inputTokens: tracker.usage.inputTokens,
-              outputTokens: tracker.usage.outputTokens,
-              cacheReadTokens: tracker.usage.cacheReadTokens ?? 0,
-              vmMs: tracker.usage.vmMs,
-              costUsd: platformCostUsd,
-              note: `Agent ${cfg.key} (${cfg.id})`,
-              agentId: cfg.id,
-              actor: tracker.actor,
-              ...(isByok ? { byok: true } : {}),
-            })
-            .catch(() => {});
-        }
       } catch (err) {
         warnIfBoundaryMissing();
         tracker.settling = true;
@@ -2099,6 +2047,9 @@ export class PiAgentEngine {
           await tracker.watchHandle.stop().catch(() => {});
           tracker.watchHandle = null;
         }
+        // MONEY: finishTrackedRun wrote the charge-owed row with the terminal state (on every branch above).
+        // Deliver it now; a failure leaves the row for the periodic retry armed by scheduleNextAlarm below.
+        await this.flushSettlement(`run:${tracker.runId}`);
         if (tracker.slotAcquired) {
           tracker.slotAcquired = false;
           await tenantStub.releaseSlot(tracker.runId).catch(() => {});
@@ -2122,6 +2073,42 @@ export class PiAgentEngine {
     return work;
   }
 
+  /**
+   * Record a charge owed outside a run (compaction, dream): the row is the durable fact, then one delivery is
+   * attempted right away. The row survives a failed delivery for the periodic retry.
+   */
+  private async owe(owed: OwedSettlement): Promise<void> {
+    enqueueSettlement(this.host.ctx.storage.sql, owed);
+    await this.flushSettlement(owed.refId);
+    if (!this.host.isDestroying()) {
+      await this.host.scheduleNextAlarm().catch(() => {});
+    }
+  }
+
+  /** Deliver one charge-owed row now. Never throws: a failure is logged and the row waits for the periodic retry. */
+  private async flushSettlement(refId: string): Promise<void> {
+    if (this.host.isDestroying()) return;
+    try {
+      await deliverDueSettlements(
+        this.host.env,
+        this.host.ctx.storage.sql,
+        Date.now(),
+        () => this.host.isDestroying(),
+        { refId },
+      );
+    } catch (error) {
+      // deliverDueSettlements only throws on a storage failure; the RPC failures are handled (and logged) inside.
+      logSettlementFailure({
+        event: "settlement_retry_scheduled",
+        source: "agent:flush",
+        tenantId: this.host.readConfigOrNull()?.tenantId ?? "",
+        refId,
+        costUsd: 0,
+        error,
+      });
+    }
+  }
+
   private finishTrackedRun(
     tracker: ActiveRunTracker,
     terminal: { status: "completed"; text: string; output: unknown } |
@@ -2130,6 +2117,7 @@ export class PiAgentEngine {
     const completed = terminal.status === "completed";
     const endedAt = Date.now();
     let didFinish = false;
+    const billingCfg = this.host.readConfigOrNull();
     this.host.ctx.storage.transactionSync(() => {
       const updated = this.host.ctx.storage.sql.exec(
         `UPDATE runs
@@ -2149,6 +2137,47 @@ export class PiAgentEngine {
       );
       if (updated.rowsWritten === 0) return;
       didFinish = true;
+      // MONEY: the charge owed for this run is committed with its terminal state, on every terminal branch
+      // (completed, failed, cancelled). Delivery to TenantDO happens after the transaction and is retried.
+      const usage = tracker.usage;
+      const responseCount = this.countRunModelResponses(tracker);
+      if (
+        (responseCount ?? 0) > 0 ||
+        usage.inputTokens > 0 ||
+        usage.outputTokens > 0 ||
+        usage.vmMs > 0 ||
+        usage.costUsd > 0
+      ) {
+        if (billingCfg) {
+          enqueueSettlement(this.host.ctx.storage.sql, {
+            refId: `run:${tracker.runId}`,
+            tenantId: billingCfg.tenantId,
+            kind: "run",
+            input: {
+              responseCount,
+              model: billingCfg.model,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              cacheReadTokens: usage.cacheReadTokens ?? 0,
+              vmMs: usage.vmMs,
+              costUsd: usage.costUsd,
+              note: `Agent ${billingCfg.key} (${billingCfg.id})`,
+              agentId: billingCfg.id,
+              actor: tracker.actor,
+              ...(usage.byok === true ? { byok: true } : {}),
+            },
+          }, endedAt);
+        } else {
+          logSettlementFailure({
+            event: "settlement_dropped",
+            source: "agent:run",
+            tenantId: "",
+            refId: `run:${tracker.runId}`,
+            costUsd: usage.costUsd,
+            error: new Error("agent config missing at run end"),
+          });
+        }
+      }
       if (completed) {
         const delta = terminal.text.slice(tracker.accumulatedText.length);
         if (delta && tracker.baselineEntryId !== null) {
@@ -3577,9 +3606,12 @@ export class PiAgentEngine {
           cacheWriteTokens,
         );
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
-      await tenantStub
-        .settleUsage({
-          refId: `dream:${cfg.id}:${writeOut.commit}`,
+      // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
+      await this.owe({
+        refId: `dream:${cfg.id}:${writeOut.commit}`,
+        tenantId: cfg.tenantId,
+        kind: "dream",
+        input: {
           responseCount: 0,
           model: cfg.model,
           inputTokens: completion.inputTokens,
@@ -3590,8 +3622,8 @@ export class PiAgentEngine {
           note: `Dream ${cfg.key} (${cfg.id})`,
           agentId: cfg.id,
           ...(isByok ? { byok: true } : {}),
-        })
-        .catch(() => {});
+        },
+      });
     }
 
     void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});

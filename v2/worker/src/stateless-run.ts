@@ -1,7 +1,7 @@
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
 import { DEFAULT_MODEL_ID, addModelUsage, streamPiModel } from "./pi/models.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { settleUsageNow } from "./settlement.ts";
 import {
   ApiError,
   emptyUsage,
@@ -248,20 +248,18 @@ export async function executeStatelessRun(
   }
 
   if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
-    const settlement = getTenantStub(env, tenantId)
-      .settleUsage({
-        refId: `srun:${runId}`,
-        responseCount,
-        model,
-        inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
-        cacheReadTokens: usage.cacheReadTokens ?? 0,
-        vmMs: 0,
-        costUsd: usage.costUsd,
-        note: "POST /v2/runs",
-      });
-    if (confirmUsage) await settlement;
-    else await settlement.catch(() => {});
+    // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.
+    await settleUsageNow(env, tenantId, {
+      refId: `srun:${runId}`,
+      responseCount,
+      model,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cacheReadTokens: usage.cacheReadTokens ?? 0,
+      vmMs: 0,
+      costUsd: usage.costUsd,
+      note: "POST /v2/runs",
+    }, "POST /v2/runs");
   }
 
   return {

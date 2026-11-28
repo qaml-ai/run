@@ -2,6 +2,7 @@ import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../
 export { VoiceCallDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 import { mintTenantApiKey } from "../../worker/src/crypto.ts";
+import { SETTLEMENT_INLINE_ATTEMPTS } from "../../worker/src/settlement.ts";
 import { getTenantStub } from "../../worker/src/tenant-do.ts";
 
 const textTestTenant = "tnt_0000000000000001";
@@ -9,7 +10,7 @@ const chiridionTestTenant = "tnt_0000000000000002";
 
 export class TenantDO extends RuntimeTenantDO {
   private modelIndexUpdatesEnabled = true;
-  private failTextSettlement = false;
+  private failTextSettlements = 0;
   private legacyTextRpc = false;
 
   useLegacyTextRpc(): void {
@@ -21,13 +22,14 @@ export class TenantDO extends RuntimeTenantDO {
     return super.claimTextRun(key);
   }
 
+  /** Fail every inline attempt of the next settlement, so the request cannot recover by retrying. */
   failNextTextSettlement(): void {
-    this.failTextSettlement = true;
+    this.failTextSettlements = SETTLEMENT_INLINE_ATTEMPTS;
   }
 
   override async settleUsage(input: Parameters<RuntimeTenantDO["settleUsage"]>[0]) {
-    if (this.failTextSettlement) {
-      this.failTextSettlement = false;
+    if (this.failTextSettlements > 0) {
+      this.failTextSettlements--;
       throw new Error("Synthetic settlement failure");
     }
     return super.settleUsage(input);

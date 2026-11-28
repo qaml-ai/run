@@ -5,6 +5,12 @@ import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { PiAgentEngine, type LifecycleJobContext } from "./pi/agent-engine.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
+import {
+  deliverDueSettlements,
+  hasDueSettlement,
+  SETTLEMENT_OUTBOX_SCHEMA,
+  settlementDueAt,
+} from "./pi/settlement-outbox.ts";
 import { parseRunFiles } from "./run-files.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import {
@@ -232,6 +238,7 @@ export class AgentDO extends DurableObject<Env> {
         v TEXT NOT NULL
       );
     `);
+    this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
     const runColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
     if (!runColumns.some((column) => column.name === "spend_limit_usd")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN spend_limit_usd REAL");
@@ -1342,6 +1349,9 @@ export class AgentDO extends DurableObject<Env> {
       .one();
     if (delivery.due !== null) candidates.push(delivery.due);
 
+    const settlementDue = settlementDueAt(this.ctx.storage.sql);
+    if (settlementDue !== null) candidates.push(settlementDue);
+
     const schedRows = this.ctx.storage.sql
       .exec<{ next_due_at: number }>(
         `SELECT MIN(next_due_at) AS next_due_at FROM schedules WHERE enabled = 1`,
@@ -1441,6 +1451,7 @@ export class AgentDO extends DurableObject<Env> {
     ) {
       return true;
     }
+    if (hasDueSettlement(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
       return true;
     }
@@ -1658,6 +1669,9 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     try {
+      // MONEY: retry charge-owed rows whose delivery to TenantDO failed (see pi/settlement-outbox.ts).
+      await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
+      if (stopping()) return;
       await this.deliverDueAppWebhooks(now, stopping);
     } finally {
       if (!stopping()) await this.scheduleNextAlarm();

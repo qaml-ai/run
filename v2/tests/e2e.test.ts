@@ -648,7 +648,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(billing.usage.reduce((sum, usage) => sum + usage.runsCount!, 0), 2);
     assert.ok(billing.balanceUsd > 24);
     assert.equal((await fetch(workerUrl + "/test-text-tenant?failSettlement", { method: "POST" })).status, 204);
-    assert.equal((await call("native-text-fixture", 2000)).status, 500, "a failed usage commit never replies with a model result");
+    assert.equal((await call("native-text-fixture", 2000)).status, 503, "a failed usage commit never replies with a model result");
     assert.deepEqual(await new CamelRun({ baseUrl: workerUrl, apiKey }).billing.get(), billing);
     const entered = new Promise<void>(resolve => { textTimeoutEntered = resolve; });
     const timed = call("native-text-timeout", 1000);

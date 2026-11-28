@@ -1,0 +1,81 @@
+import { getTenantStub, type TenantDO } from "./tenant-do.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
+
+/** The input of `TenantDO.settleUsage`. `refId` is the idempotency key: TenantDO records one ledger row per refId. */
+export type SettleUsageInput = Parameters<TenantDO["settleUsage"]>[0];
+
+export const SETTLEMENT_INLINE_ATTEMPTS = 3;
+const SETTLEMENT_INLINE_BACKOFF_MS = 100;
+
+/**
+ * One structured line per failed settlement attempt. Diagnostic only: ids, amounts, attempt counts and the error
+ * code/message, never request bodies or transcript text.
+ */
+export function logSettlementFailure(fields: {
+  event: "settlement_failed" | "settlement_retry_scheduled" | "settlement_stuck" | "settlement_dropped";
+  source: string;
+  tenantId: string;
+  refId: string;
+  costUsd: number;
+  attempt?: number;
+  nextAttemptAt?: number;
+  error: unknown;
+}): void {
+  const api = extractApiError(fields.error);
+  console.error(
+    JSON.stringify({
+      event: fields.event,
+      source: fields.source,
+      tenantId: fields.tenantId,
+      refId: fields.refId,
+      costUsd: fields.costUsd,
+      ...(fields.attempt !== undefined ? { attempt: fields.attempt } : {}),
+      ...(fields.nextAttemptAt !== undefined ? { nextAttemptAt: fields.nextAttemptAt } : {}),
+      errorCode: api?.code ?? (fields.error instanceof Error ? fields.error.name : "error"),
+      errorMessage: (api?.message ?? (fields.error instanceof Error ? fields.error.message : String(fields.error))).slice(0, 300),
+    }),
+  );
+}
+
+/**
+ * Settle a charge from a stateless request handler (media, decisions, `POST /v2/runs`). These handlers have no
+ * Durable Object storage of their own, so the HTTP response is the terminal state: the charge is retried inline
+ * with a short backoff and the request fails with `settlement_failed` (503) when TenantDO never acknowledged it.
+ * The same `refId` is used on every attempt, so a late success of an earlier attempt cannot double charge.
+ */
+export async function settleUsageNow(
+  env: Env,
+  tenantId: string,
+  input: SettleUsageInput,
+  source: string,
+  attempts = SETTLEMENT_INLINE_ATTEMPTS,
+): Promise<void> {
+  const tenantStub = getTenantStub(env, tenantId);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await tenantStub.settleUsage(input);
+      return;
+    } catch (error) {
+      lastError = error;
+      logSettlementFailure({
+        event: attempt < attempts ? "settlement_retry_scheduled" : "settlement_failed",
+        source,
+        tenantId,
+        refId: input.refId,
+        costUsd: input.costUsd,
+        attempt,
+        error,
+      });
+      if (attempt < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, SETTLEMENT_INLINE_BACKOFF_MS * 2 ** (attempt - 1)));
+      }
+    }
+  }
+  const api = extractApiError(lastError);
+  throw new ApiError(
+    503,
+    "settlement_failed",
+    `Usage could not be recorded for ${input.refId}${api ? ` (${api.code})` : ""}`,
+  );
+}

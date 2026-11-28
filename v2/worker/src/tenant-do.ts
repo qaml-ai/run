@@ -1027,7 +1027,18 @@ export class TenantDO extends DurableObject<Env> {
     responseCount?: number;
   }): Promise<{ settled: true }> {
     const profile = this.readProfileOrNull();
-    if (!profile) return { settled: true };
+    if (!profile) {
+      // A charge addressed to a tenant that never ran initTenant (or was deleted) has nowhere to land. Acknowledge
+      // it so outboxes do not retry forever, but say so.
+      console.error(JSON.stringify({
+        event: "settlement_dropped",
+        source: "tenant-do",
+        reason: "tenant_not_initialized",
+        refId: input.refId,
+        costUsd: input.costUsd,
+      }));
+      return { settled: true };
+    }
     const now = Date.now();
     const day = new Date(now).toISOString().slice(0, 10);
     const isByok = input.byok === true;

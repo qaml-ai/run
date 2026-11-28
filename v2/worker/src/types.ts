@@ -60,6 +60,7 @@ export interface Env {
   OPENROUTER_API_KEY?: string;
   ELEVENLABS_API_KEY?: string;
   VOICE_OPENAI_BASE_URL?: string;
+  MEDIA_OPENAI_BASE_URL?: string;
   VOICE_ELEVENLABS_BASE_URL?: string;
   VOICE_PUBLIC_URL?: string;
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;

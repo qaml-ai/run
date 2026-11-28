@@ -332,10 +332,11 @@ export async function recordSvgRenderUsage(
   durationMs: number,
   note = "POST /v2/images/render",
 ): Promise<void> {
-  await tenantStub
-    .settleUsage({
+  const refId = `svg:${randomId("rnd", 8)}`;
+  try {
+    await tenantStub.settleUsage({
       responseCount: 0,
-      refId: `svg:${randomId("rnd", 8)}`,
+      refId,
       model: "image:resvg",
       inputTokens: 0,
       outputTokens: 0,
@@ -343,6 +344,14 @@ export async function recordSvgRenderUsage(
       costUsd: 0,
       note,
       skipLedger: true,
-    })
-    .catch(() => {});
+    });
+  } catch (error) {
+    // $0 metering only (no ledger row); the render is still returned, but the miss is visible.
+    console.error(JSON.stringify({
+      event: "usage_metering_failed",
+      source: note,
+      refId,
+      errorMessage: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+    }));
+  }
 }

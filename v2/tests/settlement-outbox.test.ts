@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+
+const INPUT_TOKENS = 1_000;
+const OUTPUT_TOKENS = 100;
+
+function sseResponses(text: string): string {
+  const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+  return (
+    frame({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+    }) +
+    frame({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: text }) +
+    frame({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text }] },
+    }) +
+    frame({
+      type: "response.completed",
+      response: {
+        id: "resp_1",
+        status: "completed",
+        output: [],
+        usage: { input_tokens: INPUT_TOKENS, output_tokens: OUTPUT_TOKENS, total_tokens: INPUT_TOKENS + OUTPUT_TOKENS },
+      },
+    })
+  );
+}
+
+async function eventually<T>(read: () => Promise<T>, check: (value: T) => boolean, what: string, ms = 12_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  let last: T;
+  do {
+    last = await read();
+    if (check(last)) return last;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.fail(`${what}: ${JSON.stringify(last)}`);
+}
+
+interface OutboxRow { refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }
+interface LedgerRow { refId: string; amountUsd: number }
+
+test("AgentDO settlement outbox: charges are committed with the terminal state and retried until TenantDO acknowledges", { timeout: 90_000 }, async (t) => {
+  const upstream = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === "/openai/v1/responses") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(sseResponses("settled answer"));
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const mockUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+
+  const dir = mkdtempSync(join(tmpdir(), "camelrun-settlement-outbox-"));
+  const config = join(dir, "wrangler.json");
+  const adminKey = "fixture-settlement-admin";
+  writeFileSync(config, JSON.stringify({
+    name: "settlement-outbox-test",
+    main: fileURLToPath(new URL("./fixtures/settlement-outbox-worker.ts", import.meta.url)),
+    compatibility_date: "2026-03-01",
+    compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    vars: {
+      ADMIN_SECRET: adminKey,
+      VAULT_SECRET: "fixture-settlement-vault-32-bytes!!",
+      DEFAULT_MODEL: "azure/gpt-6.2-sol",
+      AZURE_OPENAI_SOL_ENDPOINT: mockUrl,
+      AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
+    },
+    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
+  }));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  t.after(() => worker.dispose());
+  const origin = "https://settlement.test";
+  const fetcher = worker.fetch.bind(worker) as unknown as typeof fetch;
+  const fixture = async <T>(path: string, init?: { method?: string; body?: string }): Promise<T> => {
+    const res = await worker.fetch(`${origin}/_fixture/${path}`, { signal: AbortSignal.timeout(10_000), ...init });
+    assert.ok(res.status < 300, `${path}: ${res.status} ${await res.clone().text()}`);
+    return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
+  };
+
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey, name: "settlement-owner", initialCreditsUsd: 5 });
+  const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });
+  t.after(() => camel.close());
+  const agent = await camel.agents.upsert("settled-agent", { model: "azure/gpt-6.2-sol", builtins: [] });
+  const tenant = owner.tenantId;
+  const ledger = () => fixture<LedgerRow[]>(`tenant/${tenant}/ledger`);
+  const outbox = () => fixture<OutboxRow[]>(`agent/${agent.id}/outbox`);
+  const attempts = () => fixture<number>(`tenant/${tenant}/attempts`);
+
+  await t.test("a TenantDO failure leaves the charge-owed row next to the completed run; the periodic job delivers it", async () => {
+    await fixture(`tenant/${tenant}/fail?count=1`, { method: "POST" });
+    const attemptsBefore = await attempts();
+    const run = await agent.run("hello");
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    assert.equal(run.usage.inputTokens, INPUT_TOKENS);
+    assert.ok(run.usage.costUsd > 0, "the priced model must produce a charge");
+    const refId = `run:${run.id}`;
+
+    // Terminal state and the owed charge are both durable; the first delivery failed and is scheduled again.
+    const runs = await fixture<Array<{ id: string; status: string }>>(`agent/${agent.id}/runs`);
+    assert.equal(runs.find((row) => row.id === run.id)?.status, "completed");
+    const owed = (await outbox()).find((row) => row.refId === refId);
+    assert.ok(owed, "charge-owed row must survive the failed delivery");
+    assert.equal(owed.kind, "run");
+    assert.equal(owed.costUsd, run.usage.costUsd);
+    assert.equal(owed.attempts, 1);
+    assert.ok(owed.nextAttemptAt > Date.now() - 1_000, "a retry must be scheduled");
+    assert.equal((await attempts()) - attemptsBefore, 1, "exactly one RPC was made and it failed");
+    assert.ok(!(await ledger()).some((row) => row.refId === refId), "nothing was charged yet");
+    assert.equal((await camel.billing.get()).balanceUsd, 5);
+
+    // The lifecycle alarm drains the row without any new request touching the agent.
+    await eventually(outbox, (rows) => !rows.some((row) => row.refId === refId), "outbox row delivered by the periodic job");
+    const charged = (await ledger()).filter((row) => row.refId === refId);
+    assert.equal(charged.length, 1);
+    assert.equal(Number((-charged[0]!.amountUsd).toFixed(8)), run.usage.costUsd);
+    assert.equal((await attempts()) - attemptsBefore, 2);
+    assert.equal(Number((5 - (await camel.billing.get()).balanceUsd).toFixed(8)), run.usage.costUsd);
+
+    // A duplicate delivery of the same refId is acknowledged by TenantDO without a second ledger row.
+    await fixture(`agent/${agent.id}/redeliver`, {
+      method: "POST",
+      body: JSON.stringify({ refId, tenantId: tenant, costUsd: run.usage.costUsd }),
+    });
+    assert.equal((await outbox()).length, 0, "the duplicate row was acknowledged and removed");
+    assert.equal((await ledger()).filter((row) => row.refId === refId).length, 1, "no double charge");
+    assert.equal(Number((5 - (await camel.billing.get()).balanceUsd).toFixed(8)), run.usage.costUsd);
+  });
+
+  await t.test("a run that ends on the failure path still settles", async () => {
+    const before = (await camel.billing.get()).balanceUsd;
+    const run = await agent.run("over budget", { spendLimitUsd: 0.0001, throwOnError: false });
+    assert.equal(run.status, "failed");
+    assert.equal(typeof run.error === "object" ? run.error?.code : run.error, "spend_limit_exceeded");
+    assert.ok(run.usage.costUsd > 0);
+    const refId = `run:${run.id}`;
+    await eventually(outbox, (rows) => !rows.some((row) => row.refId === refId), "failed run settled");
+    const charged = (await ledger()).filter((row) => row.refId === refId);
+    assert.equal(charged.length, 1);
+    assert.equal(Number((-charged[0]!.amountUsd).toFixed(8)), run.usage.costUsd);
+    assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), run.usage.costUsd);
+  });
+
+  await t.test("the backoff caps at one hour, a stuck row keeps retrying, and the alarm is never earlier than the row", async () => {
+    const schedule = await fixture<number[]>(`agent/${agent.id}/backoff`);
+    assert.deepEqual(schedule.slice(0, 4), [1_000, 2_000, 4_000, 8_000]);
+    assert.equal(schedule[11], 2_048_000);
+    assert.equal(schedule[12], 3_600_000, "the twelfth failed attempt already waits the full hour");
+    assert.ok(schedule.slice(12).every((ms) => ms === 3_600_000), "never more than an hour between attempts");
+    assert.ok(Math.max(...schedule) === 3_600_000);
+
+    // A row that has failed 11 times fails again (12th attempt: settlement_stuck) and is rescheduled an hour out.
+    await fixture(`tenant/${tenant}/fail?count=1`, { method: "POST" });
+    const refId = "run:fixture_stuck";
+    const before = Date.now();
+    await fixture(`agent/${agent.id}/seed-drain`, { method: "POST", body: JSON.stringify({ refId, tenantId: tenant, attempts: 11 }) });
+    const row = (await outbox()).find((r) => r.refId === refId);
+    assert.ok(row, "a stuck charge is never dropped");
+    assert.equal(row.attempts, 12);
+    assert.ok(row.nextAttemptAt >= before + 3_600_000 - 1_000 && row.nextAttemptAt <= Date.now() + 3_600_000, `hourly retry, got +${row.nextAttemptAt - before} ms`);
+    assert.ok(!(await ledger()).some((r) => r.refId === refId));
+
+    // Settlement rows alone never pull the periodic alarm earlier than the row's own retry time.
+    const job = await fixture<number | null>(`agent/${agent.id}/periodic-job`);
+    assert.ok(job !== null, "a periodic job is scheduled for the owed row");
+    assert.ok(job >= row.nextAttemptAt, `periodic job at +${job - before} ms must not precede the row at +${row.nextAttemptAt - before} ms`);
+
+    // When the hour is up (forced due here) the 13th attempt lands; the ledger has the charge exactly once.
+    await fixture(`agent/${agent.id}/redeliver`, { method: "POST", body: JSON.stringify({ refId, tenantId: tenant, costUsd: 0.001 }) });
+    assert.ok(!(await outbox()).some((r) => r.refId === refId));
+    assert.equal((await ledger()).filter((r) => r.refId === refId).length, 1);
+  });
+
+  await t.test("repeated TenantDO failures back off and the row keeps the same refId until it lands", async () => {
+    await fixture(`tenant/${tenant}/fail?count=2`, { method: "POST" });
+    const run = await agent.run("retry twice");
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    const refId = `run:${run.id}`;
+    const first = (await outbox()).find((row) => row.refId === refId);
+    assert.ok(first && first.attempts === 1);
+    const second = await eventually(outbox, (rows) => (rows.find((row) => row.refId === refId)?.attempts ?? 0) >= 2, "second attempt scheduled");
+    const row = second.find((r) => r.refId === refId)!;
+    assert.ok(row.nextAttemptAt - Date.now() > 1_000, "backoff grows after the second failure");
+    await eventually(outbox, (rows) => !rows.some((r) => r.refId === refId), "third attempt delivered", 20_000);
+    assert.equal((await ledger()).filter((r) => r.refId === refId).length, 1);
+  });
+});

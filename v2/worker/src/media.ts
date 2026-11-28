@@ -1,6 +1,7 @@
 import { randomId } from "./crypto.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { MEDIA_SIGNED_URL_TTL_SECONDS, verifyMediaUrlSignature } from "./svg-render.ts";
+import { settleUsageNow } from "./settlement.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
@@ -293,7 +294,7 @@ export async function handleTranscriptionRequest(
   }
 
   if (useUpstream && apiKey) {
-    const base = (cred?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const base = openAiBase(env, cred);
     const fd = new FormData();
     fd.append("file", new Blob([audioBytes as BufferSource], { type: contentType }), filename);
     fd.append("model", model);
@@ -332,18 +333,17 @@ export async function handleTranscriptionRequest(
       ? Math.max(0.0001, (durationSeconds / 60) * 0.006)
       : 0.0006;
 
-    await tenantStub
-      .settleUsage({
-        responseCount: 0,
-        refId: `tr:${mediaId}`,
-        model,
-        inputTokens: 0,
-        outputTokens: 0,
-        vmMs: 0,
-        costUsd,
-        note: "POST /v2/transcriptions",
-      })
-      .catch(() => {});
+    // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+    await settleUsageNow(env, tenantId, {
+      responseCount: 0,
+      refId: `tr:${mediaId}`,
+      model,
+      inputTokens: 0,
+      outputTokens: 0,
+      vmMs: 0,
+      costUsd,
+      note: "POST /v2/transcriptions",
+    }, "POST /v2/transcriptions");
 
     return jsonResponse({
       id: mediaId,
@@ -363,6 +363,29 @@ export async function handleTranscriptionRequest(
     model,
     costUsd: 0,
   });
+}
+
+/** OpenAI base for media calls: the tenant's own endpoint, else the platform's (`MEDIA_OPENAI_BASE_URL`, tests). */
+function openAiBase(env: Env, cred: { apiKey?: string | null; baseUrl?: string | null } | null | undefined): string {
+  const base = cred?.baseUrl || (cred?.apiKey ? undefined : env.MEDIA_OPENAI_BASE_URL) || "https://api.openai.com/v1";
+  return base.replace(/\/+$/, "");
+}
+
+const SPEECH_UPSTREAM_TIMEOUT_MS = 60_000;
+
+/**
+ * Platform-key TTS price in USD per million input characters. OpenAI list prices: tts-1 $15/1M, tts-1-hd $30/1M;
+ * gpt-4o-mini-tts is quoted at ~$0.015/min of audio, which is ~$15/1M characters at speaking pace.
+ */
+const SPEECH_USD_PER_MILLION_CHARS: Record<string, number> = {
+  "tts-1": 15,
+  "tts-1-hd": 30,
+  "gpt-4o-mini-tts": 15,
+};
+
+export function speechCostUsd(model: string, characters: number): number {
+  const rate = SPEECH_USD_PER_MILLION_CHARS[model] ?? 15;
+  return Math.max(0.0001, Number(((Math.max(0, characters) * rate) / 1_000_000).toFixed(8)));
 }
 
 export async function handleSpeechRequest(
@@ -388,14 +411,17 @@ export async function handleSpeechRequest(
 
   const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
   const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
+  const platformKey = !cred?.apiKey;
 
-  let audioBytes: Uint8Array | null = null;
-  let contentType = "audio/wav";
+  let audioBytes: Uint8Array;
+  let contentType: string;
+  let costUsd = 0;
 
   if (apiKey && !model.startsWith("mock")) {
+    let upstream: Response;
     try {
-      const base = (cred?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-      const upstream = await fetch(`${base}/audio/speech`, {
+      const base = openAiBase(env, cred);
+      upstream = await fetch(`${base}/audio/speech`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -407,17 +433,34 @@ export async function handleSpeechRequest(
           input: speechInput,
           response_format: body.format ?? "mp3",
         }),
+        signal: AbortSignal.timeout(SPEECH_UPSTREAM_TIMEOUT_MS),
       });
-      if (upstream.ok) {
-        audioBytes = new Uint8Array(await upstream.arrayBuffer());
-        contentType = upstream.headers.get("content-type") || "audio/mpeg";
-      }
-    } catch {
-      audioBytes = null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Upstream speech request failed";
+      throw new ApiError(502, "speech_failed", msg);
     }
-  }
-
-  if (!audioBytes) {
+    if (!upstream.ok) {
+      const errMsg = await extractUpstreamErrorMessage(upstream, `Upstream speech failed (${upstream.status})`);
+      throw new ApiError(upstream.status >= 500 ? 502 : upstream.status, "speech_failed", errMsg);
+    }
+    audioBytes = new Uint8Array(await upstream.arrayBuffer());
+    contentType = upstream.headers.get("content-type") || "audio/mpeg";
+    // Tenants on their own OpenAI key pay the provider directly (usage is still metered, like voice calls).
+    costUsd = platformKey ? speechCostUsd(model, speechInput.length) : 0;
+    // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+    await settleUsageNow(env, tenantId, {
+      responseCount: 0,
+      refId: `tts:${mediaId}`,
+      model,
+      inputTokens: speechInput.length,
+      outputTokens: 0,
+      vmMs: 0,
+      costUsd,
+      note: "POST /v2/speech",
+      ...(platformKey ? {} : { byok: true }),
+    }, "POST /v2/speech");
+  } else {
+    // No OpenAI key configured, or an explicit mock model: a silent clip, never billed.
     audioBytes = synthesizeSilentWav(250);
     contentType = "audio/wav";
   }
@@ -434,6 +477,7 @@ export async function handleSpeechRequest(
     headers: {
       "Content-Type": contentType,
       "X-Media-Id": mediaId,
+      "X-Cost-Usd": String(costUsd),
     },
   });
 }
@@ -476,7 +520,7 @@ export async function handleImageGenerateRequest(
   let costUsd = 0;
 
   if (apiKey && !model.startsWith("mock")) {
-    const base = (cred?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const base = openAiBase(env, cred);
     const modelLower = model.toLowerCase();
     const isGptImageModel = modelLower.startsWith("gpt-image-") || modelLower.includes("/gpt-image-");
 
@@ -579,18 +623,17 @@ export async function handleImageGenerateRequest(
   }
 
   if (costUsd > 0) {
-    await tenantStub
-      .settleUsage({
-        responseCount: 0,
-        refId: `img:${imageId}`,
-        model,
-        inputTokens: 0,
-        outputTokens: 0,
-        vmMs: 0,
-        costUsd,
-        note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
-      })
-      .catch(() => {});
+    // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+    await settleUsageNow(env, tenantId, {
+      responseCount: 0,
+      refId: `img:${imageId}`,
+      model,
+      inputTokens: 0,
+      outputTokens: 0,
+      vmMs: 0,
+      costUsd,
+      note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
+    }, "POST /v2/images");
   }
 
   return jsonResponse({
@@ -687,7 +730,7 @@ export async function handleImageModerationRequest(
     throw new ApiError(503, "missing_provider_key", "OpenAI API key is not configured for image moderation");
   }
 
-  const base = (cred?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const base = openAiBase(env, cred);
   const dataUrl = `data:${rawCt};base64,${bytesToBase64(new Uint8Array(buf))}`;
   const upstream = await fetch(`${base}/moderations`, {
     method: "POST",

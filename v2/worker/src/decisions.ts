@@ -7,7 +7,7 @@ import {
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { settleUsageNow } from "./settlement.ts";
 import { ApiError, estimateTokens, type Env, type ProviderCredentials } from "./types.ts";
 
 export const DEFAULT_DECISION_MODEL_ID = "openai/gpt-4.1-mini";
@@ -869,20 +869,20 @@ async function settleDecisionUsage(params: {
   const { env, tenantId, model, inputTokens, outputTokens, cacheReadTokens, costUsd, actor, isByok } =
     params;
   if (costUsd <= 0 && inputTokens <= 0 && outputTokens <= 0) return;
-  await getTenantStub(env, tenantId)
-    .settleUsage({
-      refId: `dec:${randomId("d", 8)}`,
-      model,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      vmMs: 0,
-      costUsd,
-      note: "POST /v2/decisions",
-      ...(actor ? { actor } : {}),
-      ...(isByok ? { byok: true } : {}),
-    })
-    .catch(() => {});
+  // MONEY: the decision response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+  // One refId for every inline attempt, so a retry can never charge twice.
+  await settleUsageNow(env, tenantId, {
+    refId: `dec:${randomId("d", 8)}`,
+    model,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    vmMs: 0,
+    costUsd,
+    note: "POST /v2/decisions",
+    ...(actor ? { actor } : {}),
+    ...(isByok ? { byok: true } : {}),
+  }, "POST /v2/decisions");
 }
 
 async function runLegacyDecisionClassifier(
