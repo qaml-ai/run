@@ -4,7 +4,6 @@ import {
   createAssistantMessageEventStream,
   createModels,
   createProvider,
-  lazyStream,
   type Api,
   type ApiStreamOptions,
   type AssistantMessage,
@@ -627,10 +626,23 @@ interface RequestImageStorage {
 }
 
 const POISONED_IMAGE_ERROR_RE =
-  /\b(?:content_filter|content_management_policy|ResponsibleAIPolicyViolation|jailbreak|prohibited_content|image_parse_error|invalid_image|invalid_image_format|unsupported_image)\b|content (?:management )?policy|safety (?:policy|system|filter)|could not process image|unable to process (?:the )?image|unsupported image|corrupt(?:ed)? image|malformed image|image (?:is )?(?:invalid|corrupt|too large|exceeds)|invalid image|filtered due to the prompt/i;
+  /\b(?:content_filter|content_management_policy|ResponsibleAIPolicyViolation|jailbreak|prohibited_content|image_parse_error|invalid_image|invalid_image_format|unsupported_image|invalid_prompt|data_inspection_failed)\b|invalid prompt|content (?:management )?policy|safety (?:policy|system|filter|reasons)|usage policy|inappropriate content|policy violation|could not process image|unable to process (?:the )?image|unsupported (?:provider )?image|corrupt(?:ed)? image|malformed image|image (?:is )?(?:invalid|corrupt|too large|exceeds)|invalid (?:stored )?image|filtered due to the prompt|missing image object|image (?:size changed|length mismatch|marker too large|key outside request scope)|conflicting image sizes|unable to read the Codex image request body/i;
 
 export function isPoisonedImageError(errorMessage: string | undefined): boolean {
   return Boolean(errorMessage && POISONED_IMAGE_ERROR_RE.test(errorMessage));
+}
+
+const NON_IMAGE_REQUEST_ERROR_RE =
+  /\b(?:context_length_exceeded|invalid_api_key|unauthorized|overloaded|invalid_function_parameters|tool_use_id|401|403|429|500|502|503|504)\b|maximum context length|too many tokens|prompt is too long|max_(?:tokens|output_tokens|completion_tokens)|rate[_ ]limit|quota|function\.parameters|invalid (?:tool |function )?schema/i;
+
+/** A generic client rejection is only evidence after a successful image-free retry. */
+export function isRetryableWithoutImagesError(errorMessage: string | undefined): boolean {
+  if (isPoisonedImageError(errorMessage)) return true;
+  return Boolean(
+    errorMessage &&
+    !NON_IMAGE_REQUEST_ERROR_RE.test(errorMessage) &&
+    /\b(?:400|invalid_request_error)\b|bad request/i.test(errorMessage),
+  );
 }
 
 function imageBlockId(block: ImageContent, stored: Omit<ImageReference, "nonce"> | undefined): string {
@@ -643,9 +655,9 @@ function prepareRequestImages(
   context: TranscriptContext,
   { tenantId, mediaBucket, blockedImages }: RequestImageStorage,
   extraBlocked?: ReadonlySet<string>,
+  includedImageIds: string[] = [],
 ): { context: TranscriptContext; allowed: Set<string>; includedImageIds: string[] } {
   const allowed = new Set<string>();
-  const includedImageIds: string[] = [];
   const anthropic = model.api === "anthropic-messages" ||
     /(?:^|[/.])anthropic(?:[/.]|$)/i.test(`${model.provider}/${model.id}`);
   const imageLimit = anthropic ? FILE_LIMITS.requestAnthropicImages : FILE_LIMITS.requestImages;
@@ -660,7 +672,19 @@ function prepareRequestImages(
     if (parseMarker(block.data)) {
       return { type: "text", text: "[image omitted: reserved request marker]" };
     }
-    const stored = readStoredPiImage(block, tenantId);
+    let stored: Omit<ImageReference, "nonce"> | undefined;
+    try {
+      stored = readStoredPiImage(block, tenantId);
+    } catch (err) {
+      // A malformed stored reference has no trusted R2 key. Give it a stable,
+      // local identity so the retry can omit it without reading that key.
+      const invalidId = `invalid:${createHash("sha256").update(JSON.stringify(block)).digest("hex").slice(0, 32)}`;
+      if (extraBlocked?.has(invalidId) || blockedImages?.isBlocked(invalidId)) {
+        return { type: "text", text: "[image omitted: rejected by model policy]" };
+      }
+      includedImageIds.push(invalidId);
+      throw err;
+    }
     // PDFs share Pi's image block but have a separate file budget.
     if (block.mimeType === "application/pdf") return block;
     const imgId = imageBlockId(block, stored);
@@ -745,6 +769,7 @@ export function wrapStreamsWithOverrides(
     context: TranscriptContext,
     options?: ApiStreamOptions<Api> | SimpleStreamOptions,
     extraBlocked?: ReadonlySet<string>,
+    includedImageIds?: string[],
   ): Promise<{
     model: Model<Api>;
     context: TranscriptContext;
@@ -787,7 +812,7 @@ export function wrapStreamsWithOverrides(
           return baseFetch(input, { ...init, headers });
         }
       : options?.fetch;
-    const prepared = prepareRequestImages(nextModel, context, imageStorage, extraBlocked);
+    const prepared = prepareRequestImages(nextModel, context, imageStorage, extraBlocked, includedImageIds);
     const useCodexSse = prepared.allowed.size > 0 && nextModel.api === "openai-codex-responses";
     if (imageStorage.mediaBucket && prepared.allowed.size > 0) {
       const transport = streamingFetch(customFetch ?? baseFetch, imageStorage.mediaBucket, {
@@ -821,135 +846,145 @@ export function wrapStreamsWithOverrides(
     context: TranscriptContext,
     options?: ApiStreamOptions<Api> | SimpleStreamOptions,
   ) => {
-    // Fast path when no persistent image quarantine store is configured.
-    if (!imageStorage.blockedImages) {
-      return lazyStream(
-        model,
-        async () => {
-          const adapted = await adapt(model, context, options);
-          return mode === "stream"
-            ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
-            : streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
-        },
-        undefined,
-        options?.signal,
-      );
-    }
-
     const out = createAssistantMessageEventStream();
     void (async () => {
+      // Keep IDs even if request preparation or the provider throws before returning a stream.
+      const included: string[] = [];
+      const held: AssistantMessageEvent[] = [];
+      let emittedOutput = false;
+      let retryReason: string | undefined;
+      const flushHeld = () => {
+        for (const ev of held) out.push(ev);
+        held.length = 0;
+      };
+      const errorEvent = (err: unknown): Extract<AssistantMessageEvent, { type: "error" }> => {
+        const aborted = Boolean(options?.signal?.aborted);
+        return {
+          type: "error",
+          reason: aborted ? "aborted" : "error",
+          error: {
+            role: "assistant",
+            content: [],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: {
+              input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: aborted ? "aborted" : "error",
+            errorMessage: err instanceof Error ? err.message : String(err),
+            timestamp: Date.now(),
+          },
+        };
+      };
+      const logError = (errMsg: string, willRetry: boolean) => {
+        console.warn(JSON.stringify({
+          event: "model_stream_error",
+          tenantId: imageStorage.tenantId,
+          model: `${model.provider}/${model.id}`,
+          includedImages: included.length,
+          willRetry,
+          error: errMsg.slice(0, 500),
+        }));
+      };
+
       try {
-        const invoke = async (extraBlocked?: ReadonlySet<string>) => {
-          const adapted = await adapt(model, context, options, extraBlocked);
-          const inner =
-            mode === "stream"
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
+          let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
+          let finalMsg: AssistantMessage | undefined;
+          try {
+            const adapted = await adapt(
+              model, context, options,
+              attempt === 0 ? undefined : new Set(included),
+              attempt === 0 ? included : undefined,
+            );
+            const inner = mode === "stream"
               ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
               : streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
-          return { adapted, inner };
-        };
-
-        const first = await invoke();
-        const included = first.adapted.includedImageIds;
-        const canRetry = included.length > 0;
-        let emittedOutput = false;
-        let retryReason: string | null = null;
-        const held: AssistantMessageEvent[] = [];
-
-        try {
-          for await (const ev of first.inner) {
-            if (ev.type === "error") {
-              const errMsg = ev.error?.errorMessage || "";
-              if (canRetry && !emittedOutput && !options?.signal?.aborted && isPoisonedImageError(errMsg)) {
-                retryReason = errMsg;
+            for await (const ev of inner) {
+              if (ev.type === "error") {
+                failure = ev;
                 break;
               }
-              for (const h of held) out.push(h);
-              held.length = 0;
-              out.push(ev);
-              out.end(ev.error);
-              return;
-            }
-            if (ev.type === "done") {
-              for (const h of held) out.push(h);
-              held.length = 0;
-              out.push(ev);
-              out.end(ev.message);
-              return;
-            }
-            if (
-              ev.type === "text_delta" ||
-              ev.type === "toolcall_start" ||
-              ev.type === "toolcall_delta" ||
-              ev.type === "toolcall_end" ||
-              ev.type === "thinking_delta"
-            ) {
-              emittedOutput = true;
-              if (held.length > 0) {
-                for (const h of held) out.push(h);
-                held.length = 0;
+              if (ev.type === "done") {
+                done = ev;
+                finalMsg = ev.message;
+                break;
               }
-              out.push(ev);
-            } else if (canRetry && !emittedOutput) {
-              held.push(ev);
-            } else {
-              out.push(ev);
+              if (
+                ev.type === "text_delta" || ev.type === "thinking_delta" ||
+                ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
+              ) {
+                emittedOutput = true;
+                flushHeld();
+              }
+              if (attempt === 0 && imageStorage.blockedImages && included.length > 0 && !emittedOutput) {
+                held.push(ev);
+              } else {
+                out.push(ev);
+              }
             }
+            if (!failure) {
+              finalMsg ??= await inner.result();
+              if (finalMsg.stopReason === "error" || finalMsg.stopReason === "aborted") {
+                failure = { type: "error", reason: finalMsg.stopReason, error: finalMsg };
+              }
+            }
+          } catch (err) {
+            failure = errorEvent(err);
           }
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (canRetry && !emittedOutput && !options?.signal?.aborted && isPoisonedImageError(errMsg)) {
-            retryReason = errMsg;
-          } else {
-            throw err;
-          }
-        }
 
-        if (retryReason !== null) {
-          imageStorage.blockedImages!.block(included, retryReason);
-          console.warn(
-            JSON.stringify({
+          if (failure) {
+            const errMsg = failure.error.errorMessage ?? "";
+            const aborted = options?.signal?.aborted || failure.reason === "aborted" ||
+              failure.error.stopReason === "aborted";
+            const willRetry = attempt === 0 && Boolean(imageStorage.blockedImages) &&
+              included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
+            if (!aborted) logError(errMsg, willRetry);
+            if (willRetry) {
+              retryReason = errMsg;
+              held.length = 0;
+              continue;
+            }
+            if (attempt === 1 && !aborted) {
+              console.warn(JSON.stringify({
+                event: "poisoned_image_retry_also_failed",
+                tenantId: imageStorage.tenantId,
+                model: `${model.provider}/${model.id}`,
+                includedImages: included.length,
+                error: errMsg.slice(0, 500),
+              }));
+            }
+            flushHeld();
+            out.push(failure);
+            out.end(failure.error);
+            return;
+          }
+
+          // Partial output is not proof: a retry that subsequently fails must not quarantine images.
+          if (retryReason !== undefined && (done || emittedOutput) && !options?.signal?.aborted) {
+            imageStorage.blockedImages!.block(included, retryReason);
+            console.warn(JSON.stringify({
               event: "poisoned_images_quarantined",
               tenantId: imageStorage.tenantId,
               model: `${model.provider}/${model.id}`,
               count: included.length,
               error: retryReason.slice(0, 240),
-            }),
-          );
-          const retry = await invoke(new Set(included));
-          let finalMsg: AssistantMessage | undefined;
-          for await (const ev of retry.inner) {
-            out.push(ev);
-            if (ev.type === "done") finalMsg = ev.message;
-            if (ev.type === "error") finalMsg = ev.error;
+            }));
           }
-          out.end(finalMsg ?? (await retry.inner.result()));
+          flushHeld();
+          if (done) out.push(done);
+          out.end(finalMsg);
           return;
         }
-
-        for (const h of held) out.push(h);
-        out.end(await first.inner.result());
       } catch (err) {
-        const aborted = Boolean(options?.signal?.aborted);
-        const errMessage: AssistantMessage = {
-          role: "assistant",
-          content: [],
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          usage: {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-          stopReason: aborted ? "aborted" : "error",
-          errorMessage: err instanceof Error ? err.message : String(err),
-          timestamp: Date.now(),
-        };
-        out.push({ type: "error", reason: aborted ? "aborted" : "error", error: errMessage });
-        out.end(errMessage);
+        const failure = errorEvent(err);
+        if (!options?.signal?.aborted) logError(failure.error.errorMessage ?? "", false);
+        flushHeld();
+        out.push(failure);
+        out.end(failure.error);
       }
     })();
     return out;
