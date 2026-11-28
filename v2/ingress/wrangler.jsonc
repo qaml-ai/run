@@ -29,7 +29,8 @@
   ],
   "observability": {
     "enabled": true,
-    "logs": { "enabled": true, "head_sampling_rate": 0.01 },
-    "traces": { "enabled": true, "head_sampling_rate": 0.01 }
+    "issues": { "enabled": true },
+    "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true },
+    "traces": { "enabled": true, "head_sampling_rate": 0.05 }
   }
 }
