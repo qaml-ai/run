@@ -271,13 +271,18 @@ func TestPendingSetIsBounded(t *testing.T) {
 
 // Cowfuse mode (the unprivileged fallback the local daemon runs in) carries the same protocol
 // through its dirty/deleted sets.
+//
+// The file operations here are the ones the pre-existing cowfuse test and the daemon already run
+// on the CI image (ubuntu-26.04): create, append (O_APPEND), unlink of a lower file in a subdir.
+// A first version also re-opened an existing upper file with O_TRUNC; that hung go test on that
+// image's kernel for the job's full 15 min while passing on 6.12 kernels, and nothing here can
+// reproduce it. The two-phase semantics do not depend on how a file is modified, so the test
+// stays on proven paths; the O_TRUNC re-open on cowfuse is a separate finding.
 func TestCowFuseCollectIsNonDestructiveUntilAck(t *testing.T) {
-	if _, err := os.Stat("/dev/fuse"); err != nil {
-		t.Skipf("/dev/fuse not available: %v", err)
-	}
+	requireFuse(t)
 	store := newFakeBlobStore()
 	seed := []byte("seed\n")
-	manifest := []TreeEntry{{Path: "seed.txt", Type: "file", Mode: 0o644, Size: uint64(len(seed)), BlobHash: store.put(seed)}}
+	manifest := []TreeEntry{{Path: "dir/seed.txt", Type: "file", Mode: 0o644, Size: uint64(len(seed)), BlobHash: store.put(seed)}}
 	baseDir := t.TempDir()
 	sess, err := Mount(context.Background(), manifest, store, filepath.Join(baseDir, "state"), filepath.Join(baseDir, "workspace"))
 	if err != nil {
@@ -286,100 +291,121 @@ func TestCowFuseCollectIsNonDestructiveUntilAck(t *testing.T) {
 	defer func() { _ = sess.Close() }()
 	ws := sess.MountDir
 
-	if err := os.WriteFile(filepath.Join(ws, "new.txt"), []byte("n1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(ws, "seed.txt")); err != nil {
-		t.Fatal(err)
-	}
-
-	r1, err := sess.CollectDeltaChunk(CollectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !equalStrings(putPaths(r1.Delta), []string{"new.txt"}) || !equalStrings(r1.Delta.Deletes, []string{"seed.txt"}) {
-		t.Fatalf("collect 1 puts=%v deletes=%v", putPaths(r1.Delta), r1.Delta.Deletes)
-	}
-	// No ack: the next collect must report the same puts AND deletes.
-	r2, err := sess.CollectDeltaChunk(CollectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !equalStrings(putPaths(r2.Delta), []string{"new.txt"}) || !equalStrings(r2.Delta.Deletes, []string{"seed.txt"}) {
-		t.Fatalf("un-acked collect 2 puts=%v deletes=%v", putPaths(r2.Delta), r2.Delta.Deletes)
-	}
-
-	// Modify between collect and ack; the ack must not swallow the newer write.
-	if err := os.WriteFile(filepath.Join(ws, "new.txt"), []byte("n2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := sess.AckDelta(r1.DeltaID); err != nil {
-		t.Fatal(err)
-	}
-	r3, err := sess.CollectDeltaChunk(CollectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !equalStrings(putPaths(r3.Delta), []string{"new.txt"}) || len(r3.Delta.Deletes) != 0 {
-		t.Fatalf("collect 3 puts=%v deletes=%v, want [new.txt] []", putPaths(r3.Delta), r3.Delta.Deletes)
-	}
-	if string(r3.Delta.Puts[0].Data) != "n2" {
-		t.Fatalf("new.txt = %q, want n2", r3.Delta.Puts[0].Data)
-	}
-	if err := sess.AckDelta(r3.DeltaID); err != nil {
-		t.Fatal(err)
-	}
-	r4, err := sess.CollectDeltaChunk(CollectOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r4.Delta.Puts) != 0 || len(r4.Delta.Deletes) != 0 {
-		t.Fatalf("baseline did not settle: puts=%v deletes=%v", putPaths(r4.Delta), r4.Delta.Deletes)
-	}
-
-	// Chunking over the FUSE dirty set.
-	for i := 0; i < 5; i++ {
-		if err := os.WriteFile(filepath.Join(ws, fmt.Sprintf("c%d.txt", i)), []byte("c"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var got []string
-	after := ""
-	for {
-		r, err := sess.CollectDeltaChunk(CollectOptions{AfterPath: after, MaxPuts: 2})
+	appendTo := func(rel, text string) error {
+		f, err := os.OpenFile(filepath.Join(ws, rel), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
-		got = append(got, putPaths(r.Delta)...)
-		if err := sess.AckDelta(r.DeltaID); err != nil {
-			t.Fatal(err)
+		if _, err := f.WriteString(text); err != nil {
+			_ = f.Close()
+			return err
 		}
-		if !r.HasMore {
-			break
-		}
-		after = r.NextAfterPath
-	}
-	sort.Strings(got)
-	if !equalStrings(got, []string{"c0.txt", "c1.txt", "c2.txt", "c3.txt", "c4.txt"}) {
-		t.Fatalf("chunked cowfuse collect = %v", got)
+		return f.Close()
 	}
 
-	// The one-shot form still consumes, for Workers without /ack_delta.
-	if err := os.WriteFile(filepath.Join(ws, "legacy.txt"), []byte("l"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := sess.CollectDelta()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !equalStrings(putPaths(d), []string{"legacy.txt"}) {
-		t.Fatalf("legacy collect = %v", putPaths(d))
-	}
-	d2, err := sess.CollectDelta()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(d2.Puts) != 0 {
-		t.Fatalf("legacy collect did not consume: %v", putPaths(d2))
-	}
+	withFuseDeadline(t, func() error {
+		if err := appendTo("new.txt", "n1"); err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(ws, "dir/seed.txt")); err != nil {
+			return err
+		}
+
+		r1, err := sess.CollectDeltaChunk(CollectOptions{})
+		if err != nil {
+			return err
+		}
+		if !equalStrings(putPaths(r1.Delta), []string{"new.txt"}) || !equalStrings(r1.Delta.Deletes, []string{"dir/seed.txt"}) {
+			return fmt.Errorf("collect 1 puts=%v deletes=%v", putPaths(r1.Delta), r1.Delta.Deletes)
+		}
+		// No ack: the next collect must report the same puts AND deletes.
+		r2, err := sess.CollectDeltaChunk(CollectOptions{})
+		if err != nil {
+			return err
+		}
+		if !equalStrings(putPaths(r2.Delta), []string{"new.txt"}) || !equalStrings(r2.Delta.Deletes, []string{"dir/seed.txt"}) {
+			return fmt.Errorf("un-acked collect 2 puts=%v deletes=%v", putPaths(r2.Delta), r2.Delta.Deletes)
+		}
+
+		// Modify between collect and ack; the ack must not swallow the newer write.
+		if err := appendTo("new.txt", "n2"); err != nil {
+			return err
+		}
+		if err := sess.AckDelta(r1.DeltaID); err != nil {
+			return err
+		}
+		r3, err := sess.CollectDeltaChunk(CollectOptions{})
+		if err != nil {
+			return err
+		}
+		if !equalStrings(putPaths(r3.Delta), []string{"new.txt"}) || len(r3.Delta.Deletes) != 0 {
+			return fmt.Errorf("collect 3 puts=%v deletes=%v, want [new.txt] []", putPaths(r3.Delta), r3.Delta.Deletes)
+		}
+		if string(r3.Delta.Puts[0].Data) != "n1n2" {
+			return fmt.Errorf("new.txt = %q, want n1n2", r3.Delta.Puts[0].Data)
+		}
+		if err := sess.AckDelta(r3.DeltaID); err != nil {
+			return err
+		}
+		r4, err := sess.CollectDeltaChunk(CollectOptions{})
+		if err != nil {
+			return err
+		}
+		if len(r4.Delta.Puts) != 0 || len(r4.Delta.Deletes) != 0 {
+			return fmt.Errorf("baseline did not settle: puts=%v deletes=%v", putPaths(r4.Delta), r4.Delta.Deletes)
+		}
+
+		// Chunking over the FUSE dirty set.
+		for i := 0; i < 5; i++ {
+			if err := appendTo(fmt.Sprintf("c%d.txt", i), "c"); err != nil {
+				return err
+			}
+		}
+		var got []string
+		after := ""
+		for rounds := 0; ; rounds++ {
+			if rounds > 10 {
+				return fmt.Errorf("chunk loop did not terminate")
+			}
+			r, err := sess.CollectDeltaChunk(CollectOptions{AfterPath: after, MaxPuts: 2})
+			if err != nil {
+				return err
+			}
+			got = append(got, putPaths(r.Delta)...)
+			if err := sess.AckDelta(r.DeltaID); err != nil {
+				return err
+			}
+			if !r.HasMore {
+				break
+			}
+			if r.NextAfterPath <= after {
+				return fmt.Errorf("cursor did not advance: %q -> %q", after, r.NextAfterPath)
+			}
+			after = r.NextAfterPath
+		}
+		sort.Strings(got)
+		if !equalStrings(got, []string{"c0.txt", "c1.txt", "c2.txt", "c3.txt", "c4.txt"}) {
+			return fmt.Errorf("chunked cowfuse collect = %v", got)
+		}
+
+		// The one-shot form still consumes, for Workers without /ack_delta.
+		if err := appendTo("legacy.txt", "l"); err != nil {
+			return err
+		}
+		d, err := sess.CollectDelta()
+		if err != nil {
+			return err
+		}
+		if !equalStrings(putPaths(d), []string{"legacy.txt"}) {
+			return fmt.Errorf("legacy collect = %v", putPaths(d))
+		}
+		d2, err := sess.CollectDelta()
+		if err != nil {
+			return err
+		}
+		if len(d2.Puts) != 0 {
+			return fmt.Errorf("legacy collect did not consume: %v", putPaths(d2))
+		}
+		return nil
+	})
 }

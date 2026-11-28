@@ -45,9 +45,7 @@ func (s *fakeBlobStore) FetchBlob(_ context.Context, hash string) ([]byte, error
 }
 
 func TestUnprivilegedCowFuseMountLazyHydrationAndDelta(t *testing.T) {
-	if _, err := os.Stat("/dev/fuse"); err != nil {
-		t.Skipf("/dev/fuse not available: %v", err)
-	}
+	requireFuse(t)
 	store := newFakeBlobStore()
 
 	var manifest []TreeEntry
