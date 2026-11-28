@@ -195,6 +195,61 @@ export function detectExtraScripts(input: string): {
   return { bundled: [...bundled], onDemand: [...onDemand] };
 }
 
+/**
+ * Font "bucket" a codepoint is shaped with. resvg 2.6.2 shapes a whole text chunk with one fallback font at a time
+ * and gives up (drawing .notdef boxes) when that font produces a different glyph count than the primary font did —
+ * which happens whenever a run that needs a script font (Arabic joining, Indic conjuncts) or the math font (which
+ * decomposes `ã` into two glyphs) shares a chunk with other text. Splitting a line into one positioned chunk per
+ * bucket keeps every chunk shapeable by a single font. Returns `undefined` for neutral characters (whitespace,
+ * combining marks, format controls) that attach to whichever run they follow.
+ */
+export type FontBucket = "base" | "math" | ExtraScriptId;
+
+const mathAlphanumerics: RangeList = [[0x1d400, 0x1d7ff]];
+const neutralRanges: RangeList = [
+  [0x09, 0x0a], [0x0d, 0x0d], [0x20, 0x20], [0xa0, 0xa0], [0x300, 0x36f], [0x1ab0, 0x1aff], [0x2000, 0x200f],
+  [0x20d0, 0x20ff], [0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfeff, 0xfeff], [0xe0100, 0xe01ef],
+];
+
+function fontBucket(point: number): FontBucket | undefined {
+  if (inRanges(point, neutralRanges)) return undefined;
+  if (point < 0x591) return "base";
+  if (inRanges(point, mathAlphanumerics)) return "math";
+  for (const [id, ranges] of bundledExtraRanges) {
+    if (inRanges(point, ranges)) return id;
+  }
+  for (const id of ON_DEMAND_IDS) {
+    if (inRanges(point, onDemandRanges[id])) return id;
+  }
+  // Script-specific marks sit inside their script ranges above; any other mark or format control is neutral.
+  return /[\p{M}\p{Cf}]/u.test(String.fromCodePoint(point)) ? undefined : "base";
+}
+
+/**
+ * Splits one line of text into runs that each shape with a single font bucket (see {@link fontBucket}). Neutral
+ * characters attach to the run before them (or to the first run when the line starts with them), so an RTL word
+ * group such as `محمد علي` stays one run and keeps its visual order. A line that needs a single bucket comes back
+ * as one run, so Latin-only layouts are unchanged.
+ */
+export function splitFontRuns(text: string): string[] {
+  const runs: string[] = [];
+  let current = "";
+  let currentBucket: FontBucket | undefined;
+  for (const character of text) {
+    const bucket = fontBucket(character.codePointAt(0)!);
+    if (bucket === undefined || currentBucket === undefined || bucket === currentBucket) {
+      current += character;
+      currentBucket ??= bucket;
+      continue;
+    }
+    runs.push(current);
+    current = character;
+    currentBucket = bucket;
+  }
+  if (current) runs.push(current);
+  return runs;
+}
+
 export function supportsCodepoint(character: string, loadedOnDemand?: ReadonlySet<OnDemandScriptId>): boolean {
   const point = character.codePointAt(0)!;
   if (isPreservedFormat(point)) return true;

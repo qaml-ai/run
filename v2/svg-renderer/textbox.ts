@@ -1,5 +1,9 @@
+import { splitFontRuns } from "./fonts/coverage.ts";
+
 export type Box = { x: number; y: number; width: number; height: number };
 export type MeasureText = (text: string, font: string, fontSize?: number) => Box | undefined;
+/** Ink bounds of a laid-out line; `runs` is set only when the line is drawn as several positioned font runs. */
+type LineBox = Box & { runs?: Array<{ text: string; offset: number }> };
 export interface InheritedStyle {
   "font-family"?: string;
   "font-weight"?: string;
@@ -226,27 +230,65 @@ export function renderTextbox(
     /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/i.test(letterSpacing) &&
     Number.parseFloat(letterSpacing) !== 0;
 
-  const cached = new Map<string, Box>();
+  const cached = new Map<string, LineBox>();
   const empty: Box = { x: 0, y: 0, width: 0, height: 0 };
 
-  const boundsAt = (value: string, size: number): { x: number; y: number; width: number; height: number } => {
+  // Advance width (pen movement, including trailing spaces) of a run, as opposed to its ink bounds: the underline
+  // resvg draws for `text-decoration` spans exactly the run's advance, so its bounding box measures it with the same
+  // shaping and fonts that draw the text.
+  const advanceOf = (value: string, size: number): number => {
+    const box = safeMeasure(value, `${measureFontAttrs} text-decoration="underline"`, size);
+    return box ? Math.max(0, box.x + box.width) : 0;
+  };
+
+  // Ink bounds of one line. A line whose characters need more than one font bucket is measured run by run and the
+  // runs are placed at explicit offsets (see splitFontRuns), because resvg 2.6.2 draws .notdef boxes when a single
+  // chunk mixes scripts; a single-bucket line is measured whole, exactly as before.
+  const measureLine = (value: string, size: number): LineBox => {
+    const runs = splitFontRuns(value);
+    if (runs.length <= 1) return safeMeasure(value, measureFontAttrs, size) ?? empty;
+    const inks = runs.map(run => safeMeasure(run, measureFontAttrs, size) ?? empty);
+    const offsets: number[] = [];
+    let pen = 0;
+    for (let index = 0; index < runs.length; index++) {
+      offsets.push(pen);
+      if (index < runs.length - 1) pen += advanceOf(runs[index]!, size);
+    }
+    const placed = runs.map((text, index) => ({ text, offset: offsets[index]! }));
+    const inked = inks.map((ink, index) => ({ ink, offset: offsets[index]! })).filter(({ ink }) => ink.width > 0 || ink.height > 0);
+    if (inked.length === 0) return { ...empty, runs: placed };
+    const left = Math.min(...inked.map(({ ink, offset }) => offset + ink.x));
+    const right = Math.max(...inked.map(({ ink, offset }) => offset + ink.x + ink.width));
+    const top = Math.min(...inked.map(({ ink }) => ink.y));
+    const bottom = Math.max(...inked.map(({ ink }) => ink.y + ink.height));
+    return { x: left, y: top, width: right - left, height: bottom - top, runs: placed };
+  };
+
+  const scaleLineBox = (box: LineBox, scale: number): LineBox => ({
+    x: box.x * scale,
+    y: box.y * scale,
+    width: box.width * scale,
+    height: box.height * scale,
+    ...(box.runs ? { runs: box.runs.map(run => ({ text: run.text, offset: run.offset * scale })) } : {}),
+  });
+
+  const boundsAt = (value: string, size: number): LineBox => {
     if (fixedPxLetterSpacing) {
       const rounded = Math.round(size * 100) / 100;
       const key = `${rounded}\0${value}`;
       let box = cached.get(key);
       if (!box) {
-        box = safeMeasure(value, measureFontAttrs, rounded) ?? empty;
+        box = measureLine(value, rounded);
         cached.set(key, box);
       }
       return box;
     }
     let box = cached.get(value);
     if (!box) {
-      box = safeMeasure(value, measureFontAttrs, referenceSize) ?? empty;
+      box = measureLine(value, referenceSize);
       cached.set(value, box);
     }
-    const scale = size / referenceSize;
-    return { x: box.x * scale, y: box.y * scale, width: box.width * scale, height: box.height * scale };
+    return scaleLineBox(box, size / referenceSize);
   };
 
   const fits = (value: string, size: number) => boundsAt(value, size).width <= width * margin;
@@ -289,10 +331,10 @@ export function renderTextbox(
   function layout(lines: string[], size: number) {
     const boxes = lines.map((line, index) => {
       if (!line.trim()) {
-        return { line, index, x: 0, width: 0, top: index * size * lineHeight, height: 0 };
+        return { line, index, x: 0, width: 0, top: index * size * lineHeight, height: 0, runs: undefined };
       }
       const box = boundsAt(line, size);
-      return { line, index, x: box.x, width: box.width, top: box.y + index * size * lineHeight, height: box.height };
+      return { line, index, x: box.x, width: box.width, top: box.y + index * size * lineHeight, height: box.height, runs: box.runs };
     });
     const nonEmpty = boxes.filter(box => box.line.trim().length > 0);
     const measured = nonEmpty.length > 0 ? nonEmpty : boxes;
@@ -395,6 +437,12 @@ export function renderTextbox(
   return `<text${measureFontAttrs}${fillAttr} font-size="${size}" text-anchor="start"${extraAttrs} style="${escapeXml(mergedStyle)}" xml:space="preserve">` +
     boxes.filter(box => box.line.trim().length > 0).map(box => {
       const left = x - box.x + (width - box.width) * (align === "start" ? 0 : align === "end" ? 1 : 0.5);
-      return `<tspan x="${left}" y="${top + box.index * size * lineHeight}" style="${escapeXml(tspanLockedStyle)}">${escapeXml(box.line)}</tspan>`;
+      const lineY = top + box.index * size * lineHeight;
+      // One absolutely positioned chunk per font run: each starts a new text chunk in SVG, so resvg shapes it on
+      // its own and the mixed-script fallback failure (.notdef boxes) cannot occur. Single-run lines stay one tspan.
+      const chunks = box.runs ?? [{ text: box.line, offset: 0 }];
+      return chunks.map(chunk =>
+        `<tspan x="${left + chunk.offset}" y="${lineY}" style="${escapeXml(tspanLockedStyle)}">${escapeXml(chunk.text)}</tspan>`,
+      ).join("");
     }).join("") + "</text>";
 }

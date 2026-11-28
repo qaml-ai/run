@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { detectExtraScripts, normalizeMissingGlyphs } from "../svg-renderer/fonts/coverage.ts";
+import { detectExtraScripts, normalizeMissingGlyphs, splitFontRuns } from "../svg-renderer/fonts/coverage.ts";
 import { prepareSvg } from "../svg-renderer/source.ts";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWP4z8Dwn4EBAAj+Af/KOtJRAAAAAElFTkSuQmCC";
@@ -74,6 +74,20 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.equal(normalizeMissingGlyphs("Jose\u0301"), "José");
   assert.equal(normalizeMissingGlyphs("1️⃣"), "1\uFE0F");
   assert.equal(normalizeMissingGlyphs("🏴󠁧󠁢󠁥󠁮󠁧󠁿"), "🏴");
+
+  // Font runs: one chunk per font bucket, neutral characters (spaces, marks, joiners) attach to the run before them,
+  // single-bucket lines stay whole so Latin layouts are untouched.
+  assert.deepEqual(splitFontRuns("Welcome, محمد علي!"), ["Welcome, ", "محمد علي", "!"]);
+  assert.deepEqual(splitFontRuns("अर्जुन शर्मा 🎉"), ["अर्जुन शर्मा ", "🎉"]);
+  assert.deepEqual(splitFontRuns("فاطمة ★"), ["فاطمة ", "★"]);
+  assert.deepEqual(splitFontRuns("Conceição 𝑱𝒐𝒌𝒆𝒓"), ["Conceição ", "𝑱𝒐𝒌𝒆𝒓"]);
+  assert.deepEqual(splitFontRuns("Ana 🇧\u200c🇷 محمد"), ["Ana 🇧\u200c🇷 ", "محمد"]);
+  assert.deepEqual(splitFontRuns("꧁Luna꧂ · Shadowツ"), ["꧁", "Luna", "꧂ ", "· Shadow", "ツ"]);
+  assert.deepEqual(splitFontRuns("李小龙 · 김철수"), ["李小龙 ", "· ", "김철수"]);
+  assert.deepEqual(splitFontRuns(" محمد"), [" محمد"]);
+  assert.deepEqual(splitFontRuns("Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ 𝑨"), ["Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ ", "𝑨"]);
+  assert.deepEqual(splitFontRuns("Staf\u200cf 🎉 ✓ Ⓡⓘⓣⓐ"), ["Staf\u200cf 🎉 ✓ Ⓡⓘⓣⓐ"]);
+  assert.deepEqual(splitFontRuns(""), []);
 });
 
 test("textbox inherits styles, locks layout style, passes through visual attributes, centers consistently, and formats helpful errors", () => {
@@ -146,6 +160,32 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   const lineTexts = [...multiline.svg.matchAll(/<tspan [^>]+>([^<]+)<\/tspan>/g)].map(m => m[1]);
   assert.deepEqual(lineTexts, ["Line 1", "Line 2"]);
 
+  // A line that mixes font buckets is emitted as one positioned <tspan> per run; the advance of each run comes
+  // from an underline measurement, so the next run starts at x + advance.
+  const mixedRuns = prepareSvg(
+    '<svg width="700" height="80"><textbox x="10" y="10" width="680" height="60" font-size="20">Welcome, محمد علي!</textbox></svg>',
+    undefined,
+    (text, font, fontSize = 100) => {
+      const box = mockMeasure(text, font, fontSize)!;
+      // Underline measurement reports the advance: ink width plus a trailing side bearing of 10 units per 100px.
+      return font.includes('text-decoration="underline"') ? { ...box, x: 0, width: box.width + 10 * (fontSize / 100) } : box;
+    },
+  );
+  const mixedSpans = [...mixedRuns.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)].map(m => ({ x: Number(m[1]), y: m[2], text: m[3] }));
+  assert.deepEqual(mixedSpans.map(span => span.text), ["Welcome, ", "محمد علي", "!"]);
+  assert.equal(new Set(mixedSpans.map(span => span.y)).size, 1, "all runs of a line share one baseline");
+  assert.ok(Math.abs(mixedSpans[1]!.x - mixedSpans[0]!.x - ("Welcome, ".length * 50 + 10) * 0.2) < 1e-6, `second run starts after the first run's advance: ${JSON.stringify(mixedSpans)}`);
+  assert.ok(Math.abs(mixedSpans[2]!.x - mixedSpans[1]!.x - ("محمد علي".length * 50 + 10) * 0.2) < 1e-6, `third run starts after the second run's advance: ${JSON.stringify(mixedSpans)}`);
+  assert.match(mixedRuns.svg, /^<svg[^>]*><text [^>]*>(<tspan [^>]*>[^<]*<\/tspan>){3}<\/text><\/svg>$/, "a single-line textbox is still one <text> element");
+
+  // A single-bucket line is one tspan, exactly as before.
+  const singleRun = prepareSvg(
+    '<svg width="700" height="80"><textbox x="10" y="10" width="680" height="60" font-size="20">Maria da Conceição</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  assert.equal([...singleRun.svg.matchAll(/<tspan /g)].length, 1);
+
   // Measurement-budget error identifies the offending textbox by index, id, and coordinates.
   let calls = 0;
   assert.throws(
@@ -211,6 +251,46 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       }
     }
     assert.ok(ink.every(pixels => pixels > 25), `all boxes should contain visible text, ink=${JSON.stringify(ink)}`);
+  };
+
+  // Counts resvg .notdef "tofu" boxes: connected ink components that are hollow rectangles (inked corners and
+  // border, empty interior). Hangul ㅁ and CJK 口 are hollow rectangles too, so keep them out of counted samples.
+  const countTofuBoxes = async (pngBuf: Buffer) => {
+    const { data, info } = await sharp(pngBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const { width, height } = info;
+    const inked = (x: number, y: number) => x >= 0 && y >= 0 && x < width && y < height && data[(y * width + x) * 4 + 3]! > 40;
+    const inkedNear = (cx: number, cy: number, r: number) => {
+      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (inked(cx + dx, cy + dy)) return true;
+      return false;
+    };
+    const seen = new Uint8Array(width * height);
+    let boxes = 0;
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      if (seen[y * width + x] || !inked(x, y)) continue;
+      const stack: Array<[number, number]> = [[x, y]];
+      seen[y * width + x] = 1;
+      let minX = x, maxX = x, minY = y, maxY = y;
+      while (stack.length) {
+        const [cx, cy] = stack.pop()!;
+        minX = Math.min(minX, cx); maxX = Math.max(maxX, cx); minY = Math.min(minY, cy); maxY = Math.max(maxY, cy);
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+          const nx = cx + dx, ny = cy + dy;
+          if (inked(nx, ny) && !seen[ny * width + nx]) { seen[ny * width + nx] = 1; stack.push([nx, ny]); }
+        }
+      }
+      const w = maxX - minX + 1, h = maxY - minY + 1;
+      if (w < 5 || h < 8) continue;
+      const t = Math.max(1, Math.round(h / 12)) + 1;
+      if (!inkedNear(minX, minY, t) || !inkedNear(maxX, minY, t) || !inkedNear(minX, maxY, t) || !inkedNear(maxX, maxY, t)) continue;
+      let inner = 0, innerInk = 0;
+      for (let yy = minY + t + 1; yy <= maxY - t - 1; yy++) for (let xx = minX + t + 1; xx <= maxX - t - 1; xx++) { inner++; if (inked(xx, yy)) innerInk++; }
+      if (inner < 4 || innerInk / inner > 0.05) continue;
+      const rowInk = (yy: number) => { let c = 0; for (let xx = minX; xx <= maxX; xx++) if (inked(xx, yy) || inked(xx, yy + 1) || inked(xx, yy - 1)) c++; return c / w; };
+      const colInk = (xx: number) => { let c = 0; for (let yy = minY; yy <= maxY; yy++) if (inked(xx, yy) || inked(xx + 1, yy) || inked(xx - 1, yy)) c++; return c / h; };
+      if (rowInk(minY) < 0.8 || rowInk(maxY) < 0.8 || colInk(minX) < 0.8 || colInk(maxX) < 0.8) continue;
+      boxes++;
+    }
+    return boxes;
   };
 
   await t.test("draws text, embeds named raster inputs, and fits all spec textbox cases", async () => {
@@ -454,6 +534,41 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       [20, 242, 420, 44],
       [20, 300, 420, 44],
     ]);
+  });
+
+  await t.test("textbox lines mixing Arabic, Devanagari, math letters or symbols with other text draw zero empty boxes", async () => {
+    // The detector must see the boxes resvg draws when a single chunk mixes scripts (plain <text> is not split).
+    const { buffer: control } = await renderPng(
+      '<svg width="640" height="80"><text x="20" y="56" font-family="Sans" font-size="32">Welcome, محمد علي!</text></svg>',
+    );
+    assert.ok(await countTofuBoxes(control) >= 5, "control: an unsplit mixed chunk shows .notdef boxes in resvg 2.6.2");
+
+    const lines = [
+      "Welcome, محمد علي!",
+      "अर्जुन शर्मा 🎉",
+      "فاطمة ★",
+      "Ana 🇧🇷 محمد",
+      "Conceição 𝑱𝒐𝒌𝒆𝒓",
+      "Officer 𝑱𝒐𝒌𝒆𝒓 · محمد Ali 123 · (علي)",
+      "꧁Luna꧂ · Shadowツ · שלום · สวัสดี",
+    ];
+    const variants = ["", ' align="middle"', ' align="end" font-weight="bold"', ' letter-spacing="2" font-family="Serif"'];
+    for (const line of lines) {
+      for (const variant of variants) {
+        const { buffer } = await renderPng(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="80"><textbox x="20" y="14" width="600" height="52" font-size="32"${variant}>${line}</textbox></svg>`,
+        );
+        assert.equal(await countTofuBoxes(buffer), 0, `"${line}"${variant} drew an empty box`);
+        await assertAllInkInsideBoxes(buffer, [[20, 14, 600, 52]]);
+      }
+    }
+
+    // Wrapped mixed lines: every line is split and positioned on its own, and the paragraph still fits its box.
+    const { buffer: wrapped } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="420" height="200"><textbox x="20" y="20" width="380" height="160" font-size="26">Welcome, محمد علي! Bem-vinda, Conceição 𝑱𝒐𝒌𝒆𝒓 e فاطمة ★</textbox></svg>',
+    );
+    assert.equal(await countTofuBoxes(wrapped), 0);
+    await assertAllInkInsideBoxes(wrapped, [[20, 20, 380, 160]]);
   });
 
   await t.test("NotoSerif-Italic renders visually distinct from NotoSerif-Regular", async () => {
