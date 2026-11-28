@@ -64,8 +64,6 @@ jobs:
       - uses: ./.github/actions/node-dependencies
       - run: npm run typecheck
       - run: npm run test:ui
-      - name: Run zero-dependency jobhost unit tests
-        run: node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/jobhost-attest.test.ts tests/jobhost-scaler.test.ts
 
   v2-build:
     needs: changes
@@ -142,60 +140,11 @@ jobs:
             node --experimental-strip-types --disable-warning=ExperimentalWarning \
             --test --test-shard=${{ matrix.shard }}/4 --test-concurrency=1 --test-timeout=180000 v2/tests/*.test.ts
 
-  camelfsd:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 15
-    runs-on: ubuntu-latest
-    defaults: { run: { working-directory: camelfsd } }
-    services:
-      dynamodb:
-        image: amazon/dynamodb-local@sha256:1856c05cc66a0e49dc1099e483ad2851477eeebe2135250ac11a1d1227db54b1
-        ports: ["8000:8000"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: camelfsd/go.mod, cache-dependency-path: camelfsd/go.sum }
-      - run: test -z "$(gofmt -l .)"
-      - run: go vet ./...
-      - name: Wait for DynamoDB Local
-        run: for i in $(seq 60); do curl -s --max-time 1 -o /dev/null http://127.0.0.1:8000 && exit 0; sleep 1; done; exit 1
-      - name: Run Go tests (including DynamoDB)
-        env: { CAMELFS_DDB_LOCAL: "http://127.0.0.1:8000" }
-        run: |
-          set -o pipefail
-          go test -count=1 -v ./... | tee /tmp/go-test.log
-          if grep -q -- "CAMELFS_DDB_LOCAL is unset" /tmp/go-test.log \
-            || grep -qE -- "--- SKIP: (TestCas|TestAcquire|TestExpiry|TestApplyMark|TestDDBHostTierContract)" /tmp/go-test.log \
-            || ! grep -q -- "--- PASS: TestCasRace" /tmp/go-test.log \
-            || ! grep -q -- "--- PASS: TestDDBHostTierContract" /tmp/go-test.log; then
-            echo "Required DynamoDB tests were skipped or did not pass!"
-            grep -E -- "--- (SKIP|FAIL|PASS): (TestCas|TestAcquire|TestExpiry|TestApplyMark|TestDDBHostTierContract)" /tmp/go-test.log || true
-            exit 1
-          fi
-      - run: go build -o "$RUNNER_TEMP/camelfsd" ./cmd/camelfsd
-      - uses: ./.github/actions/node-dependencies
-      - name: Real camelfsd contract
-        working-directory: .
-        env: { CAMELFS_DDB_LOCAL: "http://127.0.0.1:8000" }
-        run: CAMELFSD_BIN="$RUNNER_TEMP/camelfsd" CAMELFS_CONTRACT_REQUIRED=1 node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/camelfs-contract.test.ts
-      - name: Shared refs contract against a throwaway tier
-        working-directory: .
-        env: { CAMELFS_DDB_LOCAL: "http://127.0.0.1:8000" }
-        run: CAMELFSD_BIN="$RUNNER_TEMP/camelfsd" node --experimental-strip-types --disable-warning=ExperimentalWarning tests/camelfs-refs-tier.ts
-      - name: Node and Go guest compatibility
-        working-directory: .
-        run: |
-          (cd camelfsd && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags guest -o "$RUNNER_TEMP/camelfsd-guest" ./cmd/camelfsd)
-          tests=(tests/jobhost.test.ts tests/jobhost-camelfs*.test.ts tests/jobhost-host.test.ts)
-          env -u CAMEL_GUEST_BIN node --experimental-strip-types --disable-warning=ExperimentalWarning --test "${tests[@]}"
-          CAMEL_GUEST_BIN="$RUNNER_TEMP/camelfsd-guest" node --experimental-strip-types --disable-warning=ExperimentalWarning --test "${tests[@]}"
-
   ci:
     name: CI success
     timeout-minutes: 5
     if: always()
-    needs: [changes, checks, v2-build, v2-tests, camelfsd]
+    needs: [changes, checks, v2-build, v2-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks green

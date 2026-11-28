@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --experimental-strip-types --test --test-timeout=300000 tests/*.test.ts",
+    "test": "npm --prefix v2 run test",
     "test:v2": "npm --prefix v2 run test",
     "typecheck": "tsc -p tsconfig.json && tsc -p console/tsconfig.json && tsc -p packages/react/tsconfig.json && tsc -p packages/registry/tsconfig.json && tsc -p packages/bindings.tsconfig.json && tsc -p packages/cli/tsconfig.json",
     "typecheck:v2": "npm --prefix v2 run typecheck",

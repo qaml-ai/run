@@ -23,11 +23,10 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
 - **One file alone**: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts`
   from `v2/`. The E2E suites compile `camelfsd` first (`go build ./cmd/camelfsd`).
 - **Repo root**: `npm run typecheck` (console SPA and `packages/*`), `npm run test:ui`, `npm run build:console`,
-  `npm run test:v2` (= the v2 suite). Root `npm test` runs `tests/*.test.ts`, which are the previous generation's
-  camelfsd and jobhost contract suites (see "Continuing the work").
-- **CI** (`.github/workflows/ci.yml`): `checks` (jobhost unit tests), `v2-build` (gofmt/vet/go test, console build,
-  typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `camelfsd` (the top-level Go daemon
-  with DynamoDB Local and the refs contract) and the `ci` gate that requires all of them.
+  `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
+- **CI** (`.github/workflows/ci.yml`): `checks` (typecheck and UI tests), `v2-build` (gofmt/vet/go test, console
+  build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards) and the `ci` gate that requires
+  all of them. Docs-only changes skip the heavy jobs.
 - **CI costs money; spend it once.** Run the files your change touches locally first, plus `npm run typecheck`.
   Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once rather
   than on every main commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
@@ -81,10 +80,9 @@ Start here when you pick this repo up on a fresh machine.
 - The live theme on 2026-11-27/28 is Durable Object memory on long histories: `AgentDO.getHistory` reads one page,
   recovered-run settlement is isolated to its run, streaming deltas stay in memory, R2 images stream through the
   provider fetch, and poisoned images are quarantined and retried.
-- Previous-generation code still in the tree and in CI: the top-level `camelfsd/` (the AWS storage daemon),
-  `jobhost/`, `tests/camelfs-*` and `tests/jobhost*`, `infra/job-hosts/`. `docs/operations/` and `infra/README.md`
-  still describe the retired Node/ECS runtime except where a note says otherwise; `v2/README.md` and `v2/docs/` are
-  current.
+- The previous generation's AWS code (the top-level `camelfsd/`, `jobhost/`, `infra/`, its tests and CI job) was
+  removed on 2026-11-28. `docs/operations/` and `docs/design/camel-fs*.md` still describe the retired Node/ECS and AWS
+  runtime: read them for the why; `v2/README.md` and `v2/docs/` are current.
 
 **Doing the work**
 
