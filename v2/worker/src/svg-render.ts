@@ -346,30 +346,45 @@ export async function renderSvg(env: Env, svg: unknown, files?: Record<string, {
   };
 }
 
+export interface SvgRenderOutcome {
+  ok: boolean;
+  /** Error code of a failed render (`invalid_svg`, `svg_render_timeout`, ...). */
+  code?: string;
+}
+
+/**
+ * Records one render in the tenant's usage as a zero-cost `image:resvg` row (count and elapsed ms); a failed render
+ * lands on `image:resvg:failed` with the error code in the note, so volume and abuse are visible either way. This is
+ * $0 `skipLedger` metering only (no ledger row), so it never goes through the settlement outbox and a metering miss
+ * never fails a render: callers hand it to `waitUntil` so the response never waits on it, and a TenantDO failure is
+ * logged as `usage_metering_failed`, not thrown.
+ */
 export async function recordSvgRenderUsage(
   tenantStub: { settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown> },
   durationMs: number,
   note = "POST /v2/images/render",
+  outcome: SvgRenderOutcome = { ok: true },
 ): Promise<void> {
   const refId = `svg:${randomId("rnd", 8)}`;
+  const model = outcome.ok ? "image:resvg" : "image:resvg:failed";
   try {
     await tenantStub.settleUsage({
       responseCount: 0,
       refId,
-      model: "image:resvg",
+      model,
       inputTokens: 0,
       outputTokens: 0,
       vmMs: Math.max(0, Math.round(durationMs)),
       costUsd: 0,
-      note,
+      note: outcome.ok ? note : `${note} failed: ${outcome.code ?? "unknown"}`,
       skipLedger: true,
     });
   } catch (error) {
-    // $0 metering only (no ledger row); the render is still returned, but the miss is visible.
     console.error(JSON.stringify({
       event: "usage_metering_failed",
       source: note,
       refId,
+      model,
       errorMessage: (error instanceof Error ? error.message : String(error)).slice(0, 300),
     }));
   }

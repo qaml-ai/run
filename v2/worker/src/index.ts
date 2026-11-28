@@ -1812,10 +1812,21 @@ app.post("/v2/images/render", async (c) => {
   if (!body || typeof body !== "object" || body.format !== undefined && body.format !== "png") {
     throw new ApiError(400, "invalid_svg", "Supply an SVG and select PNG output");
   }
-  const files = await resolveRenderFiles(c.env, auth.tenantId, body.files);
   const startedAt = Date.now();
-  const rendered = await renderSvg(c.env, body.svg, files);
-  await recordSvgRenderUsage(getTenantStub(c.env, auth.tenantId), Date.now() - startedAt, "POST /v2/images/render");
+  const tenantStub = getTenantStub(c.env, auth.tenantId);
+  let rendered: Awaited<ReturnType<typeof renderSvg>>;
+  try {
+    const files = await resolveRenderFiles(c.env, auth.tenantId, body.files);
+    rendered = await renderSvg(c.env, body.svg, files);
+  } catch (error) {
+    c.executionCtx.waitUntil(recordSvgRenderUsage(tenantStub, Date.now() - startedAt, "POST /v2/images/render", {
+      ok: false,
+      code: error instanceof ApiError ? error.code : "internal_error",
+    }));
+    throw error;
+  }
+  // Usage is recorded off the response path: the caller gets the PNG without waiting on the TenantDO call.
+  c.executionCtx.waitUntil(recordSvgRenderUsage(tenantStub, Date.now() - startedAt, "POST /v2/images/render"));
   return c.json(rendered);
 });
 

@@ -68,6 +68,7 @@ import {
 import { normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import type { ToolApproval } from "../tool-identity.ts";
+import { ApiError } from "../types.ts";
 import type {
   AgentConfig,
   AgentUpsertInput,
@@ -641,16 +642,21 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       }
 
       const startedAt = Date.now();
-      const image = await renderSvg(options.env, args.svg, files);
+      const recordUsage = (outcome?: { ok: false; code: string }) => {
+        try {
+          void recordSvgRenderUsage(getTenantStub(options.env, options.tenantId), Date.now() - startedAt, "tool:render_image", outcome);
+        } catch {
+          // Optional in minimal unit harnesses without TENANT_DO
+        }
+      };
+      let image: Awaited<ReturnType<typeof renderSvg>>;
       try {
-        void recordSvgRenderUsage(
-          getTenantStub(options.env, options.tenantId),
-          Date.now() - startedAt,
-          "tool:render_image",
-        );
-      } catch {
-        // Optional in minimal unit harnesses without TENANT_DO
+        image = await renderSvg(options.env, args.svg, files);
+      } catch (error) {
+        recordUsage({ ok: false, code: error instanceof ApiError ? error.code : "internal_error" });
+        throw error;
       }
+      recordUsage();
 
       const out = await cfs.write(lineage, {
         ref: branch,

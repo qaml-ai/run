@@ -101,4 +101,30 @@ test("recordSvgRenderUsage logs image:resvg with skipLedger=true and $0 cost", a
   assert.equal(calls[0]!.vmMs, 43);
   assert.equal(calls[0]!.skipLedger, true);
   assert.equal(calls[0]!.note, "POST /v2/images/render");
+
+  // A failed render is recorded too, on its own model key, with the error code in the note.
+  await recordSvgRenderUsage(
+    { async settleUsage(input) { calls.push(input); } },
+    12,
+    "tool:render_image",
+    { ok: false, code: "invalid_svg" },
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.model, "image:resvg:failed");
+  assert.equal(calls[1]!.note, "tool:render_image failed: invalid_svg");
+  assert.equal(calls[1]!.costUsd, 0);
+  assert.equal(calls[1]!.skipLedger, true);
+
+  // A TenantDO failure is logged as usage_metering_failed, never thrown ($0 metering never fails a render).
+  const logged: string[] = [];
+  const originalError = console.error;
+  console.error = (message: string) => { logged.push(message); };
+  try {
+    await recordSvgRenderUsage({ async settleUsage() { throw new Error("tenant unavailable"); } }, 5);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(logged.length, 1);
+  assert.match(logged[0]!, /usage_metering_failed/);
+  assert.match(logged[0]!, /tenant unavailable/);
 });
