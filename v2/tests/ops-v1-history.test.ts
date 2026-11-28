@@ -244,6 +244,69 @@ test("historical accounts populate growth, usage and revenue without live agent 
   assert.equal(health.checks.find((check) => check.key === "balance_health")?.value, "0");
 });
 
+test("model response metrics exclude auxiliary usage while preserving live and historical costs", async (t) => {
+  t.mock.method(Date, "now", () => NOW);
+  const metered = (daysAgo: number, responses: number, model: string, costUsd: number) =>
+    ({ ...usage(daysAgo, responses, model), costUsd });
+  const live = tenant("live-model-usage", 3);
+  live.snapshot.usageDaily = [
+    metered(1, 3, "openai/gpt-model", 1),
+    metered(1, 4, "compaction:openai/gpt-model", 2),
+    metered(2, 5, "image:resvg", 0),
+    metered(2, 6, "speech:openai/tts", 3),
+    metered(3, 7, "openai/gpt-realtime", 4),
+    metered(31, 8, "web:search", 5),
+    // The v1 classifier treated decision rows as model responses.
+    metered(1, 1, "decision:openai/gpt-model", 20),
+  ];
+  const auxiliaryOnly = tenant("auxiliary-only", 3);
+  auxiliaryOnly.snapshot.usageDaily = [metered(3, 9, "web:search", 6)];
+  const historical = tenant("historical-model-usage", 50);
+  historical.snapshot.usageDaily = [
+    metered(7, 2, "anthropic/claude-model", 7),
+    metered(7, 10, "compaction:anthropic/claude-model", 8),
+    metered(8, 11, "transcription:openai/whisper", 9),
+    metered(9, 12, "elevenlabs/voice", 10),
+    metered(40, 4, "anthropic/claude-model", 11),
+    metered(40, 13, "image:generator", 12),
+    metered(7, 14, "exa/web_search", 13),
+    metered(7, 15, "brave/web_search", 14),
+    metered(7, 16, "xai/x_search", 15),
+    metered(7, 17, "firecrawl/web_fetch", 16),
+    metered(7, 18, "runtime/tool_search", 17),
+    metered(7, 19, "computer:standard", 18),
+    metered(7, 20, "another-provider/web_search", 19),
+  ];
+  const { bucket } = bucketFor(archive([historical]));
+  const { env } = environment([live, auxiliaryOnly], bucket);
+  const { tenants } = await ops.collectTenants(env, 98, opts);
+  const report = ops.buildUsage(tenants, [], "30", NOW);
+
+  assert.deepEqual(report.tiles.responses, { current: 6, previous: 4 });
+  assert.deepEqual(report.tiles.self_serve_responses, { current: 6, previous: 4 });
+  assert.deepEqual(report.tiles.active_accounts, { current: 2, previous: 1 });
+  assert.equal(report.daily.reduce((sum, row) => sum + row.self_serve, 0), 6);
+  assert.equal(report.daily.find((row) => row.date === day(2))?.self_serve, 0);
+  assert.equal(report.daily.find((row) => row.date === day(7))?.self_serve, 2);
+  const account = report.accounts.find((row) => row.tenant === live.reg.tenantId)!;
+  assert.equal(account.responses, 4);
+  assert.equal(account.active_days, 1);
+  assert.deepEqual(account.models, ["openai/gpt-model", "decision:openai/gpt-model"]);
+  assert.equal(account.cost, 30);
+  assert.equal(report.accounts.find((row) => row.tenant === auxiliaryOnly.reg.tenantId)?.responses, 0);
+  assert.equal(report.models.reduce((sum, row) => sum + row.responses, 0), 6);
+  assert.equal(report.models.reduce((sum, row) => sum + row.cost, 0), 182);
+
+  const detail = await ops.buildAccountDetail(env, historical.reg.tenantId, "30", NOW);
+  assert.ok(detail);
+  assert.equal(detail.usage.responses, 2);
+  assert.equal(detail.usage.active_days, 1);
+  assert.equal(detail.usage.cost, 146);
+  assert.equal(detail.daily.reduce((sum, row) => sum + row.responses, 0), 2);
+  assert.equal(detail.usage.models.reduce((sum, row) => sum + row.responses, 0), 2);
+  assert.equal(detail.usage.models.reduce((sum, row) => sum + row.cost, 0), 146);
+});
+
 test("retired provider keys preserve legacy BYOK usage attribution without live integrations", async (t) => {
   t.mock.method(Date, "now", () => NOW);
   const old = tenant("old-byok");

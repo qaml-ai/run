@@ -250,6 +250,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     const tenantStub = getTenantStub(this.env, tenant);
     await tenantStub
       .settleUsage({
+        responseCount: 0,
         refId: charge.key,
         model: `${call.provider}/${call.model}`,
         inputTokens,

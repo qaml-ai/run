@@ -1023,12 +1023,18 @@ export class TenantDO extends DurableObject<Env> {
     actor?: string;
     byok?: boolean;
     skipLedger?: boolean;
+    /** Individual model responses; auxiliary metering passes zero. Omitted by legacy callers. */
+    responseCount?: number;
   }): Promise<{ settled: true }> {
     const profile = this.readProfileOrNull();
     if (!profile) return { settled: true };
     const now = Date.now();
     const day = new Date(now).toISOString().slice(0, 10);
     const isByok = input.byok === true;
+    const responseCount = input.responseCount ?? 1;
+    if (!Number.isSafeInteger(responseCount) || responseCount < 0) {
+      throw new ApiError(400, "invalid_response_count", "responseCount must be a non-negative integer");
+    }
 
     // Free/zero-cost metered events (e.g. image:resvg renders) record usage_daily without polluting
     // credit_ledger / /v2/billing's last-50 money ledger with $0 entries.
@@ -1036,9 +1042,9 @@ export class TenantDO extends DurableObject<Env> {
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
           `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, cost_usd)
-           VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, 0)
+           VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7, 0)
            ON CONFLICT(day, model) DO UPDATE SET
-             runs_count = usage_daily.runs_count + 1,
+             runs_count = usage_daily.runs_count + excluded.runs_count,
              own_key_runs = usage_daily.own_key_runs + excluded.own_key_runs,
              input_tokens = usage_daily.input_tokens + excluded.input_tokens,
              output_tokens = usage_daily.output_tokens + excluded.output_tokens,
@@ -1046,11 +1052,12 @@ export class TenantDO extends DurableObject<Env> {
              vm_ms = usage_daily.vm_ms + excluded.vm_ms`,
           day,
           input.model,
-          isByok ? 1 : 0,
+          isByok ? responseCount : 0,
           input.inputTokens,
           input.outputTokens,
           input.cacheReadTokens ?? 0,
           input.vmMs,
+          responseCount,
         );
       });
       return { settled: true };
@@ -1079,9 +1086,9 @@ export class TenantDO extends DurableObject<Env> {
         );
         this.ctx.storage.sql.exec(
           `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, cost_usd)
-           VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8)
+           VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?8)
            ON CONFLICT(day, model) DO UPDATE SET
-             runs_count = usage_daily.runs_count + 1,
+             runs_count = usage_daily.runs_count + excluded.runs_count,
              own_key_runs = usage_daily.own_key_runs + excluded.own_key_runs,
              input_tokens = usage_daily.input_tokens + excluded.input_tokens,
              output_tokens = usage_daily.output_tokens + excluded.output_tokens,
@@ -1090,12 +1097,13 @@ export class TenantDO extends DurableObject<Env> {
              cost_usd = usage_daily.cost_usd + excluded.cost_usd`,
           day,
           input.model,
-          isByok ? 1 : 0,
+          isByok ? responseCount : 0,
           input.inputTokens,
           input.outputTokens,
           input.cacheReadTokens ?? 0,
           input.vmMs,
           charge,
+          responseCount,
         );
         if (input.agentId && input.actor && input.actor.trim()) {
           this.ctx.storage.sql.exec(

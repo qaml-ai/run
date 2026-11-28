@@ -49,3 +49,22 @@ when the two existing integration tests used Wrangler's default local
 listeners. The ops API test passed alone. Giving each test an OS-assigned HTTP
 port and disabling its unused inspector let all 16 tests finish in seven
 seconds. Both integration fixtures use those isolated listeners.
+
+## Limitation V2-OPS-3
+
+The usage dashboard labels `usageDaily.runsCount` as model responses. The v1
+archive copies the number of individual model responses. The v2 agent engine
+settles a run's combined usage once, and TenantDO increments that count once,
+even when the run made several model requests. The dashboard also includes
+separately metered images, voice and compactions in that count.
+
+The fix passes an explicit response count with usage settlement and leaves the
+charge and its idempotency key unchanged. Pi counts committed assistant
+responses within the current run's transcript boundary, excluding interrupted
+attempts. Stateless runs count their completed model responses. Auxiliary
+settlements pass zero. The dashboard excludes historical auxiliary model rows.
+
+Already settled v2 rows retain their old counts. This change does not rewrite
+production usage or infer historical response counts from terminal run events.
+An old active run without a provable transcript boundary retains the legacy
+one-per-settlement fallback; counting its whole conversation would overcount.

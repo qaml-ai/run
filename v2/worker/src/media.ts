@@ -333,6 +333,7 @@ export async function handleTranscriptionRequest(
 
     await tenantStub
       .settleUsage({
+        responseCount: 0,
         refId: `tr:${mediaId}`,
         model,
         inputTokens: 0,
@@ -583,6 +584,7 @@ export async function handleImageGenerateRequest(
   if (costUsd > 0) {
     await tenantStub
       .settleUsage({
+        responseCount: 0,
         refId: `img:${imageId}`,
         model,
         inputTokens: 0,

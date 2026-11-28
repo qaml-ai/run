@@ -97,6 +97,7 @@ test("recordSvgRenderUsage logs image:resvg with skipLedger=true and $0 cost", a
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.model, "image:resvg");
   assert.equal(calls[0]!.costUsd, 0);
+  assert.equal(calls[0]!.responseCount, 0);
   assert.equal(calls[0]!.vmMs, 43);
   assert.equal(calls[0]!.skipLedger, true);
   assert.equal(calls[0]!.note, "POST /v2/images/render");

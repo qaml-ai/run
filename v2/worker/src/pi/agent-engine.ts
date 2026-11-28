@@ -1271,6 +1271,7 @@ export class PiAgentEngine {
       await getTenantStub(this.host.env, cfg.tenantId)
         .settleUsage({
           refId: `compaction:${cfg.id}:${ev.taskId}`,
+          responseCount: 0,
           model: cfg.model,
           inputTokens: ev.inputTokens,
           outputTokens: ev.outputTokens,
@@ -1933,6 +1934,25 @@ export class PiAgentEngine {
     }
   }
 
+  private countRunModelResponses(tracker: ActiveRunTracker): number | undefined {
+    // V2-OPS-3: settlement is once per run; the chart counts each provider response.
+    // The committed transcript survives retries and isolate restarts. A missing legacy
+    // boundary cannot safely be replaced by the whole conversation's response count.
+    if (tracker.baselineEntryId === null || tracker.lastEntryId === null) return undefined;
+    const until = Math.min(tracker.lastEntryId, (tracker.nextRunEntryId ?? Number.MAX_SAFE_INTEGER) - 1);
+    const row = this.host.ctx.storage.sql.exec<{ responses: number }>(
+      `SELECT COUNT(*) AS responses FROM pi_entries
+       WHERE conversation_id = ?1 AND id > ?2 AND id <= ?3
+         AND json_extract(record, '$.kind') = 'pi.assistant'
+         AND (
+           COALESCE(json_extract(record, '$.model[0].stopReason'), 'stop') NOT IN ('aborted', 'error')
+           OR COALESCE(json_extract(record, '$.model[0].usage.totalTokens'), 0) > 0
+         )`,
+      ROOT_CONVERSATION_ID, tracker.baselineEntryId, until,
+    ).one();
+    return Number(row.responses);
+  }
+
   private trackSubmissionSettlement(
     tracker: ActiveRunTracker,
     attachWatch = false,
@@ -2012,7 +2032,9 @@ export class PiAgentEngine {
         tracker.settled = true;
 
         // Settle usage with TenantDO
+        const responseCount = this.countRunModelResponses(tracker);
         if (
+          (responseCount ?? 0) > 0 ||
           tracker.usage.inputTokens > 0 ||
           tracker.usage.outputTokens > 0 ||
           tracker.usage.vmMs > 0 ||
@@ -2050,6 +2072,7 @@ export class PiAgentEngine {
           await tenantStub
             .settleUsage({
               refId,
+              responseCount,
               model: cfg.model,
               inputTokens: tracker.usage.inputTokens,
               outputTokens: tracker.usage.outputTokens,
@@ -3557,6 +3580,7 @@ export class PiAgentEngine {
       await tenantStub
         .settleUsage({
           refId: `dream:${cfg.id}:${writeOut.commit}`,
+          responseCount: 0,
           model: cfg.model,
           inputTokens: completion.inputTokens,
           outputTokens: completion.outputTokens,

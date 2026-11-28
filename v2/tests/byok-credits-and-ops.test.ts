@@ -387,7 +387,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   assert.equal(googleBilling1.infraCreditUsd, 4.995, "BYOK VM infra cost must draw from infraCreditUsd");
   const byokUsageRow = googleBilling1.usage.find((u) => u.model === "anthropic/claude-sonnet-4");
   assert.ok(byokUsageRow, "BYOK run must still be recorded in usage_daily");
-  assert.equal(byokUsageRow.runsCount, 1);
+  assert.equal(byokUsageRow.runsCount, anthropicCalls, "each of the two BYOK model responses must be counted");
   assert.equal(byokUsageRow.costUsd, 0, "BYOK platform ledger costUsd must be $0 when infra credit covers VM");
 
   // 4. Verify Ops Growth + Health accurately count BYOK activation and own_key_responses
@@ -397,7 +397,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   assert.equal(growth.funnel.ran_model, 1);
 
   const health = (await (await adminReq("/v2/admin/ops/health?days=30")).json()) as AdminHealth;
-  assert.equal(health.spend.own_key_responses, 1, "BYOK run must populate own_key_responses");
+  assert.equal(health.spend.own_key_responses, anthropicCalls, "BYOK responses must populate own_key_responses");
   assert.equal(health.spend.platform_responses, 0);
 
   // 5. Verify Revenue tab excludes operator & operator_made tenants AND treats starter_grant: backfill as grant

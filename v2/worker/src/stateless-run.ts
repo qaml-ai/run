@@ -129,6 +129,7 @@ export async function executeStatelessRun(
     },
   ];
   const usage = emptyUsage();
+  let responseCount = 0;
   const toolCallsSummary: ToolCallSummary[] = [];
   let finalText = "";
   let structuredOutput: unknown = null;
@@ -159,6 +160,7 @@ export async function executeStatelessRun(
           args: chunk.args,
         });
       } else if (chunk.type === "done") {
+        responseCount += 1;
         const cacheRead = chunk.cacheReadTokens ?? 0;
         addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead);
         if (cacheRead) onCacheRead?.(cacheRead);
@@ -245,10 +247,11 @@ export async function executeStatelessRun(
     }
   }
 
-  if (usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
+  if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
     const settlement = getTenantStub(env, tenantId)
       .settleUsage({
         refId: `srun:${runId}`,
+        responseCount,
         model,
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,

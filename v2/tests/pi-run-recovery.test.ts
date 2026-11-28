@@ -220,6 +220,15 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       const rest = await agent.history({ after: first.at(-1)!.seq, limit: 500 });
       return [...first, ...rest].filter((entry) => entry.seq! <= oldHistory.tail);
     };
+    const responseCount = async () => {
+      const billing = await camel.billing.get();
+      return billing.usage.reduce((sum, row) => sum + (row.runsCount ?? 0), 0);
+    };
+    const beforeResponses = await responseCount();
+    const assertResponses = async () => {
+      await eventually(async () => await responseCount() === beforeResponses + (name === "legacy" ? 1 : 2),
+        "a two-response tool run must count both responses once after recovery");
+    };
     const start = async () => {
       const queued = await agent.submit(turn);
       await eventually(() => answer.attempts === 1, "provider did not receive the committed tool response");
@@ -236,6 +245,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       assert.equal(record.text, REPLY_PREFIX + turn);
       assertNoOldTurn(record);
       assert.deepEqual(toolExecutions.filter((execution) => execution === turn), [turn]);
+      await assertResponses();
       return record;
     };
     const wake = async () => {
@@ -244,7 +254,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
       await eventually(async () => (await state()).wakeups > priorWakeups, "AgentDO alarm did not wake");
     };
     return {
-      agent, start, state, control, oldHistory, previousMessages, waitForCompleted, wake,
+      agent, start, state, control, oldHistory, previousMessages, waitForCompleted, wake, assertResponses,
       wsUrl: buildAgentWsUrl(baseUrl, agent.id, apiKey),
       toolCallId: `call_new_${turn}`,
       finalText: REPLY_PREFIX + turn,
@@ -287,6 +297,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     await fixture.wake();
     assertOneTerminal(await fixture.agent.events({ runId }), runId);
     assert.deepEqual(await fixture.agent.getRun(runId), record);
+    await fixture.assertResponses();
   });
 
   await t.test("headless recovery and a reset between sync and the terminal write", async () => {
@@ -321,6 +332,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     await fixture.wake();
     assertOneTerminal(await fixture.agent.events({ runId }), runId);
     assert.deepEqual(await fixture.agent.getRun(runId), record);
+    await fixture.assertResponses();
   });
 
   await t.test("legacy running row without a provable boundary preserves history and settles from its receipt", async () => {
@@ -357,6 +369,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     await fixture.wake();
     assertOneTerminal(await fixture.agent.events({ runId }), runId);
     assert.deepEqual(await fixture.agent.getRun(runId), record);
+    await fixture.assertResponses();
     assert.equal(missingBoundaryWarnings(fixture.agent.id, runId).length, 1);
   });
 

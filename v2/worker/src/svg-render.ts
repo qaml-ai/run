@@ -329,12 +329,13 @@ export async function renderSvg(env: Env, svg: unknown, files?: Record<string, {
 }
 
 export async function recordSvgRenderUsage(
-  tenantStub: { settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean }): Promise<unknown> },
+  tenantStub: { settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown> },
   durationMs: number,
   note = "POST /v2/images/render",
 ): Promise<void> {
   await tenantStub
     .settleUsage({
+      responseCount: 0,
       refId: `svg:${randomId("rnd", 8)}`,
       model: "image:resvg",
       inputTokens: 0,

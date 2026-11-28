@@ -127,6 +127,8 @@ function classifyUsageKind(model: string): AdminUsageKind {
   const lower = model.toLowerCase();
   if (lower.startsWith("compaction:")) return "compaction";
   if (lower.startsWith("image:")) return "images";
+  if (lower.startsWith("computer:")) return "compute";
+  if (lower === "runtime/tool_search") return "tool_search";
   if (
     lower.startsWith("voice:") ||
     lower.startsWith("transcription:") ||
@@ -136,7 +138,12 @@ function classifyUsageKind(model: string): AdminUsageKind {
   ) {
     return "voice";
   }
-  if (lower.startsWith("web:")) return "web";
+  if (
+    lower.startsWith("web:") ||
+    lower.endsWith("/web_search") ||
+    lower === "xai/x_search" ||
+    lower === "firecrawl/web_fetch"
+  ) return "web";
   return "models";
 }
 
@@ -861,22 +868,26 @@ export function buildUsage(
 
     for (const u of t.snapshot.usageDaily) {
       if (u.runsCount <= 0 && u.costUsd <= 0) continue;
+      // V2-OPS-3: legacy auxiliary rows count metered events, not model answers.
+      const modelResponses = classifyUsageKind(u.model) === "models" ? u.runsCount : 0;
       if (lastActive === null || u.day > lastActive) lastActive = u.day;
 
       if (u.day >= startStr && u.day <= endStr) {
-        tResponsesCur += u.runsCount;
+        tResponsesCur += modelResponses;
         tCostCur += u.costUsd;
-        if (u.runsCount > 0) tActiveDays.add(u.day);
-        tModelCounts.set(u.model, (tModelCounts.get(u.model) ?? 0) + u.runsCount);
+        if (modelResponses > 0) {
+          tActiveDays.add(u.day);
+          tModelCounts.set(u.model, (tModelCounts.get(u.model) ?? 0) + modelResponses);
+        }
 
-        responsesCur += u.runsCount;
-        if (isCounted) selfServeResponsesCur += u.runsCount;
+        responsesCur += modelResponses;
+        if (isCounted) selfServeResponsesCur += modelResponses;
 
         const dayBucket = dailyMap.get(u.day);
         if (dayBucket) {
-          if (isCounted) dayBucket.self_serve += u.runsCount;
-          else if (t.kind === "operator") dayBucket.operator += u.runsCount;
-          else dayBucket.other += u.runsCount;
+          if (isCounted) dayBucket.self_serve += modelResponses;
+          else if (t.kind === "operator") dayBucket.operator += modelResponses;
+          else dayBucket.other += modelResponses;
         }
 
         let mEntry = modelStats.get(u.model);
@@ -884,17 +895,17 @@ export function buildUsage(
           mEntry = { responses: 0, cost: 0, accounts: new Set(), ssResponses: 0, ssAccounts: new Set() };
           modelStats.set(u.model, mEntry);
         }
-        mEntry.responses += u.runsCount;
+        mEntry.responses += modelResponses;
         mEntry.cost += u.costUsd;
         mEntry.accounts.add(t.reg.tenantId);
         if (isCounted) {
-          mEntry.ssResponses += u.runsCount;
+          mEntry.ssResponses += modelResponses;
           mEntry.ssAccounts.add(t.reg.tenantId);
         }
       } else if (u.day >= prevStartStr && u.day < startStr) {
-        tResponsesPrev += u.runsCount;
-        responsesPrev += u.runsCount;
-        if (isCounted) selfServeResponsesPrev += u.runsCount;
+        tResponsesPrev += modelResponses;
+        responsesPrev += modelResponses;
+        if (isCounted) selfServeResponsesPrev += modelResponses;
       }
     }
 
@@ -1635,14 +1646,15 @@ export async function buildAccountDetail(
 
   for (const u of snapshot.usageDaily) {
     if (u.day < startStr || u.day > endStr) continue;
-    responses += u.runsCount;
+    const modelResponses = classifyUsageKind(u.model) === "models" ? u.runsCount : 0;
+    responses += modelResponses;
     cost += u.costUsd;
-    if (u.runsCount > 0) {
+    if (modelResponses > 0) {
       activeDaySet.add(u.day);
-      dailyResponses.set(u.day, (dailyResponses.get(u.day) ?? 0) + u.runsCount);
+      dailyResponses.set(u.day, (dailyResponses.get(u.day) ?? 0) + modelResponses);
     }
     const prev = modelMap.get(u.model) ?? { responses: 0, cost: 0 };
-    prev.responses += u.runsCount;
+    prev.responses += modelResponses;
     prev.cost += u.costUsd;
     modelMap.set(u.model, prev);
   }

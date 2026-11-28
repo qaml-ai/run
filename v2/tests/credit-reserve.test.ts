@@ -87,7 +87,24 @@ test("platform reserves preserve metered usage, deduplicate charges and rolls ba
   assert.equal(otherAfter.billing.recent.length, otherBefore.billing.recent.length, "free $0 render must not pollute /v2/billing recent ledger");
   const svgRow = otherAfter.billing.usage.find(u => u.model === "image:resvg");
   assert.ok(svgRow, "image:resvg usage row must be recorded in usage_daily");
-  assert.equal(svgRow.runsCount, 2);
+  assert.equal(svgRow.runsCount, 0, "auxiliary renders must not count as model responses");
   assert.equal(svgRow.vmMs, 110);
   assert.equal(svgRow.costUsd, 0);
+
+  const settle = (responseCount: number, ref: string, byok = false) => worker.fetch(
+    "https://credit-reserve.test/settle/other",
+    { method: "POST", body: JSON.stringify({ amount: 1, ref, responseCount, byok }) },
+  );
+  assert.equal((await settle(3, "run:three-responses", true)).status, 200);
+  assert.equal((await settle(3, "run:three-responses", true)).status, 200);
+  const counted = await send<BillingState>("read", "other");
+  assert.equal(counted.billing.usage.find(row => row.model === "fixture/model")?.runsCount, 4,
+    "one old-style call plus three individual responses, without counting the replay twice");
+  assert.equal(counted.ledger.length, otherAfter.ledger.length + 1, "count does not split the charge");
+  const ops = await send<{ usageDaily: Array<{ model: string; ownKeyRuns: number }> }>("ops", "other");
+  assert.equal(ops.usageDaily.find(row => row.model === "fixture/model")?.ownKeyRuns, 3);
+  for (const count of [-1, 0.5]) {
+    assert.equal((await settle(count, `invalid:${count}`)).status, 400);
+  }
+  assert.deepEqual(await send<BillingState>("read", "other"), counted, "invalid counts have no billing effect");
 });
