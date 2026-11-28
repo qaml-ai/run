@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { detectExtraScripts, normalizeMissingGlyphs, splitFontRuns } from "../svg-renderer/fonts/coverage.ts";
 import { prepareSvg } from "../svg-renderer/source.ts";
+import { splitBreakOpportunities } from "../svg-renderer/textbox.ts";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWP4z8Dwn4EBAAj+Af/KOtJRAAAAAElFTkSuQmCC";
 
@@ -62,6 +63,16 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.deepEqual(detectExtraScripts("שלום สวัสดี"), { bundled: ["hebrew", "thai"], onDemand: [] });
   assert.deepEqual(detectExtraScripts("李小龙"), { bundled: [], onDemand: ["cjk-sc"] });
   assert.deepEqual(detectExtraScripts("&#x674E;&#x5C0F;&#x9F99;"), { bundled: [], onDemand: ["cjk-sc"] });
+  assert.deepEqual(detectExtraScripts("&#x0000645;"), { bundled: ["arabic"], onDemand: [] }, "hex reference with leading zeros");
+  assert.deepEqual(detectExtraScripts("&#01605;"), { bundled: ["arabic"], onDemand: [] }, "decimal reference with leading zeros");
+  assert.deepEqual(detectExtraScripts("&#x0;&#00;"), { bundled: [], onDemand: [] });
+
+  // Break opportunities inside tokens without spaces: between CJK characters (with kinsoku), at Thai word boundaries.
+  assert.deepEqual(splitBreakOpportunities("東京タワーに行きました。"), ["東", "京", "タ", "ワー", "に", "行", "き", "ま", "し", "た。"]);
+  assert.deepEqual(splitBreakOpportunities("「東京」、大阪"), ["「東", "京」、", "大", "阪"]);
+  assert.deepEqual(splitBreakOpportunities("สวัสดีครับผมชื่อสมชาย"), ["สวัสดี", "ครับ", "ผม", "ชื่อ", "สมชาย"]);
+  assert.deepEqual(splitBreakOpportunities("Conceição"), ["Conceição"]);
+  assert.deepEqual(splitBreakOpportunities("김철수님,"), ["김", "철", "수", "님,"]);
   assert.deepEqual(detectExtraScripts("김철수"), { bundled: [], onDemand: ["cjk-kr"] });
 
   // Flags, emoji ZWJ sequences, skin tones, keycaps, tag sequences, and decomposed combining accents.
@@ -130,11 +141,11 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   assert.match(prepared.svg, /fill="#123456"/);
   assert.match(
     prepared.svg,
-    /style="mix-blend-mode:multiply;font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;fill:#123456"/,
+    /style="mix-blend-mode:multiply;font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;baseline-shift:0;fill:#123456"/,
   );
   assert.match(
     prepared.svg,
-    /<tspan x="[^"]+" y="[^"]+" style="font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb">Hello<\/tspan>/,
+    /<tspan x="[^"]+" y="[^"]+" style="font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;baseline-shift:0">Hello<\/tspan>/,
   );
 
   // CSS/inherited font-size is used as starting size when <textbox> omits explicit font-size,
@@ -185,6 +196,38 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
     mockMeasure,
   );
   assert.equal([...singleRun.svg.matchAll(/<tspan /g)].length, 1);
+
+  // Text without spaces wraps: a Chinese sentence breaks between characters and a Thai one at word boundaries, so
+  // neither shrinks onto a single line.
+  const cjkWrap = prepareSvg(
+    '<svg width="400" height="200"><textbox x="10" y="10" width="120" height="180" font-size="20">北京市朝阳区建国路八十八号欢迎来到我们的服务器</textbox></svg>',
+    undefined,
+    mockMeasure,
+    new Set(["cjk-sc"]),
+  );
+  const cjkLines = [...cjkWrap.svg.matchAll(/<tspan [^>]+>([^<]+)<\/tspan>/g)].map(m => m[1]!);
+  assert.ok(cjkLines.length >= 3, `expected the CJK sentence to wrap onto several lines, got ${JSON.stringify(cjkLines)}`);
+  assert.equal(cjkLines.join(""), "北京市朝阳区建国路八十八号欢迎来到我们的服务器");
+  assert.match(cjkWrap.svg, /font-size="20"/, "wrapping keeps the full font size instead of shrinking to one line");
+  const thaiWrap = prepareSvg(
+    '<svg width="400" height="200"><textbox x="10" y="10" width="150" height="180" font-size="20">สวัสดีครับยินดีต้อนรับสู่เซิร์ฟเวอร์ของเรา</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const thaiLines = [...thaiWrap.svg.matchAll(/<tspan [^>]+>([^<]+)<\/tspan>/g)].map(m => m[1]!);
+  assert.ok(thaiLines.length >= 2, `expected the Thai sentence to wrap, got ${JSON.stringify(thaiLines)}`);
+  assert.equal(thaiLines.join(""), "สวัสดีครับยินดีต้อนรับสู่เซิร์ฟเวอร์ของเรา");
+  const thaiWords = splitBreakOpportunities("สวัสดีครับยินดีต้อนรับสู่เซิร์ฟเวอร์ของเรา");
+  for (const line of thaiLines) assert.ok(thaiWords.some(word => line.startsWith(word)), `line "${line}" starts at a word boundary`);
+
+  // An own style="baseline-shift:…" is dropped and the locked declaration wins.
+  const shifted = prepareSvg(
+    '<svg width="400" height="80"><textbox x="10" y="10" width="300" height="60" font-size="20" style="baseline-shift:10px;opacity:0.5">Shift</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  assert.doesNotMatch(shifted.svg, /baseline-shift:10px/);
+  assert.match(shifted.svg, /opacity:0\.5;[^"]*baseline-shift:0/);
 
   // Measurement-budget error identifies the offending textbox by index, id, and coordinates.
   let calls = 0;
@@ -573,6 +616,43 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
     );
     assert.equal(await countTofuBoxes(wrapped), 0);
     await assertAllInkInsideBoxes(wrapped, [[20, 20, 380, 160]]);
+  });
+
+  await t.test("CJK and Thai sentences wrap instead of shrinking, baseline-shift CSS stays in the box, and zero-padded character references load their font", async () => {
+    const inkHeight = async (pngBuf: Buffer) => {
+      const { data, info } = await sharp(pngBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      let top = Infinity, bottom = -Infinity;
+      for (let y = 0; y < info.height; y++) for (let x = 0; x < info.width; x++) {
+        if (data[(y * info.width + x) * 4 + 3]! > 0) { top = Math.min(top, y); bottom = Math.max(bottom, y); }
+      }
+      return bottom - top + 1;
+    };
+    const sentences = [
+      ["Chinese", "北京市朝阳区建国路八十八号，欢迎来到我们的服务器。请阅读规则并遵守。"],
+      ["Japanese", "東京タワーに行きました。とても楽しかったです。また行きたいです。"],
+      ["Thai", "สวัสดีครับยินดีต้อนรับสู่เซิร์ฟเวอร์ของเรากรุณาอ่านกฎและปฏิบัติตาม"],
+    ] as const;
+    for (const [label, sentence] of sentences) {
+      const { buffer } = await renderPng(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="200"><textbox x="20" y="20" width="380" height="160" font-size="28">${sentence}</textbox></svg>`,
+      );
+      await assertAllInkInsideBoxes(buffer, [[20, 20, 380, 160]]);
+      assert.ok(await inkHeight(buffer) > 28 * 1.8, `${label}: expected at least two lines of 28px text, not one shrunken line`);
+    }
+
+    const { buffer: shifted } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100">' +
+        "<style>tspan { baseline-shift: 12px; } .v { baseline-shift: sub; }</style>" +
+        '<textbox class="v" x="20" y="20" width="360" height="40" font-size="28" style="baseline-shift:10px">Shifted baseline</textbox>' +
+      "</svg>",
+    );
+    await assertAllInkInsideBoxes(shifted, [[20, 20, 360, 40]]);
+
+    const { buffer: zeroPadded } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="80"><textbox x="20" y="14" width="600" height="52" font-size="32">Welcome, &#x0000645;&#x0000644;&#01603;!</textbox></svg>',
+    );
+    assert.equal(await countTofuBoxes(zeroPadded), 0, "zero-padded Arabic references must load the Arabic font");
+    await assertAllInkInsideBoxes(zeroPadded, [[20, 14, 600, 52]]);
   });
 
   await t.test("NotoSerif-Italic renders visually distinct from NotoSerif-Regular", async () => {

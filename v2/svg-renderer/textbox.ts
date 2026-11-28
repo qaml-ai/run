@@ -17,6 +17,46 @@ const referenceSize = 100;
 const margin = 0.98;
 const metricSample = "Ágjpq|";
 
+// Line-break opportunities inside a token with no spaces: between any two CJK characters (Han, kana, Hangul,
+// bopomofo, CJK punctuation and fullwidth forms), except before closing punctuation / small kana / the prolonged
+// sound mark and after opening brackets (the common kinsoku rules), and at Thai word boundaries from Intl.Segmenter.
+const cjkCharacter = /[\u2e80-\u2fff\u3000-\u303f\u3041-\u30ff\u3105-\u312f\u3131-\u318e\u3190-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff01-\uffef\u{20000}-\u{3ffff}]/u;
+const noBreakBefore = /[\u3001-\u3002\u3005\u3009\u300b\u300d\u300f\u3011\u3015\u3017\u3019\u301b-\u301c\u301f\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u308e\u309d-\u309e\u30a1\u30a3\u30a5\u30a7\u30a9\u30c3\u30e3\u30e5\u30e7\u30ee\u30fc-\u30fe\uff01\uff09\uff0c\uff0e\uff1a-\uff1b\uff1f\uff3d\uff5d\uff60\uff63-\uff64]/u;
+const noBreakAfter = /[\u3008\u300a\u300c\u300e\u3010\u3014\u3016\u3018\u301a\u301d\uff08\uff3b\uff5b\uff5f\uff62]/u;
+const thaiCharacter = /[\u0e00-\u0e7f]/u;
+let thaiSegmenter: Intl.Segmenter | undefined | null;
+
+function splitCjk(token: string): string[] {
+  const units: string[] = [];
+  let current = "";
+  let previous = "";
+  for (const character of token) {
+    if (current && cjkCharacter.test(previous) && cjkCharacter.test(character) &&
+        !noBreakBefore.test(character) && !noBreakAfter.test(previous)) {
+      units.push(current);
+      current = "";
+    }
+    current += character;
+    previous = character;
+  }
+  if (current) units.push(current);
+  return units;
+}
+
+function splitThaiWords(token: string): string[] {
+  if (thaiSegmenter === undefined) {
+    thaiSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("th", { granularity: "word" }) : null;
+  }
+  if (!thaiSegmenter) return [token];
+  return Array.from(thaiSegmenter.segment(token), ({ segment }) => segment);
+}
+
+/** Splits a space-delimited token at the script-internal break opportunities above; Latin tokens come back whole. */
+export function splitBreakOpportunities(token: string): string[] {
+  const pieces = thaiCharacter.test(token) ? splitThaiWords(token) : [token];
+  return cjkCharacter.test(token) ? pieces.flatMap(splitCjk) : pieces;
+}
+
 const PASS_THROUGH_VISUAL_ATTRS = [
   "id",
   "class",
@@ -52,6 +92,7 @@ const LOCKED_STYLE_PROPS = new Set([
   "alignment-baseline",
   "word-spacing",
   "writing-mode",
+  "baseline-shift",
   "fill",
 ]);
 
@@ -236,9 +277,28 @@ export function renderTextbox(
   // Advance width (pen movement, including trailing spaces) of a run, as opposed to its ink bounds: the underline
   // resvg draws for `text-decoration` spans exactly the run's advance, so its bounding box measures it with the same
   // shaping and fonts that draw the text.
+  // Runs recur across the prefixes the wrap bisection measures (only the last run of a prefix grows), so their ink
+  // and advance measurements are cached by run text (and size, when letter-spacing forces exact-size measuring).
+  const runInkCache = new Map<string, Box>();
+  const runAdvanceCache = new Map<string, number>();
+  const runInkOf = (value: string, size: number): Box => {
+    const key = `${size}\0${value}`;
+    let box = runInkCache.get(key);
+    if (!box) {
+      box = safeMeasure(value, measureFontAttrs, size) ?? empty;
+      runInkCache.set(key, box);
+    }
+    return box;
+  };
   const advanceOf = (value: string, size: number): number => {
-    const box = safeMeasure(value, `${measureFontAttrs} text-decoration="underline"`, size);
-    return box ? Math.max(0, box.x + box.width) : 0;
+    const key = `${size}\0${value}`;
+    let advance = runAdvanceCache.get(key);
+    if (advance === undefined) {
+      const box = safeMeasure(value, `${measureFontAttrs} text-decoration="underline"`, size);
+      advance = box ? Math.max(0, box.x + box.width) : 0;
+      runAdvanceCache.set(key, advance);
+    }
+    return advance;
   };
 
   // Ink bounds of one line. A line whose characters need more than one font bucket is measured run by run and the
@@ -247,7 +307,7 @@ export function renderTextbox(
   const measureLine = (value: string, size: number): LineBox => {
     const runs = splitFontRuns(value);
     if (runs.length <= 1) return safeMeasure(value, measureFontAttrs, size) ?? empty;
-    const inks = runs.map(run => safeMeasure(run, measureFontAttrs, size) ?? empty);
+    const inks = runs.map(run => runInkOf(run, size));
     const offsets: number[] = [];
     let pen = 0;
     for (let index = 0; index < runs.length; index++) {
@@ -295,22 +355,27 @@ export function renderTextbox(
   const paragraphs = text.replace(/\r\n?/g, "\n").split("\n");
   const hasExplicitBreaks = paragraphs.length > 1;
   const tokenize = (segment: string) =>
-    segment.length === 0 ? [] : (segment.match(/[^\s\-/,]*[\s\-/,]+|[^\s\-/,]+$/gu) ?? [segment]);
+    segment.length === 0 ? [] : (segment.match(/[^\s\-/,]*[\s\-/,]+|[^\s\-/,]+$/gu) ?? [segment]).flatMap(splitBreakOpportunities);
   const paragraphTokens = paragraphs.map(tokenize);
 
+  // Greedy wrap: each line takes the most units that fit. The count is found by bisection over the prefix length
+  // (width grows with every unit, so "fits" is monotone), which measures O(log n) prefixes per line instead of one per
+  // unit; that keeps CJK and Thai text, where every character is a break opportunity, inside the measurement budget.
   function wrap(size: number, units: string[]) {
     const lines: string[] = [];
-    let line = "";
-    for (const unit of units) {
-      if (fits(line + unit, size)) {
-        line += unit;
-        continue;
+    let start = 0;
+    while (start < units.length) {
+      if (!fits(units[start]!, size)) return;
+      let low = 1;
+      let high = units.length - start;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (fits(units.slice(start, start + middle).join(""), size)) low = middle;
+        else high = middle - 1;
       }
-      if (!line || !fits(unit, size)) return;
-      lines.push(line);
-      line = unit;
+      lines.push(units.slice(start, start + low).join(""));
+      start += low;
     }
-    lines.push(line);
     return lines;
   }
 
@@ -425,6 +490,7 @@ export function renderTextbox(
     "alignment-baseline:auto",
     "word-spacing:0",
     "writing-mode:horizontal-tb",
+    "baseline-shift:0",
   ];
   const tspanLockedStyle = lockedLayoutDecls.join(";");
   const mergedStyle = [

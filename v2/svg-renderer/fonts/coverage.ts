@@ -188,9 +188,9 @@ export function detectExtraScripts(input: string): {
     classifyPoint(point, bundled, onDemand);
   }
 
-  // Also check XML numeric character references (e.g. &#x674E; or &#26446;).
+  // Also check XML numeric character references (e.g. &#x674E;, &#26446;, or with leading zeros &#x0000645;).
   if (input.includes("&#")) {
-    for (const match of input.matchAll(/&#(?:x([0-9a-fA-F]{1,6})|(\d{1,7}));/g)) {
+    for (const match of input.matchAll(/&#(?:x0*([0-9a-fA-F]{1,6})|0*(\d{1,7}));/g)) {
       const point = match[1] ? Number.parseInt(match[1], 16) : Number.parseInt(match[2]!, 10);
       if (Number.isInteger(point) && point >= 0x591 && point <= 0x10ffff) {
         classifyPoint(point, bundled, onDemand);
