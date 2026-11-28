@@ -74,12 +74,11 @@ generation that this plan replaced; most of its open rows describe code that no 
   every deployed config on `CAMELFS_BACKEND=cloudflare`; the AWS stack (136 resources) destroyed and
   `infra/camelfs/` deleted. The ops health probe reads the R2 and DO bindings.
 - Constraint: `/workspace` writes in one container session must fit the guest's memory and scratch.
-- Still in the tree, unused by any deployed config: `v2/camelfsd`'s `--backend=aws` store and Firecracker VM driver;
-  the previous generation's top-level `camelfsd/`, `jobhost/`, `tests/camelfs-*`, `tests/jobhost*` and
-  `infra/job-hosts/`, which CI still builds and tests.
+- Still in the tree, unused by any deployed config: `v2/camelfsd`'s `--backend=aws` store and Firecracker VM driver.
+  The previous generation's top-level `camelfsd/`, `jobhost/`, `infra/` and their tests were removed 2026-11-28.
 - Next: measure the Cloudflare path the way the ledger measured the AWS one (first command on a cold container,
   warm command, checkpoint of a small edit, a 2 GB workspace), and write the numbers down; then decide what to do
-  with the unused drivers and the previous-generation code.
+  with the unused drivers.
 
 ### 4. Voice (done on v2; later items open)
 
@@ -112,10 +111,9 @@ agent state are SQLite in their Durable Objects. Nothing left to do.
 ### 7. Harness health (reset)
 
 - The sprite pool and its scripts went with the Node code on 2026-11-21. CI is GitHub Actions only: `checks`,
-  `v2-build`, `v2-tests` (4 shards, 2026-11-24), `camelfsd`, and the `ci` gate. v2 Workers build with `minify`.
-- Next: the `camelfsd` job tests the previous generation's daemon against DynamoDB Local; decide with track 3
-  whether it stays. `docs/operations/` and `infra/README.md` still describe the Node/ECS runtime; rewrite or
-  remove them.
+  `v2-build`, `v2-tests` (4 shards, 2026-11-24) and the `ci` gate. v2 Workers build with `minify`. The previous
+  generation's `camelfsd` CI job went with its code on 2026-11-28.
+- Next: `docs/operations/` still describes the Node/ECS runtime; rewrite it for v2 or remove it.
 
 ## After v0: what got simpler
 
