@@ -129,7 +129,18 @@ export interface CamelFsVmExecResult {
     commit: string;
     tree: string;
     filesChanged: string[];
+    /**
+     * Set when the command ran but its workspace changes could not be committed. They are still in
+     * the live workspace (the daemon's baseline did not move) and the next command re-collects them.
+     */
+    error?: { code: string; message: string };
   };
+}
+
+/** Idle seconds before the lineage reaper stops a VM nobody has run a command on. */
+export function defaultVmIdleTimeoutS(env: Pick<Env, "CAMELFS_VM_IDLE_TIMEOUT_S">): number {
+  const n = Number(env.CAMELFS_VM_IDLE_TIMEOUT_S);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 60;
 }
 
 export type CamelFsClientEnv = Pick<Env, "CAMELFS_URL" | "CAMELFS_SIGNING_KEY" | "CAMELFS_DEV_TOKEN"> &
@@ -144,6 +155,7 @@ export type CamelFsClientEnv = Pick<Env, "CAMELFS_URL" | "CAMELFS_SIGNING_KEY" |
       | "CAMELFS_INTERNAL_SECRET"
       | "CAMELFS_CONTAINER_URL"
       | "CAMELFS_CONTAINER_INSTANCE"
+      | "CAMELFS_VM_IDLE_TIMEOUT_S"
       | "VAULT_SECRET"
     >
   >;
@@ -513,7 +525,7 @@ export class CamelFsClient {
       return this.lineageStub(req.lineage).bootOrReuseVm({
         vcpus: 2,
         memoryMiB: 2048,
-        idleTimeoutS: 60,
+        idleTimeoutS: defaultVmIdleTimeoutS(this.env),
         leaseS: 600,
         ...req,
       });

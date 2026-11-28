@@ -1167,7 +1167,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           execRes = await cfs.execVm(session.vmId, lineage, execRequest);
         } catch (execErr) {
           const apiErr = extractApiError(execErr);
-          if (!apiErr || apiErr.status >= 500 || apiErr.code === "vm_lost") {
+          if (!apiErr || apiErr.status >= 500) {
             opts.clearVmSession?.(branch, session.vmId);
             return err(
               new ExecutionError(
@@ -1177,7 +1177,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
               ),
             );
           }
-          if (apiErr.status === 410 && apiErr.code === "vm_stopped") {
+          // vm_stopped: the reaper took the VM between commands. vm_lost: the container restarted
+          // and the daemon no longer has the session (the lineage marks the row lost). Neither ran
+          // the command, and a new boot starts from the last committed workspace, so retry once.
+          if (apiErr.status === 410 && (apiErr.code === "vm_stopped" || apiErr.code === "vm_lost")) {
+            opts.clearVmSession?.(branch, session.vmId);
             const booted = await cfs.ensureVm({
               lineage,
               ref: branch,
@@ -1203,6 +1207,18 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         }
         if (execRes.commit?.commit) {
           await opts.onRepoCommit?.(repoId, execRes.commit.commit);
+        }
+
+        if (execRes.commit?.error) {
+          // The command ran, but its file changes are not committed yet. They are still in the live
+          // workspace and the next command re-collects them; the model must know not to trust the
+          // repo view for these files and to stop if it keeps happening.
+          const note =
+            `\ncamelfs: the file changes from this command were NOT committed ` +
+            `(${execRes.commit.error.code}: ${execRes.commit.error.message}). ` +
+            `They are still in the live workspace and will be committed with the next command; ` +
+            `if this repeats, stop and report it.\n`;
+          execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
         }
 
         if (execRes.stdout) {

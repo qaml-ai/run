@@ -47,6 +47,23 @@ No external AWS host, S3 bucket, DynamoDB table, or signing key is needed:
 SQLite + R2 (`CAMELFS_BUCKET`) and workspace shells in `CamelfsContainerDO`
 (`camelfsd/Dockerfile.cf-container` with RO Lazy FUSE + `tmpfs` + kernel `overlayfs`).
 
+Worker to container daemon (`camelfsd/cmd/camelfs-cf-containerd`), per VM: `POST /mount`,
+`/exec`, `/collect_delta`, `/ack_delta`, `/apply_ops`, `/read_file`, `/list_files`,
+`/grep_files`, `GET /stats?vmId=`, `POST /unmount`. After every command the lineage DO
+collects the workspace delta in two phases: `/collect_delta {twoPhase: true, afterPath,
+maxBytes, maxPuts}` is read-only and returns one path-ordered chunk plus a `deltaId`; the DO
+makes each chunk's blobs durable as it arrives (SQLite write-through + outbox for blobs up to
+256 KiB, direct R2 above), commits tree + commit + ref in one transaction (rebasing once if a
+same-holder file write moved the head meanwhile), and only then `POST /ack_delta {deltaIds}`
+moves the daemon's baseline. A commit that fails leaves the files in the live workspace, is
+reported on the exec result (`commit.error`, surfaced to the model on stderr), and is
+re-collected by the next command. The daemon keeps sessions in memory only: a restarted
+container answers `410 vm_lost`, the DO marks the VM `lost`, releases the lease and boots a
+fresh VM from the committed head on the next command (reads fall back to the committed tree).
+A command in flight keeps its VM out of every reaper for `timeoutS + 120 s`; an idle VM is
+reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` (default 60). `GET
+/v2/internal/camelfs/lineages/:lineage/vms` (admin) lists a lineage's VM rows and states.
+
 ## Production v2 route
 
 `worker/wrangler.production.jsonc` deploys `camelrun-v2-prod` to

@@ -226,7 +226,10 @@ type CowFuseServer struct {
 	root         *cowNode
 	dirtyPaths   map[string]struct{}
 	deletedPaths map[string]struct{}
-	knownPaths   map[string]commitSig // baseline paths as of last checkpoint / ApplyOps
+	knownPaths   map[string]commitSig // baseline paths as of last acked checkpoint / ApplyOps
+	pathSeq      map[string]uint64    // per-path mutation sequence for two-phase acks
+	seqCounter   uint64
+	pending      pendingSet
 	blobCache    map[string][]byte
 	sfMu         sync.Mutex
 	inFlight     map[string]*inFlightCall
@@ -300,6 +303,7 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 		dirtyPaths:   make(map[string]struct{}),
 		deletedPaths: make(map[string]struct{}),
 		knownPaths:   make(map[string]commitSig),
+		pathSeq:      make(map[string]uint64),
 		blobCache:    make(map[string][]byte),
 		inFlight:     make(map[string]*inFlightCall),
 	}
@@ -385,12 +389,15 @@ type MountSession struct {
 	serveDone chan error
 	usedFuser bool
 
-	overlayMode bool
-	lowerDir    string
-	ovStateDir  string
-	ovOnTmpfs   bool
-	ovMu        *sync.Mutex
-	ovBaseline  map[string]commitSig
+	overlayMode  bool
+	lowerDir     string
+	ovStateDir   string
+	ovOnTmpfs    bool
+	ovMu         *sync.Mutex
+	ovBaseline   map[string]commitSig
+	ovSeq        map[string]uint64 // per-path mutation sequence (ApplyOps) for two-phase acks
+	ovSeqCounter uint64
+	ovPending    pendingSet
 }
 
 // Mount mounts CowFuseServer at mountDir using unprivileged fusermount3 (no CAP_SYS_ADMIN!).
@@ -656,52 +663,105 @@ func (s *CowFuseServer) ensureDirPathLocked(relDir string) *cowNode {
 	return cur
 }
 
-// CollectDelta returns O(changed files) puts and deletes since the last CollectDelta or ApplyOps.
+func (s *CowFuseServer) touchLocked(rel string) {
+	s.seqCounter++
+	s.pathSeq[rel] = s.seqCounter
+}
+
+// CollectDelta is the one-shot form: collect everything and ack it in the same call.
+// See CollectDeltaChunk for the two-phase protocol.
 func (s *CowFuseServer) CollectDelta() (*WorkspaceDelta, error) {
+	res, err := s.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.AckDelta(res.DeltaID); err != nil {
+		return nil, err
+	}
+	return res.Delta, nil
+}
+
+// CollectDeltaChunk returns one bounded, path-ordered chunk of the puts and deletes since the
+// committed baseline WITHOUT advancing it or clearing the dirty sets. Dirty marks that resolve
+// to nothing to commit (path gone, a directory, or content equal to the baseline) are dropped
+// here, since no data depends on them.
+func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	delta := &WorkspaceDelta{}
-	delSet := make(map[string]struct{})
-	addDel := func(p string) {
-		p = strings.Trim(path.Clean(p), "/")
-		if p == "" || p == "." || p == ".git" || strings.HasPrefix(p, ".git/") {
-			return
-		}
-		if _, ok := delSet[p]; !ok {
-			delSet[p] = struct{}{}
-			delta.Deletes = append(delta.Deletes, p)
-		}
+	type candidate struct {
+		path string
+		del  bool
 	}
-
+	cands := make([]candidate, 0, len(s.deletedPaths)+len(s.dirtyPaths))
 	for dp := range s.deletedPaths {
-		if _, wasKnown := s.knownPaths[dp]; wasKnown {
-			addDel(dp)
-			delete(s.knownPaths, dp)
-		}
+		cands = append(cands, candidate{path: dp, del: true})
 	}
-	s.deletedPaths = make(map[string]struct{})
-
 	for p := range s.dirtyPaths {
-		if p == "" || p == "." || p == ".git" || strings.HasPrefix(p, ".git/") {
+		cands = append(cands, candidate{path: p})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].path != cands[j].path {
+			return cands[i].path < cands[j].path
+		}
+		return cands[i].del && !cands[j].del
+	})
+
+	res := &CollectResult{Delta: &WorkspaceDelta{}, DeltaID: newDeltaID()}
+	pend := &pendingDelta{id: res.DeltaID}
+	budget := chunkBudget{opts: opts}
+	delSet := make(map[string]struct{})
+
+	for _, c := range cands {
+		p := c.path
+		clean := strings.Trim(path.Clean(p), "/")
+		if clean == "" || clean == "." || clean == ".git" || strings.HasPrefix(clean, ".git/") {
 			continue
 		}
+		if budget.skip(p) {
+			continue
+		}
+		if budget.full() {
+			res.HasMore = true
+			break
+		}
+
+		if c.del {
+			if _, wasKnown := s.knownPaths[p]; !wasKnown {
+				delete(s.deletedPaths, p)
+				continue
+			}
+			if _, dup := delSet[clean]; dup {
+				continue
+			}
+			delSet[clean] = struct{}{}
+			res.Delta.Deletes = append(res.Delta.Deletes, clean)
+			pend.updates = append(pend.updates, baselineUpdate{path: p, del: true, seq: s.pathSeq[p]})
+			budget.add(0)
+			res.NextAfterPath = p
+			continue
+		}
+
 		n := s.lookupPathLocked(p)
 		if n == nil || n.isDir() {
+			delete(s.dirtyPaths, p)
 			continue
 		}
 		if n.isSymlink() {
 			sig := commitSig{mode: S_IFLNK | 0o777, linkTarget: n.linkTarget, isSymlink: true}
 			prev, existed := s.knownPaths[p]
-			if !existed || prev != sig {
-				delta.Puts = append(delta.Puts, DeltaPut{
-					Path:       p,
-					Mode:       S_IFLNK | 0o777,
-					LinkTarget: n.linkTarget,
-				})
-				s.knownPaths[p] = sig
+			if existed && prev == sig && !n.dirty {
+				delete(s.dirtyPaths, p)
+				continue
 			}
-			n.dirty = false
+			res.Delta.Puts = append(res.Delta.Puts, DeltaPut{
+				Path:       p,
+				Mode:       S_IFLNK | 0o777,
+				LinkTarget: n.linkTarget,
+			})
+			pend.updates = append(pend.updates, baselineUpdate{path: p, sig: sig, seq: s.pathSeq[p]})
+			budget.add(int64(len(n.linkTarget)))
+			res.NextAfterPath = p
 			continue
 		}
 		var data []byte
@@ -714,21 +774,58 @@ func (s *CowFuseServer) CollectDelta() (*WorkspaceDelta, error) {
 		}
 		sig := commitSig{hash: sha256.Sum256(data), mode: n.mode}
 		prev, existed := s.knownPaths[p]
-		if !existed || prev != sig || n.dirty {
-			delta.Puts = append(delta.Puts, DeltaPut{
-				Path: p,
-				Mode: n.mode,
-				Data: data,
-			})
-			s.knownPaths[p] = sig
+		if existed && prev == sig && !n.dirty {
+			delete(s.dirtyPaths, p)
+			continue
 		}
-		n.dirty = false
+		res.Delta.Puts = append(res.Delta.Puts, DeltaPut{
+			Path: p,
+			Mode: n.mode,
+			Data: data,
+		})
+		pend.updates = append(pend.updates, baselineUpdate{path: p, sig: sig, seq: s.pathSeq[p]})
+		budget.add(int64(len(data)))
+		res.NextAfterPath = p
 	}
-	s.dirtyPaths = make(map[string]struct{})
+	if res.Delta.Deletes == nil {
+		res.Delta.Deletes = []string{}
+	}
+	s.pending.add(pend)
+	return res, nil
+}
 
-	sort.Strings(delta.Deletes)
-	sort.Slice(delta.Puts, func(i, j int) bool { return delta.Puts[i].Path < delta.Puts[j].Path })
-	return delta, nil
+// AckDelta advances the committed baseline for the paths reported under deltaID and clears
+// their dirty marks. A path mutated since that collect keeps its mark and the newer baseline.
+func (s *CowFuseServer) AckDelta(deltaID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pend, ok := s.pending.take(deltaID)
+	if !ok {
+		return ErrDeltaUnknown
+	}
+	for _, u := range pend.updates {
+		if s.pathSeq[u.path] != u.seq {
+			continue
+		}
+		if u.del {
+			delete(s.knownPaths, u.path)
+			delete(s.deletedPaths, u.path)
+			continue
+		}
+		s.knownPaths[u.path] = u.sig
+		delete(s.dirtyPaths, u.path)
+		if n := s.lookupPathLocked(u.path); n != nil && !n.isDir() {
+			n.dirty = false
+		}
+	}
+	return nil
+}
+
+// PendingDeltas reports how many collected chunks await an ack.
+func (s *CowFuseServer) PendingDeltas() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pending.len()
 }
 
 // ApplyOps applies Worker API writes/deletes/moves directly into the live mounted FUSE workspace
@@ -787,6 +884,7 @@ func (s *CowFuseServer) ApplyOps(ops []LiveOp) error {
 			delete(s.dirtyPaths, clean)
 			delete(s.deletedPaths, clean)
 			s.knownPaths[clean] = commitSig{hash: sha256.Sum256(op.Data), mode: mode}
+			s.touchLocked(clean)
 
 		case "delete":
 			clean := strings.Trim(path.Clean(op.Path), "/")
@@ -813,6 +911,7 @@ func (s *CowFuseServer) ApplyOps(ops []LiveOp) error {
 			delete(s.dirtyPaths, clean)
 			delete(s.deletedPaths, clean)
 			delete(s.knownPaths, clean)
+			s.touchLocked(clean)
 
 		case "move":
 			fromClean := strings.Trim(path.Clean(op.From), "/")
@@ -847,6 +946,8 @@ func (s *CowFuseServer) ApplyOps(ops []LiveOp) error {
 			delete(s.dirtyPaths, toClean)
 			delete(s.deletedPaths, fromClean)
 			delete(s.deletedPaths, toClean)
+			s.touchLocked(fromClean)
+			s.touchLocked(toClean)
 		}
 	}
 	return nil
@@ -1164,6 +1265,7 @@ func (s *CowFuseServer) handleSymlink(unique, parentIno uint64, body []byte) []b
 	s.nodes[ino] = n
 	rel := s.nodePathLocked(n)
 	s.dirtyPaths[rel] = struct{}{}
+	s.touchLocked(rel)
 	delete(s.deletedPaths, rel)
 
 	out := make([]byte, fuseOutHeaderSize+fuseEntryOutSize)
@@ -1246,6 +1348,7 @@ func (s *CowFuseServer) createFileLocked(parent *cowNode, name string, mode uint
 	s.nodes[ino] = n
 	rel := s.nodePathLocked(n)
 	s.dirtyPaths[rel] = struct{}{}
+	s.touchLocked(rel)
 	delete(s.deletedPaths, rel)
 	return n, nil
 }
@@ -1349,6 +1452,7 @@ func (s *CowFuseServer) handleUnlink(unique, parentIno uint64, body []byte, isDi
 	delete(parent.children, name)
 	delete(s.dirtyPaths, rel)
 	s.deletedPaths[rel] = struct{}{}
+	s.touchLocked(rel)
 	if child.upperPath != "" {
 		_ = os.Remove(child.upperPath)
 		child.upperPath = ""
@@ -1416,6 +1520,7 @@ func (s *CowFuseServer) handleRename(unique, oldParentIno uint64, body []byte, v
 		repRel := s.nodePathLocked(replaced)
 		delete(s.dirtyPaths, repRel)
 		s.deletedPaths[repRel] = struct{}{}
+		s.touchLocked(repRel)
 	}
 
 	delete(oldParent.children, oldName)
@@ -1432,6 +1537,7 @@ func (s *CowFuseServer) handleRename(unique, oldParentIno uint64, body []byte, v
 	for _, ol := range oldLeaves {
 		delete(s.dirtyPaths, ol)
 		s.deletedPaths[ol] = struct{}{}
+		s.touchLocked(ol)
 	}
 
 	newRel := s.nodePathLocked(node)
@@ -1455,6 +1561,7 @@ func (s *CowFuseServer) handleRename(unique, oldParentIno uint64, body []byte, v
 			}
 			leaf.dirty = true
 			s.dirtyPaths[nl] = struct{}{}
+			s.touchLocked(nl)
 			delete(s.deletedPaths, nl)
 		}
 	}
@@ -1560,6 +1667,7 @@ func (s *CowFuseServer) handleSetattr(ctx context.Context, unique, nodeid uint64
 		n.dirty = true
 		rel := s.nodePathLocked(n)
 		s.dirtyPaths[rel] = struct{}{}
+		s.touchLocked(rel)
 		delete(s.deletedPaths, rel)
 	}
 	out := make([]byte, fuseOutHeaderSize+fuseAttrOutSize)
@@ -1604,6 +1712,7 @@ func (s *CowFuseServer) handleOpen(ctx context.Context, unique, nodeid uint64, b
 			n.dirty = true
 			rel := s.nodePathLocked(n)
 			s.dirtyPaths[rel] = struct{}{}
+			s.touchLocked(rel)
 			delete(s.deletedPaths, rel)
 		}
 		s.mu.Unlock()
@@ -1719,6 +1828,7 @@ func (s *CowFuseServer) handleWrite(ctx context.Context, unique, nodeid uint64, 
 		n.dirty = true
 		rel := s.nodePathLocked(n)
 		s.dirtyPaths[rel] = struct{}{}
+		s.touchLocked(rel)
 		delete(s.deletedPaths, rel)
 	}
 	s.mu.Unlock()

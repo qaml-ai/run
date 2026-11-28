@@ -182,6 +182,16 @@ app.get("/v2/internal/camelfs/lineages/:lineage/outbox", async (c) => {
   return c.json({ ...status, r2Exists });
 });
 
+app.get("/v2/internal/camelfs/lineages/:lineage/vms", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) {
+    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  }
+  const lineage = c.req.param("lineage");
+  const limit = Number(c.req.query("limit") ?? "") || undefined;
+  const vms = await getCamelfsLineageStub(c.env, lineage).listVms({ limit });
+  return c.json({ vms });
+});
+
 app.post("/v2/internal/camelfs/import-lineages", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");

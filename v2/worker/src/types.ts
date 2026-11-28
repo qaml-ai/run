@@ -37,6 +37,8 @@ export interface Env {
   CAMELFS_INTERNAL_SECRET?: string;
   CAMELFS_CONTAINER_URL?: string;
   CAMELFS_CONTAINER_INSTANCE?: string;
+  /** Idle seconds before a workspace VM is reaped (default 60). */
+  CAMELFS_VM_IDLE_TIMEOUT_S?: string;
   TOOL_IDENTITY_ISSUER?: string;
   TOOL_IDENTITY_PRIVATE_JWK?: string;
   DEFAULT_MODEL?: string;

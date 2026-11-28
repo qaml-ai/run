@@ -415,9 +415,21 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleCollectDelta reports the workspace changes since the committed baseline.
+//
+// Legacy (no "twoPhase"): one shot, the baseline advances in this call. A Worker that fails to
+// commit the response has lost those changes; kept only for Workers predating /ack_delta.
+//
+// Two-phase ("twoPhase": true): read-only. The response carries a deltaId and the baseline moves
+// only when the Worker POSTs /ack_delta with it after its commit is durable. "afterPath",
+// "maxBytes" and "maxPuts" bound one chunk; "hasMore"/"nextAfterPath" drive the next call.
 func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		VMID string `json:"vmId"`
+		VMID      string `json:"vmId"`
+		TwoPhase  bool   `json:"twoPhase"`
+		AfterPath string `json:"afterPath"`
+		MaxBytes  int64  `json:"maxBytes"`
+		MaxPuts   int    `json:"maxPuts"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -428,7 +440,23 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	delta, err := sess.fuse.CollectDelta()
+	var (
+		delta *cfcontainer.WorkspaceDelta
+		res   *cfcontainer.CollectResult
+		err   error
+	)
+	if req.TwoPhase {
+		res, err = sess.fuse.CollectDeltaChunk(cfcontainer.CollectOptions{
+			AfterPath: req.AfterPath,
+			MaxBytes:  req.MaxBytes,
+			MaxPuts:   req.MaxPuts,
+		})
+		if err == nil {
+			delta = res.Delta
+		}
+	} else {
+		delta, err = sess.fuse.CollectDelta()
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "delta_failed", err.Error())
 		return
@@ -458,9 +486,48 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 	if deletes == nil {
 		deletes = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"puts":    puts,
 		"deletes": deletes,
+	}
+	if res != nil {
+		out["deltaId"] = res.DeltaID
+		out["hasMore"] = res.HasMore
+		out["nextAfterPath"] = res.NextAfterPath
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAckDelta advances the baseline for deltas the Worker has committed. Unknown ids are
+// counted, not errors: the commit is durable either way, and an un-acked delta is only
+// re-reported by the next collect.
+func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VMID     string   `json:"vmId"`
+		DeltaIDs []string `json:"deltaIds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	sess, ok := d.getSession(req.VMID)
+	if !ok {
+		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
+		return
+	}
+	acked, unknown := 0, 0
+	for _, id := range req.DeltaIDs {
+		if err := sess.fuse.AckDelta(id); err != nil {
+			unknown++
+			continue
+		}
+		acked++
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"acked":   acked,
+		"unknown": unknown,
+		"pending": sess.fuse.PendingDeltas(),
 	})
 }
 
@@ -754,6 +821,7 @@ func main() {
 	mux.HandleFunc("POST /mount", srv.handleMount)
 	mux.HandleFunc("POST /exec", srv.handleExec)
 	mux.HandleFunc("POST /collect_delta", srv.handleCollectDelta)
+	mux.HandleFunc("POST /ack_delta", srv.handleAckDelta)
 	mux.HandleFunc("POST /apply_ops", srv.handleApplyOps)
 	mux.HandleFunc("POST /read_file", srv.handleReadFile)
 	mux.HandleFunc("POST /list_files", srv.handleListFiles)

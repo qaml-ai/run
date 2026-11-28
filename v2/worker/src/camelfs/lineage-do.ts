@@ -73,11 +73,40 @@ interface VmRow {
   lease_expires_at: number;
   total_duration_ms: number;
   billed_ms: number;
+  sync_failures: number;
 }
 
 interface ContainerDeltaResponse {
   puts: Array<{ path: string; mode: number; base64?: string; linkTarget?: string }>;
   deletes: string[];
+  /** Two-phase protocol (daemons with /ack_delta): absent from a legacy daemon, which consumed the delta. */
+  deltaId?: string;
+  hasMore?: boolean;
+  nextAfterPath?: string;
+}
+
+/** Tree edits staged from collected delta chunks; blobs are already durable when these exist. */
+type TreeUpdate = { path: string; entry: TreeEntry | null };
+
+interface StagedWorkspaceDelta {
+  updates: TreeUpdate[];
+  deltaIds: string[];
+  chunks: number;
+  twoPhase: boolean;
+}
+
+export interface CamelFsVmRow {
+  vmId: string;
+  ref: string;
+  holder: string;
+  state: VmRow["state"];
+  headCommit: string;
+  createdAt: number;
+  lastActiveAt: number;
+  leaseExpiresAt: number;
+  idleTimeoutS: number;
+  syncFailures: number;
+  execInFlight: boolean;
 }
 
 interface ContainerExecResponse {
@@ -109,6 +138,23 @@ export interface BootVmInput {
 
 const encoder = new TextEncoder();
 const HOT_BLOB_MAX_BYTES = 256 * 1024;
+
+// One collected delta chunk: bounds the JSON the daemon returns and this isolate holds at once.
+const DELTA_CHUNK_MAX_BYTES = 8 * 1024 * 1024;
+const DELTA_CHUNK_MAX_PUTS = 400;
+// Blobs above HOT_BLOB_MAX_BYTES go straight to R2 (one subrequest each); everything else rides the
+// SQLite outbox. Stay well under the per-invocation subrequest limit (1000).
+const MAX_DIRECT_R2_PUTS_PER_COMMIT = 800;
+// A running command keeps its VM alive for its own timeout plus this grace before any reaper may act.
+const EXEC_LEASE_GRACE_MS = 120_000;
+// A stop whose final workspace sync fails keeps the VM (and its uncommitted files) and retries from
+// the alarm after this delay, up to STOP_SYNC_MAX_FAILURES times before the VM is stopped anyway.
+const STOP_SYNC_RETRY_MS = 60_000;
+const STOP_SYNC_MAX_FAILURES = 5;
+
+function isVmLostError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
+}
 
 function toBytes(v: unknown): Uint8Array {
   if (v instanceof Uint8Array) return v;
@@ -144,6 +190,10 @@ export async function deriveCamelfsInternalToken(env: Pick<Env, "CAMELFS_INTERNA
 export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   private flushInFlight: Promise<number> | null = null;
+  /** vmIds with an exec in progress on this isolate (command + collect + commit); reapers skip them. */
+  private readonly activeExecs = new Map<string, number>();
+  /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
+  private readonly stopping = new Map<string, Promise<unknown>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -223,6 +273,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL
       );
     `);
+    const vmColumns = new Set(
+      (this.sql.exec(`PRAGMA table_info(vms)`).toArray() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!vmColumns.has("sync_failures")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN sync_failures INTEGER NOT NULL DEFAULT 0`);
+    }
   }
 
   private getHotBlob(hash: string): Uint8Array | null {
@@ -766,7 +822,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
 
     if (runningVm) {
-      await this.stopVmInternal(runningVm.vm_id, false);
+      // The ref moved under this VM; its workspace is stale even if a command is mid-flight.
+      await this.stopVmInternal(runningVm.vm_id, false, { force: true });
     }
 
     return { ref: refName, commit: commitHash, tree: treeHash };
@@ -861,7 +918,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const runningVm = this.getRunningVmByRef(refName);
     if (runningVm && runningVm.holder !== holder) {
       if (runningVm.lease_expires_at <= now) {
-        await this.stopVmInternal(runningVm.vm_id, true);
+        await this.stopVmInternal(runningVm.vm_id, true, { force: true });
       } else {
         throw new ApiError(
           409,
@@ -977,12 +1034,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       );
     }
 
-    const liveVm = this.getRunningVmByRef(refName);
+    let liveVm = this.getRunningVmByRef(refName);
     if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
-      await callContainerDaemon(this.env, liveVm.vm_id, "/apply_ops", "POST", {
-        vmId: liveVm.vm_id,
-        ops: vmOps,
-      });
+      try {
+        await this.vmDaemon(liveVm.vm_id, "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
+      } catch (err) {
+        if (!isVmLostError(err)) throw err;
+        liveVm = null; // the VM is gone and marked lost; the write still lands on the ref
+      }
     }
 
     this.ctx.storage.transactionSync(() => {
@@ -1068,13 +1127,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (refName) {
       const vm = this.getRunningVmByRef(refName);
       if (vm) {
-        const live = await callContainerDaemon<CamelFsReadResponse>(this.env, vm.vm_id, "/read_file", "POST", {
+        const live = await this.vmDaemon<CamelFsReadResponse>(vm.vm_id, "/read_file", {
           vmId: vm.vm_id,
           path: normPath,
           offset,
           limit,
-        });
-        return { ...live, commit: vm.head_commit };
+        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
+        if (live) return { ...live, commit: vm.head_commit };
       }
     }
 
@@ -1102,19 +1161,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (refName) {
       const vm = this.getRunningVmByRef(refName);
       if (vm) {
-        const live = await callContainerDaemon<{ entries: TreeEntry[] }>(
-          this.env,
-          vm.vm_id,
-          "/list_files",
-          "POST",
-          {
-            vmId: vm.vm_id,
-            path: normDir,
-            recursive,
-            glob: params.glob ?? "",
-          },
-        );
-        return { commit: vm.head_commit, entries: live.entries ?? [] };
+        const live = await this.vmDaemon<{ entries: TreeEntry[] }>(vm.vm_id, "/list_files", {
+          vmId: vm.vm_id,
+          path: normDir,
+          recursive,
+          glob: params.glob ?? "",
+        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
+        if (live) return { commit: vm.head_commit, entries: live.entries ?? [] };
       }
     }
 
@@ -1149,19 +1202,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (refName) {
       const vm = this.getRunningVmByRef(refName);
       if (vm) {
-        const live = await callContainerDaemon<{ matches: GrepMatch[] }>(
-          this.env,
-          vm.vm_id,
-          "/grep_files",
-          "POST",
-          {
-            vmId: vm.vm_id,
-            pattern: req.pattern,
-            path: req.pathPrefix ?? "",
-            maxMatches,
-          },
-        );
-        return { commit: vm.head_commit, matches: live.matches ?? [] };
+        const live = await this.vmDaemon<{ matches: GrepMatch[] }>(vm.vm_id, "/grep_files", {
+          vmId: vm.vm_id,
+          pattern: req.pattern,
+          path: req.pathPrefix ?? "",
+          maxMatches,
+        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
+        if (live) return { commit: vm.head_commit, matches: live.matches ?? [] };
       }
     }
 
@@ -1249,7 +1296,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (runningVm.holder !== holder && runningVm.lease_expires_at > now) {
         throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${runningVm.holder}"`);
       }
-      await this.stopVmInternal(runningVm.vm_id, false);
+      await this.stopVmInternal(runningVm.vm_id, false, { force: true });
     }
 
     const newCommitObj: CommitObject = {
@@ -1301,36 +1348,44 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const existing = this.getRunningVmByRef(refName);
     if (existing) {
       if (existing.holder === holder) {
-        const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
-        this.sql.exec(
-          `UPDATE vms SET lease_epoch = ?, lease_expires_at = ?, last_active_at = ?, idle_timeout_s = ?
-           WHERE vm_id = ?`,
-          lease.epoch,
-          lease.expiresAt,
-          now,
-          idleTimeoutS,
-          existing.vm_id,
-        );
-        await this.scheduleReapAlarm();
-        return {
-          vmId: existing.vm_id,
-          lineage: meta.lineage,
-          ref: existing.ref,
-          holder: existing.holder,
-          state: "running",
-          headCommit: existing.head_commit,
-          reused: true,
-          leaseExpiresAt: lease.expiresAt,
-        };
+        // The daemon keeps sessions in memory only. A restarted container (OOM, eviction, image
+        // rollout) answers every call with 410 vm_lost, so confirm the session is still there
+        // before handing the same vmId back; a lost VM is marked and replaced by a fresh boot.
+        const alive = await this.probeVmSession(existing.vm_id);
+        if (alive) {
+          const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
+          this.sql.exec(
+            `UPDATE vms SET lease_epoch = ?, lease_expires_at = ?, last_active_at = ?, idle_timeout_s = ?
+             WHERE vm_id = ?`,
+            lease.epoch,
+            lease.expiresAt,
+            now,
+            idleTimeoutS,
+            existing.vm_id,
+          );
+          await this.scheduleReapAlarm();
+          return {
+            vmId: existing.vm_id,
+            lineage: meta.lineage,
+            ref: existing.ref,
+            holder: existing.holder,
+            state: "running",
+            headCommit: existing.head_commit,
+            reused: true,
+            leaseExpiresAt: lease.expiresAt,
+          };
+        }
+        await this.markVmLost(existing.vm_id, "session missing on reuse probe");
+      } else {
+        if (existing.lease_expires_at > now) {
+          throw new ApiError(
+            409,
+            "ref_leased",
+            `running VM "${existing.vm_id}" on (${meta.lineage}, ${refName}) is leased by "${existing.holder}"`,
+          );
+        }
+        await this.stopVmInternal(existing.vm_id, true, { force: true });
       }
-      if (existing.lease_expires_at > now) {
-        throw new ApiError(
-          409,
-          "ref_leased",
-          `running VM "${existing.vm_id}" on (${meta.lineage}, ${refName}) is leased by "${existing.holder}"`,
-        );
-      }
-      await this.stopVmInternal(existing.vm_id, true);
     }
 
     // Flush any pending async blobs to R2 so the container's lazy FUSE fetcher finds every object.
@@ -1368,6 +1423,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         internalToken,
       });
     } catch (err) {
+      // The container may already be running (mount or probe failed after start): stop it, or it is
+      // billed until the platform evicts it. The random vmId suffix means nothing addresses it again.
+      await destroyContainerInstance(this.env, vmId).catch((destroyErr) => {
+        console.error("camelfs: destroy container after failed mount", vmId, destroyErr);
+      });
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
       throw err;
     }
@@ -1403,6 +1463,59 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
   }
 
+  /** Daemon call scoped to a VM: a 410 vm_lost marks the row lost before the error propagates. */
+  private async vmDaemon<T>(vmId: string, path: string, payload: unknown): Promise<T> {
+    try {
+      return await callContainerDaemon<T>(this.env, vmId, path, "POST", payload);
+    } catch (err) {
+      if (isVmLostError(err)) {
+        await this.markVmLost(vmId, `daemon ${path} answered vm_lost`);
+      }
+      throw err;
+    }
+  }
+
+  /** True when the daemon still holds the session for vmId. */
+  private async probeVmSession(vmId: string): Promise<boolean> {
+    try {
+      await callContainerDaemon(this.env, vmId, `/stats?vmId=${encodeURIComponent(vmId)}`, "GET");
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 410)) return false;
+      throw err;
+    }
+  }
+
+  /**
+   * Records that the daemon no longer has this VM's session. The files in its workspace are gone
+   * with the container; the row keeps the last committed head. The lease is released so the next
+   * boot on the ref starts fresh from that head (getRunningVmByRef only returns 'running' rows).
+   */
+  private async markVmLost(vmId: string, reason: string): Promise<void> {
+    const vm = this.getVmRow(vmId);
+    if (!vm || vm.state !== "running") return;
+    const now = Date.now();
+    this.sql.exec(`UPDATE vms SET state = 'lost', last_active_at = ? WHERE vm_id = ? AND state = 'running'`, now, vmId);
+    console.warn("camelfs: vm lost", { vmId, ref: vm.ref, holder: vm.holder, reason });
+    await this.leaseRef({ ref: vm.ref, holder: vm.holder, release: true, expectedEpoch: vm.lease_epoch }).catch(
+      () => {},
+    );
+    // The container that answered is a fresh one with no session; stop it rather than leave it billed.
+    await destroyContainerInstance(this.env, vmId).catch((err) => {
+      console.error("camelfs: destroy container of lost vm", vmId, err);
+    });
+  }
+
+  private beginExec(vmId: string): void {
+    this.activeExecs.set(vmId, (this.activeExecs.get(vmId) ?? 0) + 1);
+  }
+
+  private endExec(vmId: string): void {
+    const n = (this.activeExecs.get(vmId) ?? 0) - 1;
+    if (n <= 0) this.activeExecs.delete(vmId);
+    else this.activeExecs.set(vmId, n);
+  }
+
   async execVm(vmId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
     this.requireLineage();
     const execId = (req.execId ?? "").trim() || randomId("exec");
@@ -1414,46 +1527,98 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       return JSON.parse(existingReceipt[0].response_json) as CamelFsVmExecResult;
     }
 
+    const inProgressStop = this.stopping.get(vmId);
+    if (inProgressStop) await inProgressStop.catch(() => {});
+
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
     if (vm.state === "lost") throw new ApiError(410, "vm_lost", `vm "${vmId}" was lost`);
     if (vm.state !== "running") throw new ApiError(410, "vm_stopped", `vm "${vmId}" is stopped`);
     if (!req.command?.trim()) throw new ApiError(400, "invalid_request", "command is required");
 
+    this.beginExec(vmId);
+    try {
+      return await this.execVmLocked(vm, execId, req);
+    } finally {
+      this.endExec(vmId);
+      // Re-arm the reaper now that this VM counts as idle again (the alarm skips active execs).
+      await this.scheduleReapAlarm().catch((err) => console.error("camelfs: schedule reap alarm", err));
+    }
+  }
+
+  private async execVmLocked(vm: VmRow, execId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
+    const vmId = vm.vm_id;
+    const timeoutS = req.timeoutS && req.timeoutS > 0 ? req.timeoutS : 60;
     const startedAt = Date.now();
-    const execOut = await callContainerDaemon<ContainerExecResponse>(this.env, vmId, "/exec", "POST", {
+    // The command is about to run: it counts as activity now, not when it finishes, and the row and
+    // ref leases must outlive it. Otherwise the idle reaper (60 s default) SIGKILLs anything longer.
+    const keepAliveUntil = startedAt + timeoutS * 1000 + EXEC_LEASE_GRACE_MS;
+    this.sql.exec(
+      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?) WHERE vm_id = ?`,
+      startedAt,
+      keepAliveUntil,
+      vmId,
+    );
+    this.sql.exec(
+      `UPDATE refs SET lease_expires_at = MAX(lease_expires_at, ?) WHERE name = ? AND lease_holder = ? AND lease_epoch = ?`,
+      keepAliveUntil,
+      vm.ref,
+      vm.holder,
+      vm.lease_epoch,
+    );
+
+    const execOut = await this.vmDaemon<ContainerExecResponse>(vmId, "/exec", {
       vmId,
       execId,
       command: req.command,
       cwd: req.cwd ?? "",
       env: req.env ?? {},
-      timeoutS: req.timeoutS ?? 60,
+      timeoutS,
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
+    // Collecting and committing a large delta takes its own time; stay "active" through it.
+    this.sql.exec(`UPDATE vms SET last_active_at = ? WHERE vm_id = ?`, Date.now(), vmId);
 
     const baseCommit = vm.head_commit;
     const baseCommitObj = await this.getCommitFast(baseCommit);
-    let commitRes = {
+    let commitRes: CamelFsVmExecResult["commit"] = {
       changed: false,
       commit: baseCommit,
       tree: baseCommitObj.tree,
-      filesChanged: [] as string[],
+      filesChanged: [],
     };
+    let staged: StagedWorkspaceDelta | null = null;
+    let commitFailure: ApiError | null = null;
 
     if (!req.commit?.skip) {
-      const delta = await callContainerDaemon<ContainerDeltaResponse>(
-        this.env,
-        vmId,
-        "/collect_delta",
-        "POST",
-        { vmId },
-      );
-      if ((delta.puts?.length ?? 0) > 0 || (delta.deletes?.length ?? 0) > 0) {
-        const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
-        const message =
-          (req.commit?.message ?? "").trim() ||
-          `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
-        commitRes = await this.applyWorkspaceDelta(baseCommit, baseCommitObj.tree, author, message, delta);
+      try {
+        staged = await this.collectWorkspaceDelta(vmId);
+        if (staged.updates.length > 0) {
+          const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
+          const message =
+            (req.commit?.message ?? "").trim() ||
+            `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
+          commitRes = await this.commitStagedDelta(vmId, author, message, staged);
+        }
+      } catch (err) {
+        if (isVmLostError(err)) throw err;
+        // The workspace still holds every change (nothing was acked): report it, keep the output,
+        // and let the next command's collect pick the files up again.
+        commitFailure =
+          err instanceof ApiError ? err : new ApiError(500, "commit_failed", err instanceof Error ? err.message : String(err));
+        console.error("camelfs: exec commit failed; workspace changes stay uncommitted", {
+          vmId,
+          execId,
+          code: commitFailure.code,
+          message: commitFailure.message,
+        });
+        commitRes = {
+          changed: false,
+          commit: baseCommit,
+          tree: baseCommitObj.tree,
+          filesChanged: [],
+          error: { code: commitFailure.code, message: commitFailure.message },
+        };
       }
     }
 
@@ -1470,29 +1635,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       commit: commitRes,
     };
 
+    // The command ran and its commit (if any) is durable: the receipt is written even if the VM was
+    // force-stopped meanwhile, so a replay of this execId returns this result instead of running again.
     this.ctx.storage.transactionSync(() => {
-      const freshVm = this.getVmRow(vmId);
-      if (!freshVm || freshVm.state !== "running") {
-        throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before exec finalized`);
-      }
-      if (commitRes.changed) {
-        const curRef = this.getRefRow(freshVm.ref);
-        if (!curRef || curRef.commit_hash !== baseCommit || curRef.lease_epoch !== freshVm.lease_epoch) {
-          throw new ApiError(409, "cas_conflict", `ref "${freshVm.ref}" lease or head changed during exec`);
-        }
-        this.sql.exec(
-          `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
-          commitRes.commit,
-          commitRes.tree,
-          now,
-          freshVm.ref,
-        );
-      }
       this.sql.exec(
         `UPDATE vms
-         SET head_commit = ?, last_active_at = ?, total_duration_ms = total_duration_ms + ?, billed_ms = billed_ms + ?
+         SET last_active_at = ?, total_duration_ms = total_duration_ms + ?, billed_ms = billed_ms + ?
          WHERE vm_id = ?`,
-        commitRes.commit,
         now,
         durationMs,
         durationMs,
@@ -1507,104 +1656,103 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       );
     });
 
-    await this.scheduleReapAlarm();
+    if (commitRes.changed && staged) {
+      await this.ackWorkspaceDelta(vmId, staged);
+    }
     return response;
   }
 
-  private async applyWorkspaceDelta(
-    baseCommit: string,
-    baseTreeHash: string,
-    author: string,
-    message: string,
-    delta: ContainerDeltaResponse,
-  ): Promise<{ changed: boolean; commit: string; tree: string; filesChanged: string[] }> {
-    const entries = await this.getTreeFast(baseTreeHash);
-    const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
-    const changed = new Set<string>();
-
-    for (const delPath of delta.deletes ?? []) {
-      const norm = normalizeRelPath(delPath, false);
-      if (treeMap.delete(norm)) {
-        changed.add(norm);
+  /**
+   * Streams the VM's uncommitted changes out of the daemon in bounded chunks (two-phase protocol:
+   * nothing is consumed until ackWorkspaceDelta). Each chunk's blobs are made durable as they
+   * arrive (small ones through the SQLite write-through + outbox, large ones straight to R2), so
+   * only one chunk of file data is ever in memory and the subrequest count stays bounded.
+   */
+  private async collectWorkspaceDelta(vmId: string): Promise<StagedWorkspaceDelta> {
+    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
+    const seen = new Set<string>();
+    let directR2Puts = 0;
+    let afterPath = "";
+    for (;;) {
+      const chunk = await this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
+        vmId,
+        twoPhase: true,
+        afterPath,
+        maxBytes: DELTA_CHUNK_MAX_BYTES,
+        maxPuts: DELTA_CHUNK_MAX_PUTS,
+      });
+      staged.chunks++;
+      if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
+      else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
+      directR2Puts += await this.stageDeltaChunk(chunk, staged.updates, seen, directR2Puts);
+      if (!chunk.hasMore || !chunk.nextAfterPath) break;
+      if (chunk.nextAfterPath <= afterPath) {
+        throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
       }
+      afterPath = chunk.nextAfterPath;
     }
+    return staged;
+  }
 
-    const blobsToUpload: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
-    for (const put of delta.puts ?? []) {
+  /** Persists one chunk's blobs and appends its tree edits. Returns the number of direct R2 puts made. */
+  private async stageDeltaChunk(
+    chunk: ContainerDeltaResponse,
+    updates: TreeUpdate[],
+    seen: Set<string>,
+    directR2PutsSoFar: number,
+  ): Promise<number> {
+    for (const delPath of chunk.deletes ?? []) {
+      const norm = normalizeRelPath(delPath, false);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      updates.push({ path: norm, entry: null });
+    }
+    const hot: Array<{ hash: string; data: Uint8Array }> = [];
+    const large: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
+    for (const put of chunk.puts ?? []) {
       const norm = normalizeRelPath(put.path, false);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
       if (put.linkTarget) {
         const targetBytes = encoder.encode(put.linkTarget);
         const hash = await hashObject("blob", targetBytes);
-        blobsToUpload.push({ kind: "blob", hash, data: targetBytes });
-        treeMap.set(norm, {
+        hot.push({ hash, data: targetBytes });
+        updates.push({
           path: norm,
-          type: "symlink",
-          size: targetBytes.byteLength,
-          mode: put.mode || 0o777,
-          hash,
-          linkTarget: put.linkTarget,
+          entry: {
+            path: norm,
+            type: "symlink",
+            size: targetBytes.byteLength,
+            mode: put.mode || 0o777,
+            hash,
+            linkTarget: put.linkTarget,
+          },
         });
-        changed.add(norm);
         continue;
       }
       const data = put.base64 ? base64ToBytes(put.base64) : new Uint8Array(0);
       const hash = await hashObject("blob", data);
-      const mode = put.mode || DEFAULT_FILE_MODE;
-      const prev = treeMap.get(norm);
-      if (!prev || prev.hash !== hash || prev.mode !== mode || prev.type !== "file") {
-        blobsToUpload.push({ kind: "blob", hash, data });
-        treeMap.set(norm, {
-          path: norm,
-          type: "file",
-          size: data.byteLength,
-          mode,
-          hash,
-        });
-        changed.add(norm);
-      }
+      if (data.byteLength > HOT_BLOB_MAX_BYTES) large.push({ kind: "blob", hash, data });
+      else hot.push({ hash, data });
+      updates.push({
+        path: norm,
+        entry: { path: norm, type: "file", size: data.byteLength, mode: put.mode || DEFAULT_FILE_MODE, hash },
+      });
     }
-
-    if (changed.size === 0) {
-      return { changed: false, commit: baseCommit, tree: baseTreeHash, filesChanged: [] };
+    if (directR2PutsSoFar + large.length > MAX_DIRECT_R2_PUTS_PER_COMMIT) {
+      throw new ApiError(
+        413,
+        "delta_too_large",
+        `workspace delta has more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
+      );
     }
-
-    const newTreeEntries = [...treeMap.values()];
-    const newTreeBytes = encodeTreeBytes(newTreeEntries);
-    const newTreeHash = await hashObject("tree", newTreeBytes);
-    const newCommitObj: CommitObject = {
-      tree: newTreeHash,
-      parents: [baseCommit],
-      author,
-      message,
-      createdAt: Date.now(),
-    };
-    const newCommitBytes = encodeCommitBytes(newCommitObj);
-    const newCommitHash = await hashObject("commit", newCommitBytes);
-
-    // Parallel single-wave R2 upload (blobs + tree + commit) + hot DO SQLite cache!
-    await putObjectsParallel(
-      this.bucket,
-      [
-        ...blobsToUpload,
-        { kind: "tree", hash: newTreeHash, data: newTreeBytes },
-        { kind: "commit", hash: newCommitHash, data: newCommitBytes },
-      ],
-      6,
-    );
-    const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
-        newTreeHash,
-        JSON.stringify(newTreeEntries),
-      );
-      this.sql.exec(
-        `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-        newCommitHash,
-        JSON.stringify(newCommitObj),
-      );
-      for (const b of blobsToUpload) {
-        if (b.data.byteLength <= HOT_BLOB_MAX_BYTES) {
+    if (large.length > 0) {
+      await putObjectsParallel(this.bucket, large, 6);
+    }
+    if (hot.length > 0) {
+      const now = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        for (const b of hot) {
           this.sql.exec(
             `INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`,
             b.hash,
@@ -1612,16 +1760,146 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             b.data.byteLength,
             now,
           );
+          this.sql.exec(
+            `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'blob', ?, ?)`,
+            b.hash,
+            b.data,
+            now,
+          );
         }
-      }
-    });
+      });
+    }
+    return large.length;
+  }
 
-    return {
-      changed: true,
-      commit: newCommitHash,
-      tree: newTreeHash,
-      filesChanged: [...changed].sort(),
-    };
+  /** Builds tree + commit objects over baseTreeHash from staged updates. Pure: writes nothing. */
+  private async buildCommitFromUpdates(
+    baseCommit: string,
+    baseTreeHash: string,
+    author: string,
+    message: string,
+    updates: TreeUpdate[],
+  ): Promise<{
+    changed: boolean;
+    commit: string;
+    tree: string;
+    filesChanged: string[];
+    treeEntries: TreeEntry[];
+    treeBytes: Uint8Array;
+    commitObj: CommitObject;
+    commitBytes: Uint8Array;
+  } | null> {
+    const entries = await this.getTreeFast(baseTreeHash);
+    const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
+    const changed = new Set<string>();
+    for (const u of updates) {
+      if (u.entry === null) {
+        if (treeMap.delete(u.path)) changed.add(u.path);
+        continue;
+      }
+      const prev = treeMap.get(u.path);
+      if (!prev || prev.hash !== u.entry.hash || prev.mode !== u.entry.mode || prev.type !== u.entry.type) {
+        treeMap.set(u.path, u.entry);
+        changed.add(u.path);
+      }
+    }
+    if (changed.size === 0) return null;
+    const treeEntries = [...treeMap.values()];
+    const treeBytes = encodeTreeBytes(treeEntries);
+    const tree = await hashObject("tree", treeBytes);
+    const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: Date.now() };
+    const commitBytes = encodeCommitBytes(commitObj);
+    const commit = await hashObject("commit", commitBytes);
+    return { changed: true, commit, tree, filesChanged: [...changed].sort(), treeEntries, treeBytes, commitObj, commitBytes };
+  }
+
+  /**
+   * Commits staged updates onto the VM's ref in one transaction: CAS on the ref head and on the ref
+   * and VM agreeing on the lease epoch, then tree + commit into the hot cache and outbox and the ref
+   * and VM head advance together. A head moved by the same holder during the exec (a file-tool
+   * write) is absorbed by rebasing the updates onto the new head once; a lease taken by someone
+   * else is a conflict.
+   */
+  private async commitStagedDelta(
+    vmId: string,
+    author: string,
+    message: string,
+    staged: StagedWorkspaceDelta,
+  ): Promise<CamelFsVmExecResult["commit"]> {
+    for (let attempt = 0; ; attempt++) {
+      const vm = this.getVmRow(vmId);
+      if (!vm || vm.state !== "running") {
+        throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
+      }
+      const base = vm.head_commit;
+      const baseObj = await this.getCommitFast(base);
+      const built = await this.buildCommitFromUpdates(base, baseObj.tree, author, message, staged.updates);
+      if (!built) {
+        return { changed: false, commit: base, tree: baseObj.tree, filesChanged: [] };
+      }
+      const now = Date.now();
+      try {
+        this.ctx.storage.transactionSync(() => {
+          const freshVm = this.getVmRow(vmId);
+          if (!freshVm || freshVm.state !== "running") {
+            throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
+          }
+          const curRef = this.getRefRow(freshVm.ref);
+          if (!curRef || curRef.lease_epoch !== freshVm.lease_epoch) {
+            throw new ApiError(409, "ref_leased", `ref "${freshVm.ref}" lease changed during exec`);
+          }
+          if (curRef.commit_hash !== base || freshVm.head_commit !== base) {
+            throw new ApiError(409, "cas_conflict", `ref "${freshVm.ref}" head changed during exec`);
+          }
+          this.sql.exec(
+            `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
+            built.tree,
+            JSON.stringify(built.treeEntries),
+          );
+          this.sql.exec(
+            `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
+            built.commit,
+            JSON.stringify(built.commitObj),
+          );
+          this.sql.exec(
+            `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)`,
+            built.tree,
+            built.treeBytes,
+            now,
+          );
+          this.sql.exec(
+            `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
+            built.commit,
+            built.commitBytes,
+            now,
+          );
+          this.sql.exec(
+            `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
+            built.commit,
+            built.tree,
+            now,
+            freshVm.ref,
+          );
+          this.sql.exec(`UPDATE vms SET head_commit = ? WHERE vm_id = ?`, built.commit, vmId);
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "cas_conflict" && attempt === 0) continue;
+        throw err;
+      }
+      this.triggerAsyncOutboxFlush();
+      return { changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged };
+    }
+  }
+
+  /** Tells the daemon the staged chunks are committed so its baseline advances. Best effort. */
+  private async ackWorkspaceDelta(vmId: string, staged: StagedWorkspaceDelta): Promise<void> {
+    if (!staged.twoPhase || staged.deltaIds.length === 0) return;
+    try {
+      await callContainerDaemon(this.env, vmId, "/ack_delta", "POST", { vmId, deltaIds: staged.deltaIds });
+    } catch (err) {
+      // The commit is durable; an un-acked chunk is re-reported next time and matches the tree.
+      console.warn("camelfs: ack_delta failed", vmId, err instanceof Error ? err.message : String(err));
+    }
   }
 
   async renewVmLease(vmId: string, leaseS = 600): Promise<{ vmId: string; state: string; leaseExpiresAt: number }> {
@@ -1646,50 +1924,95 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return this.stopVmInternal(vmId, true);
   }
 
+  /**
+   * Stops a VM after committing its uncommitted workspace changes. A command in flight keeps the
+   * VM (the caller sees state "running"); `force` overrides that for lineage deletion and
+   * holder changes. A failed final sync keeps the VM too, so nothing is lost: the alarm retries
+   * after STOP_SYNC_RETRY_MS, up to STOP_SYNC_MAX_FAILURES times.
+   */
   private async stopVmInternal(
     vmId: string,
     commitWorkspace: boolean,
+    opts?: { force?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
     if (vm.state !== "running") {
       return { vmId: vm.vm_id, state: vm.state, commit: vm.head_commit, unbilledMs: 0 };
     }
+    if (this.activeExecs.has(vmId) && !opts?.force) {
+      return { vmId: vm.vm_id, state: "running", commit: vm.head_commit, unbilledMs: 0 };
+    }
+    const inProgress = this.stopping.get(vmId);
+    if (inProgress) {
+      await inProgress.catch(() => {});
+      return this.stopVmInternal(vmId, commitWorkspace, opts);
+    }
+    const run = this.stopVmLocked(vm, commitWorkspace);
+    this.stopping.set(vmId, run);
+    try {
+      return await run;
+    } finally {
+      this.stopping.delete(vmId);
+    }
+  }
 
+  private async stopVmLocked(
+    vm: VmRow,
+    commitWorkspace: boolean,
+  ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
+    const vmId = vm.vm_id;
     let headCommit = vm.head_commit;
+    let lost = false;
     if (commitWorkspace) {
-      const delta = await callContainerDaemon<ContainerDeltaResponse>(
-        this.env,
-        vmId,
-        "/collect_delta",
-        "POST",
-        { vmId },
-      ).catch(() => ({ puts: [], deletes: [] }));
-      if ((delta.puts?.length ?? 0) > 0 || (delta.deletes?.length ?? 0) > 0) {
-        const baseObj = await this.getCommitFast(headCommit);
-        const cr = await this.applyWorkspaceDelta(
-          headCommit,
-          baseObj.tree,
-          `agent:${vm.holder}`,
-          "vm stop: final workspace sync",
-          delta,
-        );
-        if (cr.changed) {
-          this.sql.exec(
-            `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ? AND commit_hash = ?`,
-            cr.commit,
-            cr.tree,
-            Date.now(),
-            vm.ref,
-            headCommit,
+      try {
+        const staged = await this.collectWorkspaceDelta(vmId);
+        if (staged.updates.length > 0) {
+          const cr = await this.commitStagedDelta(
+            vmId,
+            `agent:${vm.holder}`,
+            "vm stop: final workspace sync",
+            staged,
           );
-          headCommit = cr.commit;
+          if (cr.changed) headCommit = cr.commit;
+        }
+      } catch (err) {
+        if (isVmLostError(err)) {
+          lost = true; // the container is gone; so is anything uncommitted
+        } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES) {
+          const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
+          this.sql.exec(
+            `UPDATE vms SET sync_failures = sync_failures + 1, last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?)
+             WHERE vm_id = ?`,
+            retryAt - (vm.idle_timeout_s > 0 ? vm.idle_timeout_s * 1000 : 0),
+            retryAt,
+            vmId,
+          );
+          await this.scheduleReapAlarm();
+          const apiErr = err instanceof ApiError ? err : null;
+          throw new ApiError(
+            apiErr?.status && apiErr.status >= 500 ? apiErr.status : 503,
+            "final_sync_failed",
+            `vm "${vmId}" kept running: final workspace sync failed (${apiErr?.code ?? "error"}: ${
+              err instanceof Error ? err.message : String(err)
+            }); retrying`,
+          );
+        } else {
+          console.error("camelfs: final workspace sync failed repeatedly; stopping vm with uncommitted changes", {
+            vmId,
+            failures: (vm.sync_failures ?? 0) + 1,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
     }
 
-    await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
-    await destroyContainerInstance(this.env, vmId).catch(() => {});
+    if (!lost) {
+      await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
+    }
+    await destroyContainerInstance(this.env, vmId).catch((err) => {
+      console.error("camelfs: destroy container on stop", vmId, err);
+    });
     await this.leaseRef({
       ref: vm.ref,
       holder: vm.holder,
@@ -1700,14 +2023,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const now = Date.now();
     const aliveMs = Math.max(now - vm.created_at, 0);
     const unbilledMs = Math.max(aliveMs - vm.billed_ms, 0);
+    const finalState = lost ? "lost" : "stopped";
     this.sql.exec(
-      `UPDATE vms SET state = 'stopped', head_commit = ?, last_active_at = ?, billed_ms = billed_ms + ? WHERE vm_id = ?`,
+      `UPDATE vms SET state = ?, head_commit = ?, last_active_at = ?, billed_ms = billed_ms + ? WHERE vm_id = ? AND state = 'running'`,
+      finalState,
       headCommit,
       now,
       unbilledMs,
       vmId,
     );
-    return { vmId, state: "stopped", commit: headCommit, unbilledMs };
+    return { vmId, state: finalState, commit: headCommit, unbilledMs };
   }
 
   async getVm(vmId: string): Promise<CamelFsVmInfo> {
@@ -1725,21 +2050,48 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
   }
 
+  /** Admin/ops view of this lineage's VM rows (most recent first). */
+  async listVms(opts?: { limit?: number }): Promise<CamelFsVmRow[]> {
+    this.requireLineage();
+    const limit = opts?.limit && opts.limit > 0 ? Math.min(opts.limit, 200) : 50;
+    const rows = this.sql
+      .exec(`SELECT * FROM vms ORDER BY created_at DESC LIMIT ?`, limit)
+      .toArray() as unknown as VmRow[];
+    return rows.map((vm) => ({
+      vmId: vm.vm_id,
+      ref: vm.ref,
+      holder: vm.holder,
+      state: vm.state,
+      headCommit: vm.head_commit,
+      createdAt: vm.created_at,
+      lastActiveAt: vm.last_active_at,
+      leaseExpiresAt: vm.lease_expires_at,
+      idleTimeoutS: vm.idle_timeout_s,
+      syncFailures: vm.sync_failures ?? 0,
+      execInFlight: this.activeExecs.has(vm.vm_id),
+    }));
+  }
+
   private async scheduleReapAlarm(): Promise<void> {
     const running = this.sql
-      .exec(`SELECT last_active_at, idle_timeout_s, lease_expires_at FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
+      vm_id: string;
       last_active_at: number;
       idle_timeout_s: number;
       lease_expires_at: number;
     }>;
     let nextAt = Number.POSITIVE_INFINITY;
     for (const vm of running) {
+      if (this.activeExecs.has(vm.vm_id)) continue; // execVm re-arms when it finishes
       if (vm.lease_expires_at > 0) nextAt = Math.min(nextAt, vm.lease_expires_at);
       if (vm.idle_timeout_s > 0) nextAt = Math.min(nextAt, vm.last_active_at + vm.idle_timeout_s * 1000);
     }
     if (Number.isFinite(nextAt)) {
-      await this.ctx.storage.setAlarm(Math.max(nextAt, Date.now() + 1000));
+      // One alarm per DO: never push out an earlier one (an outbox retry, a pending reap).
+      const existing = await this.ctx.storage.getAlarm();
+      const wanted = Math.max(nextAt, Date.now() + 1000);
+      await this.ctx.storage.setAlarm(existing !== null && existing < wanted ? existing : wanted);
     }
   }
 
@@ -1757,15 +2109,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       lease_expires_at: number;
     }>;
     for (const vm of running) {
+      if (this.activeExecs.has(vm.vm_id)) continue;
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
       if (leaseExpired || idleExpired) {
-        await this.stopVmInternal(vm.vm_id, true).catch(() => {});
+        await this.stopVmInternal(vm.vm_id, true).catch((err) => {
+          console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
+        });
       }
     }
     await this.scheduleReapAlarm();
     if (this.countOutbox() > 0) {
-      await this.ctx.storage.setAlarm(Date.now() + 5_000);
+      const existing = await this.ctx.storage.getAlarm();
+      const wanted = Date.now() + 5_000;
+      await this.ctx.storage.setAlarm(existing !== null && existing < wanted ? existing : wanted);
     }
   }
 }

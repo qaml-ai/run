@@ -93,6 +93,7 @@ func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 	roSess.MountDir = mountDir
 	roSess.ovMu = &sync.Mutex{}
 	roSess.ovBaseline = make(map[string]commitSig)
+	roSess.ovSeq = make(map[string]uint64)
 	for _, e := range manifest {
 		clean := strings.Trim(path.Clean(e.Path), "/")
 		if clean == "" || clean == "." || e.Type == "dir" {
@@ -107,32 +108,38 @@ func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 	return roSess, nil
 }
 
-// CollectDelta returns O(changed files) puts and deletes since the last CollectDelta or ApplyOps.
+// CollectDelta is the one-shot form: collect everything and ack it at once, so the baseline
+// advances in the same call. The daemon uses it only for clients that do not run the two-phase
+// protocol; see CollectDeltaChunk.
 func (s *MountSession) CollectDelta() (*WorkspaceDelta, error) {
+	res, err := s.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.AckDelta(res.DeltaID); err != nil {
+		return nil, err
+	}
+	return res.Delta, nil
+}
+
+// CollectDeltaChunk returns one bounded, path-ordered chunk of the puts and deletes since the
+// committed baseline WITHOUT advancing it. The baseline moves only on AckDelta(res.DeltaID).
+func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, error) {
 	if !s.overlayMode {
-		return s.Server.CollectDelta()
+		return s.Server.CollectDeltaChunk(opts)
 	}
 	s.ovMu.Lock()
 	defer s.ovMu.Unlock()
 
-	delta := &WorkspaceDelta{}
-	seenDel := make(map[string]struct{})
-	addDel := func(rel string) {
-		rel = strings.Trim(path.Clean(rel), "/")
-		if rel == "" || rel == "." || rel == ".git" || strings.HasPrefix(rel, ".git/") {
-			return
-		}
-		if _, ok := seenDel[rel]; !ok {
-			seenDel[rel] = struct{}{}
-			delta.Deletes = append(delta.Deletes, rel)
-		}
+	type candidate struct {
+		rel  string
+		full string
+		mode os.FileMode
+		sys  any
 	}
-
+	var cands []candidate
 	err := filepath.WalkDir(s.UpperDir, func(full string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if full == s.UpperDir {
+		if walkErr != nil || full == s.UpperDir {
 			return nil
 		}
 		rel, err := filepath.Rel(s.UpperDir, full)
@@ -146,73 +153,139 @@ func (s *MountSession) CollectDelta() (*WorkspaceDelta, error) {
 			}
 			return nil
 		}
-
+		if d.IsDir() {
+			return nil
+		}
 		info, err := os.Lstat(full)
 		if err != nil {
 			return nil
 		}
-		mode := info.Mode()
+		cands = append(cands, candidate{rel: rel, full: full, mode: info.Mode(), sys: info.Sys()})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].rel < cands[j].rel })
+
+	res := &CollectResult{Delta: &WorkspaceDelta{}, DeltaID: newDeltaID()}
+	pend := &pendingDelta{id: res.DeltaID}
+	budget := chunkBudget{opts: opts}
+	seenDel := make(map[string]struct{})
+
+	for _, c := range cands {
+		if budget.skip(c.rel) {
+			continue
+		}
+		if budget.full() {
+			res.HasMore = true
+			break
+		}
+		rel := c.rel
 
 		// OverlayFS whiteout: character device with major=0, minor=0.
-		if mode&os.ModeCharDevice != 0 {
-			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Rdev == 0 {
+		if c.mode&os.ModeCharDevice != 0 {
+			if st, ok := c.sys.(*syscall.Stat_t); ok && st.Rdev == 0 {
 				if _, existed := s.ovBaseline[rel]; existed {
-					addDel(rel)
-					delete(s.ovBaseline, rel)
+					if _, dup := seenDel[rel]; !dup {
+						seenDel[rel] = struct{}{}
+						res.Delta.Deletes = append(res.Delta.Deletes, rel)
+						pend.updates = append(pend.updates, baselineUpdate{path: rel, del: true, seq: s.ovSeq[rel]})
+						budget.add(0)
+						res.NextAfterPath = rel
+					}
 				}
-				return nil
 			}
+			continue
 		}
 
-		if mode.IsDir() {
-			return nil
-		}
-
-		if mode&os.ModeSymlink != 0 {
-			target, err := os.Readlink(full)
+		if c.mode&os.ModeSymlink != 0 {
+			target, err := os.Readlink(c.full)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			sig := commitSig{mode: S_IFLNK | 0o777, linkTarget: target, isSymlink: true}
 			if prev, ok := s.ovBaseline[rel]; !ok || prev != sig {
-				delta.Puts = append(delta.Puts, DeltaPut{
+				res.Delta.Puts = append(res.Delta.Puts, DeltaPut{
 					Path:       rel,
 					Mode:       S_IFLNK | 0o777,
 					LinkTarget: target,
 				})
-				s.ovBaseline[rel] = sig
+				pend.updates = append(pend.updates, baselineUpdate{path: rel, sig: sig, seq: s.ovSeq[rel]})
+				budget.add(int64(len(target)))
+				res.NextAfterPath = rel
 			}
-			return nil
+			continue
 		}
 
-		if mode.IsRegular() {
-			data, err := os.ReadFile(full)
+		if c.mode.IsRegular() {
+			data, err := os.ReadFile(c.full)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			perm := uint32(mode.Perm())
+			perm := uint32(c.mode.Perm())
 			if perm == 0 {
 				perm = 0o644
 			}
 			fullMode := S_IFREG | perm
 			sig := commitSig{hash: sha256.Sum256(data), mode: fullMode}
 			if prev, ok := s.ovBaseline[rel]; !ok || prev != sig {
-				delta.Puts = append(delta.Puts, DeltaPut{
+				res.Delta.Puts = append(res.Delta.Puts, DeltaPut{
 					Path: rel,
 					Mode: fullMode,
 					Data: data,
 				})
-				s.ovBaseline[rel] = sig
+				pend.updates = append(pend.updates, baselineUpdate{path: rel, sig: sig, seq: s.ovSeq[rel]})
+				budget.add(int64(len(data)))
+				res.NextAfterPath = rel
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	sort.Strings(delta.Deletes)
-	sort.Slice(delta.Puts, func(i, j int) bool { return delta.Puts[i].Path < delta.Puts[j].Path })
-	return delta, nil
+	if res.Delta.Deletes == nil {
+		res.Delta.Deletes = []string{}
+	}
+	s.ovPending.add(pend)
+	return res, nil
+}
+
+// AckDelta advances the committed baseline for the paths reported by CollectDeltaChunk under
+// deltaID. Paths mutated through ApplyOps since that collect keep the newer baseline.
+func (s *MountSession) AckDelta(deltaID string) error {
+	if !s.overlayMode {
+		return s.Server.AckDelta(deltaID)
+	}
+	s.ovMu.Lock()
+	defer s.ovMu.Unlock()
+	pend, ok := s.ovPending.take(deltaID)
+	if !ok {
+		return ErrDeltaUnknown
+	}
+	for _, u := range pend.updates {
+		if s.ovSeq[u.path] != u.seq {
+			continue
+		}
+		if u.del {
+			delete(s.ovBaseline, u.path)
+		} else {
+			s.ovBaseline[u.path] = u.sig
+		}
+	}
+	return nil
+}
+
+// PendingDeltas reports how many collected chunks await an ack.
+func (s *MountSession) PendingDeltas() int {
+	if !s.overlayMode {
+		return s.Server.PendingDeltas()
+	}
+	s.ovMu.Lock()
+	defer s.ovMu.Unlock()
+	return s.ovPending.len()
+}
+
+func (s *MountSession) ovTouchLocked(rel string) {
+	s.ovSeqCounter++
+	s.ovSeq[rel] = s.ovSeqCounter
 }
 
 // ApplyOps applies Worker API writes/deletes/moves directly into the live mounted workspace
@@ -243,6 +316,7 @@ func (s *MountSession) ApplyOps(ops []LiveOp) error {
 				return err
 			}
 			s.ovBaseline[clean] = commitSig{hash: sha256.Sum256(op.Data), mode: S_IFREG | uint32(perm)}
+			s.ovTouchLocked(clean)
 		case "delete":
 			clean := strings.Trim(path.Clean(op.Path), "/")
 			if clean == "" || clean == "." {
@@ -251,6 +325,7 @@ func (s *MountSession) ApplyOps(ops []LiveOp) error {
 			dst := filepath.Join(s.MountDir, filepath.FromSlash(clean))
 			_ = os.RemoveAll(dst)
 			delete(s.ovBaseline, clean)
+			s.ovTouchLocked(clean)
 		case "move":
 			fromClean := strings.Trim(path.Clean(op.From), "/")
 			toClean := strings.Trim(path.Clean(op.Path), "/")
@@ -269,6 +344,8 @@ func (s *MountSession) ApplyOps(ops []LiveOp) error {
 				delete(s.ovBaseline, fromClean)
 				s.ovBaseline[toClean] = sig
 			}
+			s.ovTouchLocked(fromClean)
+			s.ovTouchLocked(toClean)
 		}
 	}
 	return nil
