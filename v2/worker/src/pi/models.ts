@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   calculateCost,
   createAssistantMessageEventStream,
@@ -7,6 +8,7 @@ import {
   type Api,
   type ApiStreamOptions,
   type AssistantMessage,
+  type AssistantMessageEvent,
   type Context as PiAiContext,
   type ImageContent,
   type Message as PiAiMessage,
@@ -613,17 +615,37 @@ interface ResolvedStreamOverride {
   deploymentName?: string;
 }
 
+export interface BlockedImagesStore {
+  isBlocked(imageId: string): boolean;
+  block(imageIds: readonly string[], reason: string): void;
+}
+
 interface RequestImageStorage {
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
+  blockedImages?: BlockedImagesStore;
+}
+
+const POISONED_IMAGE_ERROR_RE =
+  /\b(?:content_filter|content_management_policy|ResponsibleAIPolicyViolation|jailbreak|prohibited_content|image_parse_error|invalid_image|invalid_image_format|unsupported_image)\b|content (?:management )?policy|safety (?:policy|system|filter)|could not process image|unable to process (?:the )?image|unsupported image|corrupt(?:ed)? image|malformed image|image (?:is )?(?:invalid|corrupt|too large|exceeds)|invalid image|filtered due to the prompt/i;
+
+export function isPoisonedImageError(errorMessage: string | undefined): boolean {
+  return Boolean(errorMessage && POISONED_IMAGE_ERROR_RE.test(errorMessage));
+}
+
+function imageBlockId(block: ImageContent, stored: Omit<ImageReference, "nonce"> | undefined): string {
+  if (stored) return stored.key;
+  return `inline:${createHash("sha256").update(block.data).digest("hex").slice(0, 32)}`;
 }
 
 function prepareRequestImages(
   model: Model<Api>,
   context: TranscriptContext,
-  { tenantId, mediaBucket }: RequestImageStorage,
-): { context: TranscriptContext; allowed: Set<string> } {
+  { tenantId, mediaBucket, blockedImages }: RequestImageStorage,
+  extraBlocked?: ReadonlySet<string>,
+): { context: TranscriptContext; allowed: Set<string>; includedImageIds: string[] } {
   const allowed = new Set<string>();
+  const includedImageIds: string[] = [];
   const anthropic = model.api === "anthropic-messages" ||
     /(?:^|[/.])anthropic(?:[/.]|$)/i.test(`${model.provider}/${model.id}`);
   const imageLimit = anthropic ? FILE_LIMITS.requestAnthropicImages : FILE_LIMITS.requestImages;
@@ -639,18 +661,24 @@ function prepareRequestImages(
       return { type: "text", text: "[image omitted: reserved request marker]" };
     }
     const stored = readStoredPiImage(block, tenantId);
-    if (!mediaBucket) {
-      if (stored) throw new Error("MEDIA_BUCKET is required to read stored images");
-      return block;
-    }
     // PDFs share Pi's image block but have a separate file budget.
     if (block.mimeType === "application/pdf") return block;
+    const imgId = imageBlockId(block, stored);
+    if (extraBlocked?.has(imgId) || blockedImages?.isBlocked(imgId)) {
+      return { type: "text", text: "[image omitted: rejected by model policy]" };
+    }
+    if (!mediaBucket) {
+      if (stored) throw new Error("MEDIA_BUCKET is required to read stored images");
+      includedImageIds.push(imgId);
+      return block;
+    }
     const size = stored ? 4 * Math.ceil(stored.size / 3) : block.data.length;
     if (count >= imageLimit || bytes + size > FILE_LIMITS.requestImageBase64Bytes) {
       return { type: "text", text: "[image omitted: request image budget exceeded]" };
     }
     count++;
     bytes += size;
+    includedImageIds.push(imgId);
     if (!stored) return block;
 
     const reference: ImageReference = { ...stored, nonce: crypto.randomUUID() };
@@ -677,7 +705,7 @@ function prepareRequestImages(
       messages[index] = { ...message, content };
     }
   }
-  return { context: messages ? { ...context, messages } : context, allowed };
+  return { context: messages ? { ...context, messages } : context, allowed, includedImageIds };
 }
 
 function imageRequestFetch(transport: typeof fetch, codex: boolean): typeof fetch {
@@ -705,7 +733,7 @@ function imageRequestFetch(transport: typeof fetch, codex: boolean): typeof fetc
   };
 }
 
-function wrapStreamsWithOverrides(
+export function wrapStreamsWithOverrides(
   streams: ProviderStreams,
   resolvePerModel: (
     model: Model<Api>,
@@ -716,10 +744,12 @@ function wrapStreamsWithOverrides(
     model: Model<Api>,
     context: TranscriptContext,
     options?: ApiStreamOptions<Api> | SimpleStreamOptions,
+    extraBlocked?: ReadonlySet<string>,
   ): Promise<{
     model: Model<Api>;
     context: TranscriptContext;
     options: ApiStreamOptions<Api> | SimpleStreamOptions;
+    includedImageIds: string[];
   }> => {
     options?.signal?.throwIfAborted();
     const resolved = await resolvePerModel(model);
@@ -757,7 +787,7 @@ function wrapStreamsWithOverrides(
           return baseFetch(input, { ...init, headers });
         }
       : options?.fetch;
-    const prepared = prepareRequestImages(nextModel, context, imageStorage);
+    const prepared = prepareRequestImages(nextModel, context, imageStorage, extraBlocked);
     const useCodexSse = prepared.allowed.size > 0 && nextModel.api === "openai-codex-responses";
     if (imageStorage.mediaBucket && prepared.allowed.size > 0) {
       const transport = streamingFetch(customFetch ?? baseFetch, imageStorage.mediaBucket, {
@@ -770,6 +800,7 @@ function wrapStreamsWithOverrides(
     return {
       model: nextModel,
       context: prepared.context,
+      includedImageIds: prepared.includedImageIds,
       options: {
         ...(options ?? {}),
         ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
@@ -784,17 +815,149 @@ function wrapStreamsWithOverrides(
     };
   };
 
+  const runWithPoisonedImageRetry = (
+    mode: "stream" | "streamSimple",
+    model: Model<Api>,
+    context: TranscriptContext,
+    options?: ApiStreamOptions<Api> | SimpleStreamOptions,
+  ) => {
+    // Fast path when no persistent image quarantine store is configured.
+    if (!imageStorage.blockedImages) {
+      return lazyStream(
+        model,
+        async () => {
+          const adapted = await adapt(model, context, options);
+          return mode === "stream"
+            ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
+            : streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
+        },
+        undefined,
+        options?.signal,
+      );
+    }
+
+    const out = createAssistantMessageEventStream();
+    void (async () => {
+      try {
+        const invoke = async (extraBlocked?: ReadonlySet<string>) => {
+          const adapted = await adapt(model, context, options, extraBlocked);
+          const inner =
+            mode === "stream"
+              ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
+              : streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
+          return { adapted, inner };
+        };
+
+        const first = await invoke();
+        const included = first.adapted.includedImageIds;
+        const canRetry = included.length > 0;
+        let emittedOutput = false;
+        let retryReason: string | null = null;
+        const held: AssistantMessageEvent[] = [];
+
+        try {
+          for await (const ev of first.inner) {
+            if (ev.type === "error") {
+              const errMsg = ev.error?.errorMessage || "";
+              if (canRetry && !emittedOutput && !options?.signal?.aborted && isPoisonedImageError(errMsg)) {
+                retryReason = errMsg;
+                break;
+              }
+              for (const h of held) out.push(h);
+              held.length = 0;
+              out.push(ev);
+              out.end(ev.error);
+              return;
+            }
+            if (ev.type === "done") {
+              for (const h of held) out.push(h);
+              held.length = 0;
+              out.push(ev);
+              out.end(ev.message);
+              return;
+            }
+            if (
+              ev.type === "text_delta" ||
+              ev.type === "toolcall_start" ||
+              ev.type === "toolcall_delta" ||
+              ev.type === "toolcall_end" ||
+              ev.type === "thinking_delta"
+            ) {
+              emittedOutput = true;
+              if (held.length > 0) {
+                for (const h of held) out.push(h);
+                held.length = 0;
+              }
+              out.push(ev);
+            } else if (canRetry && !emittedOutput) {
+              held.push(ev);
+            } else {
+              out.push(ev);
+            }
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (canRetry && !emittedOutput && !options?.signal?.aborted && isPoisonedImageError(errMsg)) {
+            retryReason = errMsg;
+          } else {
+            throw err;
+          }
+        }
+
+        if (retryReason !== null) {
+          imageStorage.blockedImages!.block(included, retryReason);
+          console.warn(
+            JSON.stringify({
+              event: "poisoned_images_quarantined",
+              tenantId: imageStorage.tenantId,
+              model: `${model.provider}/${model.id}`,
+              count: included.length,
+              error: retryReason.slice(0, 240),
+            }),
+          );
+          const retry = await invoke(new Set(included));
+          let finalMsg: AssistantMessage | undefined;
+          for await (const ev of retry.inner) {
+            out.push(ev);
+            if (ev.type === "done") finalMsg = ev.message;
+            if (ev.type === "error") finalMsg = ev.error;
+          }
+          out.end(finalMsg ?? (await retry.inner.result()));
+          return;
+        }
+
+        for (const h of held) out.push(h);
+        out.end(await first.inner.result());
+      } catch (err) {
+        const aborted = Boolean(options?.signal?.aborted);
+        const errMessage: AssistantMessage = {
+          role: "assistant",
+          content: [],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: aborted ? "aborted" : "error",
+          errorMessage: err instanceof Error ? err.message : String(err),
+          timestamp: Date.now(),
+        };
+        out.push({ type: "error", reason: aborted ? "aborted" : "error", error: errMessage });
+        out.end(errMessage);
+      }
+    })();
+    return out;
+  };
+
   return {
-    stream: (model, context, options) =>
-      lazyStream(model, async () => {
-        const adapted = await adapt(model, context, options);
-        return streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>);
-      }, undefined, options?.signal),
-    streamSimple: (model, context, options) =>
-      lazyStream(model, async () => {
-        const adapted = await adapt(model, context, options);
-        return streams.streamSimple(adapted.model, adapted.context, adapted.options as SimpleStreamOptions);
-      }, undefined, options?.signal),
+    stream: (model, context, options) => runWithPoisonedImageRetry("stream", model, context, options),
+    streamSimple: (model, context, options) => runWithPoisonedImageRetry("streamSimple", model, context, options),
   };
 }
 
@@ -1265,11 +1428,17 @@ export interface BuildPiModelsOptions {
   getOutputSchema?: () => Record<string, unknown> | null | undefined;
   /** Optional synthetic cost per mock model call (for spend-limit testing). */
   mockCostPerCallUsd?: number;
+  /** Persistent per-agent quarantine store for images rejected by provider content/format policies. */
+  blockedImages?: BlockedImagesStore;
 }
 
 export async function buildPiModels(options: BuildPiModelsOptions): Promise<MutableModels> {
   const { env, tenantId } = options;
-  const imageStorage = { tenantId, mediaBucket: env.MEDIA_BUCKET };
+  const imageStorage: RequestImageStorage = {
+    tenantId,
+    mediaBucket: env.MEDIA_BUCKET,
+    ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
+  };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
   const requestedRef = options.rawModel ? parsePiModelRef(options.rawModel, env) : null;

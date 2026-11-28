@@ -97,6 +97,7 @@ import {
   parsePiModelRef,
   PI_COMPACT_RESERVE_TOKENS,
   resolveTenantByokProvider,
+  type BlockedImagesStore,
 } from "./models.ts";
 
 const BG = BACKGROUND_CONTEXT;
@@ -327,6 +328,55 @@ export class PiAgentEngine {
   private lastAppliedAgentConfigFp = "";
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
   private resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null = null;
+  private blockedImagesCache: Set<string> | null = null;
+
+  private getBlockedImagesStore(): BlockedImagesStore {
+    const load = (): Set<string> => {
+      if (this.blockedImagesCache) return this.blockedImagesCache;
+      const set = new Set<string>();
+      try {
+        const row = this.host.ctx.storage.sql
+          .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'blocked_image_ids' LIMIT 1`)
+          .toArray()[0];
+        if (row?.v) {
+          const parsed = JSON.parse(row.v) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (typeof item === "string" && item) set.add(item);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed/missing kv entry and start fresh.
+      }
+      this.blockedImagesCache = set;
+      return set;
+    };
+    return {
+      isBlocked: (imageId: string) => load().has(imageId),
+      block: (imageIds: readonly string[]) => {
+        const set = load();
+        let added = false;
+        for (const id of imageIds) {
+          if (id && !set.has(id)) {
+            set.add(id);
+            added = true;
+          }
+        }
+        if (!added) return;
+        const list = [...set].slice(-200);
+        this.blockedImagesCache = new Set(list);
+        try {
+          this.host.ctx.storage.sql.exec(
+            `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('blocked_image_ids', ?1)`,
+            JSON.stringify(list),
+          );
+        } catch {
+          // Best-effort persistence; in-memory quarantine still prevents immediate loops.
+        }
+      },
+    };
+  }
 
   constructor(host: PiAgentHost) {
     this.host = host;
@@ -342,6 +392,7 @@ export class PiAgentEngine {
             keyScope: cfg.keyScope ?? null,
             rawModel: cfg.model,
             getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+            blockedImages: this.getBlockedImagesStore(),
           });
         }
 
@@ -1506,6 +1557,7 @@ export class PiAgentEngine {
       rawModel: cfg.model,
       prefetchedCredentials: Object.keys(prefetchedCredentials).length > 0 ? prefetchedCredentials : undefined,
       getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+      blockedImages: this.getBlockedImagesStore(),
     });
   }
 
