@@ -1,4 +1,5 @@
 import { DAY_MS, utcDate } from "../../../shared/ops-types.ts";
+import type { OAuthGrantRecord } from "./oauth.ts";
 import type { StoredSignupSource } from "./ops-metadata.ts";
 import type { OpsRegisteredTenant, TenantOpsSnapshot } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
@@ -28,6 +29,7 @@ export interface V1OpsHistoryArchive {
   sourceSnapshot: string;
   tenants: V1OpsHistoryTenant[];
   signupSources?: StoredSignupSource[];
+  oauthGrants?: OAuthGrantRecord[];
 }
 
 export interface OpsSnapshotOptions {
@@ -416,5 +418,27 @@ export function mergeV1SignupSources(
     out.set(tenantId, { ...source, tenantId });
   }
   for (const [id, source] of live) out.set(id, source);
+  return out;
+}
+
+/** Merge historical v1 OAuth grants for MCP/Acquisition tabs, remapping migrated tenant IDs and deduplicating by grantId. */
+export function mergeV1OAuthGrants(
+  live: OAuthGrantRecord[],
+  archive: V1OpsHistoryArchive | null,
+  liveTenants: OpsRegisteredTenant[] = [],
+): OAuthGrantRecord[] {
+  if (!archive?.oauthGrants?.length) return live;
+  const seen = new Set(live.map((g) => g.grantId));
+  const match = indexRegistrations(liveTenants);
+  const registrations = new Map(archive.tenants.map((tenant) => [tenant.reg.tenantId, tenant.reg]));
+  const out = [...live];
+  for (const grant of archive.oauthGrants) {
+    if (!grant || typeof grant.grantId !== "string" || seen.has(grant.grantId)) continue;
+    seen.add(grant.grantId);
+    const reg = registrations.get(grant.tenantId);
+    const index = reg ? match(reg) : undefined;
+    const tenantId = index === undefined ? grant.tenantId : liveTenants[index]!.tenantId;
+    out.push({ ...grant, tenantId });
+  }
   return out;
 }

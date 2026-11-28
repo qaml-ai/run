@@ -65,6 +65,7 @@ import {
   createV1OpsTenantMatcher,
   findLiveV1OpsTenant,
   loadV1OpsHistory,
+  mergeV1OAuthGrants,
   mergeV1OpsHistory,
   mergeV1SignupSources,
   type OpsHistoryTenant,
@@ -2040,14 +2041,15 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/acquisition", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants }, grants, r2Sources, archive] = await Promise.all([
+    const [{ tenants }, liveGrants, r2Sources, archive] = await Promise.all([
       collectTenants(c.env, Math.max(Number(days), 90)),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
       loadAllSignupSources(c.env),
       loadV1OpsHistory(c.env),
     ]);
-    const sources = mergeV1SignupSources(r2Sources, archive,
-      tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg));
+    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
+    const sources = mergeV1SignupSources(r2Sources, archive, liveRegs);
+    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
     return c.json(buildAcquisition(tenants, grants, days, sources), 200, { "Cache-Control": "no-store" });
   });
 
@@ -2056,14 +2058,17 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const days = parseDaysOrThrow(c.req.query("days"));
     const now = Date.now();
     const win = parseAdminWindow(days, now);
-    const [{ tenants }, grants] = await Promise.all([
+    const [{ tenants }, liveGrants, archive] = await Promise.all([
       collectTenants(c.env, Number(days) * 2 + 2, {
         currentFromMs: win.from,
         currentUntilMs: win.until,
         previousFromMs: win.previousFrom,
       }),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
+      loadV1OpsHistory(c.env),
     ]);
+    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
+    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
     return c.json(buildUsage(tenants, grants, days, now), 200, { "Cache-Control": "no-store" });
   });
 
@@ -2085,10 +2090,13 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/mcp", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants }, grants] = await Promise.all([
+    const [{ tenants }, liveGrants, archive] = await Promise.all([
       collectTenants(c.env, Math.max(Number(days), 90)),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
+      loadV1OpsHistory(c.env),
     ]);
+    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
+    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
     return c.json(buildMcp(tenants, grants, days), 200, { "Cache-Control": "no-store" });
   });
 

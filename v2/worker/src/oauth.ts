@@ -48,7 +48,8 @@ const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as co
 export type OAuthAuthMethod = (typeof AUTH_METHODS)[number];
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-const CLIENT_ID_RE = /^mcp_[A-Za-z0-9_-]{8,128}$/;
+// Allow both v2 random hex IDs (`mcp_<32hex>`) and migrated v1 stateless signed client IDs (`mcp_<b64url>.<sig>`).
+const CLIENT_ID_RE = /^mcp_[A-Za-z0-9._-]{8,512}$/;
 const CSRF_COOKIE_NAME = "cr_oauth_csrf";
 const MAX_FORM_BYTES = 64 * 1024;
 const MAX_REGISTER_BYTES = 32 * 1024;
@@ -545,7 +546,7 @@ async function readFormOrJsonParams(request: Request): Promise<URLSearchParams> 
 }
 
 async function loadClient(env: Env, clientId: string | null | undefined): Promise<OAuthClientRecord | null> {
-  if (!clientId || !CLIENT_ID_RE.test(clientId)) return null;
+  if (!clientId || !CLIENT_ID_RE.test(clientId) || clientId.includes("..")) return null;
   return storeGetJson<OAuthClientRecord>(env, clientKey(clientId));
 }
 
