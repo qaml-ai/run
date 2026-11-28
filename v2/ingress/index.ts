@@ -3,6 +3,7 @@ import { handleOpsRequest, type OpsEnv } from "./ops.ts";
 
 export interface Env extends ConsoleEnv, OpsEnv {
   V2: { fetch(request: Request): Promise<Response> };
+  AGENT_OPENAI_APPS_CHALLENGE?: string;
 }
 
 const isApiHost = (hostname: string) => hostname === "run.camelai.com" || hostname === "agents.camelai.dev";
@@ -76,6 +77,14 @@ export default {
     }
     if (isApiHost(hostname) && pathname === "/mcp" && !request.headers.has("upgrade")) {
       return env.V2.fetch(request);
+    }
+    if (isApiHost(hostname) && pathname === "/.well-known/openai-apps-challenge" && (request.method === "GET" || request.method === "HEAD")) {
+      const challenge = env.AGENT_OPENAI_APPS_CHALLENGE?.trim();
+      if (!challenge) return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+      return new Response(request.method === "HEAD" ? null : challenge, {
+        status: 200,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+      });
     }
     if (isApiHost(hostname) && isOAuthDiscoveryPath(pathname)) {
       return env.V2.fetch(request);
