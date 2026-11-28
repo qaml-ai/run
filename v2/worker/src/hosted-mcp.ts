@@ -219,7 +219,7 @@ Most tools accept either an agent's key or its ID (agt_...).`,
 
 Tools: list_schedules, add_schedule, delete_schedule.
 Each schedule wakes an agent with a prompt using one of:
-- cron (5-field UTC cron expression, e.g. "0 9 * * 1-5")
+- cron (5-field cron expression, e.g. "0 9 * * 1-5"; UTC by default, or timeZone for local wall-clock time)
 - intervalSeconds (repeat every N seconds)
 - runAt (ISO-8601 timestamp or Unix ms for a one-shot run)
 
@@ -2029,14 +2029,14 @@ function createTenantMcpServer(
   register(
     "add_schedule",
     "Add agent schedule",
-    "Create or upsert a scheduled wake-up on an agent using cron (5-field UTC), intervalSeconds, or one-shot runAt.",
+    "Create or upsert a scheduled wake-up on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
     {
       agent: agentParam,
       id: z.string().min(1).max(80).optional().describe("Optional schedule ID to upsert"),
       name: z.string().min(1).max(80).optional().describe("Alias for id"),
       prompt: z.string().min(1).optional().describe("Prompt / message to send when the schedule fires"),
       text: z.string().min(1).optional().describe("Alias for prompt (v1 compatibility)"),
-      cron: z.string().min(1).optional().describe("5-field UTC cron expression, e.g. '0 9 * * 1-5'"),
+      cron: z.string().min(1).optional().describe("5-field cron expression, e.g. '0 9 * * 1-5' (UTC unless timeZone is set)"),
       cronExpr: z.string().min(1).optional().describe("Alias for cron"),
       intervalSeconds: z.number().int().min(1).optional().describe("Repeat interval in seconds"),
       everySeconds: z.number().int().min(1).optional().describe("Alias for intervalSeconds"),
@@ -2044,10 +2044,8 @@ function createTenantMcpServer(
         .union([z.string(), z.number()])
         .optional()
         .describe("One-shot ISO-8601 timestamp or Unix ms"),
-      timezone: z
-        .string()
-        .optional()
-        .describe("Optional timezone note (note: v2 cron expressions currently evaluate in UTC)"),
+      timeZone: z.string().optional().describe("IANA timezone for cron, e.g. America/Chicago (default UTC)"),
+      timezone: z.string().optional().describe("Alias for timeZone"),
       enabled: z.boolean().optional().describe("Whether the schedule is enabled (default true)"),
     },
     { ...addAnn, openWorldHint: true },
@@ -2062,6 +2060,8 @@ function createTenantMcpServer(
       intervalSeconds,
       everySeconds,
       runAt,
+      timeZone,
+      timezone,
       enabled,
     }) => {
       const effectivePrompt = (prompt ?? text)?.trim();
@@ -2076,6 +2076,7 @@ function createTenantMcpServer(
           : {}),
         ...(cron ?? cronExpr ? { cron: (cron ?? cronExpr)!.trim() } : {}),
         ...(runAt !== undefined ? { runAt } : {}),
+        ...((timeZone ?? timezone) !== undefined ? { timeZone: timeZone ?? timezone } : {}),
         ...(enabled !== undefined ? { enabled } : {}),
         prompt: effectivePrompt,
       });

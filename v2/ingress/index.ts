@@ -75,6 +75,10 @@ export default {
     if (hostname === "run.camelai.com" && (pathname === "/v2" || pathname.startsWith("/v2/"))) {
       return env.V2.fetch(request);
     }
+    // V2-L1: keep existing external webhook URLs usable after migration.
+    if (isApiHost(hostname) && request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname)) {
+      return env.V2.fetch(request);
+    }
     if (isApiHost(hostname) && pathname === "/mcp" && !request.headers.has("upgrade")) {
       return env.V2.fetch(request);
     }

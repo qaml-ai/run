@@ -27,6 +27,7 @@ import {
   validateRefName,
 } from "./lib/repo-diff.ts";
 import {
+  channelUsesAuthorizationSignature,
   createChannelRecord,
   deleteChannelRecord,
   handleChannelInbound,
@@ -92,6 +93,7 @@ import {
   normalizeCompactOnIdleConfig,
   toApiErrorResponse,
   type AgentUpsertInput,
+  type ChannelWebhookSettings,
   type Env,
   type QueueMessagePayload,
   type StartRunInput,
@@ -616,8 +618,9 @@ app.post("/v2/billing/credits", async (c) => {
 });
 
 app.put("/v2/definitions/:slug", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
+  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
+  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const slug = c.req.param("slug");
   const config = (await c.req.json()) as AgentUpsertInput;
   if (config.compactOnIdle !== undefined) {
@@ -1125,14 +1128,13 @@ async function getAgentTarget(
   idOrKey: string,
   operation: "read" | "run" | "input" | "admin",
   allowQueryToken = false,
+  allowAdmin = false,
 ) {
-  const creds = await parseRequestCredentials(env, req, { allowQueryToken });
-  if (creds.kind === "admin") {
-    throw new ApiError(401, "unauthorized", "Missing Bearer token");
-  }
+  const creds = await parseRequestCredentials(env, req, { allowQueryToken, allowAdmin });
+  if (!creds.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
     credKind: creds.kind,
-    tokenHash: creds.tokenHash,
+    tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     idOrKey,
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
@@ -1149,10 +1151,8 @@ async function getAgentTarget(
 }
 
 app.put("/v2/agents/:key", async (c) => {
-  const creds = await parseRequestCredentials(c.env, c.req.raw);
-  if (creds.kind === "admin") {
-    throw new ApiError(401, "unauthorized", "Missing Bearer token");
-  }
+  const creds = await parseRequestCredentials(c.env, c.req.raw, { allowAdmin: true });
+  if (!creds.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const key = c.req.param("key").trim();
   if (!key) {
     throw new ApiError(400, "invalid_request", "Agent key cannot be empty");
@@ -1198,7 +1198,7 @@ app.put("/v2/agents/:key", async (c) => {
   const tenantStub = getTenantStub(c.env, creds.tenantId);
   const prep = await tenantStub.authorizeAndPrepareAgent({
     credKind: creds.kind,
-    tokenHash: creds.tokenHash,
+    tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     key,
     input,
@@ -1239,6 +1239,7 @@ app.put("/v2/agents/:key", async (c) => {
         tenantId: prep.tenantId,
         key,
         model: input.model ?? defCfg?.model,
+        thinkingLevel: input.thinkingLevel !== undefined ? input.thinkingLevel : defCfg?.thinkingLevel,
         keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
         initialModel: prep.model,
         instructions: input.instructions ?? defCfg?.instructions,
@@ -1554,12 +1555,13 @@ app.get("/v2/agents/:idOrKey/inputs", async (c) => {
 });
 
 app.post("/v2/agents/:idOrKey/schedules", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin", false, true);
   const body = (await c.req.json()) as {
     id?: string;
     intervalSeconds?: number;
     cron?: string;
     cronExpr?: string;
+    timeZone?: string;
     runAt?: string | number;
     enabled?: boolean;
     prompt: string;
@@ -1693,30 +1695,38 @@ app.get("/v2/admin/voice/elevenlabs", (c) => handleAdminElevenLabsDiagnostics(c)
 app.post("/v2/admin/voice/elevenlabs/reset", (c) => handleAdminElevenLabsReset(c));
 
 app.post("/v2/channels", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
+  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
+  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const body = (await c.req.json()) as {
+    id?: string;
     kind?: "slack" | "email" | "http";
     name?: string;
     definition?: string;
     agentConfig?: AgentUpsertInput;
     outboundUrl?: string;
     secret?: string;
+    webhookSettings?: ChannelWebhookSettings;
   };
+  if (body.id !== undefined && auth.kind !== "admin") {
+    throw new ApiError(403, "forbidden", "Only an admin can specify a channel ID");
+  }
   const created = await createChannelRecord(c.env, auth.tenantId, body);
   return c.json(created, 201);
 });
 
 app.get("/v2/channels", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
+  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
+  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const channels = await listChannelRecords(c.env, auth.tenantId);
   return c.json({ channels });
 });
 
 app.delete("/v2/channels/:id", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
+  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
+  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const deleted = await deleteChannelRecord(c.env, auth.tenantId, c.req.param("id"));
   if (!deleted) {
     throw new ApiError(404, "not_found", "Channel not found");
@@ -1724,22 +1734,33 @@ app.delete("/v2/channels/:id", async (c) => {
   return c.json({ deleted: true });
 });
 
-app.post("/v2/channels/:id/inbound", async (c) => {
+app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) => {
   let authedTenantId: string | undefined;
   if (c.req.header("Authorization")) {
-    const auth = await authenticateRequest(c.env, c.req.raw);
-    assertTenantScope(auth);
-    authedTenantId = auth.tenantId;
+    try {
+      const auth = await authenticateRequest(c.env, c.req.raw);
+      assertTenantScope(auth);
+      authedTenantId = auth.tenantId;
+    } catch (error) {
+      // A webhook may use Authorization for its own token or HMAC. Invalid
+      // CamelRun credentials retain their error on every other channel.
+      if (!(await channelUsesAuthorizationSignature(c.env, c.req.param("id")))) throw error;
+    }
   }
   const rawBody = await c.req.text();
+  const isLegacyWebhook = c.req.path.startsWith("/channels/webhook/");
   const out = await handleChannelInbound(
     c.env,
     c.req.param("id"),
     rawBody,
     c.req.raw.headers,
     authedTenantId,
+    // Legacy v1 webhook receivers (e.g. external cron/NAS radars) expect an
+    // immediate 202 Accepted while multi-agent runs execute durably in AgentDO.
+    { wait: !isLegacyWebhook },
   );
-  return c.json(out);
+  // Preserve Slack's challenge response; accepted deliveries use HTTP 202 on both URLs.
+  return c.json(out, typeof out.challenge === "string" ? 200 : 202);
 });
 
 app.post("/v2/transcriptions", async (c) => {

@@ -1,4 +1,5 @@
 import type { DurableObject } from "cloudflare:workers";
+import type { AgentChange } from "@earendil-works/pi-durable";
 import type { TenantDO } from "./tenant-do.ts";
 import type { ToolImageRef } from "./tool-images.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -74,6 +75,17 @@ export interface AuthContext {
   keyId?: string;
   agentId?: string;
   scopes: string[];
+}
+
+export interface ChannelWebhookSettings {
+  signatureType?: "hmac-sha256" | "token";
+  signatureHeader?: string;
+  signaturePrefix?: string;
+  signatureEncoding?: "hex" | "base64";
+  promptPrefix?: string;
+  sender?: string;
+  idHeader?: string;
+  conversationKey?: string;
 }
 
 export type BuiltinSuite =
@@ -217,6 +229,7 @@ export interface AgentConfig {
   key: string;
   engine?: AgentEngine;
   model: string;
+  thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
   instructions: string;
   definition?: string | null;
@@ -241,6 +254,7 @@ export interface AgentConfig {
 export interface AgentUpsertInput {
   engine?: AgentEngine;
   model?: string;
+  thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
   instructions?: string;
   definition?: string;
@@ -398,6 +412,7 @@ export interface ScheduleRecord {
   id: string;
   intervalSeconds: number | null;
   cronExpr: string | null;
+  timeZone?: string;
   prompt: string;
   nextDueAt: number;
   enabled: boolean;

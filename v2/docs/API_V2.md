@@ -119,6 +119,7 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
 - `POST /v2/agents/:idOrKey/fork`: `{ key?: string, atSeq?: number }` -> creates forked agent + forked `camelfs` repo/lineage!
 - `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown }` -> resumes paused `input_required` run!
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
+  - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
 
@@ -127,6 +128,10 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
 - `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
 - `POST /v2/channels` / `POST /v2/channels/:id/inbound`: Slack & Email/HTTP inbound routing into keyed channel agents, queuing outbound replies.
+  - `POST /channels/webhook/:id` serves migrated external webhook URLs. Both inbound routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200.
+  - Channel creation accepts `webhookSettings`: `signatureType` (`hmac-sha256` or `token`), `signatureHeader`, `signaturePrefix`, `signatureEncoding` (`hex` or `base64`), `promptPrefix`, `sender`, `idHeader`, and `conversationKey`. A configured JSON prompt wraps the payload as untrusted input. Secrets beginning with `whsec_` decode the remaining base64 as the HMAC key. Without a custom signature header, `x-camelrun-signature` and `x-slack-signature` remain supported.
+  - Non-empty delivery IDs from the configured header, `idempotency-key`, or `webhook-id` are deduplicated per channel for seven days.
+  - Admins may preserve an `id` matching `ch_<20 lowercase hex characters>`. Custom IDs are forbidden for tenant tokens. Channel management, definition and agent upserts, and schedule creation accept `X-Admin-Key` with an explicit `X-Tenant-Id`.
 - `POST /v2/transcriptions`, `POST /v2/speech`, `POST /v2/images`, `GET /v2/images/:id` (backed by R2).
 - `POST /v2/media`: upload a raster image once (raw `image/png`, `image/jpeg`, `image/webp`, or `image/gif`, or JSON `{ data: "<base64>", contentType?: string }`, up to 10 MiB and 4096×4096 px; WebP and GIF first frames are converted to PNG). Returns `{ id, url: "/v2/images/:id?exp=...&sig=...", expiresAt, contentType, width, height, sizeBytes }` where `id` (`img_...`) can be referenced in `POST /v2/images/render` `files`. Uploaded media requires either the owning tenant's bearer token or the short-lived HMAC-signed URL (`Cache-Control: private`; unauthenticated requests return `401` and cross-tenant requests return `404`).
 - `GET /v2/media/:id` / `GET /v2/images/:id`: serves tenant media; generated images from `POST /v2/images` remain publicly cacheable, while `POST /v2/media` uploads require tenant bearer auth or a valid signed `?exp=...&sig=...` link.

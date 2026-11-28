@@ -60,7 +60,7 @@ import {
   type SignupSource,
   type StoredSignupSource,
 } from "./ops-metadata.ts";
-import { getTenantStub, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant-do.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant-do.ts";
 import {
   createV1OpsTenantMatcher,
   findLiveV1OpsTenant,
@@ -72,7 +72,7 @@ import {
 } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
 
-export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
+export { CONSOLE_ACCOUNTS_DO_NAME } from "./tenant-do.ts";
 
 const DEFAULT_STAFF_DOMAINS = ["camelai.com", "qaml.ai"];
 const FANOUT_CONCURRENCY = 20;

@@ -1230,7 +1230,7 @@ export class PiAgentEngine {
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
     const resolvedModel = this.currentModels?.getModel(modelRef.provider, modelRef.modelId);
     const thinkingLevel: AgentChange["thinkingLevel"] =
-      modelRef.provider === "azure" && resolvedModel?.reasoning ? "low" : null;
+      cfg.thinkingLevel ?? (modelRef.provider === "azure" && resolvedModel?.reasoning ? "low" : null);
 
     return {
       model: modelRef,

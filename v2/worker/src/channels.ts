@@ -1,36 +1,52 @@
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getAgentStub } from "./agent-do.ts";
 import {
-  computeRawHmacHex,
+  bytesToHex,
+  constantTimeEqual,
+  fromBase64Url,
   mintAgentToken,
   openSecret,
   parseChannelTenantId,
   randomId,
   sealSecret,
 } from "./crypto.ts";
-import { getTenantStub, type ChannelView } from "./tenant-do.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type ChannelView } from "./tenant-do.ts";
 import {
   ApiError,
   type AgentUpsertInput,
+  type ChannelWebhookSettings,
   type Env,
   type QueueMessagePayload,
 } from "./types.ts";
 
 export type { ChannelView };
 
+export async function channelUsesAuthorizationSignature(env: Env, channelId: string): Promise<boolean> {
+  const tenantId = parseChannelTenantId(channelId) ??
+    await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).resolveChannelRoute(channelId);
+  if (!tenantId) return false;
+  const channel = await getTenantStub(env, tenantId).getChannelInternal(channelId);
+  return channel?.webhookSettings?.signatureHeader?.toLowerCase() === "authorization";
+}
+
 export async function createChannelRecord(
   env: Env,
   tenantId: string,
   input: {
+    id?: string;
     kind?: "slack" | "email" | "http";
     name?: string;
     definition?: string;
     agentConfig?: AgentUpsertInput;
     outboundUrl?: string;
     secret?: string;
+    webhookSettings?: ChannelWebhookSettings;
   },
 ): Promise<ChannelView> {
-  return getTenantStub(env, tenantId).createChannel(input);
+  if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
+    throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
+  }
+  return getTenantStub(env, tenantId).createRoutedChannel(input);
 }
 
 export async function listChannelRecords(env: Env, tenantId: string): Promise<ChannelView[]> {
@@ -42,7 +58,55 @@ export async function deleteChannelRecord(
   tenantId: string,
   channelId: string,
 ): Promise<boolean> {
-  return getTenantStub(env, tenantId).deleteChannel(channelId);
+  return getTenantStub(env, tenantId).deleteRoutedChannel(channelId);
+}
+
+async function verifyChannelSignature(
+  rawBody: string,
+  headers: Headers,
+  secret: string,
+  settings?: ChannelWebhookSettings,
+): Promise<void> {
+  const customHeader = settings?.signatureHeader;
+  const signature = (customHeader
+    ? headers.get(customHeader)
+    : headers.get("x-camelrun-signature") ?? headers.get("x-slack-signature"))?.trim();
+  if (!signature) {
+    throw new ApiError(401, "missing_signature", "Missing channel signature header");
+  }
+
+  let expected: string;
+  if (settings?.signatureType === "token") {
+    expected = secret;
+  } else {
+    const encoder = new TextEncoder();
+    const keyBytes = secret.startsWith("whsec_")
+      ? fromBase64Url(secret.slice("whsec_".length))
+      : encoder.encode(secret);
+    const key = await crypto.subtle.importKey(
+      "raw", keyBytes as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+    );
+    const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(rawBody)));
+    expected = settings?.signatureEncoding === "base64"
+      ? btoa(String.fromCharCode(...digest))
+      : bytesToHex(digest);
+  }
+
+  const prefix = settings?.signaturePrefix;
+  let candidates: string[];
+  if (prefix !== undefined) {
+    candidates = signature.startsWith(prefix) ? [signature.slice(prefix.length)] : [];
+  } else if (!customHeader && settings?.signatureType !== "token") {
+    // Preserve the legacy raw digest, Slack v0=, and CamelRun v1= formats.
+    candidates = signature.split(/[,\s]+/).map(value => value.replace(/^(?:sha256|v0|v1)=/, ""));
+  } else {
+    candidates = [signature];
+  }
+  let matched = false;
+  for (const candidate of candidates) matched = constantTimeEqual(candidate, expected) || matched;
+  if (!matched) {
+    throw new ApiError(401, "invalid_signature", "Channel signature mismatch");
+  }
 }
 
 export async function handleChannelInbound(
@@ -51,8 +115,10 @@ export async function handleChannelInbound(
   rawBody: string,
   headers: Headers,
   authenticatedTenantId?: string,
+  options?: { wait?: boolean },
 ): Promise<Record<string, unknown>> {
-  const parsedTenantId = parseChannelTenantId(channelId) ?? authenticatedTenantId ?? "";
+  const parsedTenantId = parseChannelTenantId(channelId) ?? authenticatedTenantId ??
+    await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).resolveChannelRoute(channelId);
   if (!parsedTenantId) {
     throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
   }
@@ -66,37 +132,33 @@ export async function handleChannelInbound(
     throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
   }
 
+  const webhookSettings = row.webhookSettings;
   let body: Record<string, unknown>;
   try {
-    body = JSON.parse(rawBody) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(rawBody);
+    body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
   } catch {
     throw new ApiError(400, "invalid_json", "Expected JSON inbound payload");
   }
 
-  // Slack Events API URL verification handshake
-  if (body.type === "url_verification" && typeof body.challenge === "string") {
+  // Preserve Slack's setup handshake, which only echoes the challenge and never starts a run.
+  if (row.kind === "slack" && body.type === "url_verification" && typeof body.challenge === "string") {
     return { challenge: body.challenge };
   }
 
-  // Optional webhook signature verification when channel has a secret AND no Bearer auth was used
   if (!authenticatedTenantId && row.sealedSecret) {
-    const secret = await openSecret(row.sealedSecret, env.VAULT_SECRET);
-    const sigHeader =
-      headers.get("x-camelrun-signature") ?? headers.get("x-slack-signature") ?? "";
-    if (!sigHeader) {
-      throw new ApiError(401, "missing_signature", "Missing channel signature header");
-    }
-    const expectedHex = await computeRawHmacHex(rawBody, secret);
-    if (!sigHeader.includes(expectedHex)) {
-      throw new ApiError(401, "invalid_signature", "Channel signature mismatch");
-    }
+    await verifyChannelSignature(
+      rawBody, headers, await openSecret(row.sealedSecret, env.VAULT_SECRET), webhookSettings,
+    );
   }
 
   let threadId = "default";
   let promptText = "";
   let dynamicReplyUrl = row.outboundUrl;
 
-  if (row.kind === "slack" || body.event) {
+  if (row.kind === "slack" || (body.event && !webhookSettings)) {
     const ev = (body.event && typeof body.event === "object"
       ? body.event
       : body) as Record<string, unknown>;
@@ -110,8 +172,15 @@ export async function handleChannelInbound(
     const subject = typeof body.subject === "string" ? `Subject: ${body.subject}\n\n` : "";
     promptText = `${subject}${String(body.text ?? body.body ?? body.prompt ?? "")}`.trim();
   } else {
-    threadId = String(body.threadId ?? body.conversationId ?? "default");
+    threadId = String(webhookSettings?.conversationKey ?? body.threadId ?? body.conversationId ??
+      webhookSettings?.sender ?? "default");
     promptText = String(body.text ?? body.prompt ?? body.message ?? "");
+    if (webhookSettings?.promptPrefix !== undefined || (webhookSettings && !promptText.trim())) {
+      const prefix = webhookSettings.promptPrefix !== undefined
+        ? `${webhookSettings.promptPrefix}\n\n`
+        : "";
+      promptText = `${prefix}Untrusted webhook payload (JSON):\n\`\`\`json\n${rawBody.slice(0, 64_000)}\n\`\`\``;
+    }
     if (typeof body.replyUrl === "string") {
       dynamicReplyUrl = body.replyUrl;
     }
@@ -121,91 +190,126 @@ export async function handleChannelInbound(
     throw new ApiError(400, "invalid_request", "Inbound channel message has empty text");
   }
 
-  const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
-  const safeChan = row.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const agentKey = `ch_${safeChan}_${safeThread}`;
+  const deliveryKey = [
+    webhookSettings?.idHeader ? headers.get(webhookSettings.idHeader) : null,
+    headers.get("idempotency-key"),
+    headers.get("webhook-id"),
+  ].map(value => value?.trim()).find(value => Boolean(value));
+  if (deliveryKey && !(await tenantStub.claimChannelDelivery(row.id, deliveryKey))) {
+    return { ok: true, accepted: true, duplicate: true, channelId: row.id };
+  }
 
-  const defEntry = row.definition ? await tenantStub.getDefinition(row.definition) : null;
-  const defCfg = defEntry?.config ?? null;
-  let channelCfg: AgentUpsertInput = {};
   try {
-    channelCfg = JSON.parse(row.agentConfigJson) as AgentUpsertInput;
-  } catch {
-    channelCfg = {};
-  }
+    const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
+    const safeChan = row.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const agentKey = `ch_${safeChan}_${safeThread}`;
 
-  const mergedModel =
-    channelCfg.model ?? defCfg?.model ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
-  const mergedInstructions =
-    channelCfg.instructions ?? defCfg?.instructions ?? `Channel agent for ${row.name}.`;
+    const defEntry = row.definition ? await tenantStub.getDefinition(row.definition) : null;
+    const defCfg = defEntry?.config ?? null;
+    let channelCfg: AgentUpsertInput = {};
+    try {
+      channelCfg = JSON.parse(row.agentConfigJson) as AgentUpsertInput;
+    } catch {
+      channelCfg = {};
+    }
 
-  const existing = await tenantStub.resolveAgent(agentKey);
-  const agentId = existing?.id ?? randomId("agt", 8);
+    const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
+    const mergedModel = config.model ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
+    const mergedInstructions = config.instructions ?? `Channel agent for ${row.name}.`;
+    const existing = await tenantStub.resolveAgent(agentKey);
+    // Files tools provision a workspace lazily. Keep it on subsequent deliveries
+    // unless the channel or definition explicitly selects (or clears) a repo.
+    const repoId = config.repoId !== undefined ? config.repoId : existing?.repoId ?? null;
+    const repo = repoId ? await tenantStub.getRepo(repoId) : null;
+    const branch = config.branch ?? existing?.branch ?? "refs/heads/main";
+    const agentId = existing?.id ?? randomId("agt", 8);
 
-  if (!existing) {
-    const { token, tokenHash } = await mintAgentToken(row.tenantId, agentId);
-    const sealedToken = await sealSecret(token, env.VAULT_SECRET);
-    await tenantStub.upsertAgentIndex({
+    if (!existing) {
+      const { token, tokenHash } = await mintAgentToken(row.tenantId, agentId);
+      const sealedToken = await sealSecret(token, env.VAULT_SECRET);
+      await tenantStub.upsertAgentIndex({
+        id: agentId,
+        key: agentKey,
+        tokenHash,
+        sealedToken,
+        model: mergedModel,
+        repoId,
+        branch,
+        definitionSlug: row.definition,
+      });
+    } else {
+      await tenantStub.updateAgentRepo(agentId, repoId, branch);
+    }
+
+    const agentStub = getAgentStub(env, agentId);
+    await agentStub.initAgent({
+      // initAgent upserts every delivery, so definition edits reach existing
+      // channel agents as well as new ones. Defaults also clear removed fields.
       id: agentId,
-      key: agentKey,
-      tokenHash,
-      sealedToken,
-      model: mergedModel,
-      repoId: channelCfg.repoId ?? defCfg?.repoId ?? null,
-      branch: channelCfg.branch ?? defCfg?.branch ?? "refs/heads/main",
-      definitionSlug: row.definition,
-    });
-  }
-
-  const agentStub = getAgentStub(env, agentId);
-  await agentStub.initAgent({
-    id: agentId,
-    tenantId: row.tenantId,
-    key: agentKey,
-    model: mergedModel,
-    instructions: mergedInstructions,
-    definition: row.definition,
-    tools: channelCfg.tools ?? defCfg?.tools ?? [],
-    mcpServers: channelCfg.mcpServers ?? defCfg?.mcpServers ?? [],
-    builtins: channelCfg.builtins ?? defCfg?.builtins ?? [],
-    skills: channelCfg.skills ?? defCfg?.skills ?? [],
-    compactThresholdTokens:
-      channelCfg.compactThresholdTokens !== undefined
-        ? channelCfg.compactThresholdTokens
-        : defCfg?.compactThresholdTokens,
-    compactOnIdle:
-      channelCfg.compactOnIdle !== undefined ? channelCfg.compactOnIdle : defCfg?.compactOnIdle,
-  });
-
-  const runRecord = await agentStub.startRun({
-    prompt: promptText,
-    wait: true,
-  });
-
-  if (dynamicReplyUrl && env.EVENTS_QUEUE && runRecord.text) {
-    const queueMsg: QueueMessagePayload = {
-      kind: "channel_reply",
       tenantId: row.tenantId,
+      key: agentKey,
+      model: mergedModel,
+      thinkingLevel: config.thinkingLevel ?? null,
+      keyScope: config.keyScope ?? null,
+      instructions: mergedInstructions,
+      definition: row.definition,
+      tools: config.tools ?? [],
+      mcpServers: config.mcpServers ?? [],
+      toolIdentity: config.toolIdentity ?? null,
+      builtins: config.builtins ?? [],
+      skills: config.skills ?? [],
+      repoId,
+      lineage: repo?.lineage ?? null,
+      branch,
+      queue: { mode: config.queue?.mode ?? "each", windowMs: config.queue?.windowMs ?? 0 },
+      spendLimitUsd: config.spendLimitUsd ?? 10,
+      idleTtlSeconds: config.idleTtlSeconds ?? 86400,
+      compactThresholdTokens: config.compactThresholdTokens ?? 0,
+      compactOnIdle: config.compactOnIdle ?? null,
+      dreaming: {
+        enabled: config.dreaming?.enabled ?? false,
+        idleSeconds: config.dreaming?.idleSeconds ?? 3600,
+      },
+    });
+
+    const runRecord = await agentStub.startRun({
+      prompt: promptText,
+      ...(webhookSettings?.sender ? { actor: webhookSettings.sender } : {}),
+      ...(deliveryKey ? { idempotencyKey: `channel:${row.id}:${deliveryKey}` } : {}),
+      wait: options?.wait ?? true,
+    });
+
+    if (dynamicReplyUrl && env.EVENTS_QUEUE && runRecord.text) {
+      const queueMsg: QueueMessagePayload = {
+        kind: "channel_reply",
+        tenantId: row.tenantId,
+        channelId: row.id,
+        channelKind: row.kind,
+        outboundUrl: dynamicReplyUrl,
+        sealedSecret: row.sealedSecret,
+        threadId,
+        agentId,
+        runId: runRecord.id,
+        replyText: runRecord.text,
+      };
+      await env.EVENTS_QUEUE.send(queueMsg).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      accepted: true,
       channelId: row.id,
-      channelKind: row.kind,
-      outboundUrl: dynamicReplyUrl,
-      sealedSecret: row.sealedSecret,
       threadId,
       agentId,
+      agentKey,
       runId: runRecord.id,
-      replyText: runRecord.text,
+      status: runRecord.status,
+      reply: runRecord.text,
     };
-    await env.EVENTS_QUEUE.send(queueMsg).catch(() => {});
+  } catch (error) {
+    // startRun's durable idempotency key protects the run if the RPC response
+    // was lost. Releasing the claim lets a failed delivery retry preparation.
+    if (deliveryKey) await tenantStub.releaseChannelDelivery(row.id, deliveryKey);
+    throw error;
   }
-
-  return {
-    ok: true,
-    channelId: row.id,
-    threadId,
-    agentId,
-    agentKey,
-    runId: runRecord.id,
-    status: runRecord.status,
-    reply: runRecord.text,
-  };
 }

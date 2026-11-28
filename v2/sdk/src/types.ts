@@ -350,8 +350,8 @@ export interface ChannelConfig {
 export interface ChannelInfo extends ChannelConfig { id: string; createdAt?: number; }
 export interface WebhookEndpoint { id: string; url: string; events: string[]; enabled?: boolean; secret?: string; createdAt?: number; }
 
-export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; intervalSeconds?: number; enabled?: boolean; }
-export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
+export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
+export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
 export interface WorkflowRunResult<TResult = unknown> { id?: string; status?: string; result?: TResult; output?: TResult; [key: string]: unknown; }
 
 export interface TranscribeInput {

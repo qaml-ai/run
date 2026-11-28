@@ -12,6 +12,7 @@ import {
   settlementDueAt,
 } from "./pi/settlement-outbox.ts";
 import { parseRunFiles } from "./run-files.ts";
+import { computeNextScheduleDue, validateScheduleTimeZone } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import {
   ApiError,
@@ -39,6 +40,8 @@ import {
 } from "./types.ts";
 import { deliverWebhookMessage, enqueueWebhookEvent } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
+
+export { computeNextScheduleDue } from "./schedules.ts";
 
 interface WsAttachment {
   tools: string[];
@@ -209,6 +212,7 @@ export class AgentDO extends DurableObject<Env> {
         id TEXT PRIMARY KEY,
         interval_seconds INTEGER,
         cron_expr TEXT,
+        time_zone TEXT,
         prompt TEXT NOT NULL,
         next_due_at INTEGER NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1
@@ -239,6 +243,10 @@ export class AgentDO extends DurableObject<Env> {
       );
     `);
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
+    const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
+    if (!scheduleColumns.some((column) => column.name === "time_zone")) {
+      this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
+    }
     const runColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
     if (!runColumns.some((column) => column.name === "spend_limit_usd")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN spend_limit_usd REAL");
@@ -1590,15 +1598,16 @@ export class AgentDO extends DurableObject<Env> {
         id: string;
         interval_seconds: number | null;
         cron_expr: string | null;
+        time_zone: string | null;
         prompt: string;
-      }>(`SELECT id, interval_seconds, cron_expr, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
+      }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
       .toArray();
 
     for (const sch of dueSchedules) {
       if (!sch.interval_seconds && !sch.cron_expr) {
         this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
       } else {
-        const nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now);
+        const nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
         this.ctx.storage.sql.exec(
           `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
           nextDue,
@@ -1756,12 +1765,13 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity">> & {
       id: string;
       tenantId: string;
       key: string;
       initialModel?: string;
       compactOnIdle?: Partial<CompactOnIdleConfig> | null;
+      toolIdentity?: AgentConfig["toolIdentity"] | null;
     },
     initialRun?: { input: StartRunInput; hints?: StartRunHints },
   ): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
@@ -1783,6 +1793,11 @@ export class AgentDO extends DurableObject<Env> {
         incoming.initialModel ??
         this.env.DEFAULT_MODEL ??
         DEFAULT_MODEL_ID,
+      ...(incoming.thinkingLevel !== undefined
+        ? { thinkingLevel: incoming.thinkingLevel }
+        : existing?.thinkingLevel !== undefined
+          ? { thinkingLevel: existing.thinkingLevel }
+          : {}),
       keyScope:
         incoming.keyScope !== undefined
           ? (incoming.keyScope?.trim() || null)
@@ -1794,7 +1809,9 @@ export class AgentDO extends DurableObject<Env> {
           : (existing?.definition ?? null),
       tools: incoming.tools ?? existing?.tools ?? [],
       mcpServers: incoming.mcpServers ?? existing?.mcpServers ?? [],
-      toolIdentity: incoming.toolIdentity ?? existing?.toolIdentity,
+      toolIdentity: incoming.toolIdentity !== undefined
+        ? incoming.toolIdentity ?? undefined
+        : existing?.toolIdentity,
       builtins: incoming.builtins ?? existing?.builtins ?? [],
       skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
       queue: {
@@ -2119,6 +2136,7 @@ export class AgentDO extends DurableObject<Env> {
       tenantId: cfg.tenantId,
       engine: "pi",
       model: cfg.model,
+      ...(cfg.thinkingLevel !== undefined ? { thinkingLevel: cfg.thinkingLevel } : {}),
       keyScope: cfg.keyScope ?? null,
       instructions: cfg.instructions,
       definition: cfg.definition,
@@ -2509,6 +2527,7 @@ export class AgentDO extends DurableObject<Env> {
         id: string;
         interval_seconds: number | null;
         cron_expr: string | null;
+        time_zone: string | null;
         prompt: string;
         next_due_at: number;
         enabled: number;
@@ -2518,6 +2537,7 @@ export class AgentDO extends DurableObject<Env> {
       id: r.id,
       intervalSeconds: r.interval_seconds,
       cronExpr: r.cron_expr,
+      ...(r.time_zone ? { timeZone: r.time_zone } : {}),
       prompt: r.prompt,
       nextDueAt: r.next_due_at,
       enabled: Boolean(r.enabled),
@@ -2530,6 +2550,7 @@ export class AgentDO extends DurableObject<Env> {
     intervalSeconds?: number;
     cron?: string;
     cronExpr?: string;
+    timeZone?: string;
     runAt?: string | number;
     enabled?: boolean;
     prompt: string;
@@ -2543,6 +2564,7 @@ export class AgentDO extends DurableObject<Env> {
         ? Math.floor(body.intervalSeconds)
         : null;
     const cronExpr = (body.cronExpr ?? body.cron)?.trim() || null;
+    const timeZone = validateScheduleTimeZone(body.timeZone);
     let parsedRunAt: number | null = null;
     if (body.runAt !== undefined && body.runAt !== null && body.runAt !== "") {
       const ms = typeof body.runAt === "number" ? body.runAt : Date.parse(body.runAt);
@@ -2564,19 +2586,21 @@ export class AgentDO extends DurableObject<Env> {
     const nextDueAt =
       parsedRunAt !== null && !intervalSeconds && !cronExpr
         ? parsedRunAt
-        : computeNextScheduleDue(intervalSeconds, cronExpr, Date.now());
+        : computeNextScheduleDue(intervalSeconds, cronExpr, Date.now(), timeZone);
     this.ctx.storage.sql.exec(
-      `INSERT INTO schedules (id, interval_seconds, cron_expr, prompt, next_due_at, enabled)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+      `INSERT INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
        ON CONFLICT(id) DO UPDATE SET
          interval_seconds = excluded.interval_seconds,
          cron_expr = excluded.cron_expr,
+         time_zone = excluded.time_zone,
          prompt = excluded.prompt,
          next_due_at = excluded.next_due_at,
          enabled = excluded.enabled`,
       id,
       intervalSeconds,
       cronExpr,
+      timeZone ?? null,
       body.prompt.trim(),
       nextDueAt,
       enabled ? 1 : 0,
@@ -2586,6 +2610,7 @@ export class AgentDO extends DurableObject<Env> {
       id,
       intervalSeconds,
       cronExpr,
+      ...(timeZone ? { timeZone } : {}),
       prompt: body.prompt.trim(),
       nextDueAt,
       enabled,
@@ -2756,54 +2781,4 @@ export class AgentDO extends DurableObject<Env> {
       return toApiErrorResponse(err);
     }
   }
-}
-
-function matchCronField(field: string, value: number): boolean {
-  if (field === "*") return true;
-  for (const part of field.split(",")) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith("*/")) {
-      const step = Number.parseInt(trimmed.slice(2), 10);
-      if (step > 0 && value % step === 0) return true;
-    } else if (trimmed.includes("-")) {
-      const [loStr, hiStr] = trimmed.split("-");
-      const lo = Number.parseInt(loStr ?? "0", 10);
-      const hi = Number.parseInt(hiStr ?? "0", 10);
-      if (value >= lo && value <= hi) return true;
-    } else {
-      if (Number.parseInt(trimmed, 10) === value) return true;
-    }
-  }
-  return false;
-}
-
-function computeNextScheduleDue(
-  intervalSeconds: number | null,
-  cronExpr: string | null,
-  fromMs: number,
-): number {
-  if (intervalSeconds && intervalSeconds > 0) {
-    return fromMs + intervalSeconds * 1000;
-  }
-  if (cronExpr) {
-    const parts = cronExpr.trim().split(/\s+/);
-    if (parts.length === 5) {
-      const [minF, hourF, domF, monF, dowF] = parts as [string, string, string, string, string];
-      const baseMinuteMs = Math.floor(fromMs / 60_000) * 60_000 + 60_000;
-      for (let i = 0; i < 10_080; i++) {
-        const candidateMs = baseMinuteMs + i * 60_000;
-        const d = new Date(candidateMs);
-        if (
-          matchCronField(minF, d.getUTCMinutes()) &&
-          matchCronField(hourF, d.getUTCHours()) &&
-          matchCronField(domF, d.getUTCDate()) &&
-          matchCronField(monF, d.getUTCMonth() + 1) &&
-          matchCronField(dowF, d.getUTCDay())
-        ) {
-          return candidateMs;
-        }
-      }
-    }
-  }
-  return fromMs + 60_000;
 }

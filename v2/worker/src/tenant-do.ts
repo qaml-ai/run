@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { CamelFsClient } from "./camelfs.ts";
-import { mintChannelId, openSecret, randomId, sealSecret } from "./crypto.ts";
+import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import {
   compareSlug,
@@ -16,6 +16,7 @@ import {
   normalizeCompactOnIdleConfig,
   type AgentUpsertInput,
   type AuthContext,
+  type ChannelWebhookSettings,
   type Env,
   type ProviderApiStyle,
   type ProviderCredentials,
@@ -87,6 +88,7 @@ export interface ChannelView {
   name: string;
   definition: string | null;
   outboundUrl: string | null;
+  webhookSettings?: ChannelWebhookSettings;
   createdAt: number;
 }
 
@@ -95,6 +97,19 @@ export interface ChannelInternalRecord extends ChannelView {
   agentConfigJson: string;
   sealedSecret: string | null;
 }
+
+export interface ChannelCreateInput {
+  id?: string;
+  kind?: "slack" | "email" | "http";
+  name?: string;
+  definition?: string;
+  agentConfig?: AgentUpsertInput;
+  outboundUrl?: string;
+  secret?: string;
+  webhookSettings?: ChannelWebhookSettings;
+}
+
+export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
 export interface OpsRegisteredTenant {
   tenantId: string;
@@ -247,6 +262,7 @@ export class TenantDO extends DurableObject<Env> {
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
   private lastKeyTouchAt = new Map<string, number>();
+  private channelMutation: Promise<unknown> = Promise.resolve();
 
   private ensureSql(): void {
     if (this.schemaReady) return;
@@ -363,6 +379,12 @@ export class TenantDO extends DurableObject<Env> {
         sealed_secret TEXT,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS channel_deliveries (
+        delivery_key TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_deliveries_created ON channel_deliveries(created_at);
       CREATE TABLE IF NOT EXISTS active_leases (
         run_id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL,
@@ -386,6 +408,10 @@ export class TenantDO extends DurableObject<Env> {
         PRIMARY KEY (scope, provider)
       );
     `);
+    const channelColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(channels)").toArray();
+    if (!channelColumns.some(({ name }) => name === "webhook_settings_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN webhook_settings_json TEXT");
+    }
     const providerColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(provider_keys)").toArray();
     if (!providerColumns.some(({ name }) => name === "model_aliases_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN model_aliases_json TEXT");
@@ -1631,8 +1657,8 @@ export class TenantDO extends DurableObject<Env> {
    * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
    */
   async authorizeAndPrepareAgent(params: {
-    credKind: "tenant" | "agent";
-    tokenHash: string;
+    credKind: "tenant" | "agent" | "admin";
+    tokenHash?: string;
     agentIdFromToken?: string;
     key: string;
     input: AgentUpsertInput;
@@ -1666,7 +1692,7 @@ export class TenantDO extends DurableObject<Env> {
       const ok = this.verifyAgentTokenSync(
         profile,
         params.agentIdFromToken ?? "",
-        params.tokenHash,
+        params.tokenHash ?? "",
       );
       if (!ok) throw new ApiError(401, "unauthorized", "Invalid agent token");
       throw new ApiError(
@@ -1676,9 +1702,12 @@ export class TenantDO extends DurableObject<Env> {
       );
     }
 
-    const verified = this.verifyApiKeySync(profile, params.tokenHash);
-    if (!verified) {
-      throw new ApiError(401, "unauthorized", "Invalid API key");
+    // The HTTP boundary verifies the admin secret before making this RPC.
+    if (params.credKind !== "admin") {
+      const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
+      if (!verified) {
+        throw new ApiError(401, "unauthorized", "Invalid API key");
+      }
     }
 
     const txResult = this.ctx.storage.transactionSync(() => {
@@ -1839,8 +1868,8 @@ export class TenantDO extends DurableObject<Env> {
    * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
    */
   async authorizeAndPrepareRun(params: {
-    credKind: "tenant" | "agent";
-    tokenHash: string;
+    credKind: "tenant" | "agent" | "admin";
+    tokenHash?: string;
     agentIdFromToken?: string;
     idOrKey: string;
     defaultModel: string;
@@ -1866,8 +1895,11 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     let auth: AuthContext;
-    if (params.credKind === "tenant") {
-      const verified = this.verifyApiKeySync(profile, params.tokenHash);
+    if (params.credKind === "admin") {
+      // The HTTP boundary verifies the admin secret before making this RPC.
+      auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
+    } else if (params.credKind === "tenant") {
+      const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
       if (!verified) throw new ApiError(401, "unauthorized", "Invalid API key");
       auth = {
         kind: "tenant",
@@ -1879,7 +1911,7 @@ export class TenantDO extends DurableObject<Env> {
       const verified = this.verifyAgentTokenSync(
         profile,
         params.agentIdFromToken ?? "",
-        params.tokenHash,
+        params.tokenHash ?? "",
       );
       if (!verified) throw new ApiError(401, "unauthorized", "Invalid agent token");
       auth = {
@@ -2408,16 +2440,72 @@ export class TenantDO extends DurableObject<Env> {
     return true;
   }
 
-  async createChannel(input: {
-    kind?: "slack" | "email" | "http";
-    name?: string;
-    definition?: string;
-    agentConfig?: AgentUpsertInput;
-    outboundUrl?: string;
-    secret?: string;
-  }): Promise<ChannelView> {
+  private serializeChannelMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.channelMutation.then(operation);
+    // A failed import must not prevent subsequent channel operations.
+    this.channelMutation = result.catch(() => undefined);
+    return result;
+  }
+
+  async createRoutedChannel(input: ChannelCreateInput): Promise<ChannelView> {
+    return this.serializeChannelMutation(async () => {
+      const profile = this.requireProfile();
+      if (input.id !== undefined) {
+        if (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id)) {
+          throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
+        }
+        // Reserve before creating the row. A failed import keeps its reservation
+        // for this tenant to retry; another tenant cannot claim its public URL.
+        await getTenantStub(this.env, CONSOLE_ACCOUNTS_DO_NAME).registerChannelRoute(input.id, profile.id);
+      }
+      return this.createChannel(input);
+    });
+  }
+
+  async deleteRoutedChannel(channelId: string): Promise<boolean> {
+    return this.serializeChannelMutation(async () => {
+      const profile = this.requireProfile();
+      const deleted = await this.deleteChannel(channelId);
+      if (!parseChannelTenantId(channelId)) {
+        // Retry registry cleanup even if a previous attempt already removed the row.
+        await getTenantStub(this.env, CONSOLE_ACCOUNTS_DO_NAME).deleteChannelRoute(channelId, profile.id);
+      }
+      return deleted;
+    });
+  }
+
+  async createChannel(input: ChannelCreateInput): Promise<ChannelView> {
     const profile = this.requireProfile();
-    const id = mintChannelId(profile.id);
+    if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
+      throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
+    }
+    const settings = input.webhookSettings;
+    if (settings !== undefined) {
+      if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+        throw new ApiError(400, "invalid_request", "webhookSettings must be an object");
+      }
+      if (settings.signatureType !== undefined && !["hmac-sha256", "token"].includes(settings.signatureType)) {
+        throw new ApiError(400, "invalid_request", "Invalid webhook signatureType");
+      }
+      if (settings.signatureEncoding !== undefined && !["hex", "base64"].includes(settings.signatureEncoding)) {
+        throw new ApiError(400, "invalid_request", "Invalid webhook signatureEncoding");
+      }
+      for (const field of ["signatureHeader", "signaturePrefix", "promptPrefix", "sender", "idHeader", "conversationKey"] as const) {
+        if (settings[field] !== undefined && typeof settings[field] !== "string") {
+          throw new ApiError(400, "invalid_request", `webhookSettings.${field} must be a string`);
+        }
+      }
+      for (const field of ["signatureHeader", "idHeader"] as const) {
+        if (settings[field] !== undefined && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(settings[field])) {
+          throw new ApiError(400, "invalid_request", `webhookSettings.${field} must be a valid header name`);
+        }
+      }
+      if ([settings.signatureType, settings.signatureHeader, settings.signaturePrefix, settings.signatureEncoding].some(value => value !== undefined)
+        && (typeof input.secret !== "string" || !input.secret.trim())) {
+        throw new ApiError(400, "invalid_request", "A webhook signature requires a non-empty secret");
+      }
+    }
+    const id = input.id ?? mintChannelId(profile.id);
     const kind = input.kind === "slack" || input.kind === "email" ? input.kind : "http";
     const name = input.name?.trim() || `${kind}-${id}`;
     const sealedSecret = input.secret
@@ -2426,8 +2514,8 @@ export class TenantDO extends DurableObject<Env> {
     const createdAt = Date.now();
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
       id,
       kind,
       name,
@@ -2435,6 +2523,7 @@ export class TenantDO extends DurableObject<Env> {
       JSON.stringify(input.agentConfig ?? {}),
       input.outboundUrl ?? null,
       sealedSecret,
+      settings === undefined ? null : JSON.stringify(settings),
       createdAt,
     );
 
@@ -2444,6 +2533,7 @@ export class TenantDO extends DurableObject<Env> {
       name,
       definition: input.definition ?? null,
       outboundUrl: input.outboundUrl ?? null,
+      ...(settings === undefined ? {} : { webhookSettings: settings }),
       createdAt,
     };
   }
@@ -2457,8 +2547,9 @@ export class TenantDO extends DurableObject<Env> {
         name: string;
         definition_slug: string | null;
         outbound_url: string | null;
+        webhook_settings_json: string | null;
         created_at: number;
-      }>(`SELECT id, kind, name, definition_slug, outbound_url, created_at FROM channels ORDER BY created_at DESC`)
+      }>(`SELECT id, kind, name, definition_slug, outbound_url, webhook_settings_json, created_at FROM channels ORDER BY created_at DESC`)
       .toArray();
     return rows.map((r) => ({
       id: r.id,
@@ -2466,6 +2557,7 @@ export class TenantDO extends DurableObject<Env> {
       name: r.name,
       definition: r.definition_slug,
       outboundUrl: r.outbound_url,
+      ...(r.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(r.webhook_settings_json) as ChannelWebhookSettings }),
       createdAt: r.created_at,
     }));
   }
@@ -2482,6 +2574,7 @@ export class TenantDO extends DurableObject<Env> {
         agent_config_json: string;
         outbound_url: string | null;
         sealed_secret: string | null;
+        webhook_settings_json: string | null;
         created_at: number;
       }>(`SELECT * FROM channels WHERE id = ?1 LIMIT 1`, channelId)
       .toArray()[0];
@@ -2495,6 +2588,7 @@ export class TenantDO extends DurableObject<Env> {
       agentConfigJson: row.agent_config_json,
       outboundUrl: row.outbound_url,
       sealedSecret: row.sealed_secret,
+      ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
       createdAt: row.created_at,
     };
   }
@@ -2506,7 +2600,28 @@ export class TenantDO extends DurableObject<Env> {
       .toArray();
     if (existing.length === 0) return false;
     this.ctx.storage.sql.exec(`DELETE FROM channels WHERE id = ?1`, channelId);
+    this.ctx.storage.sql.exec(`DELETE FROM channel_deliveries WHERE channel_id = ?1`, channelId);
     return true;
+  }
+
+  async claimChannelDelivery(channelId: string, deliveryKey: string): Promise<boolean> {
+    this.requireProfile();
+    const now = Date.now();
+    // JSON tuple encoding keeps arbitrary caller keys isolated by channel.
+    const key = JSON.stringify([channelId, deliveryKey]);
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(`DELETE FROM channel_deliveries WHERE created_at < ?1`, now - 7 * 86_400_000);
+      return this.ctx.storage.sql.exec(
+        `INSERT INTO channel_deliveries (delivery_key, channel_id, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT DO NOTHING RETURNING delivery_key`,
+        key, channelId, now,
+      ).toArray().length > 0;
+    });
+  }
+
+  async releaseChannelDelivery(channelId: string, deliveryKey: string): Promise<void> {
+    this.requireProfile();
+    this.ctx.storage.sql.exec(`DELETE FROM channel_deliveries WHERE delivery_key = ?1`, JSON.stringify([channelId, deliveryKey]));
   }
 
   // ---- Voice Calls Index & ElevenLabs Provisioning Index ----
@@ -2909,12 +3024,56 @@ export class TenantDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS channel_routes (
+        channel_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
     const opsCols = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(ops_tenants)").toArray();
     if (!opsCols.some(({ name }) => name === "signup_source_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE ops_tenants ADD COLUMN signup_source_json TEXT");
     }
     this.consoleAccountsSchemaReady = true;
+  }
+
+  async registerChannelRoute(channelId: string, tenantId: string): Promise<{ created: boolean }> {
+    this.ensureConsoleAccountTables();
+    if (!/^ch_[a-f0-9]{20}$/.test(channelId) || !tenantId) {
+      throw new ApiError(400, "invalid_request", "A legacy channel id and tenant id are required");
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const existing = this.ctx.storage.sql.exec<{ tenant_id: string }>(
+        `SELECT tenant_id FROM channel_routes WHERE channel_id = ?1`, channelId,
+      ).toArray()[0];
+      if (existing) {
+        if (existing.tenant_id !== tenantId) {
+          throw new ApiError(409, "channel_id_conflict", "Channel id is already registered to another tenant");
+        }
+        return { created: false };
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO channel_routes (channel_id, tenant_id, created_at) VALUES (?1, ?2, ?3)`,
+        channelId, tenantId, Date.now(),
+      );
+      return { created: true };
+    });
+  }
+
+  async resolveChannelRoute(channelId: string): Promise<string | null> {
+    this.ensureConsoleAccountTables();
+    const row = this.ctx.storage.sql.exec<{ tenant_id: string }>(
+      `SELECT tenant_id FROM channel_routes WHERE channel_id = ?1`, channelId,
+    ).toArray()[0];
+    return row?.tenant_id ?? null;
+  }
+
+  async deleteChannelRoute(channelId: string, tenantId?: string): Promise<boolean> {
+    this.ensureConsoleAccountTables();
+    return this.ctx.storage.sql.exec(
+      `DELETE FROM channel_routes WHERE channel_id = ?1 AND (?2 IS NULL OR tenant_id = ?2) RETURNING channel_id`,
+      channelId, tenantId ?? null,
+    ).toArray().length > 0;
   }
 
   private readConsoleAccountById(accountId: string): {

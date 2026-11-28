@@ -760,11 +760,31 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     agent: "mcp-agent-1",
     id: "daily-standup",
     cron: "0 9 * * 1-5",
+    timeZone: "America/Chicago",
     prompt: "Summarize yesterday's work",
   });
   assert.equal(addedCron.isError, false);
   assert.equal(addedCron.json().id, "daily-standup");
   assert.equal(addedCron.json().cronExpr, "0 9 * * 1-5");
+  assert.equal(addedCron.json().timeZone, "America/Chicago");
+
+  const invalidTimeZone = await callTenantTool("add_schedule", {
+    agent: "mcp-agent-1",
+    cron: "0 9 * * 1-5",
+    timeZone: "Not/A_Timezone",
+    prompt: "Invalid timezone must not create a schedule",
+  });
+  assert.equal(invalidTimeZone.isError, true);
+
+  const aliasTimeZone = await callTenantTool("add_schedule", {
+    agent: "mcp-agent-1",
+    id: "daily-standup",
+    cron: "0 9 * * 1-5",
+    timezone: "America/Chicago",
+    prompt: "Summarize yesterday's work",
+  });
+  assert.equal(aliasTimeZone.isError, false);
+  assert.equal(aliasTimeZone.json().timeZone, "America/Chicago");
 
   const addedOneShot = await callTenantTool("add_schedule", {
     agent: "mcp-agent-1",
@@ -778,6 +798,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const listedScheds = await callTenantTool("list_schedules", { agent: "mcp-agent-1" });
   assert.equal(listedScheds.isError, false);
   assert.equal(listedScheds.json().schedules.length, 2);
+  assert.equal(listedScheds.json().schedules.find((s: { id: string }) => s.id === "daily-standup").timeZone, "America/Chicago");
 
   const deletedSched = await callTenantTool("delete_schedule", {
     agent: "mcp-agent-1",
