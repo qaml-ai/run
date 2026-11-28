@@ -1,11 +1,10 @@
 import { Buffer } from "node:buffer";
 import { SVG_RENDER_LIMITS as LIMITS } from "../../svg-renderer/limits.ts";
 import { computeRawHmacHex, constantTimeEqual, randomId } from "./crypto.ts";
-import { imageHeader, imageIntact } from "./lib/image-header.ts";
+import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
 const MEDIA_ID_RE = /^img_[A-Za-z0-9_-]{1,64}$/;
-const ALLOWED_UPLOAD_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 export const MEDIA_SIGNED_URL_TTL_SECONDS = 3600;
 
@@ -109,7 +108,7 @@ export async function normalizeSvgRasterInput(
     !header ||
     !header.width ||
     !header.height ||
-    !ALLOWED_UPLOAD_MIME_TYPES.has(header.mimeType) ||
+    !RASTER_IMAGE_MIME_TYPES.has(header.mimeType) ||
     Math.max(header.width, header.height) > LIMITS.imageSide ||
     !imageIntact(bytes, header.mimeType)
   ) {
@@ -166,7 +165,7 @@ export async function handleMediaUploadRequest(
   const rawCt = (request.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
   let rawBytes: Buffer;
 
-  if (ALLOWED_UPLOAD_MIME_TYPES.has(rawCt)) {
+  if (RASTER_IMAGE_MIME_TYPES.has(rawCt)) {
     rawBytes = await readStreamWithLimit(
       request,
       LIMITS.imageBytes,
@@ -198,7 +197,7 @@ export async function handleMediaUploadRequest(
         throw new ApiError(400, "invalid_request", "`contentType` must be a valid image MIME type");
       }
       const declared = parsed.contentType.split(";")[0]!.trim().toLowerCase();
-      if (!ALLOWED_UPLOAD_MIME_TYPES.has(declared)) {
+      if (!RASTER_IMAGE_MIME_TYPES.has(declared)) {
         throw new ApiError(400, "invalid_image", "Unsupported image contentType; expected PNG, JPEG, WebP, or GIF");
       }
     }

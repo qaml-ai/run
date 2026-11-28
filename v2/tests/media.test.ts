@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import { createTestHarness } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 
 // Binary payload whose standard base64 contains '+', '/', and '='
@@ -19,17 +19,16 @@ const PNG_1X1_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const PNG_1X1_BYTES = new Uint8Array(Buffer.from(PNG_1X1_B64, "base64"));
 
-// Second distinct image payload whose standard base64 contains '+', '/', and '='
-const GENERATED_IMAGE_BYTES = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xfb, 0xff, 0xfe, 0x3e, 0x3f, 0xab, 0xcd, 0xef, 0x12,
-]);
-const GENERATED_IMAGE_B64 = Buffer.from(GENERATED_IMAGE_BYTES).toString("base64");
+// A distinct, valid PNG whose standard base64 contains '+', '/', and '='.
+const GENERATED_IMAGE_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/4HwAEAwIAR69hogAAAABJRU5ErkJggg==";
+const GENERATED_IMAGE_BYTES = new Uint8Array(Buffer.from(GENERATED_IMAGE_B64, "base64"));
 assert.ok(GENERATED_IMAGE_B64.includes("+") && GENERATED_IMAGE_B64.includes("/") && GENERATED_IMAGE_B64.endsWith("="));
 
-const EDITED_IMAGE_BYTES = new Uint8Array([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x3e, 0x3f,
-]);
-const EDITED_IMAGE_B64 = Buffer.from(EDITED_IMAGE_BYTES).toString("base64");
+const EDITED_IMAGE_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/0HwAEBQIB84VH8gAAAABJRU5ErkJggg==";
+const EDITED_IMAGE_BYTES = new Uint8Array(Buffer.from(EDITED_IMAGE_B64, "base64"));
+const SVG_FIXTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>';
 
 interface CapturedFormFile {
   field: string;
@@ -64,8 +63,13 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const contentType = String(req.headers["content-type"] ?? "");
 
     if (path === "/generated-asset.png" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "image/png" });
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
       res.end(Buffer.from(GENERATED_IMAGE_BYTES));
+      return;
+    }
+    if (path === "/generated-asset.svg" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "image/svg+xml" });
+      res.end(SVG_FIXTURE);
       return;
     }
 
@@ -175,8 +179,10 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
   );
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
-  t.after(() => worker.dispose());
+  const harness = createTestHarness({ workers: [{ configPath: config }] });
+  t.after(() => harness.close());
+  await harness.listen();
+  const worker = harness.getWorker<{ MEDIA_BUCKET: R2Bucket }>();
   const origin = "https://media.test";
   const fetcher = worker.fetch.bind(worker) as unknown as typeof fetch;
 
@@ -425,6 +431,8 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const getRes = await worker.fetch(`${origin}/v2/images/${data.id}`);
     assert.equal(getRes.status, 200);
     assert.equal(getRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(getRes.headers.get("content-security-policy"), "sandbox");
+    assert.equal(getRes.headers.get("x-content-type-options"), "nosniff");
     assert.deepEqual(new Uint8Array(await getRes.arrayBuffer()), GENERATED_IMAGE_BYTES);
 
     const gptReq = captured[start]!;
@@ -467,7 +475,69 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const fetchedImg = await worker.fetch(`${origin}/v2/images/${urlData.id}`, {
       headers: { authorization: `Bearer ${withKey.apiKey}` },
     });
+    assert.equal(fetchedImg.headers.get("content-type"), "image/png");
     assert.deepEqual(new Uint8Array(await fetchedImg.arrayBuffer()), GENERATED_IMAGE_BYTES);
+  });
+
+  await t.test("Image generation rejects non-raster and truncated provider output before storing it", async () => {
+    const { MEDIA_BUCKET } = await worker.getEnv();
+    const before = await MEDIA_BUCKET.list({ prefix: "images/" });
+    for (const output of [
+      { url: `${mockOrigin}/generated-asset.svg` },
+      { b64_json: Buffer.from(SVG_FIXTURE).toString("base64") },
+      { b64_json: Buffer.from(GENERATED_IMAGE_BYTES.subarray(0, 32)).toString("base64") },
+    ]) {
+      nextImageResponse = { status: 200, body: { data: [output], output_format: "png" } };
+      const res = await worker.fetch(`${origin}/v2/images`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${withKey.apiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ prompt: "test provider response" }),
+      });
+      assert.equal(res.status, 502, await res.clone().text());
+      assert.equal(((await res.json()) as { error: { code: string } }).error.code, "image_generation_failed");
+    }
+    const after = await MEDIA_BUCKET.list({ prefix: "images/" });
+    assert.deepEqual(after.objects.map(({ key }) => key), before.objects.map(({ key }) => key));
+  });
+
+  await t.test("Generated JPEG, WebP, and GIF are served with the MIME type of their bytes", async () => {
+    const fixtures = {
+      "image/jpeg": "/9j/4AAQSkZJRgABAQAAAAAAAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAHCf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ADoDFU3/2Q==",
+      "image/webp": "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAgA0JaACdLoB+AADsAD+8MQL/yC5YXXI1/8gP+QH/ID/+PIAAAA=",
+      "image/gif": "R0lGODlhAQABAPAAAP8AAAAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==",
+    };
+    for (const [mimeType, base64] of Object.entries(fixtures)) {
+      nextImageResponse = { status: 200, body: { data: [{ b64_json: base64 }], output_format: "png" } };
+      const res = await worker.fetch(`${origin}/v2/images`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${withKey.apiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ prompt: "test raster format" }),
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      const result = (await res.json()) as { contentType: string; url: string };
+      assert.equal(result.contentType, mimeType);
+      const fetched = await worker.fetch(`${origin}${result.url}`);
+      assert.equal(fetched.headers.get("content-type"), mimeType);
+      assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), Buffer.from(base64, "base64"));
+    }
+  });
+
+  await t.test("Public image routes reject legacy non-raster metadata", async () => {
+    const { MEDIA_BUCKET } = await worker.getEnv();
+    await MEDIA_BUCKET.put("images/img_legacy", SVG_FIXTURE, {
+      httpMetadata: { contentType: "image/svg+xml" },
+    });
+    for (const route of ["images", "media"]) {
+      const res = await worker.fetch(`${origin}/v2/${route}/img_legacy`);
+      assert.equal(res.status, 404, await res.clone().text());
+      assert.match(res.headers.get("content-type") ?? "", /^application\/json\b/);
+    }
   });
 
   await t.test("POST /v2/images supports image editing via /images/edits FormData (1 and multiple images)", async () => {
@@ -658,6 +728,8 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(signedFetch.status, 200);
     assert.match(signedFetch.headers.get("cache-control") ?? "", /^private, max-age=\d+$/);
     assert.equal(signedFetch.headers.get("vary"), "Authorization");
+    assert.equal(signedFetch.headers.get("content-security-policy"), "sandbox");
+    assert.equal(signedFetch.headers.get("x-content-type-options"), "nosniff");
     assert.deepEqual(new Uint8Array(await signedFetch.arrayBuffer()), PNG_1X1_BYTES);
 
     // Authenticated owner GET on bare /v2/images/:id and /v2/media/:id succeeds with private Cache-Control
@@ -673,6 +745,8 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       headers: { authorization: `Bearer ${withKey.apiKey}` },
     });
     assert.equal(fetchedMediaRoute.status, 200);
+    assert.equal(fetchedMediaRoute.headers.get("content-security-policy"), "sandbox");
+    assert.equal(fetchedMediaRoute.headers.get("x-content-type-options"), "nosniff");
     assert.deepEqual(new Uint8Array(await fetchedMediaRoute.arrayBuffer()), PNG_1X1_BYTES);
 
     // Cross-tenant authenticated GET returns 404 media_not_found (even with signed URL params)

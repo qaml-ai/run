@@ -1,4 +1,5 @@
 import { randomId } from "./crypto.ts";
+import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { MEDIA_SIGNED_URL_TTL_SECONDS, verifyMediaUrlSignature } from "./svg-render.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
@@ -472,7 +473,6 @@ export async function handleImageGenerateRequest(
       : requestedModel;
 
   let imageBytes: Uint8Array = MINIMAL_PNG_BYTES;
-  let contentType = "image/png";
   let costUsd = 0;
 
   if (apiKey && !model.startsWith("mock")) {
@@ -536,17 +536,10 @@ export async function handleImageGenerateRequest(
 
     const json = (await upstream.json()) as {
       data?: Array<{ b64_json?: string; url?: string }>;
-      output_format?: string;
     };
     const first = json.data?.[0];
     if (typeof first?.b64_json === "string" && first.b64_json.trim()) {
       imageBytes = decodeBase64(first.b64_json, "upstream image b64_json");
-      if (json.output_format === "jpeg" || json.output_format === "jpg") {
-        contentType = "image/jpeg";
-      } else if (json.output_format === "webp") {
-        contentType = "image/webp";
-      }
-      costUsd = 0.04;
     } else if (typeof first?.url === "string" && first.url.trim()) {
       let imgRes: Response;
       try {
@@ -559,15 +552,19 @@ export async function handleImageGenerateRequest(
         throw new ApiError(502, "image_generation_failed", `Failed to download generated image (${imgRes.status})`);
       }
       imageBytes = new Uint8Array(await imgRes.arrayBuffer());
-      const fetchedCt = (imgRes.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-      if (fetchedCt.startsWith("image/")) {
-        contentType = fetchedCt;
-      }
-      costUsd = 0.04;
     } else {
       throw new ApiError(502, "image_generation_failed", "Upstream image response contained neither b64_json nor url");
     }
+    costUsd = 0.04;
   }
+
+  // Provider output can come from a tenant-configured endpoint. Inspect bytes before writing to public media storage.
+  const image = Buffer.from(imageBytes.buffer, imageBytes.byteOffset, imageBytes.byteLength);
+  const header = imageHeader(image);
+  if (!header?.width || !header.height || !imageIntact(image, header.mimeType)) {
+    throw new ApiError(502, "image_generation_failed", "Upstream did not return a valid PNG, JPEG, WebP, or GIF");
+  }
+  const contentType = header.mimeType;
 
   if (env.MEDIA_BUCKET) {
     await env.MEDIA_BUCKET.put(`images/${imageId}`, imageBytes, {
@@ -619,8 +616,10 @@ export async function handleImageGetRequest(
     throw new ApiError(404, "image_not_found", `Image '${imageId}' not found`);
   }
   const ownerTenant = obj.customMetadata?.tenantId;
-  const contentType = obj.httpMetadata?.contentType || "image/png";
-
+  const headers = new Headers({
+    "Content-Security-Policy": "sandbox",
+    "X-Content-Type-Options": "nosniff",
+  });
   if (obj.customMetadata?.source === "upload") {
     let maxAge = MEDIA_SIGNED_URL_TTL_SECONDS;
     if (tenantId) {
@@ -636,26 +635,22 @@ export async function handleImageGetRequest(
       }
       maxAge = Math.min(MEDIA_SIGNED_URL_TTL_SECONDS, verified.remainingSeconds);
     }
-    return new Response(obj.body, {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": `private, max-age=${maxAge}`,
-        Vary: "Authorization",
-      },
-    });
+    headers.set("Cache-Control", `private, max-age=${maxAge}`);
+    headers.set("Vary", "Authorization");
+  } else {
+    if (tenantId && ownerTenant && ownerTenant !== tenantId) {
+      throw new ApiError(403, "forbidden", "Image belongs to a different tenant");
+    }
+    headers.set("Cache-Control", "public, max-age=31536000, immutable");
   }
 
-  if (tenantId && ownerTenant && ownerTenant !== tenantId) {
-    throw new ApiError(403, "forbidden", "Image belongs to a different tenant");
+  const contentType = obj.httpMetadata?.contentType;
+  if (!contentType || !RASTER_IMAGE_MIME_TYPES.has(contentType)) {
+    await obj.body.cancel();
+    throw new ApiError(404, "image_not_found", `Image '${imageId}' not found`);
   }
-  return new Response(obj.body, {
-    status: 200,
-    headers: {
-      "Content-Type": contentType,
-      "Cache-Control": "public, max-age=31536000, immutable",
-    },
-  });
+  headers.set("Content-Type", contentType);
+  return new Response(obj.body, { headers });
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
