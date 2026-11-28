@@ -61,6 +61,14 @@ import {
   type StoredSignupSource,
 } from "./ops-metadata.ts";
 import { getTenantStub, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant-do.ts";
+import {
+  createV1OpsTenantMatcher,
+  findLiveV1OpsTenant,
+  loadV1OpsHistory,
+  mergeV1OpsHistory,
+  mergeV1SignupSources,
+  type OpsHistoryTenant,
+} from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
@@ -68,9 +76,7 @@ export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 const DEFAULT_STAFF_DOMAINS = ["camelai.com", "qaml.ai"];
 const FANOUT_CONCURRENCY = 20;
 
-interface HydratedTenant {
-  reg: OpsRegisteredTenant;
-  snapshot: TenantOpsSnapshot;
+export interface HydratedTenant extends OpsHistoryTenant {
   kind: AdminAccountKind;
   staff: boolean;
   counted: boolean;
@@ -272,7 +278,25 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-async function collectTenants(
+function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getStaffDomains(env)): HydratedTenant {
+  const { reg, snapshot } = tenant;
+  const staff = isStaffEmail(reg.email, staffDomains);
+  const kind: AdminAccountKind =
+    reg.kind === "operator" || (reg.kind !== "self_serve" && isOperatorReserveTenant(env, reg.tenantId))
+      ? "operator"
+      : reg.kind;
+  return {
+    ...tenant,
+    kind,
+    staff,
+    counted: kind === "self_serve" && !staff,
+    createdAt: Math.min(reg.createdAt || snapshot.profile.createdAt, snapshot.profile.createdAt),
+    name: reg.login || reg.email || reg.name || snapshot.profile.name || reg.tenantId,
+    signIn: reg.signIn,
+  };
+}
+
+export async function collectTenants(
   env: Env,
   lookbackDays: number,
   snapshotOpts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number },
@@ -285,32 +309,20 @@ async function collectTenants(
     try {
       const snapshot = await getTenantStub(env, reg.tenantId).getOpsSnapshot(lookbackDays, snapshotOpts);
       if (!snapshot) return null;
-      const staff = isStaffEmail(reg.email, staffDomains);
-      const kind: AdminAccountKind =
-        reg.kind === "operator" || (reg.kind !== "self_serve" && isOperatorReserveTenant(env, reg.tenantId))
-          ? "operator"
-          : reg.kind;
-      const counted = kind === "self_serve" && !staff;
-      const createdAt = Math.min(reg.createdAt || snapshot.profile.createdAt, snapshot.profile.createdAt);
-      const name = reg.login || reg.email || reg.name || snapshot.profile.name || reg.tenantId;
-      return {
-        reg,
-        snapshot,
-        kind,
-        staff,
-        counted,
-        name,
-        createdAt,
-        signIn: reg.signIn,
-      } satisfies HydratedTenant;
+      return hydrateTenant(env, { reg, snapshot }, staffDomains);
     } catch {
       failedCount++;
       return null;
     }
   });
 
+  const live = settled.filter((item): item is HydratedTenant => item !== null);
+  const archive = await loadV1OpsHistory(env);
   return {
-    tenants: settled.filter((item): item is HydratedTenant => item !== null),
+    tenants: !archive?.tenants.length
+      ? live
+      : mergeV1OpsHistory(live, archive, lookbackDays, snapshotOpts)
+          .map((tenant) => hydrateTenant(env, tenant, staffDomains)),
     registeredCount: registry.length,
     failedCount,
   };
@@ -327,7 +339,7 @@ function tenantActiveDays(t: HydratedTenant): Set<string> {
   return days;
 }
 
-function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Date.now()): AdminGrowth {
+export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Date.now()): AdminGrowth {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
   const dateSet = new Set(dates);
@@ -388,7 +400,7 @@ function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Date.now(
     const activeDays = tenantActiveDays(t);
     const sortedActive = [...activeDays].sort();
     const firstActive = sortedActive[0] ?? null;
-    const hasAgent = t.snapshot.totalAgents > 0;
+    const hasAgent = t.hadAgent || t.snapshot.totalAgents > 0;
     const cameBack = sortedActive.some((d) => d > signupDay);
 
     // Current window signups
@@ -551,7 +563,7 @@ function blankAcquisitionRow(source: string, kind: AdminSourceKind): AdminSource
   };
 }
 
-function buildAcquisition(
+export function buildAcquisition(
   tenants: HydratedTenant[],
   grants: OAuthGrantRecord[],
   rawDays: string,
@@ -583,7 +595,7 @@ function buildAcquisition(
     const signupDay = utcDate(t.createdAt);
     const activeDays = tenantActiveDays(t);
     const sorted = [...activeDays].sort();
-    const madeAgent = t.snapshot.totalAgents > 0 || sorted.length > 0;
+    const madeAgent = t.hadAgent || t.snapshot.totalAgents > 0 || sorted.length > 0;
     const isActivated = sorted.length > 0;
     const ledger = effectiveLedgerTotals(t.snapshot);
     const isPaying = ledger.purchasedUsd - ledger.refundedUsd > 0;
@@ -645,7 +657,7 @@ function buildAcquisition(
   };
 }
 
-function buildUsage(
+export function buildUsage(
   tenants: HydratedTenant[],
   grants: OAuthGrantRecord[],
   rawDays: string,
@@ -777,8 +789,8 @@ function buildUsage(
     }
 
     // Per-agent run stats (from credit_ledger aggregation, with fallback to agents_index if DO not yet recycled)
-    if (Array.isArray(t.snapshot.topAgentUsage)) {
-      const ranCur = t.snapshot.agentsRanCurrent ?? t.snapshot.topAgentUsage.length;
+    if (Array.isArray(t.snapshot.topAgentUsage) || (t.liveRegistration && t.snapshot.agentsRanCurrent !== undefined)) {
+      const ranCur = t.snapshot.agentsRanCurrent ?? t.snapshot.topAgentUsage?.length ?? 0;
       const ranPrev = t.snapshot.agentsRanPrevious ?? 0;
       const euCur = t.snapshot.endUsersCurrent ?? 0;
       const euPrev = t.snapshot.endUsersPrevious ?? 0;
@@ -792,7 +804,7 @@ function buildUsage(
         selfServeEndUsersCur += euCur;
         selfServeEndUsersPrev += euPrev;
       }
-      for (const item of t.snapshot.topAgentUsage) {
+      for (const item of t.snapshot.topAgentUsage ?? []) {
         topAgents.push({
           agent: item.agentId,
           name: item.agentKey || item.agentId,
@@ -978,7 +990,7 @@ function buildUsage(
   };
 }
 
-function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = Date.now()): AdminRevenue {
+export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = Date.now()): AdminRevenue {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
   const startStr = utcDate(win.from);
@@ -1041,7 +1053,11 @@ function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = Date.now
     if (isPaying) payingAccounts++;
 
     // Free credit is spent first; remaining balance up to netPurchasedUsd is purchased, rest is free.
-    const freeLeftUsd = Math.max(0, Math.min(grantedUsd, grantedUsd - ledgerTotals.usageUsd, balanceUsd));
+    const liveTotals = t.liveLedgerSummary
+      ? effectiveLedgerTotals({ ...t.snapshot, ledger: t.liveLedger ?? t.snapshot.ledger, ledgerSummary: t.liveLedgerSummary })
+      : ledgerTotals;
+    const liveGrantedUsd = Math.max(0, liveTotals.grantedUsd);
+    const freeLeftUsd = Math.max(0, Math.min(liveGrantedUsd, liveGrantedUsd - liveTotals.usageUsd, balanceUsd));
     const purchasedLeftUsd = Math.max(0, balanceUsd - freeLeftUsd);
     outstandingPurchased += toMicros(purchasedLeftUsd);
     outstandingFree += toMicros(freeLeftUsd);
@@ -1256,7 +1272,7 @@ async function probeCamelfsHealth(env: Env): Promise<AdminCheck> {
   }
 }
 
-async function buildHealth(
+export async function buildHealth(
   env: Env,
   tenants: HydratedTenant[],
   registeredCount: number,
@@ -1370,7 +1386,7 @@ async function buildHealth(
         responses: tResponsesCur,
       });
     }
-    if (tResponsesCur > 0 && t.snapshot.profile.balanceUsd <= 0 && t.snapshot.providers.length === 0) {
+    if (!t.historicalOnly && tResponsesCur > 0 && t.snapshot.profile.balanceUsd <= 0 && t.snapshot.providers.length === 0) {
       lowBalanceActiveTenants++;
     }
   }
@@ -1379,13 +1395,14 @@ async function buildHealth(
   const monthProjection = Math.max(monthToDate, monthBeforeToday + (last7Whole / 7) * daysLeft);
 
   const camelfsCheck = await probeCamelfsHealth(env);
+  const liveTenantCount = tenants.filter((t) => !t.historicalOnly).length;
   const checks: AdminCheck[] = [
     camelfsCheck,
     {
       key: "tenants_registry",
       label: "Registered tenants",
       status: failedCount > 0 ? "warn" : "ok",
-      value: `${tenants.length} / ${registeredCount}`,
+      value: `${liveTenantCount} / ${registeredCount}`,
       detail: failedCount > 0
         ? `${failedCount} tenant Durable Object(s) failed to answer the ops snapshot.`
         : "All registered TenantDO instances answered.",
@@ -1395,7 +1412,7 @@ async function buildHealth(
       label: "Active v2 agents",
       status: "info",
       value: `${totalBusyAgents} running`,
-      detail: `${totalAgents.toLocaleString("en-US")} live agents across ${tenants.length.toLocaleString("en-US")} registered tenants.`,
+      detail: `${totalAgents.toLocaleString("en-US")} live agents across ${liveTenantCount.toLocaleString("en-US")} registered tenants.`,
     },
     {
       key: "balance_health",
@@ -1435,7 +1452,7 @@ async function buildHealth(
   };
 }
 
-function buildMcp(
+export function buildMcp(
   tenants: HydratedTenant[],
   grants: OAuthGrantRecord[],
   rawDays: string,
@@ -1519,7 +1536,7 @@ function buildMcp(
     const activeDays = [...tenantActiveDays(t)].sort();
     const firstRun = activeDays[0] ?? null;
     const lastRun = activeDays.at(-1) ?? null;
-    const madeAgent = t.snapshot.totalAgents > 0 || firstRun !== null;
+    const madeAgent = t.hadAgent || t.snapshot.totalAgents > 0 || firstRun !== null;
     const cameBack = firstRun !== null && lastRun !== null && lastRun > firstRun;
 
     for (const kind of kinds) {
@@ -1547,7 +1564,7 @@ function buildMcp(
   };
 }
 
-async function buildAccountDetail(
+export async function buildAccountDetail(
   env: Env,
   tenantId: string,
   rawDays: string,
@@ -1558,28 +1575,54 @@ async function buildAccountDetail(
   const startStr = utcDate(win.from);
   const endStr = utcDate(win.until - DAY_MS);
 
-  const [snapshot, registry, tenantGrants, infraCredit] = await Promise.all([
-    getTenantStub(env, tenantId).getOpsSnapshot(Math.max(win.days, 90), {
-      currentFromMs: win.from,
-      currentUntilMs: win.until,
-      previousFromMs: win.previousFrom,
-    }),
-    getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants().catch(() => [] as OpsRegisteredTenant[]),
-    listTenantOAuthGrants(env, tenantId).catch(() => [] as OAuthGrantRecord[]),
-    getInfraCredit(env, tenantId).catch(() => null),
+  const lookbackDays = Math.max(win.days, 90);
+  const snapshotOpts = {
+    currentFromMs: win.from,
+    currentUntilMs: win.until,
+    previousFromMs: win.previousFrom,
+  };
+  const [registryResult, archive] = await Promise.all([
+    getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants()
+      .then((tenants) => ({ tenants, available: true }))
+      .catch(() => ({ tenants: [] as OpsRegisteredTenant[], available: false })),
+    loadV1OpsHistory(env),
   ]);
-  if (!snapshot) return null;
-
-  const reg = registry.find((r) => r.tenantId === tenantId) ?? null;
-  const staffDomains = getStaffDomains(env);
-  const staff = isStaffEmail(reg?.email, staffDomains);
-  const kind: AdminAccountKind = reg
-    ? (reg.kind === "operator" || (reg.kind !== "self_serve" && isOperatorReserveTenant(env, tenantId)) ? "operator" : reg.kind)
-    : isOperatorReserveTenant(env, tenantId)
-      ? "operator"
-      : "operator_made";
-  const name = reg?.login || reg?.email || reg?.name || snapshot.profile.name || tenantId;
-  const createdAt = Math.min(reg?.createdAt || snapshot.profile.createdAt, snapshot.profile.createdAt);
+  const registry = registryResult.tenants;
+  let reg = registry.find((r) => r.tenantId === tenantId);
+  const historical = archive?.tenants.find((t) => t.reg.tenantId === tenantId);
+  // Old account links should show the live balance if that identity now has a new tenant ID.
+  const canonical = !reg && historical ? findLiveV1OpsTenant(historical.reg, registry) : undefined;
+  if (canonical) {
+    tenantId = canonical.tenantId;
+    reg = canonical;
+  }
+  // Looking up a retired ID in TenantDO can initialize its schema. Resolve archive-only
+  // accounts first so opening their details never creates or modifies a Durable Object.
+  const retired = registryResult.available && historical && !reg;
+  const [live, tenantGrants, infraCredit] = retired
+    ? [null, [] as OAuthGrantRecord[], null] as const
+    : await Promise.all([
+        getTenantStub(env, tenantId).getOpsSnapshot(lookbackDays, snapshotOpts),
+        listTenantOAuthGrants(env, tenantId).catch(() => [] as OAuthGrantRecord[]),
+        getInfraCredit(env, tenantId).catch(() => null),
+      ]);
+  let accountTenant: OpsHistoryTenant | undefined;
+  if (live) {
+    reg ??= historical?.reg ?? {
+      tenantId, name: null, kind: "operator_made", signIn: null, email: null, login: null,
+      createdAt: live.profile.createdAt, updatedAt: live.profile.createdAt,
+    };
+    const matchHistory = createV1OpsTenantMatcher(registry.some((r) => r.tenantId === tenantId) ? registry : [...registry, reg]);
+    const matchingHistory = archive?.tenants.filter((t) => matchHistory(t.reg)?.tenantId === tenantId) ?? [];
+    accountTenant = mergeV1OpsHistory([{ reg, snapshot: live }], archive ? { ...archive, tenants: matchingHistory } : null,
+      lookbackDays, snapshotOpts, now)[0];
+  } else if (historical && archive && !canonical) {
+    accountTenant = mergeV1OpsHistory([], { ...archive, tenants: [historical] }, lookbackDays, snapshotOpts, now)[0];
+  }
+  if (!accountTenant) return null;
+  const hydrated = hydrateTenant(env, accountTenant);
+  const { snapshot, staff, kind, name, createdAt } = hydrated;
+  reg = hydrated.reg;
 
   const dailyResponses = new Map<string, number>();
   for (const d of dates) dailyResponses.set(d, 0);
@@ -1814,7 +1857,7 @@ function buildSignals(
   };
 }
 
-function buildActivityTrend(
+export function buildActivityTrend(
   tenants: HydratedTenant[],
   rawDays: number,
   endDateParam: string | undefined,
@@ -1997,12 +2040,15 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/acquisition", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants }, grants, r2Sources] = await Promise.all([
+    const [{ tenants }, grants, r2Sources, archive] = await Promise.all([
       collectTenants(c.env, Math.max(Number(days), 90)),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
       loadAllSignupSources(c.env),
+      loadV1OpsHistory(c.env),
     ]);
-    return c.json(buildAcquisition(tenants, grants, days, r2Sources), 200, { "Cache-Control": "no-store" });
+    const sources = mergeV1SignupSources(r2Sources, archive,
+      tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg));
+    return c.json(buildAcquisition(tenants, grants, days, sources), 200, { "Cache-Control": "no-store" });
   });
 
   app.get("/v2/admin/ops/usage", async (c) => {

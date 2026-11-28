@@ -67,7 +67,11 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   );
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  // V2-OPS-2: concurrent integration files must not choose the same default listeners.
+  const worker = await unstable_startWorker({
+    config,
+    dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
+  });
   t.after(() => worker.dispose());
 
   const adminReq = (path: string, init: { method?: string; body?: string; headers?: Record<string, string> } = {}) =>
