@@ -506,3 +506,10 @@ test("an empty retry stream does not provide evidence to quarantine", async (t) 
   assert.equal(h.blocked.size, 0);
   assert.equal(h.logs.some((log) => log.event === "poisoned_images_quarantined"), false);
 });
+
+
+test("isRetryableWithoutImagesError matches Azure opaque response.failed without error details", () => {
+  assert.equal(isRetryableWithoutImagesError("Unknown error (no error details in response)"), true);
+  assert.equal(isRetryableWithoutImagesError("An unknown error occurred"), true);
+  assert.equal(isRetryableWithoutImagesError(""), false);
+});

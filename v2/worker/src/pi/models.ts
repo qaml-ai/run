@@ -636,12 +636,20 @@ const NON_IMAGE_REQUEST_ERROR_RE =
   /\b(?:context_length_exceeded|invalid_api_key|unauthorized|overloaded|invalid_function_parameters|tool_use_id|401|403|429|500|502|503|504)\b|maximum context length|too many tokens|prompt is too long|max_(?:tokens|output_tokens|completion_tokens)|rate[_ ]limit|quota|function\.parameters|invalid (?:tool |function )?schema/i;
 
 /** A generic client rejection is only evidence after a successful image-free retry. */
+const OPAQUE_PROVIDER_REJECTION_RE =
+  /unknown error \(no error details in response\)|an unknown error occurred|stream ended without a stop reason/i;
+
 export function isRetryableWithoutImagesError(errorMessage: string | undefined): boolean {
   if (isPoisonedImageError(errorMessage)) return true;
+  const trimmed = errorMessage?.trim() ?? "";
+  // Azure OpenAI Responses frequently emits response.failed with empty error details
+  // when an image trips silent policy rejection. Retrying without images is safe
+  // because images are only quarantined if the image-free retry succeeds.
+  if (!trimmed) return false;
+  if (OPAQUE_PROVIDER_REJECTION_RE.test(trimmed)) return true;
   return Boolean(
-    errorMessage &&
-    !NON_IMAGE_REQUEST_ERROR_RE.test(errorMessage) &&
-    /\b(?:400|invalid_request_error)\b|bad request/i.test(errorMessage),
+    !NON_IMAGE_REQUEST_ERROR_RE.test(trimmed) &&
+    /\b(?:400|invalid_request_error)\b|bad request/i.test(trimmed),
   );
 }
 
