@@ -22,6 +22,7 @@ import {
   type BundledExtraScriptId,
   type OnDemandScriptId,
 } from "./fonts/coverage.ts";
+import { OnDemandFontLoader, type OnDemandFontSpec } from "./on-demand-fonts.ts";
 import { prepareSvg } from "./source.ts";
 import { SVG_RENDER_LIMITS } from "./limits.ts";
 import { escapeXml } from "./textbox.ts";
@@ -31,7 +32,7 @@ interface RendererEnv {
 }
 
 const NOTO_CJK_COMMIT = "f8d157532fbfaeda587e826d4cd5b21a49186f7c";
-const ON_DEMAND_FONT_SPECS: Record<OnDemandScriptId, { r2Key: string; urls: readonly string[] }> = {
+const ON_DEMAND_FONT_SPECS: Record<OnDemandScriptId, OnDemandFontSpec> = {
   "cjk-sc": {
     r2Key: "svg-fonts/NotoSansSC-Regular.otf",
     urls: [
@@ -59,8 +60,11 @@ const bundledExtraBuffers: Record<BundledExtraScriptId, Uint8Array<ArrayBuffer>>
   thai: new Uint8Array(thai),
 };
 
-const onDemandFontCache = new Map<OnDemandScriptId, Uint8Array<ArrayBuffer>>();
-const onDemandInFlight = new Map<OnDemandScriptId, Promise<Uint8Array<ArrayBuffer> | undefined>>();
+// One loader per isolate: the font cache, the shared in-flight loads and the failure memo live for the isolate.
+const onDemandFonts = new OnDemandFontLoader(ON_DEMAND_FONT_SPECS, {
+  fetch: (url, init) => fetch(url, init),
+  cache: () => (caches as unknown as { default?: Cache }).default,
+});
 
 const baseFontConfig = {
   loadSystemFonts: false,
@@ -79,91 +83,6 @@ function buildResvgOptions(extraBuffers: Uint8Array<ArrayBuffer>[]) {
   return {
     font: { ...baseFontConfig, fontBuffers: [...baseFontBuffers, ...extraBuffers] },
   };
-}
-
-async function fetchOnDemandFontBytes(
-  id: OnDemandScriptId,
-  env?: RendererEnv,
-  ctx?: ExecutionContext,
-): Promise<Uint8Array<ArrayBuffer> | undefined> {
-  const spec = ON_DEMAND_FONT_SPECS[id];
-
-  // 1. Prefer intra-Cloudflare R2 bucket when bound and seeded.
-  if (env?.FONT_BUCKET) {
-    try {
-      const obj = await env.FONT_BUCKET.get(spec.r2Key);
-      if (obj) {
-        const bytes = new Uint8Array(await obj.arrayBuffer());
-        if (bytes.byteLength > 0) return bytes;
-      }
-    } catch {
-      // Fall through to Cache API / CDN fallback.
-    }
-  }
-
-  // 2. Check Cloudflare edge Cache API (caches.default) when available.
-  const cacheKey = new Request(`https://svg-fonts.camelrun.internal/${spec.r2Key}`);
-  let defaultCache: Cache | undefined;
-  try {
-    defaultCache = (caches as unknown as { default?: Cache }).default;
-    if (defaultCache) {
-      const cached = await defaultCache.match(cacheKey);
-      if (cached && cached.ok) {
-        const bytes = new Uint8Array(await cached.arrayBuffer());
-        if (bytes.byteLength > 0) return bytes;
-      }
-    }
-  } catch {
-    defaultCache = undefined;
-  }
-
-  // 3. Fetch from pinned immutable CDN mirrors and populate edge cache.
-  for (const url of spec.urls) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-      if (!res.ok) continue;
-      const buf = await res.arrayBuffer();
-      if (buf.byteLength === 0) continue;
-      const bytes = new Uint8Array(buf);
-      if (defaultCache) {
-        const cacheResponse = new Response(bytes, {
-          headers: {
-            "content-type": "font/otf",
-            "cache-control": "public, max-age=31536000, immutable",
-          },
-        });
-        const putPromise = defaultCache.put(cacheKey, cacheResponse).catch(() => {});
-        if (ctx?.waitUntil) ctx.waitUntil(putPromise);
-        else await putPromise;
-      }
-      return bytes;
-    } catch {
-      // Try next mirror.
-    }
-  }
-
-  return undefined;
-}
-
-async function loadOnDemandFont(
-  id: OnDemandScriptId,
-  env?: RendererEnv,
-  ctx?: ExecutionContext,
-): Promise<Uint8Array<ArrayBuffer> | undefined> {
-  const cached = onDemandFontCache.get(id);
-  if (cached) return cached;
-
-  const pending = onDemandInFlight.get(id);
-  if (pending) return pending;
-
-  const task = fetchOnDemandFontBytes(id, env, ctx).then(bytes => {
-    if (bytes) onDemandFontCache.set(id, bytes);
-    return bytes;
-  }).finally(() => {
-    onDemandInFlight.delete(id);
-  });
-  onDemandInFlight.set(id, task);
-  return task;
 }
 
 export default {
@@ -187,8 +106,9 @@ export default {
     const loadedOnDemandBuffers = new Map<OnDemandScriptId, Uint8Array<ArrayBuffer>>();
 
     if (needed.onDemand.length > 0) {
+      const fontRequest = { bucket: env?.FONT_BUCKET, waitUntil: ctx ? (task: Promise<unknown>) => ctx.waitUntil(task) : undefined };
       const results = await Promise.all(
-        needed.onDemand.map(async id => [id, await loadOnDemandFont(id, env, ctx)] as const),
+        needed.onDemand.map(async id => [id, await onDemandFonts.acquire(id, fontRequest)] as const),
       );
       for (const [id, bytes] of results) {
         if (bytes) {

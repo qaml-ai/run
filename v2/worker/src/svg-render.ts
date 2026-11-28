@@ -306,14 +306,33 @@ export async function resolveRenderFiles(env: Env, tenantId: string, files: unkn
   return resolved;
 }
 
+/**
+ * Calls the renderer with a deadline so a stalled font source or a wedged renderer cannot hold the API caller for
+ * the whole platform timeout; the renderer itself caps font waits (see svg-renderer/on-demand-fonts.ts).
+ */
+async function fetchRendererWithDeadline(renderer: Fetcher, body: string, timeoutMs = LIMITS.renderTimeoutMs): Promise<Response> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ApiError(504, "svg_render_timeout", `SVG rendering did not finish within ${timeoutMs} ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      renderer.fetch("https://svg-renderer/render", {
+        method: "POST", headers: { "content-type": "application/json" }, body,
+      }),
+      deadline,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function renderSvg(env: Env, svg: unknown, files?: Record<string, { data: string }>) {
   if (typeof svg !== "string" || !svg.trim() || Buffer.byteLength(svg) > LIMITS.svgBytes) {
     throw new ApiError(400, "invalid_svg", "Supply a non-empty SVG up to 1 MiB");
   }
   if (!env.SVG_RENDERER) throw new ApiError(503, "svg_renderer_unavailable", "SVG renderer is unavailable");
-  const response = await env.SVG_RENDERER.fetch("https://svg-renderer/render", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ svg, files }),
-  });
+  const response = await fetchRendererWithDeadline(env.SVG_RENDERER, JSON.stringify({ svg, files }));
   if (response.status === 400 || response.status === 413) {
     const body = await response.json() as { error?: string };
     throw new ApiError(response.status, "invalid_svg", body.error ?? "Invalid SVG");
