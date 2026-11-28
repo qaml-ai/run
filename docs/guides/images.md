@@ -111,8 +111,10 @@ A `<textbox>` expands to plain `<text>` / `<tspan>` before rendering:
 
 Aliases work in `font-family` attributes, CSS `font-family:` lists, CSS `font:` shorthand, and `<style>` blocks. Fallback fonts loaded automatically across all styles: `Noto Sans Math`, `Noto Sans Symbols`, `Noto Sans Symbols 2` (covers `★ ☆ ♡ ♛ ✓ ✗ ✿ ❀` and enclosed alphanumerics), and monochrome `Noto Emoji`.
 
-- **Covered scripts**: Latin (extended/diacritics), Greek, Cyrillic, Arabic, Devanagari, Hebrew, Thai, Hiragana/Katakana, Georgian, Discord decorated name glyphs (`꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄`), Mathematical Alphanumerics (`𝑱𝒐𝒌𝒆𝒓`), Enclosed Alphanumerics (`Ⓡⓘⓣⓐ`), Symbols/dingbats, monochrome Emoji, and on-demand CJK Unified Ideographs & Hangul (`Noto Sans SC` / `Noto Sans KR`, fetched and cached only when present in the SVG).
+- **Covered scripts**: Latin (extended/diacritics), Greek, Cyrillic, Arabic, Hebrew, Thai, Hiragana/Katakana, Georgian, Discord decorated name glyphs (`꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄`), Mathematical Alphanumerics (`𝑱𝒐𝒌𝒆𝒓`), Enclosed Alphanumerics (`Ⓡⓘⓣⓐ`), Symbols/dingbats, monochrome Emoji, and on-demand CJK Unified Ideographs & Hangul (`Noto Sans SC` / `Noto Sans KR`, fetched and cached only when present in the SVG).
 - **Unsupported scripts**: characters not covered by any bundled or loaded script font are normalized via Unicode NFKC (so e.g. `Ｗｉｄｅ` renders as `Wide`) or substituted with `?` so trailing symbols and emoji on the same line continue to render cleanly.
+- **Devanagari** is substituted with `?` on purpose: the text shaper in the current resvg-wasm build (rustybuzz 0.7.0) misplaces Devanagari vowel signs with every Devanagari font, so names such as `किरण` would draw with overlapping letters. It returns once a resvg-wasm release ships a newer shaper.
+- **Mixed scripts on one line**: a `<textbox>` line that mixes Arabic, Hebrew, Thai, CJK, decorated or math characters with other text is drawn as one positioned chunk per font run, so no empty boxes appear. Plain `<text>` is not split; use `<textbox>` for names that may mix scripts.
 
 ### Limits and usage
 

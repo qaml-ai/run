@@ -48,7 +48,7 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.equal(normalizeMissingGlyphs("李小龙", new Set(["cjk-sc"])), "李小龙");
   assert.equal(normalizeMissingGlyphs("김철수", new Set(["cjk-kr"])), "김철수");
   assert.equal(normalizeMissingGlyphs("محمد علي"), "محمد علي");
-  assert.equal(normalizeMissingGlyphs("अर्जुन शर्मा"), "अर्जुन शर्मा");
+  assert.equal(normalizeMissingGlyphs("अर्जुन शर्मा"), "?????? ?????", "Devanagari is substituted until resvg-wasm ships a newer rustybuzz");
   assert.equal(normalizeMissingGlyphs("שלום · สวัสดี"), "שלום · สวัสดี");
   assert.equal(normalizeMissingGlyphs("꧁Luna꧂ · Shadowツ"), "꧁Luna꧂ · Shadowツ");
   assert.equal(normalizeMissingGlyphs("꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄"), "꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄");
@@ -58,7 +58,7 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.deepEqual(detectExtraScripts("Maria da Conceição 𝑱𝒐𝒌𝒆𝒓 Ｗｉｄｅ 🎉"), { bundled: [], onDemand: [] });
   assert.deepEqual(detectExtraScripts("꧁Luna꧂ Shadowツ ꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄"), { bundled: ["decorated"], onDemand: [] });
   assert.deepEqual(detectExtraScripts("محمد علي"), { bundled: ["arabic"], onDemand: [] });
-  assert.deepEqual(detectExtraScripts("अर्जुन शर्मा"), { bundled: ["devanagari"], onDemand: [] });
+  assert.deepEqual(detectExtraScripts("अर्जुन शर्मा"), { bundled: [], onDemand: [] });
   assert.deepEqual(detectExtraScripts("שלום สวัสดี"), { bundled: ["hebrew", "thai"], onDemand: [] });
   assert.deepEqual(detectExtraScripts("李小龙"), { bundled: [], onDemand: ["cjk-sc"] });
   assert.deepEqual(detectExtraScripts("&#x674E;&#x5C0F;&#x9F99;"), { bundled: [], onDemand: ["cjk-sc"] });
@@ -78,7 +78,7 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   // Font runs: one chunk per font bucket, neutral characters (spaces, marks, joiners) attach to the run before them,
   // single-bucket lines stay whole so Latin layouts are untouched.
   assert.deepEqual(splitFontRuns("Welcome, محمد علي!"), ["Welcome, ", "محمد علي", "!"]);
-  assert.deepEqual(splitFontRuns("अर्जुन शर्मा 🎉"), ["अर्जुन शर्मा ", "🎉"]);
+  assert.deepEqual(splitFontRuns(normalizeMissingGlyphs("अर्जुन शर्मा 🎉")), ["?????? ????? 🎉"], "Devanagari is already ? by the time runs are split");
   assert.deepEqual(splitFontRuns("فاطمة ★"), ["فاطمة ", "★"]);
   assert.deepEqual(splitFontRuns("Conceição 𝑱𝒐𝒌𝒆𝒓"), ["Conceição ", "𝑱𝒐𝒌𝒆𝒓"]);
   assert.deepEqual(splitFontRuns("Ana 🇧\u200c🇷 محمد"), ["Ana 🇧\u200c🇷 ", "محمد"]);
@@ -470,7 +470,7 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
     }
   });
 
-  await t.test("non-Latin scripts (CJK, Hangul, Arabic, Devanagari, Hebrew, Thai) and Discord decorated names render real glyphs instead of ?", async () => {
+  await t.test("non-Latin scripts (CJK, Hangul, Arabic, Hebrew, Thai) and Discord decorated names render real glyphs instead of ?; Devanagari is ? for now", async () => {
     const renderLine = (text: string) => renderPng(
       `<svg width="560" height="80"><text x="10" y="56" font-family="Sans" font-size="32">${text}</text></svg>`,
     );
@@ -481,7 +481,6 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       ["CJK Japanese city", "東京", "??"],
       ["Korean Hangul name", "김철수", "???"],
       ["Arabic name", "محمد علي", "???? ???"],
-      ["Devanagari name", "अर्जुन शर्मा", "?????? ?????"],
       ["Hebrew greeting", "שלום", "????"],
       ["Thai greeting", "สวัสดี", "??????"],
       ["Decorated Javanese name", "꧁Luna꧂", "?Luna?"],
@@ -497,12 +496,17 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       );
     }
 
+    // Devanagari draws as "?" (rustybuzz 0.7.0 misplaces its vowel signs), never as overlapping letters or boxes.
+    for (const [name, fallback] of [["किरण", "????"], ["अर्जुन शर्मा", "?????? ?????"], ["दिव्या", "??????"]] as const) {
+      const [realImg, qImg] = await Promise.all([renderLine(name), renderLine(fallback)]);
+      assert.equal(Buffer.compare(realImg.buffer, qImg.buffer), 0, `Devanagari "${name}" should render as "${fallback}"`);
+    }
+
     // Distinct same-length strings in each script must produce distinct PNGs (proving real glyphs, not identical tofu boxes).
     const distinctScriptPairs: Array<[string, string, string]> = [
       ["CJK distinct names", "李小龙", "张伟明"],
       ["Hangul distinct names", "김철수", "박영희"],
       ["Arabic distinct names", "محمد علي", "أحمد حسن"],
-      ["Devanagari distinct names", "अर्जुन शर्मा", "कविता वर्मा"],
       ["Decorated distinct ornaments", "꧁Luna꧂", "𓆩Luna𓆪"],
       ["Decorated distinct pairs", "꒰Luna꒱", "༄Lunaღ"],
     ];

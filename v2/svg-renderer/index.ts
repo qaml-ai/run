@@ -15,7 +15,6 @@ import symbols2 from "./fonts/NotoSansSymbols2-Regular.ttf";
 import emoji from "./fonts/NotoEmoji.ttf";
 import decorated from "./fonts/NotoDecorated-Subset.ttf";
 import arabic from "./fonts/NotoSansArabic-Regular.ttf";
-import devanagari from "./fonts/NotoSansDevanagari-Regular.ttf";
 import hebrew from "./fonts/NotoSansHebrew-Regular.ttf";
 import thai from "./fonts/NotoSansThai-Regular.ttf";
 import {
@@ -56,7 +55,6 @@ const baseFontBuffers = [sans, bold, italic, boldItalic, serif, serifBold, serif
 const bundledExtraBuffers: Record<BundledExtraScriptId, Uint8Array<ArrayBuffer>> = {
   decorated: new Uint8Array(decorated),
   arabic: new Uint8Array(arabic),
-  devanagari: new Uint8Array(devanagari),
   hebrew: new Uint8Array(hebrew),
   thai: new Uint8Array(thai),
 };

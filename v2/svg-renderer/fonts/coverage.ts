@@ -1,4 +1,4 @@
-export type BundledExtraScriptId = "decorated" | "arabic" | "devanagari" | "hebrew" | "thai";
+export type BundledExtraScriptId = "decorated" | "arabic" | "hebrew" | "thai";
 export type OnDemandScriptId = "cjk-sc" | "cjk-kr";
 export type ExtraScriptId = BundledExtraScriptId | OnDemandScriptId;
 
@@ -53,9 +53,6 @@ const bundledExtraRanges: ReadonlyArray<readonly [BundledExtraScriptId, RangeLis
     [0xfbd3, 0xfd8f], [0xfd92, 0xfdc7], [0xfdcf, 0xfdcf], [0xfdf0, 0xfdff], [0xfe70, 0xfe74], [0xfe76, 0xfefc],
     [0x10efd, 0x10eff],
   ]],
-  ["devanagari", [
-    [0x900, 0x97f], [0x1cd0, 0x1cf6], [0x1cf8, 0x1cf9], [0xa830, 0xa839], [0xa8e0, 0xa8ff], [0x11b00, 0x11b09],
-  ]],
   ["hebrew", [
     [0x591, 0x5c7], [0x5d0, 0x5ea], [0x5ef, 0x5f4], [0xfb1d, 0xfb36], [0xfb38, 0xfb3c], [0xfb3e, 0xfb3e],
     [0xfb40, 0xfb41], [0xfb43, 0xfb44], [0xfb46, 0xfb4f],
@@ -63,6 +60,15 @@ const bundledExtraRanges: ReadonlyArray<readonly [BundledExtraScriptId, RangeLis
   ["thai", [
     [0xe01, 0xe3a], [0xe3f, 0xe5b],
   ]],
+];
+
+// Devanagari is deliberately NOT served: rustybuzz 0.7.0 (bundled by every published @resvg/resvg-wasm, including
+// 2.7.0-alpha.2) places pre-base vowel signs on top of the next letter and can swallow spaces (किरण, निशा, दिव्या), with
+// any Devanagari font. Until a resvg-wasm build with a newer rustybuzz ships, Devanagari text is substituted with "?"
+// like any other uncovered script instead of drawing overlapping letters. fonts/NotoSansDevanagari-Regular.ttf stays
+// in the repo so re-enabling is a matter of restoring the "devanagari" entry above and its import in index.ts.
+export const devanagariRanges: RangeList = [
+  [0x900, 0x97f], [0x1cd0, 0x1cf6], [0x1cf8, 0x1cf9], [0xa830, 0xa839], [0xa8e0, 0xa8ff], [0x11b00, 0x11b09],
 ];
 
 // On-demand CJK fonts (fetched from R2 / CDN and cached in isolate memory only when needed).
