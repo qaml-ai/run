@@ -1,101 +1,115 @@
 # Working in camelRun (for coding agents)
 
-camelRun (qaml-ai/run) is the agent runtime behind https://run.camelai.com: a Node.js server that runs each agent's
-model loop, keeps its history and files in Postgres and object storage, and runs codemode on v8-exec (`sandbox/`).
-Main deploys to production by itself once CI passes, so main is production: test before merging.
+camelRun (qaml-ai/run) is the agent runtime behind https://run.camelai.com. Since 2026-11-21 the runtime is
+**camelRun v2** in `v2/`: Cloudflare Workers and SQLite Durable Objects (no Postgres, no D1), R2, Queues and
+Cloudflare Containers. The agent loop is pi-durable (`@earendil-works/pi-*` from npm). camelFS (repos, refs, files
+and workspace shells) runs natively on Cloudflare since 2026-11-25. The Node/Postgres/ECS v1 backend was deleted on
+2026-11-21. There is no deploy workflow: production is deployed by hand with Wrangler from a `main` checkout
+(`v2/README.md`), so every commit on main must be deployable. Test before merging.
 
 ## Build and test
 
-Node 22.21+, Docker for Postgres, and Rust for v8-exec ([docs/operations/README.md](docs/operations/README.md#develop)).
+Node 22+ and Go 1.24+ (for `v2/camelfsd`). Everything that matters runs from `v2/`:
 
 ```sh
-docker run -d --name agent-runtime-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:16-alpine
+cd v2
 npm ci
-npm run build:v8-exec     # once, and again after changing sandbox/v8-exec; the runtime-server suites need it
-npm run typecheck
+npm run typecheck        # tsc --noEmit over worker, ingress, svg-renderer, codemode-sandbox, sdk, tests
+npm run test:go          # camelfsd Go suite
+npm run test:ts          # Worker and ingress E2E in workerd (Miniflare) against a compiled camelfsd
+npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:svg-renderer, build:codemode-sandbox
 ```
 
-- **One file alone** (the way to iterate on a change). Each test file gets its own schema in that database
-  (`AGENT_TEST_DATABASE_URL` overrides `postgres://postgres:test@127.0.0.1:55432/postgres`):
+- **One file alone**: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts`
+  from `v2/`. The E2E suites compile `camelfsd` first (`go build ./cmd/camelfsd`).
+- **Repo root**: `npm run typecheck` (console SPA and `packages/*`), `npm run test:ui`, `npm run build:console`,
+  `npm run test:v2` (= the v2 suite). Root `npm test` runs `tests/*.test.ts`, which are the previous generation's
+  camelfsd and jobhost contract suites (see "Continuing the work").
+- **CI** (`.github/workflows/ci.yml`): `checks` (jobhost unit tests), `v2-build` (gofmt/vet/go test, console build,
+  typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards), `camelfsd` (the top-level Go daemon
+  with DynamoDB Local and the refs contract) and the `ci` gate that requires all of them.
+- **CI costs money; spend it once.** Run the files your change touches locally first, plus `npm run typecheck`.
+  Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once rather
+  than on every main commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
+  failed job to get it green; a flaky test is fixed.
+- Release notes in `docs/operations/unreleased/` are gathered elsewhere: no relative links in them (write the path in
+  backticks).
 
-  ```sh
-  node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts
-  AGENT_HOSTING=inline node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts
-  ```
+## Continuing the work
 
-  Suites that start a server (`tests/runtime-server.ts`) need Postgres and the v8-exec build above; main CI runs every
-  file in both hosting modes (`process`, the default, and `inline`); PRs use `process`.
-- **Everything**: `npm test` (and `AGENT_HOSTING=inline npm test`), `npm run test:ui`, `npm run test:python`.
-  After changing `/v1` routes, `npm run openapi` (tests/openapi.test.ts fails when openapi.json is stale).
-- **Off the laptop, and fanned out**: everything heavier than reading and editing runs on the team's Fly.io Sprites
-  pool, several jobs at once, where Postgres, node_modules and the v8-exec build are kept warm. See
-  [Off the laptop](#off-the-laptop).
-- **CI costs money; spend it once.** Every push to a ready PR runs affected tests on paid runners, and CI has cost
-  more than the AI it tests. So:
-  - Run the files your change touches locally first (above), plus `npm run typecheck`. Run the full suite before you
-    push a change that reaches widely.
-  - `npm run test:affected` runs import-selected tests plus smoke tests in process mode against the merge base with `origin/main`.
-  - Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once
-    rather than on every main commit.
-  - Iterate on a draft PR (a draft runs only the fast checks and its changed test files); mark it ready once it
-    passes locally. A red CI run means read its log and fix locally, not push again and hope.
-  - Don't rerun a failed job to get it green; a flaky test is fixed
-    ([docs/operations/README.md](docs/operations/README.md#ci-and-deploys)).
+Start here when you pick this repo up on a fresh machine.
 
-- Release notes in `docs/operations/unreleased/` are gathered elsewhere: no relative links in them (write the path in backticks). After any docs change run `npm run docs` and `node --experimental-strip-types --test --test-name-pattern="llms.txt" tests/docs.test.ts`.
+**Branches**
 
-## Off the laptop
+- `main` is the only live branch. Since 2026-11-21 work lands on main as single commits with a `v2:`, `v2(pi):`,
+  `feat(v2):` or `fix(v2):` prefix (78 such commits between 2026-11-21 and 2026-11-28), or as a small PR merged by
+  rebase (#1285, #1286). The cutover itself landed as 47 PRs into main from `camelfs/*` branches between 2026-11-18
+  and 2026-11-20.
+- `camelfs/files-model` is retired. Its last commit is #1227 (2026-11-17); its 22 PRs after #1157 were never merged
+  into main, and the AWS tier they built was decommissioned on 2026-11-25. Do not branch from it. Its two docs
+  (#1205, #1206) live on main now, rewritten for the current state.
+- The 21 open PRs are all from 2026-11-12 or earlier and target the deleted v1 code. Treat them as history; anything
+  still wanted is redone against `v2/`.
 
-The laptop is for reading, editing and a fast loop you are driving. Everything heavier goes to the sprites, in parallel
-when the work splits: the full suite, `npm run test:affected`, `npm run typecheck`, `npm run build` and
-`npm run build:console`, `npm run openapi`, `npm run docs`, `npm run test:ui`, `npm run test:python`, `npm run bench:*`,
-`npm ci`, and any test file that wants Postgres. A single file takes about 20 seconds on a warm sprite, so it is
-usually cheaper there than a local Postgres and a local v8-exec build; keep the laptop for the edit-and-rerun loop
-while you are in it.
+**Read first, in this order**
 
-```sh
-scripts/sprite-test                                     # the full suite at HEAD, sharded over 8 sprites (8-10 minutes)
-scripts/sprite-test origin/main npm test                 # any command, at a ref
-scripts/sprite-test HEAD bash -lc 'npm run -s typecheck && npm run -s openapi'
-scripts/sprite-test --dirty HEAD npm run build:console   # the working tree you have not committed (no secrets)
-scripts/sprite-test --status                            # who holds which sprite, and the commit each has
-scripts/sprite-test --warm                              # prepare every free sprite at HEAD, so the next runs start at once
-```
+1. `v2/README.md`: the architecture (TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO,
+   CodemodeSandbox), the pilot, the production route and the deploy checklist.
+2. `v2/docs/API_V2.md` (the `/v2` HTTP and WebSocket protocol) and `v2/docs/CAMELFS_CONTRACT.md` (Worker to camelfsd).
+3. `docs/design/roadmap.md`: what shipped per track, what is open, and what gets simpler next.
+4. `docs/design/camel-fs*.md` and `docs/design/camel-fs-v0-limitations.md`: the design and ledger of the AWS
+   camel-fs generation (v0, rows L1–L137). That generation is retired; read them for the reasoning, not the state.
 
-Every invocation leases its own sprite through the coordinator, renews the lease every minute and releases it at the
-end, so fan out by starting several and waiting on them: typecheck, build and the tests you touch, each on its own
-sprite, cost one script run's worth of waiting instead of three.
+**Where it stands (2026-11-28)**
 
-```sh
-scripts/sprite-test HEAD npm run typecheck &
-scripts/sprite-test HEAD npm run build &
-scripts/sprite-test HEAD node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/api.test.ts &
-wait
-```
+- `run.camelai.com/*` and `agents.camelai.dev/*` hit the ingress Worker (`v2/ingress`), which serves `/v2` from the
+  production Worker, the console and `/ops`, and answers `410 V1_OPERATION_RETIRED` on `/v1`, `/clients` and `/mcp`.
+  The production default model is `azure/gpt-6.1-terra`.
+- The agent engine is pi-durable only (Phase 5 and 6, 2026-11-24): the legacy turn loop, tools, providers and the
+  QuickJS-wasi sandbox are gone. Codemode runs in its own Worker (`v2/codemode-sandbox`) on
+  `@earendil-works/pi-codemode/cloudflare`. Compaction is pi-durable's native `CompactionTask`; `tool_search` is on by
+  default; MCP tool discovery is deferred to run start.
+- camelFS is `CAMELFS_BACKEND=cloudflare` in every deployed config: refs and objects in `CamelfsLineageDO` (SQLite
+  write-through, async R2 outbox), workspace shells in `CamelfsContainerDO` (Cloudflare Containers,
+  `scheduling_policy: durable_object`, image `v2/camelfsd/Dockerfile.cf-container`: read-only lazy FUSE lower layer,
+  tmpfs upper layer, kernel overlayfs; a checkpoint walks only the upper layer). The `--backend=aws` store and the
+  Firecracker VM driver remain in `v2/camelfsd` but nothing deployed uses them.
+- v1 data moves into v2 through `POST /v2/agents/:idOrKey/import-history` (2026-11-27) and the admin `migrate-pi`
+  sweep (2026-11-24). Camel Bots builders were staged and switched to v2 on 2026-11-19.
+- Voice runs on `VoiceCallDO`: client-held OpenAI Realtime (WebRTC) and ElevenLabs calls, Azure OpenAI Realtime GA
+  (2026-11-25), a per-call `spendLimitUsd`.
+- The live theme on 2026-11-27/28 is Durable Object memory on long histories: `AgentDO.getHistory` reads one page,
+  recovered-run settlement is isolated to its run, streaming deltas stay in memory, R2 images stream through the
+  provider fetch, and poisoned images are quarantined and retried.
+- Previous-generation code still in the tree and in CI: the top-level `camelfsd/` (the AWS storage daemon),
+  `jobhost/`, `tests/camelfs-*` and `tests/jobhost*`, `infra/job-hosts/`. `docs/operations/` and `infra/README.md`
+  still describe the retired Node/ECS runtime except where a note says otherwise; `v2/README.md` and `v2/docs/` are
+  current.
 
-A run gets the committed tree at the ref, put together with `git archive`: never the working directory, so `.env` and
-ignored files stay on the laptop. Commit before a run that matters, and before pushing; `--dirty` sends the working
-tree you have not committed (untracked files too; `.gitignore` applies) as a temporary commit, which is enough for a
-build or a test of work in progress, and never sends secrets: changes to `.env*`, `.dev.vars*`, keys, `*.tfvars` or
-credentials files stay on the laptop even when nothing ignores them, and the run lists them. `scripts/sprite-test` is
-only this repo's configuration; the machinery is `scripts/sprite-test-core.sh`, a copy of the core camel-bots
-keeps too (change both). Options, leases, sync, retries and
-exit codes: `scripts/sprite-test --help`, the core's header and the `sprites-agent-runtime` skill.
+**Doing the work**
+
+- Deploys use the v2 package's pinned Wrangler: `npm exec -- wrangler deploy --dry-run -c worker/wrangler.production.jsonc`
+  builds the release; the same command without `--dry-run` ships it. Configs: `worker/wrangler.production.jsonc`,
+  `worker/wrangler.pilot.jsonc`, `worker/wrangler.chiridion-staging.jsonc`, plus `ingress/`, `svg-renderer/` and
+  `codemode-sandbox/`. Production changes go through a human.
+- DO SQLite schemas are created in each object (`CREATE TABLE IF NOT EXISTS`) and extended with guarded
+  `ALTER TABLE ... ADD COLUMN`; there is no migrations directory. Key or shape changes are expand/contract: two deploys.
+- The ledger rule stands for what still exists: a limitation you hit in v2 is written down with its number before it
+  is fixed, and the fix cites it. Measure before adding a cache, a TTL or a limit.
 
 ## Where things are written down
 
-- [docs/operations/README.md](docs/operations/README.md): layout, local development, CI and deploys, and the index
-  of the operations docs (architecture, configuration, persistence, sandbox, isolation, billing, self-hosting).
+- [v2/README.md](v2/README.md): the v2 architecture, pilot, production route and deploy checklist;
+  [v2/docs/](v2/docs/API_V2.md) for the wire protocols.
 - [docs/](docs/README.md): the product docs as users read them (also served as llms.txt); `docs/reference/` for the API.
+- [docs/operations/README.md](docs/operations/README.md): the operations docs. Most pages date from the Node runtime.
 - [CONTRIBUTING.md](CONTRIBUTING.md): the CLA and licenses (only permissive production dependencies).
 - `docs/operations/unreleased/`: a note per user-visible change, gathered into release notes at a release.
 
 ## Conventions that matter
 
-- **Pi is vendored** (`vendor/pi/`, built from one commit of Pi's main): bump it with `scripts/vendor-pi.sh <sha>`, never by
-  editing the tarballs or installing it from npm ([docs/operations/pi-vendoring.md](docs/operations/pi-vendoring.md)).
-- **Migrations** (`migrations/NNN_name.sql`, applied at startup): take the next free number on origin/main when you
-  merge, and check again after rebasing.
+- **Pi comes from npm**: `@earendil-works/pi-ai`, `pi-durable`, `pi-codemode`, `pi-mcp` and `chord`, pinned together in
+  `v2/package.json`. Bump them together and run the v2 suite; `vendor/pi/` and `scripts/vendor-pi.sh` are gone.
 - **Never print a secret**: no tokens, keys or `.env` values in output, logs, tests, commits or PR text.
 - **Durable Object deferred code updates**: every `wrangler*.jsonc` with `durable_objects` MUST set `"code_update_strategy": { "mode": "deferred", "max_delay": 86400 }` so deploys never kill or restart active Durable Objects (or their containers) until they hibernate/sleep.
 - **Production changes go through a human**: no applies, restores or writes against production from an agent.
