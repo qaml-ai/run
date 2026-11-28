@@ -90,16 +90,21 @@ To avoid resending static template images with every render, upload them once:
 
 - `POST /v2/media`: accepts either raw image bytes (`Content-Type: image/png`, `image/jpeg`, `image/webp`, or `image/gif`) or JSON `{ "data": "<base64>", "contentType"?: "..." }`. WebP and GIF (first frame) are automatically converted to PNG. Returns `{ id, url, expiresAt, contentType, width, height, sizeBytes }` where `url` is a short-lived (1-hour) HMAC-signed link (`/v2/images/:id?exp=...&sig=...`). Pass `id` (`img_...`) directly in `files` on `POST /v2/images/render`. Reading uploaded media via `GET /v2/images/:id` or `GET /v2/media/:id` requires either the owning tenant's bearer token or a valid signed URL and is served with `Cache-Control: private` (unauthenticated requests return `401`, cross-tenant requests return `404`).
 - `DELETE /v2/media/:id`: deletes a tenant-owned media object and returns `{ ok: true, id, deleted: true }`.
+- **Lifetime**: media ids do not expire on their own; an upload stays until you `DELETE` it. Treat `404 media_not_found` on a render as "upload again" anyway, so a retention rule added later cannot break you.
+- **Size vs. the render budget**: an upload may be up to 4096×4096 px, but a render decodes at most 4 MP in total across all embedded images (see the limits table). A 2500×2500 template (6.25 MP) uploads fine and then fails every render with `invalid_svg`; resize templates to fit 4 MP (for example 1600×650 or 2048×2048) before uploading.
+- **Errors**: `400 invalid_request` (bad body or content type), `400`/`422 invalid_image` (undecodable, oversized or unconvertible image), `413 payload_too_large`, `404 media_not_found` (unknown id or another tenant's), `401 unauthorized` on reads without a token or valid signed link, `501 media_bucket_unconfigured`.
 - `POST /v2/moderations/images`: accepts raw `image/jpeg` or `image/png` up to 5 MiB, runs OpenAI `omni-moderation-latest` fail-closed, and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 
 ### `<textbox>` layout, inheritance, and attributes
 
 A `<textbox>` expands to plain `<text>` / `<tspan>` before rendering:
 
-- **Layout rules**: starts at `font-size` (default `16`) and shrinks toward `min-font-size` (default `60%` of `font-size`) on a single line. If it still does not fit, it wraps at spaces and after `-`, `/`, and `,`, choosing the largest size that fits within `height`. If a single word is wider than `width` at `min-font-size`, it shrinks down to `8 px` and splits at grapheme boundaries only below that floor. Characters are never truncated or ellipsized; if the box is still too small, rendering returns `400` naming the textbox position, dimensions, and a text preview.
+- **Layout rules**: starts at `font-size` (default `16`) and shrinks toward `min-font-size` (default `60%` of `font-size`) on a single line. If it still does not fit, it wraps at spaces and after `-`, `/`, and `,`, choosing the largest size that fits within `height`. If a single word is wider than `width` at `min-font-size`, it shrinks down to `8 px` and splits at grapheme boundaries only below that floor. Characters are never truncated or ellipsized; if the box is still too small, rendering returns `400 invalid_svg` naming the textbox position, dimensions, and a text preview.
 - **Alignment & vertical centering**: `align="start|middle|end"` (default `start`), `valign="top|middle|bottom"` (default `middle`), `line-height` (default `1.2`). Vertical alignment uses consistent font ascent/descent metrics (clamped so glyphs never overflow the box), keeping baselines aligned across a row of fields regardless of accents or descenders.
-- **Inherited styles**: `<textbox>` inherits `font-family`, `font-weight`, `font-style`, `letter-spacing`, and `fill` from ancestor `<svg>`/`<g>` attributes, inline `style="..."`, and simple `<style>` CSS rules (including `font:` shorthand). Resolved layout properties (`font-size`, `font-family`, `font-weight`, `font-style`, `letter-spacing`, `text-anchor:start`) are emitted explicitly and locked in inline `style="..."` on the generated `<text>` so parent `text-anchor` or stylesheet rules like `text { font-size: 40px }` cannot break the measured layout.
-- **Visual pass-through attributes**: `id`, `class`, `stroke`, `stroke-width`, `stroke-linejoin`, `stroke-linecap`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `opacity`, `fill-opacity`, `stroke-opacity`, `transform`, `filter`, `text-decoration`, `paint-order`, `clip-path`, `mask`, `visibility`, `word-spacing`, `writing-mode`, plus non-layout declarations from `style="..."` are forwarded to the generated `<text>`.
+- **Inherited styles**: `<textbox>` inherits `font-family`, `font-weight`, `font-style`, `font-size`, `letter-spacing`, and `fill` from ancestor `<svg>`/`<g>` attributes, inline `style="..."`, and simple `<style>` CSS rules (including `font:` shorthand, `#id` > `.class` > `tag` specificity, and `<style>` blocks placed after the box). Resolved layout properties (`font-size`, `font-family`, `font-weight`, `font-style`, `letter-spacing`, `text-anchor:start`, `dominant-baseline`, `alignment-baseline`, `baseline-shift`, `word-spacing:0`, `writing-mode:horizontal-tb`) are emitted and locked in inline `style="..."` on the generated `<text>` and on every `<tspan>`, so parent `text-anchor` or stylesheet rules like `text { font-size: 40px }`, `tspan { baseline-shift: 12px }` or `* { letter-spacing: 8px }` cannot break the measured layout.
+- **Precedence**: an attribute written on the `<textbox>` itself beats a CSS class or stylesheet rule, which is the reverse of what browsers do with presentation attributes. `font-size="32"` on the box wins over `.value { font-size: 40px }` and over the box's own `style="font-size:…"`; for `font-family`, `font-weight`, `font-style`, `letter-spacing` and `fill`, the box's inline `style` wins, then its attribute, then CSS and inherited values. Put sizes you want to control from a stylesheet on the class only.
+- **Visual pass-through attributes**: `id`, `class`, `stroke`, `stroke-width`, `stroke-linejoin`, `stroke-linecap`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `opacity`, `fill-opacity`, `stroke-opacity`, `transform`, `filter`, `text-decoration`, `paint-order`, `clip-path`, `mask`, `visibility`, plus non-layout declarations from `style="..."` are forwarded to the generated `<text>`. `word-spacing`, `writing-mode` and `baseline-shift` are not passed through (they would change the measured layout); text is always horizontal.
+- **Line breaks**: lines break at spaces and after `-`, `/` and `,`; a literal `\n` forces a break. Text without spaces also breaks between any two CJK characters (Han, kana, Hangul, with the usual rules against starting a line with closing punctuation) and at Thai word boundaries, so a Chinese, Japanese or Thai sentence wraps instead of shrinking onto one line.
 
 ### Bundled fonts and script coverage
 
@@ -122,12 +127,27 @@ Aliases work in `font-family` attributes, CSS `font-family:` lists, CSS `font:` 
 | --- | --- |
 | SVG source size | 1 MiB (`1,048,576` bytes), max 10,000 elements |
 | Output dimensions | Up to `4,194,304` pixels (e.g. `2048×2048`), max `4096 px` on either side |
-| Input raster images | Up to `16` images, `10 MiB` each, `4096×4096 px` max side, `14 MiB` total base64, `4 MP` decoded total |
+| Input raster images | Up to `16` images, `10 MiB` each, `4096×4096 px` max side, `14 MiB` total base64 |
+| Embedded image pixel budget | `4 MP` (`4,194,304` px) decoded in total across all images referenced by the SVG; a single 2500×2500 image already exceeds it |
 | Input raster formats | PNG, JPEG, WebP, and GIF (WebP and GIF first frame auto-converted to PNG) |
 | `<textbox>` measurement budget | `4,000` measurements per render |
 | Request body | `16 MiB` max |
+| Render deadline | `15 s` from the API to the renderer (`504 svg_render_timeout`); on-demand CJK fonts are waited for at most 4 s, after which their text draws as `?` while the font keeps loading for the next render |
 
-Each render records a zero-cost usage row (`model: "resvg"`, count and elapsed `vmMs`) in `GET /v2/billing`.
+Each render adds a zero-cost row to the tenant's daily usage (`GET /v2/usage`): model `image:resvg` with the elapsed `vmMs`, or `image:resvg:failed` with the error code in the note. Renders never appear in the `/v2/billing` money ledger.
+
+### Error codes
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `invalid_svg` | Malformed or empty SVG, non-`svg` root, `<script>`/`<foreignObject>`/external `href`, more than 10,000 elements, output over 4 MP or 4096 px, embedded images over the 4 MP decode budget, a `<textbox>` that cannot fit its text or exceeds the measurement budget (the message names the box), or an SVG resvg cannot parse |
+| `400` | `invalid_svg_files` | `files` is not an object, has more than 16 entries, or an entry is neither an `img_...` id nor `{ data }` |
+| `400` / `422` | `invalid_image` | An input is not a valid PNG/JPEG/WebP/GIF within 4096×4096, its base64 is malformed, or WebP/GIF conversion failed |
+| `404` | `media_not_found` | An `img_...` id does not exist or belongs to another tenant |
+| `413` | `render_too_large` | Request body over 16 MiB, an input over 10 MiB, or inputs over 14 MiB of base64 in total |
+| `502` | `svg_render_failed` | The renderer answered with an unexpected error |
+| `503` | `svg_renderer_unavailable` / `image_conversion_unavailable` | The renderer or the Images binding is not configured |
+| `504` | `svg_render_timeout` | The renderer did not answer within 15 s |
 
 ### Agent builtins (`render_image` & `view_image`)
 
