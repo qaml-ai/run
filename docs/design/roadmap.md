@@ -28,7 +28,7 @@ generation that this plan replaced; most of its open rows describe code that no 
   raised the artificial limits that were left.)
 - Schema and key changes are expand/contract: two deploys. Every `wrangler*.jsonc` with Durable Objects uses
   deferred code updates so a deploy never restarts an active object.
-- Small verified commits or PRs into `main`. Production deploys are run by a human with Wrangler.
+- Small verified commits or PRs into `main`. A green CI run on main deploys production (`deploy.yml`, since 2026-11-28).
 
 ## Tracks
 

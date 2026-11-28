@@ -4,8 +4,9 @@ camelRun (qaml-ai/run) is the agent runtime behind https://run.camelai.com. Sinc
 **camelRun v2** in `v2/`: Cloudflare Workers and SQLite Durable Objects (no Postgres, no D1), R2, Queues and
 Cloudflare Containers. The agent loop is pi-durable (`@earendil-works/pi-*` from npm). camelFS (repos, refs, files
 and workspace shells) runs natively on Cloudflare since 2026-11-25. The Node/Postgres/ECS v1 backend was deleted on
-2026-11-21. There is no deploy workflow: production is deployed by hand with Wrangler from a `main` checkout
-(`v2/README.md`), so every commit on main must be deployable. Test before merging.
+2026-11-21. Main is production: when CI passes on main, `.github/workflows/deploy.yml` deploys the v2 Workers
+(`camelrun-v2-prod`, ingress, svg-renderer, codemode-sandbox) and, when changed, the camelFS container image. Every
+commit on main must be deployable. Test before merging.
 
 ## Build and test
 
