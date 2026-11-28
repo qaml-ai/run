@@ -11,6 +11,7 @@ export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined>
 };
 
 export interface Env {
+  ANALYTICS?: AnalyticsEngineDataset;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;
@@ -275,6 +276,7 @@ export interface RunUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   costUsd: number;
   vmMs: number;
   byok?: boolean;

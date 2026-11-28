@@ -36,6 +36,7 @@ import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { PiHarness, ROOT_SESSION } from "agents/harness/pi";
 import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
 import type { DurableObject } from "cloudflare:workers";
+import { recordCamelRunAnalytics } from "../analytics.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -134,6 +135,7 @@ export interface PiAgentHost {
   enqueueAppWebhook(tenantId: string, eventType: string, payload: Record<string, unknown>): void;
   scheduleNextAlarm(): Promise<void>;
   materializeRunRecord(runId: string): RunRecord;
+  recordTerminalRunAnalytics(runId: string): void;
   waitForRunSettlement(runId: string): Promise<RunRecord>;
   notifyRunWaiters(runId: string): void;
   setActiveRunId(runId: string | null): void;
@@ -159,6 +161,7 @@ type RunProgressEvent =
 
 interface ActiveRunTracker {
   runId: string;
+  startedAt: number;
   actor?: string;
   outputSchema: Record<string, unknown> | null;
   spendLimitUsd: number | null;
@@ -389,6 +392,11 @@ export class PiAgentEngine {
           this.currentModels = await buildPiModels({
             env: this.host.env,
             tenantId: cfg.tenantId,
+            analytics: this.host.env.ANALYTICS,
+            agentId: cfg.id,
+            definitionSlug: cfg.definition ?? "",
+            getRunId: () => this.activeTracker?.runId,
+            getBillingMode: () => this.activeTracker ? (this.activeTracker.usage.byok ? "byok" : "platform") : "",
             keyScope: cfg.keyScope ?? null,
             rawModel: cfg.model,
             getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
@@ -551,6 +559,7 @@ export class PiAgentEngine {
     const toolCalls = progress ? existingRec.toolCalls : [];
     return {
       runId: row.id,
+      startedAt: existingRec.startedAt,
       actor: row.actor ?? undefined,
       outputSchema: row.output_schema_json ? JSON.parse(row.output_schema_json) : null,
       spendLimitUsd: row.spend_limit_usd ?? null,
@@ -1279,6 +1288,9 @@ export class PiAgentEngine {
     tracker.usage.inputTokens += ev.inputTokens;
     tracker.usage.outputTokens += ev.outputTokens;
     tracker.usage.cacheReadTokens = (tracker.usage.cacheReadTokens ?? 0) + ev.cacheReadTokens;
+    if (ev.cacheWriteTokens) {
+      tracker.usage.cacheWriteTokens = (tracker.usage.cacheWriteTokens ?? 0) + ev.cacheWriteTokens;
+    }
     tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
 
     if (tracker.actor) {
@@ -1553,6 +1565,11 @@ export class PiAgentEngine {
     this.currentModels = await buildPiModels({
       env: this.host.env,
       tenantId: cfg.tenantId,
+      analytics: this.host.env.ANALYTICS,
+      agentId: cfg.id,
+      definitionSlug: cfg.definition ?? "",
+      getRunId: () => this.activeTracker?.runId,
+      getBillingMode: () => this.activeTracker ? (this.activeTracker.usage.byok ? "byok" : "platform") : "",
       keyScope,
       rawModel: cfg.model,
       prefetchedCredentials: Object.keys(prefetchedCredentials).length > 0 ? prefetchedCredentials : undefined,
@@ -2088,6 +2105,8 @@ export class PiAgentEngine {
       { status: "failed" | "cancelled"; error: { code: string; message: string } },
   ): void {
     const completed = terminal.status === "completed";
+    const endedAt = Date.now();
+    let didFinish = false;
     this.host.ctx.storage.transactionSync(() => {
       const updated = this.host.ctx.storage.sql.exec(
         `UPDATE runs
@@ -2102,10 +2121,11 @@ export class PiAgentEngine {
         JSON.stringify([...tracker.filesChanged]),
         JSON.stringify(tracker.usage),
         completed ? null : JSON.stringify(terminal.error),
-        Date.now(),
+        endedAt,
         tracker.runId,
       );
       if (updated.rowsWritten === 0) return;
+      didFinish = true;
       if (completed) {
         const delta = terminal.text.slice(tracker.accumulatedText.length);
         if (delta && tracker.baselineEntryId !== null) {
@@ -2128,6 +2148,30 @@ export class PiAgentEngine {
         );
       }
     });
+    if (didFinish && this.host.env.ANALYTICS) {
+      try {
+        const cfg = this.host.readConfigOrNull();
+        if (!cfg) return;
+        recordCamelRunAnalytics(this.host.env.ANALYTICS, {
+          event: completed ? "run_completed" : terminal.status === "cancelled" ? "run_cancelled" : "run_failed",
+          tenantId: cfg.tenantId,
+          agentId: cfg.id,
+          runId: tracker.runId,
+          status: terminal.status,
+          model: cfg.model,
+          errorCode: completed ? "" : terminal.error.code,
+          errorSummary: completed ? "" : terminal.error.message,
+          definitionSlug: cfg.definition ?? "",
+          billingMode: tracker.usage.byok ? "byok" : "platform",
+          durationMs: Math.max(0, endedAt - tracker.startedAt),
+          ...tracker.usage,
+          toolCallCount: tracker.toolCalls.length,
+          filesChangedCount: tracker.filesChanged.size,
+        });
+      } catch {
+        // Optional analytics must never affect settlement.
+      }
+    }
   }
 
   /**
@@ -2157,6 +2201,7 @@ export class PiAgentEngine {
         slotAcquired = false;
         void tenantStub.releaseSlot(runId).catch(() => {});
       }
+      let didFinish = false;
       this.host.ctx.storage.transactionSync(() => {
         const updated = this.host.ctx.storage.sql.exec(
           `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
@@ -2166,9 +2211,11 @@ export class PiAgentEngine {
           runId,
         );
         if (updated.rowsWritten > 0) {
+          didFinish = true;
           this.host.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
         }
       });
+      if (didFinish) this.host.recordTerminalRunAnalytics(runId);
       this.host.notifyRunWaiters(runId);
       return this.host.materializeRunRecord(runId);
     };
@@ -2247,8 +2294,8 @@ export class PiAgentEngine {
       }
 
       const runRow = this.host.ctx.storage.sql
-        .exec<{ idempotency_key: string | null }>(
-          `SELECT idempotency_key FROM runs WHERE id = ?1 LIMIT 1`,
+        .exec<{ idempotency_key: string | null; started_at: number }>(
+          `SELECT idempotency_key, started_at FROM runs WHERE id = ?1 LIMIT 1`,
           runId,
         )
         .toArray()[0];
@@ -2256,6 +2303,7 @@ export class PiAgentEngine {
       const baselineEntryId = this.latestRootEntryId();
       const tracker: ActiveRunTracker = {
         runId,
+        startedAt: runRow?.started_at ?? Date.now(),
         actor,
         outputSchema,
         spendLimitUsd,
@@ -2453,12 +2501,13 @@ export class PiAgentEngine {
           status: "superseded",
         });
       }
-      this.host.ctx.storage.sql.exec(
+      const updated = this.host.ctx.storage.sql.exec(
         `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status = 'input_required'`,
         JSON.stringify({ code: "superseded", message: "Superseded by a new message" }),
         now,
         paused.id,
       );
+      if (updated.rowsWritten > 0) this.host.recordTerminalRunAnalytics(paused.id);
       closedIds.push(paused.id);
       this.host.recordAndBroadcastEvent(paused.id, "run_cancelled", {
         runId: paused.id,
@@ -2654,6 +2703,7 @@ export class PiAgentEngine {
         row.id,
       );
       if (res.rowsWritten > 0) {
+        this.host.recordTerminalRunAnalytics(row.id);
         this.host.recordAndBroadcastEvent(row.id, "run_cancelled", { runId: row.id });
       }
       this.host.notifyRunWaiters(row.id);
@@ -2665,12 +2715,13 @@ export class PiAgentEngine {
         .toArray();
       for (const qr of queuedRows) {
         if (!cancelledRunIds.includes(qr.id)) cancelledRunIds.push(qr.id);
-        this.host.ctx.storage.sql.exec(
+        const updated = this.host.ctx.storage.sql.exec(
           `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3`,
           JSON.stringify(errorObj),
           now,
           qr.id,
         );
+        if (updated.rowsWritten > 0) this.host.recordTerminalRunAnalytics(qr.id);
         this.host.recordAndBroadcastEvent(qr.id, "run_cancelled", { runId: qr.id });
         this.host.notifyRunWaiters(qr.id);
       }
@@ -3460,6 +3511,9 @@ export class PiAgentEngine {
     const completion = await completePiModel({
       env: this.host.env,
       tenantId: cfg.tenantId,
+      agentId: cfg.id,
+      definitionSlug: cfg.definition ?? "",
+      billingMode: isByok ? "byok" : "platform",
       model: cfg.model,
       keyScope: cfg.keyScope ?? null,
       prefetchedCredentials,

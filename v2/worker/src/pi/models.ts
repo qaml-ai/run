@@ -48,6 +48,7 @@ import {
   type JsonObject,
   type ModelRef,
 } from "@earendil-works/pi-durable";
+import { recordCamelRunAnalytics } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
@@ -623,6 +624,11 @@ interface RequestImageStorage {
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
+  analytics?: AnalyticsEngineDataset;
+  agentId?: string;
+  definitionSlug?: string;
+  getRunId?: () => string | undefined;
+  getBillingMode?: () => "byok" | "platform" | "";
 }
 
 const POISONED_IMAGE_ERROR_RE =
@@ -858,6 +864,7 @@ export function wrapStreamsWithOverrides(
     void (async () => {
       // Keep IDs even if request preparation or the provider throws before returning a stream.
       const included: string[] = [];
+      let attemptIncluded = included;
       const held: AssistantMessageEvent[] = [];
       let emittedOutput = false;
       let retryReason: string | undefined;
@@ -895,10 +902,34 @@ export function wrapStreamsWithOverrides(
           willRetry,
           error: errMsg.slice(0, 500),
         }));
+        recordModelAnalytics("model_stream_error", errMsg);
+      };
+      const recordModelAnalytics = (
+        event: "model_stream_error" | "poisoned_image_quarantined",
+        errorSummary: string,
+      ) => {
+        if (!imageStorage.analytics) return;
+        // Optional context getters must never turn an analytics failure into a run failure.
+        try {
+          recordCamelRunAnalytics(imageStorage.analytics, {
+            event,
+            tenantId: imageStorage.tenantId,
+            agentId: imageStorage.agentId ?? "",
+            runId: imageStorage.getRunId?.(),
+            status: event === "model_stream_error" ? "error" : "quarantined",
+            model: `${model.provider}/${model.id}`,
+            errorCode: "model_error",
+            errorSummary,
+            definitionSlug: imageStorage.definitionSlug,
+            billingMode: imageStorage.getBillingMode?.(),
+            imageCount: event === "model_stream_error" ? attemptIncluded.length : included.length,
+          });
+        } catch {}
       };
 
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
+          attemptIncluded = attempt === 0 ? included : [];
           let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
           let finalMsg: AssistantMessage | undefined;
@@ -906,7 +937,7 @@ export function wrapStreamsWithOverrides(
             const adapted = await adapt(
               model, context, options,
               attempt === 0 ? undefined : new Set(included),
-              attempt === 0 ? included : undefined,
+              attemptIncluded,
             );
             const inner = mode === "stream"
               ? streams.stream(adapted.model, adapted.context, adapted.options as ApiStreamOptions<Api>)
@@ -981,6 +1012,7 @@ export function wrapStreamsWithOverrides(
               count: included.length,
               error: retryReason.slice(0, 240),
             }));
+            recordModelAnalytics("poisoned_image_quarantined", retryReason);
           }
           flushHeld();
           if (done) out.push(done);
@@ -1473,6 +1505,12 @@ export interface BuildPiModelsOptions {
   mockCostPerCallUsd?: number;
   /** Persistent per-agent quarantine store for images rejected by provider content/format policies. */
   blockedImages?: BlockedImagesStore;
+  /** Optional binding and context for model error and image quarantine analytics. */
+  analytics?: AnalyticsEngineDataset;
+  agentId?: string;
+  definitionSlug?: string;
+  getRunId?: () => string | undefined;
+  getBillingMode?: () => "byok" | "platform" | "";
 }
 
 export async function buildPiModels(options: BuildPiModelsOptions): Promise<MutableModels> {
@@ -1480,6 +1518,11 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   const imageStorage: RequestImageStorage = {
     tenantId,
     mediaBucket: env.MEDIA_BUCKET,
+    analytics: options.analytics ?? env.ANALYTICS,
+    agentId: options.agentId,
+    definitionSlug: options.definitionSlug,
+    getRunId: options.getRunId,
+    getBillingMode: options.getBillingMode,
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
   };
   const normScope = options.keyScope?.trim() || null;
@@ -2017,6 +2060,9 @@ export function createProviderRequestExtension(options?: ProviderRequestHookOpti
 export interface StreamPiModelRequest {
   env: Env;
   tenantId: string;
+  agentId?: string;
+  definitionSlug?: string;
+  billingMode?: "byok" | "platform";
   model: string;
   keyScope?: string | null;
   instructions?: string;
@@ -2048,6 +2094,9 @@ export async function* streamPiModel(
   const models = await buildPiModels({
     env: req.env,
     tenantId: req.tenantId,
+    agentId: req.agentId,
+    definitionSlug: req.definitionSlug,
+    getBillingMode: () => req.billingMode ?? "",
     keyScope: req.keyScope ?? null,
     rawModel: req.model,
     prefetchedCredentials: req.prefetchedCredentials,

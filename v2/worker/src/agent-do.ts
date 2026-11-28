@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { EntryRecord } from "@earendil-works/pi-durable";
+import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { PiAgentEngine, type LifecycleJobContext } from "./pi/agent-engine.ts";
@@ -106,6 +107,7 @@ export class AgentDO extends DurableObject<Env> {
           this.enqueueAppWebhook(tenantId, eventType, payload),
         scheduleNextAlarm: () => this.scheduleNextAlarm(),
         materializeRunRecord: (runId) => this.materializeRunRecord(runId),
+        recordTerminalRunAnalytics: (runId) => this.recordTerminalRunAnalytics(runId),
         waitForRunSettlement: (runId) => this.waitForRunSettlement(runId),
         notifyRunWaiters: (runId) => this.notifyRunWaiters(runId),
         setActiveRunId: (runId) => {
@@ -692,6 +694,52 @@ export class AgentDO extends DurableObject<Env> {
     return this.materializeRunRecordFromRow(row, cfg);
   }
 
+  /** Admission failures and explicit cancellations can finish without a live Pi tracker. */
+  private recordTerminalRunAnalytics(runId: string): void {
+    if (!this.env.ANALYTICS) return;
+    try {
+      const cfg = this.readConfigOrNull();
+      if (!cfg) return;
+      // Followers mirror another run's usage. Count only the run that executed it.
+      const row = this.ctx.storage.sql.exec<{
+        status: string;
+        started_at: number;
+        ended_at: number | null;
+        usage_json: string;
+        error_json: string | null;
+        tool_call_count: number;
+        files_changed_count: number;
+      }>(
+        `SELECT status, started_at, ended_at, usage_json, error_json,
+                json_array_length(tool_calls_json) AS tool_call_count,
+                json_array_length(files_changed_json) AS files_changed_count
+         FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
+        runId,
+      ).toArray()[0];
+      if (!row || (row.status !== "completed" && row.status !== "failed" && row.status !== "cancelled")) return;
+      const usage = JSON.parse(row.usage_json) as RunUsage;
+      const error = row.error_json ? JSON.parse(row.error_json) as { code?: string; message?: string } : null;
+      recordCamelRunAnalytics(this.env.ANALYTICS, {
+        event: row.status === "completed" ? "run_completed" : row.status === "failed" ? "run_failed" : "run_cancelled",
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        runId,
+        status: row.status,
+        model: cfg.model,
+        definitionSlug: cfg.definition ?? "",
+        billingMode: usage.byok ? "byok" : "platform",
+        errorCode: error?.code,
+        errorSummary: error?.message,
+        durationMs: Math.max(0, (row.ended_at ?? row.started_at) - row.started_at),
+        ...usage,
+        toolCallCount: row.tool_call_count,
+        filesChangedCount: row.files_changed_count,
+      });
+    } catch {
+      // Optional analytics must never affect run state or delivery.
+    }
+  }
+
   private materializeRunRecordFromRow(
     row: NonNullable<ReturnType<AgentDO["readRunRowOrNull"]>>,
     cfg: AgentConfig,
@@ -836,12 +884,24 @@ export class AgentDO extends DurableObject<Env> {
     );
     if (!updatedInput.rowsWritten) return false;
 
+    let recordExpiry = false;
+    if (this.env.ANALYTICS) {
+      try {
+        recordExpiry = this.ctx.storage.sql.exec<{ status: string }>(
+          "SELECT status FROM runs WHERE id = ?1 LIMIT 1", inp.run_id,
+        ).toArray()[0]?.status === "input_required";
+      } catch {
+        // Keep analytics reads out of the input-expiry failure path.
+      }
+    }
     const expired = this.ctx.storage.sql.exec(
       `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('input_required', 'cancelled')`,
       JSON.stringify({ code: "input_expired", message: "Pending human input timed out" }),
       now,
       inp.run_id,
     );
+    // A cancelled run already has a terminal datapoint, even if an old input remains pending.
+    if (expired.rowsWritten > 0 && recordExpiry) this.recordTerminalRunAnalytics(inp.run_id);
 
     await this.ensurePiEngine().abortExpiredInput(inp).catch(() => {});
 
@@ -1184,6 +1244,7 @@ export class AgentDO extends DurableObject<Env> {
       const apiErr = extractApiError(err);
       const code = apiErr ? apiErr.code : "run_failed";
       const message = apiErr ? apiErr.message : err instanceof Error ? err.message : String(err);
+      let didFinish = false;
       this.ctx.storage.transactionSync(() => {
         const updated = this.ctx.storage.sql.exec(
           `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
@@ -1193,9 +1254,11 @@ export class AgentDO extends DurableObject<Env> {
           runId,
         );
         if (updated.rowsWritten > 0) {
+          didFinish = true;
           this.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
         }
       });
+      if (didFinish) this.recordTerminalRunAnalytics(runId);
       const failedRecord = this.materializeRunRecord(runId);
       this.finalizeFollowers(failedRecord, batchedFollowerIds);
     } finally {
@@ -1749,6 +1812,15 @@ export class AgentDO extends DurableObject<Env> {
       updatedAt: now,
     };
     this.writeConfig(merged);
+    if (!existing) {
+      recordCamelRunAnalytics(this.env.ANALYTICS, {
+        event: "agent_created",
+        tenantId: merged.tenantId,
+        agentId: merged.id,
+        model: merged.model,
+        definitionSlug: merged.definition ?? "",
+      });
+    }
     const indexSync =
       existing && (incoming.model !== undefined || incoming.keyScope !== undefined)
         ? this.syncIndexedModel(merged)

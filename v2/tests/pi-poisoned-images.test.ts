@@ -104,6 +104,8 @@ function harness(
   attempt: (context: TranscriptContext, call: number) => ReturnType<ProviderStreams["stream"]>,
   withStore = true,
   mediaBucket?: R2Bucket,
+  analytics?: AnalyticsEngineDataset,
+  analyticsContext?: Pick<Parameters<typeof wrapStreamsWithOverrides>[2], "getRunId" | "getBillingMode">,
 ) {
   const blocked = new Set<string>();
   const reasons: string[] = [];
@@ -127,6 +129,12 @@ function harness(
   const wrapped = wrapStreamsWithOverrides(inner, () => ({ apiKey: "test-key" }), {
     tenantId: "ten_1",
     mediaBucket,
+    analytics,
+    agentId: "agt_1",
+    definitionSlug: "image-review",
+    getRunId: () => "run_1",
+    getBillingMode: () => "byok",
+    ...analyticsContext,
     ...(withStore ? { blockedImages: store } : {}),
   });
   return { wrapped, blocked, reasons, seen, logs };
@@ -136,6 +144,103 @@ async function collect(stream: ReturnType<ProviderStreams["stream"]>) {
   const events: AssistantMessageEvent[] = [];
   for await (const event of stream) events.push(event);
   return { events, result: await stream.result() };
+}
+
+function analyticsSpy() {
+  const points: Array<NonNullable<Parameters<AnalyticsEngineDataset["writeDataPoint"]>[0]>> = [];
+  const analytics: AnalyticsEngineDataset = {
+    writeDataPoint(point) {
+      assert.ok(point);
+      points.push(point);
+    },
+  };
+  return { points, analytics };
+}
+
+test("analytics records model error and confirmed quarantine with run context", async (t) => {
+  const { points, analytics } = analyticsSpy();
+  const error = "400 Bad Request Bearer private-token-123 failed for person@example.com";
+  const h = harness(t, (_context, call) => call === 1 ? errorStream(error) : successStream(), true, undefined, analytics);
+  const { result } = await collect(h.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
+  assert.equal(result.stopReason, "stop");
+  assert.equal(points.length, 2);
+  assert.deepEqual(points.map((point) => point.blobs?.[0]), ["model_stream_error", "poisoned_image_quarantined"]);
+  for (const [index, point] of points.entries()) {
+    assert.deepEqual(point.indexes, ["ten_1"]);
+    assert.deepEqual(point.blobs?.slice(1, 7), [
+      "ten_1", "agt_1", "run_1", index === 0 ? "error" : "quarantined", "azure/gpt-6-luna", "model_error",
+    ]);
+    assert.deepEqual(point.blobs?.slice(8), ["image-review", "byok"]);
+    assert.equal(point.blobs?.length, 10);
+    const summary = String(point.blobs?.[7]);
+    assert.ok(!summary.includes("private-token-123"));
+    assert.ok(!summary.includes("person@example.com"));
+    assert.ok(summary.includes("400 Bad Request"));
+    assert.deepEqual(point.doubles, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  }
+});
+
+test("analytics records actual included image count on a failed image-free retry", async (t) => {
+  const { points, analytics } = analyticsSpy();
+  const h = harness(t, (_context, call) => errorStream(call === 1 ? "400 Bad Request" : "503 overloaded"), true, undefined, analytics);
+  const { result } = await collect(h.wrapped.stream(TEST_MODEL, IMAGE_CONTEXT));
+  assert.equal(result.stopReason, "error");
+  assert.deepEqual(points.map((point) => point.blobs?.[0]), ["model_stream_error", "model_stream_error"]);
+  assert.deepEqual(points.map((point) => point.doubles?.[9]), [1, 0]);
+  assert.equal(h.blocked.size, 0);
+});
+
+test("analytics skips aborted model streams", async (t) => {
+  const { points, analytics } = analyticsSpy();
+  const controller = new AbortController();
+  const h = harness(t, () => errorStream("400 Bad Request", () => controller.abort()), true, undefined, analytics);
+  const { result } = await collect(h.wrapped.stream(TEST_MODEL, IMAGE_CONTEXT, { signal: controller.signal }));
+  assert.equal(result.stopReason, "error");
+  assert.deepEqual(points, []);
+  assert.equal(h.blocked.size, 0);
+});
+
+test("throwing analytics does not interfere with image retry or quarantine", async (t) => {
+  let writes = 0;
+  const analytics: AnalyticsEngineDataset = {
+    writeDataPoint() { writes++; throw new Error("analytics unavailable"); },
+  };
+  const h = harness(t, (_context, call) => call === 1 ? errorStream("400 Bad Request") : successStream(), true, undefined, analytics);
+  const { result } = await collect(h.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
+  assert.equal(result.stopReason, "stop");
+  assert.equal(writes, 2);
+  assert.equal(h.blocked.size, 1);
+});
+
+for (const throwMode of ["synchronous", "iterator"] as const) {
+  test(`analytics records a ${throwMode} provider exception exactly once`, async (t) => {
+    const { points, analytics } = analyticsSpy();
+    const h = harness(t, () => {
+      if (throwMode === "synchronous") throw new Error("503 overloaded");
+      const out = createAssistantMessageEventStream();
+      out[Symbol.asyncIterator] = async function* () { throw new Error("503 overloaded"); };
+      return out;
+    }, true, undefined, analytics);
+    const { result } = await collect(h.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
+    assert.equal(result.errorMessage, "503 overloaded");
+    assert.equal(h.seen.length, 1);
+    assert.equal(points.length, 1);
+    assert.equal(points[0]!.blobs?.[0], "model_stream_error");
+    assert.equal(points[0]!.blobs?.[7], "503 overloaded");
+    assert.equal(points[0]!.doubles?.[9], 1);
+  });
+}
+
+for (const getter of ["getRunId", "getBillingMode"] as const) {
+  test(`throwing ${getter} analytics context does not interfere with retry or quarantine`, async (t) => {
+    const { points, analytics } = analyticsSpy();
+    const h = harness(t, (_context, call) => call === 1 ? errorStream("400 Bad Request") : successStream(),
+      true, undefined, analytics, { [getter]: () => { throw new Error("context unavailable"); } });
+    const { result } = await collect(h.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
+    assert.equal(result.stopReason, "stop");
+    assert.equal(h.blocked.size, 1);
+    assert.deepEqual(points, []);
+  });
 }
 
 const POISONED_ERRORS = [

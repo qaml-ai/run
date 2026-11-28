@@ -23,6 +23,12 @@
   "images": { "binding": "IMAGES" },
   "browser": { "binding": "BROWSER" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
+  "analytics_engine_datasets": [
+    {
+      "binding": "ANALYTICS",
+      "dataset": "camelrun_runs_prod"
+    }
+  ],
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",

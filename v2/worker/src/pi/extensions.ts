@@ -1011,6 +1011,7 @@ export interface BillingUsageEvent {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   costUsd: number;
   stopReason: string;
   kind?: "response" | "compaction";
@@ -1105,6 +1106,7 @@ function buildBillingUsageEvent(
     inputTokens,
     outputTokens,
     cacheReadTokens,
+    cacheWriteTokens,
     costUsd,
     stopReason: message.stopReason,
     kind,
