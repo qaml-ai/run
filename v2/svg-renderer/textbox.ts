@@ -403,8 +403,8 @@ export function renderTextbox(
 
   const lineCacheKey = (line: WrappedLine): string =>
     paragraphBidi[line.paragraphIndex]!.hasRtl
-      ? `${line.paragraphIndex}:${line.start}:${line.end}`
-      : line.text;
+      ? `rtl:${line.paragraphIndex}:${line.start}:${line.end}`
+      : `ltr:${line.text}`;
 
   const boundsAt = (line: WrappedLine, size: number): LineBox => {
     const baseKey = lineCacheKey(line);

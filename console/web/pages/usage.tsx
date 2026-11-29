@@ -104,7 +104,7 @@ export function UsagePage() {
           <Skeleton className="mb-8 h-16 w-full" />
           <Skeleton className="h-64 w-full" />
         </>
-      ) : summary.totals.responses === 0 && summary.totals.cost === 0 ? (
+      ) : summary.totals.responses === 0 && summary.totals.cost === 0 && summary.models.length === 0 ? (
         <EmptyState
           icon={<BarChart3 />}
           title={`No usage ${days === 1 ? "today" : `in the last ${days} days`}`}
