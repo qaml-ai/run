@@ -51,17 +51,20 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_URL: camelfsUrl,
+        SIGNUP_MODE: "open",
       },
       durable_objects: {
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
         ],
       },
       migrations: [
         { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        { tag: "signup-guard", new_sqlite_classes: ["SignupGuardDO"] },
       ],
     }),
   );
@@ -97,6 +100,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST",
     body: JSON.stringify({
       provider: "github",
+      emailVerified: true,
       externalId: "1001",
       email: "ann@example.com",
       login: "ann-dev",
@@ -111,6 +115,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST",
     body: JSON.stringify({
       provider: "google",
+      emailVerified: true,
       externalId: "staff-sub-1",
       email: "alex@camelai.com",
       name: "Alex Team",
@@ -284,6 +289,39 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   assert.equal(acct.agents[0]?.responses, 2, "AccountDialog agent responses must match actual run count");
   assert.ok(acct.agents[0]?.system_prompt.includes("sk-a…[hidden]"), "secret in system prompt must be masked");
   assert.ok(!acct.agents[0]?.system_prompt.includes("1234567890"));
+  assert.equal(acct.account.abuse?.verified, true);
+  assert.equal(acct.account.abuse?.provider, "github");
+
+  const quota = await adminReq("/v2/admin/ops/account/abuse-quota", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmMinutesPerDay: 120, runsPerDay: 400 }),
+  });
+  assert.equal(quota.status, 200, await quota.clone().text());
+  const quotaDetail = await (await adminReq(`/v2/admin/ops/account?tenant=${ann.tenantId}`)).json() as AdminAccountDetail;
+  assert.equal(quotaDetail.account.abuse?.quotas.vmMinutesPerDay, 120);
+  assert.equal(quotaDetail.account.abuse?.quotas.runsPerDay, 400);
+  const lowered = await adminReq("/v2/admin/ops/account/abuse-quota", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, runsPerDay: 10 }),
+  });
+  assert.equal(lowered.status, 400);
+  const restore = await adminReq("/v2/admin/ops/account/unsuspend", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Operator reviewed account" }),
+  });
+  assert.equal(restore.status, 200, await restore.clone().text());
+
+  const minted = await adminReq("/v2/admin/ops/invites", {
+    method: "POST", body: JSON.stringify({ uses: 2, expiresInHours: 24, note: "Pilot" }),
+  });
+  assert.equal(minted.status, 201, await minted.clone().text());
+  const { invite } = await minted.json() as { invite: { id: string; code: string } };
+  assert.ok(invite.code);
+  const listed = await adminReq("/v2/admin/ops/invites");
+  const listText = await listed.text();
+  assert.ok(listText.includes(invite.id));
+  assert.ok(!listText.includes(invite.code), "Listing must never return the secret invite code");
+  const revoked = await adminReq("/v2/admin/ops/invites/revoke", {
+    method: "POST", body: JSON.stringify({ id: invite.id }),
+  });
+  assert.equal(revoked.status, 200, await revoked.clone().text());
 
   const patchRes = await adminReq("/v2/admin/ops/account", {
     method: "PATCH",

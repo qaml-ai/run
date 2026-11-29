@@ -351,6 +351,28 @@ export interface AdminAccountAgent {
   system_prompt_length: number;
 }
 
+export interface AdminAbuseStatus {
+  verified: boolean | null;
+  provider: "password" | "github" | "google" | null;
+  eligible: boolean;
+  exemption: string | null;
+  suspended: boolean;
+  reason: string | null;
+  suspendedAt: number | null;
+  usage: { day: string; runs: number; vmMinutes: number; r2Bytes: number };
+  quotas: { runsPerDay: number; vmMinutesPerDay: number; r2Bytes: number };
+  overrides: { runsPerDay?: number; vmMinutesPerDay?: number; r2Bytes?: number } | null;
+  alerts: Array<{ id: string; at: number; kind: string; reason: string; operator?: string }>;
+}
+
+export interface AdminSignupInvite {
+  id: string;
+  expiresAt: number;
+  remainingUses: number;
+  note: string | null;
+  revoked: boolean;
+}
+
 export interface AdminAccountDetail {
   schema_version: 1;
   range: AdminWindow;
@@ -368,6 +390,7 @@ export interface AdminAccountDetail {
     concurrency_limit?: number;
     rate_limit_rpm?: number;
     busy_agents?: number;
+    abuse?: AdminAbuseStatus;
   };
   usage: {
     responses: number;

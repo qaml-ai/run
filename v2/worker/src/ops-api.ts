@@ -70,6 +70,7 @@ import {
 } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
+import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
@@ -1583,6 +1584,7 @@ export async function buildAccountDetail(
         listTenantOAuthGrants(env, tenantId).catch(() => [] as OAuthGrantRecord[]),
         getTenantStub(env, tenantId).getInfraCredit(),
       ]);
+  const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
   let accountTenant: OpsHistoryTenant | undefined;
   if (live) {
     reg ??= historical?.reg ?? {
@@ -1747,6 +1749,7 @@ export async function buildAccountDetail(
       concurrency_limit: snapshot.profile.concurrencyLimit,
       rate_limit_rpm: snapshot.profile.rateLimitRpm,
       busy_agents: snapshot.busyAgents,
+      ...(abuse ? { abuse } : {}),
     },
     usage: {
       responses,
@@ -1878,6 +1881,13 @@ function requireAdmin(env: Env, request: Request): void {
   }
 }
 
+function operatorTenantId(raw: unknown): string {
+  if (typeof raw !== "string" || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(raw)) {
+    throw new ApiError(400, "invalid_request", "`tenantId` must be an account id");
+  }
+  return raw;
+}
+
 function parseDaysOrThrow(raw: string | undefined): string {
   const value = raw ?? "30";
   try {
@@ -1935,6 +1945,74 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     requireAdmin(c.env, c.req.raw);
     const viewer = c.req.header("x-ops-viewer")?.trim() || "admin";
     return c.json({ viewer }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.get("/v2/admin/ops/invites", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    return c.json({ invites: await listSignupInvites(c.env) }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/invites", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { expiresInHours?: unknown; uses?: unknown; note?: unknown };
+    const expiresInHours = body.expiresInHours;
+    const uses = body.uses;
+    if (expiresInHours !== undefined && (typeof expiresInHours !== "number" || !Number.isFinite(expiresInHours) || expiresInHours <= 0)) {
+      throw new ApiError(400, "invalid_request", "`expiresInHours` must be a positive number");
+    }
+    if (uses !== undefined && (typeof uses !== "number" || !Number.isSafeInteger(uses) || uses < 1)) {
+      throw new ApiError(400, "invalid_request", "`uses` must be a positive integer");
+    }
+    if (body.note !== undefined && typeof body.note !== "string") {
+      throw new ApiError(400, "invalid_request", "`note` must be a string");
+    }
+    const invite = await mintSignupInvite(c.env, {
+      expiresInHours, uses, note: body.note,
+    }, c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ invite }, 201, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/invites/revoke", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { id?: unknown };
+    if (typeof body.id !== "string" || !body.id.trim()) {
+      throw new ApiError(400, "invalid_request", "`id` must identify an invite");
+    }
+    const result = await revokeSignupInvite(c.env, body.id.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/account/unsuspend", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
+    const tenantId = operatorTenantId(body.tenantId);
+    if (typeof body.reason !== "string" || !body.reason.trim()) {
+      throw new ApiError(400, "invalid_request", "Give a reason for restoring access");
+    }
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const abuse = await tenant.unsuspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/account/abuse-quota", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    const tenantId = operatorTenantId(body.tenantId);
+    const values: { vmMinutesPerDay?: number; r2Bytes?: number; runsPerDay?: number } = {};
+    for (const key of ["vmMinutesPerDay", "r2Bytes", "runsPerDay"] as const) {
+      const value = body[key];
+      if (value === undefined) continue;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+        throw new ApiError(400, "invalid_request", `\`${key}\` must be a positive integer`);
+      }
+      values[key] = value;
+    }
+    if (Object.keys(values).length === 0) throw new ApiError(400, "invalid_request", "Provide at least one quota to raise");
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const abuse = await tenant.raiseAbuseQuota(values, c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
   });
 
   app.get("/v2/admin/ops/tenants", async (c) => {

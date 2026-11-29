@@ -3,7 +3,7 @@
  * - Serves the restored Vite `admin.html` SPA via `env.ASSETS` with `<meta name="admin-base" content="/ops">`
  * - Proxies `/ops/api/*` -> `/v2/admin/ops/*` on `env.V2`, injecting `X-Admin-Key: env.ADMIN_SECRET`
  *   and `X-Ops-Viewer: <operator>`
- * - Serves read-only reports over stateless MCP at `/ops/mcp`, using the same operator check
+ * - Serves reports and explicit abuse-control actions over stateless MCP at `/ops/mcp`
  * - Enforces STRICT operator access control (NEVER public):
  *   1. Valid Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` verified against
  *      `AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`, matching `Cf-Access-Authenticated-User-Email`), OR
@@ -373,8 +373,10 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
       return Response.json({ error: "cross_site" }, { status: 403, headers: { "Cache-Control": "no-store" } });
     }
-    // MCP POSTs dispatch only reads, so the dashboard's mutation CSRF check does not apply.
-    if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer);
+    // Reading MCP reports remains available without a browser CSRF header. Tools which
+    // change state separately check this capability before dispatching any mutation.
+    if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer,
+      auth.method === "admin_key" || auth.method === "oauth" || isSameOriginMutation(request, url));
     const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && auth.method !== "admin_key" && !isSameOriginMutation(request, url)) {
       return Response.json(

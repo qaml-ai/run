@@ -128,6 +128,7 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
       </div>
 
       <OperatorControls account={account} onMutated={onMutated} />
+      {account.abuse && <AbuseControls account={account} onMutated={onMutated} />}
 
       <Block title={<>Agents <span className="font-mono">{count(data.live_agents)}</span> live{data.live_agents > data.agents.length ? `, the ${data.agents.length} most used shown` : ""}</>}>
         {data.agents.length ? (
@@ -138,6 +139,66 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
       </Block>
     </div>
   );
+}
+
+function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
+  const abuse = account.abuse!;
+  const [reason, setReason] = useState("");
+  const [quotas, setQuotas] = useState({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const apply = async (path: string, body: Record<string, unknown>) => {
+    setBusy(true);
+    setStatus("");
+    try {
+      await opsMutate(path, { tenantId: account.tenant, ...body });
+      setStatus("Saved.");
+      setReason("");
+      setQuotas({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
+      onMutated?.();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save abuse controls.");
+    } finally { setBusy(false); }
+  };
+  const raise = (event: FormEvent) => {
+    event.preventDefault();
+    const values: Record<string, number> = {};
+    for (const key of ["vmMinutesPerDay", "runsPerDay", "r2Bytes"] as const) {
+      if (!quotas[key].trim()) continue;
+      const value = Number(quotas[key]);
+      if (!Number.isSafeInteger(value) || value < abuse.quotas[key]) {
+        setStatus("Each quota must be a whole number at least as large as the current quota.");
+        return;
+      }
+      values[key] = value;
+    }
+    if (!Object.keys(values).length) { setStatus("Enter at least one quota to raise."); return; }
+    void apply("/api/account/abuse-quota", values);
+  };
+  return <Block title="Signup and abuse controls">
+    <div className="grid gap-3 border p-3.5 text-xs">
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
+        <dt className="text-muted-foreground">Email verification</dt><dd>{abuse.verified === null ? "Not recorded" : abuse.verified ? "Verified" : "Unverified"}{abuse.provider ? ` (${abuse.provider})` : ""}</dd>
+        <dt className="text-muted-foreground">Access</dt><dd>{abuse.suspended ? `Suspended: ${abuse.reason ?? "reason not recorded"}` : "Active"}</dd>
+        <dt className="text-muted-foreground">New-account quotas</dt><dd>{abuse.eligible ? "Enforced" : abuse.exemption ?? "Not applicable"}</dd>
+        <dt className="text-muted-foreground">Usage on {abuse.usage.day} (UTC)</dt>
+        <dd>{count(abuse.usage.runs)} / {count(abuse.quotas.runsPerDay)} runs · {count(Math.round(abuse.usage.vmMinutes * 100) / 100)} / {count(abuse.quotas.vmMinutesPerDay)} VM minutes</dd>
+        <dt className="text-muted-foreground">Stored R2 bytes</dt><dd>{count(abuse.usage.r2Bytes)} / {count(abuse.quotas.r2Bytes)}</dd>
+      </dl>
+      {abuse.suspended && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void apply("/api/account/unsuspend", { reason }); }}>
+        <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => setReason(event.target.value)} required disabled={busy} />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !reason.trim()}>Unsuspend</Button>
+      </form>}
+      <form className="grid gap-2 border-t pt-3 sm:grid-cols-3" onSubmit={raise}>
+        {([ ["vmMinutesPerDay", "VM minutes per day"], ["runsPerDay", "Runs per day"], ["r2Bytes", "R2 bytes"] ] as const).map(([key, label]) => <label className="grid gap-1" key={key}>
+          {label}<Input type="number" min={abuse.quotas[key]} step="1" aria-label={`Raise ${label}`} placeholder={String(abuse.quotas[key])} value={quotas[key]} onChange={event => setQuotas(current => ({ ...current, [key]: event.target.value }))} disabled={busy} />
+        </label>)}
+        <Button type="submit" size="sm" variant="outline" disabled={busy}>Raise quota</Button>
+      </form>
+      {status && <p role="status">{status}</p>}
+      {abuse.alerts.length > 0 && <details><summary>Abuse-control history</summary><ul className="mt-2 grid gap-1">{abuse.alerts.map(alert => <li key={alert.id}>{when(new Date(alert.at).toISOString())}: {alert.reason}{alert.operator ? ` (${alert.operator})` : ""}</li>)}</ul></details>}
+    </div>
+  </Block>;
 }
 
 function OperatorControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
