@@ -53,8 +53,6 @@ import { getAgentStub } from "./agent-do.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, type OAuthGrantRecord } from "./oauth.ts";
 import {
-  getInfraCredit,
-  grantInfraCredit,
   loadAllSignupSources,
   normalizeSignupSource,
   type SignupSource,
@@ -1616,7 +1614,7 @@ export async function buildAccountDetail(
     : await Promise.all([
         getTenantStub(env, tenantId).getOpsSnapshot(lookbackDays, snapshotOpts),
         listTenantOAuthGrants(env, tenantId).catch(() => [] as OAuthGrantRecord[]),
-        getInfraCredit(env, tenantId).catch(() => null),
+        getTenantStub(env, tenantId).getInfraCredit(),
       ]);
   let accountTenant: OpsHistoryTenant | undefined;
   if (live) {
@@ -2157,7 +2155,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
         : `Operator adjustment by ${viewer}`;
 
     if (creditType === "infra") {
-      const rec = await grantInfraCredit(c.env, tenantId, amountUsd, { refId, note });
+      const rec = await getTenantStub(c.env, tenantId).grantInfraCredit({ amountUsd, refId, note });
       return c.json(
         {
           ok: true,

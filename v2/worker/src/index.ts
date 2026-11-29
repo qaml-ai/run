@@ -62,8 +62,6 @@ import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
 import {
   GITHUB_STARTER_PLATFORM_CREDIT_USD,
   SELF_SERVE_INFRA_CREDIT_USD,
-  getInfraCredit,
-  grantInfraCredit,
   normalizeSignupSource,
   recordSignupSourceOnce,
 } from "./ops-metadata.ts";
@@ -574,10 +572,8 @@ app.get("/v2/usage", async (c) => {
 app.get("/v2/billing", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth);
-  const [summary, infra] = await Promise.all([
-    getTenantStub(c.env, auth.tenantId).getBillingSummary(),
-    getInfraCredit(c.env, auth.tenantId),
-  ]);
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  const [summary, infra] = await Promise.all([tenant.getBillingSummary(), tenant.getInfraCredit()]);
   return c.json({
     ...summary,
     ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}),
@@ -1992,7 +1988,8 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     sealedConsoleKey,
   });
   if (saved.created) {
-    await grantInfraCredit(c.env, saved.tenantId, SELF_SERVE_INFRA_CREDIT_USD, {
+    await getTenantStub(c.env, saved.tenantId).grantInfraCredit({
+      amountUsd: SELF_SERVE_INFRA_CREDIT_USD,
       refId: "initial_infra_grant",
       note: "Initial BYOK infra credit",
     }).catch(() => {});
@@ -2069,7 +2066,8 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     sealedConsoleKey,
     requireNewEmail: true,
   });
-  await grantInfraCredit(c.env, saved.tenantId, SELF_SERVE_INFRA_CREDIT_USD, {
+  await getTenantStub(c.env, saved.tenantId).grantInfraCredit({
+    amountUsd: SELF_SERVE_INFRA_CREDIT_USD,
     refId: "initial_infra_grant",
     note: "Initial BYOK infra credit",
   }).catch(() => {});

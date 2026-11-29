@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
+import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import {
   compareSlug,
@@ -249,6 +250,10 @@ export function platformCreditReserve(env: Env, tenantId: string) {
   return null;
 }
 
+function roundUsd(value: number): number {
+  return Number(value.toFixed(8));
+}
+
 export function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   if (!tenantId) {
     throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
@@ -406,6 +411,24 @@ export class TenantDO extends DurableObject<Env> {
         sealed_headers_json TEXT,
         api_style TEXT,
         PRIMARY KEY (scope, provider)
+      );
+      CREATE TABLE IF NOT EXISTS infra_credit (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        granted_usd REAL NOT NULL DEFAULT 0,
+        used_usd REAL NOT NULL DEFAULT 0,
+        note TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS infra_credit_refs (
+        ref_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        amount_usd REAL NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS tenant_kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
       );
     `);
     const channelColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(channels)").toArray();
@@ -1036,6 +1059,152 @@ export class TenantDO extends DurableObject<Env> {
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
 
+  // ---- Infra credit (BYOK VM time) ----
+  //
+  // MONEY: infra credit lives here, in the tenant's own SQLite, so a BYOK settlement consumes it in the SAME
+  // transaction that writes the ledger row. It used to be an R2 JSON read-modify-write with no etag, where parallel
+  // runs lost decrements and a transient read error turned covered cost into a platform charge.
+
+  private readInfraCreditSync(): InfraCreditRecord | null {
+    const profile = this.readProfileOrNull();
+    const row = this.ctx.storage.sql
+      .exec<{ granted_usd: number; used_usd: number; note: string | null; created_at: number; updated_at: number }>(
+        `SELECT granted_usd, used_usd, note, created_at, updated_at FROM infra_credit WHERE id = 1`,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    const grantedUsd = roundUsd(Number(row.granted_usd));
+    const usedUsd = roundUsd(Number(row.used_usd));
+    return {
+      tenantId: profile?.id ?? (this.ctx.id.name ?? ""),
+      grantedUsd,
+      usedUsd,
+      remainingUsd: roundUsd(Math.max(0, grantedUsd - usedUsd)),
+      note: row.note,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  private infraCreditRemainingSync(): number {
+    const row = this.ctx.storage.sql
+      .exec<{ remaining: number | null }>(`SELECT granted_usd - used_usd AS remaining FROM infra_credit WHERE id = 1`)
+      .toArray()[0];
+    return roundUsd(Math.max(0, Number(row?.remaining ?? 0)));
+  }
+
+  /** Apply a signed grant inside the caller's transaction. Idempotent on `refId`; returns false when already applied. */
+  private applyInfraCreditGrantSync(amountUsd: number, refId: string, note: string | null, now: number): boolean {
+    const existing = this.ctx.storage.sql
+      .exec(`SELECT 1 FROM infra_credit_refs WHERE ref_id = ?1 LIMIT 1`, refId)
+      .toArray();
+    if (existing.length > 0) return false;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO infra_credit_refs (ref_id, kind, amount_usd, created_at) VALUES (?1, 'grant', ?2, ?3)`,
+      refId,
+      amountUsd,
+      now,
+    );
+    this.ctx.storage.sql.exec(
+      `INSERT INTO infra_credit (id, granted_usd, used_usd, note, created_at, updated_at)
+       VALUES (1, MAX(0, ?1), 0, ?2, ?3, ?3)
+       ON CONFLICT(id) DO UPDATE SET
+         granted_usd = MAX(0, infra_credit.granted_usd + ?1),
+         note = COALESCE(?2, infra_credit.note),
+         updated_at = ?3`,
+      amountUsd,
+      note,
+      now,
+    );
+    return true;
+  }
+
+  /**
+   * One-time import of the legacy R2 record (`ops/infra-credits/<tenant>.json`). Runs before the first infra-credit
+   * read or write of this object; a failing R2 read THROWS so the caller retries (the settlement outbox, an operator)
+   * instead of silently starting the tenant at $0.
+   */
+  private async ensureInfraCreditImported(tenantId: string): Promise<void> {
+    this.ensureSql();
+    const done = this.ctx.storage.sql
+      .exec(`SELECT 1 FROM tenant_kv WHERE k = 'infra_credit_imported' LIMIT 1`)
+      .toArray();
+    if (done.length > 0) return;
+    const legacy = await readLegacyInfraCredit(this.env, tenantId);
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      const again = this.ctx.storage.sql
+        .exec(`SELECT 1 FROM tenant_kv WHERE k = 'infra_credit_imported' LIMIT 1`)
+        .toArray();
+      if (again.length > 0) return;
+      if (legacy) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO infra_credit (id, granted_usd, used_usd, note, created_at, updated_at)
+           VALUES (1, ?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(id) DO UPDATE SET
+             granted_usd = infra_credit.granted_usd + ?1,
+             used_usd = infra_credit.used_usd + ?2,
+             note = COALESCE(infra_credit.note, ?3),
+             updated_at = ?5`,
+          legacy.grantedUsd,
+          legacy.usedUsd,
+          legacy.note ?? null,
+          legacy.createdAt,
+          now,
+        );
+        // The legacy record kept only the ids of applied grants/settlements; carry them so a late retry of an
+        // already-applied ref is still a no-op.
+        for (const ref of legacy.grantRefs ?? []) {
+          this.ctx.storage.sql.exec(
+            `INSERT OR IGNORE INTO infra_credit_refs (ref_id, kind, amount_usd, created_at) VALUES (?1, 'grant', 0, ?2)`,
+            ref,
+            now,
+          );
+        }
+        for (const ref of legacy.settledRefs ?? []) {
+          this.ctx.storage.sql.exec(
+            `INSERT OR IGNORE INTO infra_credit_refs (ref_id, kind, amount_usd, created_at) VALUES (?1, 'usage', 0, ?2)`,
+            ref,
+            now,
+          );
+        }
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO tenant_kv (k, v) VALUES ('infra_credit_imported', ?1)`,
+        String(now),
+      );
+    });
+  }
+
+  async getInfraCredit(): Promise<InfraCreditRecord | null> {
+    const profile = this.readProfileOrNull();
+    if (!profile) return null;
+    await this.ensureInfraCreditImported(profile.id);
+    return this.readInfraCreditSync();
+  }
+
+  async grantInfraCredit(input: {
+    amountUsd: number;
+    refId: string;
+    note?: string | null;
+  }): Promise<InfraCreditRecord> {
+    const profile = this.requireProfile();
+    const amountUsd = roundUsd(Number(input.amountUsd));
+    if (!Number.isFinite(amountUsd) || amountUsd === 0) {
+      throw new ApiError(400, "invalid_request", "`amountUsd` must be a non-zero number");
+    }
+    const refId = input.refId.trim();
+    if (!refId) {
+      throw new ApiError(400, "invalid_request", "`refId` is required");
+    }
+    await this.ensureInfraCreditImported(profile.id);
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.applyInfraCreditGrantSync(amountUsd, refId, input.note ?? null, now);
+    });
+    return this.readInfraCreditSync()!;
+  }
+
   async settleUsage(input: {
     refId: string;
     model: string;
@@ -1043,6 +1212,10 @@ export class TenantDO extends DurableObject<Env> {
     outputTokens: number;
     cacheReadTokens?: number;
     vmMs: number;
+    /**
+     * Platform-paid amount. For a BYOK settlement this is the infra (VM) cost: infra credit covers it first, and
+     * only the uncovered remainder is charged to the balance (never below zero).
+     */
     costUsd: number;
     note?: string;
     agentId?: string;
@@ -1051,7 +1224,7 @@ export class TenantDO extends DurableObject<Env> {
     skipLedger?: boolean;
     /** Individual model responses; auxiliary metering passes zero. Omitted by legacy callers. */
     responseCount?: number;
-  }): Promise<{ settled: true }> {
+  }): Promise<{ settled: true; infraCoveredUsd?: number }> {
     const profile = this.readProfileOrNull();
     if (!profile) {
       // A charge addressed to a tenant that never ran initTenant (or was deleted) has nowhere to land. Acknowledge
@@ -1100,16 +1273,47 @@ export class TenantDO extends DurableObject<Env> {
       return { settled: true };
     }
 
+    const rawCharge = Math.abs(input.costUsd);
+    if (isByok && rawCharge > 0) {
+      // The legacy R2 record must be in SQLite before infra credit is consumed; a failed read throws and the
+      // outbox retries the whole settlement.
+      await this.ensureInfraCreditImported(profile.id);
+    }
+
+    let infraCoveredUsd = 0;
     this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec<{ id: string }>(`SELECT id FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, input.refId)
         .toArray();
       if (existing.length === 0) {
-        // MONEY: Record both the full usage charge and any internal reserve grant atomically.
-        // BYOK runs never drive platform balanceUsd negative.
-        const rawCharge = Math.abs(input.costUsd);
+        // MONEY: Record the infra-credit draw, the usage charge, and any internal reserve grant atomically.
+        // A BYOK settlement's costUsd is infra (VM) cost: infra credit covers it first, then the remainder is
+        // clamped to the balance so BYOK never drives platform balanceUsd negative.
+        let platformDue = rawCharge;
+        if (isByok && rawCharge > 0) {
+          const alreadyDrawn = this.ctx.storage.sql
+            .exec(`SELECT 1 FROM infra_credit_refs WHERE ref_id = ?1 LIMIT 1`, input.refId)
+            .toArray();
+          if (alreadyDrawn.length === 0) {
+            infraCoveredUsd = roundUsd(Math.min(this.infraCreditRemainingSync(), rawCharge));
+            if (infraCoveredUsd > 0) {
+              this.ctx.storage.sql.exec(
+                `UPDATE infra_credit SET used_usd = used_usd + ?1, updated_at = ?2 WHERE id = 1`,
+                infraCoveredUsd,
+                now,
+              );
+            }
+            this.ctx.storage.sql.exec(
+              `INSERT INTO infra_credit_refs (ref_id, kind, amount_usd, created_at) VALUES (?1, 'usage', ?2, ?3)`,
+              input.refId,
+              infraCoveredUsd,
+              now,
+            );
+          }
+          platformDue = roundUsd(Math.max(0, rawCharge - infraCoveredUsd));
+        }
         const charge = isByok
-          ? Number(Math.min(Math.max(0, profile.balanceUsd), rawCharge).toFixed(8))
+          ? Number(Math.min(Math.max(0, profile.balanceUsd), platformDue).toFixed(8))
           : rawCharge;
         const remaining = profile.balanceUsd - charge;
         this.ctx.storage.sql.exec(
@@ -1174,7 +1378,7 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
     });
-    return { settled: true };
+    return { settled: true, ...(isByok ? { infraCoveredUsd } : {}) };
   }
 
   private acquireSlotSync(

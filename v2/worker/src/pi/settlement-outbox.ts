@@ -1,4 +1,3 @@
-import { consumeInfraCredit } from "../ops-metadata.ts";
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
@@ -33,8 +32,7 @@ export interface OwedSettlement {
   kind: SettlementKind;
   /**
    * The settlement input as the engine knew it when the work finished. For a BYOK run `costUsd` is the catalog
-   * cost and `byok` is set; the platform-paid share (VM time not covered by infra credit) is computed at delivery
-   * time by `deliverSettlement`, exactly as the engine used to do inline.
+   * cost and `byok` is set; `deliverSettlement` sends the VM-time cost instead and TenantDO applies infra credit.
    */
   input: Omit<SettleUsageInput, "refId">;
 }
@@ -85,28 +83,18 @@ export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
 }
 
 /**
- * Compute the platform-paid amount and settle with TenantDO. Throws when anything fails so the caller keeps the
- * row and retries; nothing here is swallowed.
+ * Settle one owed row with TenantDO. Throws when anything fails so the caller keeps the row and retries; nothing
+ * here is swallowed.
+ *
+ * MONEY: a BYOK run pays its provider itself, so the platform bills only VM time. That infra cost is sent as the
+ * settlement's `costUsd` with `byok: true`; TenantDO draws it from the tenant's infra credit and clamps the remainder
+ * to the balance, all in the one transaction that writes the ledger row (no separate credit read, no balance read).
  */
 export async function deliverSettlement(env: Env, owed: OwedSettlement): Promise<void> {
   const tenantStub = getTenantStub(env, owed.tenantId);
   let costUsd = owed.input.costUsd;
   if (owed.kind === "run" && owed.input.byok === true) {
-    // BYOK runs pay the provider themselves; the platform bills only VM time, first from infra credit, then from
-    // whatever positive balance the tenant holds (never driving it negative).
-    const vmCostUsd = calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0);
-    let uncoveredInfraUsd = vmCostUsd;
-    if (vmCostUsd > 0) {
-      const infra = await consumeInfraCredit(env, owed.tenantId, vmCostUsd, owed.refId);
-      uncoveredInfraUsd = infra.uncoveredUsd;
-    }
-    if (uncoveredInfraUsd > 0) {
-      const profile = await tenantStub.getProfile();
-      const availableBalance = Math.max(0, profile?.balanceUsd ?? 0);
-      costUsd = Number(Math.min(availableBalance, uncoveredInfraUsd).toFixed(8));
-    } else {
-      costUsd = 0;
-    }
+    costUsd = calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0);
   }
   await tenantStub.settleUsage({ ...owed.input, refId: owed.refId, costUsd });
 }

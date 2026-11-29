@@ -22,8 +22,10 @@ export interface InfraCreditRecord {
   note?: string | null;
   createdAt: number;
   updatedAt: number;
-  grantRefs: string[];
-  settledRefs: string[];
+  /** Legacy R2 record only: ids of grants already applied. */
+  grantRefs?: string[];
+  /** Legacy R2 record only: ids of settlements already drawn. */
+  settledRefs?: string[];
 }
 
 const SIGNUP_SOURCE_PREFIX = "ops/signup-sources/";
@@ -34,7 +36,6 @@ const HOST_RE = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-
 
 // Process-local fallback for local unit tests that run without an R2 MEDIA_BUCKET binding.
 const memorySignupSources = new Map<string, StoredSignupSource>();
-const memoryInfraCredits = new Map<string, InfraCreditRecord>();
 
 function roundUsd(value: number): number {
   return Number(value.toFixed(8));
@@ -158,115 +159,30 @@ export async function loadAllSignupSources(env: Env): Promise<Map<string, Stored
   return out;
 }
 
-export async function getInfraCredit(env: Env, tenantId: string): Promise<InfraCreditRecord | null> {
+/**
+ * Read the legacy R2 infra-credit record. Infra credit now lives in TenantDO SQLite (`infra_credit`); this reader
+ * exists only for TenantDO's one-time import of the record a tenant had before that move. It THROWS on an R2 failure:
+ * the importer must retry rather than start the tenant at $0.
+ */
+export async function readLegacyInfraCredit(env: Env, tenantId: string): Promise<InfraCreditRecord | null> {
   const cleanId = tenantId.trim();
-  if (!cleanId) return null;
-  if (!env.MEDIA_BUCKET) {
-    return memoryInfraCredits.get(cleanId) ?? null;
-  }
-  try {
-    const obj = await env.MEDIA_BUCKET.get(infraCreditKey(cleanId));
-    if (!obj) return null;
-    const parsed = (await obj.json()) as Partial<InfraCreditRecord> | null;
-    if (!parsed || typeof parsed !== "object") return null;
-    const grantedUsd = Number(parsed.grantedUsd ?? 0);
-    const usedUsd = Number(parsed.usedUsd ?? 0);
-    const remainingUsd = Number(parsed.remainingUsd ?? Math.max(0, grantedUsd - usedUsd));
-    return {
-      tenantId: cleanId,
-      grantedUsd: Number.isFinite(grantedUsd) ? roundUsd(grantedUsd) : 0,
-      usedUsd: Number.isFinite(usedUsd) ? roundUsd(usedUsd) : 0,
-      remainingUsd: Number.isFinite(remainingUsd) ? roundUsd(Math.max(0, remainingUsd)) : 0,
-      note: typeof parsed.note === "string" ? parsed.note : null,
-      createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Date.now(),
-      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
-      grantRefs: Array.isArray(parsed.grantRefs) ? parsed.grantRefs.filter((r): r is string => typeof r === "string") : [],
-      settledRefs: Array.isArray(parsed.settledRefs) ? parsed.settledRefs.filter((r): r is string => typeof r === "string") : [],
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function saveInfraCredit(env: Env, record: InfraCreditRecord): Promise<void> {
-  if (!env.MEDIA_BUCKET) {
-    memoryInfraCredits.set(record.tenantId, record);
-    return;
-  }
-  await env.MEDIA_BUCKET.put(infraCreditKey(record.tenantId), JSON.stringify(record), {
-    httpMetadata: { contentType: "application/json" },
-  });
-}
-
-export async function grantInfraCredit(
-  env: Env,
-  tenantId: string,
-  amountUsd: number,
-  opts?: { refId?: string; note?: string | null },
-): Promise<InfraCreditRecord> {
-  const cleanId = tenantId.trim();
-  const delta = roundUsd(Number(amountUsd));
-  const now = Date.now();
-  const existing = await getInfraCredit(env, cleanId);
-  const refId = opts?.refId?.trim() || undefined;
-
-  if (existing && refId && existing.grantRefs.includes(refId)) {
-    return existing;
-  }
-
-  const nextGranted = roundUsd(Math.max(0, (existing?.grantedUsd ?? 0) + delta));
-  const nextRemaining = roundUsd(Math.max(0, (existing?.remainingUsd ?? 0) + delta));
-  const grantRefs = [...(existing?.grantRefs ?? []), ...(refId ? [refId] : [])].slice(-200);
-
-  const next: InfraCreditRecord = {
+  if (!cleanId || !env.MEDIA_BUCKET) return null;
+  const obj = await env.MEDIA_BUCKET.get(infraCreditKey(cleanId));
+  if (!obj) return null;
+  const parsed = (await obj.json()) as Partial<InfraCreditRecord> | null;
+  if (!parsed || typeof parsed !== "object") return null;
+  const grantedUsd = Number(parsed.grantedUsd ?? 0);
+  const usedUsd = Number(parsed.usedUsd ?? 0);
+  const remainingUsd = Number(parsed.remainingUsd ?? Math.max(0, grantedUsd - usedUsd));
+  return {
     tenantId: cleanId,
-    grantedUsd: nextGranted,
-    usedUsd: existing?.usedUsd ?? 0,
-    remainingUsd: nextRemaining,
-    note: opts?.note ?? existing?.note ?? null,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-    grantRefs,
-    settledRefs: existing?.settledRefs ?? [],
+    grantedUsd: Number.isFinite(grantedUsd) ? roundUsd(grantedUsd) : 0,
+    usedUsd: Number.isFinite(usedUsd) ? roundUsd(usedUsd) : 0,
+    remainingUsd: Number.isFinite(remainingUsd) ? roundUsd(Math.max(0, remainingUsd)) : 0,
+    note: typeof parsed.note === "string" ? parsed.note : null,
+    createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Date.now(),
+    updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+    grantRefs: Array.isArray(parsed.grantRefs) ? parsed.grantRefs.filter((r): r is string => typeof r === "string") : [],
+    settledRefs: Array.isArray(parsed.settledRefs) ? parsed.settledRefs.filter((r): r is string => typeof r === "string") : [],
   };
-  await saveInfraCredit(env, next);
-  return next;
-}
-
-export async function consumeInfraCredit(
-  env: Env,
-  tenantId: string,
-  costUsd: number,
-  refId: string,
-): Promise<{ coveredUsd: number; uncoveredUsd: number; remainingUsd: number }> {
-  const cleanCost = roundUsd(Math.max(0, Number(costUsd)));
-  if (cleanCost <= 0) {
-    const existing = await getInfraCredit(env, tenantId);
-    return { coveredUsd: 0, uncoveredUsd: 0, remainingUsd: existing?.remainingUsd ?? 0 };
-  }
-
-  const existing = await getInfraCredit(env, tenantId);
-  if (!existing || existing.remainingUsd <= 0) {
-    return { coveredUsd: 0, uncoveredUsd: cleanCost, remainingUsd: 0 };
-  }
-
-  const cleanRef = refId.trim();
-  if (cleanRef && existing.settledRefs.includes(cleanRef)) {
-    return { coveredUsd: 0, uncoveredUsd: 0, remainingUsd: existing.remainingUsd };
-  }
-
-  const coveredUsd = roundUsd(Math.min(existing.remainingUsd, cleanCost));
-  const uncoveredUsd = roundUsd(Math.max(0, cleanCost - coveredUsd));
-  const remainingUsd = roundUsd(Math.max(0, existing.remainingUsd - coveredUsd));
-  const usedUsd = roundUsd(existing.usedUsd + coveredUsd);
-
-  const next: InfraCreditRecord = {
-    ...existing,
-    usedUsd,
-    remainingUsd,
-    updatedAt: Date.now(),
-    settledRefs: [...existing.settledRefs, ...(cleanRef ? [cleanRef] : [])].slice(-200),
-  };
-  await saveInfraCredit(env, next);
-  return { coveredUsd, uncoveredUsd, remainingUsd };
 }
