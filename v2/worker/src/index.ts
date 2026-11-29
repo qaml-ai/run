@@ -7,6 +7,7 @@ import {
   resolveRenderFiles,
 } from "./svg-render.ts";
 import { Hono } from "hono";
+import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
@@ -593,6 +594,9 @@ app.get("/v2/billing", async (c) => {
   });
 });
 
+app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
+app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
+
 app.post("/v2/billing/credits", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(403, "forbidden", "Only an admin can add credits");
@@ -616,6 +620,9 @@ app.post("/v2/billing/credits", async (c) => {
   }
   if (!body.refId?.trim()) {
     throw new ApiError(400, "invalid_request", "`refId` is required");
+  }
+  if (body.refId.trim().startsWith("stripe:")) {
+    throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payment events");
   }
 
   const out = await getTenantStub(c.env, targetTenantId).addCredits({

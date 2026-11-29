@@ -142,6 +142,12 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   assert.equal(topupRes.status, 200);
   assert.equal(((await topupRes.json()) as { balanceUsd: number }).balanceUsd, 30);
 
+  const forgedStripe = await adminReq("/v2/admin/ops/account/credits", {
+    method: "POST",
+    body: JSON.stringify({ tenantId: ann.tenantId, amountUsd: 25, refId: "stripe:pi_forged" }),
+  });
+  assert.equal(forgedStripe.status, 400, "only the verified payment path may use Stripe references");
+
   const agentRes = await worker.fetch("https://ops-api.test/v2/agents/research-helper", {
     method: "PUT",
     headers: {
@@ -239,11 +245,11 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   const revRes = await adminReq("/v2/admin/ops/revenue?days=30");
   assert.equal(revRes.status, 200);
   const rev = (await revRes.json()) as AdminRevenue;
-  assert.equal(rev.tiles.revenue.current, 25 * 1_000_000);
-  assert.equal(rev.tiles.buyers.current, 1);
-  assert.equal(rev.tiles.paying_accounts, 1);
+  assert.equal(rev.tiles.revenue.current, 0, "operator topups are not Stripe revenue");
+  assert.equal(rev.tiles.buyers.current, 0);
+  assert.equal(rev.tiles.paying_accounts, 0);
   assert.equal(rev.free_credit.accounts, 1);
-  assert.equal(rev.free_credit.given, 5 * 1_000_000);
+  assert.equal(rev.free_credit.given, 30 * 1_000_000);
   assert.equal(rev.monthly.length, 12);
   assert.equal(rev.spend.paying_charged, Math.round(rev.spend.paying_provider_cost * 1_000_000));
   assert.equal(rev.spend.free_charged, Math.round(rev.spend.free_provider_cost * 1_000_000));

@@ -1,7 +1,13 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Plus } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ErrorAlert, LearnMore } from "@/components/common";
-import { formatCost, formatNumber, formatUsd, type Billing, type LedgerEntry, type Me, type useApi } from "@/lib/api";
+import { api, formatCost, formatNumber, formatUsd, type Billing, type LedgerEntry, type Me, type useApi } from "@/lib/api";
 
 const KIND_LABELS: Record<string, string> = {
   grant: "Credit grant",
@@ -11,6 +17,73 @@ const KIND_LABELS: Record<string, string> = {
   adjustment: "Adjustment",
   refund: "Refund",
 };
+
+function AddCreditDialog({ onClose }: { onClose(): void }) {
+  const [choice, setChoice] = useState("10");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const working = useRef(false);
+  const attempt = useRef<{ amount: number; requestId: string } | null>(null);
+  const amount = Number(choice);
+  const cents = Math.round(amount * 100);
+  const valid = choice.trim() !== "" && Number.isFinite(amount)
+    && Math.abs(amount * 100 - cents) < 1e-6 && amount >= 5 && amount <= 1000;
+  const fee = Math.round(cents * 550 / 10_000) / 100;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (working.current || !valid) return;
+    working.current = true;
+    setBusy(true);
+    setError(undefined);
+    if (attempt.current?.amount !== amount) attempt.current = { amount, requestId: crypto.randomUUID() };
+    try {
+      const result = await api<{ url: string }>("/v2/billing/checkout", { body: { amountUsd: amount, requestId: attempt.current.requestId } });
+      window.location.assign(result.url);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+      working.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
+      <DialogContent>
+        <form onSubmit={submit} className="flex flex-col gap-4">
+          <DialogHeader>
+            <DialogTitle>Add credit</DialogTitle>
+            <DialogDescription>Pay on Stripe's checkout page. Credit appears here after the payment is confirmed.</DialogDescription>
+          </DialogHeader>
+          <ErrorAlert error={error} />
+          <div className="flex flex-wrap gap-2">
+            {[10, 25, 50, 100].map(value => (
+              <Button key={value} type="button" size="sm" variant={choice === String(value) ? "default" : "outline"}
+                disabled={busy} onClick={() => setChoice(String(value))}>${value}</Button>
+            ))}
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="credit-amount">Amount (USD)</Label>
+            <Input id="credit-amount" disabled={busy} inputMode="decimal" value={choice}
+              onChange={event => setChoice(event.target.value.replace(/[^0-9.]/g, ""))} />
+            <p className="text-muted-foreground text-xs">Between $5.00 and $1,000.00, in whole cents.</p>
+          </div>
+          {valid && (
+            <dl className="bg-muted grid grid-cols-[1fr_auto] gap-1 border p-3 text-sm tabular-nums">
+              <dt>Credit</dt><dd className="text-right font-mono">{formatUsd(amount)}</dd>
+              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className="text-muted-foreground text-right font-mono">{formatUsd(fee)}</dd>
+              <dt className="font-medium">Total</dt><dd className="text-right font-mono font-medium">{formatUsd(amount + fee)}</dd>
+            </dl>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={!valid || busy}>{busy ? "Opening Stripe…" : "Continue to payment"}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 function Activity({ entries }: { entries: LedgerEntry[] }) {
   return (
@@ -46,6 +119,18 @@ function Activity({ entries }: { entries: LedgerEntry[] }) {
 
 export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi<Billing>>; me: Me }) {
   const data = billing.data;
+  const [addingCredit, setAddingCredit] = useState(false);
+  const [returned, setReturned] = useState(() => new URLSearchParams(window.location.search).get("checkout"));
+  useEffect(() => {
+    if (returned === "success") void billing.reload();
+  }, [returned, billing.reload]);
+  function dismissReturn() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("checkout");
+    url.searchParams.delete("session");
+    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+    setReturned(null);
+  }
   const monthPrefix = new Date().toISOString().slice(0, 7);
   const monthSpend = (data?.usage ?? [])
     .filter(u => u.day.startsWith(monthPrefix))
@@ -58,12 +143,21 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
       <header className="mb-8">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
+          <Button onClick={() => setAddingCredit(true)}><Plus />Add credit</Button>
         </div>
         <p className="text-muted-foreground mt-2 text-sm">
           Prepaid credit for model usage and Firecracker VM time. <LearnMore page="pricing" />
         </p>
       </header>
       <ErrorAlert error={billing.error} />
+      {addingCredit && <AddCreditDialog onClose={() => setAddingCredit(false)} />}
+      {(returned === "success" || returned === "cancelled") && (
+        <p role="status" className="bg-muted mb-5 p-3 text-sm">
+          {returned === "cancelled" ? "Checkout cancelled." : "Checkout completed. Credit appears after Stripe confirms payment."}{" "}
+          {returned === "success" && <><button className="underline" onClick={() => void billing.reload()}>Refresh balance</button>{" · "}</>}
+          <button className="underline" onClick={dismissReturn}>Dismiss</button>
+        </p>
+      )}
       {!data ? (
         <Skeleton className="h-64 w-full" />
       ) : (

@@ -3,6 +3,7 @@ import type { OAuthGrantRecord } from "./oauth.ts";
 import type { StoredSignupSource } from "./ops-metadata.ts";
 import type { OpsRegisteredTenant, TenantOpsSnapshot } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
+import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 
 export const V1_OPS_HISTORY_R2_KEY = "ops/v1-history.json";
 const CACHE_TTL_MS = 5 * 60_000;
@@ -211,6 +212,7 @@ export function sliceV1OpsTenant(
     ...tenant,
     snapshot: {
       ...tenant.snapshot,
+      ledgerSummary: stripeFundingSummary(tenant.snapshot.ledgerSummary, tenant.snapshot.ledger),
       usageDaily: tenant.snapshot.usageDaily.filter((row) => row.day >= since).map((row) => ({
         ...row,
         // Preserve the older snapshot's BYOK inference before retired provider keys
@@ -335,8 +337,8 @@ function mergeTenant(live: OpsHistoryTenant, historical: V1OpsHistoryTenant, cut
   let duplicateRefunds = 0;
   for (const row of historical.snapshot.ledger) {
     if ((row.id && ids.has(row.id)) || (row.refId && refs.has(row.refId))) {
-      if ((row.kind === "purchase" || row.kind === "topup") && row.amountUsd > 0) duplicatePurchases += row.amountUsd;
-      if (row.kind === "refund") duplicateRefunds += Math.abs(row.amountUsd);
+      if (isStripePurchase(row)) duplicatePurchases += row.amountUsd;
+      if (isStripeRefund(row)) duplicateRefunds += Math.abs(row.amountUsd);
     } else {
       additions.push(row);
       if (row.id) ids.add(row.id);
@@ -345,12 +347,14 @@ function mergeTenant(live: OpsHistoryTenant, historical: V1OpsHistoryTenant, cut
   }
   const s = live.snapshot;
   const h = historical.snapshot;
+  const liveSummary = stripeFundingSummary(s.ledgerSummary, s.ledger);
+  const historicalSummary = stripeFundingSummary(h.ledgerSummary, h.ledger);
   const createdAt = Math.min(live.reg.createdAt, s.profile.createdAt, historical.reg.createdAt, h.profile.createdAt);
   return {
     ...live,
     hadAgent: hadAgent(live) || hadAgent(historical),
     liveRegistration: live.liveRegistration ?? live.reg,
-    liveLedgerSummary: live.liveLedgerSummary ?? s.ledgerSummary,
+    liveLedgerSummary: live.liveLedgerSummary ?? liveSummary,
     liveLedger: live.liveLedger ?? s.ledger,
     reg: {
       ...live.reg,
@@ -367,10 +371,10 @@ function mergeTenant(live: OpsHistoryTenant, historical: V1OpsHistoryTenant, cut
       usageDaily: mergeUsage(s.usageDaily, h.usageDaily, cutoffDay),
       ledger: [...s.ledger, ...additions].sort((a, b) => b.createdAt - a.createdAt),
       ledgerSummary: {
-        ...s.ledgerSummary,
-        purchasedUsd: Number((s.ledgerSummary.purchasedUsd + Math.max(0, h.ledgerSummary.purchasedUsd - duplicatePurchases)).toFixed(8)),
-        refundedUsd: Number((s.ledgerSummary.refundedUsd + Math.max(0, h.ledgerSummary.refundedUsd - duplicateRefunds)).toFixed(8)),
-        firstTopupAt: earliest(s.ledgerSummary.firstTopupAt, h.ledgerSummary.firstTopupAt),
+        ...liveSummary,
+        purchasedUsd: Number((liveSummary.purchasedUsd + Math.max(0, historicalSummary.purchasedUsd - duplicatePurchases)).toFixed(8)),
+        refundedUsd: Number((liveSummary.refundedUsd + Math.max(0, historicalSummary.refundedUsd - duplicateRefunds)).toFixed(8)),
+        firstTopupAt: earliest(liveSummary.firstTopupAt, historicalSummary.firstTopupAt),
       },
       earliestUsageAt: earliest(s.earliestUsageAt, h.earliestUsageAt),
       agentsRanCurrent: (s.agentsRanCurrent ?? 0) + (h.agentsRanCurrent ?? 0),

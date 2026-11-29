@@ -184,6 +184,7 @@ export interface TenantOpsSnapshot {
     refundedUsd: number;
     usageUsd: number;
     firstTopupAt: number | null;
+    stripePurchasesOnly?: true;
   };
   providers: string[];
   channels: Array<{ kind: string; name: string }>;
@@ -325,6 +326,21 @@ export class TenantDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_credit_ledger_kind_created ON credit_ledger(kind, created_at);
+      CREATE TABLE IF NOT EXISTS stripe_checkout_orders (
+        request_id TEXT NOT NULL,
+        live INTEGER NOT NULL,
+        order_id TEXT NOT NULL UNIQUE,
+        credit_micros INTEGER NOT NULL,
+        billing_url TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (request_id, live)
+      );
+      CREATE TABLE IF NOT EXISTS stripe_credit_reversals (
+        ref_id TEXT PRIMARY KEY,
+        payment_intent TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_stripe_reversal_payment ON stripe_credit_reversals(payment_intent);
       CREATE TABLE IF NOT EXISTS agent_actors_daily (
         day TEXT NOT NULL,
         agent_id TEXT NOT NULL,
@@ -1168,6 +1184,47 @@ export class TenantDO extends DurableObject<Env> {
     }));
   }
 
+  async prepareStripeCheckout(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string }): Promise<{ orderId: string; billingUrl: string }> {
+    this.requireProfile();
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)`, input.requestId, Number(input.live), crypto.randomUUID(), input.creditMicros, input.billingUrl, Date.now());
+      const row = sql.exec<{ order_id: string; credit_micros: number; billing_url: string; created_at: number }>(
+        `SELECT order_id, credit_micros, billing_url, created_at FROM stripe_checkout_orders WHERE request_id = ?1 AND live = ?2`, input.requestId, Number(input.live),
+      ).one();
+      if (row.credit_micros !== input.creditMicros) throw new ApiError(409, "checkout_conflict", "requestId was already used for another credit amount");
+      // Stripe can forget idempotency keys after 24h. An ambiguous old create must never be repeated.
+      if (Date.now() - row.created_at >= 23 * 60 * 60_000) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
+      return { orderId: row.order_id, billingUrl: row.billing_url };
+    });
+  }
+
+  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+    this.requireProfile();
+    // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
+      if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
+      if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
+      const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
+      if (existing) {
+        if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
+        return;
+      }
+      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
+      const proportional = (cents: number) => Number((BigInt(input.creditMicros) * BigInt(Math.min(cents, input.totalCents)) + BigInt(Math.floor(input.totalCents / 2))) / BigInt(input.totalCents));
+      const debitMicros = proportional(before + input.amountCents) - proportional(before);
+      sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, input.refId, input.paymentIntent, input.amountCents);
+      // A lost dispute overlapping a refund cannot remove more than the originally purchased credit.
+      sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
+        randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
+      sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
+    });
+    return { balanceUsd: this.requireProfile().balanceUsd };
+  }
+
   async addCredits(input: {
     amountUsd: number;
     refId: string;
@@ -1183,8 +1240,11 @@ export class TenantDO extends DurableObject<Env> {
     }
     this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
+        .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
         .toArray();
+      if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
+        throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
+      }
       if (existing.length === 0) {
         if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
           throw new ApiError(409, reserve.code, "The reserve tenant must retain a positive balance");
@@ -4055,22 +4115,25 @@ export class TenantDO extends DurableObject<Env> {
       }>(`SELECT kind, total_usd AS total, first_at FROM ledger_totals`)
       .toArray();
 
-    let purchasedUsd = 0;
-    let grantedUsd = 0;
-    let refundedUsd = 0;
+    // Funding rows are retained forever and indexed by kind. Classify the complete funding
+    // history separately from the display's 500 rows, without scanning high-volume usage.
+    const funding = this.ctx.storage.sql.exec<{
+      purchased: number; adjustments: number; refunded: number; first_at: number | null;
+    }>(`SELECT
+      COALESCE(SUM(CASE WHEN kind IN ('topup', 'purchase') AND amount_usd > 0 AND ref_id GLOB 'stripe:*' THEN amount_usd ELSE 0 END), 0) AS purchased,
+      COALESCE(SUM(CASE WHEN kind IN ('topup', 'purchase') AND amount_usd > 0 AND ref_id NOT GLOB 'stripe:*' THEN amount_usd ELSE 0 END), 0) AS adjustments,
+      COALESCE(SUM(CASE WHEN kind = 'refund' AND amount_usd < 0 AND ref_id GLOB 'stripe:*' THEN -amount_usd ELSE 0 END), 0) AS refunded,
+      MIN(CASE WHEN kind IN ('topup', 'purchase') AND amount_usd > 0 AND ref_id GLOB 'stripe:*' THEN created_at END) AS first_at
+      FROM credit_ledger WHERE kind IN ('topup', 'purchase', 'refund')`).one();
+    const purchasedUsd = Number(funding.purchased);
+    let grantedUsd = Number(funding.adjustments);
+    const refundedUsd = Number(funding.refunded);
+    const firstTopupAt = funding.first_at === null ? null : Number(funding.first_at);
     let usageUsd = 0;
-    let firstTopupAt: number | null = null;
     let earliestUsageAt: number | null = null;
     for (const row of ledgerAgg) {
-      if (row.kind === "topup" || row.kind === "purchase") {
-        if (Number(row.total) > 0) purchasedUsd += Number(row.total);
-        if (row.first_at !== null) {
-          firstTopupAt = firstTopupAt === null ? Number(row.first_at) : Math.min(firstTopupAt, Number(row.first_at));
-        }
-      } else if (row.kind === "grant") {
+      if (row.kind === "grant") {
         grantedUsd += Number(row.total);
-      } else if (row.kind === "refund") {
-        refundedUsd += Math.abs(Number(row.total));
       } else if (row.kind === "usage") {
         usageUsd += Math.abs(Number(row.total));
         if (row.first_at !== null) {
@@ -4266,6 +4329,7 @@ export class TenantDO extends DurableObject<Env> {
         refundedUsd,
         usageUsd,
         firstTopupAt,
+        stripePurchasesOnly: true,
       },
       providers: providerRows.map((p) => p.provider),
       channels: channelRows.map((c) => ({ kind: c.kind, name: c.name })),

@@ -55,7 +55,9 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
       { ref: "old:1", amountUsd: -1, kind: "usage", note: "Agent alpha (agt_a)", ageDays: 120 },
       { ref: "old:2", amountUsd: -1, kind: "usage", note: "Agent alpha (agt_a)", ageDays: 120 },
       { ref: "old:3", amountUsd: -1, kind: "usage", note: "Agent alpha (agt_a)", ageDays: 119 },
-      { ref: "old:topup", amountUsd: 10, kind: "topup", note: "stripe", ageDays: 100 },
+      { ref: "stripe:old-topup", amountUsd: 10, kind: "topup", note: "stripe", ageDays: 100 },
+      { ref: "ops:adjustment", amountUsd: 7, kind: "topup", note: "manual", ageDays: 99 },
+      { ref: "migration:credit", amountUsd: 3, kind: "purchase", note: "migration", ageDays: 98 },
       { ref: "recent:1", amountUsd: -2, kind: "usage", note: "Agent beta (agt_b)", ageDays: 2 },
       { ref: "recent:2", amountUsd: -2, kind: "usage", note: "Agent beta (agt_b)", ageDays: 1 },
     ],
@@ -79,7 +81,8 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   const ops = await send<TenantOpsSnapshot>("ops", { lookbackDays: 400 });
   assert.equal(ops.ledgerSummary.usageUsd, 8, "3 + 4 legacy + 1 live usage");
   assert.equal(ops.ledgerSummary.purchasedUsd, 10);
-  assert.equal(ops.ledgerSummary.grantedUsd, 100, "initial credits");
+  assert.equal(ops.ledgerSummary.grantedUsd, 110, "initial credits and non-Stripe adjustments");
+  assert.equal(ops.ledgerSummary.stripePurchasesOnly, true);
   assert.equal(ops.agentsRanCurrent, 3);
   assert.deepEqual(
     (ops.topAgentUsage ?? []).map((u) => [u.agentId, u.responses, u.activeDays]).sort(),
@@ -97,7 +100,7 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   assert.equal(afterOps.aggregates.pendingBackfill, false);
   assert.deepEqual(
     afterOps.ledger.map((r) => r.ref_id).sort(),
-    ["initial_grant", "live:1", "live:2", "old:1", "old:2", "old:3", "old:topup", "recent:1", "recent:2"].sort(),
+    ["initial_grant", "live:1", "live:2", "old:1", "old:2", "old:3", "stripe:old-topup", "ops:adjustment", "migration:credit", "recent:1", "recent:2"].sort(),
   );
   assert.equal(afterOps.balance, balanceBefore, "an ops load never touches the balance");
   assert.deepEqual(
