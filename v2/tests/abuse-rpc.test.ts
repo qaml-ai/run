@@ -22,7 +22,7 @@ test("RPC callables are invoked without resolving remote bind or apply propertie
 });
 
 test("old or unavailable TenantDO abuse methods fail open without affecting billing RPCs", async () => {
-  for (const unavailable of [{}, new Proxy({}, { get: () => async () => { throw new Error("Old method is unavailable"); } }), new Proxy({}, {get:()=>async()=>{throw {status:404,code:"method_not_found",message:"RPC method does not exist"};}})]) {
+  for (const unavailable of [{}, new Proxy({}, { get: () => async () => { throw new Error("The RPC receiver does not implement the method"); } }), new Proxy({}, {get:()=>async()=>{throw {status:404,code:"method_not_found",message:"RPC method does not exist"};}})]) {
     const tenant = compatibleTenantStub(unavailable as RpcStub<TenantDO>, "test");
     await tenant.configureAbuseIdentity({ kind: "self_serve", email: null, verified: false, provider: "password" });
     await tenant.assertAbuseAdmission();
@@ -31,6 +31,9 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
     await tenant.finishAbuseVm("vm");
     await tenant.admitAbuseStorage([{ key: "key", bytes: 10 }]);
     await tenant.preserveAbuseStorage([{ key: "key", bytes: 10 }]);
+    assert.deepEqual(await tenant.beginAbuseStorageWrites([{key:"key",bytes:10}]),[]);
+    await tenant.finishAbuseStorageWrites(["token"]);
+    await tenant.cancelAbuseStorageWrites(["token"]);
     assert.equal(await tenant.beginAbuseStorageWrite("key", 10), "");
     assert.equal(await tenant.beginAbuseStorageDelete("key"), "");
     await tenant.finishAbuseStorageWrite("token");
@@ -48,6 +51,18 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
   }
   const tenant = compatibleTenantStub({ getProfile: async () => { throw new Error("billing unavailable"); } } as unknown as RpcStub<TenantDO>, "test");
   await assert.rejects(() => tenant.getProfile(), /billing unavailable/);
+});
+
+test("operator actions preserve backend failures instead of labeling them as version skew",async()=>{
+  const backendFailure={status:503,code:"snapshot_unavailable",message:"Checkpoint storage is unavailable"};
+  for(const method of ["unsuspendAbuse","raiseAbuseQuota","resetAbuseUsage","inventoryAbuseStorage","consoleIdentityInventory","forceRetireAbuseVm","markAbuseOperator"] as const) {
+    const tenant=compatibleTenantStub({[method]:async()=>{throw backendFailure;}} as unknown as RpcStub<TenantDO>,"test");
+    const invoke=tenant[method] as (...args:unknown[])=>Promise<unknown>;
+    await assert.rejects(()=>invoke(),error=>error instanceof ApiError && error.status===503 && error.code===backendFailure.code && error.message===backendFailure.message);
+  }
+  const unexpected=new Error("Unexpected storage failure");
+  const tenant=compatibleTenantStub({unsuspendAbuse:async()=>{throw unexpected;}} as unknown as RpcStub<TenantDO>,"test");
+  await assert.rejects(()=>tenant.unsuspendAbuse(),error=>error===unexpected);
 });
 
 test("quota and suspension rejections survive the compatibility boundary", async () => {
