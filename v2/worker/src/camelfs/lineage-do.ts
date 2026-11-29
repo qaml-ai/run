@@ -83,6 +83,8 @@ interface VmRow {
   total_duration_ms: number;
   billed_ms: number;
   sync_failures: number;
+  /** Once requested, every reaper/recovery path must preserve the suspended VM's dirty data. */
+  abuse_stop_requested: number;
   /** Until when a dispatched command keeps this VM busy (0 = idle); durable, unlike activeExecs. */
   busy_until: number;
 }
@@ -383,6 +385,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("busy_until")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN busy_until INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!vmColumns.has("abuse_stop_requested")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN abuse_stop_requested INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -1826,7 +1831,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
     const tree = await this.getTreeFast(lease.tree);
     const vmId = encodeVmId(meta.lineage);
-    await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
+    try {
+      await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
+    } catch (error) {
+      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch });
+      throw error;
+    }
 
     const selfBase = (this.env.CAMELFS_SELF_URL || "").replace(/\/+$/, "");
     if (!selfBase) {
@@ -2417,7 +2427,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * Stops a VM after committing its uncommitted workspace changes. A command in flight keeps the
    * VM (the caller sees state "running"); `force` overrides that for lineage deletion and
    * holder changes. A failed final sync keeps the VM too, so nothing is lost: the alarm retries
-   * after STOP_SYNC_RETRY_MS, up to STOP_SYNC_MAX_FAILURES times.
+   * after STOP_SYNC_RETRY_MS, up to STOP_SYNC_MAX_FAILURES times for an ordinary stop. An abuse
+   * stop is durable and keeps the paused VM until its checkpoint succeeds.
    */
   private async stopVmInternal(
     vmId: string,
@@ -2429,15 +2440,25 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (vm.state !== "running") {
       return { vmId: vm.vm_id, state: vm.state, commit: vm.head_commit, unbilledMs: 0 };
     }
-    if (this.isVmBusy(vm, Date.now()) && !opts?.force) {
+    if (opts?.abuse) {
+      // Persist before any external await: a later alarm, eviction or ordinary stop must keep
+      // the same checkpoint guarantees, including when this request fails partway through.
+      this.sql.exec("UPDATE vms SET abuse_stop_requested = 1 WHERE vm_id = ?", vmId);
+      vm.abuse_stop_requested = 1;
+    }
+    const abuse = Boolean(vm.abuse_stop_requested);
+    if (this.isVmBusy(vm, Date.now()) && !opts?.force && !abuse) {
       return { vmId: vm.vm_id, state: "running", commit: vm.head_commit, unbilledMs: 0 };
     }
     const inProgress = this.stopping.get(vmId);
     if (inProgress) {
+      // An ordinary stop can already be awaiting its snapshot. Stop execution immediately;
+      // that stop rereads the durable flag before handling errors or destroying the VM.
+      if (abuse) await callContainerDaemon(this.env, vmId, "/pause", "POST", { vmId });
       await inProgress.catch(() => {});
       return this.stopVmInternal(vmId, commitWorkspace, opts);
     }
-    const run = this.stopVmLocked(vm, commitWorkspace, opts?.abuse ?? false);
+    const run = this.stopVmLocked(vm, abuse || commitWorkspace, abuse);
     this.stopping.set(vmId, run);
     try {
       return await run;
@@ -2452,6 +2473,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     abuse=false,
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vmId = vm.vm_id;
+    const refreshAbuse = () => abuse ||= Boolean(this.getVmRow(vmId)?.abuse_stop_requested);
     let headCommit = vm.head_commit;
     let lost = false;
     if(abuse) await callContainerDaemon(this.env,vmId,"/pause","POST",{vmId});
@@ -2464,11 +2486,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             `agent:${vm.holder}`,
             "vm stop: final workspace sync",
             staged,
-            abuse,
+            refreshAbuse(),
           );
           if (cr.changed) headCommit = cr.commit;
         }
       } catch (err) {
+        refreshAbuse();
         if (isVmLostError(err)) {
           lost = true; // the container is gone; so is anything uncommitted
         } else if (abuse || (vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES) {
@@ -2499,7 +2522,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
-    if(abuse) {
+    if(refreshAbuse()) {
       // Do not retire the durable VM registration until execution has actually stopped.
       // A failed destroy propagates to TenantDO's alarm and is retried.
       if(this.env.CAMELFS_CONTAINER_URL) await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId});
@@ -2573,17 +2596,22 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   private async scheduleReapAlarm(): Promise<void> {
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
       idle_timeout_s: number;
       lease_expires_at: number;
       busy_until: number;
+      abuse_stop_requested: number;
     }>;
     const now = Date.now();
     let nextAt = Number.POSITIVE_INFINITY;
     for (const vm of running) {
+      if (vm.abuse_stop_requested) {
+        nextAt = Math.min(nextAt, now + STOP_SYNC_RETRY_MS);
+        continue;
+      }
       if (this.activeExecs.has(vm.vm_id)) {
         // execVm re-arms when it finishes, but if this isolate dies mid-exec nothing will: arm at the
         // durable busy_until so the VM is reaped after its command's deadline.
@@ -2613,19 +2641,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const now = Date.now();
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
       idle_timeout_s: number;
       lease_expires_at: number;
       busy_until: number;
+      abuse_stop_requested: number;
     }>;
     for (const vm of running) {
-      if (this.isVmBusy(vm, now)) continue;
+      if (this.isVmBusy(vm, now) && !vm.abuse_stop_requested) continue;
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
-      if (leaseExpired || idleExpired) {
+      if (vm.abuse_stop_requested || leaseExpired || idleExpired) {
         await this.stopVmInternal(vm.vm_id, true).catch((err) => {
           console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
           // The row still looks reapable, so without a backoff the alarm would retry at 1 Hz

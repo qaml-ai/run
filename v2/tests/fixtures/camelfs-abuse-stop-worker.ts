@@ -1,0 +1,57 @@
+import { CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
+import { TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
+import { ApiError, extractApiError } from "../../worker/src/types.ts";
+
+export class TenantDO extends RuntimeTenantDO {
+  async fixture(action: string): Promise<void> {
+    if (action === "suspend") this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='fixture suspension',suspended_at=?", Date.now());
+    if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
+  }
+  override async admitAbuseVm(id: string, lineage: string): Promise<void> {
+    if (this.ctx.storage.kv.get("reject-vm")) throw new ApiError(429, "tenant_vm_quota", "VM quota reached");
+    await super.admitAbuseVm(id, lineage);
+  }
+}
+
+export class CamelfsLineageDO extends RuntimeLineageDO {
+  async fixture(action: string): Promise<unknown> {
+    const tenant = this.env.TENANT_DO.getByName("fixture-tenant") as unknown as TenantDO;
+    if (action === "init") {
+      await tenant.initTenant({ tenantId: "fixture-tenant", name: "Fixture", keyId: "key", keyHash: "hash", keyPrefix: "test" });
+      await tenant.configureAbuseIdentity({ kind: "self_serve", email: "test@example.com", provider: "github", verified: true });
+      const created = await this.createLineage({ lineage: "fixture", tenantId: "fixture-tenant" });
+      const lease = await this.leaseRef({ holder: "fixture" });
+      const now = Date.now();
+      this.ctx.storage.sql.exec(`INSERT INTO vms(vm_id,ref,holder,lease_epoch,state,head_commit,vcpus,memory_mib,idle_timeout_s,created_at,last_active_at,lease_expires_at,busy_until)
+        VALUES('fixture-vm',?,'fixture',?,'running',?,2,2048,300,?,?,?,?)`, created.defaultRef, lease.epoch, created.commit, now, now, now + 600_000, now + 600_000);
+      await tenant.admitAbuseVm("fixture-vm", "fixture");
+      return created;
+    }
+    if (action === "suspend") { await tenant.fixture("suspend"); return null; }
+    if (action === "unsuspend") { await tenant.unsuspendAbuse("Reviewed", "fixture"); return null; }
+    if (action === "abuse-stop") return this.stopVmForAbuse("fixture-vm");
+    if (action === "normal-stop") return this.stopVm("fixture-vm");
+    if (action === "alarm") { await this.alarm(); return null; }
+    if (action === "state") return this.ctx.storage.sql.exec("SELECT state,sync_failures,abuse_stop_requested FROM vms WHERE vm_id='fixture-vm'").one();
+    if (action === "read") return this.read({ path: "kept.txt" });
+    if (action === "reject-vm") {
+      await tenant.fixture("reject-vm");
+      return this.bootOrReuseVm({ lineage: "fixture", holder: "next-holder" });
+    }
+    if (action === "lease") return this.leaseRef({ holder: "other-holder" });
+    throw new Error("Unknown fixture action");
+  }
+}
+
+interface FixtureEnv { CAMELFS_LINEAGE_DO: DurableObjectNamespace<CamelfsLineageDO> }
+export default {
+  async fetch(request: Request, env: FixtureEnv): Promise<Response> {
+    try {
+      const result = await env.CAMELFS_LINEAGE_DO.getByName("fixture").fixture(new URL(request.url).pathname.slice(1));
+      return Response.json(result ?? null);
+    } catch (error) {
+      const api = extractApiError(error);
+      return Response.json({ error: api ?? { message: String(error) } }, { status: api?.status ?? 500 });
+    }
+  },
+};

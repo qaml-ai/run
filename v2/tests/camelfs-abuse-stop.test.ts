@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+
+test("abuse stop survives ordinary reaper retries without dropping dirty workspace data", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "camelfs-abuse-stop-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let failSnapshot = true;
+  let unmounts = 0;
+  let pauses = 0;
+  let dirty = true;
+  const daemon = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/pause") { pauses++; res.end("{}"); }
+    else if (req.url === "/collect_delta" && failSnapshot) {
+      res.statusCode = 503;
+      res.end(JSON.stringify({ error: { code: "snapshot_unavailable", message: "Retry snapshot" } }));
+    } else if (req.url === "/collect_delta") res.end(JSON.stringify({ puts: [{ path: "kept.txt", mode: 420, base64: Buffer.from("precious data").toString("base64") }], deletes: [], deltaId: "snapshot" }));
+    else if (req.url === "/unmount") { unmounts++; dirty = false; res.end("{}"); }
+    else res.end("{}");
+  });
+  await new Promise<void>(resolve => daemon.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => daemon.close(error => error ? reject(error) : resolve())));
+  const address = daemon.address();
+  assert.ok(address && typeof address === "object");
+  const config = join(dir, "wrangler.json");
+  writeFileSync(config, JSON.stringify({
+    name: "camelfs-abuse-stop-test",
+    main: fileURLToPath(new URL("./fixtures/camelfs-abuse-stop-worker.ts", import.meta.url)),
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    vars: { ADMIN_SECRET: "test", VAULT_SECRET: "fixture-vault-secret-32-bytes-min!!", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`, CAMELFS_CONTAINER_TOKEN: "fixture-token", CAMELFS_SELF_URL: "https://fixture.test", DEFAULT_MODEL: "mock/default" },
+    r2_buckets: [{ binding: "CAMELFS_BUCKET", bucket_name: "camelfs-abuse-stop" }],
+    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" }] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "CamelfsLineageDO"] }],
+  }));
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  t.after(() => worker.dispose());
+  const call = async <T>(action: string, status = 200): Promise<T> => {
+    const response = await worker.fetch(`https://fixture.test/${action}`, { signal: AbortSignal.timeout(20_000) });
+    assert.equal(response.status, status, await response.clone().text());
+    return response.json() as Promise<T>;
+  };
+  type State = { state: string; sync_failures: number; abuse_stop_requested: number };
+  await call("init");
+  await call("suspend");
+  await call("abuse-stop", 503);
+  assert.ok(pauses > 0);
+  assert.equal((await call<State>("state")).abuse_stop_requested, 1);
+  // This exceeds the ordinary stop retry cap. A durable abuse stop must remain paused,
+  // even though the alarm and normal stop calls do not carry an abuse option.
+  for (let i = 0; i < 6; i++) {
+    await call("alarm");
+    await call("normal-stop", 503);
+  }
+  const retained = await call<State>("state");
+  assert.equal(retained.state, "running");
+  assert.ok(retained.sync_failures >= 12);
+  assert.equal(unmounts, 0);
+  assert.equal(dirty, true);
+  failSnapshot = false;
+  await call("alarm");
+  assert.equal((await call<State>("state")).state, "stopped");
+  assert.equal(unmounts, 1);
+  assert.equal((await call<{ content: string }>("read")).content, "precious data");
+  await call("unsuspend");
+  await call("reject-vm", 429);
+  assert.equal((await call<{ holder: string }>("lease")).holder, "other-holder", "rejected VM admission must release its ref lease");
+});
