@@ -1,0 +1,23 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-v2-scan-login-edge",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-29",
+  "workers_dev": false,
+  "preview_urls": false,
+  "services": [
+    { "binding": "V2", "service": "camelrun-v2-prod" }
+  ],
+  "routes": [
+    { "pattern": "run.camelai.com/__scan/login*", "zone_name": "camelai.com" }
+  ],
+  // This is the only Worker that sees the raw credential in the request URL.
+  "logpush": false,
+  "observability": {
+    "enabled": false,
+    "redact_query_string": true,
+    "issues": { "enabled": false },
+    "logs": { "enabled": false, "invocation_logs": false },
+    "traces": { "enabled": false }
+  }
+}
