@@ -857,7 +857,7 @@ app.post("/v2/repos/:repoId/write", async (c) => {
     deletes: body.deletes,
     moves: body.moves,
   });
-  void tenantStub.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+  await tenantStub.updateRepoCommit(repo.repoId, out.commit);
   return c.json(out);
 });
 
@@ -981,7 +981,7 @@ app.post("/v2/repos/:repoId/refs", async (c) => {
       ...(isDelete ? { delete: true } : {}),
     });
     if (!isDelete && out.ref === repo.defaultRef && out.commit) {
-      void tenantStub.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+      await tenantStub.updateRepoCommit(repo.repoId, out.commit);
     }
     return c.json(out);
   } catch (err) {
@@ -1125,7 +1125,7 @@ app.post("/v2/repos/:repoId/restore", async (c) => {
     }
     throw err;
   }
-  void tenantStub.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+  await tenantStub.updateRepoCommit(repo.repoId, out.commit);
   return c.json(out);
 });
 

@@ -45,8 +45,15 @@ export async function enqueueWebhookEvent(
     } else {
       await deliverWebhookMessage(env, msg);
     }
-  } catch {
-    // Non-fatal if queue producer or webhook endpoint is unavailable
+  } catch (error) {
+    // Best effort by design (voice session events, admin notices); the loss is logged, never silent.
+    // Run-terminal and channel-reply deliveries go through the AgentDO outbox instead.
+    console.error({
+      message: "Webhook event dropped",
+      tenantId,
+      eventType,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
@@ -117,7 +124,7 @@ export async function deliverWebhookMessage(
   );
 }
 
-async function deliverChannelReplyMessage(
+export async function deliverChannelReplyMessage(
   env: Env,
   item: Extract<QueueMessagePayload, { kind: "channel_reply" }>,
 ): Promise<void> {

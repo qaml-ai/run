@@ -2223,7 +2223,7 @@ function createTenantMcpServer(
         message: message || `mcp write ${path}`,
         puts: [{ path, content, base64 }],
       });
-      void tenantStub.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+      await tenantStub.updateRepoCommit(repo.repoId, out.commit);
       return out;
     },
   );
@@ -2368,7 +2368,11 @@ export async function servePerAgentMcp(
         .flatMap((r) => r.inputs ?? [])
         .find((inp) => inp.id === inputId && inp.status === "pending");
       if (matchingInput) {
-        await settleElicitationReply(stub, matchingInput, reply, trustedResponder).catch(() => {});
+        // The waiting follow loop lives on another isolate (module-level map): settle through the
+        // agent instead, and say so when that fails, since the client was already told 202.
+        await settleElicitationReply(stub, matchingInput, reply, trustedResponder).catch((error) => {
+          console.error({ message: "Elicitation reply could not be settled", agentId, inputId, error: error instanceof Error ? error.message : String(error) });
+        });
       }
     }
     return new Response(null, { status: 202, headers: AGENT_MCP_CORS });

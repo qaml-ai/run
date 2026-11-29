@@ -279,7 +279,7 @@ export async function handleChannelInbound(
       wait: options?.wait ?? true,
     });
 
-    if (dynamicReplyUrl && env.EVENTS_QUEUE && runRecord.text) {
+    if (dynamicReplyUrl && runRecord.text) {
       const queueMsg: QueueMessagePayload = {
         kind: "channel_reply",
         tenantId: row.tenantId,
@@ -292,7 +292,9 @@ export async function handleChannelInbound(
         runId: runRecord.id,
         replyText: runRecord.text,
       };
-      await env.EVENTS_QUEUE.send(queueMsg).catch(() => {});
+      // The run already ran and was billed: the reply goes on the agent's durable outbox, which
+      // retries delivery, rather than a Queue send whose failure dropped it silently.
+      await agentStub.enqueueOutboundDelivery(queueMsg);
     }
 
     return {

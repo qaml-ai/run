@@ -41,7 +41,7 @@ import {
   type StoredMessage,
   type ToolCallSummary,
 } from "./types.ts";
-import { deliverWebhookMessage, enqueueWebhookEvent } from "./webhooks.ts";
+import { deliverChannelReplyMessage, deliverWebhookMessage } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
@@ -66,6 +66,13 @@ interface PendingWsCall {
 
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
+/**
+ * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
+ * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
+ */
+const WS_TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
+/** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
+const APP_WEBHOOK_MAX_ATTEMPTS = 12;
 /** A dream or idle-compaction job holds a model call; well past the 30 s default before it counts as hung. */
 const MAINTENANCE_JOB_HUNG_TIMEOUT_S = 10 * 60;
 const RUN_LIFECYCLE_EVENTS = new Set([
@@ -198,7 +205,8 @@ export class AgentDO extends DurableObject<Env> {
         id TEXT PRIMARY KEY,
         message_json TEXT NOT NULL,
         next_attempt_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0
+        attempts INTEGER NOT NULL DEFAULT 0,
+        required INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS idx_app_webhook_deliveries_due ON app_webhook_deliveries(next_attempt_at);
       CREATE TABLE IF NOT EXISTS inputs (
@@ -251,6 +259,10 @@ export class AgentDO extends DurableObject<Env> {
     const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
     if (!scheduleColumns.some((column) => column.name === "time_zone")) {
       this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
+    }
+    const deliveryColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(app_webhook_deliveries)").toArray();
+    if (!deliveryColumns.some((column) => column.name === "required")) {
+      this.ctx.storage.sql.exec("ALTER TABLE app_webhook_deliveries ADD COLUMN required INTEGER NOT NULL DEFAULT 1");
     }
     const runColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
     if (!runColumns.some((column) => column.name === "spend_limit_usd")) {
@@ -338,14 +350,35 @@ export class AgentDO extends DurableObject<Env> {
     this.cachedConfig = normalized;
   }
 
-  private enqueueAppWebhook(tenantId: string, eventType: string, payload: Record<string, unknown>): void {
+  /**
+   * Queues a webhook event on this agent's durable outbox. `required` deliveries (app turn
+   * webhooks) retry on any non-2xx without a cap; others retry on 5xx/transport failures up to
+   * APP_WEBHOOK_MAX_ATTEMPTS and are then dropped with an error log.
+   */
+  private enqueueAppWebhook(tenantId: string, eventType: string, payload: Record<string, unknown>, required = true): void {
     const event: Extract<QueueMessagePayload, { kind: "webhook" }> = {
       kind: "webhook", tenantId, eventType, eventId: randomId("evt", 16), createdAt: Date.now(), payload,
     };
     this.ctx.storage.sql.exec(
-      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at) VALUES (?, ?, ?)",
-      event.eventId, JSON.stringify(event), event.createdAt,
+      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
+      event.eventId, JSON.stringify(event), event.createdAt, required ? 1 : 0,
     );
+  }
+
+  /**
+   * Durable hand-off for an outbound message produced on another path (a channel reply): the row
+   * is committed before the caller returns, and the outbox delivers it with retries. Replaces a
+   * `EVENTS_QUEUE.send(...).catch(() => {})` whose failure dropped the reply silently.
+   */
+  async enqueueOutboundDelivery(message: QueueMessagePayload): Promise<{ id: string }> {
+    this.ensureSql();
+    const id = message.kind === "webhook" ? message.eventId : randomId("out", 16);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+      id, JSON.stringify(message), Date.now(),
+    );
+    this.ctx.waitUntil(this.scheduleNextAlarm());
+    return { id };
   }
 
   async ensureAgentRepository(): Promise<{
@@ -530,12 +563,9 @@ export class AgentDO extends DurableObject<Env> {
             : type.startsWith("run_")
               ? `run.${type.slice(4)}`
               : `agent.${type}`;
-        void enqueueWebhookEvent(this.env, cfg.tenantId, webhookType, {
-          agentId: cfg.id,
-          agentKey: cfg.key,
-          runId,
-          ...data,
-        });
+        // Durable outbox, not a swallowed Queue send: the run already ran and was billed.
+        this.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
+        this.ctx.waitUntil(this.scheduleNextAlarm());
       }
     }
 
@@ -570,7 +600,7 @@ export class AgentDO extends DurableObject<Env> {
       const timer = setTimeout(() => {
         this.pendingWsCalls.delete(callId);
         reject(new Error(`Timed out waiting for WebSocket tool '${name}' (${callId})`));
-      }, 30_000);
+      }, WS_TOOL_CALL_TIMEOUT_MS);
 
       this.pendingWsCalls.set(callId, { ws, resolve, reject, timer });
       try {
@@ -620,7 +650,12 @@ export class AgentDO extends DurableObject<Env> {
     if (msgType === "tool_result") {
       const callId = typeof parsed.callId === "string" ? parsed.callId : "";
       const pending = this.pendingWsCalls.get(callId);
-      if (!pending) return;
+      if (!pending) {
+        // The call timed out, or this instance was evicted mid-call: the pending map is in memory
+        // only, so the result has no taker. Say so instead of dropping it silently.
+        console.warn({ message: "WebSocket tool result without a pending call", callId });
+        return;
+      }
       clearTimeout(pending.timer);
       this.pendingWsCalls.delete(callId);
       if (parsed.error) {
@@ -1756,21 +1791,31 @@ export class AgentDO extends DurableObject<Env> {
 
   private async deliverDueAppWebhooks(now: number, stopping: () => boolean): Promise<void> {
     const deliveries = this.ctx.storage.sql
-      .exec<{ id: string; message_json: string; attempts: number }>(
-        "SELECT id, message_json, attempts FROM app_webhook_deliveries WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 10",
+      .exec<{ id: string; message_json: string; attempts: number; required: number }>(
+        "SELECT id, message_json, attempts, required FROM app_webhook_deliveries WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 10",
         now,
       )
       .toArray();
     await Promise.all(
-      deliveries.map(async ({ id, message_json, attempts }) => {
+      deliveries.map(async ({ id, message_json, attempts, required }) => {
         try {
-          await deliverWebhookMessage(this.env, JSON.parse(message_json), true);
+          const message = JSON.parse(message_json) as QueueMessagePayload;
+          if (message.kind === "channel_reply") {
+            await deliverChannelReplyMessage(this.env, message);
+          } else {
+            await deliverWebhookMessage(this.env, message, required === 1);
+          }
           if (!stopping()) {
             this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
           }
         } catch (error) {
           if (stopping()) return;
           const delivery = { id, attempt: attempts + 1, code: extractApiError(error)?.code };
+          if (required !== 1 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
+            console.error({ message: "Outbound delivery dropped after retries", ...delivery });
+            this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
+            return;
+          }
           if (attempts === 2) {
             console.error({ message: "App turn webhook delivery delayed", ...delivery });
           } else {
