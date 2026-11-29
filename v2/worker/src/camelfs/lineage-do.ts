@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { randomId, sha256Hex } from "../crypto.ts";
+import { randomId } from "../crypto.ts";
+import { deriveCamelfsBlobCapability } from "./blob-capability.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -236,13 +237,6 @@ export function getCamelfsLineageStub(env: Env, lineage: string): RpcStub<Camelf
   ) as unknown as RpcStub<CamelfsLineageDO>;
 }
 
-export async function deriveCamelfsInternalToken(env: Pick<Env, "CAMELFS_INTERNAL_SECRET" | "VAULT_SECRET">): Promise<string> {
-  if (env.CAMELFS_INTERNAL_SECRET?.trim()) {
-    return env.CAMELFS_INTERNAL_SECRET.trim();
-  }
-  return sha256Hex(`camelfs-internal:${env.VAULT_SECRET || "dev"}`);
-}
-
 /**
  * CamelfsLineageDO is a per-lineage Cloudflare SQLite Durable Object implementing the full
  * camelFS repository + session VM control plane with:
@@ -345,6 +339,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS commit_index (
         hash TEXT PRIMARY KEY
       );
+
+      -- V2-L1: durable ownership, independent of the prunable blob/tree caches.
+      CREATE TABLE IF NOT EXISTS blob_index (hash TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS indexed_blob_trees (hash TEXT PRIMARY KEY);
     `);
     const metaColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(meta_objects)`).toArray() as unknown as Array<{ name: string }>).map(
@@ -419,6 +417,28 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       );
     }
     return data;
+  }
+
+  /** Only hashes from this lineage's trusted trees may reach the shared object store. */
+  async readOwnedBlob(hash: string): Promise<Uint8Array | null> {
+    if (!this.getLineageMeta()) return null;
+    const owns = () => this.sql.exec(`SELECT 1 FROM blob_index WHERE hash = ?`, hash).toArray().length > 0;
+    if (!owns()) {
+      // Existing lineages predate blob_index. Backfill their current refs and live VM snapshots,
+      // never a tree or hash supplied by the caller. Historical trees are indexed when read/mounted.
+      const trees = this.sql.exec(`SELECT tree_hash AS hash FROM refs UNION
+        SELECT json_extract(json_body, '$.tree') AS hash FROM meta_objects
+        WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')`)
+        .toArray() as unknown as Array<{ hash: string }>;
+      for (const tree of trees) if (tree.hash) await this.getTreeFast(tree.hash);
+      if (!owns()) return null;
+    }
+    try {
+      return await this.getBlobFast(hash);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
   }
 
   private countOutbox(): number {
@@ -674,6 +694,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   private rememberTree(hash: string, entries: TreeEntry[], jsonBytes?: number): void {
+    if (this.sql.exec(`SELECT 1 FROM indexed_blob_trees WHERE hash = ?`, hash).toArray().length === 0) {
+      // Synchronous writes share the caller's storage transaction. Keep ownership after pruning.
+      this.sql.exec(`INSERT OR IGNORE INTO blob_index (hash)
+        SELECT json_extract(value, '$.hash') FROM json_each(?)
+        WHERE json_extract(value, '$.type') IN ('file', 'symlink')
+          AND length(json_extract(value, '$.hash')) = 64`, JSON.stringify(entries));
+      this.sql.exec(`INSERT OR IGNORE INTO indexed_blob_trees (hash) VALUES (?)`, hash);
+    }
     const bytes = jsonBytes ?? entries.length * TREE_ENTRY_EST_BYTES;
     const prev = this.treeCache.get(hash);
     if (prev) {
@@ -1024,6 +1052,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM hot_blobs`);
       this.sql.exec(`DELETE FROM meta_objects`);
       this.sql.exec(`DELETE FROM commit_index`);
+      this.sql.exec(`DELETE FROM blob_index`);
+      this.sql.exec(`DELETE FROM indexed_blob_trees`);
     });
     this.treeCache.clear();
     this.treeCacheBytes = 0;
@@ -1721,10 +1751,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         "CAMELFS_SELF_URL must be configured so containers can fetch lazy FUSE blobs",
       );
     }
-    const internalToken = await deriveCamelfsInternalToken(this.env);
+    const internalToken = await deriveCamelfsBlobCapability(this.env, meta.lineage);
+    const blobPath = `/internal/camelfs/lineages/${encodeURIComponent(meta.lineage)}/objects`;
     const blobBaseUrl = selfBase.endsWith("/v2")
-      ? `${selfBase}/internal/camelfs/objects`
-      : `${selfBase}/v2/internal/camelfs/objects`;
+      ? `${selfBase}${blobPath}`
+      : `${selfBase}/v2${blobPath}`;
 
     try {
       await callContainerDaemon(this.env, vmId, "/mount", "POST", {

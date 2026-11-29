@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -219,7 +221,7 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		}
 
 		if c.mode.IsRegular() {
-			data, err := os.ReadFile(c.full)
+			data, _, err := safepath.ReadFile(s.UpperDir, c.rel)
 			if err != nil {
 				return nil, err
 			}

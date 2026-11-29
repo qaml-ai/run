@@ -364,6 +364,47 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     await camel.close();
   });
 
+  it("V2-L2: committed symlinks cannot escape live file, listing, grep, or download reads", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "symlink-security", initialCreditsUsd: 25,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "symlink-security" });
+    const coder = await camel.agents.upsert("symlink-security", {
+      model: "mock/default", repoId: repo.repoId, builtins: ["bash"],
+    });
+    const run = await coder.run(`Create links [CALL:bash ${JSON.stringify({
+      command: "set -e; printf safe > safe.txt; ln -s /etc/passwd passwd-link; ln -s ../outside outside-link; ln -s /etc outside-dir; echo SYMLINKS_READY",
+    })}]`);
+    assert.equal(run.status, "completed");
+    assert.match(run.text, /SYMLINKS_READY/, "the exploit fixture must create committed symlinks");
+    const headers = { Authorization: `Bearer ${apiKey}` };
+    const base = `${workerUrl}/v2/repos/${repo.repoId}`;
+    for (const path of ["passwd-link", "outside-link", "outside-dir/passwd"]) {
+      const res = await fetch(`${base}/files?path=${encodeURIComponent(path)}`, { headers });
+      assert.ok([400, 404].includes(res.status), `live symlink read status ${res.status}`);
+      assert.doesNotMatch(await res.text(), /root:x:0:0/);
+    }
+    const listed = await (await fetch(`${base}/ls`, { headers })).json() as { commit: string };
+    for (const [path, target] of [["passwd-link", "/etc/passwd"], ["outside-link", "../outside"]]) {
+      const read = await camel.repos.read(repo.repoId, { at: listed.commit, path });
+      assert.equal(read.content, target, "immutable reads return link bytes, never its destination");
+    }
+    const download = await fetch(`${base}/read-all`, { headers });
+    assert.equal(download.status, 200);
+    const downloaded = await download.text();
+    assert.doesNotMatch(downloaded, /root:x:0:0|passwd-link|outside-link|outside-dir/);
+    const grep = await fetch(`${base}/grep`, {
+      method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ pattern: "root:x:0:0" }),
+    });
+    assert.equal(grep.status, 200);
+    assert.deepEqual((await grep.json() as { matches: unknown[] }).matches, []);
+    const outsideList = await fetch(`${base}/ls?path=outside-dir/`, { headers });
+    assert.ok([400, 404].includes(outsideList.status));
+    await camel.close();
+  });
+
   it("3. Decodes legacy AWS S3 zlib-packed objects (Sippy/Slurper raw copy) and idempotently imports DynamoDB lineages", async () => {
     const hashObj = (kind: string, data: Buffer) =>
       createHash("sha256").update(Buffer.concat([Buffer.from(`${kind} ${data.length}\0`), data])).digest("hex");
