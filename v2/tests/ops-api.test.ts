@@ -309,6 +309,26 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   });
   assert.equal(restore.status, 200, await restore.clone().text());
 
+  const reset = await adminReq("/v2/admin/ops/account/reset-usage", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Correct a failed VM measurement" }),
+  });
+  assert.equal(reset.status, 200, await reset.clone().text());
+  const resetBody = await reset.json() as { abuse: { usage: { runs: number; vmMinutes: number }; alerts: Array<{ kind: string; operator?: string }> } };
+  assert.equal(resetBody.abuse.usage.runs, 0);
+  assert.equal(resetBody.abuse.usage.vmMinutes, 0);
+  assert.ok(resetBody.abuse.alerts.some(event => event.kind === "usage_reset" && event.operator === "miguel@camelai.com"));
+  const unconfirmedRetire = await adminReq("/v2/admin/ops/account/force-retire", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmId: "absent-vm", reason: "Recovery failed" }),
+  });
+  assert.equal(unconfirmedRetire.status, 400, "force retirement requires explicit data-loss confirmation");
+  const missingVm = await adminReq("/v2/admin/ops/account/force-retire", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmId: "absent-vm", reason: "Recovery failed", confirm: true }),
+  });
+  assert.equal(missingVm.status, 404, "an operator cannot retire a VM outside the selected tenant");
+  const legacyInventory = await adminReq("/v2/admin/ops/legacy-github-inventory");
+  assert.equal(legacyInventory.status, 200, await legacyInventory.clone().text());
+  assert.deepEqual(await legacyInventory.json(), { githubAliasOnlyAccounts: 0 });
+
   const inventoryPath = "/v2/admin/ops/account/storage-inventory";
   const inventoryUnauth = await worker.fetch(`https://ops-api.test${inventoryPath}`, {
     method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),

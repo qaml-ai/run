@@ -93,6 +93,7 @@ function createOpsMcpServer(env: OpsEnv, origin: string, viewer: string, canMuta
     days,
   }));
   report("invites", "Signup invites with expiry, remaining uses and revocation state. Secret codes are returned only when minted.", z.strictObject({}));
+  report("legacy-github-inventory", "Read-only count of legacy GitHub accounts that have a username alias but no immutable provider ID.", z.strictObject({}));
   const tenantId = z.string().regex(/^[A-Za-z0-9_.:@-]{1,200}$/);
   action("unsuspend_account", "account/unsuspend", "Restore new runs and VMs for a suspended account, preserving its data. Records the operator and reason.", z.strictObject({
     tenantId, reason: z.string().trim().min(1),
@@ -104,6 +105,10 @@ function createOpsMcpServer(env: OpsEnv, origin: string, viewer: string, canMuta
     runsPerDay: z.number().int().positive().optional(),
   }), true);
   action("inventory_account_storage", "account/storage-inventory", "Advance one page of an account's existing storage inventory. Repeat until done is true before enabling quotas for a legacy account. Returns page counts and current quota usage.", z.strictObject({ tenantId }), false);
+  action("reset_abuse_usage", "account/reset-usage", "Reset current-day run and VM usage and anomaly streaks after operator review. Stored objects and byte usage are retained.", z.strictObject({ tenantId, reason: z.string().trim().min(1) }), false);
+  action("force_retire_vm", "account/force-retire", "Force retire a tenant VM after failed recovery. May discard uncheckpointed VM data; requires explicit confirmation and reason.", z.strictObject({
+    tenantId, vmId: z.string().trim().min(1), reason: z.string().trim().min(1), confirm: z.literal(true),
+  }), true);
   action("mint_signup_invite", "invites", "Mint an operator-issued signup invite. The secret code is shown once; share it only with the intended recipient.", z.strictObject({
     expiresInHours: z.number().positive().optional(), uses: z.number().int().positive().optional(), note: z.string().optional(),
   }), false);

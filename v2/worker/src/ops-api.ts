@@ -2015,6 +2015,36 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
   });
 
+  app.post("/v2/admin/ops/account/reset-usage", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
+    const tenantId = operatorTenantId(body.tenantId);
+    if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason for resetting usage");
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const abuse = await tenant.resetAbuseUsage(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/account/force-retire", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; vmId?: unknown; reason?: unknown; confirm?: unknown };
+    const tenantId = operatorTenantId(body.tenantId);
+    if (typeof body.vmId !== "string" || !body.vmId.trim() || typeof body.reason !== "string" || !body.reason.trim() || body.confirm !== true) {
+      throw new ApiError(400, "invalid_request", "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data");
+    }
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const result = await tenant.forceRetireAbuseVm(body.vmId.trim(), body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.get("/v2/admin/ops/legacy-github-inventory", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const result = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory();
+    return c.json(result, 200, { "Cache-Control": "no-store" });
+  });
+
   app.post("/v2/admin/ops/account/storage-inventory", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown };

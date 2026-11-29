@@ -323,7 +323,19 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
 
   const isApi = pathname === "/ops/api" || pathname.startsWith("/ops/api/");
   const isMcp = pathname === "/ops/mcp";
-  const auth = await authorizeOpsRequest(request, env);
+  let auth: OpsAuthResult;
+  try {
+    auth = await authorizeOpsRequest(request, env);
+  } catch {
+    // A provider/backend outage is not an invalid identity. Keep the session and
+    // explain the retry instead of redirecting an operator through sign-in again.
+    const headers = { "Cache-Control": "no-store", "Retry-After": "5" };
+    const message = "Operator verification is temporarily unavailable. Your session is unchanged; retry this page shortly.";
+    if (isApi || isMcp) return Response.json({ error: "operator_verification_unavailable", message }, { status: 503, headers });
+    return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Retry operator verification</title><p>${message}</p><a href="${escapeHtml(url.pathname + url.search)}">Retry</a></html>`, {
+      status: 503, headers: { ...headers, ...OPS_SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
 
   if (!auth.ok) {
     const headers = new Headers({ "Cache-Control": "no-store" });

@@ -61,6 +61,21 @@ test("unauthenticated browser requests to /ops redirect to /console/?next=/ops/ 
   assert.equal(icon.status, 200);
 });
 
+test("transient operator identity lookup failure returns retryable 503 without clearing credentials", async () => {
+  const env = {
+    CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET,
+    V2: { fetch: async () => new Response("temporarily unavailable", { status: 503 }) },
+  };
+  const response = await worker.fetch(new Request("https://run.camelai.com/ops/mcp", {
+    method: "POST", headers: { Authorization: "Bearer aro_transient_fixture" },
+  }), env);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "5");
+  assert.equal(response.headers.get("location"), null);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal((await response.json() as { error: string }).error, "operator_verification_unavailable");
+});
+
 test("legacy console identities require sign-in again across every ops route", async () => {
   let backendCalls = 0;
   const env = {

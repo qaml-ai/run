@@ -353,6 +353,18 @@ test("account abuse controls show verification and usage and submit audited rest
   await user.click(screen.getByRole("button", { name: "Raise quota" }));
   await waitFor(() => expect(mutations).toHaveLength(2));
   expect(mutations[1]).toEqual({ path: "/api/account/abuse-quota", csrf: "1", body: { tenantId: "ann", runsPerDay: 500 } });
+  await user.type(screen.getByLabelText("Reason for resetting usage"), "Correct metering");
+  await user.click(screen.getByRole("button", { name: "Reset usage" }));
+  await waitFor(() => expect(mutations).toHaveLength(3));
+  expect(mutations[2]).toEqual({ path: "/api/account/reset-usage", csrf: "1", body: { tenantId: "ann", reason: "Correct metering" } });
+  await user.type(screen.getByLabelText("VM to force retire"), "vm_fixture");
+  await user.type(screen.getByLabelText("Reason for retiring VM"), "Recovery exhausted");
+  const retire = screen.getByRole("button", { name: "Force retire VM" });
+  expect(retire.hasAttribute("disabled")).toBe(true);
+  await user.click(screen.getByRole("checkbox", { name: /uncheckpointed VM data/ }));
+  await user.click(retire);
+  await waitFor(() => expect(mutations).toHaveLength(4));
+  expect(mutations[3]).toEqual({ path: "/api/account/force-retire", csrf: "1", body: { tenantId: "ann", vmId: "vm_fixture", reason: "Recovery exhausted", confirm: true } });
 });
 
 test("operators can mint and revoke invites; secret code is only displayed after mint", async () => {

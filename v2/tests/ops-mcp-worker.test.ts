@@ -102,7 +102,7 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
   });
   assert.equal(initialized.result.serverInfo?.name, "camelrun-ops");
   const listed = await rpc("tools/list");
-  assert.equal(listed.result.tools?.length, 16);
+  assert.equal(listed.result.tools?.length, 19);
   const called = await rpc("tools/call", { name: "revenue", arguments: { days: 7 } });
   assert.equal(called.result.isError ?? false, false);
   assert.deepEqual(called.result.structuredContent, {

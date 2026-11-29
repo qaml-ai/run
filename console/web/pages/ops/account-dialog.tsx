@@ -144,6 +144,9 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
 function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
   const abuse = account.abuse!;
   const [reason, setReason] = useState("");
+  const [recoveryReason, setRecoveryReason] = useState("");
+  const [vmId, setVmId] = useState("");
+  const [confirmRetire, setConfirmRetire] = useState(false);
   const [quotas, setQuotas] = useState({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
@@ -154,6 +157,9 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
       await opsMutate(path, { tenantId: account.tenant, ...body });
       setStatus("Saved.");
       setReason("");
+      setRecoveryReason("");
+      setVmId("");
+      setConfirmRetire(false);
       setQuotas({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
       onMutated?.();
     } catch (error) {
@@ -189,6 +195,17 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
         <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => setReason(event.target.value)} required disabled={busy} />
         <Button type="submit" size="sm" variant="outline" disabled={busy || !reason.trim()}>Unsuspend</Button>
       </form>}
+      <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/reset-usage", { reason: recoveryReason }); }}>
+        <p>Reset today’s run and VM usage after review. Stored data and byte usage are retained.</p>
+        <Input aria-label="Reason for resetting usage" placeholder="Reason for resetting usage" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !recoveryReason.trim()}>Reset usage</Button>
+      </form>
+      <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/force-retire", { vmId, reason: recoveryReason, confirm: true }); }}>
+        <Input aria-label="VM to force retire" placeholder="VM ID to force retire" value={vmId} onChange={event => setVmId(event.target.value)} required disabled={busy} />
+        <Input aria-label="Reason for retiring VM" placeholder="Reason for retiring VM" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />
+        <label className="flex items-center gap-2"><input type="checkbox" checked={confirmRetire} onChange={event => setConfirmRetire(event.target.checked)} disabled={busy} />I understand uncheckpointed VM data may be discarded.</label>
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !vmId.trim() || !recoveryReason.trim() || !confirmRetire}>Force retire VM</Button>
+      </form>
       <form className="grid gap-2 border-t pt-3 sm:grid-cols-3" onSubmit={raise}>
         {([ ["vmMinutesPerDay", "VM minutes per day"], ["runsPerDay", "Runs per day"], ["r2Bytes", "R2 bytes"] ] as const).map(([key, label]) => <label className="grid gap-1" key={key}>
           {label}<Input type="number" min={abuse.quotas[key]} step="1" aria-label={`Raise ${label}`} placeholder={String(abuse.quotas[key])} value={quotas[key]} onChange={event => setQuotas(current => ({ ...current, [key]: event.target.value }))} disabled={busy} />

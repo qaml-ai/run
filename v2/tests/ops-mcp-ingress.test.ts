@@ -15,10 +15,10 @@ const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp",
-  "product-signals", "revenue", "tenants", "usage", "invites",
-  "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "mint_signup_invite", "revoke_signup_invite",
+  "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory",
+  "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
-const MUTATION_TOOLS = new Set(["unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "mint_signup_invite", "revoke_signup_invite"]);
+const MUTATION_TOOLS = new Set(["unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
 
 interface RpcBody {
   jsonrpc: string;
@@ -676,6 +676,8 @@ test("ops MCP mutation tools forward operator identity and explicit POST payload
     { name: "unsuspend_account", path: "account/unsuspend", args: { tenantId: "tnt_abuse", reason: "Reviewed" } },
     { name: "raise_abuse_quota", path: "account/abuse-quota", args: { tenantId: "tnt_abuse", runsPerDay: 500 } },
     { name: "inventory_account_storage", path: "account/storage-inventory", args: { tenantId: "tnt_abuse" } },
+    { name: "reset_abuse_usage", path: "account/reset-usage", args: { tenantId: "tnt_abuse", reason: "Meter correction" } },
+    { name: "force_retire_vm", path: "account/force-retire", args: { tenantId: "tnt_abuse", vmId: "vm_fixture", reason: "Lost VM", confirm: true } },
     { name: "mint_signup_invite", path: "invites", args: { uses: 2, expiresInHours: 24, note: "Pilot" } },
     { name: "revoke_signup_invite", path: "invites/revoke", args: { id: "invite_test" } },
   ];
