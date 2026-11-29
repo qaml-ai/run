@@ -33,7 +33,7 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   assert.equal(closed.status, 403);
   assert.match((await closed.json() as { error: { message: string } }).error.message, /GitHub or Google/);
   const unverified = await oauth("unverified@example.com", { emailVerified: false });
-  assert.equal(unverified.status, 403);
+  assert.equal(unverified.status, 403, await unverified.clone().text());
   const verified = await oauth("verified@example.com");
   assert.equal(verified.status, 200, await verified.clone().text());
   const verifiedTenant = await verified.json() as { tenantId: string };

@@ -27,12 +27,16 @@ test("OAuth ownership checks remain safe with a pre-upgrade username-trusting di
   });
   const account = (key: string) => post("/_test/legacy-account", { identityKeys: [key] }).then(r => r.json()) as Promise<{ tenantId: string; sealedConsoleKey: string }>;
 
-  const seeded = await (await post("/v2/tenants", { name: "Legacy owner", creditsUsd: 75, kind: "operator_made" })).json() as { tenantId: string };
-  assert.equal((await post("/v2/admin/console/link", { tenantId: seeded.tenantId, email: "owner@example.com", githubLogin: "legacy-owner" })).status, 200);
+  const seededResponse = await post("/v2/tenants", { name: "Legacy owner", initialCreditsUsd: 75, kind: "operator_made" });
+  assert.equal(seededResponse.status, 201, await seededResponse.clone().text());
+  const seeded = await seededResponse.json() as { tenantId: string; balanceUsd: number };
+  assert.equal(seeded.balanceUsd, 75);
+  const link = await post("/v2/admin/console/link", { tenantId: seeded.tenantId, email: "owner@example.com", githubLogin: "legacy-owner" });
+  assert.equal(link.status, 200, await link.clone().text());
   const before = await account("github_login:legacy-owner");
   for (const email of [undefined, "attacker@example.com"]) {
     const response = await oauth("attacker-id", "legacy-owner", email);
-    assert.equal(response.status, 409);
+    assert.equal(response.status, 409, await response.clone().text());
     assert.equal((await response.json() as { error: { code: string } }).error.code, "account_link_required");
   }
   assert.equal((await account("github_login:legacy-owner")).sealedConsoleKey, before.sealedConsoleKey, "rejection happens before console-key mutation");
@@ -40,18 +44,24 @@ test("OAuth ownership checks remain safe with a pre-upgrade username-trusting di
   assert.equal(migrated.status, 200, await migrated.clone().text());
   assert.equal((await migrated.json() as { tenantId: string }).tenantId, seeded.tenantId);
 
-  const other = await (await post("/v2/tenants", { name: "Other legacy owner", kind: "operator_made" })).json() as { tenantId: string };
-  assert.equal((await post("/v2/admin/console/link", { tenantId: other.tenantId, email: "other@example.com", githubLogin: "other-alias" })).status, 200);
+  const otherResponse = await post("/v2/tenants", { name: "Other legacy owner", kind: "operator_made" });
+  assert.equal(otherResponse.status, 201, await otherResponse.clone().text());
+  const other = await otherResponse.json() as { tenantId: string };
+  const otherLink = await post("/v2/admin/console/link", { tenantId: other.tenantId, email: "other@example.com", githubLogin: "other-alias" });
+  assert.equal(otherLink.status, 200, await otherLink.clone().text());
   const stable = await oauth("owner-id", "other-alias", "primary@example.com");
   assert.equal(stable.status, 200, await stable.clone().text());
   assert.equal((await stable.json() as { tenantId: string }).tenantId, seeded.tenantId);
   assert.equal((await account("github_login:other-alias")).tenantId, other.tenantId, "stable sign-in never transfers an alias in old storage");
-  assert.equal((await oauth("new-id", "new-user", "new@example.com")).status, 200, "new signup saves immutable identities only");
+  const newSignup = await oauth("new-id", "new-user", "new@example.com");
+  assert.equal(newSignup.status, 200, await newSignup.clone().text());
 
-  assert.equal((await post("/v2/admin/console/password-signup", { email: "password@example.com", password: "test-password-long" })).status, 201);
+  const passwordSignup = await post("/v2/admin/console/password-signup", { email: "password@example.com", password: "test-password-long" });
+  assert.equal(passwordSignup.status, 201, await passwordSignup.clone().text());
   const passwordBefore = await account("email:password@example.com");
   const passwordLink = await oauth("password-claimant", "password-user", "password@example.com");
-  assert.equal(passwordLink.status, 409, "old email lookup cannot bypass the password-account linking refusal");
+  assert.equal(passwordLink.status, 409, await passwordLink.clone().text());
   assert.equal((await account("email:password@example.com")).sealedConsoleKey, passwordBefore.sealedConsoleKey);
-  assert.equal((await post("/v2/admin/console/password-login", { email: "password@example.com", password: "test-password-long" })).status, 200);
+  const passwordLogin = await post("/v2/admin/console/password-login", { email: "password@example.com", password: "test-password-long" });
+  assert.equal(passwordLogin.status, 200, await passwordLogin.clone().text());
 });

@@ -65,7 +65,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     login: "devuser",
     name: "Dev User",
   });
-  assert.equal(gh1Res.status, 200);
+  assert.equal(gh1Res.status, 200, await gh1Res.clone().text());
   const gh1 = (await gh1Res.json()) as { tenantId: string; apiKey: string; created: boolean };
   assert.equal(gh1.created, true);
   assert.ok(gh1.tenantId.startsWith("tnt_"));
