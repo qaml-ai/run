@@ -60,8 +60,12 @@ function SectionTabs({ group, active }: { group: string; active: string }) {
   );
 }
 
-function App() {
+export function App() {
   const me = useApi<Me>("/v2/me");
+  const path = usePath();
+  // An explicit sign-in must remain reachable even when a console session exists.
+  // In particular, OAuth may need a new provider identity while preserving `next`.
+  if (path === "sign-in") return <SignIn onSignedIn={() => void me.reload()} />;
   if (me.loading && !me.data) {
     return (
       <div className="text-muted-foreground flex h-dvh items-center justify-center">

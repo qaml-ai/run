@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import worker, { type Env } from "../ingress/index.ts";
-import { sealConsoleSession } from "../ingress/console.ts";
+import { sealConsoleSession, type SessionPayload } from "../ingress/console.ts";
 
 const ENDPOINT = "https://run.camelai.com/ops/mcp";
 const ADMIN_SECRET = "test-mcp-admin-secret-0123456789abcdef";
@@ -249,6 +249,103 @@ test("ops MCP requires legacy console cookies to reauthenticate before any repor
       assert.deepEqual(cleared.map(cookie => /(?:^|; )Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"]);
       assert.equal(calls.length, 0);
     }
+  }
+});
+
+test("ops authorization clears both session cookie paths whenever the issuer requires sign-in", async () => {
+  const authorizePath = `/oauth/authorize?client_id=mcp_test_only&resource=${encodeURIComponent(ENDPOINT)}`;
+  const signInPath = `/console/sign-in?next=${encodeURIComponent(authorizePath)}`;
+  const sessionShapes: Array<{ name: string; session?: Partial<SessionPayload> }> = [
+    { name: "signed out" },
+    { name: "legacy cookie without provider", session: {} },
+    { name: "legacy Google cookie", session: { provider: "google" } },
+    { name: "legacy GitHub cookie", session: { provider: "github", identityVerified: false } },
+    { name: "verified cookie without provider", session: { identityVerified: true } },
+    { name: "password cookie", session: { provider: "password" } },
+    { name: "verified password cookie", session: { provider: "password", identityVerified: true } },
+    { name: "verified Google cookie", session: { provider: "google", identityVerified: true } },
+  ];
+  for (const { name, session } of sessionShapes) {
+    const cookie = session ? `cr_console=${await sealConsoleSession({
+      tenantId: "tnt_reauth_test",
+      apiKey: "cr_live_tnt_reauth_test.test_only",
+      email: "operator@camelai.com",
+      exp: Date.now() + 60_000,
+      ...session,
+    }, SESSION_SECRET)}` : "";
+    for (const method of ["GET", "POST"]) {
+      const calls: Request[] = [];
+      const env: Env = {
+        ADMIN_SECRET,
+        CONSOLE_SESSION_SECRET: SESSION_SECRET,
+        V2: {
+          async fetch(request: Request): Promise<Response> {
+            calls.push(request);
+            return new Response(null, {
+              status: 302,
+              headers: { Location: signInPath, "Cache-Control": "no-store" },
+            });
+          },
+        },
+      };
+      const response = await worker.fetch(new Request(`https://run.camelai.com${authorizePath}`, {
+        method,
+        headers: { Cookie: cookie },
+        ...(method === "POST" ? { body: "decision=allow" } : {}),
+      }), env);
+      assert.equal(response.status, 302, `${name}: ${method}`);
+      assert.equal(response.headers.get("location"), signInPath, `${name}: ${method}`);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const cleared = response.headers.getSetCookie();
+      assert.equal(cleared.length, 2, `${name}: ${method}`);
+      assert.ok(cleared.every(value => value.startsWith("cr_console=;") && /(?:^|; )Max-Age=0(?:;|$)/.test(value)));
+      assert.deepEqual(cleared.map(value => /(?:^|; )Path=([^;]+)/.exec(value)?.[1]).sort(), ["/", "/console"]);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.method, method);
+    }
+  }
+});
+
+test("OAuth operator eligibility is derived from the verified session and the existing operator allowlist", async () => {
+  const cases: Array<{
+    name: string;
+    session: Partial<SessionPayload>;
+    allowed: boolean;
+    allowEmails?: string;
+    adminEmails?: string;
+    allowGithub?: string;
+  }> = [
+    { name: "Google domain operator", session: { provider: "google", email: "Operator@camelai.com", identityVerified: true }, allowed: true },
+    { name: "GitHub domain operator", session: { provider: "github", email: "operator@qaml.ai", identityVerified: true }, allowed: true },
+    { name: "explicit email", session: { provider: "google", email: "external@example.com", identityVerified: true }, allowEmails: "external@example.com", allowed: true },
+    { name: "admin email", session: { provider: "github", email: "admin@example.com", identityVerified: true }, adminEmails: "admin@example.com", allowed: true },
+    { name: "GitHub login", session: { provider: "github", email: null, login: "GitHubOperator", identityVerified: true }, allowGithub: "githuboperator", allowed: true },
+    { name: "unverified legacy email", session: { provider: "google", email: "operator@camelai.com" }, allowed: false },
+    { name: "missing provider", session: { email: "operator@camelai.com", identityVerified: true }, allowed: false },
+    { name: "password email", session: { provider: "password", email: "operator@camelai.com", identityVerified: true }, allowed: false },
+    { name: "external email", session: { provider: "google", email: "external@example.com", identityVerified: true }, allowed: false },
+    { name: "domain suffix attack", session: { provider: "google", email: "operator@camelai.com.evil.example", identityVerified: true }, allowed: false },
+  ];
+  for (const { name, session, allowed, allowEmails, adminEmails, allowGithub } of cases) {
+    const { env, calls } = environment();
+    env.OPS_ALLOWED_EMAILS = allowEmails;
+    env.AGENT_ADMIN_EMAILS = adminEmails;
+    env.OPS_ALLOWED_GITHUB = allowGithub;
+    const token = await sealConsoleSession({
+      tenantId: "tnt_eligibility_test", apiKey: "cr_live_tnt_eligibility_test.test_only",
+      exp: Date.now() + 60_000, ...session,
+    }, SESSION_SECRET);
+    await worker.fetch(new Request(`https://run.camelai.com/oauth/authorize?resource=${encodeURIComponent(ENDPOINT)}`, {
+      headers: {
+        Cookie: `cr_console=${token}`, "X-Admin-Key": "forged-admin",
+        "X-OAuth-Session": JSON.stringify({ tenantId: "tnt_forged", provider: "google", opsAuthorized: !allowed }),
+      },
+    }), env);
+    assert.equal(calls.length, 1);
+    const forwarded = JSON.parse(calls[0]!.headers.get("x-oauth-session")!) as { tenantId: string; opsAuthorized: boolean };
+    assert.equal(forwarded.tenantId, "tnt_eligibility_test", name);
+    assert.equal(forwarded.opsAuthorized, allowed, name);
+    assert.equal(calls[0]!.headers.get("x-admin-key"), ADMIN_SECRET, name);
   }
 });
 

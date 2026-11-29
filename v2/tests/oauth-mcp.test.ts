@@ -6,13 +6,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import type {
   AdminAccountDetail,
   AdminAcquisition,
   AdminMcp,
   AdminUsage,
 } from "../../shared/ops-types.ts";
-import { sealConsoleSession } from "../ingress/console.ts";
+import { openConsoleSession, sealConsoleSession, type SessionPayload } from "../ingress/console.ts";
 import ingressWorker from "../ingress/index.ts";
 import { mcpClientKind } from "../worker/src/mcp-client-kind.ts";
 import { isLegacyV1ClientId, resolveOAuthAuthorizeIssuer } from "../worker/src/oauth-issuer.ts";
@@ -259,7 +260,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   const spoofAuthz = await ingressFetch(`/oauth/authorize?${authQuery}`, {
     headers: {
       "X-Admin-Key": ADMIN_KEY,
-      "X-OAuth-Session": JSON.stringify({ tenantId: alice.tenantId, email: alice.email }),
+      "X-OAuth-Session": JSON.stringify({ tenantId: alice.tenantId, email: alice.email, provider: "google", opsAuthorized: true }),
     },
   });
   assert.equal(spoofAuthz.status, 302);
@@ -644,23 +645,133 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   }, CONSOLE_SESSION_SECRET);
   const legacyOpsParams = new URLSearchParams(authQuery);
   legacyOpsParams.set("resource", opsResource);
-  for (const method of ["GET", "POST"]) {
-    const legacyConsent = await ingressFetch(`/oauth/authorize${method === "GET" ? `?${legacyOpsParams}` : ""}`, {
-      method,
-      headers: { Cookie: `cr_console=${legacyCookie}`, "Content-Type": "application/x-www-form-urlencoded" },
-      ...(method === "POST" ? { body: legacyOpsParams.toString() } : {}),
-    });
-    assert.equal(legacyConsent.status, 302);
-    assert.ok(legacyConsent.headers.get("location")?.startsWith("/console/sign-in?next="));
-    const cleared = legacyConsent.headers.get("set-cookie") ?? "";
-    assert.match(cleared, /cr_console=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
-    assert.match(cleared, /cr_console=; Path=\/console; HttpOnly; SameSite=Lax; Max-Age=0/);
+  const opsAuthorizePath = `/oauth/authorize?${legacyOpsParams}`;
+  const reauthShapes: Array<{ session: Partial<SessionPayload>; withoutAdmin?: boolean }> = [
+    { session: {} },
+    { session: { provider: "google" } },
+    { session: { provider: "github", identityVerified: false } },
+    { session: { identityVerified: true } },
+    { session: { tenantId: undefined, apiKey: "cr_live_no_separator", provider: "google", identityVerified: true } },
+    { session: { provider: "google", identityVerified: true }, withoutAdmin: true },
+  ];
+  for (const { session: shape, withoutAdmin } of reauthShapes) {
+    const cookie = await sealConsoleSession({
+      tenantId: alice.tenantId, apiKey: alice.apiKey, email: alice.email,
+      exp: Date.now() + 3600_000, ...shape,
+    }, CONSOLE_SESSION_SECRET);
+    for (const method of ["GET", "POST"]) {
+      const legacyConsent = await ingressWorker.fetch(new Request(`${ORIGIN}/oauth/authorize${method === "GET" ? `?${legacyOpsParams}` : ""}`, {
+        method,
+        headers: { Cookie: `cr_console=${cookie}`, "Content-Type": "application/x-www-form-urlencoded" },
+        ...(method === "POST" ? { body: legacyOpsParams.toString() } : {}),
+      }), withoutAdmin ? { ...ingressEnv, ADMIN_SECRET: undefined } : ingressEnv);
+      assert.equal(legacyConsent.status, 302, JSON.stringify({ shape, withoutAdmin }));
+      const location = new URL(legacyConsent.headers.get("location")!, ORIGIN);
+      assert.equal(location.pathname, "/console/sign-in");
+      assert.equal(location.searchParams.get("next"), opsAuthorizePath);
+      const cleared = legacyConsent.headers.get("set-cookie") ?? "";
+      assert.match(cleared, /cr_console=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+      assert.match(cleared, /cr_console=; Path=\/console; HttpOnly; SameSite=Lax; Max-Age=0/);
+    }
   }
   const legacyHostedConsent = await ingressFetch(`/oauth/authorize?${authQuery}`, {
     headers: { Cookie: `cr_console=${legacyCookie}` },
   });
   assert.equal(legacyHostedConsent.status, 200, "hosted MCP keeps using existing console sessions");
   assert.doesNotMatch(legacyHostedConsent.headers.get("set-cookie") ?? "", /cr_console=/);
+
+  // A browser with a legacy session can complete either provider's sign-in and
+  // return to this exact authorization request, consent, and receive a code.
+  const googleIssuer = "https://ops-reauth-google.example";
+  const { privateKey, publicKey } = await generateKeyPair("RS256");
+  const googleJwk = { ...await exportJWK(publicKey), kid: "ops-reauth-key", alg: "RS256", use: "sig" };
+  let googleNonce = "";
+  const realFetch = globalThis.fetch;
+  const providerFetch = t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === "https://github.com/login/oauth/access_token") return Response.json({ access_token: "ops-reauth-test-only" });
+    if (url === "https://api.github.com/user") return Response.json({ id: 82374, login: "ops-reauth-operator", name: "Ops Operator" });
+    if (url === "https://api.github.com/user/emails") {
+      return Response.json([{ email: "ops-reauth@camelai.com", primary: true, verified: true }]);
+    }
+    if (url === `${googleIssuer}/.well-known/openid-configuration`) {
+      return Response.json({ authorization_endpoint: `${googleIssuer}/auth`, token_endpoint: `${googleIssuer}/token`, jwks_uri: `${googleIssuer}/jwks` });
+    }
+    if (url === `${googleIssuer}/jwks`) return Response.json({ keys: [googleJwk] });
+    if (url === `${googleIssuer}/token`) {
+      const idToken = await new SignJWT({
+        sub: "ops-reauth-google", email: "ops-reauth@qaml.ai", email_verified: true,
+        name: "Ops Operator", nonce: googleNonce,
+      }).setProtectedHeader({ alg: "RS256", kid: "ops-reauth-key" })
+        .setIssuer(googleIssuer).setAudience("ops-google-client").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+      return Response.json({ id_token: idToken });
+    }
+    return realFetch(input, init);
+  });
+  const reauthEnv = {
+    ...ingressEnv,
+    GITHUB_CLIENT_ID: "ops-github-client", GITHUB_CLIENT_SECRET: "ops-github-test-only",
+    GOOGLE_CLIENT_ID: "ops-google-client", GOOGLE_CLIENT_SECRET: "ops-google-test-only", GOOGLE_ISSUER: googleIssuer,
+  };
+  const reauthFetch = (path: string, init?: RequestInit) =>
+    ingressWorker.fetch(new Request(`${ORIGIN}${path}`, init), reauthEnv);
+  try {
+    for (const provider of ["github", "google"] as const) {
+      for (const unsafeNext of ["https://untrusted.example/", "//untrusted.example/", "/oauth/authorize?x=1\r\nLocation: https://untrusted.example/"]) {
+        const unsafeStart = await reauthFetch(`/console/auth/${provider}?next=${encodeURIComponent(unsafeNext)}`);
+        assert.equal(unsafeStart.status, 302);
+        assert.ok(unsafeStart.headers.getSetCookie().every(cookie => !cookie.startsWith("cr_oauth_next=")), "unsafe next must not be kept for the provider callback");
+      }
+      const restart = await reauthFetch(opsAuthorizePath, { headers: { Cookie: `cr_console=${legacyCookie}` } });
+      assert.equal(restart.status, 302);
+      const signIn = new URL(restart.headers.get("location")!, ORIGIN);
+      assert.equal(signIn.searchParams.get("next"), opsAuthorizePath);
+      const form = await reauthFetch(signIn.pathname + signIn.search);
+      assert.equal(form.status, 200);
+      const start = await reauthFetch(`/console/auth/${provider}?next=${encodeURIComponent(signIn.searchParams.get("next")!)}`);
+      assert.equal(start.status, 302);
+      const providerUrl = new URL(start.headers.get("location")!);
+      googleNonce = providerUrl.searchParams.get("nonce") ?? "";
+      const state = providerUrl.searchParams.get("state");
+      assert.ok(state);
+      const startCookies = start.headers.getSetCookie().map(cookie => cookie.split(";")[0]).join("; ");
+      const callbackPath = provider === "github" ? "/console/auth/callback" : "/console/auth/google/callback";
+      const signedIn = await reauthFetch(`${callbackPath}?code=ops-reauth-code&state=${encodeURIComponent(state)}`, {
+        headers: { Cookie: startCookies },
+      });
+      assert.equal(signedIn.status, 302);
+      assert.equal(signedIn.headers.get("location"), opsAuthorizePath);
+      const freshCookie = signedIn.headers.getSetCookie().find(cookie => cookie.startsWith("cr_console="))!.split(";")[0]!;
+      const freshSession = await openConsoleSession(freshCookie.slice("cr_console=".length), CONSOLE_SESSION_SECRET);
+      assert.equal(freshSession?.provider, provider);
+      assert.equal(freshSession?.identityVerified, true);
+      const consent = await reauthFetch(opsAuthorizePath, { headers: { Cookie: freshCookie } });
+      assert.equal(consent.status, 200);
+      const html = await consent.text();
+      assert.match(html, /read operational data across camelRun accounts/);
+      const csrf = /name="csrf_token"\s+value="([^"]+)"/.exec(html)?.[1];
+      const nonce = /cr_oauth_csrf=([^;]+)/.exec(consent.headers.get("set-cookie") ?? "")?.[1];
+      assert.ok(csrf);
+      assert.ok(nonce);
+      const approve = new URLSearchParams(legacyOpsParams);
+      approve.set("decision", "allow");
+      approve.set("csrf_token", csrf);
+      const approved = await reauthFetch("/oauth/authorize", {
+        method: "POST", headers: {
+          Cookie: `${freshCookie}; cr_oauth_csrf=${nonce}`, Origin: ORIGIN,
+          "Content-Type": "application/x-www-form-urlencoded",
+        }, body: approve.toString(),
+      });
+      assert.equal(approved.status, 302);
+      const callback = new URL(approved.headers.get("location")!);
+      assert.equal(callback.origin + callback.pathname, redirectUri);
+      assert.equal(callback.searchParams.get("state"), "state-abc-123");
+      assert.match(callback.searchParams.get("code") ?? "", /^arc_/);
+    }
+  } finally {
+    providerFetch.mock.restore();
+  }
+
   const issueForResource = async (resource: string | null, cookie = sessionCookie) => {
     const query = new URLSearchParams(authQuery);
     if (resource !== null) query.set("resource", resource);
@@ -765,17 +876,49 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   const outsiderCookie = await sealConsoleSession({
     ...outsider, provider: "google", identityVerified: true, exp: Date.now() + 3600_000,
   }, CONSOLE_SESSION_SECRET);
-  const outsiderTokens = await issueForResource(opsResource, outsiderCookie);
-  const outsiderRefused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 23, method: "tools/list" }, outsiderTokens.access_token);
-  assert.equal(outsiderRefused.status, 403);
-
-  const passwordCookie = await sealConsoleSession({
-    tenantId: outsider.tenantId, apiKey: outsider.apiKey, email: "alice@example.com", login: "alice@example.com",
-    provider: "password", exp: Date.now() + 3600_000,
-  }, CONSOLE_SESSION_SECRET);
-  const passwordTokens = await issueForResource(opsResource, passwordCookie);
-  const passwordRefused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 23, method: "tools/list" }, passwordTokens.access_token);
-  assert.equal(passwordRefused.status, 403, "a self-asserted password email cannot grant operator access");
+  const ineligibleCookies = [
+    outsiderCookie,
+    await sealConsoleSession({
+      ...outsider, provider: "github", identityVerified: true, exp: Date.now() + 3600_000,
+    }, CONSOLE_SESSION_SECRET),
+    ...await Promise.all([undefined, true].map(identityVerified => sealConsoleSession({
+      tenantId: outsider.tenantId, apiKey: outsider.apiKey, email: "alice@example.com", login: "alice@example.com",
+      provider: "password", identityVerified, exp: Date.now() + 3600_000,
+    }, CONSOLE_SESSION_SECRET))),
+  ];
+  for (const cookie of ineligibleCookies) {
+    for (const method of ["GET", "POST"]) {
+      const refused = await ingressFetch(method === "GET" ? opsAuthorizePath : "/oauth/authorize", {
+        method,
+        headers: {
+          Cookie: `cr_console=${cookie}`, Origin: ORIGIN, "Content-Type": "application/x-www-form-urlencoded",
+          // Even a browser that claims internal operator authorization cannot override its cookie.
+          "X-Admin-Key": ADMIN_KEY,
+          "X-OAuth-Session": JSON.stringify({ tenantId: alice.tenantId, provider: "google", opsAuthorized: true }),
+        },
+        ...(method === "POST" ? { body: `${legacyOpsParams}&decision=allow` } : {}),
+      });
+      assert.equal(refused.status, 403, "ineligible accounts must see a clear page before consent or code issuance");
+      assert.equal(refused.headers.get("location"), null);
+      const html = await refused.text();
+      assert.match(html, /Google/);
+      assert.match(html, /GitHub/);
+      assert.match(html, /@camelai\.com/);
+      assert.match(html, /@qaml\.ai/);
+      assert.match(html, /sign in with another account/i);
+      assert.doesNotMatch(html, /name="csrf_token"/);
+      const action = /href="([^"]+)"/.exec(html)?.[1]?.replaceAll("&amp;", "&");
+      assert.ok(action);
+      const actionUrl = new URL(action, ORIGIN);
+      assert.equal(actionUrl.pathname, "/console/sign-in");
+      assert.equal(actionUrl.searchParams.get("next"), opsAuthorizePath);
+      const form = await ingressFetch(actionUrl.pathname + actionUrl.search, { headers: { Cookie: `cr_console=${cookie}` } });
+      assert.equal(form.status, 200, "the account-switch action serves the sign-in form without a console-home redirect");
+      assert.equal(form.headers.get("location"), null);
+    }
+    const hosted = await ingressFetch(`/oauth/authorize?${authQuery}`, { headers: { Cookie: `cr_console=${cookie}` } });
+    assert.equal(hosted.status, 200, "hosted MCP still accepts existing signed-in accounts regardless of ops eligibility");
+  }
 
   const changedRefresh = await ingressFetch("/oauth/token", {
     method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
