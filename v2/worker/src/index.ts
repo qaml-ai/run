@@ -2079,7 +2079,8 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? displayName,
-    kind: "self_serve",
+    // A sign-in must not reclassify an operator-created account as self-serve.
+    ...(!existing ? { kind: "self_serve" as const } : {}),
     signIn: provider,
     email: saved.email,
     login: saved.login,

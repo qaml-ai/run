@@ -169,4 +169,38 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   });
   assert.equal(linkedMeRes.status, 200);
   assert.equal(((await linkedMeRes.json()) as { balanceUsd: number }).balanceUsd, 75);
+
+  // Legacy operator accounts have a registry row but no abuse identity. Their
+  // first OAuth sign-in must retain the registry kind and hydrate its exemption.
+  for (const kind of ["operator_made", "operator"] as const) {
+    const created = await adminPost("/v2/tenants", { name: `Legacy ${kind}`, kind });
+    assert.equal(created.status, 201);
+    const tenant = await created.json() as { tenantId: string };
+    const email = `legacy-${kind}@example.com`;
+    const subject = `legacy-${kind}-subject`;
+    assert.equal((await adminPost("/v2/admin/console/link", { tenantId: tenant.tenantId, email, googleSub: subject })).status, 200);
+    assert.equal((await adminPost("/v2/admin/console/oauth-login", { provider: "google", externalId: subject, email, emailVerified: true })).status, 200);
+    const registry = await worker.fetch("https://console-accounts.test/v2/admin/ops/tenants", { headers: { "X-Admin-Key": ADMIN_KEY } });
+    const registered = await registry.json() as { tenants: Array<{ tenantId: string; kind: string }> };
+    assert.equal(registered.tenants.find(row => row.tenantId === tenant.tenantId)?.kind, kind);
+    const detail = await worker.fetch(`https://console-accounts.test/v2/admin/ops/account?tenant=${tenant.tenantId}`, { headers: { "X-Admin-Key": ADMIN_KEY } });
+    assert.equal(detail.status, 200);
+    const account = await detail.json() as { account: { abuse: { eligible: boolean; exemption: string; verified: boolean } } };
+    assert.equal(account.account.abuse.eligible, false);
+    assert.equal(account.account.abuse.exemption, "operator");
+    assert.equal(account.account.abuse.verified, true);
+  }
+
+  // A legacy self-serve staff account also receives the provider proof on its
+  // first sign-in, rather than losing it while its old abuse state is empty.
+  const staffCreated = await adminPost("/v2/tenants", { name: "Legacy staff", kind: "self_serve" });
+  const staff = await staffCreated.json() as { tenantId: string };
+  assert.equal((await adminPost("/v2/admin/console/link", { tenantId: staff.tenantId, email: "legacy-staff@camelai.com", googleSub: "legacy-staff-subject" })).status, 200);
+  assert.equal((await adminPost("/v2/admin/console/oauth-login", { provider: "google", externalId: "legacy-staff-subject", email: "legacy-staff@camelai.com", emailVerified: true })).status, 200);
+  const staffDetail = await worker.fetch(`https://console-accounts.test/v2/admin/ops/account?tenant=${staff.tenantId}`, { headers: { "X-Admin-Key": ADMIN_KEY } });
+  assert.equal(staffDetail.status, 200);
+  const staffAccount = await staffDetail.json() as { account: { abuse: { eligible: boolean; exemption: string; verified: boolean } } };
+  assert.equal(staffAccount.account.abuse.eligible, false);
+  assert.equal(staffAccount.account.abuse.exemption, "staff");
+  assert.equal(staffAccount.account.abuse.verified, true);
 });

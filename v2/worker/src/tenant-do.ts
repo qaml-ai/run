@@ -824,7 +824,10 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async configureAbuseIdentity(input: AbuseIdentity): Promise<void> {
-    this.abuseControls().configure(input);
+    // Legacy accounts have registry metadata but no abuse state yet. Read that
+    // classification before applying fresh provider proof or changing the registry.
+    const controls = input.existingOnly ? await this.ensureAbuseIdentity() : this.abuseControls();
+    controls.configure(input);
   }
 
   async getAbuseStatus(): Promise<AbuseStatus> { return (await this.ensureAbuseIdentity()).status(); }
@@ -838,6 +841,15 @@ export class TenantDO extends DurableObject<Env> {
   }
   async beginAbuseStorageWrite(key:string,bytes:number):Promise<string> {
     return (await this.ensureAbuseIdentity()).beginStorageWrite(key,bytes);
+  }
+  async beginAbuseStorageDelete(key:string):Promise<string> {
+    return (await this.ensureAbuseIdentity()).beginStorageDelete(key);
+  }
+  async getAbuseStorageReconciliation(key:string):Promise<{revision:number;pending:boolean}> {
+    return this.abuseControls().storageReconciliation(key);
+  }
+  async reconcileAbuseStorage(key:string,revision:number,bytes:number):Promise<boolean> {
+    return this.abuseControls().reconcileStorage(key,revision,bytes);
   }
   async finishAbuseStorageWrite(token:string):Promise<void> {
     this.abuseControls().finishStorageWrite(token);
