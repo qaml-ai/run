@@ -178,13 +178,23 @@ const MAINTENANCE_SUM_MIN_BYTES = 256 * 1024 * 1024;
 const MAINTENANCE_MAX_DELETES_PER_RUN = 5_000;
 const STORAGE_WARN_BYTES = 5 * 1024 * 1024 * 1024;
 const STORAGE_ERROR_BYTES = 8 * 1024 * 1024 * 1024;
+const META_SIZE_BACKFILL_KEY = "camelfs:metaSizeBackfilled";
+const META_SIZE_BACKFILL_BATCH = 500;
 const LAST_MAINTENANCE_KEY = "camelfs:lastMaintenanceAt";
 
 // Parsed trees kept on the DO instance. Trees are content-addressed and immutable, so a cached
 // parse is always correct; the bound keeps a few recent trees (the ref head and the one before it
 // absorb nearly every read/ls/grep) instead of parsing the whole tree JSON per call.
 const TREE_CACHE_MAX_TREES = 4;
-const TREE_CACHE_MAX_ENTRIES = 200_000;
+// Bounded by serialized size, not entry count: a parsed tree costs several times its JSON, and a
+// write builds a second full array, so a few huge trees would peak near the 128 MB isolate limit.
+const TREE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const TREE_CACHE_MAX_TREE_BYTES = 8 * 1024 * 1024;
+const TREE_ENTRY_EST_BYTES = 160;
+interface CachedTree {
+  entries: TreeEntry[];
+  bytes: number;
+}
 
 export interface CamelFsLineageStorageStats {
   lineage: string;
@@ -243,8 +253,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   /** tree hash -> parsed entries (LRU by insertion order; arrays are shared, callers never mutate). */
-  private readonly treeCache = new Map<string, TreeEntry[]>();
-  private treeCacheEntries = 0;
+  private readonly treeCache = new Map<string, CachedTree>();
+  private treeCacheBytes = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -340,6 +350,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!metaColumns.has("created_at")) {
       this.sql.exec(`ALTER TABLE meta_objects ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`);
+    }
+    // Rows from before the size column exist with size 0, which makes SUM(size) (the prune's input)
+    // undercount a big existing lineage. Backfill once per lineage, in bounded batches.
+    if (!this.ctx.storage.kv.get(META_SIZE_BACKFILL_KEY)) {
+      for (;;) {
+        const wrote = this.sql.exec(
+          `UPDATE meta_objects SET size = LENGTH(json_body)
+           WHERE hash IN (SELECT hash FROM meta_objects WHERE size = 0 LIMIT ${META_SIZE_BACKFILL_BATCH})`,
+        ).rowsWritten;
+        if (wrote < META_SIZE_BACKFILL_BATCH) break;
+      }
+      this.ctx.storage.kv.put(META_SIZE_BACKFILL_KEY, 1);
     }
     this.sql.exec(`
       CREATE INDEX IF NOT EXISTS idx_meta_objects_created ON meta_objects (created_at);
@@ -645,23 +667,24 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return c;
   }
 
-  private rememberTree(hash: string, entries: TreeEntry[]): void {
-    if (entries.length > TREE_CACHE_MAX_ENTRIES) return;
+  private rememberTree(hash: string, entries: TreeEntry[], jsonBytes?: number): void {
+    const bytes = jsonBytes ?? entries.length * TREE_ENTRY_EST_BYTES;
     const prev = this.treeCache.get(hash);
     if (prev) {
       this.treeCache.delete(hash);
-      this.treeCacheEntries -= prev.length;
+      this.treeCacheBytes -= prev.bytes;
     }
+    if (bytes > TREE_CACHE_MAX_TREE_BYTES) return; // too big to hold: parse per call
     while (
       this.treeCache.size > 0 &&
-      (this.treeCache.size >= TREE_CACHE_MAX_TREES || this.treeCacheEntries + entries.length > TREE_CACHE_MAX_ENTRIES)
+      (this.treeCache.size >= TREE_CACHE_MAX_TREES || this.treeCacheBytes + bytes > TREE_CACHE_MAX_BYTES)
     ) {
-      const [oldestHash, oldest] = this.treeCache.entries().next().value as [string, TreeEntry[]];
+      const [oldestHash, oldest] = this.treeCache.entries().next().value as [string, CachedTree];
       this.treeCache.delete(oldestHash);
-      this.treeCacheEntries -= oldest.length;
+      this.treeCacheBytes -= oldest.bytes;
     }
-    this.treeCache.set(hash, entries);
-    this.treeCacheEntries += entries.length;
+    this.treeCache.set(hash, { entries, bytes });
+    this.treeCacheBytes += bytes;
   }
 
   /** The tree's entries, parsed once per instance: memory, then SQLite JSON, then R2. Read-only. */
@@ -669,27 +692,29 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!hash) return [];
     const inMemory = this.treeCache.get(hash);
     if (inMemory) {
-      this.rememberTree(hash, inMemory); // refresh LRU position
-      return inMemory;
+      this.rememberTree(hash, inMemory.entries, inMemory.bytes); // refresh LRU position
+      return inMemory.entries;
     }
     const cached = this.sql
       .exec(`SELECT json_body FROM meta_objects WHERE hash = ? AND kind = 'tree'`, hash)
       .toArray() as unknown as Array<{ json_body: string }>;
     if (cached[0]) {
       const entries = JSON.parse(cached[0].json_body) as TreeEntry[];
-      this.rememberTree(hash, entries);
+      this.rememberTree(hash, entries, cached[0].json_body.length);
       return entries;
     }
     const entries = await getTree(this.bucket, hash);
-    this.putMetaRow("tree", hash, JSON.stringify(entries));
-    this.rememberTree(hash, entries);
+    const json = JSON.stringify(entries);
+    this.putMetaRow("tree", hash, json);
+    this.rememberTree(hash, entries, json.length);
     return entries;
   }
 
   private async putTreeFast(entries: TreeEntry[]): Promise<string> {
     const hash = await putTree(this.bucket, entries);
-    this.putMetaRow("tree", hash, JSON.stringify(entries));
-    this.rememberTree(hash, entries);
+    const json = JSON.stringify(entries);
+    this.putMetaRow("tree", hash, json);
+    this.rememberTree(hash, entries, json.length);
     return hash;
   }
 
@@ -992,7 +1017,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       this.sql.exec(`DELETE FROM r2_outbox`);
       this.sql.exec(`DELETE FROM hot_blobs`);
       this.sql.exec(`DELETE FROM meta_objects`);
+      this.sql.exec(`DELETE FROM commit_index`);
     });
+    this.treeCache.clear();
+    this.treeCacheBytes = 0;
     return { deleted: true };
   }
 
@@ -2378,7 +2406,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const now = Date.now();
     let nextAt = Number.POSITIVE_INFINITY;
     for (const vm of running) {
-      if (this.activeExecs.has(vm.vm_id)) continue; // execVm re-arms when it finishes
+      if (this.activeExecs.has(vm.vm_id)) {
+        // execVm re-arms when it finishes, but if this isolate dies mid-exec nothing will: arm at the
+        // durable busy_until so the VM is reaped after its command's deadline.
+        if (vm.busy_until > now) nextAt = Math.min(nextAt, vm.busy_until);
+        continue;
+      }
       if (vm.busy_until > now) {
         // Busy per the durable marker only (this isolate did not dispatch it): look again when the
         // command's deadline has passed.
