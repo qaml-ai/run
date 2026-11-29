@@ -846,7 +846,9 @@ export class AgentDO extends DurableObject<Env> {
       this.ctx.waitUntil(
         getTenantStub(this.env, tenantId)
           .releaseSlot(hints.runId)
-          .catch(() => {}),
+          .catch((err: unknown) => {
+            console.warn("concurrency slot release failed", hints.runId, err instanceof Error ? err.message : String(err));
+          }),
       );
     }
   }
@@ -1258,7 +1260,9 @@ export class AgentDO extends DurableObject<Env> {
       this.finalizeFollowers(finalRecord, batchedFollowerIds);
     } catch (err) {
       if (slotAcquired) {
-        await tenantStub.releaseSlot(runId).catch(() => {});
+        await tenantStub.releaseSlot(runId).catch((releaseErr: unknown) => {
+          console.warn("concurrency slot release failed", runId, releaseErr instanceof Error ? releaseErr.message : String(releaseErr));
+        });
       }
       const apiErr = extractApiError(err);
       const code = apiErr ? apiErr.code : "run_failed";

@@ -174,6 +174,8 @@ export interface CamelFsExecutionEnvOptions {
   getVmSession?: (branch: string) => { vmId: string; leaseExpiresAt: number } | null;
   saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number) => void;
   clearVmSession?: (branch: string, vmId: string) => void;
+  /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
+  onVmExecStart?: (timeoutS: number) => void;
   onVmBillableMs?: (billableMs: number) => void;
 }
 
@@ -1162,6 +1164,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           },
         };
 
+        opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
         let execRes: CamelFsVmExecResult;
         try {
           execRes = await cfs.execVm(session.vmId, lineage, execRequest);

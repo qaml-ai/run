@@ -102,6 +102,10 @@ import {
   type BlockedImagesStore,
 } from "./models.ts";
 
+// Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
+const SLOT_LEASE_TTL_MS = 600_000;
+const SLOT_RENEW_INTERVAL_MS = 120_000;
+
 const BG = BACKGROUND_CONTEXT;
 
 export interface PiPendingInputMetadata {
@@ -186,6 +190,8 @@ interface ActiveRunTracker {
   lastRepoCommit: string | null;
   accumulatedText: string;
   slotAcquired: boolean;
+  /** When the TenantDO concurrency lease lapses unless renewed (0 = unknown, renew at the next chance). */
+  slotExpiresAt: number;
   settling: boolean;
   settled: boolean;
   pausedForInput: boolean;
@@ -584,6 +590,7 @@ export class PiAgentEngine {
       lastRepoCommit: null,
       accumulatedText: progress ? existingRec.text : "",
       slotAcquired: isRunning,
+      slotExpiresAt: 0,
       settling: false,
       settled: false,
       pausedForInput: !isRunning,
@@ -672,6 +679,7 @@ export class PiAgentEngine {
         sql.exec("DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2", branch, vmId);
       },
       onVmBillableMs: (billableMs) => this.recordVmBillableMs(billableMs),
+      onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
     });
   }
 
@@ -682,9 +690,43 @@ export class PiAgentEngine {
     this.persistTrackerProgress(tracker);
   }
 
+  /**
+   * Keeps the run's TenantDO concurrency lease alive while it works. Called on every model
+   * response and around every bash command. A renewal happens once SLOT_RENEW_INTERVAL_MS of the
+   * lease is used up, or whenever the lease would lapse before `needUntil` (a long command's own
+   * deadline), so at most one TenantDO call per interval and never on the critical path: a failure
+   * is logged and the next opportunity retries.
+   */
+  private renewConcurrencySlotIfDue(tracker: ActiveRunTracker, needUntil = 0, now = Date.now()): void {
+    if (!tracker.slotAcquired) return;
+    const remaining = tracker.slotExpiresAt - now;
+    const ttl = Math.max(SLOT_LEASE_TTL_MS, needUntil - now);
+    if (remaining > SLOT_LEASE_TTL_MS - SLOT_RENEW_INTERVAL_MS && (needUntil === 0 || needUntil <= tracker.slotExpiresAt)) {
+      return;
+    }
+    tracker.slotExpiresAt = now + ttl;
+    const cfg = this.host.getConfig();
+    this.host.ctx.waitUntil(
+      getTenantStub(this.host.env, cfg.tenantId)
+        .renewSlot(tracker.runId, cfg.id, ttl)
+        .catch((err: unknown) => {
+          tracker.slotExpiresAt = 0; // retry at the next opportunity
+          console.warn("concurrency slot renew failed", tracker.runId, err instanceof Error ? err.message : String(err));
+        }),
+    );
+  }
+
+  /** A bash command is about to run for up to timeoutS: the lease must outlive it. */
+  private renewConcurrencySlotForCommand(timeoutS: number): void {
+    const tracker = this.getOrRehydrateActiveTracker();
+    if (!tracker) return;
+    this.renewConcurrencySlotIfDue(tracker, Date.now() + timeoutS * 1000 + SLOT_RENEW_INTERVAL_MS);
+  }
+
   private recordVmBillableMs(billableMs: number): void {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker || !billableMs) return;
+    this.renewConcurrencySlotIfDue(tracker);
     const cfg = this.host.getConfig();
     tracker.usage.vmMs += billableMs;
     const addedCost = calculatePiCostUsd(cfg.model, 0, 0, billableMs, 0);
@@ -1290,6 +1332,7 @@ export class PiAgentEngine {
       return;
     }
     const cfg = this.host.getConfig();
+    this.renewConcurrencySlotIfDue(tracker);
     tracker.usage.inputTokens += ev.inputTokens;
     tracker.usage.outputTokens += ev.outputTokens;
     tracker.usage.cacheReadTokens = (tracker.usage.cacheReadTokens ?? 0) + ev.cacheReadTokens;
@@ -1358,7 +1401,9 @@ export class PiAgentEngine {
         const cfg = this.host.getConfig();
         await getTenantStub(this.host.env, cfg.tenantId)
           .releaseSlot(runId)
-          .catch(() => {});
+          .catch((err: unknown) => {
+            console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
+          });
       }
     }
 
@@ -2052,7 +2097,9 @@ export class PiAgentEngine {
         await this.flushSettlement(`run:${tracker.runId}`);
         if (tracker.slotAcquired) {
           tracker.slotAcquired = false;
-          await tenantStub.releaseSlot(tracker.runId).catch(() => {});
+          await tenantStub.releaseSlot(tracker.runId).catch((err: unknown) => {
+          console.warn("concurrency slot release failed", tracker.runId, err instanceof Error ? err.message : String(err));
+        });
         }
         if (this.activeTracker === tracker) {
           this.activeTracker = null;
@@ -2285,7 +2332,9 @@ export class PiAgentEngine {
     const failImmediately = (code: string, message: string): RunRecord => {
       if (slotAcquired) {
         slotAcquired = false;
-        void tenantStub.releaseSlot(runId).catch(() => {});
+        void tenantStub.releaseSlot(runId).catch((err: unknown) => {
+          console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
+        });
       }
       let didFinish = false;
       this.host.ctx.storage.transactionSync(() => {
@@ -2413,6 +2462,7 @@ export class PiAgentEngine {
         lastRepoCommit: null,
         accumulatedText: "",
         slotAcquired,
+        slotExpiresAt: slotAcquired ? Date.now() + SLOT_LEASE_TTL_MS : 0,
         settling: false,
         settled: false,
         pausedForInput: false,
@@ -2473,7 +2523,9 @@ export class PiAgentEngine {
         }
         if (this.activeTracker.slotAcquired) {
           this.activeTracker.slotAcquired = false;
-          await tenantStub.releaseSlot(runId).catch(() => {});
+          await tenantStub.releaseSlot(runId).catch((err: unknown) => {
+            console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
+          });
         }
         this.activeTracker = null;
       }
@@ -2689,8 +2741,9 @@ export class PiAgentEngine {
     }
 
     if (!tracker.slotAcquired) {
-      await tenantStub.acquireSlot(inputRow.run_id, cfg.id);
+      await tenantStub.acquireSlot(inputRow.run_id, cfg.id, SLOT_LEASE_TTL_MS);
       tracker.slotAcquired = true;
+      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
     }
 
     this.host.setActiveRunId(inputRow.run_id);

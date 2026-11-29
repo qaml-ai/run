@@ -1451,6 +1451,28 @@ export class TenantDO extends DurableObject<Env> {
     return this.acquireSlotSync(this.readProfileOrNull(), runId, agentId, ttlMs);
   }
 
+  /**
+   * Extends an admitted run's concurrency lease. The 600 s TTL used to be the whole budget: a run
+   * past 10 minutes stopped counting towards concurrency_limit and the /ops busy count exactly when
+   * it was expensive. Renewal never re-checks the limit (the run was admitted; refusing now would
+   * not stop it) and re-inserts a lease the pruner already dropped.
+   */
+  async renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> {
+    this.ensureSql();
+    const now = Date.now();
+    const expiresAt = now + ttlMs;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
+      runId,
+      agentId,
+      now,
+      expiresAt,
+    );
+    return { expiresAt };
+  }
+
   async releaseSlot(runId: string): Promise<void> {
     this.ensureSql();
     this.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
