@@ -53,7 +53,7 @@ test("real HTTP routes enforce durable abuse admission and retain suspended acco
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(20_000),
   });
-  const expectStatus = async (response: Response, status: number) => {
+  const expectStatus = async (response: Awaited<ReturnType<typeof worker.fetch>>, status: number) => {
     assert.equal(response.status, status, await response.clone().text());
     return response;
   };

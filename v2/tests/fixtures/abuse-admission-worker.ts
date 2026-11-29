@@ -15,11 +15,9 @@ export class TenantDO extends RuntimeTenantDO {
   }
 }
 
-type FixtureEnv = Omit<Env, "TENANT_DO"> & { TENANT_DO: DurableObjectNamespace<TenantDO> };
-
 export default {
   ...app,
-  async fetch(request: Request, env: FixtureEnv, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const match = /^\/_fixture\/tenant\/([^/]+)\/(status|purchase|overrun)$/.exec(new URL(request.url).pathname);
     if (!match) return app.fetch(request, env, ctx);
     if (request.headers.get("X-Admin-Key") !== env.ADMIN_SECRET) return new Response(null, { status: 401 });
@@ -31,7 +29,10 @@ export default {
         await tenant.addCredits({ amountUsd: 10, refId: "stripe:fixture-paid", kind: "topup" });
         return Response.json(await tenant.getAbuseStatus());
       }
-      if (match[2] === "overrun" && request.method === "POST") return Response.json(await tenant.simulateVmOverrun());
+      if (match[2] === "overrun" && request.method === "POST") {
+        const fixture = tenant as typeof tenant & Pick<TenantDO, "simulateVmOverrun">;
+        return Response.json(await fixture.simulateVmOverrun());
+      }
       return new Response(null, { status: 405 });
     } catch (error) {
       return toApiErrorResponse(error);
