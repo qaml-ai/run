@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { CamelFsClient } from "./camelfs.ts";
+import { deliverWebhookMessage } from "./webhooks.ts";
+import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus } from "./abuse-controls.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
@@ -269,7 +271,7 @@ function roundUsd(value: number): number {
   return Number(value.toFixed(8));
 }
 
-export function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
+export function getTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string): RpcStub<TenantDO> {
   if (!tenantId) {
     throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
   }
@@ -281,6 +283,7 @@ const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
+  private abuseState?: TenantAbuseControls;
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
@@ -756,6 +759,115 @@ export class TenantDO extends DurableObject<Env> {
   async getProfile(): Promise<TenantProfile | null> {
     return this.readProfileOrNull();
   }
+
+  private abuseControls(): TenantAbuseControls {
+    this.ensureSql();
+    return this.abuseState ??= new TenantAbuseControls(this.ctx.storage, this.env, () => this.requireProfile());
+  }
+
+  private async ensureAbuseIdentity():Promise<TenantAbuseControls> {
+    const controls=this.abuseControls();
+    if(!controls.hasIdentity()) {
+      const identity=await getTenantStub(this.env,"__console_accounts__").getAbuseRegistration(this.requireProfile().id);
+      controls.configure(identity ?? {kind:"operator_made",email:null,verified:false,provider:null});
+    }
+    return controls;
+  }
+
+  async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null> {
+    this.ensureConsoleAccountTables();
+    const row=this.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];
+    if(!row) return null;
+    return {kind:row.kind==="self_serve"?"self_serve":"operator_made",email:row.email,verified:false,provider:row.sign_in==="github"?"github":row.sign_in==="google"?"google":row.sign_in==="email"?"password":null};
+  }
+
+  async configureAbuseIdentity(input: AbuseIdentity): Promise<void> {
+    this.abuseControls().configure(input);
+  }
+
+  async getAbuseStatus(): Promise<AbuseStatus> { return (await this.ensureAbuseIdentity()).status(); }
+  async assertAbuseAdmission(): Promise<void> { (await this.ensureAbuseIdentity()).assertAdmission(); }
+  async admitAbuseRun(id: string): Promise<void> { (await this.ensureAbuseIdentity()).admitRun(id); }
+  async admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> {
+    (await this.ensureAbuseIdentity()).admitStorage(objects);
+  }
+  async preserveAbuseStorage(objects:Array<{key:string;bytes:number}>):Promise<void> {
+    this.abuseControls().preserveStorage(objects);
+  }
+  async beginAbuseStorageWrite(key:string,bytes:number):Promise<string> {
+    return (await this.ensureAbuseIdentity()).beginStorageWrite(key,bytes);
+  }
+  async finishAbuseStorageWrite(token:string):Promise<void> {
+    this.abuseControls().finishStorageWrite(token);
+  }
+  async cancelAbuseStorageWrite(token:string):Promise<void> {
+    this.abuseControls().cancelStorageWrite(token);
+  }
+  async failAbuseStorageWrite(token:string):Promise<void> {
+    this.abuseControls().failStorageWrite(token);
+  }
+  async recordAbuseStorageSize(key:string,bytes:number):Promise<void> {
+    this.abuseControls().recordStorageSize(key,bytes);
+  }
+  async admitAbuseVm(id: string, lineage: string): Promise<void> {
+    (await this.ensureAbuseIdentity()).admitVm(id,lineage);
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > Date.now()+60_000) await this.ctx.storage.setAlarm(Date.now()+60_000);
+  }
+  async finishAbuseVm(id: string): Promise<void> { this.abuseControls().finishVm(id); }
+  async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).sampleVm(id,egressBytes);
+  }
+  async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).unsuspend(reason,operator);
+  }
+  async raiseAbuseQuota(input:Partial<AbuseQuotas>,operator?:string):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).raiseQuota(input,operator);
+  }
+
+  override async alarm(): Promise<void> {
+    const controls=await this.ensureAbuseIdentity();
+    for(const vm of controls.vms()) {
+      try {
+        const namespace=this.env.CAMELFS_LINEAGE_DO;
+        if(!namespace) continue;
+        const lineage=namespace.get(namespace.idFromName(vm.lineage));
+        let status=controls.status();
+        // A broken stats endpoint must not prevent an already required stop.
+        if(!status.suspended && !(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
+          const sample=await lineage.getVmAbuseStats(vm.id);
+          if(sample.stopped) { controls.finishVm(vm.id); continue; }
+          status=controls.sampleVm(vm.id,sample.egressBytes);
+        } else {
+          status=controls.sampleVm(vm.id);
+        }
+        if(status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
+          await lineage.stopVmForAbuse(vm.id);
+          controls.finishVm(vm.id);
+        }
+      } catch {
+        // Keep the durable VM row and retry; an unavailable container must not escape enforcement.
+        console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:this.requireProfile().id,vmId:vm.id}));
+      }
+    }
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS abuse_alert_deliveries(id TEXT PRIMARY KEY)");
+    if(this.env.OPS_ABUSE_ALERT_TENANT_ID) {
+      const pending=this.ctx.storage.sql.exec<{id:string;at:number;reason:string}>("SELECT id,at,reason FROM abuse_events WHERE kind='suspended' AND id NOT IN (SELECT id FROM abuse_alert_deliveries)").toArray();
+      for(const event of pending) {
+        try {
+          const message={kind:"webhook" as const,tenantId:this.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:this.requireProfile().id,reason:event.reason}};
+          if(this.env.EVENTS_QUEUE) await this.env.EVENTS_QUEUE.send(message);
+          else await deliverWebhookMessage(this.env,message,true);
+          this.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
+        } catch {
+          console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId:this.requireProfile().id}));
+        }
+      }
+    }
+    const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind='suspended' AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
+    if(controls.vms().length || pendingAlerts) await this.ctx.storage.setAlarm(Date.now()+60_000);
+  }
+
 
   private verifyApiKeySync(
     profile: TenantProfile,
@@ -1644,6 +1756,7 @@ export class TenantDO extends DurableObject<Env> {
     agentId: string,
     ttlMs = 600_000,
   ): Promise<{ acquired: true; balanceUsd: number; active: number; limit: number }> {
+    (await this.ensureAbuseIdentity()).assertAdmission();
     return this.acquireSlotSync(this.readProfileOrNull(), runId, agentId, ttlMs);
   }
 

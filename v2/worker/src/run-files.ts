@@ -1,3 +1,4 @@
+import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
@@ -50,7 +51,7 @@ async function resizeOversizedAttachmentImage(
   lineage: string,
   file: RunFile,
   size: number,
-  media: { env: Pick<Env, "MEDIA_BUCKET" | "IMAGES">; tenantId: string },
+  media: { env: Pick<Env, "MEDIA_BUCKET" | "IMAGES" | "TENANT_DO">; tenantId: string },
 ): Promise<ToolImageRef> {
   if (!media.env.IMAGES || !media.env.MEDIA_BUCKET) {
     throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
@@ -90,7 +91,7 @@ async function resizeOversizedAttachmentImage(
     width: header.width,
     height: header.height,
   };
-  await media.env.MEDIA_BUCKET.put(toolImageKey(media.tenantId, ref), new Uint8Array(bytes), {
+  await abuseMeteredBucket(media.env, media.tenantId, media.env.MEDIA_BUCKET).put(toolImageKey(media.tenantId, ref), new Uint8Array(bytes), {
     httpMetadata: { contentType: ref.contentType },
   });
   return ref;
@@ -99,7 +100,7 @@ async function resizeOversizedAttachmentImage(
 export async function verifyRunFiles(
   cfs: CamelFsClient,
   refs: Array<{ lineage: string; file: RunFile }>,
-  media?: { env: Pick<Env, "MEDIA_BUCKET" | "IMAGES">; tenantId: string },
+  media?: { env: Pick<Env, "MEDIA_BUCKET" | "IMAGES" | "TENANT_DO">; tenantId: string },
 ): Promise<StoredRunFile[]> {
   if (refs.length > FILE_LIMITS.attachments) {
     throw new ApiError(413, "attachment_count", `A turn accepts up to ${FILE_LIMITS.attachments} attachments`);

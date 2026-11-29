@@ -68,13 +68,14 @@ func (d *daemonServer) handler(token string) http.Handler {
 	mux.HandleFunc("POST /grep_files", d.handleGrepFiles)
 	mux.HandleFunc("GET /stats", d.handleStats)
 	mux.HandleFunc("POST /unmount", d.handleUnmount)
+	mux.HandleFunc("POST /pause", d.handlePause)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Camelfs-Daemon-Token")), []byte(token)) != 1 {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "daemon authentication required")
 			return
 		}
 		w.Header().Set("X-Camelfs-Daemon-Protocol", "2")
-		mux.ServeHTTP(w, r)
+		mux.ServeHTTP(&countingResponseWriter{ResponseWriter: w, count: &d.controlResponseBytes}, r)
 	})
 }
 

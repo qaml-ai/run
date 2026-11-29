@@ -1,3 +1,4 @@
+import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { SVG_RENDER_LIMITS as LIMITS } from "../../svg-renderer/limits.ts";
 import { computeRawHmacHex, constantTimeEqual, randomId } from "./crypto.ts";
@@ -259,7 +260,7 @@ export async function handleMediaUploadRequest(
 
   const normalized = await normalizeSvgRasterInput(env, rawBytes);
   const id = randomId("img", 8);
-  await env.MEDIA_BUCKET.put(`images/${id}`, new Uint8Array(normalized.bytes), {
+  await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`images/${id}`, new Uint8Array(normalized.bytes), {
     httpMetadata: { contentType: normalized.contentType },
     customMetadata: {
       tenantId,
@@ -297,7 +298,7 @@ export async function handleMediaDeleteRequest(
   if (!existing || existing.customMetadata?.tenantId !== tenantId) {
     throw new ApiError(404, "media_not_found", `Media '${id}' not found`);
   }
-  await env.MEDIA_BUCKET.delete(`images/${id}`);
+  await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).delete(`images/${id}`);
   return jsonResponse({ ok: true, id, deleted: true });
 }
 

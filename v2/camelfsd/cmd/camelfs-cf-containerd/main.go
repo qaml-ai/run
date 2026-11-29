@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,7 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 }
 
 type persistentShell struct {
+	paused  atomic.Bool
 	mu      sync.Mutex
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
@@ -68,6 +70,9 @@ func newPersistentShell(baseDir string, initEnv map[string]string) *persistentSh
 }
 
 func (p *persistentShell) ensureStartedLocked() error {
+	if p.paused.Load() {
+		return fmt.Errorf("VM is paused by an operator control")
+	}
 	if p.cmd != nil && p.cmd.Process != nil {
 		return nil
 	}
@@ -276,10 +281,11 @@ type vmSession struct {
 }
 
 type daemonServer struct {
-	rootDir  string
-	mu       sync.RWMutex
-	sessions map[string]*vmSession
-	httpCli  *http.Client
+	controlResponseBytes atomic.Uint64
+	rootDir              string
+	mu                   sync.RWMutex
+	sessions             map[string]*vmSession
+	httpCli              *http.Client
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
@@ -668,7 +674,15 @@ func (d *daemonServer) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "vm session not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, sess.fuse.Server.Stats())
+	// A failure omits the measurement; missing telemetry must never trigger suspension.
+	response := struct {
+		cfcontainer.Stats
+		EgressBytes *uint64 `json:"egressBytes,omitempty"`
+	}{Stats: sess.fuse.Server.Stats()}
+	if n, err := d.egressBytes(); err == nil {
+		response.EgressBytes = &n
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {

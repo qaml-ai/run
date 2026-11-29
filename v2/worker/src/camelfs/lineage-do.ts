@@ -1,4 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
+import { getTenantStub } from "../tenant-do.ts";
+import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { randomId } from "../crypto.ts";
 import { deriveCamelfsBlobCapability } from "./blob-capability.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
@@ -266,7 +268,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!this.env.CAMELFS_BUCKET) {
       throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET R2 binding is not configured");
     }
-    return this.env.CAMELFS_BUCKET;
+    const meta = this.sql.exec<{tenant_id:string}>("SELECT tenant_id FROM lineage_meta WHERE id=1").toArray()[0];
+    return meta ? abuseMeteredBucket(this.env,meta.tenant_id,this.env.CAMELFS_BUCKET) : this.env.CAMELFS_BUCKET;
   }
 
   private initSchema(): void {
@@ -759,6 +762,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return hash;
   }
 
+  private async admitObjects(objects: Array<{hash:string;data:Uint8Array}>, preserve=false):Promise<void> {
+    const meta=this.requireLineage();
+    const entries=objects.map(item=>({key:`objects/${item.hash.slice(0,2)}/${item.hash}`,bytes:item.data.byteLength}));
+    if(preserve) await getTenantStub(this.env,meta.tenant_id).preserveAbuseStorage(entries);
+    else await getTenantStub(this.env,meta.tenant_id).admitAbuseStorage(entries);
+  }
+
   private getLineageMeta(): LineageRow | null {
     const rows = this.sql
       .exec(`SELECT lineage, tenant_id, default_ref, created_at FROM lineage_meta WHERE id = 1`)
@@ -923,6 +933,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       commitHash = await hashObject("commit", initCommitBytes);
     }
 
+    if(initTreeBytes && initCommitBytes) await getTenantStub(this.env,tenantId).admitAbuseStorage([
+      {key:`objects/${treeHash.slice(0,2)}/${treeHash}`,bytes:initTreeBytes.byteLength},
+      {key:`objects/${commitHash.slice(0,2)}/${commitHash}`,bytes:initCommitBytes.byteLength},
+    ]);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(
         `INSERT INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at)
@@ -1042,6 +1056,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await destroyContainerInstance(this.env, vm.vm_id).catch((err) => {
         console.error("camelfs: destroy container on lineage delete", vm.vm_id, err);
       });
+      await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vm.vm_id);
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);
@@ -1350,6 +1365,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommitHash = await hashObject("commit", newCommitBytes);
 
+    await this.admitObjects([
+      ...preparedPuts.map((item,index)=>({hash:blobHashes[index]!,data:item.data})),
+      {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
+    ]);
     const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
 
     if (durability === "serial_r2") {
@@ -1656,6 +1675,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommit = await hashObject("commit", newCommitBytes);
+    await this.admitObjects([{hash:newCommit,data:newCommitBytes}]);
 
     this.ctx.storage.transactionSync(() => {
       this.putMetaRow("commit", newCommit, JSON.stringify(newCommitObj));
@@ -1690,6 +1710,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const leaseS = req.leaseS && req.leaseS > 0 ? req.leaseS : 600;
     const now = Date.now();
 
+    await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
     const existing = this.getRunningVmByRef(refName);
     if (existing) {
       if (existing.holder === holder) {
@@ -1698,6 +1719,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // before handing the same vmId back; a lost VM is marked and replaced by a fresh boot.
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
+          await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
             `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?, idle_timeout_s = ?
@@ -1741,10 +1763,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
     const tree = await this.getTreeFast(lease.tree);
     const vmId = encodeVmId(meta.lineage);
+    await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
 
     const selfBase = (this.env.CAMELFS_SELF_URL || "").replace(/\/+$/, "");
     if (!selfBase) {
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
+      await getTenantStub(this.env,meta.tenant_id).finishAbuseVm(vmId);
       throw new ApiError(
         503,
         "camelfs_not_configured",
@@ -1768,12 +1792,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         blobBaseUrl,
         internalToken,
       });
+      // Admission may have been revoked by the tenant alarm during a slow cold boot.
+      await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
     } catch (err) {
       // The container may already be running (mount or probe failed after start): stop it, or it is
       // billed until the platform evicts it. The random vmId suffix means nothing addresses it again.
-      await destroyContainerInstance(this.env, vmId).catch((destroyErr) => {
-        console.error("camelfs: destroy container after failed mount", vmId, destroyErr);
-      });
+      try {
+        await destroyContainerInstance(this.env, vmId);
+        await getTenantStub(this.env,meta.tenant_id).finishAbuseVm(vmId);
+      } catch {
+        console.error("camelfs: failed mount destruction pending",{vmId});
+      }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
       throw err;
     }
@@ -1843,6 +1872,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const now = Date.now();
     this.sql.exec(`UPDATE vms SET state = 'lost', last_active_at = ? WHERE vm_id = ? AND state = 'running'`, now, vmId);
     console.warn("camelfs: vm lost", { vmId, ref: vm.ref, holder: vm.holder, reason });
+    await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId);
     await this.leaseRef({ ref: vm.ref, holder: vm.holder, release: true, expectedEpoch: vm.lease_epoch }).catch(
       () => {},
     );
@@ -1887,6 +1917,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       return JSON.parse(existingReceipt[0].response_json) as CamelFsVmExecResult;
     }
 
+    const status=await getTenantStub(this.env,this.requireLineage().tenant_id).getAbuseStatus();
+    if(status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}`);
+    if(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay) throw new ApiError(429,"new_tenant_vm_quota","New-account daily VM quota reached. Purchase credits or contact support.");
     const inProgressStop = this.stopping.get(vmId);
     if (inProgressStop) await inProgressStop.catch(() => {});
 
@@ -2048,7 +2081,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * arrive (small ones through the SQLite write-through + outbox, large ones straight to R2), so
    * only one chunk of file data is ever in memory and the subrequest count stays bounded.
    */
-  private async collectWorkspaceDelta(vmId: string): Promise<StagedWorkspaceDelta> {
+  private async collectWorkspaceDelta(vmId: string, preserve=false): Promise<StagedWorkspaceDelta> {
     const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
     const seen = new Set<string>();
     let directR2Puts = 0;
@@ -2064,7 +2097,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       staged.chunks++;
       if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
       else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
-      directR2Puts += await this.stageDeltaChunk(chunk, staged.updates, seen, directR2Puts);
+      directR2Puts += await this.stageDeltaChunk(chunk, staged.updates, seen, directR2Puts, preserve);
       if (!chunk.hasMore || !chunk.nextAfterPath) break;
       if (chunk.nextAfterPath <= afterPath) {
         throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
@@ -2080,6 +2113,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     updates: TreeUpdate[],
     seen: Set<string>,
     directR2PutsSoFar: number,
+    preserve=false,
   ): Promise<number> {
     for (const delPath of chunk.deletes ?? []) {
       const norm = normalizeRelPath(delPath, false);
@@ -2126,6 +2160,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         `workspace delta has more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
       );
     }
+    await this.admitObjects([...large,...hot],preserve);
     if (large.length > 0) {
       await putObjectsParallel(this.bucket, large, 6);
     }
@@ -2205,6 +2240,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     author: string,
     message: string,
     staged: StagedWorkspaceDelta,
+    preserve=false,
   ): Promise<CamelFsVmExecResult["commit"]> {
     for (let attempt = 0; ; attempt++) {
       const vm = this.getVmRow(vmId);
@@ -2217,6 +2253,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (!built) {
         return { changed: false, commit: base, tree: baseObj.tree, filesChanged: [] };
       }
+      await this.admitObjects([{hash:built.tree,data:built.treeBytes},{hash:built.commit,data:built.commitBytes}],preserve);
       const now = Date.now();
       try {
         this.ctx.storage.transactionSync(() => {
@@ -2293,6 +2330,21 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return { vmId, state: "running", leaseExpiresAt: Math.max(lease.expiresAt, vm.lease_expires_at) };
   }
 
+  async getVmAbuseStats(vmId:string):Promise<{stopped:boolean;egressBytes?:number}> {
+    const vm=this.getVmRow(vmId);
+    // Admission precedes /mount. A missing row can be a cold boot still in flight.
+    if(!vm) return {stopped:false};
+    if(vm.state!=="running") return {stopped:true};
+    const stats=await callContainerDaemon<{egressBytes?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+    return {stopped:false,egressBytes:stats.egressBytes};
+  }
+
+  async stopVmForAbuse(vmId:string):Promise<void> {
+    // A cold boot may not have published its row. The admission is still durable in TenantDO.
+    if(!this.getVmRow(vmId)) { await destroyContainerInstance(this.env,vmId); return; }
+    await this.stopVmInternal(vmId,true,{force:true,abuse:true});
+  }
+
   async stopVm(vmId: string): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     this.requireLineage();
     return this.stopVmInternal(vmId, true);
@@ -2307,7 +2359,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private async stopVmInternal(
     vmId: string,
     commitWorkspace: boolean,
-    opts?: { force?: boolean },
+    opts?: { force?: boolean; abuse?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
@@ -2322,7 +2374,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await inProgress.catch(() => {});
       return this.stopVmInternal(vmId, commitWorkspace, opts);
     }
-    const run = this.stopVmLocked(vm, commitWorkspace);
+    const run = this.stopVmLocked(vm, commitWorkspace, opts?.abuse ?? false);
     this.stopping.set(vmId, run);
     try {
       return await run;
@@ -2334,26 +2386,29 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private async stopVmLocked(
     vm: VmRow,
     commitWorkspace: boolean,
+    abuse=false,
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vmId = vm.vm_id;
     let headCommit = vm.head_commit;
     let lost = false;
+    if(abuse) await callContainerDaemon(this.env,vmId,"/pause","POST",{vmId});
     if (commitWorkspace) {
       try {
-        const staged = await this.collectWorkspaceDelta(vmId);
+        const staged = await this.collectWorkspaceDelta(vmId,abuse);
         if (staged.updates.length > 0) {
           const cr = await this.commitStagedDelta(
             vmId,
             `agent:${vm.holder}`,
             "vm stop: final workspace sync",
             staged,
+            abuse,
           );
           if (cr.changed) headCommit = cr.commit;
         }
       } catch (err) {
         if (isVmLostError(err)) {
           lost = true; // the container is gone; so is anything uncommitted
-        } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES) {
+        } else if (abuse || (vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES) {
           const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
           this.sql.exec(
             `UPDATE vms SET sync_failures = sync_failures + 1, last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?)
@@ -2381,12 +2436,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
-    if (!lost) {
-      await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
+    if(abuse) {
+      // Do not retire the durable VM registration until execution has actually stopped.
+      // A failed destroy propagates to TenantDO's alarm and is retried.
+      if(this.env.CAMELFS_CONTAINER_URL) await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId});
+      else await destroyContainerInstance(this.env,vmId);
+    } else {
+      if (!lost) await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
+      await destroyContainerInstance(this.env, vmId).catch((err) => {
+        console.error("camelfs: destroy container on stop", vmId, err);
+      });
     }
-    await destroyContainerInstance(this.env, vmId).catch((err) => {
-      console.error("camelfs: destroy container on stop", vmId, err);
-    });
     await this.leaseRef({
       ref: vm.ref,
       holder: vm.holder,
@@ -2406,6 +2466,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       unbilledMs,
       vmId,
     );
+    await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId);
     return { vmId, state: finalState, commit: headCommit, unbilledMs };
   }
 

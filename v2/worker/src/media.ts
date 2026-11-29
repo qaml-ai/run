@@ -1,3 +1,4 @@
+import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, ResponseTooLargeError, withDeadline } from "./lib/egress.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
@@ -288,7 +289,7 @@ export async function handleTranscriptionRequest(
   }
 
   if (env.MEDIA_BUCKET) {
-    await env.MEDIA_BUCKET.put(`${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, {
+    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, {
       httpMetadata: { contentType },
       customMetadata: { tenantId, model, createdAt: String(Date.now()) },
     });
@@ -467,7 +468,7 @@ export async function handleSpeechRequest(
   }
 
   if (env.MEDIA_BUCKET) {
-    await env.MEDIA_BUCKET.put(`speech/${mediaId}`, audioBytes, {
+    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`speech/${mediaId}`, audioBytes, {
       httpMetadata: { contentType },
       customMetadata: { tenantId, voice, model },
     });
@@ -628,7 +629,7 @@ export async function handleImageGenerateRequest(
   const contentType = header.mimeType;
 
   if (env.MEDIA_BUCKET) {
-    await env.MEDIA_BUCKET.put(`images/${imageId}`, imageBytes, {
+    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`images/${imageId}`, imageBytes, {
       httpMetadata: { contentType },
       customMetadata: {
         tenantId,
