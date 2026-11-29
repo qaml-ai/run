@@ -180,6 +180,12 @@ const STORAGE_WARN_BYTES = 5 * 1024 * 1024 * 1024;
 const STORAGE_ERROR_BYTES = 8 * 1024 * 1024 * 1024;
 const LAST_MAINTENANCE_KEY = "camelfs:lastMaintenanceAt";
 
+// Parsed trees kept on the DO instance. Trees are content-addressed and immutable, so a cached
+// parse is always correct; the bound keeps a few recent trees (the ref head and the one before it
+// absorb nearly every read/ls/grep) instead of parsing the whole tree JSON per call.
+const TREE_CACHE_MAX_TREES = 4;
+const TREE_CACHE_MAX_ENTRIES = 200_000;
+
 export interface CamelFsLineageStorageStats {
   lineage: string;
   databaseSizeBytes: number;
@@ -236,6 +242,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly activeExecs = new Map<string, number>();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
+  /** tree hash -> parsed entries (LRU by insertion order; arrays are shared, callers never mutate). */
+  private readonly treeCache = new Map<string, TreeEntry[]>();
+  private treeCacheEntries = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -636,22 +645,51 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return c;
   }
 
+  private rememberTree(hash: string, entries: TreeEntry[]): void {
+    if (entries.length > TREE_CACHE_MAX_ENTRIES) return;
+    const prev = this.treeCache.get(hash);
+    if (prev) {
+      this.treeCache.delete(hash);
+      this.treeCacheEntries -= prev.length;
+    }
+    while (
+      this.treeCache.size > 0 &&
+      (this.treeCache.size >= TREE_CACHE_MAX_TREES || this.treeCacheEntries + entries.length > TREE_CACHE_MAX_ENTRIES)
+    ) {
+      const [oldestHash, oldest] = this.treeCache.entries().next().value as [string, TreeEntry[]];
+      this.treeCache.delete(oldestHash);
+      this.treeCacheEntries -= oldest.length;
+    }
+    this.treeCache.set(hash, entries);
+    this.treeCacheEntries += entries.length;
+  }
+
+  /** The tree's entries, parsed once per instance: memory, then SQLite JSON, then R2. Read-only. */
   private async getTreeFast(hash: string): Promise<TreeEntry[]> {
     if (!hash) return [];
+    const inMemory = this.treeCache.get(hash);
+    if (inMemory) {
+      this.rememberTree(hash, inMemory); // refresh LRU position
+      return inMemory;
+    }
     const cached = this.sql
       .exec(`SELECT json_body FROM meta_objects WHERE hash = ? AND kind = 'tree'`, hash)
       .toArray() as unknown as Array<{ json_body: string }>;
     if (cached[0]) {
-      return JSON.parse(cached[0].json_body) as TreeEntry[];
+      const entries = JSON.parse(cached[0].json_body) as TreeEntry[];
+      this.rememberTree(hash, entries);
+      return entries;
     }
     const entries = await getTree(this.bucket, hash);
     this.putMetaRow("tree", hash, JSON.stringify(entries));
+    this.rememberTree(hash, entries);
     return entries;
   }
 
   private async putTreeFast(entries: TreeEntry[]): Promise<string> {
     const hash = await putTree(this.bucket, entries);
     this.putMetaRow("tree", hash, JSON.stringify(entries));
+    this.rememberTree(hash, entries);
     return hash;
   }
 
@@ -845,6 +883,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       );
       if (initTreeEntries) {
         this.putMetaRow("tree", treeHash, JSON.stringify(initTreeEntries));
+        this.rememberTree(treeHash, initTreeEntries);
       }
       if (initCommitObj) {
         this.putMetaRow("commit", commitHash, JSON.stringify(initCommitObj));
@@ -1309,6 +1348,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       );
       if (durability !== "serial_r2") {
         this.putMetaRow("tree", newTreeHash, JSON.stringify(newTreeEntries));
+        this.rememberTree(newTreeHash, newTreeEntries);
         this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
         this.indexCommits([newCommitHash]);
         preparedPuts.forEach((item, idx) => {
@@ -2110,6 +2150,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             throw new ApiError(409, "cas_conflict", `ref "${freshVm.ref}" head changed during exec`);
           }
           this.putMetaRow("tree", built.tree, JSON.stringify(built.treeEntries));
+          this.rememberTree(built.tree, built.treeEntries);
           this.putMetaRow("commit", built.commit, JSON.stringify(built.commitObj));
           this.indexCommits([built.commit]);
           this.sql.exec(

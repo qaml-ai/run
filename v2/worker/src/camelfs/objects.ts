@@ -240,7 +240,19 @@ export function normalizeRelPath(raw: string, allowEmpty: boolean): string {
   return joined;
 }
 
+// Workspace deltas arrive from the daemon as base64 in JSON (tens of MB for a build output), so
+// the decode must be native: the per-character atob loop took seconds of DO CPU on a 50 MB delta.
+// `Buffer` is present under nodejs_compat; the loop is the fallback for runtimes without it.
+type BufferCtor = {
+  from(input: string | Uint8Array, encoding?: string): Uint8Array & { toString(encoding: string): string };
+};
+const nodeBuffer: BufferCtor | undefined = (globalThis as { Buffer?: BufferCtor }).Buffer;
+
 export function base64ToBytes(b64: string): Uint8Array {
+  if (nodeBuffer) {
+    const buf = nodeBuffer.from(b64, "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const raw = atob(b64);
   const out = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
@@ -248,6 +260,9 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
+  if (nodeBuffer) {
+    return nodeBuffer.from(bytes).toString("base64");
+  }
   let bin = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
