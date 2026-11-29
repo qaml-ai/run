@@ -160,3 +160,53 @@ test("default loadMs covers R2 plus both CDN mirrors so mirror 2 still gets a fu
   assert.equal(result?.byteLength, 40);
   assert.deepEqual(urls, ["https://cdn.test/sc.otf", "https://mirror.test/sc.otf"]);
 });
+
+test("waitUntil stays pending until fetchTask settles after loadMs so late mirror bytes populate the cache", async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  const background: Promise<unknown>[] = [];
+  const loader = new OnDemandFontLoader(specs, {
+    fetch: () => pending,
+    log: () => {},
+    timeouts: { r2Ms: 20, cdnMs: 500, loadMs: 50, waitMs: 25, failureMemoMs: 60_000 },
+  });
+
+  assert.equal(await loader.acquire("cjk-kr", { waitUntil: task => background.push(task) }), undefined);
+  assert.equal(background.length, 1);
+
+  let settled = false;
+  const waitUntilAll = Promise.all(background).then(() => { settled = true; });
+
+  // Wait past loadMs so load.task times out and clears inFlight; waitUntil must remain pending while fetchTask runs.
+  await sleep(50);
+  assert.equal(loader.loading("cjk-kr"), false);
+  assert.equal(loader.failureRemembered("cjk-kr"), true);
+  assert.equal(settled, false, "waitUntil must stay pending until the underlying fetchTask finishes");
+
+  // Late mirror bytes arrive after loadMs: waitUntil settles only after populating the cache and clearing failureMemo.
+  release(fontResponse(28));
+  await waitUntilAll;
+  assert.equal(settled, true);
+  assert.equal(loader.cached("cjk-kr")?.byteLength, 28);
+  assert.equal(loader.failureRemembered("cjk-kr"), false);
+
+  // Late failure after loadMs also keeps waitUntil pending until rejection, then settles cleanly without rejecting.
+  let failFetch!: (error: Error) => void;
+  const failing = new Promise<Response>((_resolve, reject) => { failFetch = reject; });
+  const failBg: Promise<unknown>[] = [];
+  const failLoader = new OnDemandFontLoader(specs, {
+    fetch: () => failing,
+    log: () => {},
+    timeouts: { r2Ms: 20, cdnMs: 500, loadMs: 40, waitMs: 20, failureMemoMs: 60_000 },
+  });
+  assert.equal(await failLoader.acquire("cjk-kr", { waitUntil: task => failBg.push(task) }), undefined);
+  let failSettled = false;
+  const failWaitUntil = Promise.all(failBg).then(() => { failSettled = true; });
+  await sleep(45);
+  assert.equal(failLoader.loading("cjk-kr"), false);
+  assert.equal(failSettled, false, "waitUntil stays pending until the late-failing fetchTask settles");
+  failFetch(new Error("late mirror reset"));
+  await failWaitUntil;
+  assert.equal(failSettled, true);
+  assert.equal(failLoader.cached("cjk-kr"), undefined);
+});

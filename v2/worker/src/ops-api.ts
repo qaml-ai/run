@@ -146,6 +146,10 @@ function classifyUsageKind(model: string): AdminUsageKind {
   return "models";
 }
 
+function modelResponses(row: { model: string; runsCount: number }): number {
+  return classifyUsageKind(row.model) === "models" ? row.runsCount : 0;
+}
+
 const FEATURE_LABELS: Record<string, string> = {
   workspace: "Persistent workspace",
   web_search: "Web search",
@@ -831,26 +835,26 @@ export function buildUsage(
 
     for (const u of t.snapshot.usageDaily) {
       if (u.runsCount <= 0 && u.costUsd <= 0) continue;
-      // V2-OPS-3: legacy auxiliary rows count metered events, not model answers.
-      const modelResponses = classifyUsageKind(u.model) === "models" ? u.runsCount : 0;
+      // V2-OPS-3: auxiliary rows (images, compaction, web, etc.) count metered events, not model answers.
+      const rowResponses = modelResponses(u);
       if (lastActive === null || u.day > lastActive) lastActive = u.day;
 
       if (u.day >= startStr && u.day <= endStr) {
-        tResponsesCur += modelResponses;
+        tResponsesCur += rowResponses;
         tCostCur += u.costUsd;
-        if (modelResponses > 0) {
+        if (rowResponses > 0) {
           tActiveDays.add(u.day);
-          tModelCounts.set(u.model, (tModelCounts.get(u.model) ?? 0) + modelResponses);
+          tModelCounts.set(u.model, (tModelCounts.get(u.model) ?? 0) + rowResponses);
         }
 
-        responsesCur += modelResponses;
-        if (isCounted) selfServeResponsesCur += modelResponses;
+        responsesCur += rowResponses;
+        if (isCounted) selfServeResponsesCur += rowResponses;
 
         const dayBucket = dailyMap.get(u.day);
         if (dayBucket) {
-          if (isCounted) dayBucket.self_serve += modelResponses;
-          else if (t.kind === "operator") dayBucket.operator += modelResponses;
-          else dayBucket.other += modelResponses;
+          if (isCounted) dayBucket.self_serve += rowResponses;
+          else if (t.kind === "operator") dayBucket.operator += rowResponses;
+          else dayBucket.other += rowResponses;
         }
 
         let mEntry = modelStats.get(u.model);
@@ -858,17 +862,17 @@ export function buildUsage(
           mEntry = { responses: 0, cost: 0, accounts: new Set(), ssResponses: 0, ssAccounts: new Set() };
           modelStats.set(u.model, mEntry);
         }
-        mEntry.responses += modelResponses;
+        mEntry.responses += rowResponses;
         mEntry.cost += u.costUsd;
         mEntry.accounts.add(t.reg.tenantId);
         if (isCounted) {
-          mEntry.ssResponses += modelResponses;
+          mEntry.ssResponses += rowResponses;
           mEntry.ssAccounts.add(t.reg.tenantId);
         }
       } else if (u.day >= prevStartStr && u.day < startStr) {
-        tResponsesPrev += modelResponses;
-        responsesPrev += modelResponses;
-        if (isCounted) selfServeResponsesPrev += modelResponses;
+        tResponsesPrev += rowResponses;
+        responsesPrev += rowResponses;
+        if (isCounted) selfServeResponsesPrev += rowResponses;
       }
     }
 
@@ -1086,11 +1090,12 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     const activeDaySet = new Set<string>();
     let lastActive: string | null = null;
     for (const u of t.snapshot.usageDaily) {
-      if (u.runsCount > 0) {
+      const rowResponses = modelResponses(u);
+      if (rowResponses > 0) {
         activeDaySet.add(u.day);
         if (lastActive === null || u.day > lastActive) lastActive = u.day;
       }
-      totalResponses += u.runsCount;
+      totalResponses += rowResponses;
       if (u.day >= startStr && u.day <= endStr) {
         winUsageUsd += u.costUsd;
       }
@@ -1314,16 +1319,19 @@ export async function buildHealth(
 
     for (const u of t.snapshot.usageDaily) {
       if (u.day >= startStr && u.day <= endStr) {
+        const rowResponses = modelResponses(u);
         windowCur += u.costUsd;
         tCostCur += u.costUsd;
-        tResponsesCur += u.runsCount;
+        tResponsesCur += rowResponses;
         const ownKeyRuns =
-          typeof u.ownKeyRuns === "number"
-            ? Math.min(u.runsCount, Math.max(0, u.ownKeyRuns))
-            : (u.costUsd === 0 && !u.model.startsWith("mock") && u.runsCount > 0 && t.snapshot.providers.length > 0
-                ? u.runsCount
-                : 0);
-        const platformRuns = Math.max(0, u.runsCount - ownKeyRuns);
+          rowResponses === 0
+            ? 0
+            : typeof u.ownKeyRuns === "number"
+              ? Math.min(rowResponses, Math.max(0, u.ownKeyRuns))
+              : (u.costUsd === 0 && !u.model.startsWith("mock") && t.snapshot.providers.length > 0
+                  ? rowResponses
+                  : 0);
+        const platformRuns = Math.max(0, rowResponses - ownKeyRuns);
         ownKeyResponses += ownKeyRuns;
         platformResponses += platformRuns;
         byPayer[payer] += u.costUsd;
@@ -1334,11 +1342,13 @@ export async function buildHealth(
           dRow[kind] += u.costUsd;
         }
 
-        const prov = classifyProvider(u.model);
-        const pEntry = byProvider.get(prov) ?? { cost: 0, responses: 0 };
-        pEntry.cost += u.costUsd;
-        pEntry.responses += u.runsCount;
-        byProvider.set(prov, pEntry);
+        if (u.costUsd > 0 || rowResponses > 0) {
+          const prov = classifyProvider(u.model);
+          const pEntry = byProvider.get(prov) ?? { cost: 0, responses: 0 };
+          pEntry.cost += u.costUsd;
+          pEntry.responses += rowResponses;
+          byProvider.set(prov, pEntry);
+        }
       } else if (u.day >= prevStartStr && u.day < startStr) {
         windowPrev += u.costUsd;
       }
@@ -1611,15 +1621,15 @@ export async function buildAccountDetail(
 
   for (const u of snapshot.usageDaily) {
     if (u.day < startStr || u.day > endStr) continue;
-    const modelResponses = classifyUsageKind(u.model) === "models" ? u.runsCount : 0;
-    responses += modelResponses;
+    const rowResponses = modelResponses(u);
+    responses += rowResponses;
     cost += u.costUsd;
-    if (modelResponses > 0) {
+    if (rowResponses > 0) {
       activeDaySet.add(u.day);
-      dailyResponses.set(u.day, (dailyResponses.get(u.day) ?? 0) + modelResponses);
+      dailyResponses.set(u.day, (dailyResponses.get(u.day) ?? 0) + rowResponses);
     }
     const prev = modelMap.get(u.model) ?? { responses: 0, cost: 0 };
-    prev.responses += modelResponses;
+    prev.responses += rowResponses;
     prev.cost += u.costUsd;
     modelMap.set(u.model, prev);
   }

@@ -140,8 +140,9 @@ export class OnDemandFontLoader {
       }
       return undefined;
     });
-    // Prevent unhandled rejections if the underlying fetch fails after `withDeadline` already settled `load.task`.
-    fetchTask.catch(() => {});
+    // Keep the underlying fetch handled and protected by waitUntil so late mirror bytes finishing after `loadMs`
+    // still populate the isolate cache instead of being cut off when `load.task` settles at `loadMs`.
+    const fetchSettled = fetchTask.catch(() => undefined);
 
     load.task = withDeadline(fetchTask, this.timeouts.loadMs, `font ${id} load`)
       .then(bytes => {
@@ -163,7 +164,7 @@ export class OnDemandFontLoader {
         if (this.inFlight.get(id) === load) this.inFlight.delete(id);
       });
     this.inFlight.set(id, load);
-    request.waitUntil?.(load.task);
+    request.waitUntil?.(Promise.all([load.task, fetchSettled]));
     return load;
   }
 

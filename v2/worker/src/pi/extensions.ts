@@ -66,7 +66,7 @@ import {
   searchSkills,
   type SkillRecord,
 } from "../skills.ts";
-import { normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
+import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
@@ -378,6 +378,8 @@ export interface CamelRunRepoExtensionOptions {
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
   client?: CamelFsClient;
+  /** Optional override for the SVG render timeout (defaults to SVG_RENDER_LIMITS.renderTimeoutMs). */
+  renderTimeoutMs?: number;
 }
 
 export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOptions): Extension {
@@ -621,9 +623,10 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
         throw new Error("Too many SVG input images");
       }
       const startedAt = Date.now();
+      const timeoutMs = options.renderTimeoutMs ?? SVG_RENDER_LIMITS.renderTimeoutMs;
       const deadline = {
-        deadlineAt: startedAt + SVG_RENDER_LIMITS.renderTimeoutMs,
-        timeoutMs: SVG_RENDER_LIMITS.renderTimeoutMs,
+        deadlineAt: startedAt + timeoutMs,
+        timeoutMs,
       };
       const recordUsage = (outcome?: { ok: false; code: string }) => {
         try {
@@ -638,7 +641,10 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       try {
         for (const [name, filePath] of entries) {
           const limit = Math.min(Math.floor(remaining / 4) * 3, SVG_RENDER_LIMITS.imageBytes);
-          const file = await cfs.read(lineage, { at: branch, path: filePath, limit: limit + 1 });
+          const file = await awaitWithRenderDeadline(
+            cfs.read(lineage, { at: branch, path: filePath, limit: limit + 1 }),
+            deadline,
+          );
           if (!file.base64 || file.size > limit) {
             throw new Error("SVG file exceeds the image byte budget or is empty");
           }

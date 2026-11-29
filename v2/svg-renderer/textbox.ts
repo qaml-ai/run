@@ -1,4 +1,4 @@
-import { splitFontRuns } from "./fonts/coverage.ts";
+import { analyzeParagraphBidi, splitFontRunsSlice } from "./fonts/coverage.ts";
 
 export type Box = { x: number; y: number; width: number; height: number };
 export type MeasureText = (text: string, font: string, fontSize?: number) => Box | undefined;
@@ -93,6 +93,8 @@ const LOCKED_STYLE_PROPS = new Set([
   "word-spacing",
   "writing-mode",
   "baseline-shift",
+  "direction",
+  "unicode-bidi",
   "fill",
 ]);
 
@@ -332,13 +334,44 @@ export function renderTextbox(
     return advance;
   };
 
+  interface TextUnit {
+    text: string;
+    start: number;
+    end: number;
+  }
+  interface WrappedLine {
+    text: string;
+    paragraphIndex: number;
+    start: number;
+    end: number;
+  }
+
+  const paragraphs = text.replace(/\r\n?/g, "\n").split("\n");
+  const hasExplicitBreaks = paragraphs.length > 1;
+  // Resolve UAX #9 bidi levels once per paragraph before line wrapping so soft breaks preserve paragraph bidi context.
+  const paragraphBidi = paragraphs.map(analyzeParagraphBidi);
+  const toUnits = (tokens: string[], baseOffset = 0): TextUnit[] => {
+    let cursor = baseOffset;
+    return tokens.map(token => {
+      const len = Array.from(token).length;
+      const unit: TextUnit = { text: token, start: cursor, end: cursor + len };
+      cursor += len;
+      return unit;
+    });
+  };
+  const tokenize = (segment: string): TextUnit[] =>
+    segment.length === 0
+      ? []
+      : toUnits((segment.match(/[^\s\-/,]*[\s\-/,]+|[^\s\-/,]+$/gu) ?? [segment]).flatMap(splitBreakOpportunities));
+  const paragraphTokens = paragraphs.map(tokenize);
+
   // Ink bounds of one line. A line whose characters need more than one font bucket or bidi level is measured run by
-  // run in visual order and placed at explicit offsets (see splitFontRuns), because resvg 2.6.2 draws .notdef boxes
+  // run in visual order and placed at explicit offsets (see splitFontRunsSlice), because resvg 2.6.2 draws .notdef boxes
   // when a single chunk mixes scripts; a single-bucket LTR line is measured whole, exactly as before.
-  const measureLine = (value: string, size: number): LineBox => {
-    const runs = splitFontRuns(value);
-    if (runs.length <= 1 && (runs.length === 0 || runs[0] === value)) {
-      return safeMeasure(value, measureFontAttrs, size) ?? empty;
+  const measureLine = (line: WrappedLine, size: number): LineBox => {
+    const runs = splitFontRunsSlice(paragraphBidi[line.paragraphIndex]!, line.start, line.end);
+    if (runs.length <= 1 && (runs.length === 0 || runs[0] === line.text)) {
+      return safeMeasure(line.text, measureFontAttrs, size) ?? empty;
     }
     const inks = runs.map(run => runInkOf(run, size));
     const offsets: number[] = [];
@@ -350,7 +383,7 @@ export function renderTextbox(
       offsets.push(pen);
       if (index < runs.length - 1) pen += advanceOf(runs[index]!, size) + interChunkGap;
     }
-    const placed = runs.map((text, index) => ({ text, offset: offsets[index]! }));
+    const placed = runs.map((value, index) => ({ text: value, offset: offsets[index]! }));
     const inked = inks.map((ink, index) => ({ ink, offset: offsets[index]! })).filter(({ ink }) => ink.width > 0 || ink.height > 0);
     if (inked.length === 0) return { ...empty, runs: placed };
     const left = Math.min(...inked.map(({ ink, offset }) => offset + ink.x));
@@ -368,74 +401,82 @@ export function renderTextbox(
     ...(box.runs ? { runs: box.runs.map(run => ({ text: run.text, offset: run.offset * scale })) } : {}),
   });
 
-  const boundsAt = (value: string, size: number): LineBox => {
+  const lineCacheKey = (line: WrappedLine): string =>
+    paragraphBidi[line.paragraphIndex]!.hasRtl
+      ? `${line.paragraphIndex}:${line.start}:${line.end}`
+      : line.text;
+
+  const boundsAt = (line: WrappedLine, size: number): LineBox => {
+    const baseKey = lineCacheKey(line);
     if (fixedPxLetterSpacing) {
       const rounded = Math.round(size * 100) / 100;
-      const key = `${rounded}\0${value}`;
+      const key = `${rounded}\0${baseKey}`;
       let box = cached.get(key);
       if (!box) {
-        box = measureLine(value, rounded);
+        box = measureLine(line, rounded);
         cached.set(key, box);
       }
       return box;
     }
-    let box = cached.get(value);
+    let box = cached.get(baseKey);
     if (!box) {
-      box = measureLine(value, referenceSize);
-      cached.set(value, box);
+      box = measureLine(line, referenceSize);
+      cached.set(baseKey, box);
     }
     return scaleLineBox(box, size / referenceSize);
   };
 
-  const fits = (value: string, size: number) => boundsAt(value, size).width <= width * margin;
-  const paragraphs = text.replace(/\r\n?/g, "\n").split("\n");
-  const hasExplicitBreaks = paragraphs.length > 1;
-  const tokenize = (segment: string) =>
-    segment.length === 0 ? [] : (segment.match(/[^\s\-/,]*[\s\-/,]+|[^\s\-/,]+$/gu) ?? [segment]).flatMap(splitBreakOpportunities);
-  const paragraphTokens = paragraphs.map(tokenize);
+  const fits = (line: WrappedLine, size: number) => boundsAt(line, size).width <= width * margin;
 
   // Greedy wrap: each line takes the most units that fit. The count is found by bisection over the prefix length
   // (width grows with every unit, so "fits" is monotone), which measures O(log n) prefixes per line instead of one per
   // unit; that keeps CJK and Thai text, where every character is a break opportunity, inside the measurement budget.
-  function wrap(size: number, units: string[]) {
-    const lines: string[] = [];
+  function wrap(size: number, paragraphIndex: number, units: TextUnit[]) {
+    const lines: WrappedLine[] = [];
+    const sliceLine = (from: number, to: number): WrappedLine => ({
+      text: units.slice(from, to).map(unit => unit.text).join(""),
+      paragraphIndex,
+      start: units[from]!.start,
+      end: units[to - 1]!.end,
+    });
     let start = 0;
     while (start < units.length) {
-      if (!fits(units[start]!, size)) return;
+      if (!fits(sliceLine(start, start + 1), size)) return;
       let low = 1;
       let high = units.length - start;
       while (low < high) {
         const middle = Math.ceil((low + high) / 2);
-        if (fits(units.slice(start, start + middle).join(""), size)) low = middle;
+        if (fits(sliceLine(start, start + middle), size)) low = middle;
         else high = middle - 1;
       }
-      lines.push(units.slice(start, start + low).join(""));
+      lines.push(sliceLine(start, start + low));
       start += low;
     }
     return lines;
   }
 
-  function wrapParagraphs(size: number, groupedUnits: string[][]) {
-    const lines: string[] = [];
-    for (const units of groupedUnits) {
+  function wrapParagraphs(size: number, groupedUnits: TextUnit[][]) {
+    const lines: WrappedLine[] = [];
+    for (let paragraphIndex = 0; paragraphIndex < groupedUnits.length; paragraphIndex++) {
+      const units = groupedUnits[paragraphIndex]!;
       if (units.length === 0) {
-        lines.push("");
+        lines.push({ text: "", paragraphIndex, start: 0, end: 0 });
         continue;
       }
-      const wrappedPara = wrap(size, units);
+      const wrappedPara = wrap(size, paragraphIndex, units);
       if (!wrappedPara) return;
       lines.push(...wrappedPara);
     }
     return lines;
   }
 
-  function layout(lines: string[], size: number) {
+  function layout(lines: WrappedLine[], size: number) {
     const boxes = lines.map((line, index) => {
-      if (!line.trim()) {
-        return { line, index, x: 0, width: 0, top: index * size * lineHeight, height: 0, runs: undefined };
+      if (!line.text.trim()) {
+        return { line: line.text, index, x: 0, width: 0, top: index * size * lineHeight, height: 0, runs: undefined };
       }
       const box = boundsAt(line, size);
-      return { line, index, x: box.x, width: box.width, top: box.y + index * size * lineHeight, height: box.height, runs: box.runs };
+      return { line: line.text, index, x: box.x, width: box.width, top: box.y + index * size * lineHeight, height: box.height, runs: box.runs };
     });
     const nonEmpty = boxes.filter(box => box.line.trim().length > 0);
     const measured = nonEmpty.length > 0 ? nonEmpty : boxes;
@@ -445,7 +486,7 @@ export function renderTextbox(
     return { boxes, top, height: bottom - top, size };
   }
 
-  function wrapped(groupedUnits: string[][], low: number, high: number) {
+  function wrapped(groupedUnits: TextUnit[][], low: number, high: number) {
     const at = (size: number) => {
       const lines = wrapParagraphs(size, groupedUnits);
       return lines && layout(lines, size);
@@ -469,19 +510,21 @@ export function renderTextbox(
   if (hasExplicitBreaks) {
     result = wrapped(paragraphTokens, minimum, maximum);
   } else if (fixedPxLetterSpacing) {
-    result = wrapped([[text]], minimum, maximum) ?? wrapped(paragraphTokens, minimum, maximum);
+    const singleUnit: TextUnit = { text: paragraphs[0]!, start: 0, end: paragraphBidi[0]!.chars.length };
+    result = wrapped([[singleUnit]], minimum, maximum) ?? wrapped(paragraphTokens, minimum, maximum);
   } else {
-    const full = boundsAt(text, referenceSize);
+    const fullLine: WrappedLine = { text: paragraphs[0]!, paragraphIndex: 0, start: 0, end: paragraphBidi[0]!.chars.length };
+    const full = boundsAt(fullLine, referenceSize);
     const single = Math.min(maximum, width * margin * referenceSize / (full.width || 1),
       height * margin * referenceSize / (full.height || 1));
-    result = single >= minimum ? layout([text], single) : wrapped(paragraphTokens, minimum, maximum);
+    result = single >= minimum ? layout([fullLine], single) : wrapped(paragraphTokens, minimum, maximum);
   }
   if (!result && floor < minimum) result = wrapped(paragraphTokens, floor, minimum);
   if (!result) {
     const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-    const brokenParagraphs = paragraphTokens.map(units =>
-      units.flatMap(token => fits(token, floor) ? [token]
-        : Array.from(segmenter.segment(token), ({ segment }) => segment)),
+    const brokenParagraphs = paragraphTokens.map((units, paragraphIndex) =>
+      units.flatMap(unit => fits({ ...unit, paragraphIndex }, floor) ? [unit]
+        : toUnits(Array.from(segmenter.segment(unit.text), ({ segment }) => segment), unit.start)),
     );
     const lines = wrapParagraphs(floor, brokenParagraphs);
     result = lines && layout(lines, floor);
@@ -527,6 +570,8 @@ export function renderTextbox(
     "word-spacing:0",
     "writing-mode:horizontal-tb",
     "baseline-shift:0",
+    "direction:ltr",
+    "unicode-bidi:normal",
   ];
   const tspanLockedStyle = lockedLayoutDecls.join(";");
   const mergedStyle = [

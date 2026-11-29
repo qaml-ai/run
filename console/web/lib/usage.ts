@@ -27,7 +27,7 @@ export function summarizeUsage(usage: UsageResponse, range: number, now = Date.n
   let responsesToday = 0;
 
   const rows: UsageDay[] = (usage.days ?? []).filter(row => {
-    if (row.day === today) responsesToday += row.responses;
+    if (row.day === today && (!row.kind || row.kind === "turn")) responsesToday += row.responses;
     if (row.day < first) {
       if (row.day >= priorFirst) prior += row.cost;
       return false;

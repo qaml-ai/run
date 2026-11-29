@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import sharp from "sharp";
-import { normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg, resolveRenderFiles } from "../worker/src/svg-render.ts";
+import type { CamelFsClient } from "../worker/src/camelfs.ts";
+import { createCamelRunRepoExtension } from "../worker/src/pi/extensions.ts";
+import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg, resolveRenderFiles } from "../worker/src/svg-render.ts";
 import { toolImageContent, toolImageKey, type ToolImageRef } from "../worker/src/tool-images.ts";
 import { ApiError, type Env } from "../worker/src/types.ts";
 
@@ -222,5 +224,108 @@ test("renderSvg maps 413 to render_too_large, propagates fallbackScripts, aborts
       { deadlineAt: Date.now() + 40, timeoutMs: 40 },
     ),
     (err: unknown) => err instanceof ApiError && err.status === 504 && err.code === "svg_render_timeout",
+  );
+});
+
+test("render_image enforces the end-to-end render deadline on hanging cfs.read() repo reads", async () => {
+  const usageCalls: Array<Record<string, unknown>> = [];
+  let rendererCalled = false;
+  let writeCalled = false;
+  let rejectLateRead!: (error: Error) => void;
+  let readCalls = 0;
+
+  const mockCfs = {
+    read: () => {
+      readCalls++;
+      if (readCalls === 1) {
+        return new Promise<never>(() => {});
+      }
+      return new Promise<never>((_resolve, reject) => {
+        rejectLateRead = reject;
+      });
+    },
+    write: async () => {
+      writeCalled = true;
+      throw new Error("cfs.write must not be called after a read timeout");
+    },
+  } as unknown as CamelFsClient;
+
+  const mockEnv = {
+    SVG_RENDERER: {
+      fetch: async () => {
+        rendererCalled = true;
+        throw new Error("SVG_RENDERER must not be called after a read timeout");
+      },
+    },
+    TENANT_DO: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        async settleUsage(input: Record<string, unknown>) {
+          usageCalls.push(input);
+        },
+      }),
+    },
+  } as unknown as Env;
+
+  const ext = createCamelRunRepoExtension({
+    env: mockEnv,
+    tenantId: "t1",
+    agentId: "a1",
+    ensureRepo: async () => ({ repoId: "r1", lineage: "lin_1", branch: "main" }),
+    client: mockCfs,
+    renderTimeoutMs: 40,
+  });
+  const renderImageTool = ext.tools?.find(t => t.name === "render_image");
+  assert.ok(renderImageTool, "render_image tool must be registered");
+
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      () => renderImageTool.execute(
+        {
+          svg: '<svg width="2" height="2"><image href="photo"/></svg>',
+          path: "out.png",
+          files: { photo: "assets/photo.png" },
+        },
+        {} as never,
+        {} as never,
+      ),
+      (err: unknown) => err instanceof ApiError && err.status === 504 && err.code === "svg_render_timeout",
+    );
+    assert.ok(Date.now() - startedAt < 500, "render_image must fail promptly at the deadline");
+    assert.equal(rendererCalled, false);
+    assert.equal(writeCalled, false);
+
+    // Late rejection from an abandoned cfs.read() after timeout must not cause an unhandled rejection.
+    await assert.rejects(
+      () => renderImageTool.execute(
+        {
+          svg: '<svg width="2" height="2"><image href="photo"/></svg>',
+          path: "out.png",
+          files: { photo: "assets/photo.png" },
+        },
+        {} as never,
+        {} as never,
+      ),
+      (err: unknown) => err instanceof ApiError && err.status === 504 && err.code === "svg_render_timeout",
+    );
+    rejectLateRead(new Error("late cfs error after timeout"));
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    // Already-expired deadline must still attach a rejection handler to the passed promise before throwing.
+    await assert.rejects(
+      () => awaitWithRenderDeadline(Promise.reject(new Error("already failed")), { deadlineAt: Date.now() - 10, timeoutMs: 40 }),
+      (err: unknown) => err instanceof ApiError && err.status === 504 && err.code === "svg_render_timeout",
+    );
+    await new Promise(resolve => setTimeout(resolve, 10));
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.ok(
+    usageCalls.some(call => call.model === "image:resvg:failed:svg_render_timeout"),
+    `expected svg_render_timeout usage to be recorded, got ${JSON.stringify(usageCalls)}`,
   );
 });
