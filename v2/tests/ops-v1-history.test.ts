@@ -116,6 +116,7 @@ function environment(live: V1OpsHistoryTenant[] = [], media?: R2Bucket, registry
           },
           async getOpsSnapshot() { snapshotReads.push(id); return live.find((t) => t.reg.tenantId === id)?.snapshot ?? null; },
           async getProfile() { return live.find((t) => t.reg.tenantId === id)?.snapshot.profile ?? null; },
+          async getInfraCredit() { return null; },
         }, { get(target, key) { if (key in target) return target[key as keyof typeof target]; throw new Error(`Unexpected TenantDO operation: ${String(key)}`); } });
       },
     },
