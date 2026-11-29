@@ -3,6 +3,7 @@
  * - Serves the restored Vite `admin.html` SPA via `env.ASSETS` with `<meta name="admin-base" content="/ops">`
  * - Proxies `/ops/api/*` -> `/v2/admin/ops/*` on `env.V2`, injecting `X-Admin-Key: env.ADMIN_SECRET`
  *   and `X-Ops-Viewer: <operator>`
+ * - Serves read-only reports over stateless MCP at `/ops/mcp`, using the same operator check
  * - Enforces STRICT operator access control (NEVER public):
  *   1. Valid Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` verified against
  *      `AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`, matching `Cf-Access-Authenticated-User-Email`), OR
@@ -14,6 +15,7 @@
 
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { openConsoleSession, type ConsoleEnv } from "./console.ts";
+import { handleOpsMcpRequest } from "./ops-mcp.ts";
 
 export interface OpsEnv extends ConsoleEnv {
   OPS_ALLOWED_EMAILS?: string;
@@ -288,10 +290,11 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
   if (pathname !== "/ops" && !pathname.startsWith("/ops/")) return null;
 
   const isApi = pathname === "/ops/api" || pathname.startsWith("/ops/api/");
+  const isMcp = pathname === "/ops/mcp";
   const auth = await authorizeOpsRequest(request, env);
 
   if (!auth.ok) {
-    if (isApi) {
+    if (isApi || isMcp) {
       return Response.json(
         { error: auth.reason === "forbidden" ? "admin_required" : "sign_in_required" },
         { status: auth.reason === "forbidden" ? 403 : 401, headers: { "Cache-Control": "no-store" } },
@@ -319,7 +322,7 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
   }
 
   // ---- 1. Ops API proxy (/ops/api/* -> env.V2 /v2/admin/ops/*) ----
-  if (isApi) {
+  if (isApi || isMcp) {
     if (!env.ADMIN_SECRET) {
       return Response.json(
         { error: "ops_unconfigured" },
@@ -330,6 +333,8 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
       return Response.json({ error: "cross_site" }, { status: 403, headers: { "Cache-Control": "no-store" } });
     }
+    // MCP POSTs dispatch only reads, so the dashboard's mutation CSRF check does not apply.
+    if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer);
     const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && auth.method !== "admin_key" && !isSameOriginMutation(request, url)) {
       return Response.json(
