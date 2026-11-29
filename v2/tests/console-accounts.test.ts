@@ -157,21 +157,20 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   const aliasWithoutEmail = await adminPost("/v2/admin/console/oauth-login", {
     provider: "github", externalId: "unverified-alias-claimant", login: "mikeys", emailVerified: false,
   });
-  assert.equal(aliasWithoutEmail.status, 403);
+  assert.equal(aliasWithoutEmail.status, 409);
+  assert.equal((await aliasWithoutEmail.json() as { error: { code: string } }).error.code, "account_link_required");
   const recycledAlias = await adminPost("/v2/admin/console/oauth-login", {
     provider: "github", externalId: "verified-alias-claimant", login: "mikeys",
     email: "different-owner@example.com", emailVerified: true,
   });
-  assert.equal(recycledAlias.status, 200);
-  const recycledAccount = await recycledAlias.json() as { tenantId: string; created: boolean };
-  assert.equal(recycledAccount.created, true);
-  assert.notEqual(recycledAccount.tenantId, seeded.tenantId);
+  assert.equal(recycledAlias.status, 409, "legacy alias mismatch must not create a second tenant");
 
   // The verified email can safely migrate the legacy account to a stable ID.
   const linkedGhRes = await adminPost("/v2/admin/console/oauth-login", {
     provider: "github", emailVerified: true,
     externalId: "7777",
-    email: "miguel@camelai.com",
+    email: "primary@example.com",
+    verifiedEmails: ["primary@example.com", "miguel@camelai.com"],
     login: "mikeys",
     name: "Miguel",
   });

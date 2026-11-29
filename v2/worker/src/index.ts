@@ -2001,6 +2001,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     provider?: unknown;
     emailVerified?: unknown;
+    verifiedEmails?: unknown;
     authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
     turnstileToken?: unknown;
     inviteCode?: unknown;
@@ -2018,6 +2019,10 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     throw new ApiError(400, "invalid_request", "`provider` ('github' | 'google') and `externalId` are required");
   }
   const email = body.emailVerified === true ? normalizeConsoleEmail(body.email) : null;
+  const verifiedEmails = provider === "github" && Array.isArray(body.verifiedEmails)
+    ? body.verifiedEmails.map(normalizeConsoleEmail).filter((value): value is string => value !== null)
+    : [];
+  if (email && !verifiedEmails.includes(email)) verifiedEmails.push(email);
   const login = typeof body.login === "string" && body.login.trim() ? body.login.trim() : email;
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
   const rawSource =
@@ -2029,18 +2034,20 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
 
   const identityKeys = [`${provider}:${externalId}`];
-  // Usernames are mutable; only the provider ID and verified email authenticate.
+  // A legacy alias can be migrated only with matching provider-verified email.
+  if (provider === "github" && login) identityKeys.push(`github_login:${login.toLowerCase()}`);
   if (email) identityKeys.push(`email:${email}`);
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
-  const existing = await accountsStub.lookupConsoleAccount({ identityKeys, email });
+  const existing = await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails });
   if (!existing) {
     if (!email || body.emailVerified !== true) {
       throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
     }
     const context = consoleAuthContext(body.authContext);
-    await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
     await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
+    await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
+    assertSignupEmailAllowed(c.env, email);
     if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
   }
   const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, email!, randomId("tnt", 8));
@@ -2071,6 +2078,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     accountId: existing?.id,
     tenantId,
     identityKeys,
+    verifiedEmails,
     email,
     login,
     name,
@@ -2120,8 +2128,8 @@ app.post("/v2/admin/console/password-signup", async (c) => {
   }
   assertSignupEmailAllowed(c.env, email);
   const context = consoleAuthContext(body.authContext);
-  await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
   await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
+  await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
   const password = typeof body.password === "string" ? body.password : "";
   if (password.length < 8 || password.length > 256) {
     throw new ApiError(400, "invalid_password", "Password must be between 8 and 256 characters");
@@ -2200,8 +2208,8 @@ app.post("/v2/admin/console/password-login", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown };
   const email = normalizeConsoleEmail(body.email);
   const context = consoleAuthContext(body.authContext);
-  await enforceAuthRateLimit(c.env, { kind: "signin", ...context, account: email ?? "invalid" });
   await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signin" });
+  await enforceAuthRateLimit(c.env, { kind: "signin", ...context });
   const password = typeof body.password === "string" ? body.password : "";
   if (!email || !password || password.length > 256) {
     throw new ApiError(401, "unauthorized", "Wrong email or password");
@@ -2214,6 +2222,7 @@ app.post("/v2/admin/console/password-login", async (c) => {
     : (await verifyPassword(password, DUMMY_PASSWORD_HASH, DUMMY_PASSWORD_SALT), false);
 
   if (!existing || !ok) {
+    if (email) await enforceAuthRateLimit(c.env, { kind: "signin", ...context, account: email, failed: true });
     throw new ApiError(401, "unauthorized", "Wrong email or password");
   }
 

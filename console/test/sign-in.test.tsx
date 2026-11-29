@@ -165,3 +165,20 @@ it("invite mode shows one invite input for new accounts", async () => {
   expect(screen.getAllByLabelText(/Invite code/)).toHaveLength(1);
   expect(screen.getByText("New accounts require an operator-issued invite code.")).toBeTruthy();
 });
+
+it("allows existing OAuth users to start sign-in while the signup challenge is pending", async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only", turnstile_site_key: "test-site-key" });
+    return json({ error: { code: "retry", message: "Please retry shortly." } }, 503);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<SignIn onSignedIn={() => {}} />);
+  fireEvent.click(await screen.findByRole("link", { name: /Continue with GitHub/ }));
+  await screen.findByText("Please retry shortly.");
+  const call = fetchMock.mock.calls.find(([path]) => path === "/console/auth/github");
+  expect(call).toBeTruthy();
+  const init = (call as unknown as [string, RequestInit])[1];
+  expect(init.method).toBe("POST");
+  expect(JSON.parse(String(init.body)).turnstileToken).toBe("");
+  expect(screen.queryByText("Complete verification before continuing.")).toBeNull();
+});

@@ -22,8 +22,8 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
-  const request = (path: string, body: unknown, mode?: "open" | "invite") => worker.fetch(`https://signup.test${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN, ...(mode ? { "X-Test-Signup-Mode": mode } : {}) }, body: JSON.stringify(body),
+  const request = (path: string, body: unknown, mode?: "open" | "invite", guards = false) => worker.fetch(`https://signup.test${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN, ...(mode ? { "X-Test-Signup-Mode": mode } : {}), ...(guards ? { "X-Test-Auth-Guards": "1" } : {}) }, body: JSON.stringify(body),
   });
   const signup = (email: string, mode?: "open" | "invite", extra = {}) => request("/v2/admin/console/password-signup", { email, password: "test-password-long", ...extra }, mode);
   const oauth = (email: string, extra = {}, mode?: "invite") => request("/v2/admin/console/oauth-login", { provider: "github", externalId: email, email, emailVerified: true, ...extra }, mode);
@@ -89,6 +89,7 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   assert.equal(victimAfter.sealedConsoleKey, victimAccount.sealedConsoleKey, "refused saves preserve the account's key");
   assert.equal((await signup("bad@mailinator.com", "open")).status, 400);
   assert.equal((await signup("bad@sub.throwaway.example", "open")).status, 400);
+  assert.equal((await oauth("oauth@mailinator.com")).status, 400, "verified OAuth signup also blocks disposable email");
 
   assert.equal((await oauth("invited@example.com", {}, "invite")).status, 403);
   const invite = await (await worker.fetch("https://signup.test/_test/invite")).json() as { id: string; code: string };
@@ -118,4 +119,50 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   }
   const passwordInvite = await (await worker.fetch("https://signup.test/_test/invite")).json() as { id: string; code: string };
   assert.equal((await signup("invited-password@example.com", "invite", { inviteCode: passwordInvite.code })).status, 201);
+
+  // Failed challenges consume neither signup nor password-account budgets.
+  const guardedSignup = (email: string, token: string) => request("/v2/admin/console/password-signup", {
+    email, password: "test-password-long", turnstileToken: token,
+    authContext: { ip: "203.0.113.80", hostname: "signup.test" },
+  }, "open", true);
+  for (let n = 0; n < 5; n++) assert.equal((await guardedSignup(`rejected-${n}@example.com`, "invalid")).status, 403);
+  for (let n = 0; n < 3; n++) assert.equal((await guardedSignup(`accepted-${n}@example.com`, "valid-signup")).status, 201);
+  assert.equal((await guardedSignup("limited@example.com", "valid-signup")).status, 429);
+
+  const guardedLogin = (password: string, token = "valid-signin") => request("/v2/admin/console/password-login", {
+    email: "password@example.com", password, turnstileToken: token,
+    authContext: { ip: "203.0.113.90", hostname: "signup.test" },
+  }, undefined, true);
+  for (let n = 0; n < 4; n++) assert.equal((await guardedLogin("wrong", "invalid")).status, 403);
+  for (let n = 0; n < 3; n++) assert.equal((await guardedLogin("test-password-long")).status, 200, "success does not consume account failure budget");
+  assert.equal((await guardedLogin("wrong")).status, 401);
+  assert.equal((await guardedLogin("wrong")).status, 401);
+  assert.equal((await guardedLogin("wrong")).status, 429);
+  assert.equal((await guardedLogin("test-password-long")).status, 200, "an attacker cannot lock out correct credentials through the account failure budget");
+
+  const legacyTenant = await (await request("/v2/tenants", { name: "Legacy alias", kind: "operator_made" })).json() as { tenantId: string };
+  assert.equal((await request("/v2/admin/console/link", { tenantId: legacyTenant.tenantId, githubLogin: "legacy-alias", email: "legacy-owner@example.com" })).status, 200);
+  const inventory = async () => (await worker.fetch("https://signup.test/_test/identity-inventory")).json() as Promise<{ githubAliasOnlyAccounts: number }>;
+  assert.equal((await inventory()).githubAliasOnlyAccounts, 1);
+  const legacyAccount = await (await request("/_test/console-account", { identityKeys: ["email:legacy-owner@example.com"] })).json() as { id: string; sealedConsoleKey: string };
+  const invalidLegacySave = await request("/_test/console-save", {
+    accountId: legacyAccount.id, tenantId: legacyTenant.tenantId,
+    identityKeys: ["github:unverified-legacy-claim", "github_login:legacy-alias"],
+    verifiedEmails: ["different-owner@example.com"], sealedConsoleKey: "test-only-invalid-replacement",
+  });
+  assert.equal(invalidLegacySave.status, 409, "save atomically rechecks legacy email ownership");
+  const mismatched = await oauth("different-owner@example.com", { externalId: "legacy-id", login: "legacy-alias" });
+  assert.equal(mismatched.status, 409);
+  assert.equal((await mismatched.json() as { error: { code: string } }).error.code, "account_link_required");
+  assert.equal((await inventory()).githubAliasOnlyAccounts, 1);
+  const migrated = await oauth("primary-owner@example.com", { externalId: "legacy-id", login: "legacy-alias", verifiedEmails: ["primary-owner@example.com", "legacy-owner@example.com"] });
+  assert.equal(migrated.status, 200, await migrated.clone().text());
+  assert.equal((await migrated.json() as { tenantId: string }).tenantId, legacyTenant.tenantId);
+  assert.equal((await inventory()).githubAliasOnlyAccounts, 0);
+
+  const aliasOnlyTenant = await (await request("/v2/tenants", { name: "Legacy no email", kind: "operator_made" })).json() as { tenantId: string };
+  assert.equal((await request("/v2/admin/console/link", { tenantId: aliasOnlyTenant.tenantId, githubLogin: "legacy-no-email" })).status, 200);
+  const noStoredEmail = await oauth("cannot-prove-ownership@example.com", { externalId: "no-email-id", login: "legacy-no-email" });
+  assert.equal(noStoredEmail.status, 409, "operator-provisioned alias-only account requires support recovery");
+  assert.equal((await inventory()).githubAliasOnlyAccounts, 1);
 });

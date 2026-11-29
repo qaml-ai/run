@@ -504,6 +504,7 @@ test("OAuth signup binds encrypted invite/challenge to state and forwards truste
   assert.equal(callback.status, 302);
   assert.equal(calls[0]!.email, "primary@example.com");
   assert.equal(calls[0]!.emailVerified, true);
+  assert.deepEqual(calls[0]!.verifiedEmails, ["secondary@example.com", "primary@example.com"]);
   assert.equal(calls[0]!.inviteCode, "test-only-invite");
   assert.equal(calls[0]!.turnstileToken, "test-only-challenge");
   assert.deepEqual(calls[0]!.authContext, { ip: "203.0.113.5", asn: 64500, hostname: "run.camelai.com" });
@@ -544,5 +545,55 @@ test("GitHub does not use a verified secondary address when the primary address 
   }), env);
   assert.equal(captured?.email, null);
   assert.equal(captured?.emailVerified, false);
+  assert.deepEqual(captured?.verifiedEmails, ["secondary@example.com"]);
   assert.match(response.headers.get("location")!, /verified%20primary/);
+});
+
+test("GitHub transient profile/email failures retry and persistent outages preserve the session with an explanation", async t => {
+  let outage = false;
+  let profileCalls = 0;
+  let emailCalls = 0;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "test-only-oauth" });
+    if (url.endsWith("/user")) {
+      profileCalls++;
+      if (profileCalls === 1) throw new Error("temporary network failure");
+      return Response.json({ id: 7766, login: "operator" });
+    }
+    if (url.endsWith("/user/emails")) {
+      emailCalls++;
+      if (outage || emailCalls === 1) return new Response(null, { status: 503 });
+      return Response.json([{ email: "operator@camelai.com", primary: true, verified: true }]);
+    }
+    throw new Error("Unexpected provider request");
+  });
+  let accountCalls = 0;
+  const env = {
+    ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
+    ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
+    V2: { async fetch() {
+      accountCalls++;
+      return Response.json({ tenantId: "tnt_operator", apiKey: "test-only-key", email: "operator@camelai.com", login: "operator" });
+    } },
+  };
+  const callback = async () => {
+    const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/github"), env);
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    return worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${encodeURIComponent(state)}`, {
+      headers: { Cookie: `${cookiePair(getSetCookies(start), "cr_oauth_state")}; cr_console=existing-session` },
+    }), env);
+  };
+  const success = await callback();
+  assert.equal(success.headers.get("location"), "/console/");
+  assert.equal(profileCalls, 2);
+  assert.equal(emailCalls, 2);
+  assert.equal(accountCalls, 1);
+  outage = true;
+  const failure = await callback();
+  assert.match(decodeURIComponent(failure.headers.get("location")!), /temporarily unavailable.*existing session is unchanged.*retry sign-in/i);
+  assert.equal(emailCalls, 4);
+  assert.equal(accountCalls, 1, "an email outage cannot silently provision or replace an operator account");
+  assert.equal(getSetCookies(failure).some(cookie => cookie.startsWith("cr_console=")), false);
 });

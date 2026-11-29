@@ -3770,10 +3770,9 @@ export class TenantDO extends DurableObject<Env> {
     );
   }
 
-  private findConsoleAccountByIdentityKeys(keys: string[]): ReturnType<TenantDO["readConsoleAccountById"]> {
-    for (const key of keys) {
-      // Mutable GitHub logins remain display/migration metadata, never proof of identity.
-      if (!key || key.startsWith("github_login:")) continue;
+  private findConsoleAccountByIdentityKeys(keys: string[], verifiedEmails: string[] = []): ReturnType<TenantDO["readConsoleAccountById"]> {
+    // A bound immutable provider ID wins over display aliases and changed emails.
+    for (const key of keys.filter(key => key && !key.startsWith("github_login:") && !key.startsWith("email:"))) {
       const ident = this.ctx.storage.sql
         .exec<{ account_id: string }>(`SELECT account_id FROM console_identities WHERE identity_key = ?1 LIMIT 1`, key)
         .toArray()[0];
@@ -3784,12 +3783,45 @@ export class TenantDO extends DurableObject<Env> {
         return acct;
       }
     }
+    if (keys.some(key => key.startsWith("github:"))) {
+      for (const alias of keys.filter(key => key.startsWith("github_login:"))) {
+        const row = this.ctx.storage.sql.exec<{ account_id: string }>(
+          "SELECT account_id FROM console_identities WHERE identity_key = ?", alias,
+        ).toArray()[0];
+        if (!row) continue;
+        const bound = this.ctx.storage.sql.exec(
+          "SELECT 1 FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github:%' LIMIT 1", row.account_id,
+        ).toArray().length > 0;
+        if (bound) continue;
+        const account = this.readConsoleAccountById(row.account_id);
+        if (!account) continue;
+        if (!account.email || !verifiedEmails.includes(account.email.trim().toLowerCase())) {
+          throw new ApiError(409, "account_link_required", "This GitHub username belongs to a legacy account. Verify that account's email address on GitHub, or contact support to recover and link the account.");
+        }
+        this.assertConsoleOAuthLink(account, keys);
+        return account;
+      }
+    }
+    for (const key of keys.filter(key => key.startsWith("email:"))) {
+      const row = this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
+      const account = row ? this.readConsoleAccountById(row.account_id) : null;
+      if (account) { this.assertConsoleOAuthLink(account, keys); return account; }
+    }
     return null;
+  }
+
+  async consoleIdentityInventory(): Promise<{ githubAliasOnlyAccounts: number }> {
+    this.ensureConsoleAccountTables();
+    const row = this.ctx.storage.sql.exec<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM console_accounts a WHERE EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github_login:%') AND NOT EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github:%')",
+    ).one();
+    return { githubAliasOnlyAccounts: Number(row.count) };
   }
 
   async lookupConsoleAccount(input: {
     identityKeys: string[];
     email?: string | null;
+    verifiedEmails?: string[];
   }): Promise<{
     id: string;
     tenantId: string;
@@ -3801,7 +3833,7 @@ export class TenantDO extends DurableObject<Env> {
     sealedConsoleKey: string | null;
   } | null> {
     this.ensureConsoleAccountTables();
-    const byIdent = this.findConsoleAccountByIdentityKeys(input.identityKeys);
+    const byIdent = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
     if (byIdent) return byIdent;
     if (input.email) {
       const row = this.ctx.storage.sql
@@ -3827,6 +3859,7 @@ export class TenantDO extends DurableObject<Env> {
     passwordSalt?: string | null;
     sealedConsoleKey?: string | null;
     requireNewEmail?: boolean;
+    verifiedEmails?: string[];
   }): Promise<{
     id: string;
     tenantId: string;
@@ -3841,7 +3874,7 @@ export class TenantDO extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       let existing = input.accountId ? this.readConsoleAccountById(input.accountId) : null;
       if (!existing) {
-        existing = this.findConsoleAccountByIdentityKeys(input.identityKeys);
+        existing = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
       }
       if (!existing && input.email) {
         const row = this.ctx.storage.sql
@@ -3859,7 +3892,7 @@ export class TenantDO extends DurableObject<Env> {
       if (existing) {
         this.assertConsoleOAuthLink(existing, input.identityKeys);
         if (input.accountId && this.consoleOAuthKey(input.identityKeys)) {
-          const current = this.findConsoleAccountByIdentityKeys(input.identityKeys);
+          const current = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
           if (!current || current.id !== existing.id) {
             throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
           }

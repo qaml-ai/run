@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { assertSignupEmailAllowed, verifyTurnstile, signupMode, enforceAuthRateLimit } from "../worker/src/signup-guard.ts";
+import { assertSignupEmailAllowed, authRateLimitIp, verifyTurnstile, signupMode, enforceAuthRateLimit } from "../worker/src/signup-guard.ts";
 import type { Env } from "../worker/src/types.ts";
 
 test("signup configuration and vendored disposable domains", () => {
@@ -37,11 +37,45 @@ test("Turnstile verifies success, action and hostname and never logs secrets", a
   await verifyTurnstile({}, { ...request, token: undefined });
 });
 
+test("Turnstile outages fail open with redacted warnings but invalid tokens fail", async t => {
+  const warnings: unknown[] = [];
+  t.mock.method(console, "warn", (value: unknown) => { warnings.push(value); });
+  const env = { TURNSTILE_SITE_KEY: "public-key", TURNSTILE_SECRET: "private-key-for-test" };
+  const request = { token: "private-token", ip: "203.0.113.1", hostname: "run.camelai.com", action: "signin" as const };
+  let response = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (response === 0) throw new Error("network timeout with private-token");
+    if (response === 1) return new Response(null, { status: 503 });
+    if (response === 2) return Response.json(null);
+    return Response.json({ success: false });
+  });
+  for (response = 0; response < 3; response++) await verifyTurnstile(env, request);
+  assert.equal(warnings.length, 3);
+  assert.doesNotMatch(JSON.stringify(warnings), /private-token|private-key|203\.0\.113/);
+  await assert.rejects(verifyTurnstile(env, request), /security check failed/);
+  await assert.rejects(verifyTurnstile(env, { ...request, token: "" }), /Complete the security check/);
+});
+
+test("rate limits group IPv6 /64 and only charge accounts for failed passwords", async () => {
+  assert.equal(authRateLimitIp("2001:db8:1234:5678::1"), "2001:db8:1234:5678::/64");
+  assert.equal(authRateLimitIp("2001:0db8:1234:5678:1111:2222:3333:4444"), "2001:db8:1234:5678::/64");
+  assert.equal(authRateLimitIp("::ffff:203.0.113.2"), "203.0.113.2");
+  const limits: number[] = [];
+  const env = { SIGNUP_GUARD_DO: { getByName() { return { async take(limit: number) { limits.push(limit); return { allowed: true, retryAfter: 0 }; } }; } } } as unknown as Env;
+  await enforceAuthRateLimit(env, { kind: "signup", ip: "203.0.113.1", asn: 123 });
+  assert.deepEqual(limits.splice(0), [3, 200]);
+  await enforceAuthRateLimit(env, { kind: "signin", ip: "203.0.113.1", account: "person@example.com" });
+  assert.deepEqual(limits.splice(0), [30]);
+  await enforceAuthRateLimit(env, { kind: "signin", ip: "203.0.113.1", account: "person@example.com", failed: true });
+  assert.deepEqual(limits, [10]);
+});
+
 test("authentication limits fail open when Durable Object storage is unavailable", async t => {
   const warnings: unknown[] = [];
   t.mock.method(console, "error", (value: unknown) => { warnings.push(value); });
   const env = { SIGNUP_GUARD_DO: { getByName() { throw new Error("storage unavailable with sensitive context"); } } } as unknown as Env;
   await enforceAuthRateLimit(env, { kind: "signin", ip: "203.0.113.1", account: "private@example.com" });
+  await enforceAuthRateLimit(env, { kind: "signin", ip: "203.0.113.1", account: "private@example.com", failed: true });
   assert.equal(warnings.length, 2);
   assert.doesNotMatch(JSON.stringify(warnings), /private@example|sensitive context|203\.0\.113/);
 });
@@ -53,6 +87,7 @@ test("shared SQLite limiter survives eviction; invites are atomic, revocable and
   writeFileSync(config, JSON.stringify({
     name: "signup-guard-test", main: fileURLToPath(new URL("./fixtures/signup-guard-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    vars: { SIGNUP_ASN_LIMIT: "20" },
     durable_objects: { bindings: [{ name: "SIGNUP_GUARD_DO", class_name: "TestSignupGuardDO" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TestSignupGuardDO"] }],
   }));
@@ -67,7 +102,9 @@ test("shared SQLite limiter survives eviction; invites are atomic, revocable and
   assert.equal((await send("/limit", { kind: "signup", ip: "203.0.113.11" })).status, 429);
   const asnAttempts = await Promise.all(Array.from({ length: 24 }, (_, n) => send("/limit", { kind: "signup", ip: `203.0.114.${n}`, asn: 444 })));
   assert.equal(asnAttempts.filter(r => r.status === 200).length, 20);
-  const signin = await Promise.all(Array.from({ length: 12 }, (_, n) => send("/limit", { kind: "signin", ip: `203.0.115.${n}`, account: "Person@Example.com" })));
+  const ipv6 = await Promise.all(Array.from({ length: 5 }, (_, n) => send("/limit", { kind: "signup", ip: `2001:db8:1234:5678::${n + 1}` })));
+  assert.equal(ipv6.filter(r => r.status === 200).length, 3);
+  const signin = await Promise.all(Array.from({ length: 12 }, (_, n) => send("/limit", { kind: "signin", ip: `203.0.115.${n}`, account: "Person@Example.com", failed: true })));
   assert.equal(signin.filter(r => r.status === 200).length, 10);
   const minted = await (await send("/mint", {})).json() as { code: string; id: string };
   const claims = await Promise.all(["a@example.com", "b@example.com"].map(claim => send("/consume", { code: minted.code, claim })));

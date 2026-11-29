@@ -44,21 +44,23 @@ export async function verifyTurnstile(
   if (typeof input.token !== "string" || !input.token || input.token.length > 2048 || !input.hostname) {
     throw new ApiError(403, "turnstile_required", "Complete the security check and try again.");
   }
-  let accepted = false;
+  let result: { success?: boolean; hostname?: string; action?: string };
   try {
     const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
       method: "POST",
       body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: input.token, ...(input.ip !== "unknown" ? { remoteip: input.ip } : {}) }),
       signal: AbortSignal.timeout(10_000),
     });
-    if (response.ok) {
-      const body = await response.json() as { success?: boolean; hostname?: string; action?: string };
-      accepted = body.success === true && body.hostname === input.hostname && body.action === input.action;
-    }
+    if (!response.ok) throw new Error("Siteverify unavailable");
+    result = await response.json() as typeof result;
+    if (!result || typeof result.success !== "boolean") throw new Error("Invalid Siteverify response");
   } catch {
-    console.warn({ message: "Turnstile validation unavailable", code: "turnstile_unavailable" });
+    console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
+    return;
   }
-  if (!accepted) throw new ApiError(403, "turnstile_failed", "The security check failed or expired. Complete it again and retry.");
+  if (result.success !== true || result.hostname !== input.hostname || result.action !== input.action) {
+    throw new ApiError(403, "turnstile_failed", "The security check failed or expired. Complete it again and retry.");
+  }
 }
 
 export interface SignupInvite {
@@ -71,12 +73,31 @@ export interface SignupInvite {
   createdBy: string;
 }
 
-export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "signin"; ip: string; asn?: number; account?: string }): Promise<void> {
+/** IPv6 privacy addresses from the same /64 share one bucket. URL parsing
+ * canonicalizes equivalent compressed and IPv4-mapped IPv6 spellings. */
+export function authRateLimitIp(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  try {
+    const host = new URL(`http://[${ip}]`).hostname.slice(1, -1);
+    const [left, right] = host.split("::");
+    const before = left ? left.split(":") : [];
+    const after = right ? right.split(":") : [];
+    const groups = right === undefined ? before : [...before, ...Array(8 - before.length - after.length).fill("0"), ...after];
+    if (groups.slice(0, 5).every(group => Number.parseInt(group, 16) === 0) && Number.parseInt(groups[5], 16) === 0xffff) {
+      return [Number.parseInt(groups[6], 16) >> 8, Number.parseInt(groups[6], 16) & 255, Number.parseInt(groups[7], 16) >> 8, Number.parseInt(groups[7], 16) & 255].join(".");
+    }
+    return `${groups.slice(0, 4).map(group => Number.parseInt(group, 16).toString(16)).join(":")}::/64`;
+  } catch { return ip; }
+}
+
+export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "signin"; ip: string; asn?: number; account?: string; failed?: boolean }): Promise<void> {
   if (env.AUTH_RATE_LIMIT_ENABLED === "false") return;
   const windowMs = input.kind === "signup" ? 3_600_000 : positive(env.SIGNIN_WINDOW_SECONDS, 900) * 1000;
-  const dimensions: Array<[string, string, number]> = [["ip", input.ip, positive(input.kind === "signup" ? env.SIGNUP_IP_LIMIT : env.SIGNIN_IP_LIMIT, input.kind === "signup" ? 3 : 30)]];
-  if (input.kind === "signup" && Number.isSafeInteger(input.asn) && input.asn! > 0) dimensions.push(["asn", String(input.asn), positive(env.SIGNUP_ASN_LIMIT, 20)]);
-  if (input.kind === "signin" && input.account) dimensions.push(["account", input.account.trim().toLowerCase(), positive(env.SIGNIN_ACCOUNT_LIMIT, 10)]);
+  const dimensions: Array<[string, string, number]> = [];
+  if (!input.failed) dimensions.push(["ip", authRateLimitIp(input.ip), positive(input.kind === "signup" ? env.SIGNUP_IP_LIMIT : env.SIGNIN_IP_LIMIT, input.kind === "signup" ? 3 : 30)]);
+  if (input.kind === "signup" && Number.isSafeInteger(input.asn) && input.asn! > 0) dimensions.push(["asn", String(input.asn), positive(env.SIGNUP_ASN_LIMIT, 200)]);
+  // Successful sign-ins never consume or consult an account's failed-attempt bucket.
+  if (input.kind === "signin" && input.failed && input.account) dimensions.push(["account", input.account.trim().toLowerCase(), positive(env.SIGNIN_ACCOUNT_LIMIT, 10)]);
   for (const [dimension, value, limit] of dimensions) {
     let result: { allowed: boolean; retryAfter: number };
     try {

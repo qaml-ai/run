@@ -55,7 +55,6 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     if (oauthBusy) { event.preventDefault(); return; }
     if (!siteKey && !needsInvite) return;
     event.preventDefault();
-    if (siteKey && !turnstileToken) { setOauthError("Complete verification before continuing."); return; }
     setOauthBusy(true);
     setOauthError("");
     try {

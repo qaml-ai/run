@@ -334,6 +334,21 @@ function failAuthRedirect(message: string, setCookies: string[] = []): Response 
   return redirectWithCookies(`/console/?error=${encodeURIComponent(message)}`, setCookies);
 }
 
+async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+      if (response.status >= 500 || response.status === 429) throw new Error("GitHub unavailable");
+      if (!response.ok) throw new Error(`GitHub could not verify your ${description}. Check your GitHub authorization and try again.`);
+      return await response.json() as T;
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("GitHub could not verify")) throw error;
+      if (attempt === 1) throw new Error(`GitHub ${description} verification is temporarily unavailable. Your existing session is unchanged. Please retry sign-in shortly.`);
+    }
+  }
+  throw new Error("GitHub verification is temporarily unavailable. Please retry sign-in shortly.");
+}
+
 async function discoverGoogleOidc(issuer: string): Promise<OidcDiscovery> {
   const now = Date.now();
   const cached = oidcCache.get(issuer);
@@ -549,26 +564,18 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         Accept: "application/vnd.github+json",
         "User-Agent": "camelrun-console-v2",
       };
-      const userRes = await fetch(`${apiBase}/user`, { headers: ghHeaders, signal: AbortSignal.timeout(10_000) });
-      if (!userRes.ok) throw new Error("Could not load GitHub profile");
-      const user = (await userRes.json()) as { id?: number; login?: string; name?: string | null; email?: string | null };
+      const user = await fetchGitHubJson<{ id?: number; login?: string; name?: string | null; email?: string | null }>(`${apiBase}/user`, ghHeaders, "profile");
       if (!user.id || !user.login) throw new Error("GitHub account details are unavailable; try again");
 
-      let verifiedEmail: string | null = null;
-      try {
-        const emailsRes = await fetch(`${apiBase}/user/emails`, { headers: ghHeaders, signal: AbortSignal.timeout(10_000) });
-        if (emailsRes.ok) {
-          const emails = (await emailsRes.json()) as Array<{ email?: string; primary?: boolean; verified?: boolean }>;
-          const primary = emails.find(e => e.primary && e.verified && e.email);
-          if (primary?.email) verifiedEmail = primary.email;
-        }
-      } catch {
-        // No verified primary email: the worker will refuse creation of a new account.
-      }
+      const emails = await fetchGitHubJson<Array<{ email?: string; primary?: boolean; verified?: boolean }>>(`${apiBase}/user/emails`, ghHeaders, "email");
+      const primary = emails.find(e => e.primary && e.verified && e.email);
+      const verifiedEmail = primary?.email ?? null;
+      const verifiedEmails = emails.filter(e => e.verified === true && typeof e.email === "string").map(e => e.email!);
 
       const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {
         provider: "github",
         emailVerified: Boolean(verifiedEmail),
+        verifiedEmails,
         authContext: authContext(request, url),
         inviteCode: signupContext?.inviteCode,
         turnstileToken: signupContext?.turnstileToken,
