@@ -8,7 +8,7 @@ export class AbuseTestTenant extends TenantDO {
     super(ctx,{...env,EVENTS_QUEUE:{send:async(message:unknown)=>{
       const alerts=ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
       ctx.storage.kv.put("fixture-alerts",[...alerts,message]);
-    }} as Env["EVENTS_QUEUE"]});
+    }} as unknown as Env["EVENTS_QUEUE"]});
   }
   async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
     if(op==="init" || op==="init-legacy") {
