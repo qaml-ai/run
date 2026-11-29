@@ -12,6 +12,8 @@ Invites are random, hashed in storage, revocable, and single-use by default. The
 
 Password identities record `verified: false`. OAuth records verification only after the provider proves it. There is no email sender, resend endpoint or email verification gate in this release. `worker/src/email-sender.ts` defines the future `EmailSender` interface. Adding password verification requires choosing a sender, persisting hashed expiring single-use tokens, delivering links, consuming them and only then setting the flag. Existing password sign-in must remain usable during that rollout.
 
+GitHub usernames never authenticate an account. A legacy account without an immutable provider ID can link through a matching verified email; otherwise it needs operator recovery. OAuth cannot silently attach to an existing password account while retaining an unverified password. Those accounts need explicit recovery/linking through support.
+
 ## Configuration
 
 Set these on the v2 Worker unless noted. All numeric values are strings in Wrangler configuration. Positive values override the defaults; invalid numeric values use the default.
@@ -67,3 +69,15 @@ Suspension history is durable and visible in ops. `tenant_abuse_suspended` is al
 7. Monitor rate-limit, quota and suspension logs. Tune thresholds through configuration and account-specific quota increases. Turning off auto-suspension does not automatically unsuspend accounts; use the audited operator action.
 
 No email-provider setup is required for OAuth-only signup. Verified-email password signup is deferred until a sender is selected.
+
+## Validation
+
+Validated on 2026-11-29 using committed `git archive` snapshots on disposable Sprites in the `camelai` organization. No local tests, production calls or deployment were used.
+
+- Authentication and ops: signup modes, provider verification, existing password sign-in, Turnstile, shared limiter eviction/concurrency, disposable domains, invitations, legacy identity linking, ops HTTP and MCP mutations.
+- Runtime: real HTTP quota admission, paying/operator/staff exemptions, storage inventory and pagination, R2 completion races, concurrent VM reservations, suspension and unsuspend, repeated failed checkpoints, ref-CAS reservation release, and camelFS ownership/recovery.
+- Regression: skills, image streaming/quarantine, SVG rendering, media, OAuth/MCP, billing admission, and console sign-in/Turnstile/ops UI.
+- Root and v2 typechecks, console build, Worker and ingress bundles, Go vet and the complete Go test suite passed. The Go suite ran in an isolated root PID namespace to preserve its production process-isolation assumptions.
+- The production Worker bundle passed `--dry-run --containers-rollout none`, and the Linux amd64 daemon compiled with `CGO_ENABLED=0`. Docker was unavailable on the test Sprite, so the full container image build remains a Docker-capable CI/release check before rollout.
+
+The full TypeScript suite was not run; validation used the focused files above.
