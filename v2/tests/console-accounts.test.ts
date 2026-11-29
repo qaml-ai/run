@@ -19,20 +19,20 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
       compatibility_date: "2026-03-01",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: {
+      vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_URL: "http://127.0.0.1:9",
       },
       durable_objects: {
         bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
         ],
       },
       migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
       ],
     }),
@@ -54,12 +54,12 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     });
 
   // 0. Unauthenticated admin calls are rejected
-  const unauth = await adminPost("/v2/admin/console/oauth-login", { provider: "github", externalId: "1" }, false);
+  const unauth = await adminPost("/v2/admin/console/oauth-login", { provider: "github", emailVerified: true, externalId: "1" }, false);
   assert.equal(unauth.status, 401);
 
   // 1. First GitHub OAuth login provisions a v2 tenant + working console API key
   const gh1Res = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "9001",
     email: "dev@example.com",
     login: "devuser",
@@ -81,7 +81,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
 
   // 2. Subsequent Google OAuth login with the same verified email resolves to the SAME tenant
   const googRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "google",
+    provider: "google", emailVerified: true,
     externalId: "goog-sub-555",
     email: "DEV@EXAMPLE.COM",
     name: "Dev User",
@@ -154,7 +154,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
 
   // Signing in via GitHub with matching login lands directly in the pre-seeded tenant with $75 balance
   const linkedGhRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "7777",
     login: "mikeys",
     name: "Miguel",

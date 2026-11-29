@@ -10,6 +10,7 @@
   "preview_urls": false,
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "SIGNUP_MODE": "oauth_only",
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_SELF_URL": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev",
@@ -30,6 +31,7 @@
   "durable_objects": {
     "code_update_strategy": { "mode": "deferred", "max_delay": 86400 },
     "bindings": [
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
       { "name": "TENANT_DO", "class_name": "TenantDO" },
       { "name": "AGENT_DO", "class_name": "AgentDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
@@ -50,6 +52,7 @@
   ],
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["TenantDO", "AgentDO"] },
-    { "tag": "v2", "new_sqlite_classes": ["CamelfsLineageDO", "CamelfsContainerDO"] }
+    { "tag": "v2", "new_sqlite_classes": ["CamelfsLineageDO", "CamelfsContainerDO"] },
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] }
   ]
 }

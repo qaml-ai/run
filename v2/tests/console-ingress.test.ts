@@ -89,8 +89,10 @@ test("advertises configured auth methods without API key sign-in", async () => {
     github: true,
     google: true,
     password: true,
-    signup: true,
-    open: true,
+    signup: false,
+    signup_mode: "oauth_only",
+    turnstile_site_key: null,
+    open: false,
   });
 });
 
@@ -250,7 +252,7 @@ test("GitHub sessions never replace missing verified email with stored account e
   assert.equal(session?.email, null);
   assert.equal(session?.login, "current-user");
   assert.equal(session?.provider, "github");
-  assert.equal(session?.identityVerified, true);
+  assert.equal(session?.identityVerified, undefined);
 });
 
 test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async t => {
@@ -457,4 +459,90 @@ test("only an explicit true identity verification marker survives session openin
     const opened = await openConsoleSession(token, SESSION_SECRET);
     assert.equal(opened?.identityVerified, identityVerified === true ? true : undefined);
   }
+});
+
+test("OAuth signup binds encrypted invite/challenge to state and forwards trusted network context", async t => {
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "test-only-oauth" });
+    if (url.endsWith("/user")) return Response.json({ id: 8877, login: "invitee" });
+    if (url.endsWith("/user/emails")) return Response.json([
+      { email: "secondary@example.com", primary: false, verified: true },
+      { email: "primary@example.com", primary: true, verified: true },
+    ]);
+    throw new Error("Unexpected provider request");
+  });
+  const calls: Array<Record<string, unknown>> = [];
+  const env = {
+    ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
+    ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
+    V2: { async fetch(request: Request) {
+      calls.push(await request.json() as Record<string, unknown>);
+      return Response.json({ tenantId: "tnt_test", apiKey: "cr_live_tnt_test.example", email: "primary@example.com", login: "invitee", name: "Invitee" });
+    } },
+  };
+  const crossOrigin = await worker.fetch(new Request("https://run.camelai.com/console/auth/github", {
+    method: "POST", headers: { Origin: "https://evil.example", "X-Agent-Runtime-Console": "1", "Content-Type": "application/json" }, body: "{}",
+  }), env);
+  assert.equal(crossOrigin.status, 403);
+  const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/github", {
+    method: "POST", headers: { Origin: "https://run.camelai.com", "X-Agent-Runtime-Console": "1", "Content-Type": "application/json" },
+    body: JSON.stringify({ inviteCode: "test-only-invite", turnstileToken: "test-only-challenge" }),
+  }), env);
+  assert.equal(start.status, 200);
+  const state = new URL((await start.json() as { url: string }).url).searchParams.get("state")!;
+  const cookies = getSetCookies(start);
+  const signupCookie = cookiePair(cookies, "cr_oauth_signup");
+  assert.ok(!signupCookie.includes("test-only-invite"));
+  assert.ok(!signupCookie.includes("test-only-challenge"));
+  const callbackRequest = new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${encodeURIComponent(state)}`, {
+    headers: { Cookie: `${cookiePair(cookies, "cr_oauth_state")}; ${signupCookie}`, "CF-Connecting-IP": "203.0.113.5" },
+  });
+  Object.defineProperty(callbackRequest, "cf", { value: { asn: 64500 } });
+  const callback = await worker.fetch(callbackRequest, env);
+  assert.equal(callback.status, 302);
+  assert.equal(calls[0]!.email, "primary@example.com");
+  assert.equal(calls[0]!.emailVerified, true);
+  assert.equal(calls[0]!.inviteCode, "test-only-invite");
+  assert.equal(calls[0]!.turnstileToken, "test-only-challenge");
+  assert.deepEqual(calls[0]!.authContext, { ip: "203.0.113.5", asn: 64500, hostname: "run.camelai.com" });
+
+  // A modified sealed cookie cannot inject either field into the trusted admin call.
+  await worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${encodeURIComponent(state)}`, {
+    headers: { Cookie: `${cookiePair(cookies, "cr_oauth_state")}; ${signupCookie}tampered` },
+  }), env);
+  assert.equal(calls[1]!.inviteCode, undefined);
+  assert.equal(calls[1]!.turnstileToken, undefined);
+});
+
+test("GitHub does not use a verified secondary address when the primary address is unverified", async t => {
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "test-only-oauth" });
+    if (url.endsWith("/user")) return Response.json({ id: 7766, login: "unverified" });
+    if (url.endsWith("/user/emails")) return Response.json([
+      { email: "secondary@example.com", primary: false, verified: true },
+      { email: "primary@example.com", primary: true, verified: false },
+    ]);
+    throw new Error("Unexpected provider request");
+  });
+  let captured: Record<string, unknown> | undefined;
+  const env = {
+    ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
+    ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
+    V2: { async fetch(request: Request) {
+      captured = await request.json() as Record<string, unknown>;
+      return Response.json({ error: { code: "verified_email_required", message: "A verified primary email is required." } }, { status: 403 });
+    } },
+  };
+  const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/github"), env);
+  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+  const response = await worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${encodeURIComponent(state)}`, {
+    headers: { Cookie: cookiePair(getSetCookies(start), "cr_oauth_state") },
+  }), env);
+  assert.equal(captured?.email, null);
+  assert.equal(captured?.emailVerified, false);
+  assert.match(response.headers.get("location")!, /verified%20primary/);
 });

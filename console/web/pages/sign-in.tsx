@@ -1,10 +1,13 @@
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
 import { Github } from "lucide-react";
 import { PixelButton } from "@/components/ui/pixel-button";
 import { Separator } from "@/components/ui/separator";
 import { AuthLayout } from "@/components/auth-layout";
 import { ErrorAlert } from "@/components/common";
-import { useApi } from "@/lib/api";
+import { api, useApi } from "@/lib/api";
+import { Turnstile } from "@/components/turnstile";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { startNext } from "@/lib/onboarding";
 import { consoleLoginUrl, signupSource } from "@/lib/signup-source";
 import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
@@ -32,6 +35,8 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     password?: boolean;
     signup?: boolean;
     open?: boolean;
+    signup_mode?: "open" | "oauth_only" | "invite";
+    turnstile_site_key?: string | null;
   }>("/console/auth/methods");
   const [mode, setMode] = useState<Mode>(() => (location.pathname === MODE_PATHS.signup ? "signup" : "signin"));
   const choose = (chosen: Mode) => {
@@ -39,9 +44,34 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     setMode(chosen);
   };
 
+  const [inviteCode, setInviteCode] = useState(() => new URLSearchParams(location.search).get("invite") ?? "");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [oauthError, setOauthError] = useState("");
+  const [oauthAttempt, setOauthAttempt] = useState(0);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const siteKey = methods.data?.turnstile_site_key;
+  const needsInvite = methods.data?.signup_mode === "invite";
+  async function startOAuth(event: MouseEvent<HTMLAnchorElement>, provider: "github" | "google") {
+    if (oauthBusy) { event.preventDefault(); return; }
+    if (!siteKey && !needsInvite) return;
+    event.preventDefault();
+    if (siteKey && !turnstileToken) { setOauthError("Complete verification before continuing."); return; }
+    setOauthBusy(true);
+    setOauthError("");
+    try {
+      const result = await api<{ url: string }>(consoleLoginUrl(provider, next, source), {
+        method: "POST", body: { ...source, next, inviteCode, turnstileToken },
+      });
+      location.assign(result.url);
+    } catch (caught) {
+      setOauthError(caught instanceof Error ? caught.message : "Could not start sign-in.");
+      setOauthAttempt(attempt => attempt + 1);
+      setOauthBusy(false);
+    }
+  }
   const providers = !!(methods.data?.github || methods.data?.google);
   const error = new URLSearchParams(location.search).get("error") ?? "";
-  const shown: Mode = mode === "signup" && methods.data?.signup ? "signup" : "signin";
+  const shown: Mode = mode;
 
   return (
     <AuthLayout>
@@ -57,26 +87,34 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           )}
         </div>
 
-        <ErrorAlert error={error || undefined} title="Sign-in failed" className="mb-0" />
+        <ErrorAlert error={oauthError || error || undefined} title="Sign-in failed" className="mb-0" />
 
+        {needsInvite && (
+          <div className="grid gap-1.5">
+            <Label htmlFor="invite-code">Invite code <span className="text-muted-foreground">(new accounts)</span></Label>
+            <Input id="invite-code" value={inviteCode} onChange={event => setInviteCode(event.target.value)} autoComplete="off" />
+          </div>
+        )}
+        {shown === "signup" && !methods.data?.signup && (
+          <p className="text-sm text-muted-foreground">Create your account with GitHub or Google using a verified primary email address.</p>
+        )}
         {providers && (
           <div className="flex flex-col gap-3">
+            <Turnstile siteKey={siteKey} action="signup" onToken={setTurnstileToken} resetKey={oauthAttempt} />
             {methods.data?.github && (
-              <PixelButton size="hero" href={consoleLoginUrl("github", next, source)} className="w-full">
+              <PixelButton size="hero" href={consoleLoginUrl("github", next, source)} onClick={event => { void startOAuth(event, "github"); }} aria-disabled={oauthBusy} className="w-full">
                 <Github className="size-3.5" aria-hidden="true" />
                 Continue with GitHub
               </PixelButton>
             )}
             {methods.data?.google && (
-              <PixelButton size="hero" href={consoleLoginUrl("google", next, source)} className="w-full">
+              <PixelButton size="hero" href={consoleLoginUrl("google", next, source)} onClick={event => { void startOAuth(event, "google"); }} aria-disabled={oauthBusy} className="w-full">
                 <GoogleMark className="size-3.5" />
                 Continue with Google
               </PixelButton>
             )}
             <p className="text-muted-foreground text-center text-xs text-balance">
-              {!methods.data?.github
-                ? "Any Google account can sign up."
-                : `Any GitHub${methods.data?.google ? " or Google" : ""} account can sign up.`}
+              {needsInvite ? "New accounts require an operator-issued invite code." : "New accounts need a verified primary email address."}
             </p>
           </div>
         )}
@@ -88,12 +126,12 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 <Separator className="flex-1" />or<Separator className="flex-1" />
               </div>
             )}
-            {shown === "signup" ? (
-              <SignUpForm onSignedIn={onSignedIn} next={next} source={source} />
-            ) : (
-              <PasswordForm onSignedIn={onSignedIn} next={next} secondary={providers} />
-            )}
-            {(methods.data.signup || shown !== "signin") && (
+            {shown === "signup" && methods.data?.signup ? (
+              <SignUpForm onSignedIn={onSignedIn} next={next} source={source} turnstileSiteKey={siteKey} inviteCode={inviteCode} />
+            ) : shown === "signin" ? (
+              <PasswordForm onSignedIn={onSignedIn} next={next} secondary={providers} turnstileSiteKey={siteKey} />
+            ) : null}
+            {(providers || methods.data.signup || shown !== "signin") && (
               <p className="text-muted-foreground text-center text-sm">
                 {shown === "signin" ? (
                   <>
@@ -103,7 +141,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                       className="text-foreground underline underline-offset-4"
                       onClick={() => choose("signup")}
                     >
-                      Sign up with email
+                      {methods.data.signup ? "Sign up with email" : "Sign up"}
                     </button>
                   </>
                 ) : (

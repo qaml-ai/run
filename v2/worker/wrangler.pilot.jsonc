@@ -10,6 +10,7 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "SIGNUP_MODE": "oauth_only",
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_SELF_URL": "https://run-v2-pilot.camelai.dev",
@@ -50,6 +51,7 @@
       "max_delay": 86400
     },
     "bindings": [
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
       {
         "name": "TENANT_DO",
         "class_name": "TenantDO"
@@ -94,7 +96,8 @@
         "CamelfsLineageDO",
         "CamelfsContainerDO"
       ]
-    }
+    },
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] }
   ],
   "account_id": "85bbd288051330fb51ee1c86031a299b",
   "workers_dev": false,

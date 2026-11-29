@@ -1,7 +1,7 @@
-import app, { AgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
+import app, { AgentDO, SignupGuardDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 
-export { AgentDO };
+export { AgentDO, SignupGuardDO };
 
 /**
  * TenantDO whose R2 binding can be switched to a failing one, so the legacy infra-credit import's failure path

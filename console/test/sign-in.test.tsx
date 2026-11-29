@@ -146,3 +146,22 @@ describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
     }
   });
 });
+
+it("oauth_only signup displays provider signup and preserves the existing password login form", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only" })));
+  render(<SignIn onSignedIn={() => {}} />);
+  expect(await screen.findByRole("button", { name: "Sign in with email" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Sign up with email" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
+  expect(screen.getByText(/Create your account with GitHub or Google/)).toBeTruthy();
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(screen.getByRole("link", { name: /Continue with GitHub/ })).toBeTruthy();
+});
+
+it("invite mode shows one invite input for new accounts", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ github: true, google: true, password: true, signup: true, signup_mode: "invite" })));
+  render(<SignIn onSignedIn={() => {}} />);
+  expect(await screen.findByLabelText(/Invite code/)).toBeTruthy();
+  expect(screen.getAllByLabelText(/Invite code/)).toHaveLength(1);
+  expect(screen.getByText("New accounts require an operator-issued invite code.")).toBeTruthy();
+});

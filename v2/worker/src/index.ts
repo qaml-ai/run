@@ -74,6 +74,7 @@ import { bridgeEvents } from "./sse-bridge.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { getTenantStub, TenantDO } from "./tenant-do.ts";
+import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
   handleAdminElevenLabsDiagnostics,
@@ -108,6 +109,7 @@ import {
 } from "./webhooks.ts";
 
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO };
+export { SignupGuardDO } from "./signup-guard-do.ts";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -1928,6 +1930,14 @@ const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 const DUMMY_PASSWORD_HASH = "0".repeat(64);
 const DUMMY_PASSWORD_SALT = "0".repeat(32);
 
+function consoleAuthContext(raw: { ip?: unknown; asn?: unknown; hostname?: unknown } | undefined) {
+  return {
+    ip: typeof raw?.ip === "string" && raw.ip.length <= 64 ? raw.ip : "unknown",
+    ...(typeof raw?.asn === "number" && Number.isInteger(raw.asn) && raw.asn >= 0 ? { asn: raw.asn } : {}),
+    hostname: typeof raw?.hostname === "string" ? raw.hostname : "",
+  };
+}
+
 function normalizeConsoleEmail(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim().toLowerCase();
@@ -1954,29 +1964,35 @@ async function ensureTenantConsoleKey(
   const tenantStub = getTenantStub(env, tenantId);
   const profile = await tenantStub.getProfile();
   const minted = await mintTenantApiKey(tenantId);
+  const addKey = () => tenantStub.createApiKey({
+    id: minted.id, name: "console-session", prefix: minted.prefix, keyHash: minted.keyHash, scopes: ["*"],
+  });
   if (!profile) {
-    await tenantStub.initTenant({
-      tenantId,
-      name: displayName,
-      tier: "pro",
-      initialCreditsUsd,
-      initialInfraCreditUsd,
-      keyId: minted.id,
-      keyPrefix: minted.prefix,
-      keyHash: minted.keyHash,
-    });
+    try {
+      await tenantStub.initTenant({
+        tenantId, name: displayName, tier: "pro", initialCreditsUsd, initialInfraCreditUsd,
+        keyId: minted.id, keyPrefix: minted.prefix, keyHash: minted.keyHash,
+      });
+    } catch (error) {
+      // Concurrent signups share a reserved tenant. Only a committed competing
+      // initialization permits retrying key creation; storage failures still propagate.
+      if (!await tenantStub.getProfile()) throw error;
+      await addKey();
+    }
   } else {
-    await tenantStub.createApiKey({
-      id: minted.id,
-      name: "console-session",
-      prefix: minted.prefix,
-      keyHash: minted.keyHash,
-      scopes: ["*"],
-    });
+    await addKey();
   }
   const sealedConsoleKey = await sealSecret(minted.token, env.VAULT_SECRET);
   return { apiKey: minted.token, sealedConsoleKey };
 }
+
+app.post("/v2/admin/console/auth-config", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  return c.json({
+    signupMode: signupMode(c.env),
+    turnstileSiteKey: c.env.TURNSTILE_SITE_KEY && c.env.TURNSTILE_SECRET ? c.env.TURNSTILE_SITE_KEY : null,
+  });
+});
 
 app.post("/v2/admin/console/oauth-login", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
@@ -1984,6 +2000,10 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   }
   const body = (await c.req.json().catch(() => ({}))) as {
     provider?: unknown;
+    emailVerified?: unknown;
+    authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
+    turnstileToken?: unknown;
+    inviteCode?: unknown;
     externalId?: unknown;
     email?: unknown;
     login?: unknown;
@@ -1997,7 +2017,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   if (!provider || !externalId) {
     throw new ApiError(400, "invalid_request", "`provider` ('github' | 'google') and `externalId` are required");
   }
-  const email = normalizeConsoleEmail(body.email);
+  const email = body.emailVerified === true ? normalizeConsoleEmail(body.email) : null;
   const login = typeof body.login === "string" && body.login.trim() ? body.login.trim() : email;
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
   const rawSource =
@@ -2014,7 +2034,16 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
   const existing = await accountsStub.lookupConsoleAccount({ identityKeys, email });
-  const tenantId = existing?.tenantId ?? randomId("tnt", 8);
+  if (!existing) {
+    if (!email || body.emailVerified !== true) {
+      throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
+    }
+    const context = consoleAuthContext(body.authContext);
+    await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
+    await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
+    if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
+  }
+  const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, email!, randomId("tnt", 8));
   const displayName = name || login || email || `${provider}-${externalId}`;
   // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
   // Every new self-serve tenant receives $5 BYOK infra-only credit, granted atomically with the tenant itself.
@@ -2033,6 +2062,11 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     initialCreditsUsd,
     initialInfraCreditUsd,
   );
+  if (!existing || (email && body.emailVerified === true)) {
+    await getTenantStub(c.env, tenantId).configureAbuseIdentity({
+      kind: "self_serve", email, verified: body.emailVerified === true, provider, existingOnly: Boolean(existing),
+    });
+  }
   const saved = await accountsStub.saveConsoleAccount({
     accountId: existing?.id,
     tenantId,
@@ -2065,8 +2099,14 @@ app.post("/v2/admin/console/password-signup", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
   }
+  if (signupMode(c.env) === "oauth_only") {
+    throw new ApiError(403, "oauth_signup_required", "Create your account with GitHub or Google. Existing accounts can still sign in with email and password.");
+  }
   const body = (await c.req.json().catch(() => ({}))) as {
     email?: unknown;
+    authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
+    turnstileToken?: unknown;
+    inviteCode?: unknown;
     password?: unknown;
     name?: unknown;
     signupSource?: unknown;
@@ -2077,6 +2117,10 @@ app.post("/v2/admin/console/password-signup", async (c) => {
   if (!email) {
     throw new ApiError(400, "invalid_email", "Enter a valid email address");
   }
+  assertSignupEmailAllowed(c.env, email);
+  const context = consoleAuthContext(body.authContext);
+  await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
+  await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
   const password = typeof body.password === "string" ? body.password : "";
   if (password.length < 8 || password.length > 256) {
     throw new ApiError(400, "invalid_password", "Password must be between 8 and 256 characters");
@@ -2096,8 +2140,9 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     throw new ApiError(409, "email_exists", "An account with this email already exists");
   }
 
+  if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
   const { hash, salt } = await hashPassword(password);
-  const tenantId = randomId("tnt", 8);
+  const tenantId = await claimSignupTenant(c.env, email, randomId("tnt", 8));
   if (signupSource) {
     // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
     // console's retry redoes the whole thing. Nothing here is swallowed.
@@ -2113,6 +2158,7 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     0,
     SELF_SERVE_INFRA_CREDIT_USD,
   );
+  await getTenantStub(c.env, tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: false, provider: "password" });
   const saved = await accountsStub.saveConsoleAccount({
     tenantId,
     identityKeys: [`email:${email}`],
@@ -2150,8 +2196,11 @@ app.post("/v2/admin/console/password-login", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
   }
-  const body = (await c.req.json().catch(() => ({}))) as { email?: unknown; password?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as { email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown };
   const email = normalizeConsoleEmail(body.email);
+  const context = consoleAuthContext(body.authContext);
+  await enforceAuthRateLimit(c.env, { kind: "signin", ...context, account: email ?? "invalid" });
+  await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signin" });
   const password = typeof body.password === "string" ? body.password : "";
   if (!email || !password || password.length > 256) {
     throw new ApiError(401, "unauthorized", "Wrong email or password");
@@ -2250,6 +2299,7 @@ registerOpsRoutes(app);
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
+    warnAbuseConfiguration(env);
     return app.fetch(request, env, ctx);
   },
   async queue(

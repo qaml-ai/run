@@ -23,10 +23,10 @@ test("infra credit lives in TenantDO SQLite: atomic with the ledger, idempotent 
     main: fileURLToPath(new URL("./fixtures/infra-credit-worker.ts", import.meta.url)),
     compatibility_date: "2026-03-01",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    vars: { ADMIN_SECRET: ADMIN_KEY, VAULT_SECRET: "fixture-infra-credit-vault-32-bytes!" },
+    vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false", ADMIN_SECRET: ADMIN_KEY, VAULT_SECRET: "fixture-infra-credit-vault-32-bytes!" },
     r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "test-media-bucket" }],
-    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
+    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] }],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -138,12 +138,12 @@ test("infra credit lives in TenantDO SQLite: atomic with the ledger, idempotent 
     assert.equal((await infra(retriedTenant))?.remainingUsd, 5);
 
     // OAuth sign-up grants once; a later sign-in of the same identity grants nothing more.
-    const first = await oauth({ provider: "google", externalId: "goog-1", email: "goog@example.com", name: "G", signupSource: { ref: "run-slack" } });
+    const first = await oauth({ provider: "google", emailVerified: true, externalId: "goog-1", email: "goog@example.com", name: "G", signupSource: { ref: "run-slack" } });
     assert.equal(first.status, 200, await first.clone().text());
     const g = (await first.json()) as { tenantId: string; created: boolean };
     assert.equal(g.created, true);
     assert.equal((await infra(g.tenantId))?.remainingUsd, 5);
-    const again = await oauth({ provider: "google", externalId: "goog-1", email: "goog@example.com", name: "G" });
+    const again = await oauth({ provider: "google", emailVerified: true, externalId: "goog-1", email: "goog@example.com", name: "G" });
     assert.equal(again.status, 200);
     assert.equal(((await again.json()) as { created: boolean }).created, false);
     assert.equal((await infra(g.tenantId))?.remainingUsd, 5);

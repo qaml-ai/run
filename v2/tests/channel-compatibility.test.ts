@@ -44,11 +44,11 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
       AZURE_OPENAI_SOL_API_KEY: "fixture-provider-key",
     },
     durable_objects: { bindings: [
-      { name: "TENANT_DO", class_name: "TenantDO" },
+      { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
       { name: "AGENT_DO", class_name: "AgentDO" },
       { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
     ], code_update_strategy: { mode: "deferred", max_delay: 86400 } },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+    migrations: [{ tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO", "VoiceCallDO"] }],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await unstable_startWorker({
@@ -95,7 +95,7 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
       assert.equal(credited.balanceUsd, 5);
     }
     const login = await json(await request("/v2/admin/console/oauth-login", "POST", {
-      provider: "google", externalId: "verified-google-user", email: "legacy@example.com",
+      provider: "google", emailVerified: true, externalId: "verified-google-user", email: "legacy@example.com",
     }, admin));
     assert.equal(login.tenantId, tenant.tenantId);
     assert.equal(login.created, false);
