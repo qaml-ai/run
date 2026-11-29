@@ -64,7 +64,16 @@ A command in flight keeps its VM out of every reaper for `timeoutS + 120 s` (`ti
 capped at 1170 s so the container call always outlasts it): the dispatch stamps
 `vms.busy_until` in SQLite, so a reaper on a fresh isolate after an eviction honours it too, and
 a VM is only reaped when no command is running. An idle VM is reaped after
-`CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command. `GET
+`CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command.
+
+The lineage DO's SQLite file is bounded: `hot_blobs` (blobs up to 256 KiB) and `meta_objects`
+(tree and commit JSON) are caches over R2 pruned oldest-first to 1 GiB and 512 MiB per lineage,
+`exec_receipts` live 24 h and stopped VM rows 7 days; rows still pending in `r2_outbox` and the
+current ref head are never pruned, and `commit_index` (commit membership, 64 B per commit) is
+permanent. Maintenance runs from the DO alarm every 15 min once the file passes 256 MiB and logs
+a `camelfs_lineage_storage` line (warn at 5 GiB, error at 8 GiB; the platform cap is 10 GiB).
+`GET /v2/internal/camelfs/lineages/:lineage/storage` (admin) reports sizes; `?prune=1` runs a
+pass now. `GET
 /v2/internal/camelfs/lineages/:lineage/vms` (admin) lists a lineage's VM rows and states.
 
 ## Production v2 route

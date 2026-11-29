@@ -40,6 +40,10 @@ export interface Env {
   CAMELFS_CONTAINER_INSTANCE?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
+  /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
+  CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
+  CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES?: string;
+  CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES?: string;
   TOOL_IDENTITY_ISSUER?: string;
   TOOL_IDENTITY_PRIVATE_JWK?: string;
   DEFAULT_MODEL?: string;

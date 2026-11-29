@@ -43,6 +43,15 @@ async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
 }
 
+interface StorageStatsView {
+  databaseSizeBytes: number;
+  hotBlobs: { rows: number; bytes: number };
+  metaObjects: { rows: number; bytes: number };
+  commitIndex: { rows: number };
+  lastMaintenanceAt: number;
+  maintenance: { ran: boolean } | null;
+}
+
 describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLineageDO + R2 <-> live FUSE containerd)", () => {
   let tempDir: string;
   let containerProc: ChildProcess | undefined;
@@ -89,6 +98,10 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
             CAMELFS_BACKEND: "cloudflare",
             CAMELFS_URL: "",
             CAMELFS_SELF_URL: workerUrl,
+            // Tiny storage budgets so the maintenance pass actually prunes in test 1.
+            CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",
+            CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "1",
+            CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
             CAMELFS_INTERNAL_SECRET: INTERNAL_SECRET,
             CAMELFS_CONTAINER_URL: containerUrl,
             DEFAULT_MODEL: "mock/default",
@@ -209,6 +222,33 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     const outbox = (await outboxRes.json()) as { pending: number; r2Exists: boolean };
     assert.equal(outbox.pending, 0);
     assert.equal(outbox.r2Exists, true);
+
+    // Storage maintenance: hot blobs and tree/commit JSON are caches over R2 and are pruned to
+    // their budgets (1 byte here) once the outbox is empty, except the current ref's tree and
+    // commit. Reads keep working from R2 and old commits still resolve through commit_index.
+    const storageUrl = `${workerUrl}/v2/internal/camelfs/lineages/${encodeURIComponent(repo.lineage)}/storage`;
+    const beforeRes = await fetch(storageUrl, { headers: { "X-Admin-Key": ADMIN_SECRET } });
+    assert.equal(beforeRes.status, 200);
+    const before = (await beforeRes.json()) as StorageStatsView;
+    assert.ok(before.hotBlobs.rows >= 2, `expected cached blobs: ${JSON.stringify(before)}`);
+    assert.ok(before.metaObjects.rows >= 5, `expected cached trees+commits: ${JSON.stringify(before)}`);
+    assert.equal(before.commitIndex.rows, 3);
+    assert.ok(before.databaseSizeBytes > 0);
+
+    const pruneRes = await fetch(`${storageUrl}?prune=1`, { headers: { "X-Admin-Key": ADMIN_SECRET } });
+    assert.equal(pruneRes.status, 200);
+    const after = (await pruneRes.json()) as StorageStatsView;
+    assert.equal(after.maintenance?.ran, true);
+    assert.equal(after.hotBlobs.rows, 0, `hot blobs not pruned: ${JSON.stringify(after)}`);
+    assert.equal(after.metaObjects.rows, 2, `only the ref head tree+commit stay: ${JSON.stringify(after)}`);
+    assert.equal(after.commitIndex.rows, 3, "commit membership is never pruned");
+    assert.ok(after.lastMaintenanceAt > 0);
+    assert.equal((await camel.repos.read(repo.repoId, { path: "src/index.ts" })).content, "export const greeting = 'updated_cf';\n");
+    assert.equal(
+      (await camel.repos.read(repo.repoId, { path: "src/index.ts", at: w1.commit })).content,
+      "export const greeting = 'hello_cf';\n",
+    );
+    assert.equal((await camel.repos.history(repo.repoId, { limit: 10 })).commits.length, 3);
 
     // O(1) fork shares R2 objects and isolates writes
     const forkRes = await fetch(`${workerUrl}/v2/repos/${encodeURIComponent(repo.repoId)}/fork`, {

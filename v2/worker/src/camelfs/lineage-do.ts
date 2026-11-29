@@ -164,6 +164,36 @@ const STOP_SYNC_MAX_FAILURES = 5;
 // A failed async outbox flush retries from the alarm after this delay.
 const OUTBOX_RETRY_MS = 5_000;
 
+// Storage maintenance. Everything in hot_blobs, meta_objects and exec_receipts is a cache or a
+// receipt reconstructible from (or no longer needed after) R2, so the DO SQLite file must never
+// reach the 10 GB cap: a busy repo commits a whole tree JSON per write_file and a blob per
+// changed file. Budgets are per lineage; rows still pending in r2_outbox are never pruned.
+const HOT_BLOBS_BUDGET_BYTES = 1024 * 1024 * 1024;
+const META_OBJECTS_BUDGET_BYTES = 512 * 1024 * 1024;
+const EXEC_RECEIPTS_TTL_MS = 24 * 60 * 60_000;
+const VM_ROWS_TTL_MS = 7 * 24 * 60 * 60_000;
+const MAINTENANCE_INTERVAL_MS = 15 * 60_000;
+// Below this file size no byte sums are computed at all (the common small lineage).
+const MAINTENANCE_SUM_MIN_BYTES = 256 * 1024 * 1024;
+const MAINTENANCE_MAX_DELETES_PER_RUN = 5_000;
+const STORAGE_WARN_BYTES = 5 * 1024 * 1024 * 1024;
+const STORAGE_ERROR_BYTES = 8 * 1024 * 1024 * 1024;
+const LAST_MAINTENANCE_KEY = "camelfs:lastMaintenanceAt";
+
+export interface CamelFsLineageStorageStats {
+  lineage: string;
+  databaseSizeBytes: number;
+  hotBlobs: { rows: number; bytes: number; budgetBytes: number };
+  metaObjects: { rows: number; bytes: number; budgetBytes: number };
+  execReceipts: { rows: number };
+  vms: { rows: number; running: number };
+  commitIndex: { rows: number };
+  outboxPending: number;
+  lastMaintenanceAt: number;
+  warnBytes: number;
+  errorBytes: number;
+}
+
 function isVmLostError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
 }
@@ -291,6 +321,22 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         hash TEXT PRIMARY KEY
       );
     `);
+    const metaColumns = new Set(
+      (this.sql.exec(`PRAGMA table_info(meta_objects)`).toArray() as unknown as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!metaColumns.has("size")) {
+      this.sql.exec(`ALTER TABLE meta_objects ADD COLUMN size INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!metaColumns.has("created_at")) {
+      this.sql.exec(`ALTER TABLE meta_objects ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`);
+    }
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS idx_meta_objects_created ON meta_objects (created_at);
+      CREATE INDEX IF NOT EXISTS idx_hot_blobs_updated ON hot_blobs (updated_at);
+      CREATE INDEX IF NOT EXISTS idx_exec_receipts_created ON exec_receipts (created_at);
+    `);
     const vmColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(vms)`).toArray() as unknown as Array<{ name: string }>).map((c) => c.name),
     );
@@ -300,6 +346,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!vmColumns.has("busy_until")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN busy_until INTEGER NOT NULL DEFAULT 0`);
     }
+  }
+
+  private putMetaRow(kind: "tree" | "commit", hash: string, json: string): void {
+    this.sql.exec(
+      `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body, size, created_at) VALUES (?, ?, ?, ?, ?)`,
+      hash,
+      kind,
+      json,
+      json.length,
+      Date.now(),
+    );
   }
 
   private getHotBlob(hash: string): Uint8Array | null {
@@ -377,6 +434,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   private triggerAsyncOutboxFlush(): void {
+    this.scheduleMaintenanceAlarm();
     this.ctx.waitUntil(
       this.flushOutboxToR2().catch(async (err) => {
         console.warn("camelfs: outbox flush failed; retrying from alarm", err instanceof Error ? err.message : String(err));
@@ -390,6 +448,167 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const existing = await this.ctx.storage.getAlarm();
     if (existing !== null && existing <= at) return;
     await this.ctx.storage.setAlarm(at);
+  }
+
+  // ---- Storage maintenance ----
+
+  private lastMaintenanceAt(): number {
+    return Number(this.ctx.storage.kv.get(LAST_MAINTENANCE_KEY) ?? 0);
+  }
+
+  /** Budgets are constants in production; the env overrides exist so tests can exercise pruning. */
+  private storageBudgets(): { hotBlobs: number; metaObjects: number; sumMin: number } {
+    const num = (v: string | undefined, dflt: number): number => {
+      const n = Number(v);
+      return v !== undefined && v !== "" && Number.isFinite(n) && n >= 0 ? n : dflt;
+    };
+    return {
+      hotBlobs: num(this.env.CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES, HOT_BLOBS_BUDGET_BYTES),
+      metaObjects: num(this.env.CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES, META_OBJECTS_BUDGET_BYTES),
+      sumMin: num(this.env.CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES, MAINTENANCE_SUM_MIN_BYTES),
+    };
+  }
+
+  /** Arms the alarm for the next maintenance slot when the file is big enough to need one. */
+  private scheduleMaintenanceAlarm(): void {
+    if (this.sql.databaseSize < this.storageBudgets().sumMin) return;
+    const at = Math.max(this.lastMaintenanceAt() + MAINTENANCE_INTERVAL_MS, Date.now() + 1000);
+    this.ctx.waitUntil(
+      this.armAlarmNoLaterThan(at).catch((err) => console.error("camelfs: schedule maintenance alarm", err)),
+    );
+  }
+
+  async storageStats(): Promise<CamelFsLineageStorageStats> {
+    const meta = this.requireLineage();
+    const one = <T>(sql: string): T => (this.sql.exec(sql).toArray() as unknown as T[])[0];
+    const hot = one<{ n: number; b: number }>(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM hot_blobs`);
+    const metaRows = one<{ n: number; b: number }>(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM meta_objects`,
+    );
+    const receipts = one<{ n: number }>(`SELECT COUNT(*) AS n FROM exec_receipts`);
+    const vms = one<{ n: number; running: number }>(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(state = 'running'), 0) AS running FROM vms`,
+    );
+    const commits = one<{ n: number }>(`SELECT COUNT(*) AS n FROM commit_index`);
+    const budgets = this.storageBudgets();
+    return {
+      lineage: meta.lineage,
+      databaseSizeBytes: this.sql.databaseSize,
+      hotBlobs: { rows: Number(hot.n), bytes: Number(hot.b), budgetBytes: budgets.hotBlobs },
+      metaObjects: { rows: Number(metaRows.n), bytes: Number(metaRows.b), budgetBytes: budgets.metaObjects },
+      execReceipts: { rows: Number(receipts.n) },
+      vms: { rows: Number(vms.n), running: Number(vms.running) },
+      commitIndex: { rows: Number(commits.n) },
+      outboxPending: this.countOutbox(),
+      lastMaintenanceAt: this.lastMaintenanceAt(),
+      warnBytes: STORAGE_WARN_BYTES,
+      errorBytes: STORAGE_ERROR_BYTES,
+    };
+  }
+
+  /**
+   * Prunes what is safe to drop and reports the file size. hot_blobs and meta_objects are caches
+   * over R2 (rows still in r2_outbox are the only copy and are kept; a current ref's tree and
+   * commit and a running VM's head commit are kept for speed); exec_receipts only need to outlive
+   * a retry; stopped/lost VM rows are history. Bounded per run; the alarm comes back for the rest.
+   */
+  async runStorageMaintenance(opts?: { force?: boolean }): Promise<{
+    ran: boolean;
+    deleted: { hotBlobs: number; metaObjects: number; execReceipts: number; vms: number };
+    databaseSizeBytes: number;
+  }> {
+    const now = Date.now();
+    const deleted = { hotBlobs: 0, metaObjects: 0, execReceipts: 0, vms: 0 };
+    if (!opts?.force && now - this.lastMaintenanceAt() < MAINTENANCE_INTERVAL_MS) {
+      return { ran: false, deleted, databaseSizeBytes: this.sql.databaseSize };
+    }
+    this.ctx.storage.kv.put(LAST_MAINTENANCE_KEY, now);
+
+    deleted.execReceipts = this.sql.exec(
+      `DELETE FROM exec_receipts WHERE created_at < ?`,
+      now - EXEC_RECEIPTS_TTL_MS,
+    ).rowsWritten;
+    deleted.vms = this.sql.exec(
+      `DELETE FROM vms WHERE state != 'running' AND last_active_at < ?`,
+      now - VM_ROWS_TTL_MS,
+    ).rowsWritten;
+
+    const budgets = this.storageBudgets();
+    let budgetLeft = MAINTENANCE_MAX_DELETES_PER_RUN;
+    if (this.sql.databaseSize >= budgets.sumMin) {
+      const hotBytes = Number(
+        (this.sql.exec(`SELECT COALESCE(SUM(size), 0) AS b FROM hot_blobs`).toArray() as unknown as Array<{ b: number }>)[0].b,
+      );
+      let excess = hotBytes - budgets.hotBlobs;
+      while (excess > 0 && budgetLeft > 0) {
+        const victims = this.sql
+          .exec(
+            `SELECT hash, size FROM hot_blobs
+             WHERE hash NOT IN (SELECT hash FROM r2_outbox)
+             ORDER BY updated_at ASC, rowid ASC LIMIT ?`,
+            Math.min(500, budgetLeft),
+          )
+          .toArray() as unknown as Array<{ hash: string; size: number }>;
+        if (victims.length === 0) break;
+        this.ctx.storage.transactionSync(() => {
+          for (const v of victims) {
+            if (excess <= 0) break;
+            this.sql.exec(`DELETE FROM hot_blobs WHERE hash = ?`, v.hash);
+            excess -= Number(v.size);
+            budgetLeft--;
+            deleted.hotBlobs++;
+          }
+        });
+      }
+
+      const metaBytes = Number(
+        (this.sql.exec(`SELECT COALESCE(SUM(size), 0) AS b FROM meta_objects`).toArray() as unknown as Array<{ b: number }>)[0].b,
+      );
+      excess = metaBytes - budgets.metaObjects;
+      while (excess > 0 && budgetLeft > 0) {
+        const victims = this.sql
+          .exec(
+            `SELECT hash, size, LENGTH(json_body) AS len FROM meta_objects
+             WHERE hash NOT IN (SELECT hash FROM r2_outbox)
+               AND hash NOT IN (SELECT tree_hash FROM refs)
+               AND hash NOT IN (SELECT commit_hash FROM refs)
+               AND hash NOT IN (SELECT head_commit FROM vms WHERE state = 'running')
+             ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+            Math.min(500, budgetLeft),
+          )
+          .toArray() as unknown as Array<{ hash: string; size: number; len: number }>;
+        if (victims.length === 0) break;
+        this.ctx.storage.transactionSync(() => {
+          for (const v of victims) {
+            if (excess <= 0) break;
+            this.sql.exec(`DELETE FROM meta_objects WHERE hash = ?`, v.hash);
+            // Legacy rows carry size 0; count their real length so the loop terminates.
+            excess -= Number(v.size) || Number(v.len);
+            budgetLeft--;
+            deleted.metaObjects++;
+          }
+        });
+      }
+    }
+
+    const size = this.sql.databaseSize;
+    const total = deleted.hotBlobs + deleted.metaObjects + deleted.execReceipts + deleted.vms;
+    const report = {
+      event: "camelfs_lineage_storage",
+      lineage: this.getLineageMeta()?.lineage ?? null,
+      databaseSizeBytes: size,
+      deleted,
+      pruneBudgetExhausted: budgetLeft === 0,
+    };
+    if (size >= STORAGE_ERROR_BYTES) {
+      console.error(JSON.stringify({ ...report, level: "error", note: "lineage SQLite near the 10 GB cap" }));
+    } else if (size >= STORAGE_WARN_BYTES) {
+      console.warn(JSON.stringify({ ...report, level: "warn" }));
+    } else if (total > 0) {
+      console.log(JSON.stringify(report));
+    }
+    if (budgetLeft === 0) this.scheduleMaintenanceAlarm();
+    return { ran: true, deleted, databaseSizeBytes: size };
   }
 
   private indexCommits(hashes: string[]): void {
@@ -413,11 +632,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       return JSON.parse(cached[0].json_body) as CommitObject;
     }
     const c = await getCommit(this.bucket, hash);
-    this.sql.exec(
-      `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-      hash,
-      JSON.stringify(c),
-    );
+    this.putMetaRow("commit", hash, JSON.stringify(c));
     return c;
   }
 
@@ -430,31 +645,19 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       return JSON.parse(cached[0].json_body) as TreeEntry[];
     }
     const entries = await getTree(this.bucket, hash);
-    this.sql.exec(
-      `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
-      hash,
-      JSON.stringify(entries),
-    );
+    this.putMetaRow("tree", hash, JSON.stringify(entries));
     return entries;
   }
 
   private async putTreeFast(entries: TreeEntry[]): Promise<string> {
     const hash = await putTree(this.bucket, entries);
-    this.sql.exec(
-      `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
-      hash,
-      JSON.stringify(entries),
-    );
+    this.putMetaRow("tree", hash, JSON.stringify(entries));
     return hash;
   }
 
   private async putCommitFast(commit: CommitObject): Promise<string> {
     const hash = await putCommit(this.bucket, commit);
-    this.sql.exec(
-      `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-      hash,
-      JSON.stringify(commit),
-    );
+    this.putMetaRow("commit", hash, JSON.stringify(commit));
     this.indexCommits([hash]);
     return hash;
   }
@@ -641,18 +844,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         now,
       );
       if (initTreeEntries) {
-        this.sql.exec(
-          `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
-          treeHash,
-          JSON.stringify(initTreeEntries),
-        );
+        this.putMetaRow("tree", treeHash, JSON.stringify(initTreeEntries));
       }
       if (initCommitObj) {
-        this.sql.exec(
-          `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-          commitHash,
-          JSON.stringify(initCommitObj),
-        );
+        this.putMetaRow("commit", commitHash, JSON.stringify(initCommitObj));
       }
       this.indexCommits([commitHash]);
       if (initTreeBytes && initCommitBytes) {
@@ -1113,16 +1308,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         refName,
       );
       if (durability !== "serial_r2") {
-        this.sql.exec(
-          `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
-          newTreeHash,
-          JSON.stringify(newTreeEntries),
-        );
-        this.sql.exec(
-          `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-          newCommitHash,
-          JSON.stringify(newCommitObj),
-        );
+        this.putMetaRow("tree", newTreeHash, JSON.stringify(newTreeEntries));
+        this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
         this.indexCommits([newCommitHash]);
         preparedPuts.forEach((item, idx) => {
           if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
@@ -1367,11 +1554,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const newCommit = await hashObject("commit", newCommitBytes);
 
     this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-        newCommit,
-        JSON.stringify(newCommitObj),
-      );
+      this.putMetaRow("commit", newCommit, JSON.stringify(newCommitObj));
       this.indexCommits([newCommit]);
       this.sql.exec(
         `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
@@ -1926,16 +2109,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           if (curRef.commit_hash !== base || freshVm.head_commit !== base) {
             throw new ApiError(409, "cas_conflict", `ref "${freshVm.ref}" head changed during exec`);
           }
-          this.sql.exec(
-            `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'tree', ?)`,
-            built.tree,
-            JSON.stringify(built.treeEntries),
-          );
-          this.sql.exec(
-            `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body) VALUES (?, 'commit', ?)`,
-            built.commit,
-            JSON.stringify(built.commitObj),
-          );
+          this.putMetaRow("tree", built.tree, JSON.stringify(built.treeEntries));
+          this.putMetaRow("commit", built.commit, JSON.stringify(built.commitObj));
           this.indexCommits([built.commit]);
           this.sql.exec(
             `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)`,
@@ -2219,5 +2394,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (this.countOutbox() > 0) {
       await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS);
     }
+    await this.runStorageMaintenance().catch((err) => {
+      console.error("camelfs: storage maintenance failed", err instanceof Error ? err.message : String(err));
+    });
   }
 }
