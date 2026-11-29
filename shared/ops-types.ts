@@ -358,7 +358,8 @@ export interface AdminAbuseStatus {
   exemption: string | null;
   suspended: boolean;
   reason: string | null;
-  suspendedAt: number | null;
+    suspendedAt: number | null;
+    autoSuspendMode?: "log" | "enforce";
   usage: { day: string; runs: number; vmMinutes: number; r2Bytes: number };
   quotas: { runsPerDay: number; vmMinutesPerDay: number; r2Bytes: number };
   overrides: { runsPerDay?: number; vmMinutesPerDay?: number; r2Bytes?: number } | null;

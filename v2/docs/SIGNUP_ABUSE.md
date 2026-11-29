@@ -12,7 +12,7 @@ Invites are random, hashed in storage, revocable, and single-use by default. The
 
 Password identities record `verified: false`. OAuth records verification only after the provider proves it. There is no email sender, resend endpoint or email verification gate in this release. `worker/src/email-sender.ts` defines the future `EmailSender` interface. Adding password verification requires choosing a sender, persisting hashed expiring single-use tokens, delivering links, consuming them and only then setting the flag. Existing password sign-in must remain usable during that rollout.
 
-GitHub usernames never authenticate an account. A legacy account without an immutable provider ID can link through a matching verified email; otherwise it needs operator recovery. OAuth cannot silently attach to an existing password account while retaining an unverified password. Those accounts need explicit recovery/linking through support.
+GitHub usernames never authenticate an account. A legacy account without an immutable provider ID can link through a matching verified email; a verified secondary GitHub email also qualifies. If an existing username-only account cannot be matched, sign-in returns `account_link_required` instead of creating another tenant. Operators can count these accounts with `GET /v2/admin/ops/legacy-github-inventory`. OAuth cannot silently attach to an existing password account while retaining an unverified password. Those accounts need explicit recovery/linking through support.
 
 ## Configuration
 
@@ -24,49 +24,56 @@ Set these on the v2 Worker unless noted. All numeric values are strings in Wrang
 | `TURNSTILE_SITE_KEY` | unset | Public widget key |
 | `TURNSTILE_SECRET` | unset | Secret for server-side Siteverify |
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | Set `false` to disable authentication rate counters |
-| `SIGNUP_IP_LIMIT` | `3` | Attempts per IP in a rolling hour |
-| `SIGNUP_ASN_LIMIT` | `20` | Attempts per ASN in a rolling hour; absent ASN omits this dimension |
+| `SIGNUP_IP_LIMIT` | `3` | Verified-challenge attempts per IP in a rolling hour; IPv6 addresses share a /64 |
+| `SIGNUP_ASN_LIMIT` | `200` | Verified-challenge attempts per ASN in a rolling hour; absent ASN omits this dimension |
 | `SIGNIN_IP_LIMIT` | `30` | Password sign-in attempts per IP per window |
-| `SIGNIN_ACCOUNT_LIMIT` | `10` | Password sign-in attempts per normalized account per window |
+| `SIGNIN_ACCOUNT_LIMIT` | `10` | Failed password attempts per normalized account per window, after Turnstile; correct passwords are never denied by this bucket |
 | `SIGNIN_WINDOW_SECONDS` | `900` | Rolling password sign-in window |
-| `DISPOSABLE_EMAIL_BLOCK_ENABLED` | `true` | Set `false` to disable the password-signup domain check |
+| `DISPOSABLE_EMAIL_BLOCK_ENABLED` | `true` | Set `false` to disable the password and OAuth signup domain check |
 | `DISPOSABLE_DOMAINS_EXTRA` | empty | Additional comma/whitespace-separated domains |
-| `NEW_TENANT_QUOTAS_ENABLED` | `true` | Set `false` to disable new-account quotas |
+| `NEW_TENANT_QUOTAS_ENABLED` | `true` | Set `false` to disable new-account quotas; production and pilot explicitly set `false` |
 | `NEW_TENANT_DAYS` | `7` | Age below which unpaid self-serve tenants have quotas |
 | `NEW_TENANT_VM_MINUTES_PER_DAY` | `60` | Sum of active VM wall time per UTC day |
 | `NEW_TENANT_R2_BYTES` | `1073741824` | Stored object bytes plus uncertain pending writes |
 | `NEW_TENANT_RUNS_PER_DAY` | `200` | Admitted runs per UTC day |
-| `AUTO_SUSPEND_ENABLED` | `true` | Enable automatic anomaly suspension |
+| `AUTO_SUSPEND_ENABLED` | `true` | Enable anomaly detection; production and pilot explicitly set `false` |
+| `AUTO_SUSPEND_MODE` | `log` | `log` records/alerts only; `enforce` also suspends and stops VMs |
 | `ABUSE_VM_QUOTA_MULTIPLIER` | `4` | Suspend an eligible tenant above four times its VM quota |
 | `ABUSE_EGRESS_BYTES_PER_MINUTE` | `1073741824` | Aggregate outgoing VM traffic threshold |
 | `ABUSE_EGRESS_SUSTAINED_MINUTES` | `5` | Consecutive minute samples required |
 | `OPS_ABUSE_ALERT_TENANT_ID` | unset | Operator tenant whose existing webhooks receive `tenant.suspended` events |
 
-Ingress reads effective signup mode and public Turnstile key from the Worker. It does not need the Turnstile secret. The code skips challenge checks when either Turnstile key is missing and logs `turnstile_unconfigured` once on Worker startup/first invocation. This is deliberately fail open. When configured, Siteverify must return success, the expected action and the exact ingress hostname. Validation errors, network errors and expired tokens fail closed with a retry message. Challenge tokens last five minutes; a long OAuth flow may need to be restarted.
+Ingress reads effective signup mode and public Turnstile key from the Worker. It does not need the Turnstile secret. The code skips challenge checks when either Turnstile key is missing and logs `turnstile_unconfigured` once on Worker startup/first invocation. This is deliberately fail open. When configured, Siteverify must return success, the expected action and the exact ingress hostname. Explicit validation failures and expired tokens fail closed with a retry message. Siteverify transport, service or malformed-response failures log a redacted warning and fail open. Existing OAuth users can start sign-in without waiting for a widget token; the server requires the challenge only when creating an account. Challenge tokens last five minutes; a long OAuth flow may need to be restarted.
 
-Authentication rate-counter storage errors log `auth_limiter_fail_open` without IPs, accounts or exception details, and allow the request. Normal counter refusals return 429 and a retry duration. Invite storage errors do not permit signup.
+Authentication rate-counter storage errors log `auth_limiter_fail_open` without IPs, accounts or exception details, and allow the request. Signup IP/ASN counters run after challenge verification. Password IP limits cover attempts; account limits cover only wrong passwords after the challenge. Normal counter refusals return 429 and a retry duration. Invite storage errors do not permit signup.
 
-The disposable-domain snapshot, source commit, date and CC0 license are in `worker/src/data/`. It is bundled, never downloaded at request time. The check includes subdomains. It affects password signup only.
+The disposable-domain snapshot, source commit, date and CC0 license are in `worker/src/data/`. It is bundled, never downloaded at request time. The check includes subdomains. It applies to new password and verified-OAuth signups; existing sign-in is unaffected.
 
 ## Resource admission and suspension
 
-Purchases, configured first-party tenants, operator-created tenants and verified staff identities are exempt from the new-account quotas. A purchase means a positive Stripe `purchase` or `topup` ledger entry, not an operator grant. Verification alone grants no quota exemption.
+Purchases, positive operator/enterprise credit grants, configured first-party tenants, both operator account kinds, and verified staff identities are exempt. Built-in signup starter grants are excluded from this exemption. Accounts older than the configured window are exempt too. Eligibility is cached durably and invalidated by identity/funding changes. Verification alone grants no quota exemption.
 
-Run admission is idempotent by run ID. VM admission reserves up to the next minute from the shared tenant budget before boot and checks suspension again before use. Concurrent boots share that reservation budget. The tenant alarm meters live VM wall time every minute and stops VMs when their daily quota is reached. A running operation can therefore exceed its remaining budget by the monitoring interval. R2 checks reserve bytes before writes, including repo objects, media, tool images and skills. Confirmed overwrites and deletions update usage; uncertain failed writes remain reserved until a subsequent confirmed operation resolves them. Concurrent writes to one key are accounted conservatively.
+Run admission is idempotent by run ID. VM admission reserves up to the next minute from the shared tenant budget before boot and checks suspension again before use. Concurrent boots share that reservation budget. The tenant alarm meters live VM wall time every minute and stops VMs when their daily quota is reached. A running operation can therefore exceed its remaining budget by the monitoring interval. R2 checks reserve bytes before writes, including repo objects, media, tool images and skills. Confirmed overwrites and deletions update usage; uncertain failed writes remain reserved until a confirmed operation resolves them or their one-hour reservation expires. Storage totals update per key, so admission does not scan the object inventory. Exempt accounts skip storage metering. Metering/storage errors log and fail open; actual R2 errors still propagate. Concurrent writes to one key are accounted conservatively.
 
-Automatic suspension blocks new runs and VMs, preserves durable data, records the reason and retries VM stops. The daemon pauses tenant processes before the final checkpoint and only retires the VM record after confirmed destruction. The anomaly check uses actual cumulative network counters from each VM's container, excluding loopback and daemon response payload bytes. Network framing and ACK bytes remain included; the default therefore requires at least 1 GiB/minute for five consecutive samples. This is an approximate outgoing-byte measurement, not an application or destination classifier. Counter resets and missing samples break the streak. A single spike does not suspend an account. Egress detection also applies to older unpaid self-serve accounts; paying, staff and operator accounts are exempt.
+Anomaly detection applies only to eligible tenants and only when `AUTO_SUSPEND_ENABLED=true`. In the default `log` mode it records `would_suspend` history and sends `tenant.suspension_detected` alerts without suspending the tenant or stopping VMs for the anomaly. `enforce` blocks new runs/VMs and stops VMs. Independently enabled daily VM quotas can stop VMs when their budget is exhausted. Disabled, paying, granted, operator, staff and aged accounts are never eligible for egress enforcement.
 
-Suspension history is durable and visible in ops. `tenant_abuse_suspended` is also logged. To receive external operator alerts, configure `OPS_ABUSE_ALERT_TENANT_ID` with a tenant that has an existing enabled webhook subscribed to `tenant.suspended`. Pending alert delivery is retried; no new alert provider is introduced. Unsuspending keeps the history and usage. It does not restart VMs or grant a new quota. See `SIGNUP_ABUSE_OPS.md` for operator actions.
+The daemon pauses processes before its final checkpoint. Local daemons target the selected VM's process tree. The dedicated production container uses `--container-process-scope`, guarded by root PID 1, to include detached tenant processes. It never scans all UID-1000 processes on a general-purpose host. Lost sessions and old daemons without `/pause` are retired, and their VM accounting stops before anomaly evaluation. Checkpoint failure retries stop after five attempts; the paused workspace is retained for operator recovery. An operator can explicitly force-retire it after acknowledging possible loss of uncheckpointed data.
+
+Egress uses cumulative container network counters, excluding loopback and daemon response payload bytes. Framing and ACK bytes remain included. The default threshold is 1 GiB/minute for five consecutive samples; missing samples and counter resets break the streak. A single spike does not suspend an account.
+
+Suspension history is durable and visible in ops. Configure `OPS_ABUSE_ALERT_TENANT_ID` with an existing webhook subscribed to `tenant.suspension_detected` and, before enforcement, `tenant.suspended`. Delivery is retried. Unsuspending resets current-day run/VM usage and anomaly streaks, clears pending abuse-stop state and resumes retained paused VMs. Stored data, storage byte usage and audit history remain. Separate audited reset-usage and force-retire actions are available; see `SIGNUP_ABUSE_OPS.md`.
+
+Deferred Durable Object upgrades can leave old and new code running together for up to 24 hours. New cross-object admission, identity and metering RPCs treat an unavailable old method as exempt and log `abuse_rpc_fail_open`; they do not break sign-in, runs or writes. Explicit operator actions report `abuse_upgrade_pending` instead of claiming success against an old object.
 
 ## Human setup and rollout
 
-1. Review the committed changes and Sprite test results. There are no production changes from this task.
-2. For a populated deployment, explicitly set `NEW_TENANT_QUOTAS_ENABLED=false` and `AUTO_SUSPEND_ENABLED=false` for the preparation phase. Deploy the new container image, Worker with the `SignupGuardDO` SQLite migration and binding, matching ingress, and console assets. All Durable Object bindings keep deferred code updates. The default signup mode immediately closes password signup while preserving sign-in.
-3. Configure and verify GitHub/Google OAuth callbacks and verified-email behavior. Install both Turnstile keys on the Worker, with the real console hostname allowed by the widget. Verify signup and existing password sign-in; missing keys intentionally leave challenges disabled.
-4. Let old containers drain; confirm active containers support authenticated `/pause` before enabling quota stops or auto-suspension. Configure the operator alert tenant and webhook. Exercise invite mint/revoke, quota refusal, unsuspend and quota increase in a nonproduction tenant.
-5. For each existing recent unpaid tenant, repeatedly call the audited `POST /v2/admin/ops/account/storage-inventory` action with `{ "tenantId": "..." }` until `done:true`. This imports owned media and reachable camelFS objects into the byte ledger. Each call has a bounded page and persists progress. Repeat after any concurrent legacy writes have settled. New accounts' writes are metered from creation.
-6. Enable quotas at the start of a UTC day after inventory and container preparation. Daily run counts and VM time begin with this implementation; it does not reconstruct earlier same-day runs or VM time. The new defaults are 200 runs, 60 VM-minutes and 1 GiB storage. Enable auto-suspension only after the new daemon is active. On an empty new deployment, the defaults can be enabled immediately.
-7. Monitor rate-limit, quota and suspension logs. Tune thresholds through configuration and account-specific quota increases. Turning off auto-suspension does not automatically unsuspend accounts; use the audited operator action.
+1. Review the committed changes and Sprite test results. Build the full container image in a Docker-capable CI/release environment. This task makes no production changes.
+2. Deploy the Worker, `SignupGuardDO` migration/binding, matching ingress/console and new container image with the committed production/pilot values: `NEW_TENANT_QUOTAS_ENABLED=false`, `AUTO_SUSPEND_ENABLED=false`, `AUTO_SUSPEND_MODE=log`. Keep deferred DO updates. Missing abuse methods fail open while old objects drain.
+3. Configure GitHub/Google callbacks and both Turnstile keys on the Worker. Allow the real console hostname. Test existing password and OAuth sign-in, new-account challenges and invite behavior. Inventory legacy GitHub alias-only accounts; unmatched accounts require explicit recovery, never another tenant.
+4. Let old objects/containers drain (up to the configured 24-hour DO delay). Verify nonproduction `/pause` and `/resume`, capped checkpoint recovery, force-retire, reset usage and unsuspend. Configure the operator webhook for observed and enforced events.
+5. Repeatedly call `POST /v2/admin/ops/account/storage-inventory` for each recent unpaid tenant until `done:true`. Missing objects/pruned history are recorded and skipped; inspect the returned skipped count. Repeat after concurrent legacy writes settle.
+6. Enable daily quotas at a UTC-day boundary after inventory. Historical same-day runs/VM time are not reconstructed. Enable anomaly detection with `AUTO_SUSPEND_ENABLED=true` while retaining `AUTO_SUSPEND_MODE=log`, review observed events and tune thresholds.
+7. Change `AUTO_SUSPEND_MODE=enforce` only after reviewing observation results and the recovery controls. Disabling detection does not itself clear an existing suspension; use the audited unsuspend action.
 
 No email-provider setup is required for OAuth-only signup. Verified-email password signup is deferred until a sender is selected.
 

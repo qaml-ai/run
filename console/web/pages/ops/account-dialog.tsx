@@ -186,6 +186,7 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
         <dt className="text-muted-foreground">Email verification</dt><dd>{abuse.verified === null ? "Not recorded" : abuse.verified ? "Verified" : "Unverified"}{abuse.provider ? ` (${abuse.provider})` : ""}</dd>
         <dt className="text-muted-foreground">Access</dt><dd>{abuse.suspended ? `Suspended: ${abuse.reason ?? "reason not recorded"}` : "Active"}</dd>
+        <dt className="text-muted-foreground">Automatic suspension</dt><dd>{abuse.autoSuspendMode === "enforce" ? "Enforce" : "Observe only"}</dd>
         <dt className="text-muted-foreground">New-account quotas</dt><dd>{abuse.eligible ? "Enforced" : abuse.exemption ?? "Not applicable"}</dd>
         <dt className="text-muted-foreground">Usage on {abuse.usage.day} (UTC)</dt>
         <dd>{count(abuse.usage.runs)} / {count(abuse.quotas.runsPerDay)} runs · {count(Math.round(abuse.usage.vmMinutes * 100) / 100)} / {count(abuse.quotas.vmMinutesPerDay)} VM minutes</dd>

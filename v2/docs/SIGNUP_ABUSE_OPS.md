@@ -19,8 +19,8 @@ verification flow; it does not prevent existing password accounts from signing i
 ## Restore access or raise a quota
 
 Use **Unsuspend** with a reason after reviewing the anomaly. This restores admission and preserves the account's
-stored data. It does not restart stopped VMs or reset usage. An account at its daily quota also needs a quota
-increase or the next UTC day before it can start more work.
+stored data. It resets today's run/VM usage and the anomaly streak, clears pending abuse-stop flags, and resumes
+retained paused VMs. VMs that were already retired can be booted again. Storage byte usage and audit history remain.
 
 `POST /v2/admin/ops/account/unsuspend`:
 
@@ -41,6 +41,24 @@ The service records the operator and the new values.
 The corresponding MCP tools are `unsuspend_account` and `raise_abuse_quota`, with the same payloads.
 These are explicitly mutating tools. A request to read a report does not authorize changing account access.
 
+Use `POST /v2/admin/ops/account/reset-usage` with `{ "tenantId": "tnt_example", "reason": "Corrected VM accounting" }`
+to reset today's run/VM counters and anomaly streaks without changing suspension or stored bytes. The MCP tool is
+`reset_abuse_usage`.
+
+A VM whose checkpoint fails five times remains paused for recovery. Use unsuspend to resume it, or explicitly
+force-retire it with `POST /v2/admin/ops/account/force-retire`:
+
+```json
+{ "tenantId": "tnt_example", "vmId": "vm_example", "reason": "Recovery exhausted", "confirm": true }
+```
+
+The `force_retire_vm` MCP tool takes the same fields. This can discard uncheckpointed VM data and requires
+explicit confirmation; committed objects remain. The dashboard exposes both recovery actions with a reason.
+During deferred upgrades, unavailable recovery methods return `abuse_upgrade_pending`; retry after the object upgrades.
+
+`GET /v2/admin/ops/legacy-github-inventory` (MCP `legacy-github-inventory`) returns the read-only count
+`githubAliasOnlyAccounts`. Those accounts need a matching provider-verified email to bind their immutable GitHub ID.
+
 ## Inventory existing storage
 
 Before enabling storage quotas for legacy tenants, inventory their existing media, skills and camelFS objects:
@@ -55,6 +73,7 @@ The response is `{ "done": false, "phase": "media", "objects": 1000, "bytes": 81
 Counts describe the current page; `status.usage.r2Bytes` includes the accumulated stored-byte inventory.
 Repeat the request until `done` is `true` for every legacy tenant before enabling their storage quotas.
 Each request performs bounded work and saves its cursor. Interrupted calls can be retried safely.
+Missing objects and pruned history are recorded in the `skipped` count and do not abort the inventory.
 The action preserves data and records the operator in Worker logs.
 
 The matching MCP tool is `inventory_account_storage`, with the same `tenantId` payload. It is explicitly mutating
