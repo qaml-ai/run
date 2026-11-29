@@ -154,6 +154,8 @@ export interface OAuthUserSession {
   login?: string | null;
   name?: string | null;
   provider?: "github" | "google" | "password" | null;
+  /** Ingress checked its operator allowlist against the verified sign-in identity. */
+  opsAuthorized?: boolean;
 }
 
 export interface ResolvedOAuthToken {
@@ -523,6 +525,7 @@ function getVerifiedConsoleSession(env: Env, request: Request): OAuthUserSession
       provider: parsed.provider === "github" || parsed.provider === "google" || parsed.provider === "password"
         ? parsed.provider
         : null,
+      opsAuthorized: parsed.opsAuthorized === true,
     };
   } catch {
     return null;
@@ -1050,6 +1053,35 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     );
   };
 
+  // V2-L4: apply the ingress operator policy before either showing consent or
+  // issuing a code. An ineligible account needs an explicit way to sign in again.
+  const requireAuthorizeSession = (
+    c: Context<{ Bindings: Env }>,
+    session: OAuthUserSession | null,
+    resource: string | null,
+    params: URLSearchParams,
+  ): Response | null => {
+    const signIn = `/console/sign-in?next=${encodeURIComponent(`/oauth/authorize?${params.toString()}`)}`;
+    const ops = isOpsMcpResource(resource);
+    if (!session || (ops && !session.provider)) {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: signIn, "Cache-Control": "no-store" },
+      });
+    }
+    if (ops && !session.opsAuthorized) {
+      return c.html(
+        renderHtmlPage("Operator sign-in required", `<h1>Operator sign-in required</h1>
+<p>The ops connector needs a Google or GitHub sign-in with an allowlisted email (@camelai.com or @qaml.ai), or another identity explicitly allowed by your administrator.</p>
+<p class="muted">This signed-in account does not have operator access. Password sign-ins cannot connect to ops.</p>
+<a class="button" href="${escapeHtml(signIn)}">Sign in with another account</a>`),
+        403,
+        PAGE_HEADERS,
+      );
+    }
+    return null;
+  };
+
   app.get("/oauth/authorize", async (c) => {
     const url = new URL(c.req.url);
     const params = url.searchParams;
@@ -1061,16 +1093,9 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     }
 
     const session = getVerifiedConsoleSession(c.env, c.req.raw);
-    const here = `/oauth/authorize?${params.toString()}`;
-    if (!session || (isOpsMcpResource(authReq.resource) && !session.provider)) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: `/console/sign-in?next=${encodeURIComponent(here)}`,
-          "Cache-Control": "no-store",
-        },
-      });
-    }
+    const sessionResponse = requireAuthorizeSession(c, session, authReq.resource, params);
+    if (sessionResponse) return sessionResponse;
+    if (!session) throw new Error("Authorization requires a console session");
 
     const csrf = await mintCsrfToken(c.env, {
       tenantId: session.tenantId,
@@ -1156,16 +1181,9 @@ ${hiddenInputs}
     }
 
     const session = getVerifiedConsoleSession(c.env, c.req.raw);
-    if (!session || (isOpsMcpResource(authReq.resource) && !session.provider)) {
-      const here = `/oauth/authorize?${params.toString()}`;
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: `/console/sign-in?next=${encodeURIComponent(here)}`,
-          "Cache-Control": "no-store",
-        },
-      });
-    }
+    const sessionResponse = requireAuthorizeSession(c, session, authReq.resource, params);
+    if (sessionResponse) return sessionResponse;
+    if (!session) throw new Error("Authorization requires a console session");
 
     const cookies = parseCookies(c.req.header("cookie") ?? null);
     const csrfOk = await verifyCsrfToken(c.env, csrfToken, cookies[CSRF_COOKIE_NAME], {

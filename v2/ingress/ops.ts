@@ -103,7 +103,7 @@ type OpsAuthResult =
   | { ok: true; viewer: string; method: "admin_key" | "cloudflare_access" | "console_session" | "oauth" }
   | { ok: false; reason: "unauthenticated" | "forbidden"; viewer?: string; reauthenticate?: boolean };
 
-function authorizeOperatorIdentity(
+export function authorizeOperatorIdentity(
   identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null },
   env: OpsEnv,
   method: "console_session" | "oauth",
