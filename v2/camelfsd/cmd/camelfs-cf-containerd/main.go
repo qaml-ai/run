@@ -27,19 +27,22 @@ import (
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/repo"
 )
 
+const blobBaseURL = "http://camelfs.internal/objects"
+
 type httpBlobFetcher struct {
-	baseURL string
-	token   string
-	client  *http.Client
+	client *http.Client
 }
 
 func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.baseURL+"/"+hash, nil)
+	if len(hash) != 64 || hash != strings.ToLower(hash) {
+		return nil, fmt.Errorf("invalid blob hash")
+	}
+	if _, err := hex.DecodeString(hash); err != nil {
+		return nil, fmt.Errorf("invalid blob hash")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobBaseURL+"/"+hash, nil)
 	if err != nil {
 		return nil, err
-	}
-	if f.token != "" {
-		req.Header.Set("X-Camelfs-Internal-Token", f.token)
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {
@@ -287,8 +290,10 @@ func newDaemonServer(rootDir string) *daemonServer {
 		rootDir:  rootDir,
 		sessions: make(map[string]*vmSession),
 		httpCli: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
 				MaxIdleConns:        64,
 				MaxIdleConnsPerHost: 32,
 				IdleConnTimeout:     90 * time.Second,
@@ -333,14 +338,14 @@ func (d *daemonServer) handleProbe(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+type mountRequest struct {
+	VMID string                  `json:"vmId"`
+	Tree []cfcontainer.TreeEntry `json:"tree"`
+	Env  map[string]string       `json:"env"`
+}
+
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		VMID          string                  `json:"vmId"`
-		Tree          []cfcontainer.TreeEntry `json:"tree"`
-		Env           map[string]string       `json:"env"`
-		BlobBaseURL   string                  `json:"blobBaseUrl"`
-		InternalToken string                  `json:"internalToken"`
-	}
+	var req mountRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -360,11 +365,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fetcher := &httpBlobFetcher{
-		baseURL: strings.TrimRight(req.BlobBaseURL, "/"),
-		token:   req.InternalToken,
-		client:  d.httpCli,
-	}
+	fetcher := &httpBlobFetcher{client: d.httpCli}
 	mnt, err := cfcontainer.MountBestOwned(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner())
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
