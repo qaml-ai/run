@@ -318,6 +318,17 @@ func newDaemonServer(rootDir string) *daemonServer {
 	}
 }
 
+func enabledContainerProcessScope(requested bool, pid, uid int) bool {
+	if !requested {
+		return false
+	}
+	if pid != 1 || uid != 0 {
+		log.Printf("container-process-scope unavailable outside root PID 1; using per-session process scope")
+		return false
+	}
+	return true
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -355,17 +366,6 @@ func (d *daemonServer) handleProbe(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
-	if d.containerProcessScope {
-		d.mountMu.Lock()
-		defer d.mountMu.Unlock()
-		d.mu.RLock()
-		occupied := len(d.sessions) != 0
-		d.mu.RUnlock()
-		if occupied {
-			writeErr(w, http.StatusConflict, "container_occupied", "a dedicated container accepts one VM session")
-			return
-		}
-	}
 	var req struct {
 		VMID          string                  `json:"vmId"`
 		Tree          []cfcontainer.TreeEntry `json:"tree"`
@@ -382,6 +382,22 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.VMID == "" {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "vmId is required")
+		return
+	}
+	// A retried mount returns the existing session, including its dirty workspace
+	// and shell. Serialize creation so concurrent retries cannot mount it twice.
+	d.mountMu.Lock()
+	defer d.mountMu.Unlock()
+	d.mu.RLock()
+	existing := d.sessions[req.VMID]
+	occupied := len(d.sessions) != 0
+	d.mu.RUnlock()
+	if existing != nil {
+		writeMountResponse(w, existing)
+		return
+	}
+	if d.containerProcessScope && occupied {
+		writeErr(w, http.StatusConflict, "container_occupied", "a dedicated container accepts one VM session")
 		return
 	}
 
@@ -415,12 +431,16 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	d.sessions[req.VMID] = sess
 	d.mu.Unlock()
 
+	writeMountResponse(w, sess)
+}
+
+func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"vmId":     req.VMID,
-		"mountDir": mountDir,
-		"fsMode":   mnt.ModeName(),
-		"stats":    mnt.Server.Stats(),
+		"vmId":     sess.vmID,
+		"mountDir": sess.mountDir,
+		"fsMode":   sess.fuse.ModeName(),
+		"stats":    sess.fuse.Server.Stats(),
 	})
 }
 
@@ -737,9 +757,7 @@ func main() {
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
 	containerProcessScope := flag.Bool("container-process-scope", false, "Pause every tenant process in this dedicated container PID namespace")
 	flag.Parse()
-	if *containerProcessScope && (os.Getpid() != 1 || os.Geteuid() != 0) {
-		log.Fatal("container-process-scope requires the root PID 1 daemon in a dedicated container")
-	}
+	useContainerProcessScope := enabledContainerProcessScope(*containerProcessScope, os.Getpid(), os.Geteuid())
 
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
@@ -761,7 +779,7 @@ func main() {
 		defer os.RemoveAll(rootDir)
 	}
 	srv := newDaemonServer(rootDir)
-	srv.containerProcessScope = *containerProcessScope
+	srv.containerProcessScope = useContainerProcessScope
 	if err := os.MkdirAll(rootDir, 0o711); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}

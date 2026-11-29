@@ -82,6 +82,39 @@ func tenantProcesses() ([]tenantProcess, error) {
 	return processes, nil
 }
 
+func selectTenantProcesses(processes []tenantProcess, root int, containerScope bool, previouslyPaused map[int]string) map[int]bool {
+	selected := make(map[int]bool)
+	if containerScope {
+		// Never expand from PID 0/1 or from a tenant process into root helpers.
+		// Container commands cannot change UID, so UID 1000 is the entire scope.
+		for _, process := range processes {
+			if process.pid > 1 && process.uid == 1000 {
+				selected[process.pid] = true
+			}
+		}
+		return selected
+	}
+	if root <= 0 {
+		return selected
+	}
+	selected[root] = true
+	for _, process := range processes {
+		if previouslyPaused[process.pid] == process.started {
+			selected[process.pid] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, process := range processes {
+			if !selected[process.pid] && (process.group == root || selected[process.parent]) {
+				selected[process.pid] = true
+				changed = true
+			}
+		}
+	}
+	return selected
+}
+
 // Local daemons can host several sessions beside unrelated same-UID processes.
 // Scope their pause to this shell's group and descendants. The production image
 // opts into container-wide UID 1000 scanning in its dedicated PID namespace so
@@ -109,19 +142,7 @@ func (p *persistentShell) pauseProcesses(containerScope bool) error {
 		if err != nil {
 			return err
 		}
-		selected := map[int]bool{root: true}
-		for pid := range p.pausedProcesses {
-			selected[pid] = true
-		}
-		for changed := true; changed; {
-			changed = false
-			for _, process := range processes {
-				if !selected[process.pid] && ((containerScope && process.uid == 1000) || process.group == root || selected[process.parent]) {
-					selected[process.pid] = true
-					changed = true
-				}
-			}
-		}
+		selected := selectTenantProcesses(processes, root, containerScope, p.pausedProcesses)
 		added := false
 		for _, process := range processes {
 			if !selected[process.pid] || p.pausedProcesses[process.pid] == process.started {
