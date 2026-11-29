@@ -77,4 +77,3 @@ export class SignupGuardDO extends DurableObject<Env> {
     });
   }
 }
-
