@@ -66,6 +66,8 @@ interface PendingWsCall {
 
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
+/** A dream or idle-compaction job holds a model call; well past the 30 s default before it counts as hung. */
+const MAINTENANCE_JOB_HUNG_TIMEOUT_S = 10 * 60;
 const RUN_LIFECYCLE_EVENTS = new Set([
   "run_queued", "run_started", "run_resumed", "input_required",
   "run_completed", "run_failed", "run_cancelled",
@@ -1551,9 +1553,67 @@ export class AgentDO extends DurableObject<Env> {
   async onJob(context: LifecycleJobContext): Promise<void> {
     if (this.destroying) return;
     this.ensureSql();
-    if (context.job.fn === "camelrun_periodic") {
-      this.periodicRanInAlarm = true;
-      await this.runPeriodicTasks();
+    switch (context.job.fn) {
+      case "camelrun_periodic":
+        this.periodicRanInAlarm = true;
+        await this.runPeriodicTasks();
+        return;
+      case "camelrun_dream":
+        await this.runDreamJob();
+        return;
+      case "camelrun_idle_compact":
+        await this.runIdleCompactionJob(context.job.payload);
+        return;
+    }
+  }
+
+  /**
+   * Dream consolidation and idle compaction each make a model call, so they run as their own
+   * lifecycle jobs: the periodic job only decides they are due and pushes them, and returns in
+   * milliseconds instead of holding the job slot (and delaying input expiry, VM lease reaping and
+   * schedules) for the length of a model call.
+   */
+  private async pushMaintenanceJob(id: string, fn: string, payload?: unknown): Promise<void> {
+    const engine = this.ensurePiEngine();
+    await engine.ensureStarted();
+    await engine.lifecycle.jobs.push({
+      id,
+      fn,
+      time: Date.now(),
+      ...(payload !== undefined ? { payload } : {}),
+      singleflight: true,
+      hungTimeoutSeconds: MAINTENANCE_JOB_HUNG_TIMEOUT_S,
+    });
+  }
+
+  private async runDreamJob(): Promise<void> {
+    const cfg = this.readConfigOrNull();
+    if (!cfg || !cfg.dreaming?.enabled || this.activeRunId) return;
+    try {
+      await this.ensurePiEngine().consolidateDream();
+    } catch (err) {
+      console.warn("Dream consolidation job errored", {
+        agentId: cfg.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async runIdleCompactionJob(payload: unknown): Promise<void> {
+    const cfg = this.readConfigOrNull();
+    if (!cfg || !cfg.compactOnIdle?.enabled || this.activeRunId) return;
+    const latestAt = Number((payload as { latestAt?: unknown } | undefined)?.latestAt);
+    if (!Number.isFinite(latestAt)) return;
+    if (this.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0) {
+      return;
+    }
+    try {
+      await this.ensurePiEngine().runIdleCompaction(cfg, latestAt);
+    } catch (err) {
+      console.warn("Idle alarm compaction errored", {
+        agentId: cfg.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -1646,7 +1706,7 @@ export class AgentDO extends DurableObject<Env> {
            ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
           String(this.lastDreamedSeq),
         );
-        await this.ensurePiEngine().consolidateDream().catch(() => {});
+        await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
         if (stopping()) return;
       }
     }
@@ -1674,14 +1734,9 @@ export class AgentDO extends DurableObject<Env> {
         );
         const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
         if (state.activeTokens >= minTokens) {
-          try {
-            await this.ensurePiEngine().runIdleCompaction(cfg, state.latestAt);
-          } catch (err) {
-            console.warn("Idle alarm compaction errored", {
-              agentId: cfg.id,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
+          await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
+            latestAt: state.latestAt,
+          });
           if (stopping()) return;
         }
       }
