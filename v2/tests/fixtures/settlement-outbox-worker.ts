@@ -1,5 +1,5 @@
 import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
-import { enqueueSettlement, settlementBackoffMs } from "../../worker/src/pi/settlement-outbox.ts";
+import { enqueueSettlement, ensureRunSettlementColumn, settlementBackoffMs } from "../../worker/src/pi/settlement-outbox.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 
 /** TenantDO whose settleUsage can be made to fail N times, counting every attempt. */
@@ -48,10 +48,39 @@ export class AgentDO extends RuntimeAgentDO {
       }));
   }
 
-  runStatuses(): Array<{ id: string; status: string }> {
+  runStatuses(): Array<{ id: string; status: string; settlementEnqueuedAt: number | null }> {
     return this.ctx.storage.sql
-      .exec<{ id: string; status: string }>("SELECT id, status FROM runs ORDER BY started_at")
-      .toArray();
+      .exec<{ id: string; status: string; settlement_enqueued_at: number | null }>(
+        "SELECT id, status, settlement_enqueued_at FROM runs ORDER BY started_at",
+      )
+      .toArray()
+      .map((row) => ({ id: row.id, status: row.status, settlementEnqueuedAt: row.settlement_enqueued_at }));
+  }
+
+  /** Insert a run row directly, as an older build would have left it (no charge-owed row, no stamp). */
+  seedRun(input: { id: string; status: string; costUsd: number; endedAt: number | null; stamped?: boolean }): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO runs (id, status, prompt, usage_json, started_at, ended_at, settlement_enqueued_at)
+       VALUES (?1, ?2, 'seeded', ?3, ?4, ?5, ?6)`,
+      input.id,
+      input.status,
+      JSON.stringify(input.costUsd > 0
+        ? { inputTokens: 1_000, outputTokens: 100, costUsd: input.costUsd, vmMs: 0 }
+        : { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 }),
+      (input.endedAt ?? Date.now()) - 1_000,
+      input.endedAt,
+      input.stamped ? (input.endedAt ?? Date.now()) : null,
+    );
+  }
+
+  /** Re-run the schema step that adds the stamp column, as a deploy onto a pre-outbox object would. */
+  dropAndMigrateSettlementColumn(): void {
+    this.ctx.storage.sql.exec("ALTER TABLE runs DROP COLUMN settlement_enqueued_at");
+    ensureRunSettlementColumn(this.ctx.storage.sql);
+  }
+
+  async runPeriodic(): Promise<void> {
+    await (this as unknown as { runPeriodicTasks(): Promise<void> }).runPeriodicTasks();
   }
 
   backoffSchedule(): number[] {
@@ -118,6 +147,12 @@ export default {
             return new Response(null, { status: 204 });
           }
           case "runs": return Response.json(await stub.runStatuses());
+          case "seed-run": {
+            await stub.seedRun(await request.json());
+            return new Response(null, { status: 204 });
+          }
+          case "migrate-stamp": await stub.dropAndMigrateSettlementColumn(); return new Response(null, { status: 204 });
+          case "periodic": await stub.runPeriodic(); return new Response(null, { status: 204 });
           case "redeliver": {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();
             await stub.redeliver(body.refId, body.tenantId, body.costUsd);

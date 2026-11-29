@@ -73,6 +73,122 @@ export function enqueueSettlement(sql: SqlStorage, owed: OwedSettlement, now = D
   );
 }
 
+/**
+ * Terminal runs older than this at the moment the `settlement_enqueued_at` column is created are declared
+ * reconciled rather than re-sent. Anything newer that has no charge-owed row is sent through the outbox; TenantDO
+ * dedupes on `ref_id`, so a run that WAS settled inline before the outbox existed costs one no-op RPC and nothing else.
+ */
+export const SETTLEMENT_RECONCILE_WINDOW_MS = 7 * 24 * 3_600_000;
+/** Rows reconciled per periodic tick; the alarm re-arms while any remain. */
+export const SETTLEMENT_RECONCILE_BATCH = 25;
+export const RUN_TERMINAL_STATUSES = ["completed", "failed", "cancelled"] as const;
+
+/**
+ * Add `runs.settlement_enqueued_at` (the per-run "its charge has been accounted for" stamp) and backfill it for
+ * runs that ended before the reconcile window. Idempotent; call from the DO's schema setup.
+ */
+export function ensureRunSettlementColumn(sql: SqlStorage, now = Date.now()): void {
+  const columns = sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
+  if (columns.some((column) => column.name === "settlement_enqueued_at")) return;
+  sql.exec("ALTER TABLE runs ADD COLUMN settlement_enqueued_at INTEGER");
+  sql.exec(
+    `UPDATE runs SET settlement_enqueued_at = COALESCE(ended_at, ?1)
+     WHERE status IN ('completed', 'failed', 'cancelled') AND (ended_at IS NULL OR ended_at < ?2)`,
+    now,
+    now - SETTLEMENT_RECONCILE_WINDOW_MS,
+  );
+}
+
+export function hasUnreconciledRuns(sql: SqlStorage): boolean {
+  return sql
+    .exec("SELECT 1 FROM runs WHERE status IN ('completed', 'failed', 'cancelled') AND settlement_enqueued_at IS NULL LIMIT 1")
+    .toArray().length > 0;
+}
+
+export interface RunBillingContext {
+  tenantId: string;
+  agentId: string;
+  agentKey: string;
+  model: string;
+}
+
+type UnsettledRunRow = {
+  id: string;
+  status: string;
+  usage_json: string;
+  actor: string | null;
+  ended_at: number | null;
+  batched_into: string | null;
+};
+
+/**
+ * MONEY: the net under every path that makes a run terminal without going through `finishTrackedRun` (abort of a
+ * paused run, input expiry, an isolate lost between the terminal write and its charge-owed row before the outbox
+ * existed). Every terminal run with no `settlement_enqueued_at` gets one: a charge-owed row if it has billable usage,
+ * a stamp either way. Returns the refIds enqueued. Batched follower runs carry their leader's text, never usage.
+ */
+export function reconcileUnsettledRuns(
+  sql: SqlStorage,
+  billing: RunBillingContext,
+  now = Date.now(),
+  limit = SETTLEMENT_RECONCILE_BATCH,
+): string[] {
+  const rows = sql
+    .exec<UnsettledRunRow>(
+      `SELECT id, status, usage_json, actor, ended_at, batched_into FROM runs
+       WHERE status IN ('completed', 'failed', 'cancelled') AND settlement_enqueued_at IS NULL
+       ORDER BY ended_at LIMIT ?1`,
+      limit,
+    )
+    .toArray();
+  const enqueued: string[] = [];
+  for (const row of rows) {
+    let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; vmMs?: number; costUsd?: number; byok?: boolean } = {};
+    try {
+      usage = JSON.parse(row.usage_json) as typeof usage;
+    } catch {
+      usage = {};
+    }
+    const inputTokens = Number(usage.inputTokens ?? 0);
+    const outputTokens = Number(usage.outputTokens ?? 0);
+    const vmMs = Number(usage.vmMs ?? 0);
+    const costUsd = Number(usage.costUsd ?? 0);
+    const billable = row.batched_into === null && (inputTokens > 0 || outputTokens > 0 || vmMs > 0 || costUsd > 0);
+    const refId = `run:${row.id}`;
+    if (billable) {
+      enqueueSettlement(sql, {
+        refId,
+        tenantId: billing.tenantId,
+        kind: "run",
+        input: {
+          model: billing.model,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens: Number(usage.cacheReadTokens ?? 0),
+          vmMs,
+          costUsd,
+          note: `Agent ${billing.agentKey} (${billing.agentId})`,
+          agentId: billing.agentId,
+          ...(row.actor ? { actor: row.actor } : {}),
+          ...(usage.byok === true ? { byok: true } : {}),
+        },
+      }, now);
+      enqueued.push(refId);
+      console.warn(JSON.stringify({
+        event: "settlement_reconciled",
+        tenantId: billing.tenantId,
+        agentId: billing.agentId,
+        refId,
+        status: row.status,
+        endedAt: row.ended_at,
+        costUsd,
+      }));
+    }
+    sql.exec("UPDATE runs SET settlement_enqueued_at = ?1 WHERE id = ?2", now, row.id);
+  }
+  return enqueued;
+}
+
 export function settlementDueAt(sql: SqlStorage): number | null {
   const row = sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM settlements").one();
   return row.due;

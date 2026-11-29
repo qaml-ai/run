@@ -62,7 +62,7 @@ import {
 } from "../types.ts";
 import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
-import { deliverDueSettlements, enqueueSettlement, type OwedSettlement } from "./settlement-outbox.ts";
+import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -2109,6 +2109,40 @@ export class PiAgentEngine {
     }
   }
 
+  /**
+   * MONEY: settle runs made terminal outside `finishTrackedRun` (abort/supersede of a paused run). Stamps every
+   * such run, writes a charge-owed row for the billable ones and delivers them now; the periodic job is the net
+   * for whatever this misses. Never throws.
+   */
+  async reconcileTerminalRuns(): Promise<void> {
+    if (this.host.isDestroying()) return;
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return;
+    let enqueued: string[] = [];
+    try {
+      enqueued = reconcileUnsettledRuns(this.host.ctx.storage.sql, {
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        agentKey: cfg.key,
+        model: cfg.model,
+      });
+    } catch (error) {
+      logSettlementFailure({
+        event: "settlement_retry_scheduled",
+        source: "agent:reconcile",
+        tenantId: cfg.tenantId,
+        refId: "",
+        costUsd: 0,
+        error,
+      });
+      return;
+    }
+    for (const refId of enqueued) await this.flushSettlement(refId);
+    if (enqueued.length > 0 && !this.host.isDestroying()) {
+      await this.host.scheduleNextAlarm().catch(() => {});
+    }
+  }
+
   private finishTrackedRun(
     tracker: ActiveRunTracker,
     terminal: { status: "completed"; text: string; output: unknown } |
@@ -2123,7 +2157,7 @@ export class PiAgentEngine {
         `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
-             pi_progress_json = NULL
+             pi_progress_json = NULL, settlement_enqueued_at = ?8
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
         terminal.status,
         completed ? terminal.text : tracker.accumulatedText,
@@ -2567,6 +2601,7 @@ export class PiAgentEngine {
       });
       this.host.notifyRunWaiters(paused.id);
     }
+    await this.reconcileTerminalRuns();
     return closedIds;
   }
 
@@ -2779,6 +2814,7 @@ export class PiAgentEngine {
       }
     }
 
+    await this.reconcileTerminalRuns();
     return { aborted: true, cancelledRunIds };
   }
 

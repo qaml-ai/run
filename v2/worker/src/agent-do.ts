@@ -7,7 +7,10 @@ import { PiAgentEngine, type LifecycleJobContext } from "./pi/agent-engine.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
+  ensureRunSettlementColumn,
   hasDueSettlement,
+  hasUnreconciledRuns,
+  reconcileUnsettledRuns,
   SETTLEMENT_OUTBOX_SCHEMA,
   settlementDueAt,
 } from "./pi/settlement-outbox.ts";
@@ -260,6 +263,7 @@ export class AgentDO extends DurableObject<Env> {
     if (!runColumns.some((column) => column.name === "pi_progress_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN pi_progress_json TEXT");
     }
+    ensureRunSettlementColumn(this.ctx.storage.sql);
     const metaColumns = this.ctx.storage.sql
       .exec<{ name: string }>("PRAGMA table_info(pi_entry_meta)")
       .toArray();
@@ -1359,6 +1363,8 @@ export class AgentDO extends DurableObject<Env> {
 
     const settlementDue = settlementDueAt(this.ctx.storage.sql);
     if (settlementDue !== null) candidates.push(settlementDue);
+    // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
+    if (hasUnreconciledRuns(this.ctx.storage.sql)) candidates.push(now + 1_000);
 
     const schedRows = this.ctx.storage.sql
       .exec<{ next_due_at: number }>(
@@ -1678,7 +1684,9 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     try {
-      // MONEY: retry charge-owed rows whose delivery to TenantDO failed (see pi/settlement-outbox.ts).
+      // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
+      // retry charge-owed rows whose delivery to TenantDO failed.
+      reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
       if (stopping()) return;
       await this.deliverDueAppWebhooks(now, stopping);

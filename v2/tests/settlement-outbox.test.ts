@@ -189,6 +189,53 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     assert.equal((await ledger()).filter((r) => r.refId === refId).length, 1);
   });
 
+  await t.test("a run made terminal outside the run loop (abort of a paused run) is still settled", async () => {
+    const before = (await camel.billing.get()).balanceUsd;
+    // A run parked in input_required with usage already spent, then cancelled by the application.
+    await fixture(`agent/${agent.id}/seed-run`, { method: "POST", body: JSON.stringify({ id: "run_paused", status: "input_required", costUsd: 0.002, endedAt: null }) });
+    const aborted = await worker.fetch(`${origin}/v2/agents/${agent.id}/abort`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner.apiKey}`, "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(aborted.status, 200, await aborted.clone().text());
+    const row = (await fixture<Array<{ id: string; status: string; settlementEnqueuedAt: number | null }>>(`agent/${agent.id}/runs`)).find((r) => r.id === "run_paused");
+    assert.equal(row?.status, "cancelled");
+    assert.ok(row?.settlementEnqueuedAt, "the cancelled run is stamped as accounted for");
+    await eventually(ledger, (rows) => rows.some((r) => r.refId === "run:run_paused"), "cancelled paused run charged");
+    assert.equal(Number((-(await ledger()).find((r) => r.refId === "run:run_paused")!.amountUsd).toFixed(8)), 0.002);
+    assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.002);
+  });
+
+  await t.test("terminal runs with no charge-owed row are reconciled: recent ones are billed once, old ones are declared done", async () => {
+    const before = (await camel.billing.get()).balanceUsd;
+    const now = Date.now();
+    await fixture(`agent/${agent.id}/seed-run`, { method: "POST", body: JSON.stringify({ id: "run_recent_lost", status: "completed", costUsd: 0.003, endedAt: now - 3_600_000 }) });
+    await fixture(`agent/${agent.id}/seed-run`, { method: "POST", body: JSON.stringify({ id: "run_failed_lost", status: "failed", costUsd: 0.004, endedAt: now - 60_000 }) });
+    await fixture(`agent/${agent.id}/seed-run`, { method: "POST", body: JSON.stringify({ id: "run_old_lost", status: "completed", costUsd: 0.005, endedAt: now - 8 * 24 * 3_600_000 }) });
+    await fixture(`agent/${agent.id}/seed-run`, { method: "POST", body: JSON.stringify({ id: "run_free", status: "completed", costUsd: 0, endedAt: now - 60_000 }) });
+    // The deploy adds the stamp column: runs that ended before the window are declared reconciled; newer ones are
+    // left for the periodic job. Previously settled runs lose their stamp here too and must NOT be charged again.
+    await fixture(`agent/${agent.id}/migrate-stamp`, { method: "POST" });
+    let runs = await fixture<Array<{ id: string; status: string; settlementEnqueuedAt: number | null }>>(`agent/${agent.id}/runs`);
+    assert.ok(runs.find((r) => r.id === "run_old_lost")?.settlementEnqueuedAt, "a run older than the window is stamped by the migration");
+    assert.equal(runs.find((r) => r.id === "run_recent_lost")?.settlementEnqueuedAt, null, "a recent run waits for the reconciler");
+
+    const ledgerBefore = (await ledger()).length;
+    await fixture(`agent/${agent.id}/periodic`, { method: "POST" });
+    runs = await fixture(`agent/${agent.id}/runs`);
+    assert.ok(runs.filter((r) => ["completed", "failed", "cancelled"].includes(r.status)).every((r) => r.settlementEnqueuedAt !== null), "every terminal run is stamped after one tick");
+    await eventually(outbox, (rows) => rows.length === 0, "reconciled rows delivered");
+    const rows = await ledger();
+    assert.equal(Number((-rows.find((r) => r.refId === "run:run_recent_lost")!.amountUsd).toFixed(8)), 0.003);
+    assert.equal(Number((-rows.find((r) => r.refId === "run:run_failed_lost")!.amountUsd).toFixed(8)), 0.004);
+    assert.ok(!rows.some((r) => r.refId === "run:run_old_lost"), "a run outside the window is not re-sent");
+    assert.ok(!rows.some((r) => r.refId === "run:run_free"), "a run with no usage owes nothing");
+    assert.equal(rows.length, ledgerBefore + 2, "already-settled runs were re-sent and deduped by TenantDO: no new rows for them");
+    assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.007);
+  });
+
   await t.test("repeated TenantDO failures back off and the row keeps the same refId until it lands", async () => {
     await fixture(`tenant/${tenant}/fail?count=2`, { method: "POST" });
     const run = await agent.run("retry twice");
