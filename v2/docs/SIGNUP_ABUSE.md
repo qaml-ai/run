@@ -81,9 +81,10 @@ No email-provider setup is required for OAuth-only signup. Verified-email passwo
 
 Validated on 2026-11-29 using committed `git archive` snapshots on disposable Sprites in the `camelai` organization. No local tests, production calls or deployment were used.
 
-- Authentication and ops: signup modes, provider verification, existing password sign-in, Turnstile, shared limiter eviction/concurrency, disposable domains, invitations, legacy identity linking, ops HTTP and MCP mutations.
-- Runtime: real HTTP quota admission, paying/operator/staff exemptions, storage inventory and pagination, R2 completion races, concurrent VM reservations, suspension and unsuspend, repeated failed checkpoints, ref-CAS reservation release, and camelFS ownership/recovery.
-- Regression: skills, image streaming/quarantine, SVG rendering, media, OAuth/MCP, billing admission, and console sign-in/Turnstile/ops UI.
+- Authentication and ops: signup modes, provider verification, existing password sign-in, Turnstile outages, shared limiter eviction/concurrency, IPv6 grouping, disposable domains, invitations, legacy identity linking against old and new directory code, ops HTTP and MCP mutations, and operator reclassification.
+- Runtime: missing-method compatibility, real HTTP quota admission, paying/operator/staff exemptions, cached eligibility and storage totals, inventory pagination/pruned objects, R2 completion races and expired reservations, concurrent VM reservations, observe-only anomalies, and suspension/unsuspend.
+- Recovery: bounded checkpoint retries, old daemons without pause support, a tenant at 55 recorded VM-minutes whose VM dies during a five-hour observation gap, normal and abuse-stop lost checkpoints, serialized resume/stop, recovery racing an alarm, and restoration of paused paying/operator VMs.
+- Regression: concurrency leases, credit reservations, stateless billing admission, live-daemon camelFS/VM recovery, and console sign-in/Turnstile/ops UI. The review covered 23 focused v2 test files and three console UI files.
 - Root and v2 typechecks, console build, Worker and ingress bundles, Go vet and the complete Go test suite passed. The Go suite ran in an isolated root PID namespace to preserve its production process-isolation assumptions.
 - The production Worker bundle passed `--dry-run --containers-rollout none`, and the Linux amd64 daemon compiled with `CGO_ENABLED=0`. Docker was unavailable on the test Sprite, so the full container image build remains a Docker-capable CI/release check before rollout.
 
