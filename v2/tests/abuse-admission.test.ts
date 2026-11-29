@@ -66,7 +66,9 @@ test("real HTTP routes enforce durable abuse admission and retain suspended acco
   const status = async (account: Account): Promise<AbuseStatus> =>
     (await expectStatus(await raw(`/_fixture/tenant/${account.tenantId}/status`), 200)).json() as Promise<AbuseStatus>;
   const run = (account: Account) => raw("/v2/runs", "POST", { model: "mock/echo", input: "hello" }, account.apiKey);
-  const skill = (account: Account, slug: string, markdown: string) => raw(`/v2/skills/${slug}`, "PUT", { markdown }, account.apiKey);
+  const skill = (account: Account, slug: string, markdown: string) => raw(`/v2/skills/${slug}`, "PUT", {
+    description: "Abuse admission fixture skill", markdown,
+  }, account.apiKey);
   const media = (account: Account) => raw("/v2/media", "POST", { data: PNG, contentType: "image/png" }, account.apiKey);
 
   await t.test("stateless runs reject the third admission and a quota increase restores access", async () => {

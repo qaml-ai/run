@@ -2015,6 +2015,21 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
   });
 
+  app.post("/v2/admin/ops/account/storage-inventory", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown };
+    const tenantId = operatorTenantId(body.tenantId);
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const result = await tenant.inventoryAbuseStorage();
+    console.info(JSON.stringify({
+      event: "tenant_abuse_storage_inventory", tenantId,
+      operator: c.req.header("x-ops-viewer")?.trim() || "operator",
+      done: result.done, phase: result.phase, objects: result.objects, bytes: result.bytes,
+    }));
+    return c.json(result, 200, { "Cache-Control": "no-store" });
+  });
+
   app.get("/v2/admin/ops/tenants", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();

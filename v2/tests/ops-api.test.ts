@@ -122,6 +122,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     }),
   });
   assert.equal(staffRes.status, 200);
+  const staff = await staffRes.json() as { tenantId: string };
 
   //    c) Operator-created tenant (e.g. camel-bots style) via POST /v2/tenants + explicit register-tenant
   const botRes = await adminReq("/v2/tenants", {
@@ -307,6 +308,30 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Operator reviewed account" }),
   });
   assert.equal(restore.status, 200, await restore.clone().text());
+
+  const inventoryPath = "/v2/admin/ops/account/storage-inventory";
+  const inventoryUnauth = await worker.fetch(`https://ops-api.test${inventoryPath}`, {
+    method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),
+    headers: { "Content-Type": "application/json" },
+  });
+  assert.equal(inventoryUnauth.status, 401);
+  const inventoryPage = await adminReq(inventoryPath, {
+    method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),
+  });
+  assert.equal(inventoryPage.status, 200, await inventoryPage.clone().text());
+  assert.equal(inventoryPage.headers.get("cache-control"), "no-store");
+  const inventory = await inventoryPage.json() as { done: boolean; phase: string; objects: number; bytes: number; status: { verified: boolean } };
+  assert.deepEqual({ done: inventory.done, phase: inventory.phase, objects: inventory.objects, bytes: inventory.bytes }, {
+    done: false, phase: "repos", objects: 0, bytes: 0,
+  });
+  assert.equal(inventory.status.verified, true);
+  for (let i = 0; i < 2; i++) {
+    const complete = await adminReq(inventoryPath, {
+      method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),
+    });
+    assert.equal(complete.status, 200, await complete.clone().text());
+    assert.equal(((await complete.json()) as { done: boolean }).done, true, "completed inventory can be retried");
+  }
 
   const minted = await adminReq("/v2/admin/ops/invites", {
     method: "POST", body: JSON.stringify({ uses: 2, expiresInHours: 24, note: "Pilot" }),

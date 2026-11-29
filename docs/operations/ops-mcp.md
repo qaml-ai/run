@@ -91,11 +91,14 @@ origin; omitting this header still permits report tools but rejects mutation too
 |---|---|---|
 | `unsuspend_account` | `tenantId`, nonempty `reason` | Restores admission for the account and records why; stored data is preserved |
 | `raise_abuse_quota` | `tenantId`; one or more positive integers: `vmMinutesPerDay`, `runsPerDay`, `r2Bytes` | Raises new-account quota overrides; lowering a quota is rejected |
+| `inventory_account_storage` | `tenantId` | Advances one bounded page of existing media, skills and camelFS storage inventory; repeat until `done: true` before enabling legacy storage quotas |
 | `mint_signup_invite` | Optional `expiresInHours`, `uses`, `note` | Creates an invite and returns its secret code once; minting is not idempotent |
 | `revoke_signup_invite` | Invite `id` from the list or mint response | Prevents further account creation with that invite |
 
 The account report includes live verification, quota usage, suspension reason and abuse-control history under
 `account.abuse`. The dashboard exposes the same account controls and a **Signup invites** dialog.
+Storage inventory is an operator setup action available through MCP and the admin API. It updates usage and a
+durable cursor without changing stored data; interrupted calls can be retried safely.
 
 ## Transport and implementation
 

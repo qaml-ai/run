@@ -103,6 +103,7 @@ function createOpsMcpServer(env: OpsEnv, origin: string, viewer: string, canMuta
     r2Bytes: z.number().int().positive().optional(),
     runsPerDay: z.number().int().positive().optional(),
   }), true);
+  action("inventory_account_storage", "account/storage-inventory", "Advance one page of an account's existing storage inventory. Repeat until done is true before enabling quotas for a legacy account. Returns page counts and current quota usage.", z.strictObject({ tenantId }), false);
   action("mint_signup_invite", "invites", "Mint an operator-issued signup invite. The secret code is shown once; share it only with the intended recipient.", z.strictObject({
     expiresInHours: z.number().positive().optional(), uses: z.number().int().positive().optional(), note: z.string().optional(),
   }), false);

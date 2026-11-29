@@ -41,6 +41,25 @@ The service records the operator and the new values.
 The corresponding MCP tools are `unsuspend_account` and `raise_abuse_quota`, with the same payloads.
 These are explicitly mutating tools. A request to read a report does not authorize changing account access.
 
+## Inventory existing storage
+
+Before enabling storage quotas for legacy tenants, inventory their existing media, skills and camelFS objects:
+
+`POST /v2/admin/ops/account/storage-inventory`:
+
+```json
+{ "tenantId": "tnt_example" }
+```
+
+The response is `{ "done": false, "phase": "media", "objects": 1000, "bytes": 8192, "status": { ... } }`.
+Counts describe the current page; `status.usage.r2Bytes` includes the accumulated stored-byte inventory.
+Repeat the request until `done` is `true` for every legacy tenant before enabling their storage quotas.
+Each request performs bounded work and saves its cursor. Interrupted calls can be retried safely.
+The action preserves data and records the operator in Worker logs.
+
+The matching MCP tool is `inventory_account_storage`, with the same `tenantId` payload. It is explicitly mutating
+because it advances the inventory cursor and updates usage. There is no dashboard control for this setup action.
+
 ## Manage invites
 
 The dashboard's **Signup invites** dialog lists invite IDs, notes, expiry, remaining uses and revocation state.
