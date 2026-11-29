@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 
-test("abuse stop caps retries, preserves data and resumes through operator recovery", async t => {
+test("abuse stop caps retries, preserves data and resumes through operator recovery", {timeout:120_000}, async t => {
   const dir = mkdtempSync(join(tmpdir(), "camelfs-abuse-stop-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let failSnapshot = true;
@@ -20,14 +20,22 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   let statsStatus=200;
   let snapshotLost=false;
   let failUnmount=false;
+  let holdProbe=false;
+  let holdResume=false;
+  let probeBlocked:(()=>void)|undefined;
+  let resumeBlocked:(()=>void)|undefined;
+  let heldProbe:ServerResponse|undefined;
+  let heldResume:ServerResponse|undefined;
+  let pausesDuringResume=0;
   const daemon = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
-    if (req.url === "/pause") { pauses++; res.statusCode=pauseStatus; res.end(pauseStatus===200?"{}":JSON.stringify({error:{code:pauseStatus===410?"vm_lost":"not_found",message:"Missing pause"}})); }
+    if (req.url === "/pause") { pauses++; if(heldResume) pausesDuringResume++; res.statusCode=pauseStatus; res.end(pauseStatus===200?"{}":JSON.stringify({error:{code:pauseStatus===410?"vm_lost":"not_found",message:"Missing pause"}})); }
     else if (req.url?.startsWith("/stats")) {
+      if(holdProbe && req.headers["x-camel-vm-id"]==="fixture-vm") { heldProbe=res; probeBlocked?.(); return; }
       const status=req.headers["x-camel-vm-id"]==="live-vm"?200:statsStatus;
       res.statusCode=status; res.end(status===200?JSON.stringify({egressBytes:0}):JSON.stringify({error:{code:status===410?"vm_lost":"not_found",message:"Missing VM"}}));
     }
-    else if (req.url === "/resume") { resumes++; res.end("{}"); }
+    else if (req.url === "/resume") { resumes++; if(holdResume && req.headers["x-camel-vm-id"]==="fixture-vm") { heldResume=res; resumeBlocked?.(); return; } res.end("{}"); }
     else if (req.url === "/collect_delta" && snapshotLost) {
       res.statusCode=410;
       res.end(JSON.stringify({error:{code:"vm_lost",message:"Checkpoint session is gone"}}));
@@ -133,6 +141,48 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
     assert.equal(unmounts,beforeLostStop,"a lost checkpoint must not attempt another unmount");
     const status=await call<{usage:{vmMinutes:number}}>("tenant-status");
     assert.ok(status.usage.vmMinutes<1,"lost checkpoint time must not be charged");
+  }
+  snapshotLost=false;
+  failUnmount=false;
+  await call("reset-vm");
+  await call("suspend");
+  await call("abuse-stop",503);
+  holdProbe=true;
+  const probeSeen=new Promise<void>(resolve=>{probeBlocked=resolve;});
+  const pendingAlarm=call("tenant-alarm");
+  await probeSeen;
+  holdResume=true;
+  const resumeSeen=new Promise<void>(resolve=>{resumeBlocked=resolve;});
+  const pendingRecovery=call("unsuspend");
+  await resumeSeen;
+  const queuedStop=call("normal-stop",503);
+  await call("state");
+  const beforeRecoveryPauses=pauses;
+  holdProbe=false;
+  heldProbe!.end(JSON.stringify({egressBytes:0}));
+  heldProbe=undefined;
+  await pendingAlarm;
+  assert.equal(pauses,beforeRecoveryPauses,"an in-flight alarm must not start a stop during recovery");
+  holdResume=false;
+  heldResume!.end("{}");
+  heldResume=undefined;
+  await pendingRecovery;
+  await queuedStop;
+  assert.equal(pausesDuringResume,0);
+  assert.equal((await call<State>("state")).abuse_stop_requested,0);
+  assert.equal((await call<{suspended:boolean}>("tenant-status")).suspended,false);
+
+  for(const exemption of ["purchase","operator"]) {
+    await call("self-serve");
+    await call("reset-vm");
+    await call("suspend");
+    await call("abuse-stop",503);
+    const beforeExemptResume=resumes;
+    await call(exemption);
+    const exempt=await call<{eligible:boolean}>("tenant-alarm");
+    assert.equal(exempt.eligible,false);
+    assert.equal((await call<State>("state")).abuse_stop_requested,0,`${exemption} must clear the existing pause before dropping accounting`);
+    assert.equal(resumes,beforeExemptResume+1);
   }
   const inventory=await call<{done:boolean;skipped:number;objects:Array<{key:string;bytes:number}>}>("pruned-inventory");
   assert.equal(inventory.done,true);

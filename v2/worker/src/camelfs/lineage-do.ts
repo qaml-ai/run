@@ -260,6 +260,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly activeExecs = new Map<string, number>();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
+  private readonly resuming = new Set<string>();
   /** tree hash -> parsed entries (LRU by insertion order; arrays are shared, callers never mutate). */
   private readonly treeCache = new Map<string, CachedTree>();
   private treeCacheBytes = 0;
@@ -2452,7 +2453,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** Operator recovery keeps the workspace and resumes paused commands. */
   async resumeVmAfterAbuse(vmId:string):Promise<void> {
     const inProgress=this.stopping.get(vmId);
-    if(inProgress) await inProgress.catch(()=>{});
+    if(inProgress) { await inProgress.catch(()=>{}); return this.resumeVmAfterAbuse(vmId); }
+    this.resuming.add(vmId);
+    const recovery=this.resumeVmAfterAbuseLocked(vmId);
+    this.stopping.set(vmId,recovery);
+    try { await recovery; }
+    finally { this.stopping.delete(vmId); this.resuming.delete(vmId); }
+  }
+
+  private async resumeVmAfterAbuseLocked(vmId:string):Promise<void> {
     const vm=this.getVmRow(vmId);
     if(!vm || vm.state!=="running" || !vm.abuse_stop_requested) return;
     try { await callContainerDaemon(this.env,vmId,"/resume","POST",{vmId}); }
@@ -2527,7 +2536,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (inProgress) {
       // An ordinary stop can already be awaiting its snapshot. Stop execution immediately;
       // that stop rereads the durable flag before handling errors or destroying the VM.
-      if (abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:vm.head_commit,unbilledMs:0};
+      if (abuse && !this.resuming.has(vmId) && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:vm.head_commit,unbilledMs:0};
       await inProgress.catch(() => {});
       return this.stopVmInternal(vmId, commitWorkspace, opts);
     }

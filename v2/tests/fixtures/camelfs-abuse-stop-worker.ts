@@ -8,6 +8,13 @@ export class TenantDO extends RuntimeTenantDO {
     if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
     if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
     if (action === "allow-vm") this.ctx.storage.kv.delete("reject-vm");
+    if (action === "alarm") await this.alarm();
+    if (action === "purchase") this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('fixture-payment','stripe:fixture',10,'purchase',?)",Date.now());
+    if (action === "operator") await this.configureAbuseIdentity({kind:"operator_made",email:"operator@example.com",verified:true,provider:"github"});
+    if (action === "self-serve") {
+      this.ctx.storage.sql.exec("DELETE FROM credit_ledger WHERE id='fixture-payment'; UPDATE abuse_state SET identity=NULL,eligibility=NULL WHERE id=1");
+      await this.configureAbuseIdentity({kind:"self_serve",email:"test@example.com",verified:true,provider:"github"});
+    }
   }
   override async admitAbuseVm(id: string, lineage: string): Promise<void> {
     if (this.ctx.storage.kv.get("reject-vm")) throw new ApiError(429, "tenant_vm_quota", "VM quota reached");
@@ -42,7 +49,8 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
       await tenant.admitAbuseVm("fixture-vm","fixture");
       return null;
     }
-    if (action === "tenant-alarm") { await tenant.alarm(); return tenant.getAbuseStatus(); }
+    if (action === "tenant-alarm") { await tenant.fixture("alarm"); return tenant.getAbuseStatus(); }
+    if (action === "purchase" || action === "operator" || action === "self-serve") { await tenant.fixture(action); return null; }
     if (action === "tenant-status") return tenant.getAbuseStatus();
     if (action === "add-live-vm") {
       await tenant.raiseAbuseQuota({vmMinutesPerDay:2},"fixture");
