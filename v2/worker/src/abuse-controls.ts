@@ -94,9 +94,11 @@ export class TenantAbuseControls {
     });
     for(const table of ["abuse_storage","abuse_storage_writes"]) for(const operation of ["INSERT","UPDATE","DELETE"]) {
       const key=operation==="DELETE"?"OLD.key":"NEW.key";
-      storage.sql.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_${operation.toLowerCase()}_total AFTER ${operation} ON ${table} BEGIN
+      storage.sql.exec(`DROP TRIGGER IF EXISTS ${table}_${operation.toLowerCase()}_total;
+      CREATE TRIGGER ${table}_${operation.toLowerCase()}_total AFTER ${operation} ON ${table} BEGIN
         UPDATE abuse_storage_totals SET bytes=bytes-COALESCE((SELECT bytes FROM abuse_storage_key_totals WHERE key=${key}),0) WHERE id=1;
-        INSERT OR REPLACE INTO abuse_storage_key_totals(key,bytes) SELECT ${key},COALESCE(MAX(bytes),0) FROM (SELECT bytes FROM abuse_storage WHERE key=${key} UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=${key});
+        DELETE FROM abuse_storage_key_totals WHERE key=${key};
+        INSERT INTO abuse_storage_key_totals(key,bytes) SELECT ${key},COALESCE(MAX(bytes),0) FROM (SELECT bytes FROM abuse_storage WHERE key=${key} UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=${key});
         UPDATE abuse_storage_totals SET bytes=bytes+COALESCE((SELECT bytes FROM abuse_storage_key_totals WHERE key=${key}),0) WHERE id=1;
         DELETE FROM abuse_storage_key_totals WHERE key=${key} AND bytes=0;
       END`);

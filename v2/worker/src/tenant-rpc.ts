@@ -27,13 +27,13 @@ export function compatibleTenantStub(stub: RpcStub<TenantDO>, tenantId: string):
     get(target, property, receiver) {
       if(typeof property!=="string" || !abuseMethods.has(property)) {
         const value=Reflect.get(target,property,target);
-        return typeof value==="function"?value.bind(target):value;
+        return typeof value==="function"?(...args:unknown[])=>Reflect.apply(value,target,args):value;
       }
       return async (...args:unknown[])=>{
         try {
           const method=Reflect.get(target,property,target);
           if(typeof method!=="function") throw new Error("Abuse method unavailable");
-          return await method.apply(target,args);
+          return await Reflect.apply(method,target,args);
         } catch(error) {
           const api=extractApiError(error);
           const message=api?.message??(error instanceof Error?error.message:"");
