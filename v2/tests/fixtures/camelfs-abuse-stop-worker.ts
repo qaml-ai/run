@@ -6,6 +6,8 @@ export class TenantDO extends RuntimeTenantDO {
   async fixture(action: string): Promise<void> {
     if (action === "suspend") this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='fixture suspension',suspended_at=?", Date.now());
     if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
+    if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-?",55*60_000);
+    if (action === "allow-vm") this.ctx.storage.kv.delete("reject-vm");
   }
   override async admitAbuseVm(id: string, lineage: string): Promise<void> {
     if (this.ctx.storage.kv.get("reject-vm")) throw new ApiError(429, "tenant_vm_quota", "VM quota reached");
@@ -29,10 +31,24 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
     }
     if (action === "suspend") { await tenant.fixture("suspend"); return null; }
     if (action === "unsuspend") { await tenant.unsuspendAbuse("Reviewed", "fixture"); return null; }
+    if (action === "force-retire") return tenant.forceRetireAbuseVm("fixture-vm","Failed checkpoint","fixture");
+    if (action === "age-vm") { await tenant.fixture("age-vm"); return null; }
+    if (action === "reset-vm") {
+      await tenant.unsuspendAbuse("Reset fixture", "fixture");
+      await tenant.fixture("allow-vm");
+      this.ctx.storage.sql.exec("UPDATE refs SET lease_holder=NULL,lease_expires_at=0");
+      const lease=await this.leaseRef({holder:"fixture"});
+      this.ctx.storage.sql.exec("UPDATE vms SET state='running',abuse_stop_requested=0,sync_failures=0,lease_epoch=?,lease_expires_at=?,head_commit=?,busy_until=0 WHERE vm_id='fixture-vm'",lease.epoch,lease.expiresAt,lease.commit);
+      await tenant.admitAbuseVm("fixture-vm","fixture");
+      return null;
+    }
+    if (action === "tenant-alarm") { await tenant.alarm(); return tenant.getAbuseStatus(); }
+    if (action === "clear-busy") { this.ctx.storage.sql.exec("UPDATE vms SET busy_until=0"); return null; }
     if (action === "abuse-stop") return this.stopVmForAbuse("fixture-vm");
     if (action === "normal-stop") return this.stopVm("fixture-vm");
     if (action === "alarm") { await this.alarm(); return null; }
     if (action === "state") return this.ctx.storage.sql.exec("SELECT state,sync_failures,abuse_stop_requested FROM vms WHERE vm_id='fixture-vm'").one();
+    if (action === "abuse-stats") return this.getVmAbuseStats("fixture-vm");
     if (action === "read") return this.read({ path: "kept.txt" });
     if (action === "reject-vm") {
       await tenant.fixture("reject-vm");

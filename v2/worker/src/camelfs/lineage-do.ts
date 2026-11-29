@@ -225,6 +225,10 @@ function isVmLostError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
 }
 
+function isVmUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 410);
+}
+
 function toBytes(v: unknown): Uint8Array {
   if (v instanceof Uint8Array) return v;
   if (v instanceof ArrayBuffer) return new Uint8Array(v);
@@ -769,7 +773,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   /** One resumable operator inventory step; cursors advance only after TenantDO records the page. */
   async inventoryAbuseStorage(cursor?:{phase:"discover"|"objects";after?:string}):Promise<{
-    done:boolean; cursor:{phase:"discover"|"objects";after?:string}; objects:Array<{key:string;bytes:number}>;
+    done:boolean; cursor:{phase:"discover"|"objects";after?:string}; objects:Array<{key:string;bytes:number}>; skipped?:number;
   }> {
     this.requireLineage();
     this.sql.exec("CREATE TABLE IF NOT EXISTS abuse_inventory_commits(hash TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0)");
@@ -793,6 +797,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       UNION SELECT hash FROM blob_index UNION SELECT hash FROM r2_outbox
     ) WHERE hash>? ORDER BY hash LIMIT 64`,cursor.after??"").toArray();
     const objects:Array<{key:string;bytes:number}>=[];
+    let skipped=0;
     for(const {hash} of hashes) {
       const key=`objects/${hash.slice(0,2)}/${hash}`;
       const head=await this.env.CAMELFS_BUCKET!.head(key);
@@ -800,10 +805,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       else {
         const pending=this.sql.exec<{bytes:number}>("SELECT LENGTH(data) bytes FROM r2_outbox WHERE hash=?",hash).toArray()[0];
         if(pending) objects.push({key,bytes:pending.bytes});
-        else throw new ApiError(503,"storage_inventory_incomplete",`Owned object ${hash} is missing; retry the inventory after repairing storage`);
+        else skipped++;
       }
     }
-    return {done:hashes.length<64,cursor:{phase:"objects",after:hashes.at(-1)?.hash??cursor.after},objects};
+    return {done:hashes.length<64,cursor:{phase:"objects",after:hashes.at(-1)?.hash??cursor.after},objects,skipped};
   }
 
   private async admitObjects(objects: Array<{hash:string;data:Uint8Array}>, preserve=false):Promise<void> {
@@ -1945,7 +1950,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const now = Date.now();
     this.sql.exec(`UPDATE vms SET state = 'lost', last_active_at = ? WHERE vm_id = ? AND state = 'running'`, now, vmId);
     console.warn("camelfs: vm lost", { vmId, ref: vm.ref, holder: vm.holder, reason });
-    await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId);
+    await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId, false);
     await this.leaseRef({ ref: vm.ref, holder: vm.holder, release: true, expectedEpoch: vm.lease_epoch }).catch(
       () => {},
     );
@@ -2403,13 +2408,77 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return { vmId, state: "running", leaseExpiresAt: Math.max(lease.expiresAt, vm.lease_expires_at) };
   }
 
-  async getVmAbuseStats(vmId:string):Promise<{stopped:boolean;egressBytes?:number}> {
+  async getVmAbuseStats(vmId:string):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
     const vm=this.getVmRow(vmId);
     // Admission precedes /mount. A missing row can be a cold boot still in flight.
     if(!vm) return {stopped:false};
     if(vm.state!=="running") return {stopped:true};
-    const stats=await callContainerDaemon<{egressBytes?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
-    return {stopped:false,egressBytes:stats.egressBytes};
+    if(vm.abuse_stop_requested && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) return {stopped:false,recoveryRequired:true};
+    try {
+      const stats=await callContainerDaemon<{egressBytes?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+      return {stopped:false,egressBytes:stats.egressBytes};
+    } catch(error) {
+      if(!isVmUnavailableError(error)) throw error;
+      await this.retireUnavailableVm(vmId,error,"abuse probe found no VM session");
+      return {stopped:true};
+    }
+  }
+
+  private async retireUnavailableVm(vmId:string,error:unknown,reason:string):Promise<void> {
+    // A 404 can mean an older daemon, with tenant processes still alive. Shut it
+    // down before retiring the durable registration. A vm_lost response means
+    // the daemon already confirmed that its session is gone.
+    if(error instanceof ApiError && error.status===404) {
+      if(this.env.CAMELFS_CONTAINER_URL) {
+        try { await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId}); }
+        catch(unmountError) { if(!isVmUnavailableError(unmountError)) throw unmountError; }
+      } else await destroyContainerInstance(this.env,vmId);
+    }
+    await this.markVmLost(vmId,reason);
+  }
+
+  /** Old daemon images lack /pause; retire those sessions instead of retrying forever. */
+  private async pauseVmForAbuse(vmId:string):Promise<boolean> {
+    try {
+      await callContainerDaemon(this.env,vmId,"/pause","POST",{vmId});
+      return true;
+    } catch(error) {
+      if(!isVmUnavailableError(error)) throw error;
+      await this.retireUnavailableVm(vmId,error,"abuse pause found no compatible VM session");
+      return false;
+    }
+  }
+
+  /** Operator recovery keeps the workspace and resumes paused commands. */
+  async resumeVmAfterAbuse(vmId:string):Promise<void> {
+    const inProgress=this.stopping.get(vmId);
+    if(inProgress) await inProgress.catch(()=>{});
+    const vm=this.getVmRow(vmId);
+    if(!vm || vm.state!=="running" || !vm.abuse_stop_requested) return;
+    try { await callContainerDaemon(this.env,vmId,"/resume","POST",{vmId}); }
+    catch(error) {
+      if(!isVmUnavailableError(error)) throw error;
+      await this.retireUnavailableVm(vmId,error,"abuse resume found no compatible VM session");
+      return;
+    }
+    const now=Date.now();
+    this.sql.exec("UPDATE vms SET abuse_stop_requested=0,sync_failures=0,last_active_at=?,lease_expires_at=MAX(lease_expires_at,?) WHERE vm_id=?",now,now+600_000,vmId);
+    await this.scheduleReapAlarm();
+  }
+
+  /** Explicit operator-only escape hatch after a checkpoint cannot be recovered. */
+  async forceRetireVm(vmId:string):Promise<void> {
+    const inProgress=this.stopping.get(vmId);
+    if(inProgress) await inProgress.catch(()=>{});
+    const vm=this.getVmRow(vmId);
+    if(!vm || vm.state!=="running") return;
+    if(this.env.CAMELFS_CONTAINER_URL) {
+      try { await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId}); }
+      catch(error) { if(!isVmUnavailableError(error)) throw error; }
+    } else await destroyContainerInstance(this.env,vmId);
+    this.sql.exec("UPDATE vms SET state='lost',abuse_stop_requested=0,last_active_at=? WHERE vm_id=?",Date.now(),vmId);
+    await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId);
+    await this.leaseRef({ref:vm.ref,holder:vm.holder,release:true,expectedEpoch:vm.lease_epoch});
   }
 
   async stopVmForAbuse(vmId:string):Promise<void> {
@@ -2447,6 +2516,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       vm.abuse_stop_requested = 1;
     }
     const abuse = Boolean(vm.abuse_stop_requested);
+    if(abuse && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) {
+      throw new ApiError(409,"vm_recovery_required",`VM checkpoint failed ${STOP_SYNC_MAX_FAILURES} times. The workspace is paused; an operator must resume or force-retire it.`);
+    }
     if (this.isVmBusy(vm, Date.now()) && !opts?.force && !abuse) {
       return { vmId: vm.vm_id, state: "running", commit: vm.head_commit, unbilledMs: 0 };
     }
@@ -2454,7 +2526,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (inProgress) {
       // An ordinary stop can already be awaiting its snapshot. Stop execution immediately;
       // that stop rereads the durable flag before handling errors or destroying the VM.
-      if (abuse) await callContainerDaemon(this.env, vmId, "/pause", "POST", { vmId });
+      if (abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:vm.head_commit,unbilledMs:0};
       await inProgress.catch(() => {});
       return this.stopVmInternal(vmId, commitWorkspace, opts);
     }
@@ -2462,6 +2534,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.stopping.set(vmId, run);
     try {
       return await run;
+    } catch(error) {
+      const current=this.getVmRow(vmId);
+      const code=error instanceof ApiError?error.code:undefined;
+      if(current?.state==="running" && current.abuse_stop_requested && code!=="final_sync_failed" && code!=="vm_recovery_required") {
+        // Pause and destruction failures count too; no automatic stop path may
+        // retry an unavailable daemon forever.
+        const failures=current.sync_failures+1;
+        this.sql.exec("UPDATE vms SET sync_failures=? WHERE vm_id=?",failures,vmId);
+        if(failures>=STOP_SYNC_MAX_FAILURES) {
+          throw new ApiError(409,"vm_recovery_required",`VM stop failed ${STOP_SYNC_MAX_FAILURES} times. An operator must resume or force-retire it.`);
+        }
+        await this.scheduleReapAlarm();
+      }
+      throw error;
     } finally {
       this.stopping.delete(vmId);
     }
@@ -2476,7 +2562,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const refreshAbuse = () => abuse ||= Boolean(this.getVmRow(vmId)?.abuse_stop_requested);
     let headCommit = vm.head_commit;
     let lost = false;
-    if(abuse) await callContainerDaemon(this.env,vmId,"/pause","POST",{vmId});
+    if(abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
     if (commitWorkspace) {
       try {
         const staged = await this.collectWorkspaceDelta(vmId,abuse);
@@ -2494,7 +2580,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         refreshAbuse();
         if (isVmLostError(err)) {
           lost = true; // the container is gone; so is anything uncommitted
-        } else if (abuse || (vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES) {
+        } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES || abuse) {
           const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
           this.sql.exec(
             `UPDATE vms SET sync_failures = sync_failures + 1, last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?)
@@ -2503,6 +2589,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             retryAt,
             vmId,
           );
+          if(abuse && vm.sync_failures+1>=STOP_SYNC_MAX_FAILURES) {
+            throw new ApiError(409,"vm_recovery_required",`VM checkpoint failed ${STOP_SYNC_MAX_FAILURES} times. The workspace is paused; an operator must resume or force-retire it.`);
+          }
           await this.scheduleReapAlarm();
           const apiErr = err instanceof ApiError ? err : null;
           throw new ApiError(
@@ -2596,7 +2685,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   private async scheduleReapAlarm(): Promise<void> {
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested, sync_failures FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
@@ -2604,11 +2693,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       lease_expires_at: number;
       busy_until: number;
       abuse_stop_requested: number;
+      sync_failures: number;
     }>;
     const now = Date.now();
     let nextAt = Number.POSITIVE_INFINITY;
     for (const vm of running) {
       if (vm.abuse_stop_requested) {
+        if(vm.sync_failures>=STOP_SYNC_MAX_FAILURES) continue;
         nextAt = Math.min(nextAt, now + STOP_SYNC_RETRY_MS);
         continue;
       }
@@ -2641,7 +2732,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const now = Date.now();
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested, sync_failures FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
@@ -2649,8 +2740,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       lease_expires_at: number;
       busy_until: number;
       abuse_stop_requested: number;
+      sync_failures: number;
     }>;
     for (const vm of running) {
+      if(vm.abuse_stop_requested && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) continue;
       if (this.isVmBusy(vm, now) && !vm.abuse_stop_requested) continue;
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;

@@ -7,17 +7,24 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 
-test("abuse stop survives ordinary reaper retries without dropping dirty workspace data", async t => {
+test("abuse stop caps retries, preserves data and resumes through operator recovery", async t => {
   const dir = mkdtempSync(join(tmpdir(), "camelfs-abuse-stop-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let failSnapshot = true;
   let unmounts = 0;
   let pauses = 0;
   let dirty = true;
+  let snapshots = 0;
+  let resumes = 0;
+  let pauseStatus=200;
+  let statsStatus=200;
   const daemon = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
-    if (req.url === "/pause") { pauses++; res.end("{}"); }
+    if (req.url === "/pause") { pauses++; res.statusCode=pauseStatus; res.end(pauseStatus===200?"{}":JSON.stringify({error:{code:pauseStatus===410?"vm_lost":"not_found",message:"Missing pause"}})); }
+    else if (req.url?.startsWith("/stats")) { res.statusCode=statsStatus; res.end(statsStatus===200?JSON.stringify({egressBytes:0}):JSON.stringify({error:{code:statsStatus===410?"vm_lost":"not_found",message:"Missing VM"}})); }
+    else if (req.url === "/resume") { resumes++; res.end("{}"); }
     else if (req.url === "/collect_delta" && failSnapshot) {
+      snapshots++;
       res.statusCode = 503;
       res.end(JSON.stringify({ error: { code: "snapshot_unavailable", message: "Retry snapshot" } }));
     } else if (req.url === "/collect_delta") res.end(JSON.stringify({ puts: [{ path: "kept.txt", mode: 420, base64: Buffer.from("precious data").toString("base64") }], deletes: [], deltaId: "snapshot" }));
@@ -33,7 +40,7 @@ test("abuse stop survives ordinary reaper retries without dropping dirty workspa
     name: "camelfs-abuse-stop-test",
     main: fileURLToPath(new URL("./fixtures/camelfs-abuse-stop-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    vars: { ADMIN_SECRET: "test", VAULT_SECRET: "fixture-vault-secret-32-bytes-min!!", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`, CAMELFS_CONTAINER_TOKEN: "fixture-token", CAMELFS_SELF_URL: "https://fixture.test", DEFAULT_MODEL: "mock/default" },
+    vars: { ADMIN_SECRET: "test", VAULT_SECRET: "fixture-vault-secret-32-bytes-min!!", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`, CAMELFS_CONTAINER_TOKEN: "fixture-token", CAMELFS_SELF_URL: "https://fixture.test", DEFAULT_MODEL: "mock/default", AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_VM_MINUTES_PER_DAY:"1" },
     r2_buckets: [{ binding: "CAMELFS_BUCKET", bucket_name: "camelfs-abuse-stop" }],
     durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "CamelfsLineageDO"] }],
@@ -51,23 +58,55 @@ test("abuse stop survives ordinary reaper retries without dropping dirty workspa
   await call("abuse-stop", 503);
   assert.ok(pauses > 0);
   assert.equal((await call<State>("state")).abuse_stop_requested, 1);
-  // This exceeds the ordinary stop retry cap. A durable abuse stop must remain paused,
-  // even though the alarm and normal stop calls do not carry an abuse option.
+  for (let i = 0; i < 3; i++) await call("alarm");
+  await call("normal-stop", 409);
+  // Capped recovery retains the workspace without hammering a broken snapshot endpoint.
   for (let i = 0; i < 6; i++) {
     await call("alarm");
-    await call("normal-stop", 503);
+    await call("normal-stop", 409);
   }
   const retained = await call<State>("state");
   assert.equal(retained.state, "running");
-  assert.ok(retained.sync_failures >= 12);
+  assert.equal(retained.sync_failures, 5);
+  assert.equal(snapshots, 5);
+  assert.equal((await call<{recoveryRequired:boolean}>("abuse-stats")).recoveryRequired,true);
   assert.equal(unmounts, 0);
   assert.equal(dirty, true);
   failSnapshot = false;
-  await call("alarm");
+  await call("unsuspend");
+  assert.equal(resumes,1);
+  assert.equal((await call<State>("state")).abuse_stop_requested,0);
+  await call("clear-busy");
+  await call("normal-stop");
   assert.equal((await call<State>("state")).state, "stopped");
   assert.equal(unmounts, 1);
   assert.equal((await call<{ content: string }>("read")).content, "precious data");
-  await call("unsuspend");
   await call("reject-vm", 429);
   assert.equal((await call<{ holder: string }>("lease")).holder, "other-holder", "rejected VM admission must release its ref lease");
+
+  // A long unobserved interval on a missing VM is downtime, not evidence of abuse.
+  await call("reset-vm");
+  await call("age-vm");
+  statsStatus=410;
+  const lost=await call<{suspended:boolean;usage:{vmMinutes:number}}>("tenant-alarm");
+  assert.equal(lost.suspended,false);
+  assert.ok(lost.usage.vmMinutes<1);
+  assert.equal((await call<State>("state")).state,"lost");
+  statsStatus=200;
+
+  for(const unavailable of [404,410]) {
+    await call("reset-vm");
+    pauseStatus=unavailable;
+    await call("abuse-stop");
+    assert.equal((await call<State>("state")).state,"lost");
+  }
+  pauseStatus=200;
+  await call("reset-vm");
+  failSnapshot=true;
+  await call("suspend");
+  await call("abuse-stop",503);
+  const beforeRetire=unmounts;
+  await call("force-retire");
+  assert.equal((await call<State>("state")).state,"lost");
+  assert.equal(unmounts,beforeRetire+1);
 });
