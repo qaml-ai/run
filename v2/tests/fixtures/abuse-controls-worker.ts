@@ -22,6 +22,11 @@ export class AbuseTestTenant extends TenantDO {
       await this.env.MEDIA_BUCKET!.put("speech/inventory-other",new Uint8Array(700),{customMetadata:{tenantId:"other-account"}});
       return {};
     }
+    if(op==="seed-media-page") {
+      await Promise.all(Array.from({length:Number(body.count)},(_,index)=>this.env.MEDIA_BUCKET!.put(`${body.id}/paged/${String(Number(body.offset)+index).padStart(5,"0")}`,new Uint8Array(1))));
+      return {};
+    }
+    if(op==="reset-inventory") { this.ctx.storage.kv.delete("abuse-storage-inventory"); return {}; }
     if(op==="inventory") return this.inventoryAbuseStorage();
     if(op==="run") { await this.admitAbuseRun(String(body.id)); return this.getAbuseStatus(); }
     if(op==="storage") { await this.admitAbuseStorage(body.objects as Array<{key:string;bytes:number}>); return this.getAbuseStatus(); }

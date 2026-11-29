@@ -209,7 +209,12 @@ export class TenantAbuseControls {
     });
   }
 
-  finishVm(id: string): void { this.accountVmTime(Date.now()); this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id); }
+  finishVm(id: string): void {
+    this.storage.transactionSync(()=>{
+      this.accountVmTime(Date.now());
+      this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id);
+    });
+  }
   vms(): Array<{id:string;lineage:string;reserved_until:number}> { return this.storage.sql.exec<{id:string;lineage:string;reserved_until:number}>("SELECT id,lineage,reserved_until FROM abuse_vms").toArray(); }
 
   sampleVm(id: string, egressBytes?: number, now=Date.now()): AbuseStatus {
@@ -251,10 +256,12 @@ export class TenantAbuseControls {
     this.storage.sql.exec("INSERT INTO abuse_events(id,at,kind,reason,operator) VALUES(?,?,?,?,?)",crypto.randomUUID(),now,kind,reason,operator??null);
   }
   unsuspend(reason="Operator restored access",operator?:string):AbuseStatus {
-    this.storage.sql.exec("UPDATE abuse_state SET reason=NULL,suspended_at=NULL WHERE id=1");
-    this.storage.sql.exec("UPDATE abuse_vms SET high_minutes=0,egress_at=0");
-    this.storage.sql.exec("DELETE FROM abuse_egress_minutes");
-    this.event("unsuspended",reason,operator);
+    this.storage.transactionSync(()=>{
+      this.storage.sql.exec("UPDATE abuse_state SET reason=NULL,suspended_at=NULL WHERE id=1");
+      this.storage.sql.exec("UPDATE abuse_vms SET high_minutes=0,egress_at=0");
+      this.storage.sql.exec("DELETE FROM abuse_egress_minutes");
+      this.event("unsuspended",reason,operator);
+    });
     return this.status();
   }
   raiseQuota(input:Partial<AbuseQuotas>,operator?:string):AbuseStatus {
@@ -264,8 +271,10 @@ export class TenantAbuseControls {
       if(!Number.isSafeInteger(n)||n<current.quotas[key]) throw new ApiError(400,"invalid_quota",`${key} must be an integer at least ${current.quotas[key]}`);
       overrides[key]=n;
     }
-    this.storage.sql.exec("UPDATE abuse_state SET overrides=? WHERE id=1",JSON.stringify(overrides));
-    this.event("quota_raised",JSON.stringify(overrides),operator);
+    this.storage.transactionSync(()=>{
+      this.storage.sql.exec("UPDATE abuse_state SET overrides=? WHERE id=1",JSON.stringify(overrides));
+      this.event("quota_raised",JSON.stringify(overrides),operator);
+    });
     return this.status();
   }
 }

@@ -77,6 +77,25 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     await call("inventory","storage",{objects:[{key:"over-after-inventory",bytes:51}]},429);
   });
 
+  await t.test("inventory paginates R2 and replayed pages never double-count",async()=>{
+    await call("paged","init",{id:"paged"});
+    for(let offset=0;offset<1001;offset+=200) await call("paged","seed-media-page",{id:"paged",offset,count:Math.min(200,1001-offset)});
+    const inventory=async()=>{
+      let steps=0;
+      for(;;) {
+        const result=await call<{done:boolean;status:AbuseStatus}>("paged","inventory");
+        steps++;
+        if(result.done) {
+          assert.equal(result.status.usage.r2Bytes,1001);
+          return steps;
+        }
+      }
+    };
+    assert.ok(await inventory()>=3,"two R2 pages and the repo completion step are required");
+    await call("paged","reset-inventory");
+    assert.ok(await inventory()>=3);
+  });
+
   await t.test("operator, verified staff, paying, and older tenants are exempt",async()=>{
     for(const tenant of ["operator","staff","paying","older"]) {
       await call(tenant,"init",{id:tenant,identity:tenant==="operator"?{kind:"operator_made"}:tenant==="staff"?{email:"staff@camelai.com"}:undefined});
