@@ -135,7 +135,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   for(const action of ["abuse-stop","normal-stop"]) {
     await call("reset-vm");
     await call("age-vm");
-    const beforeLostStop=unmounts;
+    const beforeLostStop:number=unmounts;
     await call(action);
     assert.equal((await call<State>("state")).state,"lost");
     assert.equal(unmounts,beforeLostStop,"a lost checkpoint must not attempt another unmount");
@@ -177,7 +177,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
     await call("reset-vm");
     await call("suspend");
     await call("abuse-stop",503);
-    const beforeExemptResume=resumes;
+    const beforeExemptResume:number=resumes;
     await call(exemption);
     const exempt=await call<{eligible:boolean}>("tenant-alarm");
     assert.equal(exempt.eligible,false);
