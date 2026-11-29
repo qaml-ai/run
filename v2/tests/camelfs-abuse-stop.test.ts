@@ -101,17 +101,18 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   await call("reject-vm", 429);
   assert.equal((await call<{ holder: string }>("lease")).holder, "other-holder", "rejected VM admission must release its ref lease");
 
-  // A long unobserved interval on a missing VM is downtime, not evidence of abuse.
+  // A tenant at 55/60 recorded minutes must not be suspended for a lost VM's
+  // five-hour unobserved interval, even while another VM remains alive.
   await call("reset-vm");
   await call("add-live-vm");
-  await call("age-vm");
+  await call("recorded-55");
   const observed=await call<{suspended:boolean;usage:{vmMinutes:number}}>("tenant-status");
   assert.equal(observed.suspended,false);
-  assert.ok(observed.usage.vmMinutes<1,"status reads cannot confirm unobserved VM time");
+  assert.ok(observed.usage.vmMinutes>=55 && observed.usage.vmMinutes<56,"status reads cannot confirm unobserved VM time");
   statsStatus=410;
   const lost=await call<{suspended:boolean;usage:{vmMinutes:number}}>("tenant-alarm");
   assert.equal(lost.suspended,false);
-  assert.ok(lost.usage.vmMinutes<1);
+  assert.ok(lost.usage.vmMinutes>=55 && lost.usage.vmMinutes<56);
   assert.equal((await call<State>("state")).state,"lost");
   statsStatus=200;
 
