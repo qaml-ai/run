@@ -186,6 +186,13 @@ A replay with an existing execution receipt returns that receipt. An exec agains
 lost VM without a receipt returns HTTP 410 with code `vm_lost`. The interrupted
 command may have run. A new boot starts from the last committed workspace.
 
+Each stream is bounded: the daemon keeps the first 512 KiB and the last 512 KiB of
+`stdout` and of `stderr` and replaces the middle with
+`\n[camelfs: output truncated, N bytes omitted]\n`. A bounded response carries
+`"truncated": { "stdout": bool, "stderr": bool, "stdoutBytes": N, "stderrBytes": N }`
+with the full sizes the command produced; the field is absent when nothing was cut.
+A command that needs its whole output should write it to a file in `/workspace`.
+
 ### `POST /v1/vms/{vmId}/lease`
 - Request: `{ "leaseS": 600 }`
 - Response `200`: `{ "vmId": "vm_...", "state": "running", "leaseExpiresAt": 1763400600000 }`

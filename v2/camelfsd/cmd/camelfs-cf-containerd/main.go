@@ -128,6 +128,12 @@ type execResp struct {
 	Stderr   string `json:"stderr"`
 	Cwd      string `json:"cwd"`
 	TimedOut bool   `json:"timedOut"`
+	// Set when the stream exceeded execHeadBytes+execTailBytes and its middle was replaced by a
+	// marker; the *Bytes fields are the full size the command produced.
+	StdoutTruncated bool  `json:"stdoutTruncated,omitempty"`
+	StderrTruncated bool  `json:"stderrTruncated,omitempty"`
+	StdoutBytes     int64 `json:"stdoutBytes,omitempty"`
+	StderrBytes     int64 `json:"stderrBytes,omitempty"`
 }
 
 func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEnv map[string]string, timeoutS int) (*execResp, error) {
@@ -165,21 +171,23 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	}
 
 	type readOut struct {
-		text     string
-		exitCode int
-		cwd      string
-		err      error
+		text      string
+		truncated bool
+		bytes     int64
+		exitCode  int
+		cwd       string
+		err       error
 	}
 	outCh := make(chan readOut, 1)
 	errCh := make(chan readOut, 1)
 
 	go func() {
-		var buf strings.Builder
+		buf := newBoundedOutput(execHeadBytes, execTailBytes)
 		prefix := sentinel + ":"
 		for {
 			line, err := p.stdout.ReadString('\n')
 			if err != nil {
-				outCh <- readOut{text: buf.String(), err: err}
+				outCh <- readOut{text: buf.String(), truncated: buf.Truncated(), bytes: buf.Total(), err: err}
 				return
 			}
 			if strings.HasPrefix(line, prefix) {
@@ -192,12 +200,9 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 				if len(parts) == 2 {
 					cwdOut = parts[1]
 				}
-				txt := buf.String()
-				if strings.HasSuffix(txt, "\n") && !strings.HasSuffix(txt, "\n\n") {
-					// Strip the synthetic leading newline added before the sentinel when stdout had output.
-				}
-				txt = strings.TrimSuffix(txt, "\n")
-				outCh <- readOut{text: txt, exitCode: rc, cwd: cwdOut}
+				// Strip the synthetic newline printed before the sentinel.
+				txt := strings.TrimSuffix(buf.String(), "\n")
+				outCh <- readOut{text: txt, truncated: buf.Truncated(), bytes: buf.Total(), exitCode: rc, cwd: cwdOut}
 				return
 			}
 			buf.WriteString(line)
@@ -205,15 +210,15 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	}()
 
 	go func() {
-		var buf strings.Builder
+		buf := newBoundedOutput(execHeadBytes, execTailBytes)
 		for {
 			line, err := p.stderr.ReadString('\n')
 			if err != nil {
-				errCh <- readOut{text: buf.String(), err: err}
+				errCh <- readOut{text: buf.String(), truncated: buf.Truncated(), bytes: buf.Total(), err: err}
 				return
 			}
 			if strings.TrimSpace(line) == sentinel {
-				errCh <- readOut{text: buf.String()}
+				errCh <- readOut{text: buf.String(), truncated: buf.Truncated(), bytes: buf.Total()}
 				return
 			}
 			buf.WriteString(line)
@@ -233,7 +238,10 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 			gotErr = true
 		case <-timer.C:
 			p.killLocked()
-			return &execResp{ExitCode: 124, Stdout: so.text, Stderr: se.text, Cwd: "/workspace", TimedOut: true}, nil
+			return &execResp{
+				ExitCode: 124, Stdout: so.text, Stderr: se.text, Cwd: "/workspace", TimedOut: true,
+				StdoutTruncated: so.truncated, StderrTruncated: se.truncated, StdoutBytes: so.bytes, StderrBytes: se.bytes,
+			}, nil
 		case <-ctx.Done():
 			p.killLocked()
 			return nil, ctx.Err()
@@ -255,11 +263,15 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 		reportedCwd = so.cwd
 	}
 	return &execResp{
-		ExitCode: so.exitCode,
-		Stdout:   so.text,
-		Stderr:   se.text,
-		Cwd:      reportedCwd,
-		TimedOut: false,
+		ExitCode:        so.exitCode,
+		Stdout:          so.text,
+		Stderr:          se.text,
+		Cwd:             reportedCwd,
+		TimedOut:        false,
+		StdoutTruncated: so.truncated,
+		StderrTruncated: se.truncated,
+		StdoutBytes:     so.bytes,
+		StderrBytes:     se.bytes,
 	}, nil
 }
 

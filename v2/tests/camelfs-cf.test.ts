@@ -336,6 +336,18 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     assert.equal((await camel.repos.read(repo.repoId, { path: "src/app.txt" })).content, "native_r2\nok=native_r2\n");
     assert.equal((await camel.repos.read(repo.repoId, { path: "notes.txt" })).content, "line1-synced\n");
 
+    // Step E2: a command past the per-stream output bound (512 KiB head + 512 KiB tail) completes;
+    // the daemon keeps head and tail with a marker instead of buffering the whole stream, and the
+    // persistent shell survives it (cwd and env are still those of step B).
+    const r5b = await coder.run(
+      `Big output [CALL:bash {"command":"head -c 3000000 /dev/zero | tr '\\\\0' x; echo; echo BIG_OUTPUT_END"}]`,
+    );
+    assert.equal(r5b.status, "completed", r5b.text.slice(0, 500));
+    const r5c = await coder.run(`After big [CALL:bash {"command":"pwd && echo still=$CF_MODE"}]`);
+    assert.equal(r5c.status, "completed");
+    assert.match(r5c.text, /\/src/);
+    assert.match(r5c.text, /still=native_r2/);
+
     // Step F: Fork agent creates an independent O(1) forked lineage reading parent's files from R2
     const forkedAgent = await coder.fork({ key: "cf-coder-fork" });
     const r6 = await forkedAgent.run(

@@ -19,6 +19,7 @@ import {
   EXEC_CALL_GRACE_MS,
   PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
+import { boundExecOutput } from "../lib/exec-output.ts";
 import {
   base64ToBytes,
   buildReadResponse,
@@ -123,6 +124,11 @@ interface ContainerExecResponse {
   stderr: string;
   cwd: string;
   timedOut: boolean;
+  /** Present from daemons that bound their streams; older images send the raw text, bounded here. */
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  stdoutBytes?: number;
+  stderrBytes?: number;
 }
 
 interface WorkspaceFileOp {
@@ -1948,14 +1954,31 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
+    // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
+    // stream that is all tail, from putting an unbounded string into the receipt row and the RPC.
+    const stdout = boundExecOutput(execOut.stdout ?? "");
+    const stderr = boundExecOutput(execOut.stderr ?? "");
+    const stdoutTruncated = Boolean(execOut.stdoutTruncated) || stdout.truncated;
+    const stderrTruncated = Boolean(execOut.stderrTruncated) || stderr.truncated;
+
     const now = Date.now();
     const response: CamelFsVmExecResult = {
       execId,
       exitCode: execOut.exitCode,
-      stdout: execOut.stdout,
-      stderr: execOut.stderr,
+      stdout: stdout.text,
+      stderr: stderr.text,
       cwd: execOut.cwd || "/workspace",
       timedOut: execOut.timedOut,
+      ...(stdoutTruncated || stderrTruncated
+        ? {
+            truncated: {
+              stdout: stdoutTruncated,
+              stderr: stderrTruncated,
+              stdoutBytes: execOut.stdoutBytes ?? stdout.bytes,
+              stderrBytes: execOut.stderrBytes ?? stderr.bytes,
+            },
+          }
+        : {}),
       durationMs,
       billableMs: durationMs,
       commit: commitRes,

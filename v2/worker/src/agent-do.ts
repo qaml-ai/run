@@ -3,7 +3,7 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
-import { PiAgentEngine, type LifecycleJobContext } from "./pi/agent-engine.ts";
+import { PiAgentEngine, type ForkEntryMeta, type ForkPage, type LifecycleJobContext } from "./pi/agent-engine.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
@@ -1972,20 +1972,21 @@ export class AgentDO extends DurableObject<Env> {
     return { spendLimitUsd, changed: true };
   }
 
+  /**
+   * One page of a fork's history. The source AgentDO streams its entries here oldest first
+   * (`first` creates the conversation, `last` finishes the seed); a one-page fork is both.
+   */
   async seedFork(payload: {
     config: AgentConfig;
     piEntries: EntryRecord[];
-    entryMeta?: Array<{
-      entryId: number;
-      runId: string | null;
-      meta?: Record<string, unknown>;
-      repoCommit?: string | null;
-    }>;
+    entryMeta?: ForkEntryMeta[];
+    page?: { first: boolean; last: boolean };
   }): Promise<{ seeded: true }> {
     this.ensureSql();
     const cfg: AgentConfig = { ...payload.config, engine: "pi" };
-    this.writeConfig(cfg);
-    await this.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta);
+    const page = payload.page ?? { first: true, last: true };
+    if (page.first) this.writeConfig(cfg);
+    await this.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta, page);
     return { seeded: true };
   }
 
@@ -2370,12 +2371,8 @@ export class AgentDO extends DurableObject<Env> {
       .toArray()[0];
     const activeRunId = this.activeRunId ?? activeRow?.id ?? null;
 
-    const {
-      entries: piEntries,
-      targetSeq,
-      entryMeta,
-      repoCommit,
-    } = await this.ensurePiEngine().exportEntriesUpTo(body?.atSeq, activeRunId);
+    const forkPlan = await this.ensurePiEngine().planFork(body?.atSeq, activeRunId);
+    const { targetSeq, repoCommit } = forkPlan;
 
     const explicitAtCommit = body?.atCommit?.trim() || undefined;
     const resolvedAtCommit =
@@ -2450,10 +2447,23 @@ export class AgentDO extends DurableObject<Env> {
       updatedAt: now,
     };
 
-    await getAgentStub(this.env, newAgentId).seedFork({
+    // The history streams into the forked DO one bounded page per RPC; the whole conversation is
+    // never in this DO's memory or in one RPC payload.
+    const forkedStub = getAgentStub(this.env, newAgentId);
+    let pending: ForkPage | null = null;
+    let first = true;
+    for await (const page of this.ensurePiEngine().exportForkPages(forkPlan)) {
+      if (pending) {
+        await forkedStub.seedFork({ config: forkedConfig, piEntries: pending.entries, entryMeta: pending.entryMeta, page: { first, last: false } });
+        first = false;
+      }
+      pending = page;
+    }
+    await forkedStub.seedFork({
       config: forkedConfig,
-      piEntries,
-      entryMeta,
+      piEntries: pending?.entries ?? [],
+      entryMeta: pending?.entryMeta ?? [],
+      page: { first, last: true },
     });
 
     return {

@@ -122,6 +122,11 @@ export interface CamelFsVmExecResult {
   stderr: string;
   cwd: string;
   timedOut: boolean;
+  /**
+   * Set when a stream exceeded the exec output bound (`EXEC_OUTPUT_LIMITS`): its middle was replaced
+   * by a `[camelfs: output truncated, N bytes omitted]` marker and `bytes` is the full size produced.
+   */
+  truncated?: { stdout: boolean; stderr: boolean; stdoutBytes: number; stderrBytes: number };
   durationMs: number;
   billableMs: number;
   commit: {

@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
+import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 
 /**
  * CamelfsContainerDO wraps a single Cloudflare Container (`ctx.container`)
@@ -184,7 +185,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       body,
       signal: AbortSignal.timeout(bound),
     });
-    const text = await res.text();
+    const text = await readDaemonResponseText(res);
     await this.armOrphanAlarm();
     return { status: res.status, text, coldStarted, bootMs, execReadyMs };
   }
@@ -231,7 +232,7 @@ export async function callContainerDaemon<T>(
       signal: AbortSignal.timeout(Math.min(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS)),
     });
     status = res.status;
-    text = await res.text();
+    text = await readDaemonResponseText(res);
   } else if (env.CAMELFS_CONTAINER_DO) {
     const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
     const res = await (stub as unknown as CamelfsContainerDO).proxy(path, method, bodyStr, timeoutMs);
@@ -267,6 +268,22 @@ export async function callContainerDaemon<T>(
   }
 
   return parsed as T;
+}
+
+/** A daemon response is read up to EXEC_OUTPUT_LIMITS.daemonResponseBytes; past that it is an error, not a buffer. */
+async function readDaemonResponseText(res: Response): Promise<string> {
+  try {
+    return await readResponseTextBounded(res, EXEC_OUTPUT_LIMITS.daemonResponseBytes);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new ApiError(
+        502,
+        "container_response_too_large",
+        `camelfs-cf-containerd response exceeded ${err.maxBytes} bytes`,
+      );
+    }
+    throw err;
+  }
 }
 
 export async function destroyContainerInstance(env: Env, vmId: string): Promise<void> {

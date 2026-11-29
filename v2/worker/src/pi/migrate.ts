@@ -349,13 +349,16 @@ export function unwrapCompactionSummary(raw: string): string {
 }
 
 /**
- * Copies `pi-durable` entries from a source AgentDO into a newly forked AgentDO's
- * root conversation inside `harness.root({ agent, init })`.
+ * Copies `pi-durable` entries from a source AgentDO into a forked AgentDO's root conversation,
+ * inside `harness.root({ agent, init })` for the first page and `pi.commit` for the rest. A fork is
+ * copied in pages, so a `head` that points at an entry from an earlier page is resolved through
+ * `resolveHead` (the durable source→target id map the forked DO keeps while seeding).
  */
 export async function copyPiEntriesToConversation(
   tx: Tx,
   conversationId: ConversationId,
   entries: readonly EntryRecord[],
+  resolveHead?: (sourceId: number) => number | undefined,
 ): Promise<Map<number, number>> {
   const idMap = new Map<number, EntryId>();
   const numIdMap = new Map<number, number>();
@@ -365,7 +368,10 @@ export async function copyPiEntriesToConversation(
       if (Number(entry.head) === Number(entry.id)) {
         head = "self";
       } else {
-        head = idMap.get(Number(entry.head)) ?? "self";
+        const mapped = idMap.get(Number(entry.head));
+        const earlier = mapped === undefined ? resolveHead?.(Number(entry.head)) : undefined;
+        // EntryId is an erased numeric brand; the map holds ids pi-durable allocated.
+        head = mapped ?? (earlier === undefined ? "self" : (earlier as unknown as EntryId));
       }
     }
     const appended = await tx.appendEntry(conversationId, {

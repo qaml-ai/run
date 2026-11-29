@@ -110,6 +110,40 @@ const SLOT_RENEW_INTERVAL_MS = 120_000;
 
 const BG = BACKGROUND_CONTEXT;
 
+/** A fork copies at most this many entries, and this many serialized bytes, per RPC to the forked DO. */
+const FORK_PAGE_ENTRIES = 128;
+const FORK_PAGE_BYTES = 4 * 1024 * 1024;
+
+export interface ForkEntryMeta {
+  entryId: number;
+  runId: string | null;
+  meta?: Record<string, unknown>;
+  repoCommit?: string | null;
+}
+
+export interface ForkPlan {
+  /** The last entry id the fork includes (after tool-result extension); 0 for an empty history. */
+  targetSeq: number;
+  lastEntryId: number | null;
+  /** Newest repo commit recorded on an included entry. */
+  repoCommit: string | null;
+}
+
+export interface ForkPage {
+  entries: EntryRecord[];
+  entryMeta: ForkEntryMeta[];
+}
+
+function assistantToolCallIds(entry: EntryRecord): Set<string> | null {
+  const msg = entry.model?.[0];
+  if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) return null;
+  const ids = new Set<string>();
+  for (const block of msg.content) {
+    if (block.type === "toolCall" && typeof block.id === "string" && block.id) ids.add(block.id);
+  }
+  return ids.size > 0 ? ids : null;
+}
+
 export interface PiPendingInputMetadata {
   engine?: "pi";
   piTaskId: number;
@@ -3187,21 +3221,6 @@ export class PiAgentEngine {
     return rows.length > 0;
   }
 
-  async listAllEntries(): Promise<EntryRecord[]> {
-    await this.ensureStarted();
-    const conv = await this.getRootConversation();
-    if (!conv) return [];
-    const all: EntryRecord[] = [];
-    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-    for (;;) {
-      const page = await conv.entries({ order: "ascending" }, 256, cursor, BG);
-      all.push(...page.items);
-      if (!page.next) break;
-      cursor = page.next;
-    }
-    return all;
-  }
-
   private async recordRunRepoCommit(tracker: ActiveRunTracker, cfg: AgentConfig): Promise<void> {
     const targetEntryId = tracker.lastMessageEntryId;
     if (targetEntryId === null) return;
@@ -3241,30 +3260,6 @@ export class PiAgentEngine {
     } catch {
       // Table may not exist in minimal unit harnesses
     }
-  }
-
-  private loadEntryMetaMap(): Map<number, import("./migrate.ts").PiEntryMetadata> {
-    const out = new Map<number, import("./migrate.ts").PiEntryMetadata>();
-    try {
-      const rows = this.host.ctx.storage.sql
-        .exec<{
-          entry_id: number;
-          run_id: string | null;
-          meta_json: string | null;
-          repo_commit: string | null;
-        }>(`SELECT entry_id, run_id, meta_json, repo_commit FROM pi_entry_meta`)
-        .toArray();
-      for (const r of rows) {
-        out.set(Number(r.entry_id), {
-          runId: r.run_id,
-          ...(r.meta_json ? { meta: JSON.parse(r.meta_json) as Record<string, unknown> } : {}),
-          ...(r.repo_commit ? { repoCommit: r.repo_commit } : {}),
-        });
-      }
-    } catch {
-      // Table absent
-    }
-    return out;
   }
 
   async getHistory(opts?: {
@@ -3315,148 +3310,225 @@ export class PiAgentEngine {
     return count;
   }
 
-  async exportEntriesUpTo(
-    atSeq?: number,
-    activeRunId?: string | null,
-  ): Promise<{
-    entries: EntryRecord[];
-    targetSeq: number;
-    entryMeta: Array<{
-      entryId: number;
-      runId: string | null;
-      meta?: Record<string, unknown>;
-      repoCommit?: string | null;
-    }>;
-    repoCommit: string | null;
-  }> {
+  /**
+   * Decides what a fork copies, without holding the history in memory: one ascending pass over
+   * `conv.entries()` pages that keeps only the current anchor, plus three indexed lookups on
+   * pi_entry_meta. The copy itself streams through `exportForkPages`.
+   */
+  async planFork(atSeq?: number, activeRunId?: string | null): Promise<ForkPlan> {
     await this.ensureRoot();
-    const all = await this.listAllEntries();
-    const metaMap = this.loadEntryMetaMap();
+    if (atSeq !== undefined && (!Number.isInteger(atSeq) || atSeq < 0)) {
+      throw new ApiError(404, "fork_point_invalid", `Fork target '${atSeq}' not found in agent history`);
+    }
+    if (activeRunId && atSeq === undefined) {
+      throw new ApiError(409, "fork_point_running", "Cannot fork a turn that is still running");
+    }
     const isContent = (e: EntryRecord) =>
       isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e);
+    const conv = await this.getRootConversation();
+    if (!conv) {
+      if (atSeq !== undefined) {
+        throw new ApiError(404, "fork_point_invalid", `Fork target '${atSeq}' not found in agent history`);
+      }
+      return { targetSeq: 0, lastEntryId: null, repoCommit: null };
+    }
 
-    let targetSeq: number;
-    let endIdx: number;
-    if (atSeq !== undefined) {
-      if (!Number.isInteger(atSeq) || atSeq < 0) {
-        throw new ApiError(404, "fork_point_invalid", `Fork target '${atSeq}' not found in agent history`);
+    // The anchor is the newest non-tool-result entry at or before the target: when the target is an
+    // assistant tool call, the tool results that answer it are kept so the fork never ends on an
+    // unanswered call.
+    let anchorCallIds: Set<string> | null = null;
+    let lastId: number | null = null;
+    let targetSeq: number | null = null;
+    let lastEntryId: number | null = null;
+    let activeRunStartSeq: number | null = null;
+    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
+    scan: for (;;) {
+      const page = await conv.entries({ order: "ascending" }, 128, cursor, BG);
+      for (const e of page.items) {
+        const id = Number(e.id);
+        lastId = id;
+        if (targetSeq === null) {
+          if (!ToolResultEntry.is(e)) anchorCallIds = AssistantEntry.is(e) ? assistantToolCallIds(e) : null;
+          if (activeRunId && activeRunStartSeq === null && CamelRunUserEntry.is(e)) {
+            const runId = (e.data as { runId?: unknown } | undefined)?.runId;
+            if (runId === activeRunId) activeRunStartSeq = id;
+          }
+          if (atSeq !== undefined && id === atSeq) {
+            if (!isContent(e)) {
+              throw new ApiError(404, "fork_point_invalid", `Fork target '${atSeq}' not found in agent history`);
+            }
+            targetSeq = id;
+            lastEntryId = id;
+            if (!anchorCallIds?.size) break scan;
+          }
+        } else {
+          // Extend over the tool results that answer the anchor's calls; stop at anything else.
+          const tr = ToolResultEntry.is(e) ? e.model?.[0] : undefined;
+          if (tr && tr.role === "toolResult" && anchorCallIds!.has(tr.toolCallId)) {
+            targetSeq = id;
+            lastEntryId = id;
+          } else {
+            break scan;
+          }
+        }
       }
-      const matchIdx = all.findIndex((e) => Number(e.id) === atSeq && isContent(e));
-      if (matchIdx < 0) {
-        throw new ApiError(404, "fork_point_invalid", `Fork target '${atSeq}' not found in agent history`);
-      }
-      targetSeq = atSeq;
-      endIdx = matchIdx;
-    } else {
-      targetSeq = Number(all.at(-1)?.id ?? 0);
-      endIdx = all.length - 1;
+      if (!page.next) break;
+      cursor = page.next;
+    }
+    if (atSeq !== undefined && targetSeq === null) {
+      throw new ApiError(404, "fork_point_invalid", `Fork target '${atSeq}' not found in agent history`);
+    }
+    if (targetSeq === null) {
+      targetSeq = lastId ?? 0;
+      lastEntryId = lastId;
     }
 
     if (activeRunId) {
-      let activeRunStartSeq: number | null = null;
-      for (const e of all) {
-        const entryRunId =
-          (CamelRunUserEntry.is(e) ? ((e.data as { runId?: unknown } | undefined)?.runId as string | undefined) : undefined) ??
-          metaMap.get(Number(e.id))?.runId ??
-          null;
-        if (entryRunId === activeRunId) {
-          activeRunStartSeq = Number(e.id);
-          break;
-        }
+      const metaStart = this.host.ctx.storage.sql
+        .exec<{ id: number | null }>(`SELECT MIN(entry_id) AS id FROM pi_entry_meta WHERE run_id = ?1`, activeRunId)
+        .toArray()[0]?.id;
+      if (metaStart !== null && metaStart !== undefined) {
+        activeRunStartSeq = activeRunStartSeq === null ? Number(metaStart) : Math.min(activeRunStartSeq, Number(metaStart));
       }
-      if (atSeq === undefined || (activeRunStartSeq !== null && targetSeq >= activeRunStartSeq)) {
+      if (activeRunStartSeq !== null && targetSeq >= activeRunStartSeq) {
         throw new ApiError(409, "fork_point_running", "Cannot fork a turn that is still running");
       }
     }
 
-    // Keep any matching tool results right after an assistant tool_call (or peer tool results in the same batch)
-    // so the forked conversation never ends with an unanswered tool call.
-    if (endIdx >= 0 && endIdx < all.length) {
-      let anchorIdx = endIdx;
-      while (anchorIdx > 0 && ToolResultEntry.is(all[anchorIdx]!)) {
-        anchorIdx--;
-      }
-      const anchor = all[anchorIdx];
-      if (anchor && AssistantEntry.is(anchor)) {
-        const msg = anchor.model?.[0];
-        const callIds = new Set<string>();
-        if (msg && msg.role === "assistant" && Array.isArray(msg.content)) {
-          for (const block of msg.content) {
-            if (block.type === "toolCall" && typeof block.id === "string" && block.id) {
-              callIds.add(block.id);
-            }
-          }
-        }
-        if (callIds.size > 0) {
-          while (endIdx + 1 < all.length && ToolResultEntry.is(all[endIdx + 1]!)) {
-            const tr = all[endIdx + 1]!.model?.[0];
-            if (tr && tr.role === "toolResult" && callIds.has(tr.toolCallId)) {
-              endIdx++;
-            } else {
-              break;
-            }
-          }
-          targetSeq = Number(all[endIdx]!.id);
-        }
-      }
-    }
-
-    const entries = endIdx >= 0 ? all.slice(0, endIdx + 1) : [];
-    const entryMeta: Array<{
-      entryId: number;
-      runId: string | null;
-      meta?: Record<string, unknown>;
-      repoCommit?: string | null;
-    }> = [];
-    let repoCommit: string | null = null;
-    for (const e of entries) {
-      const m = metaMap.get(Number(e.id));
-      if (m) {
-        if (m.repoCommit) repoCommit = m.repoCommit;
-        entryMeta.push({
-          entryId: Number(e.id),
-          runId: m.runId,
-          ...(m.meta ? { meta: m.meta } : {}),
-          ...(m.repoCommit ? { repoCommit: m.repoCommit } : {}),
-        });
-      }
-    }
-    return { entries, targetSeq, entryMeta, repoCommit };
+    const repoCommit =
+      lastEntryId === null
+        ? null
+        : (this.host.ctx.storage.sql
+            .exec<{ repo_commit: string }>(
+              `SELECT repo_commit FROM pi_entry_meta
+               WHERE entry_id <= ?1 AND repo_commit IS NOT NULL ORDER BY entry_id DESC LIMIT 1`,
+              lastEntryId,
+            )
+            .toArray()[0]?.repo_commit ?? null);
+    return { targetSeq, lastEntryId, repoCommit };
   }
 
+  /**
+   * The entries a fork copies, oldest first, in pages bounded by count and by serialized bytes so
+   * one page is one RPC well under the 32 MiB payload ceiling, with the pi_entry_meta rows of
+   * exactly those entries. Nothing beyond one page is held at a time.
+   */
+  async *exportForkPages(plan: ForkPlan): AsyncGenerator<ForkPage> {
+    if (plan.lastEntryId === null) return;
+    await this.ensureStarted();
+    const conv = await this.getRootConversation();
+    if (!conv) return;
+    let batch: EntryRecord[] = [];
+    let batchBytes = 0;
+    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
+    const flush = (): ForkPage => {
+      const page: ForkPage = { entries: batch, entryMeta: this.loadEntryMetaFor(batch.map((e) => Number(e.id))) };
+      batch = [];
+      batchBytes = 0;
+      return page;
+    };
+    for (;;) {
+      const page = await conv.entries({ order: "ascending" }, FORK_PAGE_ENTRIES, cursor, BG);
+      let done = false;
+      for (const e of page.items) {
+        if (Number(e.id) > plan.lastEntryId) {
+          done = true;
+          break;
+        }
+        const bytes = JSON.stringify(e).length;
+        if (batch.length > 0 && (batch.length >= FORK_PAGE_ENTRIES || batchBytes + bytes > FORK_PAGE_BYTES)) {
+          yield flush();
+        }
+        batch.push(e);
+        batchBytes += bytes;
+      }
+      if (done || !page.next) break;
+      cursor = page.next;
+    }
+    if (batch.length > 0) yield flush();
+  }
+
+  private loadEntryMetaFor(entryIds: number[]): ForkEntryMeta[] {
+    if (entryIds.length === 0) return [];
+    try {
+      return this.host.ctx.storage.sql
+        .exec<{ entry_id: number; run_id: string | null; meta_json: string | null; repo_commit: string | null }>(
+          `SELECT entry_id, run_id, meta_json, repo_commit FROM pi_entry_meta
+           WHERE entry_id IN (SELECT value FROM json_each(?1)) ORDER BY entry_id ASC`,
+          JSON.stringify(entryIds),
+        )
+        .toArray()
+        .map((r) => ({
+          entryId: Number(r.entry_id),
+          runId: r.run_id,
+          ...(r.meta_json ? { meta: JSON.parse(r.meta_json) as Record<string, unknown> } : {}),
+          ...(r.repo_commit ? { repoCommit: r.repo_commit } : {}),
+        }));
+    } catch {
+      // Table absent in minimal harnesses
+      return [];
+    }
+  }
+
+  /**
+   * Seeds a forked conversation from one page of the source's entries. The first page creates the
+   * root conversation; later pages append under `pi.commit`. The source→target entry id map lives in
+   * `fork_seed_idmap` between pages (a `head` may point at an entry copied pages earlier) and is
+   * dropped with the last page.
+   */
   async seedForkEntries(
     cfg: AgentConfig,
     entries: EntryRecord[],
-    entryMeta?: Array<{
-      entryId: number;
-      runId: string | null;
-      meta?: Record<string, unknown>;
-      repoCommit?: string | null;
-    }>,
+    entryMeta?: ForkEntryMeta[],
+    page: { first: boolean; last: boolean } = { first: true, last: true },
   ): Promise<void> {
     await this.ensureStarted();
-    await this.refreshModels(cfg);
-    await this.ensureExtensionsInstalled(cfg);
-    const initialChange = this.buildAgentChange(cfg);
+    const sql = this.host.ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS fork_seed_idmap (source_id INTEGER PRIMARY KEY, target_id INTEGER NOT NULL)`);
+    const resolveHead = (sourceId: number): number | undefined => {
+      const row = sql
+        .exec<{ target_id: number }>(`SELECT target_id FROM fork_seed_idmap WHERE source_id = ?1`, sourceId)
+        .toArray()[0];
+      return row ? Number(row.target_id) : undefined;
+    };
     let idMap = new Map<number, number>();
-    await this.harness.root({
-      agent: initialChange,
-      init: async (tx, convId) => {
-        if (entries.length > 0) {
-          idMap = await copyPiEntriesToConversation(tx, convId, entries);
-        }
-      },
-    });
-    if (entryMeta?.length) {
-      for (const m of entryMeta) {
+    if (page.first) {
+      sql.exec(`DELETE FROM fork_seed_idmap`);
+      await this.refreshModels(cfg);
+      await this.ensureExtensionsInstalled(cfg);
+      const initialChange = this.buildAgentChange(cfg);
+      await this.harness.root({
+        agent: initialChange,
+        init: async (tx, convId) => {
+          if (entries.length > 0) {
+            idMap = await copyPiEntriesToConversation(tx, convId, entries, resolveHead);
+          }
+        },
+      });
+      this.lastAppliedAgentConfigFp = this.agentChangeFingerprint(initialChange);
+      this.rootReady = true;
+    } else if (entries.length > 0) {
+      const pi = await this.harness.pi();
+      await pi.commit(async (tx) => {
+        idMap = await copyPiEntriesToConversation(tx, ROOT_CONVERSATION_ID, entries, resolveHead);
+      }, BG);
+    }
+    this.host.ctx.storage.transactionSync(() => {
+      for (const [sourceId, targetId] of idMap) {
+        sql.exec(
+          `INSERT OR REPLACE INTO fork_seed_idmap (source_id, target_id) VALUES (?1, ?2)`,
+          sourceId,
+          targetId,
+        );
+      }
+      for (const m of entryMeta ?? []) {
         const mappedId = idMap.get(m.entryId);
         if (mappedId !== undefined) {
           this.recordEntryMeta(mappedId, m.runId, m.meta, m.repoCommit);
         }
       }
-    }
-    this.lastAppliedAgentConfigFp = this.agentChangeFingerprint(initialChange);
-    this.rootReady = true;
+      if (page.last) sql.exec(`DROP TABLE IF EXISTS fork_seed_idmap`);
+    });
   }
 
   async syncModelChange(cfg: AgentConfig): Promise<void> {
