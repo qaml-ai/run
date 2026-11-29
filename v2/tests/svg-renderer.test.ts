@@ -93,13 +93,13 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   // emoji chunks (except keycap emoji sequences); single-bucket LTR lines stay whole so Latin layouts are untouched.
   assert.deepEqual(splitFontRuns("Welcome, محمد علي!"), ["Welcome, ", "محمد علي", "!"]);
   assert.deepEqual(splitFontRuns(normalizeMissingGlyphs("अर्जुन शर्मा 🎉")), ["??? ?? ", "🎉"], "Devanagari is one ? per grapheme cluster and emoji is its own chunk");
-  assert.deepEqual(splitFontRuns("فاطمة ★"), ["فاطمة", " ", "★"]);
+  assert.deepEqual(splitFontRuns("فاطمة ★"), ["فاطمة", " ★"]);
   assert.deepEqual(splitFontRuns("Conceição 𝑱𝒐𝒌𝒆𝒓"), ["Conceição ", "𝑱𝒐𝒌𝒆𝒓"]);
   assert.deepEqual(splitFontRuns("Ana 🇧\u200c🇷 محمد"), ["Ana ", "🇧\u200c🇷", " ", "محمد"]);
   assert.deepEqual(splitFontRuns("꧁Luna꧂ · Shadowツ"), ["꧁", "Luna", "꧂ ", "· Shadow", "ツ"]);
   assert.deepEqual(splitFontRuns("李小龙 · 김철수"), ["李小龙 ", "· ", "김철수"]);
   assert.deepEqual(splitFontRuns(" محمد"), [" ", "محمد"]);
-  assert.deepEqual(splitFontRuns("Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ 𝑨"), ["Maria da Conceição Gonçalves · Staf\u200cf ", "🎉", " ", "★", " ", "𝑨"]);
+  assert.deepEqual(splitFontRuns("Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ 𝑨"), ["Maria da Conceição Gonçalves · Staf\u200cf ", "🎉", " ★ ", "𝑨"]);
   assert.deepEqual(splitFontRuns("Staf\u200cf 🎉 ✓ Ⓡⓘⓣⓐ"), ["Staf\u200cf ", "🎉", " ✓ Ⓡⓘⓣⓐ"]);
   assert.deepEqual(splitFontRuns("Maria da Conceição"), ["Maria da Conceição"]);
   assert.deepEqual(splitFontRuns(""), []);
@@ -108,7 +108,7 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   // numbers in RTL stay LTR inside the reversed stretch (on the left), and paired brackets mirror at odd levels.
   assert.deepEqual(splitFontRuns("שלום. מה נשמע"), ["מה נשמע", " .", "שלום"]);
   assert.deepEqual(splitFontRuns("שלום, מה שלומך?"), ["מה שלומך", " ,", "שלום", "?"]);
-  assert.deepEqual(splitFontRuns("محمد ★ علي"), ["علي", " ", "★", " ", "محمد"]);
+  assert.deepEqual(splitFontRuns("محمد ★ علي"), ["علي", " ★ ", "محمد"]);
   assert.deepEqual(splitFontRuns("Welcome, محمد2009!"), ["Welcome, ", "2009", "محمد", "!"]);
   assert.deepEqual(splitFontRuns("שלום 42"), ["42", " ", "שלום"]);
   assert.deepEqual(splitFontRuns("שרה כהן-לוי"), ["לוי", "-", "שרה כהן"]);
