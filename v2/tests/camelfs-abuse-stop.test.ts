@@ -21,7 +21,10 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   const daemon = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/pause") { pauses++; res.statusCode=pauseStatus; res.end(pauseStatus===200?"{}":JSON.stringify({error:{code:pauseStatus===410?"vm_lost":"not_found",message:"Missing pause"}})); }
-    else if (req.url?.startsWith("/stats")) { res.statusCode=statsStatus; res.end(statsStatus===200?JSON.stringify({egressBytes:0}):JSON.stringify({error:{code:statsStatus===410?"vm_lost":"not_found",message:"Missing VM"}})); }
+    else if (req.url?.startsWith("/stats")) {
+      const status=req.headers["x-camel-vm-id"]==="live-vm"?200:statsStatus;
+      res.statusCode=status; res.end(status===200?JSON.stringify({egressBytes:0}):JSON.stringify({error:{code:status===410?"vm_lost":"not_found",message:"Missing VM"}}));
+    }
     else if (req.url === "/resume") { resumes++; res.end("{}"); }
     else if (req.url === "/collect_delta" && failSnapshot) {
       snapshots++;
@@ -86,7 +89,11 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
 
   // A long unobserved interval on a missing VM is downtime, not evidence of abuse.
   await call("reset-vm");
+  await call("add-live-vm");
   await call("age-vm");
+  const observed=await call<{suspended:boolean;usage:{vmMinutes:number}}>("tenant-status");
+  assert.equal(observed.suspended,false);
+  assert.ok(observed.usage.vmMinutes<1,"status reads cannot confirm unobserved VM time");
   statsStatus=410;
   const lost=await call<{suspended:boolean;usage:{vmMinutes:number}}>("tenant-alarm");
   assert.equal(lost.suspended,false);
@@ -109,4 +116,8 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   await call("force-retire");
   assert.equal((await call<State>("state")).state,"lost");
   assert.equal(unmounts,beforeRetire+1);
+  const inventory=await call<{done:boolean;skipped:number;objects:Array<{key:string;bytes:number}>}>("pruned-inventory");
+  assert.equal(inventory.done,true);
+  assert.equal(inventory.skipped,1,"a pruned blob is reported and does not block the inventory");
+  assert.ok(inventory.objects.length>0,"existing objects remain counted alongside the pruned blob");
 });

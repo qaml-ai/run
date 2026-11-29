@@ -6,7 +6,7 @@ export class TenantDO extends RuntimeTenantDO {
   async fixture(action: string): Promise<void> {
     if (action === "suspend") this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='fixture suspension',suspended_at=?", Date.now());
     if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
-    if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-?",55*60_000);
+    if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
     if (action === "allow-vm") this.ctx.storage.kv.delete("reject-vm");
   }
   override async admitAbuseVm(id: string, lineage: string): Promise<void> {
@@ -43,6 +43,18 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
       return null;
     }
     if (action === "tenant-alarm") { await tenant.alarm(); return tenant.getAbuseStatus(); }
+    if (action === "tenant-status") return tenant.getAbuseStatus();
+    if (action === "add-live-vm") {
+      await tenant.raiseAbuseQuota({vmMinutesPerDay:2},"fixture");
+      this.ctx.storage.sql.exec(`INSERT INTO vms(vm_id,ref,holder,lease_epoch,state,head_commit,vcpus,memory_mib,idle_timeout_s,created_at,last_active_at,lease_expires_at,busy_until)
+        SELECT 'live-vm',ref,holder,lease_epoch,'running',head_commit,vcpus,memory_mib,idle_timeout_s,created_at,last_active_at,lease_expires_at,0 FROM vms WHERE vm_id='fixture-vm'`);
+      await tenant.admitAbuseVm("live-vm","fixture");
+      return null;
+    }
+    if (action === "pruned-inventory") {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO blob_index(hash) VALUES(?)","0".repeat(64));
+      return this.inventoryAbuseStorage({phase:"objects"});
+    }
     if (action === "clear-busy") { this.ctx.storage.sql.exec("UPDATE vms SET busy_until=0"); return null; }
     if (action === "abuse-stop") return this.stopVmForAbuse("fixture-vm");
     if (action === "normal-stop") return this.stopVm("fixture-vm");
