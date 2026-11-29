@@ -44,6 +44,19 @@ describe("boundExecOutput", () => {
   });
 });
 
+describe("boundExecOutput with daemon-truncated input", () => {
+  it("passes daemon-truncated text through so its marker and omitted count survive", () => {
+    const daemon = `${"a".repeat(10)}${execTruncationMarker(4242)}${"b".repeat(10)}`;
+    const r = boundExecOutput(daemon, { headBytes: 10, tailBytes: 10 }, true);
+    assert.equal(r.text, daemon);
+    assert.equal(r.truncated, true);
+    assert.equal(r.text.match(/bytes omitted/g)?.length, 1);
+    // Without the flag the marker slack would force a second, wrong truncation.
+    const again = boundExecOutput(daemon, { headBytes: 10, tailBytes: 10 });
+    assert.notEqual(again.text, daemon);
+  });
+});
+
 describe("readResponseTextBounded", () => {
   it("reads a body under the limit", async () => {
     const res = new Response("abc".repeat(100));

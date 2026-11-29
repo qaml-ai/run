@@ -29,7 +29,14 @@ export function execTruncationMarker(omittedBytes: number): string {
 export function boundExecOutput(
   text: string,
   limits: { headBytes: number; tailBytes: number } = EXEC_OUTPUT_LIMITS,
+  /**
+   * The daemon already truncated this stream (head + its own marker + tail, a little over the
+   * bound). Re-truncating would cut that marker and report a wrong omitted count, so the text is
+   * passed through; the response-size cap still bounds it.
+   */
+  alreadyTruncated = false,
 ): { text: string; truncated: boolean; bytes: number } {
+  if (alreadyTruncated) return { text, truncated: true, bytes: encoder.encode(text).byteLength };
   const bytes = encoder.encode(text);
   const max = limits.headBytes + limits.tailBytes;
   if (bytes.byteLength <= max) return { text, truncated: false, bytes: bytes.byteLength };

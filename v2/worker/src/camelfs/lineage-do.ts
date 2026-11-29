@@ -1956,8 +1956,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
     // stream that is all tail, from putting an unbounded string into the receipt row and the RPC.
-    const stdout = boundExecOutput(execOut.stdout ?? "");
-    const stderr = boundExecOutput(execOut.stderr ?? "");
+    const stdout = boundExecOutput(execOut.stdout ?? "", undefined, Boolean(execOut.stdoutTruncated));
+    const stderr = boundExecOutput(execOut.stderr ?? "", undefined, Boolean(execOut.stderrTruncated));
     const stdoutTruncated = Boolean(execOut.stdoutTruncated) || stdout.truncated;
     const stderrTruncated = Boolean(execOut.stderrTruncated) || stderr.truncated;
 
