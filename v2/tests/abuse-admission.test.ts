@@ -26,6 +26,7 @@ test("real HTTP routes enforce durable abuse admission and retain suspended acco
       VAULT_SECRET: "fixture-abuse-admission-vault-32-bytes",
       SIGNUP_MODE: "oauth_only",
       AUTH_RATE_LIMIT_ENABLED: "false",
+      AUTO_SUSPEND_MODE: "enforce",
       NEW_TENANT_RUNS_PER_DAY: "2",
       NEW_TENANT_R2_BYTES: "1024",
       NEW_TENANT_VM_MINUTES_PER_DAY: "1",
@@ -114,7 +115,9 @@ test("real HTTP routes enforce durable abuse admission and retain suspended acco
     for (let i = 0; i < 3; i++) await expectStatus(await run(account), 200);
     await expectStatus(await skill(account, "large-paid-skill", "x".repeat(2048)), 200);
     await expectStatus(await media(account), 200);
-    assert.ok((await status(account)).usage.r2Bytes > 1024);
+    assert.equal((await status(account)).usage.r2Bytes, 0, "paying tenants skip abuse storage metering");
+    const stored = await expectStatus(await raw("/v2/skills/large-paid-skill", "GET", undefined, account.apiKey), 200);
+    assert.equal(((await stored.json()) as { markdown: string }).markdown.length, 2048);
   });
 
   await t.test("VM anomaly suspension blocks new work, preserves reads, and can be undone through ops", async () => {

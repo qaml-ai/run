@@ -279,7 +279,8 @@ const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
   private abuseState?: TenantAbuseControls;
-  private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;status:AbuseStatus}>;
+  private abuseRecoveryInProgress?: Promise<AbuseStatus>;
+  private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}>;
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
@@ -765,12 +766,18 @@ export class TenantDO extends DurableObject<Env> {
     const controls=this.abuseControls();
     if(!controls.hasIdentity()) {
       const identity=await getTenantStub(this.env,"__console_accounts__").getAbuseRegistration(this.requireProfile().id);
+      if(identity===undefined) throw new Error("Abuse registration temporarily unavailable");
       controls.configure(identity ?? {kind:"operator_made",email:null,verified:false,provider:null});
+    }
+    controls.expireStorageReservations();
+    if(controls.storageReconciliationKeys(1).length) {
+      const alarm=await this.ctx.storage.getAlarm();
+      if(alarm===null || alarm>Date.now()+60_000) await this.ctx.storage.setAlarm(Date.now()+60_000);
     }
     return controls;
   }
 
-  async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null> {
+  async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null|undefined> {
     this.ensureConsoleAccountTables();
     const row=this.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];
     if(!row) return null;
@@ -778,7 +785,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   /** Advances a bounded inventory page. Safe to retry after an interrupted operator request. */
-  async inventoryAbuseStorage():Promise<{done:boolean;phase:string;objects:number;bytes:number;status:AbuseStatus}> {
+  async inventoryAbuseStorage():Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}> {
     if(this.abuseInventoryStep) return this.abuseInventoryStep;
     const step=this.inventoryAbuseStorageStep();
     this.abuseInventoryStep=step;
@@ -786,10 +793,10 @@ export class TenantDO extends DurableObject<Env> {
     finally { if(this.abuseInventoryStep===step) this.abuseInventoryStep=undefined; }
   }
 
-  private async inventoryAbuseStorageStep():Promise<{done:boolean;phase:string;objects:number;bytes:number;status:AbuseStatus}> {
+  private async inventoryAbuseStorageStep():Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}> {
     const controls=await this.ensureAbuseIdentity();
     const tenantId=this.requireProfile().id;
-    type Cursor={phase:"media"|"repos"|"complete";media?:string;repoAfter?:string;lineage?:{phase:"discover"|"objects";after?:string}};
+    type Cursor={phase:"media"|"repos"|"complete";media?:string;repoAfter?:string;lineage?:{phase:"discover"|"objects";after?:string};skipped?:number};
     const state=this.ctx.storage.kv.get<Cursor>("abuse-storage-inventory")??{phase:"media" as const};
     let objects:Array<{key:string;bytes:number}>=[];
     if(state.phase==="media") {
@@ -804,18 +811,24 @@ export class TenantDO extends DurableObject<Env> {
       if(!repo) state.phase="complete";
       else {
         if(!this.env.CAMELFS_LINEAGE_DO) throw new ApiError(503,"storage_inventory_unavailable","Native camelFS binding is required for storage inventory");
-        const result=await this.env.CAMELFS_LINEAGE_DO.getByName(repo.lineage).inventoryAbuseStorage(state.lineage);
-        objects=result.objects;
-        if(result.done) { state.repoAfter=repo.id; delete state.lineage; }
-        else state.lineage=result.cursor;
+        try {
+          const result=await this.env.CAMELFS_LINEAGE_DO.getByName(repo.lineage).inventoryAbuseStorage(state.lineage);
+          objects=result.objects;
+          state.skipped=(state.skipped??0)+(result.skipped??0);
+          if(result.done) { state.repoAfter=repo.id; delete state.lineage; }
+          else state.lineage=result.cursor;
+        } catch(error) {
+          if(extractApiError(error)?.status!==404) throw error;
+          state.skipped=(state.skipped??0)+1; state.repoAfter=repo.id; delete state.lineage;
+        }
       }
     }
     // Data first, cursor second: a lost response repeats a safe, idempotent page.
     this.ctx.storage.transactionSync(()=>{
-      controls.preserveStorage(objects);
+      controls.preserveStorage(objects,true);
       this.ctx.storage.kv.put("abuse-storage-inventory",state);
     });
-    return {done:state.phase==="complete",phase:state.phase,objects:objects.length,bytes:objects.reduce((sum,o)=>sum+o.bytes,0),status:controls.status()};
+    return {done:state.phase==="complete",phase:state.phase,objects:objects.length,bytes:objects.reduce((sum,o)=>sum+o.bytes,0),skipped:state.skipped??0,status:controls.status()};
   }
 
   async configureAbuseIdentity(input: AbuseIdentity): Promise<void> {
@@ -847,42 +860,87 @@ export class TenantDO extends DurableObject<Env> {
     return this.abuseControls().reconcileStorage(key,revision,bytes);
   }
   async finishAbuseStorageWrite(token:string):Promise<void> {
+    if(!token) return;
     this.abuseControls().finishStorageWrite(token);
   }
   async cancelAbuseStorageWrite(token:string):Promise<void> {
+    if(!token) return;
     this.abuseControls().cancelStorageWrite(token);
   }
   async failAbuseStorageWrite(token:string):Promise<void> {
+    if(!token) return;
     this.abuseControls().failStorageWrite(token);
   }
   async recordAbuseStorageSize(key:string,bytes:number):Promise<void> {
     this.abuseControls().recordStorageSize(key,bytes);
   }
+  async resetAbuseUsage(reason?:string,operator?:string):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).resetUsage(reason,operator);
+  }
   async admitAbuseVm(id: string, lineage: string): Promise<void> {
     const deadline=(await this.ensureAbuseIdentity()).admitVm(id,lineage);
-    const next=deadline ?? Date.now()+60_000;
+    if(deadline===null) return;
+    const next=deadline;
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > next) await this.ctx.storage.setAlarm(next);
   }
-  async finishAbuseVm(id: string): Promise<void> { this.abuseControls().finishVm(id); }
+  async finishAbuseVm(id: string, account = true): Promise<void> { this.abuseControls().finishVm(id,account); }
   async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
     return (await this.ensureAbuseIdentity()).sampleVm(id,egressBytes);
   }
   async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseStatus> {
-    return (await this.ensureAbuseIdentity()).unsuspend(reason,operator);
+    if(this.abuseRecoveryInProgress) return this.abuseRecoveryInProgress;
+    const recovery=(async()=>{
+      const controls=await this.ensureAbuseIdentity();
+      for(const vm of controls.vms()) {
+        const namespace=this.env.CAMELFS_LINEAGE_DO;
+        if(namespace) await namespace.get(namespace.idFromName(vm.lineage)).resumeVmAfterAbuse(vm.id);
+      }
+      return controls.unsuspend(reason,operator);
+    })();
+    this.abuseRecoveryInProgress=recovery;
+    try { return await recovery; }
+    finally { if(this.abuseRecoveryInProgress===recovery) this.abuseRecoveryInProgress=undefined; }
+  }
+  async forceRetireAbuseVm(vmId:string,reason:string,operator?:string):Promise<AbuseStatus> {
+    const controls=await this.ensureAbuseIdentity();
+    const vm=controls.vms().find(candidate=>candidate.id===vmId);
+    if(!vm) throw new ApiError(404,"not_found","No tracked VM with this ID belongs to the tenant");
+    const namespace=this.env.CAMELFS_LINEAGE_DO;
+    if(!namespace) throw new ApiError(503,"camelfs_not_configured","VM control is unavailable");
+    await namespace.get(namespace.idFromName(vm.lineage)).forceRetireVm(vmId);
+    controls.finishVm(vmId);
+    this.ctx.storage.sql.exec("INSERT INTO abuse_events(id,at,kind,reason,operator) VALUES(?,?,?,?,?)",crypto.randomUUID(),Date.now(),"vm_force_retired",`${vmId}: ${reason}`,operator??null);
+    return controls.status();
   }
   async raiseAbuseQuota(input:Partial<AbuseQuotas>,operator?:string):Promise<AbuseStatus> {
     return (await this.ensureAbuseIdentity()).raiseQuota(input,operator);
   }
 
   override async alarm(): Promise<void> {
-    const controls=await this.ensureAbuseIdentity();
+    if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+    let controls:TenantAbuseControls;
+    try { controls=await this.ensureAbuseIdentity(); }
+    catch {
+      console.warn({event:"abuse_alarm_unavailable"});
+      try { await this.ctx.storage.setAlarm(Date.now()+60_000); } catch { /* A later admission retries storage. */ }
+      return;
+    }
     for(const vm of controls.vms()) {
       try {
         const namespace=this.env.CAMELFS_LINEAGE_DO;
         if(!namespace) continue;
         const lineage=namespace.get(namespace.idFromName(vm.lineage));
+        let sample: {stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}|undefined;
+        let probeError:unknown;
+        try { sample=await lineage.getVmAbuseStats(vm.id); } catch(error) { probeError=error; }
+        // Remove a confirmed lost VM before computing elapsed usage or anomalies. The
+        // unobserved interval may include downtime and must not trigger suspension.
+        if(sample?.stopped) { controls.finishVm(vm.id,false); continue; }
+        if(sample?.recoveryRequired) continue;
         let status=controls.status();
+        if(!status.eligible && !status.suspended) { controls.finishVm(vm.id,false); continue; }
+        if(sample && status.eligible) status=controls.sampleVm(vm.id,sample.egressBytes);
         let stop=status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
         if(!stop) {
           try { controls.admitVm(vm.id,vm.lineage); }
@@ -891,14 +949,9 @@ export class TenantDO extends DurableObject<Env> {
             else throw error;
           }
         }
-        // A broken stats endpoint must not prevent an already required stop.
-        if(!stop) {
-          const sample=await lineage.getVmAbuseStats(vm.id);
-          if(sample.stopped) { controls.finishVm(vm.id); continue; }
-          status=controls.sampleVm(vm.id,sample.egressBytes);
-        } else {
-          status=controls.sampleVm(vm.id);
-        }
+        // A broken stats endpoint must not prevent an already required stop, but
+        // an unobserved VM never supplies evidence for automatic suspension.
+        if(!sample && !stop) throw probeError;
         if(stop || status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
           await lineage.stopVmForAbuse(vm.id);
           controls.finishVm(vm.id);
@@ -908,12 +961,22 @@ export class TenantDO extends DurableObject<Env> {
         console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:this.requireProfile().id,vmId:vm.id}));
       }
     }
+    for(const key of controls.storageReconciliationKeys()) {
+      try {
+        const bucket=key.startsWith("objects/")?this.env.CAMELFS_BUCKET:this.env.MEDIA_BUCKET;
+        if(!bucket) continue;
+        const snapshot=controls.storageReconciliation(key);
+        if(snapshot.pending) continue;
+        const object=await bucket.head(key);
+        controls.reconcileStorage(key,snapshot.revision,object?.size??0);
+      } catch { console.warn({event:"abuse_expired_write_reconciliation_failed",tenantId:this.requireProfile().id}); }
+    }
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS abuse_alert_deliveries(id TEXT PRIMARY KEY)");
     if(this.env.OPS_ABUSE_ALERT_TENANT_ID) {
-      const pending=this.ctx.storage.sql.exec<{id:string;at:number;reason:string}>("SELECT id,at,reason FROM abuse_events WHERE kind='suspended' AND id NOT IN (SELECT id FROM abuse_alert_deliveries)").toArray();
+      const pending=this.ctx.storage.sql.exec<{id:string;at:number;kind:string;reason:string}>("SELECT id,at,kind,reason FROM abuse_events WHERE kind IN ('suspended','would_suspend') AND id NOT IN (SELECT id FROM abuse_alert_deliveries)").toArray();
       for(const event of pending) {
         try {
-          const message={kind:"webhook" as const,tenantId:this.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:this.requireProfile().id,reason:event.reason}};
+          const message={kind:"webhook" as const,tenantId:this.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:event.kind==="would_suspend"?"tenant.suspension_detected":"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:this.requireProfile().id,reason:event.reason}};
           if(this.env.EVENTS_QUEUE) await this.env.EVENTS_QUEUE.send(message);
           else await deliverWebhookMessage(this.env,message,true);
           this.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
@@ -922,9 +985,9 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
     }
-    const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind='suspended' AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
+    const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind IN ('suspended','would_suspend') AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
     const activeVms=controls.vms();
-    if(activeVms.length || pendingAlerts) {
+    if(activeVms.length || pendingAlerts || controls.storageReconciliationKeys(1).length) {
       const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
       await this.ctx.storage.setAlarm(Math.min(Date.now()+60_000,...deadlines));
     }
@@ -1818,7 +1881,13 @@ export class TenantDO extends DurableObject<Env> {
     agentId: string,
     ttlMs = 600_000,
   ): Promise<{ acquired: true; balanceUsd: number; active: number; limit: number }> {
-    (await this.ensureAbuseIdentity()).assertAdmission();
+    try {
+      (await this.ensureAbuseIdentity()).assertAdmission();
+    } catch(error) {
+      const api=extractApiError(error);
+      if(api && api.status>=400 && api.status<500) throw error;
+      console.warn({event:"abuse_admission_fail_open",tenantId:this.readProfileOrNull()?.id,method:"acquireSlot"});
+    }
     return this.acquireSlotSync(this.readProfileOrNull(), runId, agentId, ttlMs);
   }
 

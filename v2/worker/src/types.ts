@@ -31,6 +31,7 @@ export interface Env {
   NEW_TENANT_R2_BYTES?: string;
   NEW_TENANT_RUNS_PER_DAY?: string;
   AUTO_SUSPEND_ENABLED?: string;
+  AUTO_SUSPEND_MODE?: "log" | "enforce";
   ABUSE_VM_QUOTA_MULTIPLIER?: string;
   ABUSE_EGRESS_BYTES_PER_MINUTE?: string;
   ABUSE_EGRESS_SUSTAINED_MINUTES?: string;

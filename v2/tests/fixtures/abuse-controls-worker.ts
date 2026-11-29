@@ -15,6 +15,33 @@ export class AbuseTestTenant extends TenantDO {
       return this.getAbuseStatus();
     }
     if(op==="status") return this.getAbuseStatus();
+    if(op==="grant") { await this.addCredits({amountUsd:10,refId:"admin:grant",kind:"grant"}); return this.getAbuseStatus(); }
+    if(op==="infra-grant") { await this.grantInfraCredit({amountUsd:10,refId:"admin:infra"}); return this.getAbuseStatus(); }
+    if(op==="expire-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return this.getAbuseStatus(); }
+    if(op==="seed-raw-media") { await this.env.MEDIA_BUCKET!.put(String(body.key),new Uint8Array(Number(body.bytes))); return {}; }
+    if(op==="reset-usage") return this.resetAbuseUsage("Reviewed reset","operator@example.com");
+    if(op==="state-counts") return {
+      vms:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_vms").one().n,
+      pending:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_storage_writes").one().n,
+      egress:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_egress_minutes").one().n,
+    };
+    if(op==="hot-queries") {
+      const queries:string[]=[];
+      const sql=this.ctx.storage.sql;
+      const trackedSql=new Proxy(sql,{get(target,property){
+        if(property==="exec") return (query:string,...args:SqlStorageValue[])=>{queries.push(query);return target.exec(query,...args);};
+        const value=Reflect.get(target,property,target);return typeof value==="function"?value.bind(target):value;
+      }});
+      const trackedStorage=new Proxy(this.ctx.storage,{get(target,property){
+        if(property==="sql") return trackedSql;
+        const value=Reflect.get(target,property,target);return typeof value==="function"?value.bind(target):value;
+      }});
+      const profile=await this.getProfile();
+      const controls=new TenantAbuseControls(trackedStorage,this.env,()=>profile!);
+      queries.length=0;
+      for(let i=0;i<3;i++) controls.status();
+      return {queries};
+    }
     if(op==="seed-media") {
       await this.env.MEDIA_BUCKET!.put(`${body.id}/old-object`,new Uint8Array(650));
       await this.env.MEDIA_BUCKET!.put("speech/inventory-owned",new Uint8Array(200),{customMetadata:{tenantId:String(body.id)}});
@@ -28,6 +55,12 @@ export class AbuseTestTenant extends TenantDO {
     }
     if(op==="reset-inventory") { this.ctx.storage.kv.delete("abuse-storage-inventory"); return {}; }
     if(op==="inventory") return this.inventoryAbuseStorage();
+    if(op==="inventory-disabled") {
+      const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
+      this.env.NEW_TENANT_QUOTAS_ENABLED="false";
+      try { return await this.inventoryAbuseStorage(); }
+      finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; }
+    }
     if(op==="run") { await this.admitAbuseRun(String(body.id)); return this.getAbuseStatus(); }
     if(op==="storage") { await this.admitAbuseStorage(body.objects as Array<{key:string;bytes:number}>); return this.getAbuseStatus(); }
     if(op==="begin-write") return {token:await this.beginAbuseStorageWrite(String(body.key),Number(body.bytes))};
@@ -45,7 +78,7 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="alarm") { await this.alarm(); return this.getAbuseStatus(); }
     if(op==="sample") {
       const profile=await this.getProfile();
-      const controls=new TenantAbuseControls(this.ctx.storage,this.env,()=>profile!);
+      const controls=new TenantAbuseControls(this.ctx.storage,{...this.env,...body.config as Partial<Env>},()=>profile!);
       return controls.sampleVm(String(body.id),Number(body.bytes),Number(body.at));
     }
     throw new Error("Unknown fixture operation");

@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { compatibleTenantStub, getTenantStub } from "../worker/src/tenant-rpc.ts";
+import { abuseConfig } from "../worker/src/abuse-controls.ts";
+import { abuseMeteredBucket } from "../worker/src/abuse-storage.ts";
+import { ApiError, type Env, type RpcStub } from "../worker/src/types.ts";
+import type { TenantDO } from "../worker/src/tenant-do.ts";
+
+test("old or unavailable TenantDO abuse methods fail open without affecting billing RPCs", async () => {
+  for (const unavailable of [{}, new Proxy({}, { get: () => async () => { throw new Error("Old method is unavailable"); } }), new Proxy({}, {get:()=>async()=>{throw {status:404,code:"method_not_found",message:"RPC method does not exist"};}})]) {
+    const tenant = compatibleTenantStub(unavailable as RpcStub<TenantDO>, "test");
+    await tenant.configureAbuseIdentity({ kind: "self_serve", email: null, verified: false, provider: "password" });
+    await tenant.assertAbuseAdmission();
+    await tenant.admitAbuseRun("run");
+    await tenant.admitAbuseVm("vm", "lineage");
+    await tenant.finishAbuseVm("vm");
+    await tenant.admitAbuseStorage([{ key: "key", bytes: 10 }]);
+    await tenant.preserveAbuseStorage([{ key: "key", bytes: 10 }]);
+    assert.equal(await tenant.beginAbuseStorageWrite("key", 10), "");
+    assert.equal(await tenant.beginAbuseStorageDelete("key"), "");
+    await tenant.finishAbuseStorageWrite("token");
+    await tenant.cancelAbuseStorageWrite("token");
+    await tenant.failAbuseStorageWrite("token");
+    await tenant.recordAbuseStorageSize("key", 0);
+    assert.equal((await tenant.getAbuseStatus()).exemption, "unavailable");
+    assert.equal((await tenant.sampleAbuseVm("vm")).eligible, false);
+    assert.equal((await tenant.getAbuseStorageReconciliation("key")).pending, true);
+    assert.equal(await tenant.reconcileAbuseStorage("key", 0, 0), false);
+    assert.equal(await tenant.getAbuseRegistration("test"), undefined);
+    for (const operation of [() => tenant.unsuspendAbuse(), () => tenant.resetAbuseUsage(), () => tenant.raiseAbuseQuota({runsPerDay:500}), () => tenant.inventoryAbuseStorage(), () => tenant.consoleIdentityInventory(),()=>tenant.forceRetireAbuseVm("vm","Reviewed")]) {
+      await assert.rejects(operation, error => error instanceof ApiError && error.code === "abuse_upgrade_pending");
+    }
+  }
+  const tenant = compatibleTenantStub({ getProfile: async () => { throw new Error("billing unavailable"); } } as unknown as RpcStub<TenantDO>, "test");
+  await assert.rejects(() => tenant.getProfile(), /billing unavailable/);
+});
+
+test("quota and suspension rejections survive the compatibility boundary", async () => {
+  for (const [status, code] of [[429,"new_tenant_run_quota"],[403,"tenant_suspended"]] as const) {
+    const tenant = compatibleTenantStub({ admitAbuseRun: async () => { throw {status,code,message:"Denied"}; } } as unknown as RpcStub<TenantDO>, "test");
+    await assert.rejects(() => tenant.admitAbuseRun("run"), error => error instanceof ApiError && error.status===status && error.code===code);
+  }
+  assert.equal(abuseConfig({} as Env).autoSuspendMode, "log");
+});
+
+test("R2 writes still complete when an old or broken metering RPC cannot reserve", async () => {
+  for (const stub of [{}, {beginAbuseStorageWrite:async()=>{throw new Error("SQLite unavailable");}}, {beginAbuseStorageWrite:async()=>"",beginAbuseStorageDelete:async()=>""}]) {
+    const env = { TENANT_DO: { idFromName: () => ({}), get: () => stub } } as unknown as Env;
+    const written: string[] = [];
+    const raw = { put: async (key: string) => { written.push(key); return {key}; }, delete: async () => {}, head:async()=>{throw new Error("Exempt writes must not reconcile");} } as unknown as R2Bucket;
+    const bucket = abuseMeteredBucket(env,"test",raw);
+    await bucket.put("allowed","data");
+    await bucket.delete("allowed");
+    assert.deepEqual(written,["allowed"]);
+    assert.equal((await getTenantStub(env,"test").getAbuseStatus()).eligible,false);
+  }
+});
+
+test("R2 writes and deletes survive a failing metering namespace factory",async()=>{
+  const env={TENANT_DO:{idFromName:()=>{throw new Error("Namespace unavailable");}}} as unknown as Env;
+  const calls:string[]=[];
+  const bucket=abuseMeteredBucket(env,"test",{put:async()=>{calls.push("put");return {};},delete:async()=>{calls.push("delete");}} as unknown as R2Bucket);
+  await bucket.put("key","data"); await bucket.delete("key");
+  assert.deepEqual(calls,["put","delete"]);
+});

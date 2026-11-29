@@ -1,7 +1,7 @@
 import { ApiError, type Env } from "./types.ts";
 
 export interface AbuseIdentity {
-  kind: "self_serve" | "operator_made";
+  kind: "self_serve" | "operator_made" | "operator";
   existingOnly?: boolean;
   email: string | null;
   verified: boolean;
@@ -16,13 +16,14 @@ export interface AbuseStatus {
   suspended: boolean;
   reason: string | null;
   suspendedAt: number | null;
+  autoSuspendMode: "log" | "enforce";
   usage: { day: string; runs: number; vmMinutes: number; r2Bytes: number };
   quotas: AbuseQuotas;
   overrides: Partial<AbuseQuotas> | null;
   alerts: Array<{ id: string; at: number; kind: string; reason: string; operator?: string }>;
 }
 interface Profile { id: string; createdAt: number }
-type StateRow = { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null };
+type StateRow = { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null; eligibility: string | null };
 
 function positive(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
@@ -38,6 +39,7 @@ export function abuseConfig(env: Env) {
       runsPerDay: positive(env.NEW_TENANT_RUNS_PER_DAY, 200),
     },
     autoSuspend: env.AUTO_SUSPEND_ENABLED !== "false",
+    autoSuspendMode: env.AUTO_SUSPEND_MODE === "enforce" ? "enforce" as const : "log" as const,
     vmMultiplier: positive(env.ABUSE_VM_QUOTA_MULTIPLIER, 4),
     egressBytesPerMinute: positive(env.ABUSE_EGRESS_BYTES_PER_MINUTE, 1024 ** 3),
     egressMinutes: positive(env.ABUSE_EGRESS_SUSTAINED_MINUTES, 5),
@@ -55,11 +57,46 @@ export class TenantAbuseControls {
       CREATE TABLE IF NOT EXISTS abuse_storage (key TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_storage_writes(token TEXT PRIMARY KEY,key TEXT NOT NULL,bytes INTEGER NOT NULL,failed INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS abuse_storage_versions(key TEXT PRIMARY KEY,revision INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS abuse_storage_key_totals(key TEXT PRIMARY KEY,bytes INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS abuse_storage_totals(id INTEGER PRIMARY KEY CHECK(id=1),bytes INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS abuse_storage_reconcile_due(key TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS abuse_vms (id TEXT PRIMARY KEY, lineage TEXT NOT NULL, accounted_at INTEGER NOT NULL, egress_bytes INTEGER NOT NULL DEFAULT 0, egress_at INTEGER NOT NULL DEFAULT 0, high_minutes INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS abuse_events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT);
       CREATE TABLE IF NOT EXISTS abuse_egress_minutes (minute INTEGER PRIMARY KEY, bytes REAL NOT NULL DEFAULT 0);
     `);
+    const columns=new Set(storage.sql.exec<{name:string}>("PRAGMA table_info(abuse_state)").toArray().map(row=>row.name));
+    if(!columns.has("eligibility")) storage.sql.exec("ALTER TABLE abuse_state ADD COLUMN eligibility TEXT");
+    const writeColumns=new Set(storage.sql.exec<{name:string}>("PRAGMA table_info(abuse_storage_writes)").toArray().map(row=>row.name));
+    if(!writeColumns.has("expires_at")) {
+      storage.sql.exec("ALTER TABLE abuse_storage_writes ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0");
+      storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()+3_600_000);
+    }
+    storage.sql.exec("CREATE INDEX IF NOT EXISTS abuse_storage_writes_key ON abuse_storage_writes(key)");
+    storage.sql.exec("CREATE INDEX IF NOT EXISTS abuse_storage_writes_expiry ON abuse_storage_writes(expires_at)");
+    storage.sql.exec(`CREATE TRIGGER IF NOT EXISTS abuse_funding_changed AFTER INSERT ON credit_ledger
+      WHEN NEW.amount_usd>0 AND NEW.kind IN ('purchase','topup','grant') AND NEW.ref_id<>'initial_grant'
+      BEGIN UPDATE abuse_state SET eligibility=NULL WHERE id=1; END`);
+    storage.sql.exec(`CREATE TRIGGER IF NOT EXISTS abuse_infra_funding_changed AFTER INSERT ON infra_credit_refs
+      WHEN NEW.amount_usd>0 AND NEW.kind='grant' AND NEW.ref_id<>'initial_infra_grant'
+      BEGIN UPDATE abuse_state SET eligibility=NULL WHERE id=1; END`);
+    // Expand once from existing rows. Thereafter every mutation adjusts one key,
+    // so status/admission never scans the tenant's full object inventory.
+    if(!storage.sql.exec("SELECT 1 FROM abuse_storage_totals WHERE id=1").toArray().length) storage.transactionSync(()=>{
+      storage.sql.exec("INSERT OR REPLACE INTO abuse_storage_key_totals(key,bytes) SELECT key,MAX(bytes) FROM (SELECT key,bytes FROM abuse_storage UNION ALL SELECT key,bytes FROM abuse_storage_writes) GROUP BY key");
+      storage.sql.exec("INSERT INTO abuse_storage_totals(id,bytes) SELECT 1,COALESCE(SUM(bytes),0) FROM abuse_storage_key_totals");
+    });
+    for(const table of ["abuse_storage","abuse_storage_writes"]) for(const operation of ["INSERT","UPDATE","DELETE"]) {
+      const key=operation==="DELETE"?"OLD.key":"NEW.key";
+      storage.sql.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_${operation.toLowerCase()}_total AFTER ${operation} ON ${table} BEGIN
+        UPDATE abuse_storage_totals SET bytes=bytes-COALESCE((SELECT bytes FROM abuse_storage_key_totals WHERE key=${key}),0) WHERE id=1;
+        INSERT OR REPLACE INTO abuse_storage_key_totals(key,bytes) SELECT ${key},COALESCE(MAX(bytes),0) FROM (SELECT bytes FROM abuse_storage WHERE key=${key} UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=${key});
+        UPDATE abuse_storage_totals SET bytes=bytes+COALESCE((SELECT bytes FROM abuse_storage_key_totals WHERE key=${key}),0) WHERE id=1;
+        DELETE FROM abuse_storage_key_totals WHERE key=${key} AND bytes=0;
+      END`);
+    }
   }
+
+  invalidateEligibility():void { this.storage.sql.exec("UPDATE abuse_state SET eligibility=NULL WHERE id=1"); }
 
   hasIdentity():boolean {
     return this.storage.sql.exec<{identity:string|null}>("SELECT identity FROM abuse_state WHERE id=1").one().identity!==null;
@@ -71,14 +108,14 @@ export class TenantAbuseControls {
     const previous=raw ? JSON.parse(raw) as AbuseIdentity : null;
     if(identity.existingOnly && !previous) return;
     const merged={...identity,
-      kind:previous?.kind === "operator_made" ? "operator_made" : identity.kind,
+      kind:previous?.kind === "operator_made" || previous?.kind === "operator" ? "operator_made" : identity.kind,
       verified:identity.verified || Boolean(previous?.verified && previous.email===identity.email),
     };
-    this.storage.sql.exec("UPDATE abuse_state SET identity = ? WHERE id = 1", JSON.stringify(merged));
+    this.storage.sql.exec("UPDATE abuse_state SET identity = ?,eligibility=NULL WHERE id = 1", JSON.stringify(merged));
   }
 
-  private accountVmTime(now: number): void {
-    const rows = this.storage.sql.exec<{ id: string; accounted_at: number }>("SELECT id, accounted_at FROM abuse_vms").toArray();
+  private accountVmTime(now: number,id:string): void {
+    const rows = this.storage.sql.exec<{ id: string; accounted_at: number }>("SELECT id, accounted_at FROM abuse_vms WHERE id=?",id).toArray();
     for (const row of rows) {
       let start = row.accounted_at;
       while (start < now) {
@@ -88,28 +125,42 @@ export class TenantAbuseControls {
         start = end;
       }
     }
-    this.storage.sql.exec("UPDATE abuse_vms SET accounted_at = MAX(accounted_at, ?)", now);
+    this.storage.sql.exec("UPDATE abuse_vms SET accounted_at = MAX(accounted_at, ?) WHERE id=?", now,id);
   }
 
   status(now = Date.now()): AbuseStatus {
-    this.accountVmTime(now);
     const profile = this.profile();
-    const row = this.storage.sql.exec<StateRow>("SELECT identity,overrides,reason,suspended_at FROM abuse_state WHERE id=1").one();
+    const row = this.storage.sql.exec<StateRow>("SELECT identity,overrides,reason,suspended_at,eligibility FROM abuse_state WHERE id=1").one();
     const identity = row.identity ? JSON.parse(row.identity) as AbuseIdentity : null;
     const overrides = row.overrides ? JSON.parse(row.overrides) as Partial<AbuseQuotas> : null;
     const config = abuseConfig(this.env);
-    const internal = new Set((this.env.OPS_INTERNAL_DOMAINS ?? "camelai.com,qaml.ai").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean));
-    const staff = identity?.verified && internal.has(identity.email?.split("@").pop()?.toLowerCase() ?? "");
-    const purchased = this.storage.sql.exec<{ n: number }>("SELECT COUNT(*) n FROM credit_ledger WHERE kind IN ('purchase','topup') AND amount_usd>0 AND ref_id LIKE 'stripe:%'").one().n > 0;
-    const configuredOperator = profile.id === this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID || (this.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map(s=>s.trim()).includes(profile.id);
-    const exemption = !identity || identity.kind === "operator_made" || configuredOperator ? "operator" : staff ? "staff" : purchased ? "purchase" : now-profile.createdAt >= config.days*86_400_000 ? "account_age" : !config.enabled ? "disabled" : null;
+    const cacheKey=JSON.stringify([row.identity,profile.createdAt,config.enabled,config.days,this.env.OPS_INTERNAL_DOMAINS,this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID,this.env.APP_RUNTIME_CREDIT_TENANT_IDS]);
+    let cached=row.eligibility?JSON.parse(row.eligibility) as {key:string;until:number;exemption:string|null}:null;
+    if(!cached || cached.key!==cacheKey || cached.until<=now) {
+      const internal=new Set((this.env.OPS_INTERNAL_DOMAINS??"camelai.com,qaml.ai").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean));
+      const staff=identity?.verified && internal.has(identity.email?.split("@").pop()?.toLowerCase()??"");
+      const operator=!identity || identity.kind==="operator_made" || identity.kind==="operator" || profile.id===this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID || (this.env.APP_RUNTIME_CREDIT_TENANT_IDS??"").split(",").map(s=>s.trim()).includes(profile.id);
+      const aged=now-profile.createdAt>=config.days*86_400_000;
+      let exemption=!config.enabled?"disabled":operator?"operator":staff?"staff":aged?"account_age":null;
+      if(exemption===null) {
+        const funded=this.storage.sql.exec<{ref_id:string}>("SELECT ref_id FROM credit_ledger WHERE kind IN ('purchase','topup','grant') AND amount_usd>0 AND ref_id<>'initial_grant' LIMIT 1").toArray()[0];
+        const infra=this.storage.sql.exec("SELECT 1 FROM infra_credit_refs WHERE kind='grant' AND amount_usd>0 AND ref_id<>'initial_infra_grant' LIMIT 1").toArray().length>0;
+        if(funded || infra) exemption=funded?.ref_id.startsWith("stripe:")?"purchase":"grant";
+      }
+      cached={key:cacheKey,until:exemption===null?profile.createdAt+config.days*86_400_000:Number.MAX_SAFE_INTEGER,exemption};
+      this.storage.sql.exec("UPDATE abuse_state SET eligibility=? WHERE id=1",JSON.stringify(cached));
+    }
+    const exemption=cached.exemption;
+    if(exemption===null) {
+      this.expireStorageReservations(now);
+    }
     const day = new Date(now).toISOString().slice(0,10);
     const daily = this.storage.sql.exec<{ runs: number; vm_ms: number }>("SELECT runs,vm_ms FROM abuse_daily WHERE day=?", day).toArray()[0];
-    const bytes = this.storage.sql.exec<{ n: number }>("SELECT COALESCE(SUM(bytes),0) n FROM (SELECT key,MAX(bytes) bytes FROM (SELECT key,bytes FROM abuse_storage UNION ALL SELECT key,bytes FROM abuse_storage_writes) GROUP BY key)").one().n;
+    const bytes = this.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes;
     return {
       verified: identity?.verified ?? null, provider: identity?.provider ?? null,
       eligible: exemption === null, exemption, suspended: row.reason !== null,
-      reason: row.reason, suspendedAt: row.suspended_at,
+      reason: row.reason, suspendedAt: row.suspended_at,autoSuspendMode:config.autoSuspendMode,
       usage: { day, runs: daily?.runs ?? 0, vmMinutes: (daily?.vm_ms ?? 0)/60_000, r2Bytes: bytes },
       quotas: {...config.quotas,...overrides}, overrides,
       alerts: this.storage.sql.exec<{id:string;at:number;kind:string;reason:string;operator:string|null}>("SELECT * FROM abuse_events ORDER BY at DESC LIMIT 50").toArray().map(e=>({...e, ...(e.operator ? {operator:e.operator} : {operator:undefined})})),
@@ -117,7 +168,7 @@ export class TenantAbuseControls {
   }
 
   assertAdmission(status=this.status()): void {
-    if (status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}. Contact support.`);
+    if (status.eligible && status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}. Contact support.`);
   }
 
   admitRun(id: string): void {
@@ -135,6 +186,7 @@ export class TenantAbuseControls {
   admitStorage(objects: Array<{key:string;bytes:number}>): void {
     this.storage.transactionSync(()=>{
       const status=this.status(); this.assertAdmission(status);
+      if(!status.eligible) return;
       let total=status.usage.r2Bytes;
       const unique=new Map(objects.map(o=>[o.key,o.bytes]));
       for(const [key,bytes] of unique) {
@@ -150,7 +202,8 @@ export class TenantAbuseControls {
     });
   }
 
-  preserveStorage(objects:Array<{key:string;bytes:number}>):void {
+  preserveStorage(objects:Array<{key:string;bytes:number}>,inventory=false):void {
+    if(!inventory && !this.status().eligible) return;
     // Final VM snapshots preserve already-running work even when access is suspended.
     for(const {key,bytes} of objects) {
       if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
@@ -162,13 +215,14 @@ export class TenantAbuseControls {
   beginStorageWrite(key:string,bytes:number):string {
     return this.storage.transactionSync(()=>{
       const status=this.status();
+      if(!status.eligible) return "";
       if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
       const old=this.storage.sql.exec<{bytes:number}>("SELECT MAX(bytes) bytes FROM (SELECT bytes FROM abuse_storage WHERE key=? UNION ALL SELECT bytes FROM abuse_storage_writes WHERE key=?)",key,key).one().bytes??0;
       // An admitted immutable object may finish uploading after suspension.
       if(bytes>old) this.assertAdmission(status);
       if(status.eligible && bytes>old && status.usage.r2Bytes+Math.max(bytes-old,0)>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
       const token=crypto.randomUUID();
-      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes) VALUES(?,?,?)",token,key,bytes);
+      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes,expires_at) VALUES(?,?,?,?)",token,key,bytes,Date.now()+3_600_000);
       this.advanceStorageRevision(key);
       return token;
     });
@@ -176,8 +230,9 @@ export class TenantAbuseControls {
 
   beginStorageDelete(key:string):string {
     return this.storage.transactionSync(()=>{
+      if(!this.status().eligible) return "";
       const token=crypto.randomUUID();
-      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes) VALUES(?,?,0)",token,key);
+      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes,expires_at) VALUES(?,?,0,?)",token,key,Date.now()+3_600_000);
       this.advanceStorageRevision(key);
       return token;
     });
@@ -185,6 +240,26 @@ export class TenantAbuseControls {
 
   private advanceStorageRevision(key:string):void {
     this.storage.sql.exec("INSERT INTO abuse_storage_versions(key,revision) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET revision=revision+1",key);
+  }
+
+  expireStorageReservations(now=Date.now()):void {
+    if(!this.storage.sql.exec("SELECT 1 FROM abuse_storage_writes WHERE expires_at<=? LIMIT 1",now).toArray().length) return;
+    const expired=this.storage.sql.exec<{key:string;bytes:number}>("SELECT key,MAX(bytes) bytes FROM abuse_storage_writes WHERE expires_at<=? GROUP BY key LIMIT 32",now).toArray();
+    if(!expired.length) return;
+    this.storage.transactionSync(()=>{
+      for(const {key,bytes} of expired) {
+        // Expiry removes abandoned intents, not evidence that R2 may contain an
+        // object. Keep bytes charged until a revision-fenced HEAD proves its size.
+        this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",key,bytes);
+        this.storage.sql.exec("DELETE FROM abuse_storage_writes WHERE key=? AND expires_at<=?",key,now);
+        this.storage.sql.exec("INSERT OR IGNORE INTO abuse_storage_reconcile_due(key) VALUES(?)",key);
+        this.advanceStorageRevision(key);
+      }
+    });
+  }
+
+  storageReconciliationKeys(limit=32):string[] {
+    return this.storage.sql.exec<{key:string}>("SELECT key FROM abuse_storage_reconcile_due ORDER BY key LIMIT ?",limit).toArray().map(row=>row.key);
   }
 
   storageReconciliation(key:string):{revision:number;pending:boolean} {
@@ -201,6 +276,7 @@ export class TenantAbuseControls {
       if(bytes===0) this.storage.sql.exec("DELETE FROM abuse_storage WHERE key=?",key);
       else this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes",key,bytes);
       this.advanceStorageRevision(key);
+      this.storage.sql.exec("DELETE FROM abuse_storage_reconcile_due WHERE key=?",key);
       return true;
     });
   }
@@ -244,12 +320,14 @@ export class TenantAbuseControls {
     return this.storage.transactionSync(()=>{
       const now=Date.now();
       const status=this.status(now); this.assertAdmission(status);
-      const existing=this.storage.sql.exec<{reserved_until:number}>("SELECT reserved_until FROM abuse_vms WHERE id=?",id).toArray()[0];
+      if(!status.eligible) return null;
+      const existing=this.storage.sql.exec<{reserved_until:number;accounted_at:number}>("SELECT reserved_until,accounted_at FROM abuse_vms WHERE id=?",id).toArray()[0];
       if(existing && (!status.eligible || existing.reserved_until>now)) return status.eligible?existing.reserved_until:null;
       let deadline=0;
       if(status.eligible) {
-        const reserved=this.storage.sql.exec<{ms:number}>("SELECT COALESCE(SUM(MAX(reserved_until-?,0)),0) ms FROM abuse_vms WHERE id<>?",now,id).one().ms;
-        const available=status.quotas.vmMinutesPerDay*60_000-status.usage.vmMinutes*60_000-reserved;
+        const reserved=this.storage.sql.exec<{ms:number}>("SELECT COALESCE(SUM(MAX(MAX(reserved_until,?)-accounted_at,0)),0) ms FROM abuse_vms WHERE id<>?",now,id).one().ms;
+        const unconfirmed=existing?Math.max(0,now-existing.accounted_at):0;
+        const available=status.quotas.vmMinutesPerDay*60_000-status.usage.vmMinutes*60_000-reserved-unconfirmed;
         if(available<=0) throw new ApiError(429,"new_tenant_vm_quota",`New-account daily VM quota reached or reserved (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`);
         deadline=now+Math.min(60_000,available);
       }
@@ -258,9 +336,9 @@ export class TenantAbuseControls {
     });
   }
 
-  finishVm(id: string): void {
+  finishVm(id: string,account=true): void {
     this.storage.transactionSync(()=>{
-      this.accountVmTime(Date.now());
+      if(account && this.status().eligible) this.accountVmTime(Date.now(),id);
       this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id);
     });
   }
@@ -268,12 +346,12 @@ export class TenantAbuseControls {
 
   sampleVm(id: string, egressBytes?: number, now=Date.now()): AbuseStatus {
     this.storage.transactionSync(()=>{
-      const status=this.status(now);
+      let status=this.status(now);
+      if(status.eligible) { this.accountVmTime(now,id); status=this.status(now); }
       const config=abuseConfig(this.env);
-      if(!config.autoSuspend || status.suspended) return;
-      if(status.eligible && status.usage.vmMinutes > status.quotas.vmMinutesPerDay*config.vmMultiplier) this.suspend(`VM usage exceeded ${config.vmMultiplier} times the daily quota`,now);
-      const egressEligible=status.eligible || status.exemption==="account_age" || status.exemption==="disabled";
-      if(!egressEligible || egressBytes===undefined || !Number.isSafeInteger(egressBytes)||egressBytes<0) return;
+      if(!status.eligible || !config.autoSuspend || status.suspended) return;
+      if(status.usage.vmMinutes > status.quotas.vmMinutesPerDay*config.vmMultiplier) this.suspend(`VM usage exceeded ${config.vmMultiplier} times the daily quota`,now);
+      if(egressBytes===undefined || !Number.isSafeInteger(egressBytes)||egressBytes<0) return;
       const row=this.storage.sql.exec<{egress_bytes:number;egress_at:number;high_minutes:number}>("SELECT egress_bytes,egress_at,high_minutes FROM abuse_vms WHERE id=?",id).toArray()[0];
       if(!row) return;
       const elapsed=now-row.egress_at;
@@ -295,6 +373,11 @@ export class TenantAbuseControls {
   }
 
   private suspend(reason:string,now:number):void {
+    if(abuseConfig(this.env).autoSuspendMode==="log") {
+      const recent=this.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind='would_suspend' AND reason=? AND at>? LIMIT 1",reason,now-60_000).toArray().length;
+      if(!recent) { this.event("would_suspend",reason,undefined,now); console.warn({event:"tenant_abuse_would_suspend",tenantId:this.profile().id,reason}); }
+      return;
+    }
     const previous=this.storage.sql.exec<{reason:string|null}>("SELECT reason FROM abuse_state WHERE id=1").one();
     if(previous.reason!==null) return;
     this.storage.sql.exec("UPDATE abuse_state SET reason=?,suspended_at=? WHERE id=1",reason,now);
@@ -307,10 +390,20 @@ export class TenantAbuseControls {
   unsuspend(reason="Operator restored access",operator?:string):AbuseStatus {
     this.storage.transactionSync(()=>{
       this.storage.sql.exec("UPDATE abuse_state SET reason=NULL,suspended_at=NULL WHERE id=1");
-      this.storage.sql.exec("UPDATE abuse_vms SET high_minutes=0,egress_at=0");
-      this.storage.sql.exec("DELETE FROM abuse_egress_minutes");
+      this.resetUsageState();
       this.event("unsuspended",reason,operator);
     });
+    return this.status();
+  }
+  private resetUsageState():void {
+    const now=Date.now(); const day=new Date(now).toISOString().slice(0,10);
+    this.storage.sql.exec("DELETE FROM abuse_daily WHERE day=?",day);
+    this.storage.sql.exec("DELETE FROM abuse_runs WHERE day=?",day);
+    this.storage.sql.exec("UPDATE abuse_vms SET accounted_at=?,reserved_until=0,high_minutes=0,egress_at=0,egress_bytes=0",now);
+    this.storage.sql.exec("DELETE FROM abuse_egress_minutes");
+  }
+  resetUsage(reason="Operator reset abuse usage",operator?:string):AbuseStatus {
+    this.storage.transactionSync(()=>{this.resetUsageState();this.event("usage_reset",reason,operator);});
     return this.status();
   }
   raiseQuota(input:Partial<AbuseQuotas>,operator?:string):AbuseStatus {

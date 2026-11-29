@@ -11,7 +11,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
   const dir=mkdtempSync(join(tmpdir(),"abuse-controls-"));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const config=join(dir,"wrangler.json");
-  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
+  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
   const worker=await unstable_startWorker({config,dev:{persist:false,logLevel:"none"}});
   t.after(()=>worker.dispose());
   const call=async<T=AbuseStatus>(tenant:string,op:string,body:Record<string,unknown>={},status=200):Promise<T>=>{
@@ -63,6 +63,78 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     assert.equal((await call("writes","status")).usage.r2Bytes,0);
   });
 
+  await t.test("abandoned pending writes expire after an hour and totals stay correct",async()=>{
+    await call("expiry","init",{id:"expiry"});
+    await call("expiry","begin-write",{key:"abandoned",bytes:900});
+    assert.equal((await call("expiry","status")).usage.r2Bytes,900);
+    assert.equal((await call("expiry","expire-pending")).usage.r2Bytes,900,"unknown R2 outcome stays charged until HEAD reconciliation");
+    assert.equal((await call<{pending:number}>("expiry","state-counts")).pending,0,"expired intents no longer remain pending");
+    await call("expiry","alarm");
+    assert.equal((await call("expiry","status")).usage.r2Bytes,0,"missing object is safely released by bounded HEAD reconciliation");
+    const retry=await call<{token:string}>("expiry","begin-write",{key:"new",bytes:1000});
+    assert.equal((await call("expiry","finish-write",retry)).usage.r2Bytes,1000);
+  });
+
+  await t.test("expiry reconciles an acknowledged R2 object without losing its charge",async()=>{
+    await call("expiry-stored","init",{id:"expiry-stored"});
+    await call("expiry-stored","begin-write",{key:"expiry-stored/object",bytes:900});
+    await call("expiry-stored","seed-raw-media",{key:"expiry-stored/object",bytes:900});
+    await call("expiry-stored","expire-pending");
+    await call("expiry-stored","alarm");
+    assert.equal((await call("expiry-stored","status")).usage.r2Bytes,900);
+    assert.equal((await call<{pending:number}>("expiry-stored","state-counts")).pending,0);
+    await call("expiry-stored","begin-write",{key:"another",bytes:101},429);
+  });
+
+  await t.test("warm status reads durable eligibility and totals without rescanning funding or objects",async()=>{
+    await call("hot","init",{id:"hot"});
+    await call("hot","storage",{objects:[{key:"one",bytes:250},{key:"two",bytes:500}]});
+    const result=await call<{queries:string[]}>("hot","hot-queries");
+    assert.ok(result.queries.some(query=>query.includes("abuse_storage_totals")));
+    assert.ok(result.queries.every(query=>!/credit_ledger|infra_credit_refs|SUM\(|GROUP BY|UNION ALL/.test(query)),result.queries.join("\n"));
+    assert.equal((await call("hot","status")).usage.r2Bytes,750);
+  });
+
+  await t.test("operator grants and both operator kinds skip new metering",async()=>{
+    for(const [tenant,op,identity] of [
+      ["admin-funded","grant",undefined], ["infra-funded","infra-grant",undefined],
+      ["operator-kind",null,{kind:"operator"}], ["operator-made-kind",null,{kind:"operator_made"}],
+    ] as const) {
+      await call(tenant,"init",{id:tenant,identity});
+      if(op) assert.equal((await call(tenant,op)).exemption,"grant");
+      await call(tenant,"run",{id:"not-metered"});
+      await call(tenant,"storage",{objects:[{key:"large",bytes:5000}]});
+      assert.equal((await call<{token:string}>(tenant,"begin-write",{key:"large2",bytes:5000})).token,"");
+      await call(tenant,"vm",{id:"not-metered"});
+      const status=await call(tenant,"status");
+      assert.equal(status.usage.runs,0); assert.equal(status.usage.r2Bytes,0);
+      assert.deepEqual(await call(tenant,"state-counts"),{vms:0,pending:0,egress:0});
+    }
+  });
+
+  await t.test("log mode records a proposed suspension and disabled mode never samples egress",async()=>{
+    await call("log-only","init",{id:"log-only"});
+    await call("log-only","vm",{id:"vm"});
+    await call("log-only","advance-vms",{ms:300_000});
+    const result=await call("log-only","sample",{id:"vm",at:Date.now(),config:{AUTO_SUSPEND_MODE:"log"}});
+    assert.equal(result.suspended,false); assert.equal(result.autoSuspendMode,"log");
+    assert.ok(result.alerts.some(event=>event.kind==="would_suspend"));
+    const disabled=await call("log-only","sample",{id:"vm",at:Date.now()+60_000,bytes:100000,config:{NEW_TENANT_QUOTAS_ENABLED:"false"}});
+    assert.equal(disabled.exemption,"disabled"); assert.equal(disabled.suspended,false);
+    assert.equal((await call<{egress:number}>("log-only","state-counts")).egress,0);
+  });
+
+  await t.test("operator usage reset clears current triggers and preserves stored data",async()=>{
+    await call("reset","init",{id:"reset"});
+    await call("reset","run",{id:"run"});
+    await call("reset","storage",{objects:[{key:"keep",bytes:100}]});
+    await call("reset","vm",{id:"vm"});
+    await call("reset","advance-vms",{ms:30_000});
+    const reset=await call("reset","reset-usage");
+    assert.equal(reset.usage.runs,0); assert.ok(reset.usage.vmMinutes<0.01); assert.equal(reset.usage.r2Bytes,100);
+    assert.ok(reset.alerts.some(event=>event.kind==="usage_reset" && event.operator==="operator@example.com"));
+  });
+
   await t.test("incremental baseline inventory attributes legacy media and resumes idempotently",async()=>{
     await call("inventory","init",{id:"inventory"});
     await call("inventory","seed-media",{id:"inventory"});
@@ -75,6 +147,14 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     const replay=await call<{done:boolean;status:AbuseStatus}>("inventory","inventory");
     assert.equal(replay.status.usage.r2Bytes,950);
     await call("inventory","storage",{objects:[{key:"over-after-inventory",bytes:51}]},429);
+  });
+
+  await t.test("baseline inventory imports bytes while runtime quotas are disabled",async()=>{
+    await call("disabled-inventory","init",{id:"disabled-inventory"});
+    await call("disabled-inventory","seed-media",{id:"disabled-inventory"});
+    const result=await call<{status:AbuseStatus}>("disabled-inventory","inventory-disabled");
+    assert.equal(result.status.exemption,"disabled");
+    assert.equal(result.status.usage.r2Bytes,950);
   });
 
   await t.test("inventory paginates R2 and replayed pages never double-count",async()=>{

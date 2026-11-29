@@ -1,9 +1,16 @@
-import { getTenantStub } from "./tenant-rpc.ts";
-import { ApiError, type Env } from "./types.ts";
+import { compatibleTenantStub, getTenantStub } from "./tenant-rpc.ts";
+import type { TenantDO } from "./tenant-do.ts";
+import { ApiError, type Env, type RpcStub } from "./types.ts";
 
 /** All stored objects are charged once per tenant/key, including pending writes. */
 export function abuseMeteredBucket(env: Pick<Env, "TENANT_DO">, tenantId: string, bucket: R2Bucket): R2Bucket {
-  const tenant=()=>getTenantStub(env,tenantId);
+  const tenant=()=>{
+    try { return getTenantStub(env,tenantId); }
+    catch {
+      console.warn({event:"abuse_rpc_binding_unavailable",tenantId});
+      return compatibleTenantStub({} as RpcStub<TenantDO>,tenantId);
+    }
+  };
   const reconcile=async(key:string)=>{
     try {
       const snapshot=await tenant().getAbuseStorageReconciliation(key);
@@ -27,6 +34,7 @@ export function abuseMeteredBucket(env: Pick<Env, "TENANT_DO">, tenantId: string
         else if(value===null) bytes=0;
         else throw new ApiError(400,"object_length_required","Metered object writes require a known byte length");
         const token=await tenant().beginAbuseStorageWrite(key,bytes);
+        if(!token) return target.put(key,value,options);
         // Keep the durable reservation if R2 fails: the request may have committed remotely.
         // A retry of the same key is free, and a rejected write never escapes the quota.
         try {
@@ -43,7 +51,10 @@ export function abuseMeteredBucket(env: Pick<Env, "TENANT_DO">, tenantId: string
       if(property === "delete") return async (keys:string|string[]) => {
         const pending:Array<{key:string;token:string}>=[];
         try {
-          for(const key of new Set(typeof keys==="string"?[keys]:keys)) pending.push({key,token:await tenant().beginAbuseStorageDelete(key)});
+          for(const key of new Set(typeof keys==="string"?[keys]:keys)) {
+            const token=await tenant().beginAbuseStorageDelete(key);
+            if(token) pending.push({key,token});
+          }
         } catch(error) {
           for(const {token} of pending) await tenant().cancelAbuseStorageWrite(token);
           throw error;
