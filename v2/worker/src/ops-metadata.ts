@@ -90,17 +90,15 @@ export async function recordSignupSourceOnce(
     return true;
   }
 
-  try {
-    const key = signupSourceKey(cleanId);
-    const existing = await env.MEDIA_BUCKET.head(key);
-    if (existing) return false;
-    await env.MEDIA_BUCKET.put(key, JSON.stringify(record), {
-      httpMetadata: { contentType: "application/json" },
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  // Throws on an R2 failure: the sign-up that calls this has not committed anything yet and fails as a whole,
+  // so the console's retry records attribution again instead of silently losing it.
+  const key = signupSourceKey(cleanId);
+  const existing = await env.MEDIA_BUCKET.head(key);
+  if (existing) return false;
+  await env.MEDIA_BUCKET.put(key, JSON.stringify(record), {
+    httpMetadata: { contentType: "application/json" },
+  });
+  return true;
 }
 
 export async function loadAllSignupSources(env: Env): Promise<Map<string, StoredSignupSource>> {

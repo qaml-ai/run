@@ -519,6 +519,8 @@ export class TenantDO extends DurableObject<Env> {
     name: string;
     tier?: string;
     initialCreditsUsd?: number;
+    /** BYOK infra (VM time) starter credit, granted in the same transaction that creates the tenant. */
+    initialInfraCreditUsd?: number;
     monthlyCapUsd?: number;
     concurrencyLimit?: number;
     rateLimitRpm?: number;
@@ -529,6 +531,10 @@ export class TenantDO extends DurableObject<Env> {
     this.ensureSql();
     const now = Date.now();
     const initialCredits = Number(input.initialCreditsUsd ?? 0);
+    const initialInfraCredit = roundUsd(Number(input.initialInfraCreditUsd ?? 0));
+    if (!Number.isFinite(initialInfraCredit) || initialInfraCredit < 0) {
+      throw new ApiError(400, "invalid_request", "`initialInfraCreditUsd` must be a non-negative number");
+    }
 
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
@@ -560,6 +566,16 @@ export class TenantDO extends DurableObject<Env> {
           now,
         );
       }
+      // MONEY: a self-serve tenant exists iff its starter infra credit exists; this used to be a separate RPC whose
+      // failure was swallowed, leaving accounts that signed in fine with no credit and nothing to retry.
+      if (initialInfraCredit > 0) {
+        this.applyInfraCreditGrantSync(initialInfraCredit, "initial_infra_grant", "Initial BYOK infra credit", now);
+      }
+      // A tenant created here is new: there is no legacy R2 record to import.
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO tenant_kv (k, v) VALUES ('infra_credit_imported', ?1)`,
+        String(now),
+      );
     });
 
     this.lastKeyTouchAt.set(input.keyId, now);

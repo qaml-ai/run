@@ -111,9 +111,50 @@ test("infra credit lives in TenantDO SQLite: atomic with the ledger, idempotent 
     assert.equal((await camel.billing.get()).balanceUsd, 0.75);
   });
 
+  await t.test("self-serve sign-up grants the starter infra credit atomically with the tenant, and attribution is never swallowed", async () => {
+    const signup = (body: Record<string, unknown>) => adminJson("/v2/admin/console/password-signup", body);
+    const oauth = (body: Record<string, unknown>) => adminJson("/v2/admin/console/oauth-login", body);
+
+    // Email sign-up: tenant and $5 infra credit are one transaction; no legacy import is ever attempted.
+    const created = await signup({ email: "starter@example.com", password: "correct-horse-battery", signupSource: { ref: "run-slack" } });
+    assert.equal(created.status, 201, await created.clone().text());
+    const { tenantId, apiKey } = (await created.json()) as { tenantId: string; apiKey: string };
+    assert.equal((await infra(tenantId))?.remainingUsd, 5);
+    assert.deepEqual(await refs(tenantId), [{ refId: "initial_infra_grant", kind: "grant", amountUsd: 5 }]);
+    assert.notEqual(await fixture<string | null>(`tenant/${tenantId}/import-marker`), null, "a new tenant has nothing to import");
+    const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey });
+    t.after(() => camel.close());
+    assert.equal(((await camel.billing.get()) as { infraCreditUsd?: number }).infraCreditUsd, 5);
+
+    // R2 down while attribution is recorded: the sign-up fails BEFORE the account is committed, so the console's
+    // retry creates the account (not 409 email_exists) with its credit.
+    await fixture("r2/failing?value=1", { method: "POST" });
+    const failed = await signup({ email: "retry@example.com", password: "correct-horse-battery", signupSource: { ref: "run-slack" } });
+    assert.ok(failed.status >= 500, `expected the sign-up to fail while R2 is down, got ${failed.status} ${await failed.clone().text()}`);
+    await fixture("r2/failing?value=0", { method: "POST" });
+    const retried = await signup({ email: "retry@example.com", password: "correct-horse-battery", signupSource: { ref: "run-slack" } });
+    assert.equal(retried.status, 201, `the retry must create the account: ${await retried.clone().text()}`);
+    const retriedTenant = ((await retried.json()) as { tenantId: string }).tenantId;
+    assert.equal((await infra(retriedTenant))?.remainingUsd, 5);
+
+    // OAuth sign-up grants once; a later sign-in of the same identity grants nothing more.
+    const first = await oauth({ provider: "google", externalId: "goog-1", email: "goog@example.com", name: "G", signupSource: { ref: "run-slack" } });
+    assert.equal(first.status, 200, await first.clone().text());
+    const g = (await first.json()) as { tenantId: string; created: boolean };
+    assert.equal(g.created, true);
+    assert.equal((await infra(g.tenantId))?.remainingUsd, 5);
+    const again = await oauth({ provider: "google", externalId: "goog-1", email: "goog@example.com", name: "G" });
+    assert.equal(again.status, 200);
+    assert.equal(((await again.json()) as { created: boolean }).created, false);
+    assert.equal((await infra(g.tenantId))?.remainingUsd, 5);
+    assert.equal((await refs(g.tenantId)).length, 1);
+  });
+
   await t.test("the legacy R2 record is imported once, its refs carry over, and a failing import throws instead of billing", async () => {
     const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: ADMIN_KEY, name: "infra-legacy", initialCreditsUsd: 1 });
     const tenant = owner.tenantId;
+    // A tenant initialized before this deploy: profile present, no infra tables, no import marker.
+    await fixture(`tenant/${tenant}/forget-infra`, { method: "POST" });
     await fixture("r2/put?key=" + encodeURIComponent(`ops/infra-credits/${tenant}.json`), {
       method: "POST",
       body: JSON.stringify({

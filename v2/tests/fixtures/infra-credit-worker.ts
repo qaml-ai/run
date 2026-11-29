@@ -50,6 +50,13 @@ export class TenantDO extends RuntimeTenantDO {
       .map((row) => ({ refId: row.ref_id, amountUsd: row.amount_usd }));
   }
 
+  /** Make this object look like a tenant initialized BEFORE infra credit moved into SQLite. */
+  forgetInfraState(): void {
+    this.ctx.storage.sql.exec("DELETE FROM tenant_kv WHERE k = 'infra_credit_imported'");
+    this.ctx.storage.sql.exec("DELETE FROM infra_credit");
+    this.ctx.storage.sql.exec("DELETE FROM infra_credit_refs");
+  }
+
   importMarker(): string | null {
     const row = this.ctx.storage.sql
       .exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k = 'infra_credit_imported'")
@@ -58,12 +65,27 @@ export class TenantDO extends RuntimeTenantDO {
   }
 }
 
+/** When set, the Worker-side (not the DO-side) R2 binding fails every call, so request handlers see R2 down. */
+let workerBucketFailing = false;
+
+function brokenBucket(): R2Bucket {
+  return new Proxy({} as R2Bucket, {
+    get: () => async () => {
+      throw new Error("Synthetic R2 failure (worker)");
+    },
+  });
+}
+
 export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const tenant = /^\/_fixture\/tenant\/([^/]+)\/([^/]+)$/.exec(url.pathname);
     try {
+      if (url.pathname === "/_fixture/r2/failing" && request.method === "POST") {
+        workerBucketFailing = url.searchParams.get("value") === "1";
+        return new Response(null, { status: 204 });
+      }
       if (url.pathname === "/_fixture/r2/put" && request.method === "POST") {
         const key = url.searchParams.get("key") ?? "";
         await env.MEDIA_BUCKET!.put(key, await request.text(), { httpMetadata: { contentType: "application/json" } });
@@ -83,12 +105,13 @@ export default {
           case "infra-refs": return Response.json(await stub.infraRefs());
           case "ledger": return Response.json(await stub.ledgerRefs());
           case "import-marker": return Response.json(await stub.importMarker());
+          case "forget-infra": await stub.forgetInfraState(); return new Response(null, { status: 204 });
         }
         return new Response(null, { status: 404 });
       }
     } catch (error) {
       return toApiErrorResponse(error);
     }
-    return app.fetch(request, env, ctx);
+    return app.fetch(request, workerBucketFailing ? { ...env, MEDIA_BUCKET: brokenBucket() } : env, ctx);
   },
 };

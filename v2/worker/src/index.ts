@@ -1897,6 +1897,7 @@ async function ensureTenantConsoleKey(
   displayName: string,
   existingSealedKey: string | null,
   initialCreditsUsd = 0,
+  initialInfraCreditUsd = 0,
 ): Promise<{ apiKey: string; sealedConsoleKey: string }> {
   if (existingSealedKey) {
     return {
@@ -1913,6 +1914,7 @@ async function ensureTenantConsoleKey(
       name: displayName,
       tier: "pro",
       initialCreditsUsd,
+      initialInfraCreditUsd,
       keyId: minted.id,
       keyPrefix: minted.prefix,
       keyHash: minted.keyHash,
@@ -1969,14 +1971,21 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const tenantId = existing?.tenantId ?? randomId("tnt", 8);
   const displayName = name || login || email || `${provider}-${externalId}`;
   // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
-  // Google signups start at $0 platform LLM credit and receive $5 BYOK infra-only credit below.
+  // Every new self-serve tenant receives $5 BYOK infra-only credit, granted atomically with the tenant itself.
   const initialCreditsUsd = !existing && provider === "github" ? GITHUB_STARTER_PLATFORM_CREDIT_USD : 0;
+  const initialInfraCreditUsd = !existing ? SELF_SERVE_INFRA_CREDIT_USD : 0;
+  if (!existing && signupSource) {
+    // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
+    // console's retry redoes the whole thing. Nothing here is swallowed.
+    await recordSignupSourceOnce(c.env, tenantId, signupSource);
+  }
   const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(
     c.env,
     tenantId,
     displayName,
     existing?.sealedConsoleKey ?? null,
     initialCreditsUsd,
+    initialInfraCreditUsd,
   );
   const saved = await accountsStub.saveConsoleAccount({
     accountId: existing?.id,
@@ -1987,16 +1996,6 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     name,
     sealedConsoleKey,
   });
-  if (saved.created) {
-    await getTenantStub(c.env, saved.tenantId).grantInfraCredit({
-      amountUsd: SELF_SERVE_INFRA_CREDIT_USD,
-      refId: "initial_infra_grant",
-      note: "Initial BYOK infra credit",
-    }).catch(() => {});
-    if (signupSource) {
-      await recordSignupSourceOnce(c.env, saved.tenantId, signupSource).catch(() => {});
-    }
-  }
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? displayName,
@@ -2053,8 +2052,21 @@ app.post("/v2/admin/console/password-signup", async (c) => {
 
   const { hash, salt } = await hashPassword(password);
   const tenantId = randomId("tnt", 8);
-  // Email signups start at $0 platform LLM credit (anti-abuse) and get $5 BYOK infra-only credit.
-  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(c.env, tenantId, name || email, null, 0);
+  if (signupSource) {
+    // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
+    // console's retry redoes the whole thing. Nothing here is swallowed.
+    await recordSignupSourceOnce(c.env, tenantId, signupSource);
+  }
+  // Email signups start at $0 platform LLM credit (anti-abuse) and get $5 BYOK infra-only credit, granted
+  // atomically with the tenant itself.
+  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(
+    c.env,
+    tenantId,
+    name || email,
+    null,
+    0,
+    SELF_SERVE_INFRA_CREDIT_USD,
+  );
   const saved = await accountsStub.saveConsoleAccount({
     tenantId,
     identityKeys: [`email:${email}`],
@@ -2066,14 +2078,6 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     sealedConsoleKey,
     requireNewEmail: true,
   });
-  await getTenantStub(c.env, saved.tenantId).grantInfraCredit({
-    amountUsd: SELF_SERVE_INFRA_CREDIT_USD,
-    refId: "initial_infra_grant",
-    note: "Initial BYOK infra credit",
-  }).catch(() => {});
-  if (signupSource) {
-    await recordSignupSourceOnce(c.env, saved.tenantId, signupSource).catch(() => {});
-  }
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? email,
