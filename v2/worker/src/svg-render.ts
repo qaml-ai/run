@@ -93,9 +93,49 @@ export async function readSvgRequest(request: Request) {
   }
 }
 
+export interface SvgRenderDeadlineOptions {
+  /** Absolute epoch ms deadline shared end-to-end across file resolution and rendering. */
+  deadlineAt?: number;
+  /** Total deadline budget in ms (used in 504 error messages; defaults to LIMITS.renderTimeoutMs). */
+  timeoutMs?: number;
+}
+
+function renderTimeoutError(timeoutMs: number): ApiError {
+  return new ApiError(504, "svg_render_timeout", `SVG rendering did not finish within ${timeoutMs} ms`);
+}
+
+function remainingBudgetMs(options: SvgRenderDeadlineOptions | undefined): number | undefined {
+  if (options?.deadlineAt === undefined) return undefined;
+  const totalMs = options.timeoutMs ?? LIMITS.renderTimeoutMs;
+  const remaining = options.deadlineAt - Date.now();
+  if (remaining <= 0) throw renderTimeoutError(totalMs);
+  return remaining;
+}
+
+async function awaitWithRenderDeadline<T>(
+  promise: Promise<T>,
+  options: SvgRenderDeadlineOptions | undefined,
+): Promise<T> {
+  const remaining = remainingBudgetMs(options);
+  if (remaining === undefined) return promise;
+  const totalMs = options?.timeoutMs ?? LIMITS.renderTimeoutMs;
+  // Prevent unhandled rejections if the underlying operation fails after the deadline rejects.
+  promise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(renderTimeoutError(totalMs)), remaining);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function normalizeSvgRasterInput(
   env: Pick<Env, "IMAGES">,
   bytes: Buffer,
+  options?: SvgRenderDeadlineOptions,
 ): Promise<{ bytes: Buffer; contentType: "image/png" | "image/jpeg"; width: number; height: number }> {
   if (bytes.length === 0) {
     throw new ApiError(400, "invalid_image", "Image body is empty");
@@ -129,12 +169,15 @@ export async function normalizeSvgRasterInput(
   let converted: Buffer;
   try {
     const source = new Blob([new Uint8Array(bytes)]).stream();
-    const output = await env.IMAGES.input(source).output({ format: "image/png", anim: false });
+    const output = await awaitWithRenderDeadline(
+      env.IMAGES.input(source).output({ format: "image/png", anim: false }),
+      options,
+    );
     const response = output.response();
     if (!response.ok) {
       throw new ApiError(422, "invalid_image", "Could not convert WebP or GIF image to PNG");
     }
-    converted = Buffer.from(await response.arrayBuffer());
+    converted = Buffer.from(await awaitWithRenderDeadline(response.arrayBuffer(), options));
   } catch (err) {
     if (err instanceof ApiError) throw err;
     throw new ApiError(422, "invalid_image", "Could not convert WebP or GIF image to PNG");
@@ -258,7 +301,12 @@ export async function handleMediaDeleteRequest(
   return jsonResponse({ ok: true, id, deleted: true });
 }
 
-export async function resolveRenderFiles(env: Env, tenantId: string, files: unknown) {
+export async function resolveRenderFiles(
+  env: Env,
+  tenantId: string,
+  files: unknown,
+  options?: SvgRenderDeadlineOptions,
+) {
   if (files === undefined) return undefined;
   if (!files || typeof files !== "object" || Array.isArray(files)) {
     throw new ApiError(400, "invalid_svg_files", "files must map SVG image names to media IDs or inline base64 data");
@@ -268,19 +316,22 @@ export async function resolveRenderFiles(env: Env, tenantId: string, files: unkn
   const resolved: Record<string, { data: string }> = Object.create(null);
   let total = 0;
   for (const [name, value] of entries) {
+    remainingBudgetMs(options);
     let data: string;
     if (typeof value === "string" && MEDIA_ID_RE.test(value)) {
-      const image = await env.MEDIA_BUCKET?.get(`images/${value}`);
+      const image = env.MEDIA_BUCKET
+        ? await awaitWithRenderDeadline(env.MEDIA_BUCKET.get(`images/${value}`), options)
+        : null;
       if (!image || image.customMetadata?.tenantId !== tenantId) {
         throw new ApiError(404, "media_not_found", "An SVG input image is unavailable");
       }
       if (image.size > LIMITS.imageBytes) {
         throw new ApiError(413, "render_too_large", "SVG input exceeds the image byte budget");
       }
-      let rawBytes = Buffer.from(await image.arrayBuffer());
+      let rawBytes = Buffer.from(await awaitWithRenderDeadline(image.arrayBuffer(), options));
       const header = imageHeader(rawBytes);
       if (header && (header.mimeType === "image/webp" || header.mimeType === "image/gif")) {
-        rawBytes = (await normalizeSvgRasterInput(env, rawBytes)).bytes;
+        rawBytes = (await normalizeSvgRasterInput(env, rawBytes, options)).bytes;
       }
       data = rawBytes.toString("base64");
     } else if (value && typeof value === "object" && typeof value.data === "string") {
@@ -294,7 +345,7 @@ export async function resolveRenderFiles(env: Env, tenantId: string, files: unkn
         if (rawBytes.toString("base64") !== data) {
           throw new ApiError(400, "invalid_image", "SVG file base64 data is malformed");
         }
-        data = (await normalizeSvgRasterInput(env, rawBytes)).bytes.toString("base64");
+        data = (await normalizeSvgRasterInput(env, rawBytes, options)).bytes.toString("base64");
       }
     } else {
       throw new ApiError(400, "invalid_svg_files", "Each SVG input needs a media ID or inline base64 data");
@@ -307,43 +358,110 @@ export async function resolveRenderFiles(env: Env, tenantId: string, files: unkn
 }
 
 /**
- * Calls the renderer with a deadline so a stalled font source or a wedged renderer cannot hold the API caller for
- * the whole platform timeout; the renderer itself caps font waits (see svg-renderer/on-demand-fonts.ts).
+ * Calls the renderer with an end-to-end deadline and an AbortSignal so an expired render cancels the renderer
+ * fetch instead of letting it keep running after the API returns 504; the renderer itself caps font waits
+ * (see svg-renderer/on-demand-fonts.ts).
  */
-async function fetchRendererWithDeadline(renderer: Fetcher, body: string, timeoutMs = LIMITS.renderTimeoutMs): Promise<Response> {
+async function fetchRendererWithDeadline(
+  renderer: Fetcher,
+  body: string,
+  options?: SvgRenderDeadlineOptions,
+): Promise<{ response: Response; cancelTimer: () => void; controller: AbortController; totalMs: number }> {
+  const totalMs = options?.timeoutMs ?? LIMITS.renderTimeoutMs;
+  const deadlineAt = options?.deadlineAt ?? (Date.now() + totalMs);
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) throw renderTimeoutError(totalMs);
+
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectDeadline!: (error: ApiError) => void;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new ApiError(504, "svg_render_timeout", `SVG rendering did not finish within ${timeoutMs} ms`)), timeoutMs);
+    rejectDeadline = reject;
   });
+  timer = setTimeout(() => {
+    controller.abort(new DOMException(`SVG rendering did not finish within ${totalMs} ms`, "TimeoutError"));
+    rejectDeadline(renderTimeoutError(totalMs));
+  }, remaining);
+
+  const cancelTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
   try {
-    return await Promise.race([
-      renderer.fetch("https://svg-renderer/render", {
-        method: "POST", headers: { "content-type": "application/json" }, body,
-      }),
-      deadline,
-    ]);
-  } finally {
-    clearTimeout(timer);
+    const fetchPromise = renderer.fetch("https://svg-renderer/render", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+      signal: controller.signal,
+    }).catch((err: unknown) => {
+      if (controller.signal.aborted) throw renderTimeoutError(totalMs);
+      throw err;
+    });
+    fetchPromise.catch(() => {});
+    const response = await Promise.race([fetchPromise, deadline]);
+    return { response, cancelTimer, controller, totalMs };
+  } catch (err) {
+    cancelTimer();
+    throw err;
   }
 }
 
-export async function renderSvg(env: Env, svg: unknown, files?: Record<string, { data: string }>) {
+export async function renderSvg(
+  env: Env,
+  svg: unknown,
+  files?: Record<string, { data: string }>,
+  options?: SvgRenderDeadlineOptions,
+) {
   if (typeof svg !== "string" || !svg.trim() || Buffer.byteLength(svg) > LIMITS.svgBytes) {
     throw new ApiError(400, "invalid_svg", "Supply a non-empty SVG up to 1 MiB");
   }
   if (!env.SVG_RENDERER) throw new ApiError(503, "svg_renderer_unavailable", "SVG renderer is unavailable");
-  const response = await fetchRendererWithDeadline(env.SVG_RENDERER, JSON.stringify({ svg, files }));
-  if (response.status === 400 || response.status === 413) {
-    const body = await response.json() as { error?: string };
-    throw new ApiError(response.status, "invalid_svg", body.error ?? "Invalid SVG");
-  }
-  if (!response.ok) throw new ApiError(502, "svg_render_failed", "SVG rendering failed");
-  return {
-    contentType: "image/png" as const,
-    width: Number(response.headers.get("x-image-width")),
-    height: Number(response.headers.get("x-image-height")),
-    data: Buffer.from(await response.arrayBuffer()).toString("base64"),
+  const totalMs = options?.timeoutMs ?? LIMITS.renderTimeoutMs;
+  const effectiveOptions: SvgRenderDeadlineOptions = {
+    timeoutMs: totalMs,
+    deadlineAt: options?.deadlineAt ?? (Date.now() + totalMs),
   };
+  const { response, cancelTimer, controller } = await fetchRendererWithDeadline(
+    env.SVG_RENDERER,
+    JSON.stringify({ svg, files }),
+    effectiveOptions,
+  );
+  try {
+    if (response.status === 400 || response.status === 413) {
+      const body = await awaitWithRenderDeadline(
+        response.json().catch(() => ({})) as Promise<{ error?: string }>,
+        effectiveOptions,
+      );
+      if (response.status === 413) {
+        throw new ApiError(413, "render_too_large", body.error ?? "SVG render request exceeds the byte budget");
+      }
+      throw new ApiError(400, "invalid_svg", body.error ?? "Invalid SVG");
+    }
+    if (!response.ok) throw new ApiError(502, "svg_render_failed", "SVG rendering failed");
+    const pngBytes = await awaitWithRenderDeadline(
+      response.arrayBuffer().catch((err: unknown) => {
+        if (controller.signal.aborted) throw renderTimeoutError(totalMs);
+        throw err;
+      }),
+      effectiveOptions,
+    );
+    const fallbackHeader = response.headers.get("x-fallback-scripts");
+    const fallbackScripts = fallbackHeader
+      ? fallbackHeader.split(",").map(script => script.trim()).filter(Boolean)
+      : [];
+    return {
+      contentType: "image/png" as const,
+      width: Number(response.headers.get("x-image-width")),
+      height: Number(response.headers.get("x-image-height")),
+      data: Buffer.from(pngBytes).toString("base64"),
+      ...(fallbackScripts.length > 0 ? { fallbackScripts } : {}),
+    };
+  } finally {
+    cancelTimer();
+  }
 }
 
 export interface SvgRenderOutcome {
@@ -352,12 +470,16 @@ export interface SvgRenderOutcome {
   code?: string;
 }
 
+function sanitizeUsageErrorCode(code: string | undefined): string {
+  return (code ?? "unknown").replace(/[^a-z0-9_-]/gi, "_").slice(0, 64) || "unknown";
+}
+
 /**
- * Records one render in the tenant's usage as a zero-cost `image:resvg` row (count and elapsed ms); a failed render
- * lands on `image:resvg:failed` with the error code in the note, so volume and abuse are visible either way. This is
- * $0 `skipLedger` metering only (no ledger row), so it never goes through the settlement outbox and a metering miss
- * never fails a render: callers hand it to `waitUntil` so the response never waits on it, and a TenantDO failure is
- * logged as `usage_metering_failed`, not thrown.
+ * Records one render in the tenant's usage as a zero-cost `image:resvg` row (count `1` and elapsed `vmMs`); a failed
+ * render lands on `image:resvg:failed:<code>` and logs a structured `svg_render_failed` line so volume, latency, and
+ * error codes are visible in `GET /v2/usage` and logs. This is $0 `skipLedger` metering only (no ledger row), so it
+ * never goes through the settlement outbox and a metering miss never fails a render: callers hand it to `waitUntil`
+ * so the response never waits on it, and a TenantDO failure is logged as `usage_metering_failed`, not thrown.
  */
 export async function recordSvgRenderUsage(
   tenantStub: { settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown> },
@@ -366,17 +488,29 @@ export async function recordSvgRenderUsage(
   outcome: SvgRenderOutcome = { ok: true },
 ): Promise<void> {
   const refId = `svg:${randomId("rnd", 8)}`;
-  const model = outcome.ok ? "image:resvg" : "image:resvg:failed";
+  const vmMs = Math.max(0, Math.round(durationMs));
+  const errorCode = outcome.ok ? undefined : sanitizeUsageErrorCode(outcome.code);
+  const model = outcome.ok ? "image:resvg" : `image:resvg:failed:${errorCode}`;
+  if (!outcome.ok) {
+    console.warn(JSON.stringify({
+      event: "svg_render_failed",
+      source: note,
+      refId,
+      model,
+      code: errorCode,
+      durationMs: vmMs,
+    }));
+  }
   try {
     await tenantStub.settleUsage({
-      responseCount: 0,
+      responseCount: 1,
       refId,
       model,
       inputTokens: 0,
       outputTokens: 0,
-      vmMs: Math.max(0, Math.round(durationMs)),
+      vmMs,
       costUsd: 0,
-      note: outcome.ok ? note : `${note} failed: ${outcome.code ?? "unknown"}`,
+      note: outcome.ok ? note : `${note} failed: ${errorCode}`,
       skipLedger: true,
     });
   } catch (error) {

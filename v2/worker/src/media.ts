@@ -578,12 +578,18 @@ export async function handleImageGenerateRequest(
         upstream,
         `Upstream image generation failed (${upstream.status})`,
       );
-      throw new ApiError(upstream.status, "image_generation_failed", errMsg);
+      throw new ApiError(upstream.status >= 500 ? 502 : upstream.status, "image_generation_failed", errMsg);
     }
 
-    const json = (await upstream.json()) as {
-      data?: Array<{ b64_json?: string; url?: string }>;
-    };
+    let json: { data?: Array<{ b64_json?: string; url?: string }> };
+    try {
+      json = (await upstream.json()) as {
+        data?: Array<{ b64_json?: string; url?: string }>;
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to read upstream image response";
+      throw new ApiError(502, "image_generation_failed", msg);
+    }
     const first = json.data?.[0];
     if (typeof first?.b64_json === "string" && first.b64_json.trim()) {
       imageBytes = decodeBase64(first.b64_json, "upstream image b64_json");
@@ -604,7 +610,8 @@ export async function handleImageGenerateRequest(
         if (err instanceof ResponseTooLargeError) {
           throw new ApiError(502, "image_generation_failed", `Generated image exceeds ${err.maxBytes} bytes`);
         }
-        throw err;
+        const msg = err instanceof Error ? err.message : "Failed to download generated image";
+        throw new ApiError(502, "image_generation_failed", msg);
       }
     } else {
       throw new ApiError(502, "image_generation_failed", "Upstream image response contained neither b64_json nor url");

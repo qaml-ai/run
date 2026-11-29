@@ -1157,6 +1157,7 @@ export class TenantDO extends DurableObject<Env> {
       responses: number;
       input: number;
       output: number;
+      vmMs: number;
     }>
   > {
     this.requireProfile();
@@ -1169,18 +1170,20 @@ export class TenantDO extends DurableObject<Env> {
         runs_count: number;
         input_tokens: number;
         output_tokens: number;
+        vm_ms: number;
         cost_usd: number;
-      }>(`SELECT day, model, runs_count, input_tokens, output_tokens, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
+      }>(`SELECT day, model, runs_count, input_tokens, output_tokens, vm_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
       .toArray();
     return rows.map((u) => ({
       day: u.day,
       model: u.model,
-      kind: "turn",
+      kind: u.model.startsWith("image:") ? "image" : "turn",
       cost: Number(u.cost_usd),
       platformCost: Number(u.cost_usd),
       responses: Number(u.runs_count),
       input: Number(u.input_tokens),
       output: Number(u.output_tokens),
+      vmMs: Number(u.vm_ms),
     }));
   }
 

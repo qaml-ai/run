@@ -363,7 +363,7 @@ export interface TranscriptionResult { text: string; language?: string; costUsd?
 export interface SpeechInput { input: string; voice?: string; model?: string; format?: string; }
 export interface SpeechResult { audio?: Uint8Array; audioBase64?: string; contentType: string; id?: string; url?: string; costUsd?: number; }
 export interface RenderImageOptions { files?: Record<string, string | { data: string }>; }
-export interface RenderedImage { contentType: "image/png"; width: number; height: number; data: string; }
+export interface RenderedImage { contentType: "image/png"; width: number; height: number; data: string; fallbackScripts?: string[]; }
 export interface GenerateImageInput { prompt: string; model?: string; size?: string; quality?: string; format?: string; }
 export interface ImageRecord { id: string; url?: string; contentType?: string; base64?: string; data?: Uint8Array; prompt?: string; costUsd?: number; }
 

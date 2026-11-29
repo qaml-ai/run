@@ -104,7 +104,7 @@ A `<textbox>` expands to plain `<text>` / `<tspan>` before rendering:
 - **Inherited styles**: `<textbox>` inherits `font-family`, `font-weight`, `font-style`, `font-size`, `letter-spacing`, and `fill` from ancestor `<svg>`/`<g>` attributes, inline `style="..."`, and simple `<style>` CSS rules (including `font:` shorthand, `#id` > `.class` > `tag` specificity, and `<style>` blocks placed after the box). Resolved layout properties (`font-size`, `font-family`, `font-weight`, `font-style`, `letter-spacing`, `text-anchor:start`, `dominant-baseline`, `alignment-baseline`, `baseline-shift`, `word-spacing:0`, `writing-mode:horizontal-tb`) are emitted and locked in inline `style="..."` on the generated `<text>` and on every `<tspan>`, so parent `text-anchor` or stylesheet rules like `text { font-size: 40px }`, `tspan { baseline-shift: 12px }` or `* { letter-spacing: 8px }` cannot break the measured layout.
 - **Precedence**: an attribute written on the `<textbox>` itself beats a CSS class or stylesheet rule, which is the reverse of what browsers do with presentation attributes. `font-size="32"` on the box wins over `.value { font-size: 40px }` and over the box's own `style="font-size:…"`; for `font-family`, `font-weight`, `font-style`, `letter-spacing` and `fill`, the box's inline `style` wins, then its attribute, then CSS and inherited values. Put sizes you want to control from a stylesheet on the class only.
 - **Visual pass-through attributes**: `id`, `class`, `stroke`, `stroke-width`, `stroke-linejoin`, `stroke-linecap`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `opacity`, `fill-opacity`, `stroke-opacity`, `transform`, `filter`, `text-decoration`, `paint-order`, `clip-path`, `mask`, `visibility`, plus non-layout declarations from `style="..."` are forwarded to the generated `<text>`. `word-spacing`, `writing-mode` and `baseline-shift` are not passed through (they would change the measured layout); text is always horizontal.
-- **Line breaks**: lines break at spaces and after `-`, `/` and `,`; a literal `\n` forces a break. Text without spaces also breaks between any two CJK characters (Han, kana, Hangul, with the usual rules against starting a line with closing punctuation) and at Thai word boundaries, so a Chinese, Japanese or Thai sentence wraps instead of shrinking onto one line.
+- **Line breaks**: lines break at spaces and after `-`, `/` and `,`; a literal `\n` forces a break. Text without spaces also breaks between any two CJK characters (Han, kana, Hangul, with the usual rules against starting a line with closing punctuation) and at Thai word boundaries, so a Chinese, Japanese or Thai sentence wraps instead of shrinking onto one line. Because CJK text breaks between any two characters, a CJK name can wrap mid-name inside a `<textbox>` tall enough for multiple lines; size single-line name boxes to one line's height (or widen the box) when you want CJK names to shrink rather than wrap.
 
 ### Bundled fonts and script coverage
 
@@ -117,9 +117,10 @@ A `<textbox>` expands to plain `<text>` / `<tspan>` before rendering:
 Aliases work in `font-family` attributes, CSS `font-family:` lists, CSS `font:` shorthand, and `<style>` blocks. Fallback fonts loaded automatically across all styles: `Noto Sans Math`, `Noto Sans Symbols`, `Noto Sans Symbols 2` (covers `★ ☆ ♡ ♛ ✓ ✗ ✿ ❀` and enclosed alphanumerics), and monochrome `Noto Emoji`.
 
 - **Covered scripts**: Latin (extended/diacritics), Greek, Cyrillic, Arabic, Hebrew, Thai, Hiragana/Katakana, Georgian, Discord decorated name glyphs (`꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄`), Mathematical Alphanumerics (`𝑱𝒐𝒌𝒆𝒓`), Enclosed Alphanumerics (`Ⓡⓘⓣⓐ`), Symbols/dingbats, monochrome Emoji, and on-demand CJK Unified Ideographs & Hangul (`Noto Sans SC` / `Noto Sans KR`, fetched and cached only when present in the SVG).
-- **Unsupported scripts**: characters not covered by any bundled or loaded script font are normalized via Unicode NFKC (so e.g. `Ｗｉｄｅ` renders as `Wide`) or substituted with `?` so trailing symbols and emoji on the same line continue to render cleanly.
-- **Devanagari** is substituted with `?` on purpose: the text shaper in the current resvg-wasm build (rustybuzz 0.7.0) misplaces Devanagari vowel signs with every Devanagari font, so names such as `किरण` would draw with overlapping letters. It returns once a resvg-wasm release ships a newer shaper.
-- **Mixed scripts on one line**: a `<textbox>` line that mixes Arabic, Hebrew, Thai, CJK, decorated or math characters with other text is drawn as one positioned chunk per font run, so no empty boxes appear. Plain `<text>` is not split; use `<textbox>` for names that may mix scripts.
+- **Unsupported scripts**: characters not covered by any bundled or loaded script font are normalized via Unicode NFKC (so e.g. `Ｗｉｄｅ` renders as `Wide`) or substituted with one `?` per grapheme cluster so trailing symbols and emoji on the same line continue to render cleanly.
+- **Devanagari** is substituted with one `?` per grapheme cluster on purpose (e.g. `अर्जुन` renders as `???`): the text shaper in the current resvg-wasm build (rustybuzz 0.7.0) misplaces Devanagari vowel signs with every Devanagari font, so names such as `किरण` would draw with overlapping letters. It returns once a resvg-wasm release ships a newer shaper.
+- **Mixed scripts and bidi on one line**: a `<textbox>` line that mixes Arabic, Hebrew, Thai, CJK, decorated, math or emoji characters with other text is split by font bucket and UAX #9 bidi level and drawn in visual order as positioned chunks, so RTL word order is preserved and no empty boxes appear. Plain `<text>` is not split; use `<textbox>` for names that may mix scripts or RTL text.
+- **On-demand CJK fallback signaling (`fallbackScripts`)**: if an on-demand CJK font (`"cjk-sc"` or `"cjk-kr"`) does not finish loading within the 4 s wait cap (or is in its 60 s failure cooldown), those characters draw as `?` and the render response includes `"fallbackScripts": ["cjk-sc"]` (omitted when empty) plus an `X-Fallback-Scripts` header so callers can retry later once the background load finishes. Permanently unsupported scripts such as Devanagari are not listed in `fallbackScripts`.
 
 ### Limits and usage
 
@@ -132,9 +133,9 @@ Aliases work in `font-family` attributes, CSS `font-family:` lists, CSS `font:` 
 | Input raster formats | PNG, JPEG, WebP, and GIF (WebP and GIF first frame auto-converted to PNG) |
 | `<textbox>` measurement budget | `4,000` measurements per render |
 | Request body | `16 MiB` max |
-| Render deadline | `15 s` from the API to the renderer (`504 svg_render_timeout`); on-demand CJK fonts are waited for at most 4 s, after which their text draws as `?` while the font keeps loading for the next render |
+| Render deadline | `15 s` end-to-end across file resolution (R2 reads and WebP/GIF conversion) and rendering (`504 svg_render_timeout`, cancelling the renderer fetch); on-demand CJK fonts are waited for at most 4 s, after which their text draws as `?` and `fallbackScripts` reports the missed script(s) while the font keeps loading for the next render |
 
-Each render adds a zero-cost row to the tenant's daily usage (`GET /v2/usage`): model `image:resvg` with the elapsed `vmMs`, or `image:resvg:failed` with the error code in the note. Renders never appear in the `/v2/billing` money ledger.
+Each render increments a zero-cost daily usage row (`GET /v2/usage`, `kind: "image"`) with `responses` (render count) and `vmMs` (total elapsed ms): model `image:resvg` on success, or `image:resvg:failed:<code>` (for example `image:resvg:failed:invalid_svg` or `image:resvg:failed:svg_render_timeout`) on failure. Renders never appear in the `/v2/billing` money ledger.
 
 ### Error codes
 
@@ -147,7 +148,7 @@ Each render adds a zero-cost row to the tenant's daily usage (`GET /v2/usage`): 
 | `413` | `render_too_large` | Request body over 16 MiB, an input over 10 MiB, or inputs over 14 MiB of base64 in total |
 | `502` | `svg_render_failed` | The renderer answered with an unexpected error |
 | `503` | `svg_renderer_unavailable` / `image_conversion_unavailable` | The renderer or the Images binding is not configured |
-| `504` | `svg_render_timeout` | The renderer did not answer within 15 s |
+| `504` | `svg_render_timeout` | File resolution and rendering did not finish within 15 s |
 
 ### Agent builtins (`render_image` & `view_image`)
 

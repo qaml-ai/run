@@ -52,7 +52,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     | { status: number; body: unknown }
     | undefined;
   let nextImageResponse:
-    | { status: number; body: unknown }
+    | { status: number; body?: unknown; rawBody?: string; destroyMidBody?: boolean }
     | undefined;
 
   const upstream = createServer(async (req, res) => {
@@ -120,7 +120,13 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       };
       nextImageResponse = undefined;
       res.writeHead(planned.status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(planned.body));
+      if (planned.destroyMidBody) {
+        res.flushHeaders();
+        res.write('{"data":[{"b64_json":"');
+        setTimeout(() => res.destroy(), 15);
+        return;
+      }
+      res.end(planned.rawBody ?? JSON.stringify(planned.body));
       return;
     }
 
@@ -818,5 +824,60 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       headers: { authorization: `Bearer ${withKey.apiKey}` },
     });
     assert.equal(getAfterDel.status, 404);
+  });
+
+  await t.test("POST /v2/images returns 502 (not 500) when reading upstream.json() aborts or truncates", async () => {
+    for (const plan of [
+      { status: 200, destroyMidBody: true },
+      { status: 200, rawBody: "not valid json" },
+    ]) {
+      nextImageResponse = plan;
+      const res = await worker.fetch(`${origin}/v2/images`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${withKey.apiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ prompt: "aborted upstream json" }),
+      });
+      assert.equal(res.status, 502, await res.clone().text());
+      const body = (await res.json()) as { error: { code: string } };
+      assert.equal(body.error.code, "image_generation_failed");
+    }
+  });
+
+  await t.test("GET /v2/usage counts image:resvg failures with responses=1, vmMs, kind=image, and error code in model key", async () => {
+    // SVG_RENDERER is not bound in this harness, so POST /v2/images/render returns 503 svg_renderer_unavailable
+    // and records a failed usage row in TenantDO via waitUntil.
+    const renderRes = await worker.fetch(`${origin}/v2/images/render`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${noKey.apiKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ svg: '<svg width="10" height="10"/>' }),
+    });
+    assert.equal(renderRes.status, 503);
+
+    // Poll briefly for waitUntil to finish recording in TenantDO.
+    let row: { model: string; kind: string; responses: number; vmMs: number; cost: number } | undefined;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const usageRes = await worker.fetch(`${origin}/v2/usage?days=7`, {
+        headers: { authorization: `Bearer ${noKey.apiKey}` },
+      });
+      assert.equal(usageRes.status, 200);
+      const usage = (await usageRes.json()) as {
+        days: Array<{ model: string; kind: string; responses: number; vmMs: number; cost: number }>;
+      };
+      row = usage.days.find(d => d.model === "image:resvg:failed:svg_renderer_unavailable");
+      if (row) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(row, "expected image:resvg:failed:svg_renderer_unavailable row in GET /v2/usage");
+    assert.equal(row.kind, "image");
+    assert.equal(row.responses, 1);
+    assert.equal(row.cost, 0);
+    assert.equal(typeof row.vmMs, "number");
+    assert.ok(row.vmMs >= 0);
   });
 });

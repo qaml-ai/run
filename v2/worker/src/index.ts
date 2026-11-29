@@ -1,3 +1,4 @@
+import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -1845,11 +1846,15 @@ app.post("/v2/images/render", async (c) => {
     throw new ApiError(400, "invalid_svg", "Supply an SVG and select PNG output");
   }
   const startedAt = Date.now();
+  const deadline = {
+    deadlineAt: startedAt + SVG_RENDER_LIMITS.renderTimeoutMs,
+    timeoutMs: SVG_RENDER_LIMITS.renderTimeoutMs,
+  };
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   let rendered: Awaited<ReturnType<typeof renderSvg>>;
   try {
-    const files = await resolveRenderFiles(c.env, auth.tenantId, body.files);
-    rendered = await renderSvg(c.env, body.svg, files);
+    const files = await resolveRenderFiles(c.env, auth.tenantId, body.files, deadline);
+    rendered = await renderSvg(c.env, body.svg, files, deadline);
   } catch (error) {
     c.executionCtx.waitUntil(recordSvgRenderUsage(tenantStub, Date.now() - startedAt, "POST /v2/images/render", {
       ok: false,
@@ -1859,6 +1864,9 @@ app.post("/v2/images/render", async (c) => {
   }
   // Usage is recorded off the response path: the caller gets the PNG without waiting on the TenantDO call.
   c.executionCtx.waitUntil(recordSvgRenderUsage(tenantStub, Date.now() - startedAt, "POST /v2/images/render"));
+  if (rendered.fallbackScripts && rendered.fallbackScripts.length > 0) {
+    c.header("X-Fallback-Scripts", rendered.fallbackScripts.join(","));
+  }
   return c.json(rendered);
 });
 

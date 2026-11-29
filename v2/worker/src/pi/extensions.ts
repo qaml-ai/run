@@ -620,29 +620,11 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       if (entries.length > SVG_RENDER_LIMITS.imageCount) {
         throw new Error("Too many SVG input images");
       }
-      const files: Record<string, { data: string }> = Object.create(null);
-      let remaining = SVG_RENDER_LIMITS.imageBase64Bytes;
-      for (const [name, filePath] of entries) {
-        const limit = Math.min(Math.floor(remaining / 4) * 3, SVG_RENDER_LIMITS.imageBytes);
-        const file = await cfs.read(lineage, { at: branch, path: filePath, limit: limit + 1 });
-        if (!file.base64 || file.size > limit) {
-          throw new Error("SVG file exceeds the image byte budget or is empty");
-        }
-        let data = file.base64;
-        const rawBytes = Buffer.from(data, "base64");
-        const header = imageHeader(rawBytes);
-        if (header && (header.mimeType === "image/webp" || header.mimeType === "image/gif")) {
-          const converted = await normalizeSvgRasterInput(options.env, rawBytes);
-          data = converted.bytes.toString("base64");
-          if (data.length > remaining) {
-            throw new Error("SVG file exceeds the image byte budget after PNG conversion");
-          }
-        }
-        remaining -= data.length;
-        files[name] = { data };
-      }
-
       const startedAt = Date.now();
+      const deadline = {
+        deadlineAt: startedAt + SVG_RENDER_LIMITS.renderTimeoutMs,
+        timeoutMs: SVG_RENDER_LIMITS.renderTimeoutMs,
+      };
       const recordUsage = (outcome?: { ok: false; code: string }) => {
         try {
           void recordSvgRenderUsage(getTenantStub(options.env, options.tenantId), Date.now() - startedAt, "tool:render_image", outcome);
@@ -650,9 +632,30 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
           // Optional in minimal unit harnesses without TENANT_DO
         }
       };
+      const files: Record<string, { data: string }> = Object.create(null);
+      let remaining = SVG_RENDER_LIMITS.imageBase64Bytes;
       let image: Awaited<ReturnType<typeof renderSvg>>;
       try {
-        image = await renderSvg(options.env, args.svg, files);
+        for (const [name, filePath] of entries) {
+          const limit = Math.min(Math.floor(remaining / 4) * 3, SVG_RENDER_LIMITS.imageBytes);
+          const file = await cfs.read(lineage, { at: branch, path: filePath, limit: limit + 1 });
+          if (!file.base64 || file.size > limit) {
+            throw new Error("SVG file exceeds the image byte budget or is empty");
+          }
+          let data = file.base64;
+          const rawBytes = Buffer.from(data, "base64");
+          const header = imageHeader(rawBytes);
+          if (header && (header.mimeType === "image/webp" || header.mimeType === "image/gif")) {
+            const converted = await normalizeSvgRasterInput(options.env, rawBytes, deadline);
+            data = converted.bytes.toString("base64");
+            if (data.length > remaining) {
+              throw new Error("SVG file exceeds the image byte budget after PNG conversion");
+            }
+          }
+          remaining -= data.length;
+          files[name] = { data };
+        }
+        image = await renderSvg(options.env, args.svg, files, deadline);
       } catch (error) {
         recordUsage({ ok: false, code: error instanceof ApiError ? error.code : "internal_error" });
         throw error;
@@ -669,9 +672,12 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       options.onFilesChanged?.(out.changed);
       await options.onRepoCommit?.(repoId, out.commit);
 
+      const fallbackNote = image.fallbackScripts && image.fallbackScripts.length > 0
+        ? ` (fallbackScripts: ${image.fallbackScripts.join(", ")})`
+        : "";
       return {
         output: [
-          { type: "text", text: `Rendered ${image.width}×${image.height} PNG to ${path}` },
+          { type: "text", text: `Rendered ${image.width}×${image.height} PNG to ${path}${fallbackNote}` },
           { type: "image", mimeType: image.contentType, data: image.data },
         ],
       };
