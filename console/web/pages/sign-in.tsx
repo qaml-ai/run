@@ -102,13 +102,13 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           <div className="flex flex-col gap-3">
             <Turnstile siteKey={siteKey} action="signup" onToken={setTurnstileToken} resetKey={oauthAttempt} />
             {methods.data?.github && (
-              <PixelButton size="hero" href={consoleLoginUrl("github", next, source)} onClick={event => { void startOAuth(event, "github"); }} aria-disabled={oauthBusy} className="w-full">
+              <PixelButton size="hero" href={consoleLoginUrl("github", next, source)} onClick={(event: MouseEvent<HTMLAnchorElement>) => { void startOAuth(event, "github"); }} aria-disabled={oauthBusy} className="w-full">
                 <Github className="size-3.5" aria-hidden="true" />
                 Continue with GitHub
               </PixelButton>
             )}
             {methods.data?.google && (
-              <PixelButton size="hero" href={consoleLoginUrl("google", next, source)} onClick={event => { void startOAuth(event, "google"); }} aria-disabled={oauthBusy} className="w-full">
+              <PixelButton size="hero" href={consoleLoginUrl("google", next, source)} onClick={(event: MouseEvent<HTMLAnchorElement>) => { void startOAuth(event, "google"); }} aria-disabled={oauthBusy} className="w-full">
                 <GoogleMark className="size-3.5" />
                 Continue with Google
               </PixelButton>

@@ -13,7 +13,7 @@ let scriptLoad: Promise<TurnstileApi> | undefined;
 function loadTurnstile(): Promise<TurnstileApi> {
   if (window.turnstile) return Promise.resolve(window.turnstile);
   if (!scriptLoad) {
-    scriptLoad = new Promise((resolve, reject) => {
+    scriptLoad = new Promise<TurnstileApi>((resolve, reject) => {
       const script = document.createElement("script");
       script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
       script.async = true;
