@@ -762,6 +762,45 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return hash;
   }
 
+  /** One resumable operator inventory step; cursors advance only after TenantDO records the page. */
+  async inventoryAbuseStorage(cursor?:{phase:"discover"|"objects";after?:string}):Promise<{
+    done:boolean; cursor:{phase:"discover"|"objects";after?:string}; objects:Array<{key:string;bytes:number}>;
+  }> {
+    this.requireLineage();
+    this.sql.exec("CREATE TABLE IF NOT EXISTS abuse_inventory_commits(hash TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0)");
+    if(!cursor || cursor.phase==="discover") {
+      this.sql.exec("INSERT OR IGNORE INTO abuse_inventory_commits(hash) SELECT hash FROM commit_index");
+      this.sql.exec("INSERT OR IGNORE INTO abuse_inventory_commits(hash) SELECT commit_hash FROM refs");
+      const page=this.sql.exec<{hash:string}>("SELECT hash FROM abuse_inventory_commits WHERE done=0 ORDER BY hash LIMIT 32").toArray();
+      for(const {hash} of page) {
+        const commit=await this.getCommitFast(hash);
+        await this.getTreeFast(commit.tree);
+        this.ctx.storage.transactionSync(()=>{
+          for(const parent of commit.parents) this.sql.exec("INSERT OR IGNORE INTO abuse_inventory_commits(hash) VALUES(?)",parent);
+          this.sql.exec("UPDATE abuse_inventory_commits SET done=1 WHERE hash=?",hash);
+        });
+      }
+      const pending=this.sql.exec("SELECT 1 FROM abuse_inventory_commits WHERE done=0 LIMIT 1").toArray().length>0;
+      return {done:false,cursor:{phase:pending?"discover":"objects"},objects:[]};
+    }
+    const hashes=this.sql.exec<{hash:string}>(`SELECT hash FROM (
+      SELECT hash FROM abuse_inventory_commits UNION SELECT hash FROM indexed_blob_trees
+      UNION SELECT hash FROM blob_index UNION SELECT hash FROM r2_outbox
+    ) WHERE hash>? ORDER BY hash LIMIT 64`,cursor.after??"").toArray();
+    const objects:Array<{key:string;bytes:number}>=[];
+    for(const {hash} of hashes) {
+      const key=`objects/${hash.slice(0,2)}/${hash}`;
+      const head=await this.env.CAMELFS_BUCKET!.head(key);
+      if(head) objects.push({key,bytes:head.size});
+      else {
+        const pending=this.sql.exec<{bytes:number}>("SELECT LENGTH(data) bytes FROM r2_outbox WHERE hash=?",hash).toArray()[0];
+        if(pending) objects.push({key,bytes:pending.bytes});
+        else throw new ApiError(503,"storage_inventory_incomplete",`Owned object ${hash} is missing; retry the inventory after repairing storage`);
+      }
+    }
+    return {done:hashes.length<64,cursor:{phase:"objects",after:hashes.at(-1)?.hash??cursor.after},objects};
+  }
+
   private async admitObjects(objects: Array<{hash:string;data:Uint8Array}>, preserve=false):Promise<void> {
     const meta=this.requireLineage();
     const entries=objects.map(item=>({key:`objects/${item.hash.slice(0,2)}/${item.hash}`,bytes:item.data.byteLength}));

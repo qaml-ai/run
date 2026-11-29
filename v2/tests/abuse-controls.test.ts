@@ -11,7 +11,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
   const dir=mkdtempSync(join(tmpdir(),"abuse-controls-"));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const config=join(dir,"wrangler.json");
-  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
+  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
   const worker=await unstable_startWorker({config,dev:{persist:false,logLevel:"none"}});
   t.after(()=>worker.dispose());
   const call=async<T=AbuseStatus>(tenant:string,op:string,body:Record<string,unknown>={},status=200):Promise<T>=>{
@@ -61,6 +61,20 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     assert.equal((await call("writes","finish-write",concurrent)).usage.r2Bytes,600);
     await call("writes","storage-size",{key:"key",bytes:0});
     assert.equal((await call("writes","status")).usage.r2Bytes,0);
+  });
+
+  await t.test("incremental baseline inventory attributes legacy media and resumes idempotently",async()=>{
+    await call("inventory","init",{id:"inventory"});
+    await call("inventory","seed-media",{id:"inventory"});
+    const first=await call<{done:boolean;objects:number;status:AbuseStatus}>("inventory","inventory");
+    assert.equal(first.done,false);
+    assert.equal(first.objects,3);
+    assert.equal(first.status.usage.r2Bytes,950);
+    const completed=await call<{done:boolean;status:AbuseStatus}>("inventory","inventory");
+    assert.equal(completed.done,true);
+    const replay=await call<{done:boolean;status:AbuseStatus}>("inventory","inventory");
+    assert.equal(replay.status.usage.r2Bytes,950);
+    await call("inventory","storage",{objects:[{key:"over-after-inventory",bytes:51}]},429);
   });
 
   await t.test("operator, verified staff, paying, and older tenants are exempt",async()=>{

@@ -15,6 +15,14 @@ export class AbuseTestTenant extends TenantDO {
       return this.getAbuseStatus();
     }
     if(op==="status") return this.getAbuseStatus();
+    if(op==="seed-media") {
+      await this.env.MEDIA_BUCKET!.put(`${body.id}/old-object`,new Uint8Array(650));
+      await this.env.MEDIA_BUCKET!.put("speech/inventory-owned",new Uint8Array(200),{customMetadata:{tenantId:String(body.id)}});
+      await this.env.MEDIA_BUCKET!.put(`skills/${body.id}/old.json`,new Uint8Array(100));
+      await this.env.MEDIA_BUCKET!.put("speech/inventory-other",new Uint8Array(700),{customMetadata:{tenantId:"other-account"}});
+      return {};
+    }
+    if(op==="inventory") return this.inventoryAbuseStorage();
     if(op==="run") { await this.admitAbuseRun(String(body.id)); return this.getAbuseStatus(); }
     if(op==="storage") { await this.admitAbuseStorage(body.objects as Array<{key:string;bytes:number}>); return this.getAbuseStatus(); }
     if(op==="begin-write") return {token:await this.beginAbuseStorageWrite(String(body.key),Number(body.bytes))};

@@ -284,6 +284,7 @@ const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
   private abuseState?: TenantAbuseControls;
+  private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;status:AbuseStatus}>;
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
@@ -779,6 +780,47 @@ export class TenantDO extends DurableObject<Env> {
     const row=this.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];
     if(!row) return null;
     return {kind:row.kind==="self_serve"?"self_serve":"operator_made",email:row.email,verified:false,provider:row.sign_in==="github"?"github":row.sign_in==="google"?"google":row.sign_in==="email"?"password":null};
+  }
+
+  /** Advances a bounded inventory page. Safe to retry after an interrupted operator request. */
+  async inventoryAbuseStorage():Promise<{done:boolean;phase:string;objects:number;bytes:number;status:AbuseStatus}> {
+    if(this.abuseInventoryStep) return this.abuseInventoryStep;
+    const step=this.inventoryAbuseStorageStep();
+    this.abuseInventoryStep=step;
+    try { return await step; }
+    finally { if(this.abuseInventoryStep===step) this.abuseInventoryStep=undefined; }
+  }
+
+  private async inventoryAbuseStorageStep():Promise<{done:boolean;phase:string;objects:number;bytes:number;status:AbuseStatus}> {
+    const controls=await this.ensureAbuseIdentity();
+    const tenantId=this.requireProfile().id;
+    type Cursor={phase:"media"|"repos"|"complete";media?:string;repoAfter?:string;lineage?:{phase:"discover"|"objects";after?:string}};
+    const state=this.ctx.storage.kv.get<Cursor>("abuse-storage-inventory")??{phase:"media" as const};
+    let objects:Array<{key:string;bytes:number}>=[];
+    if(state.phase==="media") {
+      if(this.env.MEDIA_BUCKET) {
+        const page=await this.env.MEDIA_BUCKET.list({cursor:state.media,limit:1000,include:["customMetadata"]});
+        objects=page.objects.filter(o=>o.customMetadata?.tenantId===tenantId || o.key.startsWith(`${tenantId}/`) || o.key.startsWith(`skills/${tenantId}/`)).map(o=>({key:o.key,bytes:o.size}));
+        if(page.truncated) state.media=page.cursor;
+        else { state.phase="repos"; delete state.media; }
+      } else state.phase="repos";
+    } else if(state.phase==="repos") {
+      const repo=this.ctx.storage.sql.exec<{id:string;lineage:string}>("SELECT id,lineage FROM repos WHERE id>? ORDER BY id LIMIT 1",state.repoAfter??"").toArray()[0];
+      if(!repo) state.phase="complete";
+      else {
+        if(!this.env.CAMELFS_LINEAGE_DO) throw new ApiError(503,"storage_inventory_unavailable","Native camelFS binding is required for storage inventory");
+        const result=await this.env.CAMELFS_LINEAGE_DO.getByName(repo.lineage).inventoryAbuseStorage(state.lineage);
+        objects=result.objects;
+        if(result.done) { state.repoAfter=repo.id; delete state.lineage; }
+        else state.lineage=result.cursor;
+      }
+    }
+    // Data first, cursor second: a lost response repeats a safe, idempotent page.
+    this.ctx.storage.transactionSync(()=>{
+      controls.preserveStorage(objects);
+      this.ctx.storage.kv.put("abuse-storage-inventory",state);
+    });
+    return {done:state.phase==="complete",phase:state.phase,objects:objects.length,bytes:objects.reduce((sum,o)=>sum+o.bytes,0),status:controls.status()};
   }
 
   async configureAbuseIdentity(input: AbuseIdentity): Promise<void> {
