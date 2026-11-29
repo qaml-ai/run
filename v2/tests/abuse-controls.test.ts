@@ -130,6 +130,22 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     }
   });
 
+  await t.test("funding or disabled quotas stop monitoring a previously suspended tenant",async()=>{
+    for(const mode of ["purchase","disabled"] as const) {
+      const tenant=`exempt-suspended-${mode}`;
+      const vm=`vm-${tenant}`;
+      await call(tenant,"init",{id:tenant});
+      await call(tenant,"vm",{id:vm});
+      await call(tenant,"advance-vms",{ms:300_000});
+      assert.equal((await call(tenant,"sample",{id:vm,at:Date.now(),bytes:0})).suspended,true);
+      if(mode==="purchase") await call(tenant,"purchase");
+      await call(tenant,mode==="disabled"?"alarm-disabled":"alarm");
+      assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id:vm})).calls,0,"exempt VMs are not sampled");
+      assert.equal((await call<{stopped:boolean}>(tenant,"vm-stopped",{id:vm})).stopped,false,"old suspension cannot stop an exempt tenant's VM");
+      assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,0);
+    }
+  });
+
   await t.test("log mode records a proposed suspension and disabled mode never samples egress",async()=>{
     await call("log-only","init",{id:"log-only"});
     await call("log-only","vm",{id:"vm"});

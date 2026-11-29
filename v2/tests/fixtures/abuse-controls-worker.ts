@@ -85,6 +85,12 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="unsuspend") return this.unsuspendAbuse("Reviewed", "operator@example.com");
     if(op==="raise") return this.raiseAbuseQuota(body as Partial<AbuseQuotas>,"operator@example.com");
     if(op==="alarm") { await this.alarm(); return this.getAbuseStatus(); }
+    if(op==="alarm-disabled") {
+      const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
+      this.env.NEW_TENANT_QUOTAS_ENABLED="false";
+      try { await this.alarm(); return await this.getAbuseStatus(); }
+      finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; }
+    }
     if(op==="sample") {
       const profile=await this.getProfile();
       const controls=new TenantAbuseControls(this.ctx.storage,{...this.env,...body.config as Partial<Env>},()=>profile!);
@@ -95,7 +101,11 @@ export class AbuseTestTenant extends TenantDO {
 }
 
 export class AbuseTestLineage extends DurableObject {
-  async getVmAbuseStats(id:string) { return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0}; }
+  async getVmAbuseStats(id:string) {
+    await this.ctx.storage.put(`stats:${id}`,(await this.statsCalls(id))+1);
+    return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0};
+  }
+  async statsCalls(id:string) { return await this.ctx.storage.get<number>(`stats:${id}`)??0; }
   async stopVmForAbuse(id:string) { await this.ctx.storage.put(id,true); }
   async stopped(id:string) { return await this.ctx.storage.get<boolean>(id)??false; }
 }
@@ -106,6 +116,7 @@ export default {
     const [tenant,op]=new URL(request.url).pathname.slice(1).split("/");
     const body=await request.json() as Record<string,unknown>;
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
+    if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
     try {
       return Response.json(await env.TENANT_DO.getByName(tenant!).fixture(op!,body));
     } catch(error) {

@@ -945,6 +945,9 @@ export class TenantDO extends DurableObject<Env> {
     }
     for(const vm of controls.vms()) {
       try {
+        // Funding, account age and disabled controls take precedence over an old
+        // suspension. Exempt tenants must not be sampled or stopped by this loop.
+        if(!controls.status().eligible) { controls.finishVm(vm.id,false); continue; }
         const namespace=this.env.CAMELFS_LINEAGE_DO;
         if(!namespace) continue;
         const lineage=namespace.get(namespace.idFromName(vm.lineage));
@@ -956,7 +959,7 @@ export class TenantDO extends DurableObject<Env> {
         if(sample?.stopped) { controls.finishVm(vm.id,false); continue; }
         if(sample?.recoveryRequired) continue;
         let status=controls.status();
-        if(!status.eligible && !status.suspended) { controls.finishVm(vm.id,false); continue; }
+        if(!status.eligible) { controls.finishVm(vm.id,false); continue; }
         if(sample && status.eligible) status=controls.sampleVm(vm.id,sample.egressBytes);
         let stop=status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
         if(!stop) {
