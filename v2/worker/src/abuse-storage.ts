@@ -1,4 +1,4 @@
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
 /** All stored objects are charged once per tenant/key, including pending writes. */

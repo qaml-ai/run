@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus } from "./abuse-controls.ts";
@@ -269,13 +270,6 @@ export function platformCreditReserve(env: Env, tenantId: string) {
 
 function roundUsd(value: number): number {
   return Number(value.toFixed(8));
-}
-
-export function getTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string): RpcStub<TenantDO> {
-  if (!tenantId) {
-    throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
-  }
-  return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
 }
 
 const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;

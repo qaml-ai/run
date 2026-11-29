@@ -13,7 +13,7 @@ test("mutable R2 accounting follows committed objects despite delayed responses"
   writeFileSync(config, JSON.stringify({
     name: "abuse-storage-test",
     main: fileURLToPath(new URL("./fixtures/abuse-storage-worker.ts", import.meta.url)),
-    compatibility_date: "2026-11-19",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "fixture-storage-admin", VAULT_SECRET: "fixture-storage-vault", NEW_TENANT_R2_BYTES: "1000" },
     durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }] },
