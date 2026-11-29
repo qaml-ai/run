@@ -1466,7 +1466,7 @@ export class PiAgentEngine {
 
   private handleInputCancelled(inputId: string): void {
     this.host.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'`,
+      `UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
       inputId,
     );
   }
@@ -2657,7 +2657,7 @@ export class PiAgentEngine {
         .toArray();
       pendingByRun.set(paused.id, pendingInputs);
       this.host.ctx.storage.sql.exec(
-        `UPDATE inputs SET status = 'superseded' WHERE run_id = ?1 AND status = 'pending'`,
+        `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`,
         paused.id,
       );
       await this.stopActiveTrackerForAbort(paused.id);
@@ -2734,7 +2734,7 @@ export class PiAgentEngine {
     const answeredAt = Date.now();
     const newStatus = approved ? "answered" : "denied";
     this.host.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = ?1, answer_json = ?2 WHERE id = ?3`,
+      `UPDATE inputs SET status = ?1, answer_json = ?2, pending_turn_json = NULL WHERE id = ?3`,
       newStatus,
       JSON.stringify(body?.answer ?? approved),
       inputRow.id,
@@ -2846,7 +2846,7 @@ export class PiAgentEngine {
         .toArray();
       pendingByRun.set(row.id, pendingInputs);
       this.host.ctx.storage.sql.exec(
-        `UPDATE inputs SET status = ?1 WHERE run_id = ?2 AND status = 'pending'`,
+        `UPDATE inputs SET status = ?1, pending_turn_json = NULL WHERE run_id = ?2 AND status = 'pending'`,
         inputStatus,
         row.id,
       );

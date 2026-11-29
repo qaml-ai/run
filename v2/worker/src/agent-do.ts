@@ -71,6 +71,11 @@ const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
  * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
  */
 const WS_TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
+/** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
+const PERIODIC_JOB_SLACK_MS = 1_000;
+/** Durable events kept per agent (the SSE replay window), trimmed every EVENTS_TRIM_EVERY inserts. */
+const EVENTS_RETAINED = 200;
+const EVENTS_TRIM_EVERY = 32;
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 const APP_WEBHOOK_MAX_ATTEMPTS = 12;
 /** A dream or idle-compaction job holds a model call; well past the 30 s default before it counts as hung. */
@@ -513,9 +518,13 @@ export class AgentDO extends DurableObject<Env> {
       dataJson,
       now,
     );
-    this.ctx.storage.sql.exec(
-      `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET 200)`,
-    );
+    // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
+    // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
+    if (seq % EVENTS_TRIM_EVERY === 0) {
+      this.ctx.storage.sql.exec(
+        `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
+      );
+    }
     const record: AgentEventRecord = {
       seq,
       runId,
@@ -937,7 +946,7 @@ export class AgentDO extends DurableObject<Env> {
     now: number,
   ): Promise<boolean> {
     const updatedInput = this.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = 'expired' WHERE id = ?1 AND status = 'pending'`,
+      `UPDATE inputs SET status = 'expired', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
       inp.id,
     );
     if (!updatedInput.rowsWritten) return false;
@@ -1464,15 +1473,21 @@ export class AgentDO extends DurableObject<Env> {
     await engine.ensureStarted();
     if (this.destroying || !this.sqlReady) return;
 
+    // scheduleNextAlarm runs many times per turn (run start, VM lease save, progress, outbox,
+    // run end). A push with the same id rewrites the cf_agents_jobs row even when nothing changed,
+    // so only write when the due time actually moves: a job already due no later than what we need
+    // (within a second) fires in time and re-arms itself.
+    const existing = engine.lifecycle.jobs.get("camelrun:periodic");
     if (candidates.length > 0) {
       const earliest = Math.max(now + 250, Math.min(...candidates));
+      if (existing && existing.time <= earliest + PERIODIC_JOB_SLACK_MS) return;
       await engine.lifecycle.jobs.push({
         id: "camelrun:periodic",
         fn: "camelrun_periodic",
         time: earliest,
         singleflight: true,
       });
-    } else {
+    } else if (existing) {
       await engine.lifecycle.jobs.cancel("camelrun:periodic");
     }
   }
