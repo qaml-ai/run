@@ -363,7 +363,15 @@ export interface AdminAbuseStatus {
   usage: { day: string; runs: number; vmMinutes: number; r2Bytes: number };
   quotas: { runsPerDay: number; vmMinutesPerDay: number; r2Bytes: number };
   overrides: { runsPerDay?: number; vmMinutesPerDay?: number; r2Bytes?: number } | null;
+  recoveryRequiredVms?: Array<{ vmId: string; lineage: string; reason: string }>;
   alerts: Array<{ id: string; at: number; kind: string; reason: string; operator?: string }>;
+}
+
+export interface AdminVmRecovery {
+  vmId: string;
+  lineage: string;
+  resumed: boolean;
+  error?: { code: string; message: string };
 }
 
 export interface AdminSignupInvite {

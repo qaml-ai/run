@@ -73,7 +73,7 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
     if (action === "abuse-stop") return this.stopVmForAbuse("fixture-vm");
     if (action === "normal-stop") return this.stopVm("fixture-vm");
     if (action === "alarm") { await this.alarm(); return null; }
-    if (action === "state") return this.ctx.storage.sql.exec("SELECT state,sync_failures,abuse_stop_requested FROM vms WHERE vm_id='fixture-vm'").one();
+    if (action === "state") return this.ctx.storage.sql.exec("SELECT state,sync_failures,abuse_stop_requested,billed_ms,created_at,last_active_at FROM vms WHERE vm_id='fixture-vm'").one();
     if (action === "abuse-stats") return this.getVmAbuseStats("fixture-vm");
     if (action === "read") return this.read({ path: "kept.txt" });
     if (action === "reject-vm") {

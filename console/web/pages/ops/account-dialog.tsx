@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronRight, XIcon } from "lucide-react";
-import type { AdminAccountAgent, AdminAccountDetail } from "../../../../shared/ops-types";
+import type { AdminAccountAgent, AdminAccountDetail, AdminVmRecovery } from "../../../../shared/ops-types";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -150,12 +150,18 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
   const [quotas, setQuotas] = useState({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [vmRecovery,setVmRecovery]=useState<AdminVmRecovery[]>([]);
   const apply = async (path: string, body: Record<string, unknown>) => {
     setBusy(true);
     setStatus("");
     try {
-      await opsMutate(path, { tenantId: account.tenant, ...body });
-      setStatus("Saved.");
+      const result=await opsMutate<{vmRecovery?:AdminVmRecovery[]}>(path, { tenantId: account.tenant, ...body });
+      if(path==="/api/account/unsuspend") {
+        const recovery=result.vmRecovery??[];
+        setVmRecovery(recovery);
+        const failures=recovery.filter(vm=>!vm.resumed).length;
+        setStatus(failures?`Access restored. ${failures} VM${failures===1?" still needs":"s still need"} recovery.`:"Access restored.");
+      } else setStatus("Saved.");
       setReason("");
       setRecoveryReason("");
       setVmId("");
@@ -192,10 +198,12 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
         <dd>{count(abuse.usage.runs)} / {count(abuse.quotas.runsPerDay)} runs · {count(Math.round(abuse.usage.vmMinutes * 100) / 100)} / {count(abuse.quotas.vmMinutesPerDay)} VM minutes</dd>
         <dt className="text-muted-foreground">Stored R2 bytes</dt><dd>{count(abuse.usage.r2Bytes)} / {count(abuse.quotas.r2Bytes)}</dd>
       </dl>
-      {abuse.suspended && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void apply("/api/account/unsuspend", { reason }); }}>
+      {(abuse.suspended || (abuse.recoveryRequiredVms?.length??0)>0 || vmRecovery.some(vm=>!vm.resumed)) && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void apply("/api/account/unsuspend", { reason }); }}>
         <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => setReason(event.target.value)} required disabled={busy} />
-        <Button type="submit" size="sm" variant="outline" disabled={busy || !reason.trim()}>Unsuspend</Button>
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !reason.trim()}>{abuse.suspended?"Unsuspend":"Resume retained VMs"}</Button>
       </form>}
+      {(abuse.recoveryRequiredVms?.length??0)>0 && <ul>{abuse.recoveryRequiredVms!.map(vm=><li key={vm.vmId}>{vm.vmId}: {vm.reason}</li>)}</ul>}
+      {vmRecovery.length>0 && <ul aria-label="VM recovery results">{vmRecovery.map(vm=><li key={vm.vmId}>{vm.vmId}: {vm.resumed?"Resumed":vm.error?.message??"Recovery failed"}</li>)}</ul>}
       <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/reset-usage", { reason: recoveryReason }); }}>
         <p>Reset today’s run and VM usage after review. Stored data and byte usage are retained.</p>
         <Input aria-label="Reason for resetting usage" placeholder="Reason for resetting usage" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />

@@ -310,6 +310,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Operator reviewed account" }),
   });
   assert.equal(restore.status, 200, await restore.clone().text());
+  assert.deepEqual((await restore.json() as {vmRecovery:unknown[]}).vmRecovery,[]);
 
   const reset = await adminReq("/v2/admin/ops/account/reset-usage", {
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Correct a failed VM measurement" }),

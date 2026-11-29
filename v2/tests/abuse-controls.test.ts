@@ -11,7 +11,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
   const dir=mkdtempSync(join(tmpdir(),"abuse-controls-"));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const config=join(dir,"wrangler.json");
-  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
+  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",OPS_ABUSE_ALERT_TENANT_ID:"ops-fixture",AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
   const worker=await unstable_startWorker({config,dev:{persist:false,logLevel:"none"}});
   t.after(()=>worker.dispose());
   const call=async<T=AbuseStatus>(tenant:string,op:string,body:Record<string,unknown>={},status=200):Promise<T>=>{
@@ -145,6 +145,32 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
       assert.equal((await call<{calls:number}>(tenant,"vm-resume-calls",{id:vm})).calls,1,"restore a possible pause before forgetting the exempt VM");
       assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,0);
     }
+  });
+
+  await t.test("unsuspend restores access and healthy VMs while retaining failed recovery for retry",async()=>{
+    await call("partial-recovery","init",{id:"partial-recovery"});
+    await call("partial-recovery","raise",{vmMinutesPerDay:2});
+    await call("partial-recovery","vm",{id:"failed-vm"});
+    await call("partial-recovery","vm",{id:"healthy-vm"});
+    await call("partial-recovery","suspend");
+    await call("partial-recovery","vm-config",{id:"failed-vm",failResume:true,required:true});
+    type Recovery=AbuseStatus&{vmRecovery:Array<{vmId:string;resumed:boolean;error?:{code:string;message:string}}>};
+    const restored=await call<Recovery>("partial-recovery","unsuspend");
+    assert.equal(restored.suspended,false);
+    assert.deepEqual(restored.vmRecovery.map(vm=>[vm.vmId,vm.resumed]),[["failed-vm",false],["healthy-vm",true]]);
+    assert.equal(restored.vmRecovery[0]?.error?.code,"resume_unavailable");
+    assert.equal(restored.recoveryRequiredVms?.[0]?.vmId,"failed-vm");
+    await call("partial-recovery","run",{id:"new-work"});
+    await call("partial-recovery","alarm");
+    await call("partial-recovery","alarm");
+    const alerts=await call<Array<{eventType:string;payload:{reason:string}}>>("partial-recovery","alerts");
+    const recoveryAlerts=alerts.filter(alert=>alert.eventType==="tenant.vm_recovery_required");
+    assert.equal(recoveryAlerts.length,1,"capped recovery uses the existing ops alert path once");
+    assert.match(recoveryAlerts[0]!.payload.reason,/failed-vm/);
+    await call("partial-recovery","vm-config",{id:"failed-vm",failResume:false,required:false});
+    const retried=await call<Recovery>("partial-recovery","unsuspend");
+    assert.equal(retried.vmRecovery.every(vm=>vm.resumed),true);
+    assert.deepEqual(retried.recoveryRequiredVms,[]);
   });
 
   await t.test("log mode records a proposed suspension and disabled mode never samples egress",async()=>{

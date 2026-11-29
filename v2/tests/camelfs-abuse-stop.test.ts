@@ -69,7 +69,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
     assert.equal(response.status, status, await response.clone().text());
     return response.json() as Promise<T>;
   };
-  type State = { state: string; sync_failures: number; abuse_stop_requested: number };
+  type State = { state: string; sync_failures: number; abuse_stop_requested: number; billed_ms:number;created_at:number;last_active_at:number };
   await call("init");
   await call("suspend");
   await call("abuse-stop", 503);
@@ -87,6 +87,8 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   assert.equal(retained.sync_failures, 5);
   assert.equal(snapshots, 5);
   assert.equal((await call<{recoveryRequired:boolean}>("abuse-stats")).recoveryRequired,true);
+  const recoveryStatus=await call<{recoveryRequiredVms:Array<{vmId:string}>}>("tenant-alarm");
+  assert.equal(recoveryStatus.recoveryRequiredVms[0]?.vmId,"fixture-vm");
   assert.equal(unmounts, 0);
   assert.equal(dirty, true);
   failSnapshot = false;
@@ -129,7 +131,9 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   await call("abuse-stop",503);
   const beforeRetire=unmounts;
   await call("force-retire");
-  assert.equal((await call<State>("state")).state,"lost");
+  const retired=await call<State>("state");
+  assert.equal(retired.state,"lost");
+  assert.equal(retired.billed_ms,retired.last_active_at-retired.created_at,"force retirement records the final unbilled duration");
   assert.equal(unmounts,beforeRetire+1);
   snapshotLost=true;
   failUnmount=true;

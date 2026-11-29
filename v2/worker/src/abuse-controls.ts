@@ -8,6 +8,8 @@ export interface AbuseIdentity {
   provider: "password" | "github" | "google" | null;
 }
 export interface AbuseQuotas { vmMinutesPerDay: number; r2Bytes: number; runsPerDay: number }
+export interface AbuseVmRecovery { vmId:string; lineage:string; resumed:boolean; error?:{code:string;message:string} }
+export interface AbuseUnsuspendResult extends AbuseStatus { vmRecovery:AbuseVmRecovery[] }
 export interface AbuseStatus {
   verified: boolean | null;
   provider: AbuseIdentity["provider"] | null;
@@ -20,6 +22,7 @@ export interface AbuseStatus {
   usage: { day: string; runs: number; vmMinutes: number; r2Bytes: number };
   quotas: AbuseQuotas;
   overrides: Partial<AbuseQuotas> | null;
+  recoveryRequiredVms?:Array<{vmId:string;lineage:string;reason:string}>;
   alerts: Array<{ id: string; at: number; kind: string; reason: string; operator?: string }>;
 }
 interface Profile { id: string; createdAt: number }
@@ -68,6 +71,7 @@ export class TenantAbuseControls {
       CREATE TABLE IF NOT EXISTS abuse_storage_totals(id INTEGER PRIMARY KEY CHECK(id=1),bytes INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_storage_reconcile_due(key TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS abuse_vms (id TEXT PRIMARY KEY, lineage TEXT NOT NULL, accounted_at INTEGER NOT NULL, egress_bytes INTEGER NOT NULL DEFAULT 0, egress_at INTEGER NOT NULL DEFAULT 0, high_minutes INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS abuse_vm_recovery (vm_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT);
       CREATE TABLE IF NOT EXISTS abuse_egress_minutes (minute INTEGER PRIMARY KEY, bytes REAL NOT NULL DEFAULT 0);
     `);
@@ -183,6 +187,7 @@ export class TenantAbuseControls {
       reason: row.reason, suspendedAt: row.suspended_at,autoSuspendMode:config.autoSuspendMode,
       usage: { day, runs: daily?.runs ?? 0, vmMinutes: (daily?.vm_ms ?? 0)/60_000, r2Bytes: bytes },
       quotas: {...config.quotas,...overrides}, overrides,
+      recoveryRequiredVms:this.storage.sql.exec<{vmId:string;lineage:string;reason:string}>("SELECT r.vm_id vmId,v.lineage,r.reason FROM abuse_vm_recovery r JOIN abuse_vms v ON v.id=r.vm_id ORDER BY r.vm_id").toArray(),
       alerts: this.storage.sql.exec<{id:string;at:number;kind:string;reason:string;operator:string|null}>("SELECT * FROM abuse_events ORDER BY at DESC LIMIT 50").toArray().map(e=>({...e, ...(e.operator ? {operator:e.operator} : {operator:undefined})})),
     };
   }
@@ -364,9 +369,20 @@ export class TenantAbuseControls {
     this.storage.transactionSync(()=>{
       if(account && this.status().eligible) this.accountVmTime(Date.now(),id);
       this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id);
+      this.storage.sql.exec("DELETE FROM abuse_vm_recovery WHERE vm_id=?",id);
     });
   }
   vms(): Array<{id:string;lineage:string;reserved_until:number}> { return this.storage.sql.exec<{id:string;lineage:string;reserved_until:number}>("SELECT id,lineage,reserved_until FROM abuse_vms").toArray(); }
+
+  requireVmRecovery(id:string,reason:string):void {
+    this.storage.transactionSync(()=>{
+      const existed=this.storage.sql.exec("SELECT 1 FROM abuse_vm_recovery WHERE vm_id=?",id).toArray().length>0;
+      this.storage.sql.exec("INSERT INTO abuse_vm_recovery(vm_id,reason) VALUES(?,?) ON CONFLICT(vm_id) DO UPDATE SET reason=excluded.reason",id,reason);
+      if(!existed) this.event("vm_recovery_required",`${id}: ${reason}`);
+    });
+  }
+
+  clearVmRecovery(id:string):void { this.storage.sql.exec("DELETE FROM abuse_vm_recovery WHERE vm_id=?",id); }
 
   sampleVm(id: string, egressBytes?: number, now=Date.now()): AbuseStatus {
     this.storage.transactionSync(()=>{

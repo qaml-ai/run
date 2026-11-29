@@ -367,6 +367,38 @@ test("account abuse controls show verification and usage and submit audited rest
   expect(mutations[3]).toEqual({ path: "/api/account/force-retire", csrf: "1", body: { tenantId: "ann", vmId: "vm_fixture", reason: "Recovery exhausted", confirm: true } });
 });
 
+test("partial VM recovery remains visible and can be retried after access is restored",async()=>{
+  const user=userEvent.setup();
+  let attempts=0;
+  const detail:AdminAccountDetail={...ann,account:{...ann.account,abuse:{
+    verified:true,provider:"github",eligible:true,exemption:null,suspended:false,reason:null,suspendedAt:null,
+    usage:{day:"2026-10-16",runs:0,vmMinutes:0,r2Bytes:2048},
+    quotas:{runsPerDay:200,vmMinutesPerDay:60,r2Bytes:1073741824},overrides:null,alerts:[],
+    recoveryRequiredVms:[{vmId:"failed-vm",lineage:"lineage",reason:"Resume endpoint unavailable"}],
+  }}};
+  vi.stubGlobal("fetch",vi.fn(async(_path:string,init?:RequestInit)=>{
+    if(init?.method==="POST") {
+      attempts++;
+      return Response.json({ok:true,vmRecovery:[
+        {vmId:"failed-vm",lineage:"lineage",resumed:attempts>1,...(attempts===1?{error:{code:"resume_unavailable",message:"Retry this VM"}}:{})},
+        {vmId:"healthy-vm",lineage:"lineage",resumed:true},
+      ]});
+    }
+    return Response.json(detail);
+  }));
+  render(<TooltipProvider><AccountDialog tenant="ann" days={30} refresh={0} onClose={()=>{}} /></TooltipProvider>);
+  await user.type(await screen.findByLabelText("Reason for restoring access"),"Retry retained VM");
+  await user.click(screen.getByRole("button",{name:"Resume retained VMs"}));
+  expect(await screen.findByText("Access restored. 1 VM still needs recovery.")).toBeTruthy();
+  const results=screen.getByRole("list",{name:"VM recovery results"});
+  expect(within(results).getByText("failed-vm: Retry this VM")).toBeTruthy();
+  expect(within(results).getByText("healthy-vm: Resumed")).toBeTruthy();
+  await user.type(screen.getByLabelText("Reason for restoring access"),"Endpoint recovered");
+  await user.click(screen.getByRole("button",{name:"Resume retained VMs"}));
+  expect(await screen.findByText("Access restored.")).toBeTruthy();
+  expect(within(screen.getByRole("list",{name:"VM recovery results"})).getByText("failed-vm: Resumed")).toBeTruthy();
+});
+
 test("operators can mint and revoke invites; secret code is only displayed after mint", async () => {
   const user = userEvent.setup();
   const mutations: Array<{ path: string; body: unknown; csrf: string | null }> = [];

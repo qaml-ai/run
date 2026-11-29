@@ -1,9 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 import { TenantDO } from "../../worker/src/tenant-do.ts";
 import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas } from "../../worker/src/abuse-controls.ts";
-import { extractApiError, type Env } from "../../worker/src/types.ts";
+import { ApiError, extractApiError, type Env } from "../../worker/src/types.ts";
 
 export class AbuseTestTenant extends TenantDO {
+  constructor(ctx:DurableObjectState,env:Env) {
+    super(ctx,{...env,EVENTS_QUEUE:{send:async(message:unknown)=>{
+      const alerts=ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
+      ctx.storage.kv.put("fixture-alerts",[...alerts,message]);
+    }} as Env["EVENTS_QUEUE"]});
+  }
   async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
     if(op==="init" || op==="init-legacy") {
       await this.initTenant({tenantId:String(body.id),name:"Test",keyId:"key",keyHash:"hash",keyPrefix:"test"});
@@ -15,6 +21,8 @@ export class AbuseTestTenant extends TenantDO {
       return this.getAbuseStatus();
     }
     if(op==="status") return this.getAbuseStatus();
+    if(op==="alerts") return this.ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
+    if(op==="suspend") { this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='Fixture suspension',suspended_at=?",Date.now()); return this.getAbuseStatus(); }
     if(op==="grant") { await this.addCredits({amountUsd:10,refId:"admin:grant",kind:"grant"}); return this.getAbuseStatus(); }
     if(op==="infra-grant") { await this.grantInfraCredit({amountUsd:10,refId:"admin:infra"}); return this.getAbuseStatus(); }
     if(op==="expire-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return this.getAbuseStatus(); }
@@ -103,11 +111,13 @@ export class AbuseTestTenant extends TenantDO {
 export class AbuseTestLineage extends DurableObject {
   async getVmAbuseStats(id:string) {
     await this.ctx.storage.put(`stats:${id}`,(await this.statsCalls(id))+1);
-    return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0};
+    return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0,recoveryRequired:await this.ctx.storage.get<boolean>(`required:${id}`)??false};
   }
+  async configure(id:string,failResume:boolean,required:boolean) { await this.ctx.storage.put({[`fail-resume:${id}`]:failResume,[`required:${id}`]:required}); }
   async statsCalls(id:string) { return await this.ctx.storage.get<number>(`stats:${id}`)??0; }
   async resumeVmAfterAbuse(id:string) {
     await this.ctx.storage.put(`resumes:${id}`,(await this.resumeCalls(id))+1);
+    if(await this.ctx.storage.get<boolean>(`fail-resume:${id}`)) throw new ApiError(503,"resume_unavailable","The VM resume endpoint is unavailable");
     await this.ctx.storage.put(id,false);
   }
   async resumeCalls(id:string) { return await this.ctx.storage.get<number>(`resumes:${id}`)??0; }
@@ -120,6 +130,7 @@ export default {
   async fetch(request:Request,env:FixtureEnv):Promise<Response> {
     const [tenant,op]=new URL(request.url).pathname.slice(1).split("/");
     const body=await request.json() as Record<string,unknown>;
+    if(op==="vm-config") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").configure(String(body.id),Boolean(body.failResume),Boolean(body.required)); return Response.json({}); }
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
     if(op==="vm-resume-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").resumeCalls(String(body.id))});

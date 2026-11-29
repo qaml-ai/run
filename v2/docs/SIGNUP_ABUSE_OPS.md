@@ -21,6 +21,10 @@ verification flow; it does not prevent existing password accounts from signing i
 Use **Unsuspend** with a reason after reviewing the anomaly. This restores admission and preserves the account's
 stored data. It resets today's run/VM usage and the anomaly streak, clears pending abuse-stop flags, and resumes
 retained paused VMs. VMs that were already retired can be booted again. Storage byte usage and audit history remain.
+Each retained VM is attempted independently. A failed resume does not prevent account access or other VMs from
+being restored. The response includes `vmRecovery` entries with `vmId`, `lineage`, `resumed`, and an error for
+failed VMs. Those VMs remain listed under `account.abuse.recoveryRequiredVms`; retry **Resume retained VMs** or
+force-retire an unrecoverable VM. The dashboard displays every resume result.
 
 `POST /v2/admin/ops/account/unsuspend`:
 
@@ -55,6 +59,9 @@ force-retire it with `POST /v2/admin/ops/account/force-retire`:
 The `force_retire_vm` MCP tool takes the same fields. This can discard uncheckpointed VM data and requires
 explicit confirmation; committed objects remain. The dashboard exposes both recovery actions with a reason.
 During deferred upgrades, unavailable recovery methods return `abuse_upgrade_pending`; retry after the object upgrades.
+Only a missing method is reported as upgrade pending. Backend failures retain their original error code and message.
+A VM that exhausts checkpoint retries records `vm_recovery_required` and alerts through the configured ops webhook
+as `tenant.vm_recovery_required`. Repeated checks retain one pending alert until that VM is recovered or retired.
 
 `GET /v2/admin/ops/legacy-github-inventory` (MCP `legacy-github-inventory`) returns the read-only count
 `githubAliasOnlyAccounts`. Those accounts need a matching provider-verified email to bind their immutable GitHub ID.

@@ -1991,8 +1991,8 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     }
     const tenant = getTenantStub(c.env, tenantId);
     if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const abuse = await tenant.unsuspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+    const {vmRecovery=[],...abuse} = await tenant.unsuspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, tenantId, abuse, vmRecovery }, 200, { "Cache-Control": "no-store" });
   });
 
   app.post("/v2/admin/ops/account/abuse-quota", async (c) => {
