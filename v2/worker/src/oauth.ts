@@ -28,10 +28,23 @@ import {
   mcpClientKind,
   type McpClientKind,
 } from "./mcp-client-kind.ts";
+import {
+  isLegacyV1ClientId,
+  LEGACY_V1_OAUTH_ISSUER,
+  resolveOAuthAuthorizeIssuer,
+} from "./oauth-issuer.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 
-export { MCP_CLIENT_KINDS, MCP_CLIENT_LABELS, mcpClientKind, type McpClientKind };
+export {
+  isLegacyV1ClientId,
+  LEGACY_V1_OAUTH_ISSUER,
+  MCP_CLIENT_KINDS,
+  MCP_CLIENT_LABELS,
+  mcpClientKind,
+  resolveOAuthAuthorizeIssuer,
+  type McpClientKind,
+};
 
 export const OAUTH_ACCESS_PREFIX = "aro_";
 export const OAUTH_REFRESH_PREFIX = "arr_";
@@ -159,7 +172,7 @@ export interface ResolvedOAuthToken {
 class OAuthError extends Error {
   readonly code: string;
   readonly status: 400 | 401;
-  redirect?: { redirectUri: string; state?: string };
+  redirect?: { redirectUri: string; state?: string; clientId?: string };
 
   constructor(code: string, description: string, status: 400 | 401 = 400) {
     super(description);
@@ -384,6 +397,17 @@ export function oauthIssuerFor(request: Request, env: Env): string {
   const configured = env.VOICE_PUBLIC_URL?.trim();
   if (configured) return configured.replace(/\/+$/, "");
   return new URL(request.url).origin;
+}
+
+/**
+ * Issuer returned in the RFC 9207 `iss` authorization-response parameter.
+ */
+export function oauthAuthorizeIssuerFor(
+  request: Request,
+  env: Env,
+  clientId: string | undefined,
+): string {
+  return resolveOAuthAuthorizeIssuer(oauthIssuerFor(request, env), clientId);
 }
 
 /** Reached resource origin for RFC 9728 protected-resource metadata. */
@@ -630,7 +654,7 @@ async function validateAuthorizationParams(
   const state = params.get("state") ?? undefined;
   const fail = (code: string, description: string) => {
     const err = new OAuthError(code, description);
-    err.redirect = { redirectUri, state };
+    err.redirect = { redirectUri, state, clientId: client.clientId };
     return err;
   };
 
@@ -760,11 +784,31 @@ function isOpsMcpResource(resource: string | null | undefined): boolean {
   }
 }
 
+function normalizeHostedResource(resource: string | null | undefined): string | null {
+  if (!resource) return null;
+  try {
+    const url = new URL(resource);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    const host = url.hostname === "agents.camelai.dev" ? "run.camelai.com" : url.hostname;
+    return `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}${path}`;
+  } catch {
+    return resource;
+  }
+}
+
 function requireGrantResource(params: URLSearchParams, resource: string | null | undefined): void {
   const requested = params.get("resource");
-  // Legacy grants can keep exchanging for hosted MCP, but cannot gain an ops binding.
-  const unboundHostedRequest = resource == null && !isOpsMcpResource(requested);
-  if (params.getAll("resource").length > 1 || (requested !== null && requested !== resource && !unboundHostedRequest)) {
+  if (params.getAll("resource").length > 1) {
+    throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
+  }
+  if (requested === null || requested === resource) return;
+  // Ops grants strictly require an exact origin+path match; non-ops grants can never upgrade to ops.
+  if (isOpsMcpResource(resource) || isOpsMcpResource(requested)) {
+    throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
+  }
+  // Legacy unbound grants and hosted MCP alias/trailing-slash equivalents (run.camelai.com <-> agents.camelai.dev).
+  if (resource == null) return;
+  if (normalizeHostedResource(requested) !== normalizeHostedResource(resource)) {
     throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
   }
 }
@@ -989,10 +1033,15 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
   const showAuthorizeError = (c: Context, err: unknown) => {
     if (!(err instanceof OAuthError)) throw err;
     if (err.redirect) {
-      return redirectWithOAuthParams(c, err.redirect, oauthIssuerFor(c.req.raw, c.env), {
-        error: err.code,
-        error_description: err.message,
-      });
+      return redirectWithOAuthParams(
+        c,
+        err.redirect,
+        oauthAuthorizeIssuerFor(c.req.raw, c.env, err.redirect.clientId),
+        {
+          error: err.code,
+          error_description: err.message,
+        },
+      );
     }
     return c.html(
       renderHtmlPage("Cannot connect", `<h1>Cannot connect this application</h1><p>${escapeHtml(err.message)}</p>`),
@@ -1134,7 +1183,7 @@ ${hiddenInputs}
       );
     }
 
-    const issuer = oauthIssuerFor(c.req.raw, c.env);
+    const issuer = oauthAuthorizeIssuerFor(c.req.raw, c.env, authReq.client.clientId);
     if (decision !== "allow" && decision !== "approve") {
       return redirectWithOAuthParams(c, authReq, issuer, {
         error: "access_denied",

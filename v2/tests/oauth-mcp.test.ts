@@ -15,6 +15,7 @@ import type {
 import { sealConsoleSession } from "../ingress/console.ts";
 import ingressWorker from "../ingress/index.ts";
 import { mcpClientKind } from "../worker/src/mcp-client-kind.ts";
+import { isLegacyV1ClientId, resolveOAuthAuthorizeIssuer } from "../worker/src/oauth-issuer.ts";
 
 const ADMIN_KEY = "test-admin-secret-oauth-mcp";
 const VAULT_SECRET = "test-vault-secret-oauth-mcp-32bytes";
@@ -63,6 +64,21 @@ test("mcpClientKind classifies ChatGPT, Claude, Codex, and other clients from OA
   assert.equal(mcpClientKind("Codex", ["http://127.0.0.1:4321/callback"]), "codex");
   assert.equal(mcpClientKind("Claude Code", ["http://localhost:8787/cb"]), "claude");
   assert.equal(mcpClientKind("Cursor", ["cursor://oauth/callback"]), "other");
+});
+
+test("resolveOAuthAuthorizeIssuer preserves legacy v1 issuer (https://agents.camelai.dev) for migrated v1 signed client_ids", () => {
+  const legacyChatGptClientId =
+    "mcp_eyJuIjoiQ2hhdEdQVCIsInIiOlsiaHR0cHM6Ly9jaGF0Z3B0LmNvbS9jb25uZWN0b3JfcGxhdGZvcm1fb2F1dGhfcmVkaXJlY3QiXSwibSI6Im5vbmUiLCJpIjoibGRBSFMyNlM0RThucU5LayJ9.ipi9w36FyzVH1Rq-c9yl1dVQ7c8ye7Yr";
+  const v2ClientId = "mcp_476fd9244ff2d00b5508dbc937ff7e50";
+
+  assert.equal(isLegacyV1ClientId(legacyChatGptClientId), true);
+  assert.equal(isLegacyV1ClientId(v2ClientId), false);
+  assert.equal(isLegacyV1ClientId("mcp_bad..id"), false);
+
+  assert.equal(resolveOAuthAuthorizeIssuer("https://run.camelai.com", legacyChatGptClientId), "https://agents.camelai.dev");
+  assert.equal(resolveOAuthAuthorizeIssuer("https://run.camelai.com", v2ClientId), "https://run.camelai.com");
+  assert.equal(resolveOAuthAuthorizeIssuer("https://run.camelai.com", undefined), "https://run.camelai.com");
+  assert.equal(resolveOAuthAuthorizeIssuer("https://run-staging.camelai.dev", legacyChatGptClientId), "https://run-staging.camelai.dev");
 });
 
 test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-end (R2-backed, zero DO changes)", async (t) => {
@@ -788,4 +804,19 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.equal(revokeOps.status, 200);
   const revokedOpsList = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 25, method: "tools/list" }, refreshedOps.access_token);
   assert.equal(revokedOpsList.status, 401);
+
+  // Hosted MCP token exchange accepts canonical alias / trailing-slash resource equivalents
+  // (e.g. run.camelai.com/mcp authorized, agents.camelai.dev/mcp presented at token refresh).
+  const hostedTokens = await issueForResource(`${ORIGIN}/mcp`);
+  const aliasRefresh = await ingressFetch("/oauth/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token", client_id: client.client_id,
+      refresh_token: hostedTokens.refresh_token, resource: "https://agents.camelai.dev/mcp/",
+    }).toString(),
+  });
+  assert.equal(aliasRefresh.status, 200);
+  const aliasRefreshed = await aliasRefresh.json() as { access_token: string };
+  const aliasMcp = await postMcp("/mcp", { jsonrpc: "2.0", id: 26, method: "tools/list" }, aliasRefreshed.access_token);
+  assert.equal(aliasMcp.status, 200);
 });
