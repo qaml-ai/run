@@ -736,6 +736,10 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 		VMID string `json:"vmId"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	// Keep a same-ID mount from reusing the directory while the old shell,
+	// FUSE mount and workspace are still being removed.
+	d.mountMu.Lock()
+	defer d.mountMu.Unlock()
 	d.mu.Lock()
 	sess, ok := d.sessions[req.VMID]
 	delete(d.sessions, req.VMID)

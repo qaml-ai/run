@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 )
@@ -42,6 +44,123 @@ func TestContainerProcessScopeFallsBackOutsideRootPIDOne(t *testing.T) {
 				t.Fatalf("unexpected fallback log: %q", output.String())
 			}
 		})
+	}
+}
+
+func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("FUSE is unavailable")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0711); err != nil {
+		t.Fatal(err)
+	}
+	d := newDaemonServer(dir)
+	d.containerProcessScope = true
+	baseDir := filepath.Join(dir, "race-vm")
+	stateDir, mountDir, err := prepareSessionDirs(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount, err := cfcontainer.MountBestOwned(context.Background(), nil, nil, stateDir, mountDir, tenantFileOwner())
+	if err != nil {
+		t.Skipf("FUSE mounting is unavailable: %v", err)
+	}
+	shell := newPersistentShell(mountDir, nil)
+	session := &vmSession{vmID: "race-vm", baseDir: baseDir, mountDir: mountDir, shell: shell, fuse: mount}
+	d.sessions[session.vmID] = session
+	locked := false
+	var unmountDone, remountDone chan struct{}
+	t.Cleanup(func() {
+		if locked {
+			shell.mu.Unlock()
+		}
+		for _, done := range []chan struct{}{unmountDone, remountDone} {
+			if done != nil {
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Error("session operation did not finish during cleanup")
+					return
+				}
+			}
+		}
+		if remaining, ok := d.getSession("race-vm"); ok {
+			remaining.shell.mu.Lock()
+			remaining.shell.killLocked()
+			remaining.shell.mu.Unlock()
+			_ = remaining.fuse.Close()
+		} else if unmountDone == nil {
+			_ = mount.Close()
+		}
+	})
+	marker := filepath.Join(mountDir, "dirty.txt")
+	if err := os.WriteFile(marker, []byte("old workspace"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	shell.mu.Lock()
+	locked = true
+	unmounted := make(chan int, 1)
+	unmountDone = make(chan struct{})
+	go func() {
+		defer close(unmountDone)
+		response := httptest.NewRecorder()
+		d.handleUnmount(response, httptest.NewRequest(http.MethodPost, "/unmount", strings.NewReader(`{"vmId":"race-vm"}`)))
+		unmounted <- response.Code
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, ok := d.getSession("race-vm"); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("unmount did not reach shell cleanup")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if d.mountMu.TryLock() {
+		d.mountMu.Unlock()
+		t.Fatal("unmount released the mount gate before directory cleanup")
+	}
+	remounted := make(chan *httptest.ResponseRecorder, 1)
+	remountDone = make(chan struct{})
+	go func() {
+		defer close(remountDone)
+		response := httptest.NewRecorder()
+		d.handleMount(response, httptest.NewRequest(http.MethodPost, "/mount", strings.NewReader(`{"vmId":"race-vm","tree":[]}`)))
+		remounted <- response
+	}()
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "old workspace" {
+		t.Fatalf("blocked remount modified the old workspace: %q %v", data, err)
+	}
+	select {
+	case <-remounted:
+		t.Fatal("remount completed during old shell cleanup")
+	default:
+	}
+	shell.mu.Unlock()
+	locked = false
+	select {
+	case status := <-unmounted:
+		if status != http.StatusOK {
+			t.Fatalf("unmount returned %d", status)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("unmount did not finish")
+	}
+	select {
+	case response := <-remounted:
+		if response.Code != http.StatusOK {
+			t.Fatalf("remount failed: %d %s", response.Code, response.Body)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("remount did not finish after cleanup")
+	}
+	if current, ok := d.getSession("race-vm"); !ok || current == session {
+		t.Fatal("remount did not install a fresh session")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("fresh workspace contains old dirty data: %v", err)
 	}
 }
 
