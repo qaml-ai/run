@@ -70,6 +70,9 @@ interface VmRowView {
   state: string;
   headCommit: string;
   createdAt: number;
+  execInFlight: boolean;
+  busyUntil: number;
+  idleTimeoutS: number;
 }
 
 describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost container, two-phase commit)", () => {
@@ -238,9 +241,29 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     // A command that outlives the idle timeout. Before the fix the lineage reaper fired at
     // last_active_at + idle and SIGKILLed the shell under it (exec_failed -> spawn_error).
     // It also leaves a background writer whose file lands AFTER the command's own commit.
-    const long = await coder.run(
+    const longRun = coder.run(
       `Long [CALL:bash {"command":"mkdir -p src; cd src; export MARK=kept; (sleep 1; echo late > ../late.txt) >/dev/null 2>&1 & sleep ${IDLE_TIMEOUT_S + 2}; echo done-$MARK"}]`,
     );
+    // While the command runs the row is busy in SQLite, not just in the isolate's memory, and its
+    // busy_until covers the command's own deadline past the idle timeout: a reaper on a fresh
+    // isolate after an eviction sees the same thing and leaves the shell alone.
+    {
+      const busyDeadline = Date.now() + 10_000;
+      for (;;) {
+        const rows = await adminVms(repo.lineage);
+        const row = rows.find((v) => v.state === "running");
+        if (row?.execInFlight) {
+          assert.ok(
+            row.busyUntil > Date.now() + row.idleTimeoutS * 1000,
+            `busy_until ${row.busyUntil} does not outlast the idle timeout (now ${Date.now()})`,
+          );
+          break;
+        }
+        assert.ok(Date.now() < busyDeadline, `vm never reported a command in flight: ${JSON.stringify(rows)}`);
+        await sleep(100);
+      }
+    }
+    const long = await longRun;
     assert.equal(long.status, "completed");
     assert.match(long.text, /done-kept/);
     assert.doesNotMatch(long.text, /spawn_error|exec_failed|vm session not found/);
@@ -248,6 +271,8 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     let vms = await adminVms(repo.lineage);
     assert.equal(vms.length, 1);
     assert.equal(vms[0].state, "running");
+    assert.equal(vms[0].execInFlight, false);
+    assert.equal(vms[0].busyUntil, 0, "busy marker cleared when the command finished");
     const firstVmId = vms[0].vmId;
 
     // Idle now: the reaper stops the VM, and its final sync commits late.txt.

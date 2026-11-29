@@ -60,8 +60,11 @@ reported on the exec result (`commit.error`, surfaced to the model on stderr), a
 re-collected by the next command. The daemon keeps sessions in memory only: a restarted
 container answers `410 vm_lost`, the DO marks the VM `lost`, releases the lease and boots a
 fresh VM from the committed head on the next command (reads fall back to the committed tree).
-A command in flight keeps its VM out of every reaper for `timeoutS + 120 s`; an idle VM is
-reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` (default 60). `GET
+A command in flight keeps its VM out of every reaper for `timeoutS + 120 s` (`timeoutS` is
+capped at 1170 s so the container call always outlasts it): the dispatch stamps
+`vms.busy_until` in SQLite, so a reaper on a fresh isolate after an eviction honours it too, and
+a VM is only reaped when no command is running. An idle VM is reaped after
+`CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command. `GET
 /v2/internal/camelfs/lineages/:lineage/vms` (admin) lists a lineage's VM rows and states.
 
 ## Production v2 route

@@ -20,7 +20,9 @@ const CONTAINER_ORPHAN_IDLE_MS = 10 * 60_000;
 
 /** Default bound on one proxied daemon call; execs pass their own (timeout + grace). */
 const PROXY_DEFAULT_TIMEOUT_MS = 90_000;
-const PROXY_MAX_TIMEOUT_MS = 20 * 60_000;
+export const PROXY_MAX_TIMEOUT_MS = 20 * 60_000;
+/** Marshalling grace an exec call gets on top of the command's own timeout. */
+export const EXEC_CALL_GRACE_MS = 30_000;
 
 export class CamelfsContainerDO extends DurableObject<Env> {
   private readonly port = 8080;
@@ -185,7 +187,7 @@ export function daemonCallTimeoutMs(path: string, payload: unknown): number | un
   if (!path.startsWith("/exec")) return undefined;
   const timeoutS = (payload as { timeoutS?: number } | undefined)?.timeoutS;
   if (typeof timeoutS !== "number" || !(timeoutS > 0)) return undefined;
-  return timeoutS * 1000 + 30_000;
+  return timeoutS * 1000 + EXEC_CALL_GRACE_MS;
 }
 
 export async function callContainerDaemon<T>(

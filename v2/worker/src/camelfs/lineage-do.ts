@@ -13,7 +13,12 @@ import type {
   CamelFsWriteRequest,
   CamelFsWriteResponse,
 } from "../camelfs.ts";
-import { callContainerDaemon, destroyContainerInstance } from "./container-do.ts";
+import {
+  callContainerDaemon,
+  destroyContainerInstance,
+  EXEC_CALL_GRACE_MS,
+  PROXY_MAX_TIMEOUT_MS,
+} from "./container-do.ts";
 import {
   base64ToBytes,
   buildReadResponse,
@@ -74,6 +79,8 @@ interface VmRow {
   total_duration_ms: number;
   billed_ms: number;
   sync_failures: number;
+  /** Until when a dispatched command keeps this VM busy (0 = idle); durable, unlike activeExecs. */
+  busy_until: number;
 }
 
 interface ContainerDeltaResponse {
@@ -107,6 +114,7 @@ export interface CamelFsVmRow {
   idleTimeoutS: number;
   syncFailures: number;
   execInFlight: boolean;
+  busyUntil: number;
 }
 
 interface ContainerExecResponse {
@@ -147,6 +155,8 @@ const DELTA_CHUNK_MAX_PUTS = 400;
 const MAX_DIRECT_R2_PUTS_PER_COMMIT = 800;
 // A running command keeps its VM alive for its own timeout plus this grace before any reaper may act.
 const EXEC_LEASE_GRACE_MS = 120_000;
+// Longest command the Worker can wait for: the container call bound minus its marshalling grace.
+export const MAX_EXEC_TIMEOUT_S = Math.floor((PROXY_MAX_TIMEOUT_MS - EXEC_CALL_GRACE_MS) / 1000);
 // A stop whose final workspace sync fails keeps the VM (and its uncommitted files) and retries from
 // the alarm after this delay, up to STOP_SYNC_MAX_FAILURES times before the VM is stopped anyway.
 const STOP_SYNC_RETRY_MS = 60_000;
@@ -278,6 +288,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
     if (!vmColumns.has("sync_failures")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN sync_failures INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!vmColumns.has("busy_until")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN busy_until INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -1355,7 +1368,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         if (alive) {
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
-            `UPDATE vms SET lease_epoch = ?, lease_expires_at = ?, last_active_at = ?, idle_timeout_s = ?
+            `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?, idle_timeout_s = ?
              WHERE vm_id = ?`,
             lease.epoch,
             lease.expiresAt,
@@ -1510,10 +1523,24 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.activeExecs.set(vmId, (this.activeExecs.get(vmId) ?? 0) + 1);
   }
 
+  /** The last command on a VM finished: it is idle again from now (its idle timeout restarts). */
   private endExec(vmId: string): void {
     const n = (this.activeExecs.get(vmId) ?? 0) - 1;
-    if (n <= 0) this.activeExecs.delete(vmId);
-    else this.activeExecs.set(vmId, n);
+    if (n <= 0) {
+      this.activeExecs.delete(vmId);
+      this.sql.exec(`UPDATE vms SET busy_until = 0 WHERE vm_id = ?`, vmId);
+    } else {
+      this.activeExecs.set(vmId, n);
+    }
+  }
+
+  /**
+   * A VM with a command in flight is never idle. `activeExecs` covers this isolate; `busy_until`
+   * (stamped at dispatch for the command's own deadline plus grace) covers a reaper running on a
+   * fresh isolate after an eviction, when the in-memory set is empty but the shell is still working.
+   */
+  private isVmBusy(vm: { vm_id: string; busy_until?: number }, now: number): boolean {
+    return this.activeExecs.has(vm.vm_id) || (vm.busy_until ?? 0) > now;
   }
 
   async execVm(vmId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
@@ -1548,14 +1575,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   private async execVmLocked(vm: VmRow, execId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
     const vmId = vm.vm_id;
-    const timeoutS = req.timeoutS && req.timeoutS > 0 ? req.timeoutS : 60;
+    const timeoutS = Math.min(req.timeoutS && req.timeoutS > 0 ? Math.ceil(req.timeoutS) : 60, MAX_EXEC_TIMEOUT_S);
     const startedAt = Date.now();
     // The command is about to run: it counts as activity now, not when it finishes, and the row and
     // ref leases must outlive it. Otherwise the idle reaper (60 s default) SIGKILLs anything longer.
+    // busy_until is the durable form of activeExecs: a reaper on a fresh isolate honours it too.
     const keepAliveUntil = startedAt + timeoutS * 1000 + EXEC_LEASE_GRACE_MS;
     this.sql.exec(
-      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?) WHERE vm_id = ?`,
+      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?)
+       WHERE vm_id = ?`,
       startedAt,
+      keepAliveUntil,
       keepAliveUntil,
       vmId,
     );
@@ -1909,14 +1939,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (vm.state !== "running") throw new ApiError(400, "invalid_request", `vm "${vmId}" is not running`);
     const lease = await this.leaseRef({ ref: vm.ref, holder: vm.holder, ttlMs: leaseS * 1000 });
     this.sql.exec(
-      `UPDATE vms SET lease_epoch = ?, lease_expires_at = ?, last_active_at = ? WHERE vm_id = ?`,
+      `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ? WHERE vm_id = ?`,
       lease.epoch,
       lease.expiresAt,
       Date.now(),
       vmId,
     );
     await this.scheduleReapAlarm();
-    return { vmId, state: "running", leaseExpiresAt: lease.expiresAt };
+    return { vmId, state: "running", leaseExpiresAt: Math.max(lease.expiresAt, vm.lease_expires_at) };
   }
 
   async stopVm(vmId: string): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
@@ -1940,7 +1970,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (vm.state !== "running") {
       return { vmId: vm.vm_id, state: vm.state, commit: vm.head_commit, unbilledMs: 0 };
     }
-    if (this.activeExecs.has(vmId) && !opts?.force) {
+    if (this.isVmBusy(vm, Date.now()) && !opts?.force) {
       return { vmId: vm.vm_id, state: "running", commit: vm.head_commit, unbilledMs: 0 };
     }
     const inProgress = this.stopping.get(vmId);
@@ -2068,22 +2098,31 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       leaseExpiresAt: vm.lease_expires_at,
       idleTimeoutS: vm.idle_timeout_s,
       syncFailures: vm.sync_failures ?? 0,
-      execInFlight: this.activeExecs.has(vm.vm_id),
+      execInFlight: this.isVmBusy(vm, Date.now()),
+      busyUntil: vm.busy_until ?? 0,
     }));
   }
 
   private async scheduleReapAlarm(): Promise<void> {
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
       idle_timeout_s: number;
       lease_expires_at: number;
+      busy_until: number;
     }>;
+    const now = Date.now();
     let nextAt = Number.POSITIVE_INFINITY;
     for (const vm of running) {
       if (this.activeExecs.has(vm.vm_id)) continue; // execVm re-arms when it finishes
+      if (vm.busy_until > now) {
+        // Busy per the durable marker only (this isolate did not dispatch it): look again when the
+        // command's deadline has passed.
+        nextAt = Math.min(nextAt, vm.busy_until);
+        continue;
+      }
       if (vm.lease_expires_at > 0) nextAt = Math.min(nextAt, vm.lease_expires_at);
       if (vm.idle_timeout_s > 0) nextAt = Math.min(nextAt, vm.last_active_at + vm.idle_timeout_s * 1000);
     }
@@ -2101,15 +2140,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const now = Date.now();
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
       idle_timeout_s: number;
       lease_expires_at: number;
+      busy_until: number;
     }>;
     for (const vm of running) {
-      if (this.activeExecs.has(vm.vm_id)) continue;
+      if (this.isVmBusy(vm, now)) continue;
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
       if (leaseExpired || idleExpired) {
