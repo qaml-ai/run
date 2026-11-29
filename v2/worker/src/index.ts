@@ -285,6 +285,9 @@ app.on(["GET", "OPTIONS"], "/.well-known/oauth-protected-resource", (c) =>
 app.on(["GET", "OPTIONS"], "/.well-known/oauth-protected-resource/mcp", (c) =>
   mcpProtectedResourceMetadata(c.req.raw, c.env, "/mcp"),
 );
+app.on(["GET", "OPTIONS"], "/.well-known/oauth-protected-resource/ops/mcp", (c) =>
+  mcpProtectedResourceMetadata(c.req.raw, c.env, "/ops/mcp"),
+);
 app.on(["GET", "OPTIONS"], "/.well-known/oauth-protected-resource/v2/mcp", (c) =>
   mcpProtectedResourceMetadata(c.req.raw, c.env, "/v2/mcp"),
 );

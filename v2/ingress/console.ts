@@ -119,6 +119,8 @@ export interface SessionPayload {
   login?: string | null;
   name?: string | null;
   provider?: ConsoleProvider;
+  /** Email/login came from the sign-in provider, not stored account metadata. */
+  identityVerified?: boolean;
   exp: number;
 }
 
@@ -152,6 +154,7 @@ export async function openConsoleSession(token: string, secret: string, now = Da
         parsed.provider === "github" || parsed.provider === "google" || parsed.provider === "password"
           ? parsed.provider
           : undefined,
+      ...(parsed.identityVerified === true ? { identityVerified: true } : {}),
       exp: parsed.exp,
     };
   } catch {
@@ -192,7 +195,7 @@ function buildCookie(name: string, value: string, url: URL, maxAge: number, path
   return parts.join("; ");
 }
 
-function clearSessionCookies(url: URL): string[] {
+export function clearSessionCookies(url: URL): string[] {
   return [
     buildCookie(COOKIE_NAME, "", url, 0, "/"),
     buildCookie(COOKIE_NAME, "", url, 0, "/console"),
@@ -492,10 +495,11 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         {
           tenantId: acct.data.tenantId,
           apiKey: acct.data.apiKey,
-          email: acct.data.email,
-          login: acct.data.login ?? user.login,
+          email: verifiedEmail,
+          login: user.login,
           name: acct.data.name ?? user.name ?? user.login,
           provider: "github",
+          identityVerified: true,
           exp: Date.now() + SESSION_TTL_SECONDS * 1000,
         },
         env.CONSOLE_SESSION_SECRET!,
@@ -637,10 +641,11 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         {
           tenantId: acct.data.tenantId,
           apiKey: acct.data.apiKey,
-          email: acct.data.email ?? claims.email,
-          login: acct.data.login ?? claims.email,
+          email: claims.email,
+          login: claims.email,
           name: acct.data.name ?? (typeof claims.name === "string" ? claims.name : claims.email),
           provider: "google",
+          identityVerified: true,
           exp: Date.now() + SESSION_TTL_SECONDS * 1000,
         },
         env.CONSOLE_SESSION_SECRET!,

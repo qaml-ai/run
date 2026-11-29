@@ -1,4 +1,4 @@
-import { handleConsoleRequest, readConsoleSessionFromRequest, type ConsoleEnv } from "./console.ts";
+import { clearSessionCookies, handleConsoleRequest, readConsoleSessionFromRequest, type ConsoleEnv } from "./console.ts";
 import { handleOpsRequest, type OpsEnv } from "./ops.ts";
 
 export interface Env extends ConsoleEnv, OpsEnv {
@@ -45,6 +45,7 @@ function legacyRetired(): Response {
 
 async function forwardOAuthToV2(request: Request, env: Env, pathname: string): Promise<Response> {
   const forwarded = new Request(request.url, request);
+  let legacyIdentity = false;
   // Never trust client-supplied internal auth/session headers
   forwarded.headers.delete("x-admin-key");
   forwarded.headers.delete("x-oauth-session");
@@ -53,6 +54,7 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
     const session = await readConsoleSessionFromRequest(request, env);
     const tenantId = session?.tenantId || parseTenantIdFromApiKey(session?.apiKey);
     if (session && tenantId) {
+      legacyIdentity = !session.identityVerified && session.provider !== "password";
       forwarded.headers.set("X-Admin-Key", env.ADMIN_SECRET);
       forwarded.headers.set(
         "X-OAuth-Session",
@@ -61,12 +63,23 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
           email: session.email ?? null,
           login: session.login ?? null,
           name: session.name ?? null,
+          // Older cookies may contain stored account emails, not the identity
+          // verified by the sign-in provider. Ops consent must reauthenticate.
+          provider: session.identityVerified || session.provider === "password" ? session.provider ?? null : null,
         }),
       );
     }
   }
 
-  return env.V2.fetch(forwarded);
+  const response = await env.V2.fetch(forwarded);
+  if (legacyIdentity && response.status === 302 && response.headers.get("location")?.startsWith("/console/sign-in?")) {
+    // Ops consent requires fresh provider verification. The console SPA would
+    // otherwise reuse the old cookie instead of displaying its sign-in form.
+    const headers = new Headers(response.headers);
+    for (const cookie of clearSessionCookies(new URL(request.url))) headers.append("Set-Cookie", cookie);
+    return new Response(response.body, { status: response.status, headers });
+  }
+  return response;
 }
 
 export default {

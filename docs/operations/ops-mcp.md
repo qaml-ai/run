@@ -9,9 +9,20 @@ It exposes the same report JSON as the `/ops` dashboard, across accounts. The MC
 claude mcp add --transport http camelrun-ops https://run.camelai.com/ops/mcp
 ```
 
-Open `/mcp` in Claude Code and sign in through Cloudflare Access. Access handles the OAuth sign-in and its
-`WWW-Authenticate: Cloudflare-Access resource_metadata=...` challenge. The Worker verifies the resulting Access
-JWT through the existing dashboard operator check; this endpoint does not have a separate OAuth server or allowlist.
+Open `/mcp` in Claude Code and sign in to camelRun. The endpoint uses camelRun's existing OAuth authorization
+server. Its public discovery document is `https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp`.
+The access token must be issued for the resource `https://run.camelai.com/ops/mcp`; a token issued for `/mcp`
+or an agent MCP endpoint cannot authorize an ops request. Signing in does not grant operator access.
+An older console session must sign in again before accessing the ops dashboard, API or MCP endpoint. This ensures
+the operator identity comes from the sign-in provider.
+
+Cloudflare Access must have a **Bypass** policy for these two exact paths:
+
+- `/ops/mcp`
+- `/.well-known/oauth-protected-resource/ops/mcp`
+
+Keep the rest of `/ops` behind Access. These path exceptions let the MCP client discover and use camelRun OAuth;
+the Worker still authenticates and authorizes every ops MCP request. Do not bypass `/ops/*`.
 
 The old `/v1/ops/mcp` URL remains retired and returns `410 V1_OPERATION_RETIRED`.
 
@@ -23,9 +34,16 @@ Every request uses `authorizeOpsRequest` in `v2/ingress/ops.ts`, exactly like `/
   header must match the verified email. The existing `OPS_ALLOWED_EMAILS` / `AGENT_ADMIN_EMAILS` restriction applies.
 - A valid `cr_console` session for an allowed operator, using the dashboard's existing verified-provider,
   email-domain, email-allowlist and GitHub-login rules.
+- A camelRun OAuth bearer token for the ops MCP resource, whose tenant's verified Google or GitHub sign-in
+  identity passes those same console rules: email in `OPS_ALLOWED_EMAILS` or `AGENT_ADMIN_EMAILS`, email domain
+  `camelai.com` or `qaml.ai`, or GitHub login in `OPS_ALLOWED_GITHUB`. Account profile edits and identity headers
+  supplied by the caller do not grant operator access. Password sign-in does not qualify. No additional
+  tenant-ID allowlist or environment setting is required.
 - A direct `X-Admin-Key` matching the ingress `ADMIN_SECRET`, for operator scripts.
 
-An unauthenticated request returns 401 and a forbidden operator returns 403 before a tool runs. Each report request
+An unauthenticated request returns 401 with
+`WWW-Authenticate: Bearer resource_metadata="https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp"`.
+A valid token for a non-allowlisted tenant returns 403 before a tool runs. Each report request
 uses the `V2` service binding, with `X-Admin-Key` supplied by ingress and `X-Ops-Viewer` set to the authenticated
 operator. Browser cross-site requests are rejected; no additional browser mutation permission is needed to read
 reports through MCP.
@@ -86,3 +104,8 @@ ingress date (`2026-11-19`); it cannot verify the newer date's behavior.
 so MCP clients could not initialize or read the v2 dashboard reports. The fix restores ten explicit GET tools at
 `/ops/mcp`, behind the dashboard's shared operator check, with ingress authentication, discovery and forwarding
 tests. The old v1 route stays retired.
+
+**V2-L3 — Cloudflare Access sign-in blocks MCP clients.** The Access resource metadata offers `cloudflared`
+authentication, which Claude Code cannot use to sign in to this endpoint. The fix adds the existing camelRun
+OAuth authorization server, a token bound to the ops resource, and the console's verified operator allowlist.
+Only the MCP endpoint and its protected-resource metadata may bypass Access; the rest of `/ops` stays protected.

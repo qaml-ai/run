@@ -116,6 +116,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     },
     ADMIN_SECRET: ADMIN_KEY,
     CONSOLE_SESSION_SECRET,
+    OPS_ALLOWED_EMAILS: "alice@example.com",
     ASSETS: {
       fetch: async () => new Response("<!doctype html><html><body>console</body></html>", { status: 200, headers: { "content-type": "text/html" } }),
     },
@@ -153,6 +154,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     ["/.well-known/oauth-protected-resource", `${ORIGIN}/mcp`],
     ["/.well-known/oauth-protected-resource/mcp", `${ORIGIN}/mcp`],
     ["/.well-known/oauth-protected-resource/v2/mcp", `${ORIGIN}/v2/mcp`],
+    ["/.well-known/oauth-protected-resource/ops/mcp", `${ORIGIN}/ops/mcp`],
   ] as const) {
     const res = await ingressFetch(metaPath);
     assert.equal(res.status, 200, metaPath);
@@ -275,6 +277,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       login: alice.email,
       name: "Alice User",
       provider: "google",
+      identityVerified: true,
       exp: Date.now() + 3600_000,
     },
     CONSOLE_SESSION_SECRET,
@@ -367,6 +370,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       code: authCode,
       redirect_uri: redirectUri,
       code_verifier: codeVerifier,
+      resource: `${ORIGIN}/mcp`,
     }).toString(),
   });
   assert.equal(tokenRes.status, 200);
@@ -524,6 +528,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       grant_type: "refresh_token",
       client_id: client.client_id,
       refresh_token: tokens.refresh_token,
+      resource: `${ORIGIN}/mcp`,
     }).toString(),
   });
   assert.equal(refreshRes.status, 200);
@@ -613,4 +618,174 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.equal(chatgptSource.signups, 1);
   assert.equal(chatgptSource.made_agent, 1);
   assert.equal(chatgptSource.activated, 1);
+
+
+  // 11. Ops uses the same authorization server, with a resource bound to the consent and grant.
+  const opsResource = `${ORIGIN}/ops/mcp`;
+  const legacyCookie = await sealConsoleSession({
+    tenantId: alice.tenantId, apiKey: alice.apiKey, email: alice.email,
+    provider: "google", exp: Date.now() + 3600_000,
+  }, CONSOLE_SESSION_SECRET);
+  const legacyOpsParams = new URLSearchParams(authQuery);
+  legacyOpsParams.set("resource", opsResource);
+  for (const method of ["GET", "POST"]) {
+    const legacyConsent = await ingressFetch(`/oauth/authorize${method === "GET" ? `?${legacyOpsParams}` : ""}`, {
+      method,
+      headers: { Cookie: `cr_console=${legacyCookie}`, "Content-Type": "application/x-www-form-urlencoded" },
+      ...(method === "POST" ? { body: legacyOpsParams.toString() } : {}),
+    });
+    assert.equal(legacyConsent.status, 302);
+    assert.ok(legacyConsent.headers.get("location")?.startsWith("/console/sign-in?next="));
+    const cleared = legacyConsent.headers.get("set-cookie") ?? "";
+    assert.match(cleared, /cr_console=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+    assert.match(cleared, /cr_console=; Path=\/console; HttpOnly; SameSite=Lax; Max-Age=0/);
+  }
+  const legacyHostedConsent = await ingressFetch(`/oauth/authorize?${authQuery}`, {
+    headers: { Cookie: `cr_console=${legacyCookie}` },
+  });
+  assert.equal(legacyHostedConsent.status, 200, "hosted MCP keeps using existing console sessions");
+  assert.doesNotMatch(legacyHostedConsent.headers.get("set-cookie") ?? "", /cr_console=/);
+  const issueForResource = async (resource: string | null, cookie = sessionCookie) => {
+    const query = new URLSearchParams(authQuery);
+    if (resource !== null) query.set("resource", resource);
+    const consent = await ingressFetch(`/oauth/authorize?${query}`, {
+      headers: { Cookie: `cr_console=${cookie}` },
+    });
+    assert.equal(consent.status, 200);
+    const html = await consent.text();
+    const csrf = /name="csrf_token"\s+value="([^"]+)"/.exec(html)?.[1];
+    const nonce = /cr_oauth_csrf=([^;]+)/.exec(consent.headers.get("set-cookie") ?? "")?.[1];
+    assert.ok(csrf);
+    assert.ok(nonce);
+    if (resource === opsResource) assert.match(html, /read operational data across camelRun accounts/);
+    const consentHeaders = {
+      Cookie: `cr_console=${cookie}; cr_oauth_csrf=${nonce}`,
+      Origin: ORIGIN,
+      "Content-Type": "application/x-www-form-urlencoded",
+    };
+    const changedResource = new URLSearchParams(query);
+    changedResource.set("resource", resource === opsResource ? `${ORIGIN}/mcp` : opsResource);
+    changedResource.set("decision", "allow");
+    changedResource.set("csrf_token", csrf);
+    const changedConsent = await ingressFetch("/oauth/authorize", {
+      method: "POST", headers: consentHeaders, body: changedResource.toString(),
+    });
+    assert.equal(changedConsent.status, 403, "consent cannot be reused for another resource");
+
+    query.set("decision", "allow");
+    query.set("csrf_token", csrf);
+    const approved = await ingressFetch("/oauth/authorize", {
+      method: "POST", headers: consentHeaders, body: query.toString(),
+    });
+    assert.equal(approved.status, 302);
+    const code = new URL(approved.headers.get("location")!).searchParams.get("code");
+    assert.ok(code);
+    const exchange = new URLSearchParams({
+      grant_type: "authorization_code", client_id: client.client_id, code,
+      redirect_uri: redirectUri, code_verifier: codeVerifier,
+    });
+    const changedExchange = new URLSearchParams(exchange);
+    changedExchange.set("resource", resource === opsResource ? `${ORIGIN}/mcp` : opsResource);
+    const rejectedExchange = await ingressFetch("/oauth/token", {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: changedExchange.toString(),
+    });
+    assert.equal(rejectedExchange.status, 400);
+    assert.equal(((await rejectedExchange.json()) as { error: string }).error, "invalid_target");
+    if (resource !== null) exchange.set("resource", resource);
+    const issued = await ingressFetch("/oauth/token", {
+      method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: exchange.toString(),
+    });
+    assert.equal(issued.status, 200);
+    return await issued.json() as { access_token: string; refresh_token: string };
+  };
+
+  const opsTokens = await issueForResource(opsResource);
+  const identityResponse = await worker.fetch(`${ORIGIN}/v2/admin/ops/oauth-identity`, {
+    headers: { "X-Admin-Key": ADMIN_KEY, Authorization: `Bearer ${opsTokens.access_token}` },
+  });
+  assert.equal(identityResponse.status, 200);
+  const identity = await identityResponse.json() as { tenantId: string; email: string; provider: string };
+  assert.equal(identity.tenantId, alice.tenantId);
+  assert.equal(identity.email, alice.email);
+  assert.equal(identity.provider, "google");
+
+  const opsList = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 20, method: "tools/list" }, opsTokens.access_token);
+  assert.equal(opsList.status, 200);
+  assert.ok((await readMcpJson(opsList))?.result?.tools?.length > 0);
+  const opsCall = await postMcp("/ops/mcp", {
+    jsonrpc: "2.0", id: 20, method: "tools/call",
+    params: { name: "account", arguments: { tenant: alice.tenantId, days: 1 } },
+  }, opsTokens.access_token);
+  assert.equal(opsCall.status, 200);
+  const opsCallMessage = await readMcpJson(opsCall);
+  assert.equal(opsCallMessage?.result?.isError, undefined);
+  assert.ok(opsCallMessage?.result?.structuredContent);
+  for (const path of ["/mcp", "/v2/mcp", "/v2/agents/chatgpt-helper/mcp"]) {
+    const refused = await postMcp(path, { jsonrpc: "2.0", id: 21, method: "initialize" }, opsTokens.access_token);
+    assert.equal(refused.status, 401, path);
+  }
+  for (const resource of [`${ORIGIN}/mcp`, `${ORIGIN}/v2/agents/chatgpt-helper/mcp`]) {
+    const wrongResourceTokens = await issueForResource(resource);
+    const refused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 22, method: "tools/list" }, wrongResourceTokens.access_token);
+    assert.equal(refused.status, 401, resource);
+    assert.match(refused.headers.get("www-authenticate") ?? "", /oauth-protected-resource\/ops\/mcp/);
+  }
+  const unboundTokens = await issueForResource(null);
+  const unboundRefused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 23, method: "tools/list" }, unboundTokens.access_token);
+  assert.equal(unboundRefused.status, 401);
+  const otherHostTokens = await issueForResource("https://agents.camelai.dev/ops/mcp");
+  const otherHostRefused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 23, method: "tools/list" }, otherHostTokens.access_token);
+  assert.equal(otherHostRefused.status, 401, "the ops resource includes its origin");
+
+  const outsiderResponse = await adminFetch("/v2/admin/console/oauth-login", {
+    method: "POST", body: JSON.stringify({
+      provider: "google", externalId: "ops-outsider", email: "outsider@example.com", name: "Outside Operator List",
+    }),
+  });
+  assert.equal(outsiderResponse.status, 200);
+  const outsider = await outsiderResponse.json() as { tenantId: string; apiKey: string; email: string };
+  const outsiderCookie = await sealConsoleSession({
+    ...outsider, provider: "google", identityVerified: true, exp: Date.now() + 3600_000,
+  }, CONSOLE_SESSION_SECRET);
+  const outsiderTokens = await issueForResource(opsResource, outsiderCookie);
+  const outsiderRefused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 23, method: "tools/list" }, outsiderTokens.access_token);
+  assert.equal(outsiderRefused.status, 403);
+
+  const passwordCookie = await sealConsoleSession({
+    tenantId: outsider.tenantId, apiKey: outsider.apiKey, email: "alice@example.com", login: "alice@example.com",
+    provider: "password", exp: Date.now() + 3600_000,
+  }, CONSOLE_SESSION_SECRET);
+  const passwordTokens = await issueForResource(opsResource, passwordCookie);
+  const passwordRefused = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 23, method: "tools/list" }, passwordTokens.access_token);
+  assert.equal(passwordRefused.status, 403, "a self-asserted password email cannot grant operator access");
+
+  const changedRefresh = await ingressFetch("/oauth/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token", client_id: client.client_id,
+      refresh_token: opsTokens.refresh_token, resource: `${ORIGIN}/mcp`,
+    }).toString(),
+  });
+  assert.equal(changedRefresh.status, 400);
+  assert.equal(((await changedRefresh.json()) as { error: string }).error, "invalid_target");
+  const refreshedOpsResponse = await ingressFetch("/oauth/token", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "refresh_token", client_id: client.client_id,
+      refresh_token: opsTokens.refresh_token,
+    }).toString(),
+  });
+  assert.equal(refreshedOpsResponse.status, 200);
+  const refreshedOps = await refreshedOpsResponse.json() as { access_token: string };
+  const refreshedOpsList = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 24, method: "tools/list" }, refreshedOps.access_token);
+  assert.equal(refreshedOpsList.status, 200, "refresh retains the ops resource without repeating the parameter");
+  const revokeOps = await ingressFetch("/oauth/revoke", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: client.client_id, token: refreshedOps.access_token }).toString(),
+  });
+  assert.equal(revokeOps.status, 200);
+  const revokedOpsList = await postMcp("/ops/mcp", { jsonrpc: "2.0", id: 25, method: "tools/list" }, refreshedOps.access_token);
+  assert.equal(revokedOpsList.status, 401);
 });

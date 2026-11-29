@@ -91,6 +91,8 @@ interface OAuthCodeRecord {
   tenantId: string;
   email: string | null;
   login: string | null;
+  provider?: OAuthUserSession["provider"];
+  resource?: string | null;
   clientId: string;
   clientName: string;
   clientKind: McpClientKind;
@@ -110,6 +112,8 @@ export interface OAuthGrantRecord {
   scope: string;
   email: string | null;
   login: string | null;
+  provider?: OAuthUserSession["provider"];
+  resource?: string | null;
   createdAt: number;
   usedAt: number | null;
   revokedAt: number | null;
@@ -123,6 +127,7 @@ interface OAuthTokenRecord {
   clientId: string;
   clientKind: McpClientKind;
   scope: string;
+  resource?: string | null;
   createdAt: number;
   expiresAt: number;
   usedAt?: number | null;
@@ -135,6 +140,7 @@ export interface OAuthUserSession {
   email?: string | null;
   login?: string | null;
   name?: string | null;
+  provider?: "github" | "google" | "password" | null;
 }
 
 export interface ResolvedOAuthToken {
@@ -144,6 +150,10 @@ export interface ResolvedOAuthToken {
   clientName: string;
   clientKind: McpClientKind;
   scopes: string[];
+  resource: string | null;
+  email: string | null;
+  login: string | null;
+  provider: OAuthUserSession["provider"];
 }
 
 class OAuthError extends Error {
@@ -432,13 +442,13 @@ function csrfSecret(env: Env): string {
 
 async function mintCsrfToken(
   env: Env,
-  binding: { tenantId: string; clientId: string; redirectUri: string; codeChallenge: string },
+  binding: { tenantId: string; clientId: string; redirectUri: string; codeChallenge: string; resource: string | null },
 ): Promise<{ token: string; nonce: string }> {
   const nonce = randomBase64Url(18);
   const exp = String(Date.now() + CSRF_TTL_MS);
   const mac = await hmacBase64Url(
     csrfSecret(env),
-    `oauth-csrf:${nonce}:${exp}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}`,
+    `oauth-csrf:${nonce}:${exp}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}`,
   );
   return { token: `${nonce}.${exp}.${mac}`, nonce };
 }
@@ -447,7 +457,7 @@ async function verifyCsrfToken(
   env: Env,
   token: string | null,
   cookieNonce: string | undefined,
-  binding: { tenantId: string; clientId: string; redirectUri: string; codeChallenge: string },
+  binding: { tenantId: string; clientId: string; redirectUri: string; codeChallenge: string; resource: string | null },
 ): Promise<boolean> {
   if (!token) return false;
   const parts = token.split(".");
@@ -459,7 +469,7 @@ async function verifyCsrfToken(
   if (cookieNonce !== undefined && !constantTimeEqual(cookieNonce, nonce)) return false;
   const expectedMac = await hmacBase64Url(
     csrfSecret(env),
-    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}`,
+    `oauth-csrf:${nonce}:${expStr}:${binding.tenantId}:${binding.clientId}:${binding.redirectUri}:${binding.codeChallenge}:${binding.resource ?? ""}`,
   );
   return constantTimeEqual(providedMac, expectedMac);
 }
@@ -486,6 +496,9 @@ function getVerifiedConsoleSession(env: Env, request: Request): OAuthUserSession
       email: typeof parsed.email === "string" ? parsed.email : null,
       login: typeof parsed.login === "string" ? parsed.login : null,
       name: typeof parsed.name === "string" ? parsed.name : null,
+      provider: parsed.provider === "github" || parsed.provider === "google" || parsed.provider === "password"
+        ? parsed.provider
+        : null,
     };
   } catch {
     return null;
@@ -599,6 +612,7 @@ async function validateAuthorizationParams(
   state: string | undefined;
   codeChallenge: string;
   scope: string;
+  resource: string | null;
 }> {
   const client = await loadClient(env, params.get("client_id"));
   if (!client) {
@@ -631,6 +645,9 @@ async function validateAuthorizationParams(
     throw fail("invalid_request", "state is too long");
   }
 
+  if (params.getAll("resource").length > 1) {
+    throw fail("invalid_target", "Only one resource target is supported");
+  }
   const resourceParam = params.get("resource");
   if (resourceParam !== null && resourceParam.trim() !== "") {
     const issuerOrigin = oauthIssuerFor(request, env);
@@ -644,6 +661,7 @@ async function validateAuthorizationParams(
         resourceParam === `${orig}/mcp/` ||
         resourceParam === `${orig}/v2/mcp` ||
         resourceParam === `${orig}/v2/mcp/` ||
+        resourceParam === `${orig}/ops/mcp` ||
         (resourceParam.startsWith(`${orig}/v2/agents/`) && /^\/v2\/agents\/[^/]+\/mcp\/?$/.test(resourceParam.slice(orig.length))),
     );
     if (!validResource) {
@@ -652,7 +670,7 @@ async function validateAuthorizationParams(
   }
 
   const scope = normalizeScope(params.get("scope"));
-  return { client, redirectUri, state, codeChallenge, scope };
+  return { client, redirectUri, state, codeChallenge, scope, resource: resourceParam?.trim() ? resourceParam : null };
 }
 
 function redirectWithOAuthParams(
@@ -695,6 +713,7 @@ async function issueTokensForGrant(
     clientId: grant.clientId,
     clientKind: grant.clientKind,
     scope: grant.scope,
+    resource: grant.resource ?? null,
     createdAt: now,
     expiresAt: now + ACCESS_TOKEN_MS,
     revokedAt: null,
@@ -707,6 +726,7 @@ async function issueTokensForGrant(
     clientId: grant.clientId,
     clientKind: grant.clientKind,
     scope: grant.scope,
+    resource: grant.resource ?? null,
     createdAt: now,
     expiresAt: now + REFRESH_TOKEN_MS,
     usedAt: null,
@@ -731,6 +751,24 @@ async function issueTokensForGrant(
   };
 }
 
+function isOpsMcpResource(resource: string | null | undefined): boolean {
+  if (!resource) return false;
+  try {
+    return new URL(resource).pathname === "/ops/mcp";
+  } catch {
+    return false;
+  }
+}
+
+function requireGrantResource(params: URLSearchParams, resource: string | null | undefined): void {
+  const requested = params.get("resource");
+  // Legacy grants can keep exchanging for hosted MCP, but cannot gain an ops binding.
+  const unboundHostedRequest = resource == null && !isOpsMcpResource(requested);
+  if (params.getAll("resource").length > 1 || (requested !== null && requested !== resource && !unboundHostedRequest)) {
+    throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
+  }
+}
+
 /**
  * Verifies an opaque `aro_...` OAuth access token from R2, returning the bound tenant/grant
  * and updating `grant.usedAt` at most once every 5 minutes so R2 writes stay tiny.
@@ -739,6 +777,7 @@ export async function resolveOAuthAccessToken(
   env: Env,
   token: string,
   ctx?: Pick<ExecutionContext, "waitUntil">,
+  expectedResource?: string,
 ): Promise<ResolvedOAuthToken | null> {
   if (!token.startsWith(OAUTH_ACCESS_PREFIX)) return null;
   const hash = await sha256Hex(token);
@@ -750,6 +789,13 @@ export async function resolveOAuthAccessToken(
 
   const grant = await storeGetJson<OAuthGrantRecord>(env, grantKey(record.tenantId, record.grantId));
   if (!grant || grant.revokedAt != null) {
+    return null;
+  }
+  if (expectedResource !== undefined) {
+    // Ops requires an explicitly bound token. Legacy unbound tokens cannot authorize it.
+    if (record.resource !== expectedResource || grant.resource !== expectedResource) return null;
+  } else if (isOpsMcpResource(record.resource) || isOpsMcpResource(grant.resource)) {
+    // An ops grant must not authorize the hosted tenant or per-agent MCP servers.
     return null;
   }
 
@@ -770,6 +816,10 @@ export async function resolveOAuthAccessToken(
     clientName: grant.clientName,
     clientKind: grant.clientKind,
     scopes: grant.scope.split(/\s+/).filter(Boolean),
+    resource: grant.resource ?? null,
+    email: grant.email,
+    login: grant.login,
+    provider: grant.provider ?? null,
   };
 }
 
@@ -963,7 +1013,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
 
     const session = getVerifiedConsoleSession(c.env, c.req.raw);
     const here = `/oauth/authorize?${params.toString()}`;
-    if (!session) {
+    if (!session || (isOpsMcpResource(authReq.resource) && !session.provider)) {
       return new Response(null, {
         status: 302,
         headers: {
@@ -978,6 +1028,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       clientId: authReq.client.clientId,
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
+      resource: authReq.resource,
     });
 
     const destination = escapeHtml(destinationOf(authReq.redirectUri));
@@ -997,13 +1048,16 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
       ...(isLocalHttp ? [] : ["Secure"]),
     ].join("; ");
 
+    const permission = isOpsMcpResource(authReq.resource)
+      ? "read operational data across camelRun accounts using your operator access"
+      : "manage your camelRun agents and MCP tools";
     const html = renderHtmlPage(
       "Connect",
       `<h1>Connect ${escapeHtml(authReq.client.clientName)}?</h1>
 <p class="muted">Signed in as <strong>${escapeHtml(displayIdentity)}</strong></p>
 <p class="destination">Access goes to<br><strong><code>${destination}</code></strong></p>
 <div class="scopes">${scopes.map((s) => `<span class="scope">${escapeHtml(s)}</span>`).join("")}</div>
-<p>An application calling itself <strong>${escapeHtml(authReq.client.clientName)}</strong> <span class="muted">(unverified)</span> is asking to manage your camelRun agents and MCP tools. It acts for this account until you revoke it.</p>
+<p>An application calling itself <strong>${escapeHtml(authReq.client.clientName)}</strong> <span class="muted">(unverified)</span> is asking to ${permission}. It acts for this account until you revoke it.</p>
 <p class="muted">Only approve if you trust <code>${destination}</code>.</p>
 <form method="post" action="/oauth/authorize">
 ${hiddenInputs}
@@ -1053,7 +1107,7 @@ ${hiddenInputs}
     }
 
     const session = getVerifiedConsoleSession(c.env, c.req.raw);
-    if (!session) {
+    if (!session || (isOpsMcpResource(authReq.resource) && !session.provider)) {
       const here = `/oauth/authorize?${params.toString()}`;
       return new Response(null, {
         status: 302,
@@ -1070,6 +1124,7 @@ ${hiddenInputs}
       clientId: authReq.client.clientId,
       redirectUri: authReq.redirectUri,
       codeChallenge: authReq.codeChallenge,
+      resource: authReq.resource,
     });
     if (!csrfOk) {
       return c.html(
@@ -1095,6 +1150,8 @@ ${hiddenInputs}
       tenantId: session.tenantId,
       email: session.email ?? null,
       login: session.login ?? null,
+      provider: session.provider ?? null,
+      resource: authReq.resource,
       clientId: authReq.client.clientId,
       clientName: authReq.client.clientName,
       clientKind: authReq.client.clientKind,
@@ -1131,6 +1188,7 @@ ${hiddenInputs}
         if (record.clientId !== client.clientId) {
           throw new OAuthError("invalid_grant", "The code was issued to another client");
         }
+        requireGrantResource(form, record.resource);
         const providedRedirect = form.get("redirect_uri") ?? record.redirectUri;
         if (providedRedirect !== record.redirectUri) {
           throw new OAuthError("invalid_grant", "redirect_uri differs from the authorization request");
@@ -1163,6 +1221,8 @@ ${hiddenInputs}
           scope: record.scope,
           email: record.email,
           login: record.login,
+          provider: record.provider ?? null,
+          resource: record.resource ?? null,
           createdAt: now,
           usedAt: now,
           revokedAt: null,
@@ -1193,6 +1253,8 @@ ${hiddenInputs}
         if (!grant || grant.revokedAt != null) {
           throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
         }
+
+        requireGrantResource(form, grant.resource);
 
         if (tokenRec.usedAt != null) {
           if (tokenRec.successor && now - tokenRec.usedAt <= REFRESH_GRACE_MS) {

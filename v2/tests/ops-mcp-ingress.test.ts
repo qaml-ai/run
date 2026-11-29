@@ -3,12 +3,16 @@ import { test } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import worker, { type Env } from "../ingress/index.ts";
 import { sealConsoleSession } from "../ingress/console.ts";
 
 const ENDPOINT = "https://run.camelai.com/ops/mcp";
 const ADMIN_SECRET = "test-mcp-admin-secret-0123456789abcdef";
 const SESSION_SECRET = "test-mcp-session-secret-0123456789abcdef";
+const OAUTH_TOKEN = "aro_ops_test_only";
+const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
+const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp",
   "product-signals", "revenue", "tenants", "usage",
@@ -43,6 +47,26 @@ function environment(body: unknown = { ok: true }, status = 200) {
   return { env, calls };
 }
 
+function oauthEnvironment(identity: unknown, identityStatus = 200) {
+  const reportCalls: Request[] = [];
+  const identityCalls: Request[] = [];
+  const env: Env = {
+    ADMIN_SECRET,
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    V2: {
+      async fetch(request: Request): Promise<Response> {
+        if (new URL(request.url).pathname === OAUTH_IDENTITY_PATH) {
+          identityCalls.push(request);
+          return Response.json(identity, { status: identityStatus });
+        }
+        reportCalls.push(request);
+        return Response.json({ tenants: [] });
+      },
+    },
+  };
+  return { env, reportCalls, identityCalls };
+}
+
 function rpc(env: Env, method: string, params: unknown = {}, headers: HeadersInit = { "X-Admin-Key": ADMIN_SECRET }) {
   const mergedHeaders = new Headers(headers);
   if (!mergedHeaders.has("accept")) mergedHeaders.set("Accept", "application/json, text/event-stream");
@@ -60,6 +84,7 @@ async function sessionCookie(email: string, provider: "google" | "password" = "g
     apiKey: "cr_live_tnt_mcp_test.test_only",
     email,
     provider,
+    identityVerified: true,
     exp: Date.now() + 60_000,
   }, SESSION_SECRET);
   return `cr_console=${token}`;
@@ -81,8 +106,107 @@ test("ops MCP rejects unauthenticated requests and forged Access identity before
     assert.equal(response.status, 401);
     assert.deepEqual(await response.json(), { error: "sign_in_required" });
     assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("www-authenticate"), `Bearer resource_metadata="${RESOURCE_METADATA}"`);
   }
   assert.equal(calls.length, 0);
+});
+
+test("ops MCP accepts verified OAuth operators and forwards their identity to reports", async () => {
+  const cases = [
+    { identity: { provider: "google", email: "Operator@camelai.com", login: null }, viewer: "operator@camelai.com" },
+    { identity: { provider: "github", email: "operator@qaml.ai", login: "operator" }, viewer: "operator@qaml.ai" },
+    { identity: { provider: "google", email: "external@example.com", login: null }, viewer: "external@example.com", allowEmails: "external@example.com" },
+    { identity: { provider: "github", email: "admin@example.com", login: "admin" }, viewer: "admin@example.com", adminEmails: "admin@example.com" },
+    { identity: { provider: "github", email: null, login: "GithubOperator" }, viewer: "GithubOperator", allowGithub: "githuboperator" },
+  ];
+  for (const { identity, viewer, allowEmails, adminEmails, allowGithub } of cases) {
+    const { env, reportCalls, identityCalls } = oauthEnvironment({ tenantId: "tnt_operator", ...identity });
+    env.OPS_ALLOWED_EMAILS = allowEmails;
+    env.AGENT_ADMIN_EMAILS = adminEmails;
+    env.OPS_ALLOWED_GITHUB = allowGithub;
+    const response = await rpc(env, "tools/call", { name: "tenants" }, {
+      Authorization: `Bearer ${OAUTH_TOKEN}`,
+      "X-Ops-Viewer": "forged@camelai.com",
+      "X-OAuth-Session": JSON.stringify({ tenantId: "tnt_forged", email: "forged@camelai.com" }),
+    });
+    assert.equal(response.status, 200, JSON.stringify(identity));
+    assert.equal((await response.json() as RpcBody).result?.isError ?? false, false);
+    assert.equal(identityCalls.length, 1);
+    assert.equal(identityCalls[0]!.method, "GET");
+    assert.equal(identityCalls[0]!.headers.get("authorization"), `Bearer ${OAUTH_TOKEN}`);
+    assert.equal(identityCalls[0]!.headers.get("x-admin-key"), ADMIN_SECRET);
+    assert.equal(identityCalls[0]!.headers.get("x-oauth-session"), null);
+    assert.equal(identityCalls[0]!.headers.get("x-ops-viewer"), null);
+    assert.equal(reportCalls.length, 1);
+    assert.equal(new URL(reportCalls[0]!.url).pathname, "/v2/admin/ops/tenants");
+    assert.equal(reportCalls[0]!.headers.get("x-ops-viewer"), viewer);
+    assert.equal(reportCalls[0]!.headers.get("authorization"), null);
+  }
+});
+
+test("ops MCP refuses OAuth identities outside the verified operator allowlist before report calls", async () => {
+  const identities = [
+    { provider: "google", email: "operator@camelai.com.evil.example", login: "operator" },
+    { provider: "password", email: "operator@camelai.com", login: "operator" },
+    { email: "operator@camelai.com", login: "operator" },
+    { provider: "google", email: "outsider@example.com", login: "operator" },
+  ];
+  for (const identity of identities) {
+    const { env, reportCalls, identityCalls } = oauthEnvironment({ tenantId: "tnt_outsider", ...identity });
+    env.OPS_ALLOWED_GITHUB = "operator";
+    const response = await rpc(env, "tools/call", { name: "tenants" }, {
+      Authorization: `Bearer ${OAUTH_TOKEN}`,
+      "X-Ops-Viewer": "operator@camelai.com",
+    });
+    assert.equal(response.status, 403, JSON.stringify(identity));
+    assert.deepEqual(await response.json(), { error: "admin_required" });
+    assert.equal(identityCalls.length, 1);
+    assert.equal(reportCalls.length, 0);
+  }
+});
+
+test("ops MCP challenges rejected OAuth tokens before report calls", async () => {
+  const { env, reportCalls, identityCalls } = oauthEnvironment({ error: "invalid_token" }, 401);
+  const response = await rpc(env, "tools/call", { name: "tenants" }, {
+    Authorization: "Bearer aro_other_resource_test_only",
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("www-authenticate"), `Bearer resource_metadata="${RESOURCE_METADATA}"`);
+  assert.equal(identityCalls.length, 1);
+  assert.equal(reportCalls.length, 0);
+});
+
+test("OAuth bearer access is limited to the exact ops MCP route", async () => {
+  const { env, reportCalls, identityCalls } = oauthEnvironment({
+    tenantId: "tnt_operator", provider: "google", email: "operator@camelai.com", login: null,
+  });
+  for (const path of ["/ops/api/tenants", "/ops/api/health", "/ops/", "/ops/mcp/", "/ops/mcp/tenants"]) {
+    const response = await worker.fetch(new Request(`https://run.camelai.com${path}`, {
+      headers: { Authorization: `Bearer ${OAUTH_TOKEN}` },
+    }), env);
+    assert.equal(response.status, path.startsWith("/ops/api/") ? 401 : 302, path);
+    assert.equal(response.headers.get("www-authenticate"), null, path);
+  }
+  assert.equal(identityCalls.length, 0);
+  assert.equal(reportCalls.length, 0);
+});
+
+test("ops OAuth protected-resource discovery is public and forwards to the v2 server", async () => {
+  const metadata = {
+    resource: ENDPOINT,
+    authorization_servers: ["https://run.camelai.com"],
+    scopes_supported: ["agents"],
+    bearer_methods_supported: ["header"],
+  };
+  const { env, calls } = environment(metadata);
+  for (const method of ["GET", "OPTIONS"]) {
+    const response = await worker.fetch(new Request(RESOURCE_METADATA, { method }), env);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), metadata);
+    assert.equal(calls.at(-1)!.url, RESOURCE_METADATA);
+    assert.equal(calls.at(-1)!.method, method);
+    assert.equal(calls.at(-1)!.headers.get("x-admin-key"), null);
+  }
 });
 
 test("ops MCP rejects non-operators and unverified password identities with 403", async () => {
@@ -96,6 +220,36 @@ test("ops MCP rejects non-operators and unverified password identities with 403"
     assert.deepEqual(await response.json(), { error: "admin_required" });
   }
   assert.equal(calls.length, 0);
+});
+
+test("ops MCP requires legacy console cookies to reauthenticate before any report call", async () => {
+  const { env, calls } = environment();
+  env.OPS_ALLOWED_GITHUB = "legacy-operator";
+  for (const provider of ["google", "github"] as const) {
+    for (const identityVerified of [undefined, false]) {
+      const token = await sealConsoleSession({
+        tenantId: "tnt_legacy_operator",
+        apiKey: "cr_live_tnt_legacy_operator.test_only",
+        email: "operator@camelai.com",
+        login: "legacy-operator",
+        provider,
+        identityVerified,
+        exp: Date.now() + 60_000,
+      }, SESSION_SECRET);
+      const response = await rpc(env, "tools/call", { name: "tenants" }, {
+        Cookie: `cr_console=${token}`,
+        "X-Ops-Viewer": "operator@camelai.com",
+      });
+      assert.equal(response.status, 401);
+      assert.deepEqual(await response.json(), { error: "sign_in_required" });
+      assert.equal(response.headers.get("www-authenticate"), `Bearer resource_metadata="${RESOURCE_METADATA}"`);
+      const cleared = response.headers.getSetCookie();
+      assert.equal(cleared.length, 2);
+      assert.ok(cleared.every(cookie => cookie.startsWith("cr_console=;") && /(?:^|; )Max-Age=0(?:;|$)/.test(cookie)));
+      assert.deepEqual(cleared.map(cookie => /(?:^|; )Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"]);
+      assert.equal(calls.length, 0);
+    }
+  }
 });
 
 test("ops MCP rejects authenticated cross-origin browser requests before backend calls", async () => {
@@ -294,6 +448,76 @@ test("the SDK HTTP client can initialize, discover tools, and call an ops report
     assert.deepEqual(result.structuredContent, report);
     assert.equal(calls.length, 1);
     assert.equal(new URL(calls[0]!.url).pathname, "/v2/admin/ops/tenants");
+  } finally {
+    await client.close();
+  }
+});
+
+test("the SDK HTTP client discovers ops OAuth and requests the ops resource", async () => {
+  const origin = "https://run.camelai.com";
+  const discoveryPaths: string[] = [];
+  const env: Env = {
+    ADMIN_SECRET,
+    V2: {
+      async fetch(request: Request): Promise<Response> {
+        const path = new URL(request.url).pathname;
+        discoveryPaths.push(path);
+        if (path === "/.well-known/oauth-protected-resource/ops/mcp") {
+          return Response.json({
+            resource: ENDPOINT,
+            authorization_servers: [origin],
+            scopes_supported: ["agents"],
+            bearer_methods_supported: ["header"],
+          });
+        }
+        assert.equal(path, "/.well-known/oauth-authorization-server");
+        return Response.json({
+          issuer: origin,
+          authorization_endpoint: `${origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          registration_endpoint: `${origin}/oauth/register`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+          scopes_supported: ["agents"],
+        });
+      },
+    },
+  };
+  let authorizationUrl: URL | undefined;
+  let verifier: string | undefined;
+  const authProvider: OAuthClientProvider = {
+    redirectUrl: "http://127.0.0.1:4321/callback",
+    clientMetadata: {
+      redirect_uris: ["http://127.0.0.1:4321/callback"],
+      client_name: "ops SDK discovery test",
+      token_endpoint_auth_method: "none",
+    },
+    clientInformation: () => ({ client_id: "mcp_sdk_ops_test_only" }),
+    tokens: () => undefined,
+    saveTokens: () => { assert.fail("Discovery must not issue tokens without user consent"); },
+    redirectToAuthorization: (url) => { authorizationUrl = url; },
+    saveCodeVerifier: (value) => { verifier = value; },
+    codeVerifier: () => verifier ?? "",
+  };
+  const client = new Client({ name: "ops-sdk-discovery", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(ENDPOINT), {
+    authProvider,
+    fetch: (url, init) => worker.fetch(new Request(url, init), env),
+  });
+  try {
+    await assert.rejects(client.connect(transport), UnauthorizedError);
+    assert.deepEqual(discoveryPaths, [
+      "/.well-known/oauth-protected-resource/ops/mcp",
+      "/.well-known/oauth-authorization-server",
+    ]);
+    assert.ok(authorizationUrl);
+    assert.equal(authorizationUrl.origin + authorizationUrl.pathname, `${origin}/oauth/authorize`);
+    assert.equal(authorizationUrl.searchParams.get("resource"), ENDPOINT);
+    assert.equal(authorizationUrl.searchParams.get("code_challenge_method"), "S256");
+    assert.equal(authorizationUrl.searchParams.get("scope"), "agents");
+    assert.ok(verifier);
   } finally {
     await client.close();
   }
