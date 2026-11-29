@@ -46,6 +46,47 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   const existingLogin = await request("/v2/admin/console/password-login", { email: "PASSWORD@example.com", password: "test-password-long" });
   assert.equal(existingLogin.status, 200);
   assert.equal((await existingLogin.json() as { tenantId: string }).tenantId, passwordTenant.tenantId);
+  // Verifying an email with OAuth must not preserve a password an attacker
+  // registered before the actual email owner arrived.
+  const passwordBefore = await (await request("/_test/console-account", { identityKeys: ["email:password@example.com"] })).json() as { id: string; sealedConsoleKey: string };
+  const passwordLink = await oauth("password@example.com", { externalId: "actual-email-owner" });
+  assert.equal(passwordLink.status, 409);
+  assert.match((await passwordLink.json() as { error: { message: string } }).error.message, /Sign in with its password, or contact support/);
+  assert.equal((await status(passwordTenant.tenantId)).verified, false);
+  const directPasswordLink = await request("/_test/console-save", {
+    accountId: passwordBefore.id, tenantId: passwordTenant.tenantId,
+    identityKeys: ["google:new-email-owner", "email:password@example.com"],
+    sealedConsoleKey: "test-only-invalid-replacement",
+  });
+  assert.equal(directPasswordLink.status, 409, "save repeats the password-link check atomically");
+  const passwordAfter = await (await request("/_test/console-account", { identityKeys: ["email:password@example.com"] })).json() as { sealedConsoleKey: string };
+  assert.equal(passwordAfter.sealedConsoleKey, passwordBefore.sealedConsoleKey);
+  assert.equal((await request("/v2/admin/console/password-login", { email: "password@example.com", password: "test-password-long" })).status, 200);
+
+  const victimResponse = await oauth("victim-original@example.com", { externalId: "stable-victim", login: "old-name" });
+  assert.equal(victimResponse.status, 200);
+  const victim = await victimResponse.json() as { tenantId: string; apiKey: string };
+  assert.equal((await oauth("victim-original@example.com", { externalId: "stable-victim", login: "new-name" })).status, 200);
+  const blockedAlias = await oauth("new-username-owner@example.com", { externalId: "different-stable-id", login: "old-name" }, "invite");
+  assert.equal(blockedAlias.status, 403, "a recycled username does not bypass new-account invite admission");
+  const nextOwner = await oauth("new-username-owner@example.com", { externalId: "different-stable-id", login: "old-name" });
+  assert.equal(nextOwner.status, 200);
+  assert.notEqual((await nextOwner.json() as { tenantId: string }).tenantId, victim.tenantId);
+
+  const victimAccount = await (await request("/_test/console-account", { identityKeys: ["github:stable-victim"] })).json() as { id: string; sealedConsoleKey: string };
+  const staleAlias = await request("/_test/console-save", {
+    accountId: victimAccount.id, tenantId: victim.tenantId,
+    identityKeys: ["github:stale-other-id", "github_login:old-name"],
+    sealedConsoleKey: "test-only-invalid-replacement",
+  });
+  assert.equal(staleAlias.status, 409, "save rechecks a username that acquired an immutable ID after lookup");
+  const mismatchedTenant = await request("/_test/console-save", {
+    accountId: victimAccount.id, tenantId: "tnt_different",
+    identityKeys: ["github:stable-victim"], sealedConsoleKey: "test-only-invalid-replacement",
+  });
+  assert.equal(mismatchedTenant.status, 409);
+  const victimAfter = await (await request("/_test/console-account", { identityKeys: ["github:stable-victim"] })).json() as { sealedConsoleKey: string };
+  assert.equal(victimAfter.sealedConsoleKey, victimAccount.sealedConsoleKey, "refused saves preserve the account's key");
   assert.equal((await signup("bad@mailinator.com", "open")).status, 400);
   assert.equal((await signup("bad@sub.throwaway.example", "open")).status, 400);
 

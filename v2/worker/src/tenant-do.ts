@@ -3731,6 +3731,38 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
+  private consoleOAuthKey(keys: string[]): string | undefined {
+    return keys.find(key => /^(github|google):/.test(key));
+  }
+
+  private assertConsoleOAuthLink(account: NonNullable<ReturnType<TenantDO["readConsoleAccountById"]>>, keys: string[]): void {
+    const oauthKey = this.consoleOAuthKey(keys);
+    if (!oauthKey || !account.passwordHash) return;
+    const alreadyLinked = this.ctx.storage.sql.exec(
+      "SELECT 1 FROM console_identities WHERE identity_key = ?1 AND account_id = ?2", oauthKey, account.id,
+    ).toArray().length > 0;
+    if (!alreadyLinked) {
+      // No sender currently verifies password signups. Email ownership alone must
+      // not retain a password that somebody else may have registered first.
+      throw new ApiError(409, "account_link_required", "This email already has a password account. Sign in with its password, or contact support to recover the account and link GitHub or Google.");
+    }
+  }
+
+  private saveConsoleIdentity(key: string, accountId: string, now: number): void {
+    const previous = this.ctx.storage.sql.exec<{ account_id: string }>(
+      "SELECT account_id FROM console_identities WHERE identity_key = ?1", key,
+    ).toArray()[0];
+    if (previous && previous.account_id !== accountId) {
+      // Usernames can be recycled. A new account can authenticate by its stable
+      // provider ID without transferring an older account's username alias.
+      if (key.startsWith("github_login:")) return;
+      throw new ApiError(409, "identity_conflict", "This sign-in identity changed during account creation. Please sign in again.");
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO console_identities (identity_key, account_id, created_at) VALUES (?1, ?2, ?3)", key, accountId, now,
+    );
+  }
+
   private findConsoleAccountByIdentityKeys(keys: string[]): ReturnType<TenantDO["readConsoleAccountById"]> {
     for (const key of keys) {
       if (!key) continue;
@@ -3739,7 +3771,15 @@ export class TenantDO extends DurableObject<Env> {
         .toArray()[0];
       if (ident) {
         const acct = this.readConsoleAccountById(ident.account_id);
-        if (acct) return acct;
+        if (!acct) continue;
+        if (key.startsWith("github_login:") && keys.some(candidate => candidate.startsWith("github:"))) {
+          const bound = this.ctx.storage.sql.exec<{ identity_key: string }>(
+            "SELECT identity_key FROM console_identities WHERE account_id = ?1 AND identity_key LIKE 'github:%'", acct.id,
+          ).toArray();
+          if (bound.length > 0 && !bound.some(identity => keys.includes(identity.identity_key))) continue;
+        }
+        this.assertConsoleOAuthLink(acct, keys);
+        return acct;
       }
     }
     return null;
@@ -3765,7 +3805,11 @@ export class TenantDO extends DurableObject<Env> {
       const row = this.ctx.storage.sql
         .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, input.email)
         .toArray()[0];
-      if (row) return this.readConsoleAccountById(row.id);
+      if (row) {
+        const account = this.readConsoleAccountById(row.id);
+        if (account) this.assertConsoleOAuthLink(account, input.identityKeys);
+        return account;
+      }
     }
     return null;
   }
@@ -3807,6 +3851,18 @@ export class TenantDO extends DurableObject<Env> {
       if (input.requireNewEmail && existing) {
         throw new ApiError(409, "email_exists", "An account with this email already exists");
       }
+      if (existing && existing.tenantId !== input.tenantId) {
+        throw new ApiError(409, "account_changed", "This account changed during sign-in. Please sign in again.");
+      }
+      if (existing) {
+        this.assertConsoleOAuthLink(existing, input.identityKeys);
+        if (input.accountId && this.consoleOAuthKey(input.identityKeys)) {
+          const current = this.findConsoleAccountByIdentityKeys(input.identityKeys);
+          if (!current || current.id !== existing.id) {
+            throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
+          }
+        }
+      }
 
       if (existing) {
         const nextEmail = existing.email ?? input.email ?? null;
@@ -3831,14 +3887,7 @@ export class TenantDO extends DurableObject<Env> {
         );
         for (const key of input.identityKeys) {
           if (!key) continue;
-          this.ctx.storage.sql.exec(
-            `INSERT INTO console_identities (identity_key, account_id, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(identity_key) DO UPDATE SET account_id = excluded.account_id`,
-            key,
-            existing.id,
-            now,
-          );
+          this.saveConsoleIdentity(key, existing.id, now);
         }
         return {
           id: existing.id,
@@ -3868,14 +3917,7 @@ export class TenantDO extends DurableObject<Env> {
       );
       for (const key of input.identityKeys) {
         if (!key) continue;
-        this.ctx.storage.sql.exec(
-          `INSERT INTO console_identities (identity_key, account_id, created_at)
-           VALUES (?1, ?2, ?3)
-           ON CONFLICT(identity_key) DO UPDATE SET account_id = excluded.account_id`,
-          key,
-          accountId,
-          now,
-        );
+        this.saveConsoleIdentity(key, accountId, now);
       }
       return {
         id: accountId,
