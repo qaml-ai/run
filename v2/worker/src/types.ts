@@ -27,6 +27,11 @@ export interface Env {
   CODEMODE_SANDBOX?: DurableObjectNamespace;
   ADMIN_SECRET: string;
   VAULT_SECRET: string;
+  CONSOLE_SESSION_SECRET?: string;
+  SCAN_LOGIN_ADMIN_TOKEN?: string;
+  SCAN_LOGIN_SECRET?: string;
+  SCAN_LOGIN_USER?: string;
+  SCAN_LOGIN_IPS?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_MODE?: "test" | "live";

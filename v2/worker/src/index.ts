@@ -61,6 +61,7 @@ import {
   servePerAgentMcp,
 } from "./hosted-mcp.ts";
 import { listV2Models } from "./models.ts";
+import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
 import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
 import {
@@ -70,10 +71,11 @@ import {
   recordSignupSourceOnce,
 } from "./ops-metadata.ts";
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
+import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
-import { getTenantStub, TenantDO } from "./tenant-do.ts";
+import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
   handleAdminElevenLabsDiagnostics,
@@ -2206,6 +2208,9 @@ app.post("/v2/admin/console/link", async (c) => {
   if (!tenantId) {
     throw new ApiError(400, "invalid_request", "`tenantId` is required");
   }
+  if (isScanLoginTenantId(tenantId)) {
+    throw new ApiError(403, "forbidden", "Scan accounts cannot be linked to console identities");
+  }
   const email = normalizeConsoleEmail(body.email);
   const githubLogin = typeof body.githubLogin === "string" && body.githubLogin.trim() ? body.githubLogin.trim() : null;
   const githubId = typeof body.githubId === "string" && body.githubId.trim() ? body.githubId.trim() : null;
@@ -2250,6 +2255,9 @@ registerOpsRoutes(app);
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
+    if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
     return app.fetch(request, env, ctx);
   },
   async queue(
