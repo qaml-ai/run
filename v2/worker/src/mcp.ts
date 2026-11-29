@@ -1,3 +1,4 @@
+import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
@@ -83,7 +84,10 @@ async function mcpRpcCall(
       method,
       params,
     }),
-    signal,
+    signal: withDeadline(
+      method === "tools/call" ? EGRESS_DEADLINES.mcpCallMs : EGRESS_DEADLINES.mcpDiscoveryMs,
+      signal,
+    ),
     ...(server.auth ? { redirect: "manual" as const } : {}),
   });
 

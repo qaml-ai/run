@@ -13,6 +13,8 @@ export const EXEC_OUTPUT_LIMITS = Object.freeze({
   daemonResponseBytes: 8 * 1024 * 1024,
 });
 
+import { readResponseBytesBounded, ResponseTooLargeError } from "./egress.ts";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -42,39 +44,9 @@ export function boundExecOutput(
   return { text: `${head}${execTruncationMarker(omitted)}${tail}`, truncated: true, bytes: bytes.byteLength };
 }
 
-/**
- * Reads a response body as text, failing once it passes `maxBytes` instead of buffering it whole.
- * The body is cancelled on overflow so the connection is released.
- */
+/** Reads a response body as text, failing once it passes `maxBytes` instead of buffering it whole. */
 export async function readResponseTextBounded(res: Response, maxBytes: number): Promise<string> {
-  if (!res.body) return "";
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new ResponseTooLargeError(maxBytes);
-    }
-    chunks.push(value);
-  }
-  const joined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    joined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return decoder.decode(joined);
+  return decoder.decode(await readResponseBytesBounded(res, maxBytes));
 }
 
-export class ResponseTooLargeError extends Error {
-  readonly maxBytes: number;
-  constructor(maxBytes: number) {
-    super(`response body exceeds ${maxBytes} bytes`);
-    this.name = "ResponseTooLargeError";
-    this.maxBytes = maxBytes;
-  }
-}
+export { ResponseTooLargeError };

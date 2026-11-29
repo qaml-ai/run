@@ -20,6 +20,7 @@ import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, deriveCamelfsInternalToken, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { getObject, objectKey } from "./camelfs/objects.ts";
+import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -1698,7 +1699,7 @@ app.post("/v2/decisions", async (c) => {
     c.env,
     auth.tenantId,
     body as DecisionEndpointRequest,
-    c.req.raw.signal,
+    withDeadline(EGRESS_DEADLINES.decisionsMs, c.req.raw.signal),
   );
   return c.json(out);
 });

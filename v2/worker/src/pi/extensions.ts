@@ -47,6 +47,7 @@ import {
 } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret } from "../crypto.ts";
+import { EGRESS_DEADLINES, fetchWithDeadline } from "../lib/egress.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
@@ -1473,11 +1474,12 @@ async function discoverStandardMcpTools(
 ): Promise<ToolRegistration[]> {
   const fetchImpl = options.fetch;
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
+  // connect() takes no signal; the deadline rides on the transport's fetch instead.
   const transport = new StreamableHttpTransport({
     url: server.url,
     headers: server.headers,
     openGetStream: false,
-    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+    fetch: fetchWithDeadline(EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
   });
 
   try {
@@ -1504,7 +1506,7 @@ async function discoverStandardMcpTools(
               url: server.url,
               headers: server.headers,
               openGetStream: false,
-              ...(fetchImpl ? { fetch: fetchImpl } : {}),
+              fetch: fetchWithDeadline(EGRESS_DEADLINES.mcpCallMs, fetchImpl, context.abortSignal),
             });
             try {
               await callClient.connect(callTransport);

@@ -1,4 +1,5 @@
 import { randomId } from "./crypto.ts";
+import { EGRESS_DEADLINES, readResponseBytesBounded, ResponseTooLargeError, withDeadline } from "./lib/egress.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { MEDIA_SIGNED_URL_TTL_SECONDS, verifyMediaUrlSignature } from "./svg-render.ts";
 import { settleUsageNow } from "./settlement.ts";
@@ -308,6 +309,7 @@ export async function handleTranscriptionRequest(
         method: "POST",
         headers: { Authorization: `Bearer ${apiKey}` },
         body: fd,
+        signal: withDeadline(EGRESS_DEADLINES.mediaMs),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Upstream transcription request failed";
@@ -371,7 +373,6 @@ function openAiBase(env: Env, cred: { apiKey?: string | null; baseUrl?: string |
   return base.replace(/\/+$/, "");
 }
 
-const SPEECH_UPSTREAM_TIMEOUT_MS = 60_000;
 
 /**
  * Platform-key TTS price in USD per million input characters. OpenAI list prices: tts-1 $15/1M, tts-1-hd $30/1M;
@@ -433,7 +434,7 @@ export async function handleSpeechRequest(
           input: speechInput,
           response_format: body.format ?? "mp3",
         }),
-        signal: AbortSignal.timeout(SPEECH_UPSTREAM_TIMEOUT_MS),
+        signal: withDeadline(EGRESS_DEADLINES.mediaMs),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Upstream speech request failed";
@@ -543,6 +544,7 @@ export async function handleImageGenerateRequest(
           method: "POST",
           headers: { Authorization: `Bearer ${apiKey}` },
           body: fd,
+          signal: withDeadline(EGRESS_DEADLINES.mediaMs),
         });
       } else {
         const payload: Record<string, unknown> = {
@@ -563,6 +565,7 @@ export async function handleImageGenerateRequest(
             "Content-Type": "application/json",
           },
           body: JSON.stringify(payload),
+          signal: withDeadline(EGRESS_DEADLINES.mediaMs),
         });
       }
     } catch (err) {
@@ -587,7 +590,7 @@ export async function handleImageGenerateRequest(
     } else if (typeof first?.url === "string" && first.url.trim()) {
       let imgRes: Response;
       try {
-        imgRes = await fetch(first.url);
+        imgRes = await fetch(first.url, { signal: withDeadline(EGRESS_DEADLINES.imageDownloadMs) });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Failed to download generated image";
         throw new ApiError(502, "image_generation_failed", msg);
@@ -595,7 +598,14 @@ export async function handleImageGenerateRequest(
       if (!imgRes.ok) {
         throw new ApiError(502, "image_generation_failed", `Failed to download generated image (${imgRes.status})`);
       }
-      imageBytes = new Uint8Array(await imgRes.arrayBuffer());
+      try {
+        imageBytes = await readResponseBytesBounded(imgRes, EGRESS_DEADLINES.imageDownloadBytes);
+      } catch (err) {
+        if (err instanceof ResponseTooLargeError) {
+          throw new ApiError(502, "image_generation_failed", `Generated image exceeds ${err.maxBytes} bytes`);
+        }
+        throw err;
+      }
     } else {
       throw new ApiError(502, "image_generation_failed", "Upstream image response contained neither b64_json nor url");
     }
@@ -742,6 +752,7 @@ export async function handleImageModerationRequest(
       model: "omni-moderation-latest",
       input: [{ type: "image_url", image_url: { url: dataUrl } }],
     }),
+    signal: withDeadline(EGRESS_DEADLINES.mediaMs),
   });
   if (!upstream.ok) {
     const detail = await upstream.text().catch(() => "");
@@ -865,6 +876,7 @@ export async function handleVoiceSearchRequest(
 
   const upstream = await fetch(`${base}/v1/shared-voices?${query.toString()}`, {
     headers: { "xi-api-key": apiKey, Accept: "application/json" },
+    signal: withDeadline(EGRESS_DEADLINES.mediaMs),
   });
   if (!upstream.ok) {
     const detail = await upstream.text().catch(() => "");

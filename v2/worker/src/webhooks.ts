@@ -1,3 +1,4 @@
+import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { openSecret, randomId, signWebhookPayload } from "./crypto.ts";
 import { getTenantStub, type WebhookView } from "./tenant-do.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
@@ -99,7 +100,7 @@ export async function deliverWebhookMessage(
 
       const res = await fetch(hook.url, {
         method: "POST",
-        ...(required ? { signal: AbortSignal.timeout(10_000) } : {}),
+        signal: withDeadline(EGRESS_DEADLINES.webhookMs),
         headers: {
           "Content-Type": "application/json",
           "X-CamelRun-Signature": signature,
@@ -152,6 +153,7 @@ async function deliverChannelReplyMessage(
     method: "POST",
     headers,
     body: payload,
+    signal: withDeadline(EGRESS_DEADLINES.webhookMs),
   });
   if (!res.ok && res.status >= 500) {
     throw new Error(`Channel outbound ${item.channelId} failed with HTTP ${res.status}`);
