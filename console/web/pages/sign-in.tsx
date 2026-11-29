@@ -113,7 +113,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               </PixelButton>
             )}
             <p className="text-muted-foreground text-center text-xs text-balance">
-              {needsInvite ? "New accounts require an operator-issued invite code." : "New accounts need a verified primary email address."}
+              {needsInvite ? "New accounts require an operator-issued invite code." : "Signup with GitHub or Google requires a verified email address."}
             </p>
           </div>
         )}
