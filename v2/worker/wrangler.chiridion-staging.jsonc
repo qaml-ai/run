@@ -12,7 +12,6 @@
   "vars": {
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
-    "CAMELFS_SELF_URL": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
     "DEFAULT_MODEL": "openrouter/openai/gpt-6-luna",
     "TOOL_IDENTITY_ISSUER": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev/v2"

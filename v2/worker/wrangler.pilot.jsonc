@@ -12,7 +12,6 @@
   "vars": {
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
-    "CAMELFS_SELF_URL": "https://run-v2-pilot.camelai.dev",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
     "DEFAULT_MODEL": "openrouter/meta/muse-ember"
   },

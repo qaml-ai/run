@@ -39,8 +39,6 @@ export interface Env {
   CAMELFS_URL?: string;
   CAMELFS_SIGNING_KEY?: string;
   CAMELFS_DEV_TOKEN?: string;
-  CAMELFS_SELF_URL?: string;
-  CAMELFS_INTERNAL_SECRET?: string;
   CAMELFS_CONTAINER_URL?: string;
   /** Authentication for the local daemon override only; production uses a per-container DO token. */
   CAMELFS_CONTAINER_TOKEN?: string;

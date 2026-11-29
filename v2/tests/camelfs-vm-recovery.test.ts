@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
 
 /**
  * camelFS workspace VM recovery on the Cloudflare backend:
@@ -19,13 +20,12 @@ import { CamelRun } from "../sdk/src/index.ts";
  *   - the Worker acks collected deltas only after committing (two-phase collect), and a change set
  *     larger than one chunk commits whole.
  *
- * The daemon runs as a local process on a fixed port so "container restart" is a kill + respawn.
+ * Each simulated VM has its own daemon and fixed-identity HTTP proxy. Restart kills and respawns its daemon.
  */
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-vm-admin";
 const VAULT_SECRET = "test-cf-camelfs-vm-vault-secret-32b!";
-const INTERNAL_SECRET = "test-cf-camelfs-vm-internal-blob-secret";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 const IDLE_TIMEOUT_S = 3;
 
@@ -56,14 +56,6 @@ async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
 }
 
-async function killProcess(proc: ChildProcess): Promise<void> {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
-  await new Promise<void>((resolve) => {
-    proc.once("exit", () => resolve());
-    proc.kill("SIGKILL");
-  });
-}
-
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface VmRowView {
@@ -79,34 +71,10 @@ interface VmRowView {
 describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost container, two-phase commit)", () => {
   let tempDir: string;
   let binPath: string;
-  let containerPort: number;
-  let containerProc: ChildProcess | undefined;
+  let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
   let containerUrl: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
   let workerUrl: string;
-  let daemonGeneration = 0;
-
-  async function startDaemon(): Promise<void> {
-    daemonGeneration++;
-    containerProc = spawn(
-      binPath,
-      [
-        "--listen",
-        `127.0.0.1:${containerPort}`,
-        "--data-dir",
-        join(tempDir, `container-data-${daemonGeneration}`),
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CAMELFS_DAEMON_TOKEN: DAEMON_TOKEN } },
-    );
-    await waitForHealth(`${containerUrl}/healthz`);
-  }
-
-  /** A Cloudflare container restart: the daemon process dies and a fresh one answers on the port. */
-  async function restartDaemon(): Promise<void> {
-    if (containerProc) await killProcess(containerProc);
-    await startDaemon();
-  }
-
   async function adminVms(lineage: string): Promise<VmRowView[]> {
     const res = await fetch(`${workerUrl}/v2/internal/camelfs/lineages/${encodeURIComponent(lineage)}/vms`, {
       headers: { "X-Admin-Key": ADMIN_SECRET },
@@ -118,7 +86,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
   async function daemonCollect(vmId: string): Promise<{ puts: unknown[]; deletes: string[]; deltaId?: string }> {
     const res = await fetch(`${containerUrl}/collect_delta`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Camelfs-Daemon-Token": DAEMON_TOKEN },
+      headers: { "Content-Type": "application/json", "X-Camelfs-Daemon-Token": DAEMON_TOKEN, "X-Camel-Vm-Id": vmId },
       body: JSON.stringify({ vmId, twoPhase: true }),
     });
     assert.equal(res.status, 200);
@@ -134,9 +102,13 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
       cwd: join(ROOT, "camelfsd"),
       stdio: "pipe",
     });
-    containerPort = await getFreePort();
-    containerUrl = `http://127.0.0.1:${containerPort}`;
-    await startDaemon();
+    containers = await startLocalCamelfsHarness({
+      binaryPath: binPath,
+      dataDir: tempDir,
+      controlToken: DAEMON_TOKEN,
+      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
+    });
+    containerUrl = containers.controlUrl;
 
     const workerPort = await getFreePort();
     workerUrl = `http://127.0.0.1:${workerPort}`;
@@ -150,14 +122,12 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
         {
           ...baseConfig,
           name: "camelrun-v2-cf-camelfs-vm-test",
-          main: join(ROOT, "worker/src/index.ts"),
+          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
           vars: {
             ADMIN_SECRET,
             VAULT_SECRET,
             CAMELFS_BACKEND: "cloudflare",
             CAMELFS_URL: "",
-            CAMELFS_SELF_URL: workerUrl,
-            CAMELFS_INTERNAL_SECRET: INTERNAL_SECRET,
             CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
@@ -201,24 +171,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
 
   after(async () => {
     await worker?.dispose().catch(() => {});
-    if (containerProc) await killProcess(containerProc);
-    // A SIGKILLed daemon leaves dead FUSE mounts behind (stat fails with ENOTCONN); unmount them by
-    // path before removing the tree.
-    for (const dataDir of readdirSync(tempDir).filter((d) => d.startsWith("container-data-"))) {
-      let vmDirs: string[] = [];
-      try {
-        vmDirs = readdirSync(join(tempDir, dataDir)).filter((d) => d.startsWith("vm_"));
-      } catch {
-        continue;
-      }
-      for (const vmDir of vmDirs) {
-        try {
-          execFileSync("fusermount3", ["-u", join(tempDir, dataDir, vmDir, "workspace")], { stdio: "ignore" });
-        } catch {
-          // not mounted (clean stop) or no fusermount3: rmSync below decides
-        }
-      }
-    }
+    await containers?.close();
     try {
       rmSync(tempDir, { recursive: true, force: true });
     } catch (err) {
@@ -326,7 +279,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     assert.ok(deadVmId, `expected a running vm: ${JSON.stringify(vms)}`);
 
     // The container restarts: the new daemon has no sessions, so this vmId now answers 410 vm_lost.
-    await restartDaemon();
+    await containers.restartAll();
 
     // A repo read while the row still says "running" takes the live path, gets vm_lost, marks the
     // VM lost and serves the committed tree. Before the fix this threw 410.
@@ -387,7 +340,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     const live = vms.find((v) => v.state === "running");
     assert.ok(live, `expected a running vm: ${JSON.stringify(vms)}`);
     const pending = await daemonCollect(live.vmId);
-    assert.equal(pending.puts.length, 0, `baseline not acked: ${pending.puts.length} puts pending`);
+    assert.equal(pending.puts.length, 0, `baseline not acked: ${pending.puts.length} puts pending; run output: ${r1.text}`);
     assert.equal(pending.deletes.length, 0);
     assert.ok(pending.deltaId, "daemon speaks the two-phase protocol");
 
