@@ -9,8 +9,11 @@ import { assertSignupEmailAllowed, authRateLimitIp, verifyTurnstile, signupMode,
 import type { Env } from "../worker/src/types.ts";
 
 test("signup configuration and vendored disposable domains", () => {
-  assert.equal(signupMode({}), "oauth_only");
+  assert.equal(signupMode({}), "open");
   assert.equal(signupMode({ SIGNUP_MODE: "open" }), "open");
+  assert.equal(signupMode({ SIGNUP_MODE: "oauth_only" }), "oauth_only");
+  assert.equal(signupMode({ SIGNUP_MODE: "invite" }), "invite");
+  assert.equal(signupMode({ SIGNUP_MODE: "invalid" } as unknown as Env), "open");
   assertSignupEmailAllowed({}, "person@gmail.com");
   assert.throws(() => assertSignupEmailAllowed({}, "person@mailinator.com"), /Disposable/);
   assert.throws(() => assertSignupEmailAllowed({}, "person@sub.mailinator.com"), /Disposable/);

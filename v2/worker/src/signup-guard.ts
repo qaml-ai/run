@@ -5,8 +5,8 @@ import { ApiError, type Env } from "./types.ts";
 export type SignupMode = "open" | "oauth_only" | "invite";
 
 export function signupMode(env: Pick<Env, "SIGNUP_MODE">): SignupMode {
-  if (env.SIGNUP_MODE === "open" || env.SIGNUP_MODE === "invite") return env.SIGNUP_MODE;
-  return "oauth_only";
+  if (env.SIGNUP_MODE === "oauth_only" || env.SIGNUP_MODE === "invite") return env.SIGNUP_MODE;
+  return "open";
 }
 
 function positive(value: string | undefined, fallback: number): number {

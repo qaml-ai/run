@@ -461,7 +461,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   // ---- 1. Console Auth endpoints (/console/auth/*) ----
 
   if (pathname === "/console/auth/methods" && request.method === "GET") {
-    let signupMode: "open" | "oauth_only" | "invite" = env.SIGNUP_MODE === "open" || env.SIGNUP_MODE === "invite" ? env.SIGNUP_MODE : "oauth_only";
+    let signupMode: "open" | "oauth_only" | "invite" = env.SIGNUP_MODE === "oauth_only" || env.SIGNUP_MODE === "invite" ? env.SIGNUP_MODE : "open";
     let turnstileSiteKey: string | null = env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET ? env.TURNSTILE_SITE_KEY : null;
     if (hasAuthBackend) {
       try {

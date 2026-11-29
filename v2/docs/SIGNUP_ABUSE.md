@@ -4,17 +4,26 @@ This change addresses V2-L5. The controls run in the v2 Worker and SQLite Durabl
 
 ## Signup policy
 
-`SIGNUP_MODE` defaults to `oauth_only`. New accounts require GitHub's verified primary email or Google's verified email claim. Existing password accounts can still sign in. Password signup returns a message directing the visitor to GitHub or Google.
+`SIGNUP_MODE` defaults to `open`, including the committed production and pilot configurations. Password signup creates an account immediately with `verified: false`. OAuth signup requires GitHub's verified primary email or Google's verified email claim. Existing password accounts can still sign in.
 
-`open` permits password signup as well as OAuth. `invite` permits either method for a new account with an operator-issued invite. Existing accounts do not need an invite to sign in. Invalid mode values select `oauth_only`.
+`open` permits password signup as well as OAuth. `oauth_only` refuses new password signup with a message directing the visitor to GitHub or Google; existing password sign-in still works. `invite` permits either method for a new account with an operator-issued invite. Existing accounts do not need an invite to sign in. Invalid mode values select `open`. Turnstile, shared rate limits and the disposable-domain check still protect open signup.
 
 Invites are random, hashed in storage, revocable, and single-use by default. The default expiry is seven days. A retry for the same email consumes no extra use. Revocation and expiry still apply to retries. OAuth state carries the invite and challenge token in an encrypted, short-lived HttpOnly cookie bound to the provider and OAuth state. Signup reserves one tenant ID for an email before asynchronous work, so concurrent callbacks cannot create separate funded tenants.
 
-Password identities record `verified: false`. OAuth records verification only after the provider proves it. There is no email sender, resend endpoint or email verification gate in this release. `worker/src/email-sender.ts` defines the future `EmailSender` interface. Adding password verification requires choosing a sender, persisting hashed expiring single-use tokens, delivering links, consuming them and only then setting the flag. Existing password sign-in must remain usable during that rollout.
+Password identities record `verified: false`. OAuth records verification only after the provider proves it. There is no account-email sender, resend endpoint or password-email verification flow in this release. `worker/src/email-sender.ts` defines the future `EmailSender` interface. Password signup and sign-in do not wait for verification or email delivery.
 
 GitHub usernames never authenticate an account. A legacy account without an immutable provider ID can link through a matching verified email; a verified secondary GitHub email also qualifies. If an existing username-only account cannot be matched, sign-in returns `account_link_required` instead of creating another tenant. Operators can count these accounts with `GET /v2/admin/ops/legacy-github-inventory`. OAuth cannot silently attach to an existing password account while retaining an unverified password. Those accounts need explicit recovery/linking through support.
 
 Existing GitHub accounts matched by immutable provider ID can sign in when `/user/emails` is temporarily unavailable. New accounts and legacy linking still require the verified email response. Operator access accepts any verified email returned by GitHub. During an outage, it can use a still-valid verified session or the last verified email proof stored for that exact provider ID and account. Accounts without that proof get console access and an explicit request to retry for ops access. A fresh provider response replaces the stored proof. An existing provider account also keeps access when its email key belongs to another account: the conflicting email link is skipped and logged, never reassigned.
+
+## Planned v2 account email (not implemented)
+
+Implement an Amazon SES-backed `EmailSender` in the v2 Worker, sending from `accounts@mail.camelai.com`. [The historical account-email runbook](../../docs/operations/account-email.md) describes the retired v1 SES setup and useful delivery safeguards; its endpoints, infrastructure and production status are not evidence of a working v2 sender.
+
+- Keep account creation and sign-in immediate. Queue delivery asynchronously with durable retries; a sender outage, bounced message or unverified address must never block signup or sign-in.
+- Store only hashes of random, expiring, single-use verification tokens bound to the account and intended email. Keep tokens and addresses out of logs. Consuming a valid token sets `verified: true` atomically. Apply shared per-IP and per-address/account resend limits, generic responses and bounded retry/backoff. Handle bounces, complaints and suppression without retry storms.
+- Use verified email only to gate free starter credit (including the BYOK infrastructure starter grant) and password-to-OAuth linking. Record each starter grant with a unique ledger key and apply it atomically so repeated links, callbacks and delivery retries cannot grant credit twice. Retain the existing account-linking safeguards until the password account's email is verified; verification must not bypass a conflicting identity mapping. Verification adds no run, VM or sign-in gate.
+- Before enabling delivery, a human must confirm the SES region, sender/domain identity and DKIM, production access and sending quotas, bounce/complaint handling, and least-privilege IAM permission to send as `accounts@mail.camelai.com`. Provision Worker secrets through the approved process. Exercise token expiry/reuse, duplicate grant attempts, delivery failure and resend limits in a nonproduction environment before rollout.
 
 ## Configuration
 
@@ -22,7 +31,7 @@ Set these on the v2 Worker unless noted. All numeric values are strings in Wrang
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `SIGNUP_MODE` | `oauth_only` | `open`, `oauth_only` or `invite` |
+| `SIGNUP_MODE` | `open` | `open`, `oauth_only` or `invite`; production and pilot explicitly use `open` |
 | `TURNSTILE_SITE_KEY` | unset | Public widget key |
 | `TURNSTILE_SECRET` | unset | Secret for server-side Siteverify |
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | Set `false` to disable authentication rate counters |
@@ -70,14 +79,14 @@ Deferred Durable Object upgrades can leave old and new code running together for
 ## Human setup and rollout
 
 1. Review the committed changes and Sprite test results. Build the full container image in a Docker-capable CI/release environment. This task makes no production changes.
-2. Deploy the Worker, `SignupGuardDO` migration/binding, matching ingress/console and new container image with the committed production/pilot values: `NEW_TENANT_QUOTAS_ENABLED=false`, `AUTO_SUSPEND_ENABLED=false`, `AUTO_SUSPEND_MODE=log`. Keep deferred DO updates. Missing abuse methods fail open while old objects drain.
-3. Configure GitHub/Google callbacks and both Turnstile keys on the Worker. Allow the real console hostname. Test existing password and OAuth sign-in, new-account challenges and invite behavior. Inventory legacy GitHub alias-only accounts; unmatched accounts require explicit recovery, never another tenant.
+2. Deploy the Worker, `SignupGuardDO` migration/binding, matching ingress/console and new container image with the committed production/pilot values: `SIGNUP_MODE=open`, `NEW_TENANT_QUOTAS_ENABLED=false`, `AUTO_SUSPEND_ENABLED=false`, `AUTO_SUSPEND_MODE=log`. Keep deferred DO updates. Missing abuse methods fail open while old objects drain.
+3. Configure GitHub/Google callbacks and both Turnstile keys on the Worker. Allow the real console hostname. Test immediate password signup, existing password and OAuth sign-in, new-account challenges, shared rate limits, disposable-email refusal and optional invite behavior. Inventory legacy GitHub alias-only accounts; unmatched accounts require explicit recovery, never another tenant.
 4. Let old objects/containers drain (up to the configured 24-hour DO delay). Verify nonproduction `/pause` and `/resume`, capped checkpoint recovery, force-retire, reset usage and unsuspend. Configure the operator webhook for observed and enforced events.
 5. Repeatedly call `POST /v2/admin/ops/account/storage-inventory` for each recent unpaid tenant until `done:true`. Missing objects/pruned history are recorded and skipped; inspect the returned skipped count. Repeat after concurrent legacy writes settle.
 6. Enable daily quotas at a UTC-day boundary after inventory. Historical same-day runs/VM time are not reconstructed. Enable anomaly detection with `AUTO_SUSPEND_ENABLED=true` while retaining `AUTO_SUSPEND_MODE=log`, review observed events and tune thresholds.
 7. Change `AUTO_SUSPEND_MODE=enforce` only after reviewing observation results and the recovery controls. Disabling detection does not itself clear an existing suspension; use the audited unsuspend action.
 
-No email-provider setup is required for OAuth-only signup. Verified-email password signup is deferred until a sender is selected.
+No email-provider setup is required for open signup. The SES verification and starter-credit follow-up above is documentation only and needs a separate implementation and human-approved sender setup.
 
 ## Validation
 

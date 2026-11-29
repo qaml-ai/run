@@ -32,7 +32,7 @@ export default {
     if (url.pathname === "/_test/revoke") return Response.json(await revokeSignupInvite(env, url.searchParams.get("id")!, "test-operator"));
     if (url.pathname.startsWith("/_test/tenant/")) return Response.json(await getTenantStub(env, url.pathname.slice("/_test/tenant/".length)).getAbuseStatus());
     const mode = request.headers.get("x-test-signup-mode");
-    const overrides = mode === "open" || mode === "invite" ? { SIGNUP_MODE: mode } as const : {};
+    const overrides = mode === "open" || mode === "oauth_only" || mode === "invite" ? { SIGNUP_MODE: mode } as const : {};
     const guarded = request.headers.get("x-test-auth-guards") === "1"
       ? { AUTH_RATE_LIMIT_ENABLED: "true", TURNSTILE_SITE_KEY: "test-site-key", TURNSTILE_SECRET: "test-secret", SIGNIN_IP_LIMIT: "100", SIGNIN_ACCOUNT_LIMIT: "2" }
       : {};

@@ -10,7 +10,7 @@
   "preview_urls": false,
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
-    "SIGNUP_MODE": "oauth_only",
+    "SIGNUP_MODE": "open",
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_SELF_URL": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev",

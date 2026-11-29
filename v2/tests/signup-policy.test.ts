@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 
 const ADMIN = "test-only-signup-policy-admin";
-test("signup modes enforce verified OAuth, preserve password login, block disposable domains, and consume/revoke invites", { timeout: 120_000 }, async t => {
+test("signup defaults open while preserving OAuth-only, invite and abuse controls", { timeout: 120_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "signup-policy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const config = join(dir, "wrangler.json");
@@ -22,14 +22,17 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
-  const request = (path: string, body: unknown, mode?: "open" | "invite", guards = false) => worker.fetch(`https://signup.test${path}`, {
+  const request = (path: string, body: unknown, mode?: "open" | "oauth_only" | "invite", guards = false) => worker.fetch(`https://signup.test${path}`, {
     method: "POST", headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN, ...(mode ? { "X-Test-Signup-Mode": mode } : {}), ...(guards ? { "X-Test-Auth-Guards": "1" } : {}) }, body: JSON.stringify(body),
   });
-  const signup = (email: string, mode?: "open" | "invite", extra = {}) => request("/v2/admin/console/password-signup", { email, password: "test-password-long", ...extra }, mode);
+  const signup = (email: string, mode?: "open" | "oauth_only" | "invite", extra = {}) => request("/v2/admin/console/password-signup", { email, password: "test-password-long", ...extra }, mode);
   const oauth = (email: string, extra = {}, mode?: "invite") => request("/v2/admin/console/oauth-login", { provider: "github", externalId: email, email, emailVerified: true, ...extra }, mode);
   const status = async (tenant: string) => (await worker.fetch(`https://signup.test/_test/tenant/${tenant}`)).json() as Promise<{ verified: boolean }>;
 
-  const closed = await signup("default@example.com");
+  const authConfig = await request("/v2/admin/console/auth-config", {});
+  assert.equal(authConfig.status, 200);
+  assert.equal((await authConfig.json() as { signupMode: string }).signupMode, "open");
+  const closed = await signup("oauth-only@example.com", "oauth_only");
   assert.equal(closed.status, 403);
   assert.match((await closed.json() as { error: { message: string } }).error.message, /GitHub or Google/);
   const unverified = await oauth("unverified@example.com", { emailVerified: false });
@@ -39,11 +42,11 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   const verifiedTenant = await verified.json() as { tenantId: string };
   assert.equal((await status(verifiedTenant.tenantId)).verified, true);
 
-  const open = await signup("password@example.com", "open");
+  const open = await signup("password@example.com");
   assert.equal(open.status, 201, await open.clone().text());
   const passwordTenant = await open.json() as { tenantId: string };
   assert.equal((await status(passwordTenant.tenantId)).verified, false);
-  const existingLogin = await request("/v2/admin/console/password-login", { email: "PASSWORD@example.com", password: "test-password-long" });
+  const existingLogin = await request("/v2/admin/console/password-login", { email: "PASSWORD@example.com", password: "test-password-long" }, "oauth_only");
   assert.equal(existingLogin.status, 200);
   assert.equal((await existingLogin.json() as { tenantId: string }).tenantId, passwordTenant.tenantId);
   // Verifying an email with OAuth must not preserve a password an attacker
@@ -107,8 +110,8 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   assert.equal(mismatchedTenant.status, 409);
   const victimAfter = await (await request("/_test/console-account", { identityKeys: ["github:stable-victim"] })).json() as { sealedConsoleKey: string };
   assert.equal(victimAfter.sealedConsoleKey, victimAccount.sealedConsoleKey, "refused saves preserve the account's key");
-  assert.equal((await signup("bad@mailinator.com", "open")).status, 400);
-  assert.equal((await signup("bad@sub.throwaway.example", "open")).status, 400);
+  assert.equal((await signup("bad@mailinator.com")).status, 400);
+  assert.equal((await signup("bad@sub.throwaway.example")).status, 400);
   assert.equal((await oauth("oauth@mailinator.com")).status, 400, "verified OAuth signup also blocks disposable email");
 
   assert.equal((await oauth("invited@example.com", {}, "invite")).status, 403);
@@ -144,7 +147,7 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   const guardedSignup = (email: string, token: string) => request("/v2/admin/console/password-signup", {
     email, password: "test-password-long", turnstileToken: token,
     authContext: { ip: "203.0.113.80", hostname: "signup.test" },
-  }, "open", true);
+  }, undefined, true);
   for (let n = 0; n < 5; n++) assert.equal((await guardedSignup(`rejected-${n}@example.com`, "invalid")).status, 403);
   for (let n = 0; n < 3; n++) assert.equal((await guardedSignup(`accepted-${n}@example.com`, "valid-signup")).status, 201);
   assert.equal((await guardedSignup("limited@example.com", "valid-signup")).status, 429);

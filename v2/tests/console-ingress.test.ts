@@ -89,11 +89,18 @@ test("advertises configured auth methods without API key sign-in", async () => {
     github: true,
     google: true,
     password: true,
-    signup: false,
-    signup_mode: "oauth_only",
+    signup: true,
+    signup_mode: "open",
     turnstile_site_key: null,
-    open: false,
+    open: true,
   });
+  for (const mode of ["oauth_only", "invite"] as const) {
+    const configured = await worker.fetch(new Request("https://run.camelai.com/console/auth/methods"), { ...env, SIGNUP_MODE: mode });
+    const methods = await configured.json() as { signup: boolean; signup_mode: string; open: boolean };
+    assert.equal(methods.signup_mode, mode);
+    assert.equal(methods.signup, mode === "invite");
+    assert.equal(methods.open, false);
+  }
 });
 
 test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/v2/me", async t => {
