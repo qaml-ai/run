@@ -88,9 +88,11 @@ every endpoint, including health and probe. No operator-managed daemon secret is
 needed in production. `CAMELFS_CONTAINER_TOKEN` is only for the local daemon URL
 override and must match the local daemon's `CAMELFS_DAEMON_TOKEN`.
 
-Before serving requests, the daemon re-execs with `no_new_privs` inherited by all
-runtime threads and disables process dumpability. Tenant bash runs at UID/GID
-1000 with no supplementary groups and an explicit environment. Root retains
+Before serving requests, the daemon disables process dumpability. It retains
+the privileges needed by FUSE mount helpers. Only tenant launches use
+`setpriv --no-new-privs`, at UID/GID 1000 with no supplementary groups. The launcher
+gets a trusted environment; `env -i` applies tenant variables after the privilege
+restriction is active, so `LD_PRELOAD` cannot run before it. Root retains
 the capabilities required for FUSE/overlay mounts. FUSE/workspace files belong
 to the tenant; daemon state is root-only. Root file operations use no-follow
 directory descriptors and atomic replacement so symlinks or hardlinks cannot
@@ -109,8 +111,9 @@ or additional capabilities.
 The local suite covers scoped blob reads, old-route rejection, distinct mount
 capabilities, durable ownership across pruning/forks, committed absolute and
 relative symlinks, daemon authentication, root-write confinement, and real shell
-process isolation. The root-run process test denies both daemon-PID and PID-1
-environment/memory opens and writes successfully to its tenant-owned workspace.
+process isolation. The process test verifies that trusted helper processes retain the daemon's
+original `no_new_privs` state while tenant shells have it set. The root-run case
+denies both daemon-PID and PID-1 environment/memory opens and writes successfully to its tenant-owned workspace.
 The container image builds. A smoke test of that exact image with the daemon as
 PID 1 verifies UID 1000, zero effective capabilities, `no_new_privs`, denied PID-1
 memory/environment access, authenticated control, real FUSE writes and symlink
@@ -119,3 +122,10 @@ and all three VM recovery tests pass using local workerd and a privileged
 Docker/FUSE test container. The scoped-blob and lineage-maintenance workerd tests,
 the complete camelfsd Go suite, and the v2 typecheck also pass. Checks ran one at
 a time. Actual Cloudflare deployment and fleet replacement remain operator work.
+
+The 2026-11-29 CI regression reproduced in both native FUSE suites under a local
+UID-1000 Docker runner: setting `no_new_privs` on the daemon prevented setuid
+`fusermount3` from gaining mount privileges. Root-only local tests missed this
+path. The fix confines that flag to tenant launches; the daemon stays non-dumpable.
+Replace running containers with the fixed image: an already-set `no_new_privs` bit
+cannot be cleared in a running daemon.

@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestEveryDaemonEndpointRequiresAuthentication(t *testing.T) {
@@ -51,8 +54,20 @@ func TestTenantEnvironmentDoesNotInheritDaemonSecrets(t *testing.T) {
 	t.Setenv("CAMELFS_DAEMON_TOKEN", "must-never-be-inherited")
 	t.Setenv("OTHER_DAEMON_SECRET", "also-must-not-be-inherited")
 	cmd := exec.Command("bash")
-	configureTenantCommand(cmd, "/workspace", map[string]string{"CUSTOM": "visible", "CAMELFS_DAEMON_TOKEN": "blocked"})
-	joined := strings.Join(cmd.Env, "\n")
+	configureTenantCommand(cmd, "/workspace", map[string]string{
+		"CUSTOM": "visible", "CAMELFS_DAEMON_TOKEN": "blocked",
+		"LD_PRELOAD": "/tenant/evil-preload.so", "LD_AUDIT": "/tenant/evil-audit.so", "BASH_ENV": "/tenant/startup.sh",
+	})
+	// Loader variables must reach only the final tenant program, after no_new_privs.
+	// A preload constructor in setpriv could execute a setuid helper before its main.
+	for _, entry := range cmd.Env {
+		for _, key := range []string{"LD_PRELOAD=", "LD_AUDIT=", "BASH_ENV="} {
+			if strings.HasPrefix(entry, key) {
+				t.Fatalf("tenant startup variable reached trusted launcher: %s", key)
+			}
+		}
+	}
+	joined := strings.Join(append(append([]string{}, cmd.Env...), cmd.Args...), "\n")
 	if strings.Contains(joined, "DAEMON") || !strings.Contains(joined, "CUSTOM=visible") {
 		t.Fatal("tenant environment did not isolate daemon variables")
 	}
@@ -66,6 +81,25 @@ func TestTenantCannotReadDaemonProcess(t *testing.T) {
 		if err := hardenDaemon(); err != nil {
 			t.Fatal(err)
 		}
+		// The daemon still needs privileged mount helpers. Its hardening must not
+		// change the privilege state inherited by trusted subprocesses.
+		expectedNNP := os.Getenv("CAMELFS_TEST_TRUSTED_NNP")
+		if expectedNNP != "0" && expectedNNP != "1" {
+			t.Fatal("missing parent no_new_privs snapshot")
+		}
+		assertTrustedHelperPrivileges := func() {
+			t.Helper()
+			dumpable, err := unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0)
+			if err != nil || dumpable != 0 {
+				t.Fatalf("daemon is dumpable: %d, %v", dumpable, err)
+			}
+			helper := exec.Command("bash", "--noprofile", "--norc", "-c", `awk '/^NoNewPrivs:/ { print $2 }' /proc/self/status`)
+			out, err := helper.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != expectedNNP {
+				t.Fatalf("trusted helper inherited no_new_privs=%q, want %s: %v", strings.TrimSpace(string(out)), expectedNNP, err)
+			}
+		}
+		assertTrustedHelperPrivileges()
 		// Test the daemon's actual PID and PID 1. Opening mem must fail; merely
 		// reading offset zero is insufficient because it returns EIO even to root.
 		probe := fmt.Sprintf(`
@@ -104,7 +138,13 @@ touch shell-wrote-here || { echo "workspace is not writable" >&2; exit 39; }
 		if os.Geteuid() == 0 {
 			probe += fmt.Sprintf("if (cd %q) 2>/dev/null; then exit 36; fi\n", stateDir)
 		}
-		shell := newPersistentShell(mountDir, nil)
+		startup := filepath.Join(mountDir, "tenant-startup.sh")
+		if err := os.WriteFile(startup, []byte(`test "$(awk '/^NoNewPrivs:/ { print $2 }' /proc/self/status)" = 1 || exit 40
+printf 'protected\n' > "$HOME/startup-nnp"
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		shell := newPersistentShell(mountDir, map[string]string{"BASH_ENV": startup})
 		defer func() { shell.mu.Lock(); defer shell.mu.Unlock(); shell.killLocked() }()
 		res, err := shell.Exec(context.Background(), "(\n"+probe+"\n)\n", "", nil, 5)
 		if err != nil || res.ExitCode != 0 {
@@ -113,14 +153,24 @@ touch shell-wrote-here || { echo "workspace is not writable" >&2; exit 39; }
 		if _, err := os.Stat(filepath.Join(mountDir, "shell-wrote-here")); err != nil {
 			t.Fatal(err)
 		}
+		if marker, err := os.ReadFile(filepath.Join(mountDir, "startup-nnp")); err != nil || string(marker) != "protected\n" {
+			t.Fatalf("tenant startup code ran without no_new_privs: %q, %v", marker, err)
+		}
+		// Launching a tenant must not contaminate the parent thread or later
+		// trusted helpers with the tenant's irreversible no_new_privs setting.
+		assertTrustedHelperPrivileges()
 		return
 	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(self, "-test.run=^TestTenantCannotReadDaemonProcess$")
-	cmd.Env = append(os.Environ(), "CAMELFS_ISOLATION_TEST_CHILD=1", "CAMELFS_DAEMON_TOKEN=must-not-reach-tenant-shell", "OTHER_DAEMON_SECRET=must-not-reach-tenant-shell")
+	cmd.Env = append(os.Environ(), "CAMELFS_TEST_TRUSTED_NNP="+strconv.Itoa(nnp), "CAMELFS_ISOLATION_TEST_CHILD=1", "CAMELFS_DAEMON_TOKEN=must-not-reach-tenant-shell", "OTHER_DAEMON_SECRET=must-not-reach-tenant-shell")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("isolated daemon process test failed: %v (%s)", err, out)
 	}

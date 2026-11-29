@@ -7,32 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"syscall"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 	"golang.org/x/sys/unix"
 )
 
-// Set no_new_privs before exec, so every thread of the restarted Go runtime inherits it.
-// A prctl on an arbitrary Go thread alone would leave other threads able to start privileged children.
+// The mount daemon must retain the ability to invoke the privileged fusermount helper.
+// Tenant commands receive no_new_privs separately, before any tenant environment is applied.
 func hardenDaemon() error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
-	if err != nil {
-		return fmt.Errorf("get no_new_privs: %w", err)
-	}
-	if nnp == 0 {
-		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
-			return fmt.Errorf("set no_new_privs: %w", err)
-		}
-		self, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		return syscall.Exec(self, os.Args, os.Environ())
-	}
 	// Protect memory, environ and /proc/<pid>/fd even for same-uid local development.
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return fmt.Errorf("disable dumps: %w", err)
@@ -51,16 +34,22 @@ func configureTenantCommand(cmd *exec.Cmd, home string, initEnv map[string]strin
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if os.Geteuid() == 0 {
 		owner := tenantFileOwner()
-		// setuid clears effective/permitted capabilities; no_new_privs (inherited from
-		// the daemon) prevents regaining them with setuid executables or file capabilities.
+		// setuid clears effective/permitted capabilities; setpriv below prevents the
+		// tenant from regaining them with setuid executables or file capabilities.
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: owner.UID, Gid: owner.GID, Groups: []uint32{}}
 	}
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "USER=node", "LOGNAME=node", "LANG=C.UTF-8"}
+	tenantEnv := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "USER=node", "LOGNAME=node", "LANG=C.UTF-8"}
 	for k, v := range initEnv {
 		if k != "CAMELFS_DAEMON_TOKEN" {
-			cmd.Env = append(cmd.Env, k+"="+v)
+			tenantEnv = append(tenantEnv, k+"="+v)
 		}
 	}
+	argv := append([]string{cmd.Path}, cmd.Args[1:]...)
+	cmd.Path = "/usr/bin/setpriv"
+	cmd.Args = append([]string{cmd.Path, "--no-new-privs", "--", "/usr/bin/env", "-i", "--"}, tenantEnv...)
+	cmd.Args = append(cmd.Args, argv...)
+	// Loader variables such as LD_PRELOAD must reach only the shell after no_new_privs.
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 }
 
 func (d *daemonServer) handler(token string) http.Handler {
