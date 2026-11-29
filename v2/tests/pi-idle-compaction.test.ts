@@ -728,6 +728,24 @@ export class AgentDO extends RuntimeAgentDO {
     return { alarm, lastIdleCompactedSeq };
   }
 
+  async runMaintenanceWhileBusy(kind: string): Promise<{ marker: string | null; job: { time: number } | null; calls: number }> {
+    const self = this as any;
+    const prev = self.activeRunId;
+    self.activeRunId = "run_busy_test";
+    try {
+      if (kind === "idle-compact") await self.runIdleCompactionJob({ latestAt: Date.now(), latestSeq: 999 });
+      else await self.runDreamJob();
+    } finally {
+      self.activeRunId = prev;
+    }
+    const key = kind === "idle-compact" ? "last_idle_compacted_seq" : "last_dreamed_seq";
+    const row = this.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?", key).toArray()[0];
+    const job = this.ctx.storage.sql
+      .exec<{ time: number }>("SELECT time FROM cf_agents_jobs WHERE id = ?", "camelrun:" + kind)
+      .toArray()[0];
+    return { marker: row?.v ?? null, job: job ?? null, calls: 0 };
+  }
+
   async triggerAlarmNow(): Promise<{ alarm: number | null; lastIdleCompactedSeq: number | null }> {
     await this.alarm();
     return this.inspectIdleAlarm();
@@ -738,6 +756,11 @@ export default {
   ...app,
   async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const busy = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/busy\\/([a-z-]+)$/);
+    if (busy) {
+      const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(decodeURIComponent(busy[1]!)));
+      return Response.json(await stub.runMaintenanceWhileBusy(busy[2]!));
+    }
     const match = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/(inspect|alarm)$/);
     if (match) {
       const agentId = decodeURIComponent(match[1]!);
@@ -1258,5 +1281,32 @@ export default {
       idleSeconds: 1,
       minTokens: 100,
     });
+  });
+  // =========================================================================
+  // 5. A maintenance job that finds a run active is rescheduled, never dropped,
+  //    and its progress marker does not advance.
+  // =========================================================================
+  await t.test("5. idle-compact and dream jobs reschedule while a run is active and keep their markers", async () => {
+    const upsert = await api("/v2/agents/idle-busy", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "openai/gpt-idle-test",
+        compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 400, keepRecentTokens: 120 },
+        dreaming: { enabled: true, idleSeconds: 1 },
+      }),
+    });
+    assert.equal(upsert.status, 201, JSON.stringify(upsert));
+    const agentId = upsert.json.id as string;
+    const r1 = await api("/v2/agents/idle-busy/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: "hello busy", wait: true }),
+    });
+    assert.equal(r1.status, 200);
+    for (const kind of ["idle-compact", "dream"]) {
+      const res = await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/busy/${kind}`);
+      const out = (await res.json()) as { marker: string | null; job: { time: number } | null };
+      assert.equal(out.marker, null, `${kind}: marker must not advance when the job is deferred`);
+      assert.ok(out.job && out.job.time > Date.now() + 30_000, `${kind}: job must be rescheduled ~60s out: ${JSON.stringify(out)}`);
+    }
   });
 });

@@ -70,6 +70,26 @@ export class AgentDO extends RuntimeAgentDO {
     return { databaseSize: sql.databaseSize, tables: out };
   }
 
+  async seedFutureSchedule(dueAt: number): Promise<void> {
+    // An expired VM lease makes the periodic job due in ~1.5s; its own re-arm is then the only
+    // scheduleNextAlarm call in flight, so a skipped push there leaves nothing armed.
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO vm_session (branch, vm_id, lease_expires_at) VALUES ('rearm-branch', 'rearm-vm', ?)",
+      Date.now() + 1_500,
+    );
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO schedules (id, interval_seconds, prompt, next_due_at, enabled) VALUES ('rearm-test', 86400, 'noop', ?, 1)",
+      dueAt,
+    );
+    await (this as unknown as { scheduleNextAlarm(): Promise<void> }).scheduleNextAlarm();
+  }
+
+  periodicJobs(): Array<{ id: string; time: number }> {
+    return this.ctx.storage.sql
+      .exec<{ id: string; time: number }>("SELECT id, time FROM cf_agents_jobs WHERE id = 'camelrun:periodic'")
+      .toArray();
+  }
+
   countEvents() {
     return this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM events").one().n;
   }
@@ -92,6 +112,11 @@ export default {
         return Response.json(await stub.readRunRow(url.searchParams.get("runId")!));
       case "tables":
         return Response.json(await stub.tableSizes());
+      case "seed-schedule":
+        await stub.seedFutureSchedule(Number(url.searchParams.get("dueAt")));
+        return new Response(null, { status: 204 });
+      case "periodic-jobs":
+        return Response.json(await stub.periodicJobs());
       case "events":
         return Response.json({ events: await stub.countEvents() });
       default:

@@ -41,10 +41,17 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   const directory = mkdtempSync(join(tmpdir(), "camelrun-write-amp-"));
   const config = join(directory, "wrangler.json");
   let toolCalls = 0;
+  const hookEvents: string[] = [];
   const provider = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (req.url === "/hook") {
+      hookEvents.push(String(req.headers["x-camelrun-event"]));
+      res.writeHead(200);
+      res.end("ok");
+      return;
+    }
     if (req.url === "/tool") {
       toolCalls++;
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -143,5 +150,29 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   assert.ok((counters.byTable.cf_agents_jobs ?? 0) <= 12, `job row writes: ${counters.byTable.cf_agents_jobs}`);
   // Whole run including pi-durable's own tables (pi_tasks alone is ~84 of these: one status change
   // per step across five indexes). A regression that writes per chunk would add ~100 here.
+  // No webhook configured: a run enqueues no outbox rows at all (and arms no alarm for them).
+  assert.equal(counters.byTable.app_webhook_deliveries ?? 0, 0, `outbox rows without a destination: ${JSON.stringify(counters.byTable)}`);
+
+  // With a destination the event is still delivered (at least once).
+  await camel.webhooks.create({ url: `${providerUrl}/hook`, events: ["*"] });
+  const hooked = await agent.run("with a webhook");
+  assert.equal(hooked.status, "completed");
+  const hookDeadline = Date.now() + 10_000;
+  while (!hookEvents.some((e) => e.startsWith("run.")) && Date.now() < hookDeadline) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  assert.ok(hookEvents.some((e) => e.startsWith("run.")), `webhook deliveries: ${JSON.stringify(hookEvents)}`);
+
+  // Regression: the periodic job's own re-arm sees its running row (past time) and used to skip the
+  // push, after which the row was deleted and nothing stayed scheduled. With a pending deadline
+  // (a schedule due in an hour) a FUTURE periodic job must exist once the run's alarm work is done.
+  const dueAt = Date.now() + 3_600_000;
+  await fixture("seed-schedule", `?dueAt=${dueAt}`);
+  await new Promise((r) => setTimeout(r, 4_000)); // the expired lease fires the periodic job on its own
+  const jobs = await fixture<Array<{ id: string; time: number }>>("periodic-jobs");
+  assert.equal(jobs.length, 1, `periodic job rows: ${JSON.stringify(jobs)}`);
+  assert.ok(jobs[0]!.time > Date.now(), `periodic job must be armed in the future: ${JSON.stringify(jobs)}`);
+  assert.ok(jobs[0]!.time <= dueAt + 1_000, `periodic job must fire by the pending deadline: ${JSON.stringify(jobs)}`);
+
   assert.ok(counters.rowsWritten <= 220, `rows written per run: ${counters.rowsWritten}`);
 });

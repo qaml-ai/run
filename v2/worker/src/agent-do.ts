@@ -72,6 +72,7 @@ const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
  */
 const WS_TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 /** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
+const MAINTENANCE_BUSY_RETRY_MS = 60_000;
 const PERIODIC_JOB_SLACK_MS = 1_000;
 /** Durable events kept per agent (the SSE replay window), trimmed every EVENTS_TRIM_EVERY inserts. */
 const EVENTS_RETAINED = 200;
@@ -334,6 +335,20 @@ export class AgentDO extends DurableObject<Env> {
     return this.cachedConfig;
   }
 
+  /** True while a paged fork is still copying history into this agent: it must not serve runs half-built. */
+  isForkSeeding(): boolean {
+    this.ensureSql();
+    return (
+      this.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'fork_seeding' LIMIT 1`).toArray().length > 0
+    );
+  }
+
+  private assertNotForkSeeding(): void {
+    if (this.isForkSeeding()) {
+      throw new ApiError(409, "agent_seeding", "This forked agent has not finished copying its history");
+    }
+  }
+
   private requireConfig(): AgentConfig {
     const cfg = this.readConfigOrNull();
     if (!cfg) {
@@ -360,13 +375,47 @@ export class AgentDO extends DurableObject<Env> {
    * webhooks) retry on any non-2xx without a cap; others retry on 5xx/transport failures up to
    * APP_WEBHOOK_MAX_ATTEMPTS and are then dropped with an error log.
    */
-  private enqueueAppWebhook(tenantId: string, eventType: string, payload: Record<string, unknown>, required = true): void {
+  private enqueueAppWebhook(
+    tenantId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+    required = true,
+    hasAppSubscription = false,
+  ): void {
     const event: Extract<QueueMessagePayload, { kind: "webhook" }> = {
       kind: "webhook", tenantId, eventType, eventId: randomId("evt", 16), createdAt: Date.now(), payload,
     };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
-      event.eventId, JSON.stringify(event), event.createdAt, required ? 1 : 0,
+    const insert = () => {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
+        event.eventId, JSON.stringify(event), event.createdAt, required ? 1 : 0,
+      );
+    };
+    if (hasAppSubscription) {
+      // An app turn webhook has a destination by construction: committed synchronously, at least once.
+      insert();
+      return;
+    }
+    // Tenant-webhook events: with no enabled webhook there is nothing to deliver, so skip the outbox
+    // rows and alarm pushes entirely. With one, the row is committed (and the alarm armed) at least once.
+    this.ctx.waitUntil(
+      getTenantStub(this.env, tenantId)
+        .listEnabledWebhookTargets()
+        .then(async (hooks) => {
+          if (hooks.length === 0 || this.destroying || !this.sqlReady) return;
+          insert();
+          await this.scheduleNextAlarm();
+        })
+        .catch((error) => {
+          // The destination lookup failed: fail open and enqueue, so delivery is never silently lost.
+          console.warn("Webhook destination lookup failed; enqueueing", {
+            tenantId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          if (this.destroying || !this.sqlReady) return;
+          insert();
+          return this.scheduleNextAlarm();
+        }),
     );
   }
 
@@ -555,7 +604,7 @@ export class AgentDO extends DurableObject<Env> {
         context: cfg.toolIdentity?.context,
         ...(type === "run_completed" ? { text: data.text } : {}),
         ...(type === "run_failed" ? { error: data.error ?? { code: data.code, message: data.message } } : {}),
-      });
+      }, true, true);
       this.ctx.waitUntil(this.scheduleNextAlarm());
     } else if (
       type === "run_completed" ||
@@ -574,7 +623,6 @@ export class AgentDO extends DurableObject<Env> {
               : `agent.${type}`;
         // Durable outbox, not a swallowed Queue send: the run already ran and was billed.
         this.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
-        this.ctx.waitUntil(this.scheduleNextAlarm());
       }
     }
 
@@ -997,6 +1045,7 @@ export class AgentDO extends DurableObject<Env> {
     body: StartRunInput,
     hints?: StartRunHints,
   ): Promise<RunRecord> {
+    this.assertNotForkSeeding();
     if (this.destroying) {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
@@ -1480,7 +1529,9 @@ export class AgentDO extends DurableObject<Env> {
     const existing = engine.lifecycle.jobs.get("camelrun:periodic");
     if (candidates.length > 0) {
       const earliest = Math.max(now + 250, Math.min(...candidates));
-      if (existing && existing.time <= earliest + PERIODIC_JOB_SLACK_MS) return;
+      // Only a FUTURE row is a valid de-dup target. A row with a past time is the job that is running
+      // right now (or about to be deleted on completion), so skipping the push would leave nothing armed.
+      if (existing && existing.time > now && existing.time <= earliest + PERIODIC_JOB_SLACK_MS) return;
       await engine.lifecycle.jobs.push({
         id: "camelrun:periodic",
         fn: "camelrun_periodic",
@@ -1623,25 +1674,56 @@ export class AgentDO extends DurableObject<Env> {
    * milliseconds instead of holding the job slot (and delaying input expiry, VM lease reaping and
    * schedules) for the length of a model call.
    */
-  private async pushMaintenanceJob(id: string, fn: string, payload?: unknown): Promise<void> {
+  private async pushMaintenanceJob(
+    id: string,
+    fn: string,
+    payload?: unknown,
+    time: number = Date.now(),
+  ): Promise<void> {
     const engine = this.ensurePiEngine();
     await engine.ensureStarted();
+    // A job already deferred into the future (busy retry) must not be pulled back to "now" by the
+    // next periodic tick, or a long run would turn the retry into a busy loop.
+    const existing = engine.lifecycle.jobs.get(id);
+    if (existing && existing.time > Date.now() && existing.time >= time) return;
     await engine.lifecycle.jobs.push({
       id,
       fn,
-      time: Date.now(),
+      time,
       ...(payload !== undefined ? { payload } : {}),
       singleflight: true,
       hungTimeoutSeconds: MAINTENANCE_JOB_HUNG_TIMEOUT_S,
     });
   }
 
+  private setMaintenanceMarker(key: "last_dreamed_seq" | "last_idle_compacted_seq", seq: number): void {
+    if (key === "last_dreamed_seq") this.lastDreamedSeq = Math.max(this.lastDreamedSeq, seq);
+    else this.lastIdleCompactedSeq = Math.max(this.lastIdleCompactedSeq, seq);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO runtime_kv (k, v) VALUES (?1, ?2)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+      key,
+      String(key === "last_dreamed_seq" ? this.lastDreamedSeq : this.lastIdleCompactedSeq),
+    );
+  }
+
+  private hasQueuedRun(): boolean {
+    return this.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
+  }
+
   private async runDreamJob(): Promise<void> {
     const cfg = this.readConfigOrNull();
-    if (!cfg || !cfg.dreaming?.enabled || this.activeRunId) return;
+    if (!cfg || !cfg.dreaming?.enabled) return;
+    if (this.activeRunId || this.hasQueuedRun()) {
+      await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream", undefined, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
+      return;
+    }
+    const latest = await this.ensurePiEngine().getLatestMessageMeta();
     try {
       await this.ensurePiEngine().consolidateDream();
+      if (latest) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
     } catch (err) {
+      // Marker stays put, so the next periodic tick retries.
       console.warn("Dream consolidation job errored", {
         agentId: cfg.id,
         error: err instanceof Error ? err.message : String(err),
@@ -1651,14 +1733,18 @@ export class AgentDO extends DurableObject<Env> {
 
   private async runIdleCompactionJob(payload: unknown): Promise<void> {
     const cfg = this.readConfigOrNull();
-    if (!cfg || !cfg.compactOnIdle?.enabled || this.activeRunId) return;
-    const latestAt = Number((payload as { latestAt?: unknown } | undefined)?.latestAt);
+    if (!cfg || !cfg.compactOnIdle?.enabled) return;
+    const p = payload as { latestAt?: unknown; latestSeq?: unknown } | undefined;
+    const latestAt = Number(p?.latestAt);
+    const latestSeq = Number(p?.latestSeq);
     if (!Number.isFinite(latestAt)) return;
-    if (this.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0) {
+    if (this.activeRunId || this.hasQueuedRun()) {
+      await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", payload, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
       return;
     }
     try {
       await this.ensurePiEngine().runIdleCompaction(cfg, latestAt);
+      if (Number.isFinite(latestSeq)) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
     } catch (err) {
       console.warn("Idle alarm compaction errored", {
         agentId: cfg.id,
@@ -1750,12 +1836,7 @@ export class AgentDO extends DurableObject<Env> {
         latestMsg.seq > this.lastDreamedSeq &&
         now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000
       ) {
-        this.lastDreamedSeq = latestMsg.seq;
-        this.ctx.storage.sql.exec(
-          `INSERT INTO runtime_kv (k, v) VALUES ('last_dreamed_seq', ?1)
-           ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-          String(this.lastDreamedSeq),
-        );
+        // The marker advances inside the job, only on success.
         await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
         if (stopping()) return;
       }
@@ -1776,18 +1857,16 @@ export class AgentDO extends DurableObject<Env> {
         state.latestSeq > this.lastIdleCompactedSeq &&
         now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
       ) {
-        this.lastIdleCompactedSeq = state.latestSeq;
-        this.ctx.storage.sql.exec(
-          `INSERT INTO runtime_kv (k, v) VALUES ('last_idle_compacted_seq', ?1)
-           ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-          String(this.lastIdleCompactedSeq),
-        );
         const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
         if (state.activeTokens >= minTokens) {
           await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
             latestAt: state.latestAt,
+            latestSeq: state.latestSeq,
           });
           if (stopping()) return;
+        } else {
+          // Below the threshold there is nothing to run; remember we looked at this seq.
+          this.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
         }
       }
     }
@@ -2100,8 +2179,15 @@ export class AgentDO extends DurableObject<Env> {
     this.ensureSql();
     const cfg: AgentConfig = { ...payload.config, engine: "pi" };
     const page = payload.page ?? { first: true, last: true };
-    if (page.first) this.writeConfig(cfg);
+    if (page.first) {
+      // Marked before anything is copied; cleared only once the last page and the id map committed.
+      this.ctx.storage.sql.exec(
+        `INSERT INTO runtime_kv (k, v) VALUES ('fork_seeding', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+      );
+      this.writeConfig(cfg);
+    }
     await this.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta, page);
+    if (page.last) this.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'fork_seeding'`);
     return { seeded: true };
   }
 
@@ -2565,21 +2651,31 @@ export class AgentDO extends DurableObject<Env> {
     // The history streams into the forked DO one bounded page per RPC; the whole conversation is
     // never in this DO's memory or in one RPC payload.
     const forkedStub = getAgentStub(this.env, newAgentId);
-    let pending: ForkPage | null = null;
-    let first = true;
-    for await (const page of this.ensurePiEngine().exportForkPages(forkPlan)) {
-      if (pending) {
-        await forkedStub.seedFork({ config: forkedConfig, piEntries: pending.entries, entryMeta: pending.entryMeta, page: { first, last: false } });
-        first = false;
+    try {
+      let pending: ForkPage | null = null;
+      let first = true;
+      for await (const page of this.ensurePiEngine().exportForkPages(forkPlan)) {
+        if (pending) {
+          await forkedStub.seedFork({ config: forkedConfig, piEntries: pending.entries, entryMeta: pending.entryMeta, page: { first, last: false } });
+          first = false;
+        }
+        pending = page;
       }
-      pending = page;
+      await forkedStub.seedFork({
+        config: forkedConfig,
+        piEntries: pending?.entries ?? [],
+        entryMeta: pending?.entryMeta ?? [],
+        page: { first, last: true },
+      });
+
+    } catch (error) {
+      // A half-seeded child must not be served: it carries `fork_seeding` until its last page
+      // commits, and is removed here (best effort, each step independent).
+      await forkedStub.destroyAgent().catch(() => {});
+      await tenantStub.deleteAgentIndex(newAgentId).catch(() => {});
+      if (forkedRepoId) await tenantStub.deleteRepo(forkedRepoId).catch(() => {});
+      throw error;
     }
-    await forkedStub.seedFork({
-      config: forkedConfig,
-      piEntries: pending?.entries ?? [],
-      entryMeta: pending?.entryMeta ?? [],
-      page: { first, last: true },
-    });
 
     return {
       id: newAgentId,
