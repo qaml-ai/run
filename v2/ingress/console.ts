@@ -583,12 +583,13 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       let emailVerificationUnavailable = false;
       try {
         emails = await fetchGitHubJson<typeof emails>(`${apiBase}/user/emails`, ghHeaders, "email");
-      } catch (error) {
-        if (!(error instanceof GitHubVerificationUnavailable)) throw error;
+        if (!Array.isArray(emails) || emails.some(email => !email || typeof email !== "object")) throw new Error("Invalid GitHub email response");
+      } catch {
         emailVerificationUnavailable = true;
+        emails = [];
         console.warn({ code: "github_email_verification_unavailable", message: "GitHub email verification unavailable; only existing stable identities may sign in" });
       }
-      const primary = emails.find(e => e.primary && e.verified && e.email);
+      const primary = emails.find(e => e.primary === true && e.verified === true && typeof e.email === "string");
       const verifiedEmail = primary?.email ?? null;
       const verifiedEmails = emails.filter(e => e.verified === true && typeof e.email === "string").map(e => e.email!);
 

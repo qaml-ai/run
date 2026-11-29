@@ -551,6 +551,7 @@ test("GitHub does not use a verified secondary address when the primary address 
 
 test("GitHub email outages preserve stable sign-in and verified proof while new accounts retry", async t => {
   let outage = false;
+  let outageResponse: 503 | 403 | "malformed" = 503;
   let historicalProof = false;
   let knownIdentity = true;
   let profileCalls = 0;
@@ -566,7 +567,8 @@ test("GitHub email outages preserve stable sign-in and verified proof while new 
     }
     if (url.endsWith("/user/emails")) {
       emailCalls++;
-      if (outage || emailCalls === 1) return new Response(null, { status: 503 });
+      if (outage) return outageResponse === "malformed" ? Response.json({ unexpected: "object" }) : new Response(null, { status: outageResponse });
+      if (emailCalls === 1) return new Response(null, { status: 503 });
       return Response.json([{ email: "operator@camelai.com", primary: true, verified: true }]);
     }
     throw new Error("Unexpected provider request");
@@ -621,6 +623,20 @@ test("GitHub email outages preserve stable sign-in and verified proof while new 
   const newAccount = await callback();
   assert.equal(new URL(newAccount.headers.get("location")!, "https://run.camelai.com").pathname, "/console/sign-in");
   assert.equal(getSetCookies(newAccount).some(cookie => cookie.startsWith("cr_console=")), false);
+  for (const failure of [403, "malformed"] as const) {
+    outageResponse = failure;
+    knownIdentity = true;
+    const existing = await callback();
+    assert.equal(existing.headers.get("location"), "/ops/", `${failure}: stable provider identity remains usable`);
+    const session = await openConsoleSession(cookiePair(getSetCookies(existing), "cr_console").slice("cr_console=".length), SESSION_SECRET);
+    assert.equal(session?.identityVerified, true, `${failure}: stored provider proof remains usable`);
+    knownIdentity = false;
+    const signup = await callback();
+    const retry = new URL(signup.headers.get("location")!, "https://run.camelai.com");
+    assert.equal(retry.pathname, "/console/sign-in", `${failure}: new and legacy accounts still require email verification`);
+    assert.match(retry.searchParams.get("error")!, /temporarily unavailable/);
+    assert.equal(getSetCookies(signup).some(cookie => cookie.startsWith("cr_console=")), false);
+  }
 });
 
 test("a verified secondary GitHub email authorizes ops and the ops OAuth identity", async t => {
