@@ -330,8 +330,10 @@ function redirectWithCookies(location: string, setCookies: string[] = []): Respo
   return new Response(null, { status: 302, headers });
 }
 
-function failAuthRedirect(message: string, setCookies: string[] = []): Response {
-  return redirectWithCookies(`/console/?error=${encodeURIComponent(message)}`, setCookies);
+function failAuthRedirect(message: string, setCookies: string[] = [], next?: string): Response {
+  const query = new URLSearchParams({ error: message });
+  if (next) query.set("next", next);
+  return redirectWithCookies(`/console/sign-in?${query}`, setCookies);
 }
 
 async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
@@ -534,10 +536,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "github", state);
 
     if (!state || !expected || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear);
+      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
     }
     if (!code) {
-      return failAuthRedirect("GitHub sign-in was cancelled", clear);
+      return failAuthRedirect("GitHub sign-in was cancelled", clear, next);
     }
 
     try {
@@ -605,7 +607,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),
       ]);
     } catch (caught) {
-      return failAuthRedirect(caught instanceof Error ? caught.message : "GitHub sign-in failed", clear);
+      return failAuthRedirect(caught instanceof Error ? caught.message : "GitHub sign-in failed", clear, next);
     }
   }
 
@@ -681,10 +683,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "google", state);
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear);
+      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
     }
     if (!code) {
-      return failAuthRedirect("Google sign-in was cancelled", clear);
+      return failAuthRedirect("Google sign-in was cancelled", clear, next);
     }
 
     try {
@@ -767,7 +769,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),
       ]);
     } catch (caught) {
-      return failAuthRedirect(caught instanceof Error ? caught.message : "Google sign-in failed", clear);
+      return failAuthRedirect(caught instanceof Error ? caught.message : "Google sign-in failed", clear, next);
     }
   }
 

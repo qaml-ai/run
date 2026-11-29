@@ -2033,13 +2033,26 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
         : null;
   const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
 
-  const identityKeys = [`${provider}:${externalId}`];
+  const providerIdentity = `${provider}:${externalId}`;
+  const identityKeys = [providerIdentity];
   // A legacy alias can be migrated only with matching provider-verified email.
   if (provider === "github" && login) identityKeys.push(`github_login:${login.toLowerCase()}`);
   if (email) identityKeys.push(`email:${email}`);
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
-  const existing = await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails });
+  // Keep the ownership check here as well as in TenantDO: a deferred directory
+  // upgrade can still be running the old username-based lookup implementation.
+  const byProvider = await accountsStub.lookupConsoleAccount({ identityKeys: [providerIdentity] });
+  const existing = byProvider ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails });
+  if (existing && !byProvider) {
+    const storedEmail = normalizeConsoleEmail(existing.email);
+    if (!storedEmail || !verifiedEmails.includes(storedEmail)) {
+      throw new ApiError(409, "account_link_required", "This sign-in matches a legacy account. Verify that account's email address with the provider, or contact support to recover and link the account.");
+    }
+    if (existing.passwordHash) {
+      throw new ApiError(409, "account_link_required", "This email already has a password account. Sign in with its password, or contact support to recover the account and link GitHub or Google.");
+    }
+  }
   if (!existing) {
     if (!email || body.emailVerified !== true) {
       throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
@@ -2074,10 +2087,14 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
       kind: "self_serve", email, verified: body.emailVerified === true, provider, existingOnly: Boolean(existing),
     });
   }
+  // Existing aliases are migration metadata. Never write them during OAuth:
+  // an older directory's upsert could transfer another account's username.
+  const saveIdentityKeys = [providerIdentity, ...(email ? [`email:${email}`] : [])];
+  if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
   const saved = await accountsStub.saveConsoleAccount({
     accountId: existing?.id,
     tenantId,
-    identityKeys,
+    identityKeys: saveIdentityKeys,
     verifiedEmails,
     email,
     login,
