@@ -11,6 +11,9 @@
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
     "SIGNUP_MODE": "oauth_only",
+    "NEW_TENANT_QUOTAS_ENABLED": "false",
+    "AUTO_SUSPEND_ENABLED": "false",
+    "AUTO_SUSPEND_MODE": "log",
     "STRIPE_MODE": "live",
     "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
     "CAMELFS_BACKEND": "cloudflare",
