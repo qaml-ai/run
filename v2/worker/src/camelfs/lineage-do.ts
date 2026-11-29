@@ -2483,7 +2483,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       try { await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId}); }
       catch(error) { if(!isVmUnavailableError(error)) throw error; }
     } else await destroyContainerInstance(this.env,vmId);
-    this.sql.exec("UPDATE vms SET state='lost',abuse_stop_requested=0,last_active_at=? WHERE vm_id=?",Date.now(),vmId);
+    const now=Date.now();
+    const aliveMs=Math.max(now-vm.created_at,0);
+    this.sql.exec("UPDATE vms SET state='lost',abuse_stop_requested=0,last_active_at=?,billed_ms=MAX(billed_ms,?) WHERE vm_id=? AND state='running'",now,aliveMs,vmId);
     await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId);
     await this.leaseRef({ref:vm.ref,holder:vm.holder,release:true,expectedEpoch:vm.lease_epoch});
   }

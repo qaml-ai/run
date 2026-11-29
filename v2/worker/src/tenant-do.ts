@@ -3,7 +3,7 @@ import { getTenantStub } from "./tenant-rpc.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
-import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus } from "./abuse-controls.ts";
+import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
@@ -279,7 +279,7 @@ const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
   private abuseState?: TenantAbuseControls;
-  private abuseRecoveryInProgress?: Promise<AbuseStatus>;
+  private abuseRecoveryInProgress?: Promise<AbuseUnsuspendResult>;
   private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}>;
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;
@@ -922,15 +922,28 @@ export class TenantDO extends DurableObject<Env> {
   async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
     return (await this.ensureAbuseIdentity()).sampleVm(id,egressBytes);
   }
-  async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseStatus> {
+  async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseUnsuspendResult> {
     if(this.abuseRecoveryInProgress) return this.abuseRecoveryInProgress;
     const recovery=(async()=>{
       const controls=await this.ensureAbuseIdentity();
+      const vmRecovery:AbuseVmRecovery[]=[];
       for(const vm of controls.vms()) {
-        const namespace=this.env.CAMELFS_LINEAGE_DO;
-        if(namespace) await namespace.get(namespace.idFromName(vm.lineage)).resumeVmAfterAbuse(vm.id);
+        try {
+          const namespace=this.env.CAMELFS_LINEAGE_DO;
+          if(!namespace) throw new ApiError(503,"camelfs_not_configured","VM recovery is unavailable");
+          await namespace.get(namespace.idFromName(vm.lineage)).resumeVmAfterAbuse(vm.id);
+          controls.clearVmRecovery(vm.id);
+          vmRecovery.push({vmId:vm.id,lineage:vm.lineage,resumed:true});
+        } catch(error) {
+          const api=extractApiError(error);
+          const failure={code:api?.code??"vm_resume_failed",message:api?.message??"VM resume failed. Retry recovery or force-retire the VM."};
+          controls.requireVmRecovery(vm.id,failure.message);
+          vmRecovery.push({vmId:vm.id,lineage:vm.lineage,resumed:false,error:failure});
+        }
       }
-      return controls.unsuspend(reason,operator);
+      const result={...controls.unsuspend(reason,operator),vmRecovery};
+      if(vmRecovery.some(vm=>!vm.resumed)) await this.ctx.storage.setAlarm(Date.now()+60_000);
+      return result;
     })();
     this.abuseRecoveryInProgress=recovery;
     try { return await recovery; }
@@ -979,7 +992,10 @@ export class TenantDO extends DurableObject<Env> {
         // Remove a confirmed lost VM before computing elapsed usage or anomalies. The
         // unobserved interval may include downtime and must not trigger suspension.
         if(sample?.stopped) { controls.finishVm(vm.id,false); continue; }
-        if(sample?.recoveryRequired) continue;
+        if(sample?.recoveryRequired) {
+          controls.requireVmRecovery(vm.id,"The VM checkpoint could not be completed. Resume or force-retire this VM.");
+          continue;
+        }
         let status=controls.status();
         if(!status.eligible) { await lineage.resumeVmAfterAbuse(vm.id); controls.finishVm(vm.id,false); continue; }
         if(sample && status.eligible) status=controls.sampleVm(vm.id,sample.egressBytes);
@@ -999,7 +1015,9 @@ export class TenantDO extends DurableObject<Env> {
           await lineage.stopVmForAbuse(vm.id);
           controls.finishVm(vm.id);
         }
-      } catch {
+      } catch(error) {
+        const api=extractApiError(error);
+        if(api?.code==="vm_recovery_required") controls.requireVmRecovery(vm.id,api.message);
         // Keep the durable VM row and retry; an unavailable container must not escape enforcement.
         console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:this.requireProfile().id,vmId:vm.id}));
       }
@@ -1016,10 +1034,11 @@ export class TenantDO extends DurableObject<Env> {
     }
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS abuse_alert_deliveries(id TEXT PRIMARY KEY)");
     if(this.env.OPS_ABUSE_ALERT_TENANT_ID) {
-      const pending=this.ctx.storage.sql.exec<{id:string;at:number;kind:string;reason:string}>("SELECT id,at,kind,reason FROM abuse_events WHERE kind IN ('suspended','would_suspend') AND id NOT IN (SELECT id FROM abuse_alert_deliveries)").toArray();
+      const pending=this.ctx.storage.sql.exec<{id:string;at:number;kind:string;reason:string}>("SELECT id,at,kind,reason FROM abuse_events WHERE kind IN ('suspended','would_suspend','vm_recovery_required') AND id NOT IN (SELECT id FROM abuse_alert_deliveries)").toArray();
       for(const event of pending) {
         try {
-          const message={kind:"webhook" as const,tenantId:this.env.OPS_ABUSE_ALERT_TENANT_ID,eventType:event.kind==="would_suspend"?"tenant.suspension_detected":"tenant.suspended",eventId:event.id,createdAt:event.at,payload:{tenantId:this.requireProfile().id,reason:event.reason}};
+          const eventType=event.kind==="would_suspend"?"tenant.suspension_detected":event.kind==="vm_recovery_required"?"tenant.vm_recovery_required":"tenant.suspended";
+          const message={kind:"webhook" as const,tenantId:this.env.OPS_ABUSE_ALERT_TENANT_ID,eventType,eventId:event.id,createdAt:event.at,payload:{tenantId:this.requireProfile().id,reason:event.reason}};
           if(this.env.EVENTS_QUEUE) await this.env.EVENTS_QUEUE.send(message);
           else await deliverWebhookMessage(this.env,message,true);
           this.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
@@ -1028,7 +1047,7 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
     }
-    const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind IN ('suspended','would_suspend') AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
+    const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind IN ('suspended','would_suspend','vm_recovery_required') AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
     const activeVms=controls.vms();
     if(activeVms.length || pendingAlerts || controls.storageReconciliationKeys(1).length) {
       const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
