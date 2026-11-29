@@ -20,6 +20,13 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     return response.json() as Promise<T>;
   };
 
+  await t.test("pre-rollout selfserve identities are hydrated from the existing registry",async()=>{
+    const status=await call("legacy","init-legacy",{id:"legacy"});
+    assert.equal(status.eligible,true);
+    assert.equal(status.provider,"password");
+    assert.equal(status.verified,false);
+  });
+
   await t.test("shared counter admits exactly the configured number, with idempotent retry",async()=>{
     await call("runs","init",{id:"runs"});
     const results=await Promise.all(Array.from({length:9},(_,i)=>worker.fetch("https://test/runs/run",{method:"POST",body:JSON.stringify({id:`run-${i}`})})));
@@ -71,11 +78,20 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     assert.equal((await call("operator","status")).exemption,"operator");
   });
 
+  await t.test("concurrent VM boots reserve the remaining compute budget",async()=>{
+    await call("vm-budget","init",{id:"vm-budget"});
+    await call("vm-budget","vm",{id:"budget-one"});
+    await call("vm-budget","vm",{id:"budget-two"},429);
+    await call("vm-budget","finish-vm",{id:"budget-one"});
+    await call("vm-budget","vm",{id:"budget-two"});
+  });
+
   await t.test("VM minutes block boot and severe overage suspends and stops every registered VM",async()=>{
     await call("vms","init",{id:"vms"});
+    await call("vms","raise",{vmMinutesPerDay:2});
     await call("vms","vm",{id:"vm-one"});
     await call("vms","vm",{id:"vm-two"});
-    await call("vms","advance-vms",{ms:150_000});
+    await call("vms","advance-vms",{ms:300_000});
     await call("vms","vm",{id:"vm-three"},429);
     const suspended=await call("vms","alarm");
     assert.equal(suspended.suspended,true);
@@ -88,7 +104,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     const restored=await call("vms","unsuspend");
     assert.equal(restored.suspended,false);
     assert.equal(restored.alerts[0]?.operator,"operator@example.com");
-    await call("vms","raise",{vmMinutesPerDay:10});
+    await call("vms","raise",{vmMinutesPerDay:20});
     await call("vms","vm",{id:"restored"});
   });
 

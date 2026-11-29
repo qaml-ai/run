@@ -810,9 +810,10 @@ export class TenantDO extends DurableObject<Env> {
     this.abuseControls().recordStorageSize(key,bytes);
   }
   async admitAbuseVm(id: string, lineage: string): Promise<void> {
-    (await this.ensureAbuseIdentity()).admitVm(id,lineage);
+    const deadline=(await this.ensureAbuseIdentity()).admitVm(id,lineage);
+    const next=deadline ?? Date.now()+60_000;
     const alarm = await this.ctx.storage.getAlarm();
-    if (alarm === null || alarm > Date.now()+60_000) await this.ctx.storage.setAlarm(Date.now()+60_000);
+    if (alarm === null || alarm > next) await this.ctx.storage.setAlarm(next);
   }
   async finishAbuseVm(id: string): Promise<void> { this.abuseControls().finishVm(id); }
   async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
@@ -833,15 +834,23 @@ export class TenantDO extends DurableObject<Env> {
         if(!namespace) continue;
         const lineage=namespace.get(namespace.idFromName(vm.lineage));
         let status=controls.status();
+        let stop=status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
+        if(!stop) {
+          try { controls.admitVm(vm.id,vm.lineage); }
+          catch(error) {
+            if(error instanceof ApiError && error.code==="new_tenant_vm_quota") stop=true;
+            else throw error;
+          }
+        }
         // A broken stats endpoint must not prevent an already required stop.
-        if(!status.suspended && !(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
+        if(!stop) {
           const sample=await lineage.getVmAbuseStats(vm.id);
           if(sample.stopped) { controls.finishVm(vm.id); continue; }
           status=controls.sampleVm(vm.id,sample.egressBytes);
         } else {
           status=controls.sampleVm(vm.id);
         }
-        if(status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
+        if(stop || status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
           await lineage.stopVmForAbuse(vm.id);
           controls.finishVm(vm.id);
         }
@@ -865,7 +874,11 @@ export class TenantDO extends DurableObject<Env> {
       }
     }
     const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind='suspended' AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
-    if(controls.vms().length || pendingAlerts) await this.ctx.storage.setAlarm(Date.now()+60_000);
+    const activeVms=controls.vms();
+    if(activeVms.length || pendingAlerts) {
+      const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
+      await this.ctx.storage.setAlarm(Math.min(Date.now()+60_000,...deadlines));
+    }
   }
 
 

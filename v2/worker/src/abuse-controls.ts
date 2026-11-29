@@ -22,7 +22,7 @@ export interface AbuseStatus {
   alerts: Array<{ id: string; at: number; kind: string; reason: string; operator?: string }>;
 }
 interface Profile { id: string; createdAt: number }
-interface StateRow { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null }
+type StateRow = { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null };
 
 function positive(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
@@ -54,7 +54,7 @@ export class TenantAbuseControls {
       CREATE TABLE IF NOT EXISTS abuse_runs (id TEXT PRIMARY KEY, day TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_storage (key TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_storage_writes(token TEXT PRIMARY KEY,key TEXT NOT NULL,bytes INTEGER NOT NULL,failed INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS abuse_vms (id TEXT PRIMARY KEY, lineage TEXT NOT NULL, accounted_at INTEGER NOT NULL, egress_bytes INTEGER NOT NULL DEFAULT 0, egress_at INTEGER NOT NULL DEFAULT 0, high_minutes INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS abuse_vms (id TEXT PRIMARY KEY, lineage TEXT NOT NULL, accounted_at INTEGER NOT NULL, egress_bytes INTEGER NOT NULL DEFAULT 0, egress_at INTEGER NOT NULL DEFAULT 0, high_minutes INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS abuse_events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT);
       CREATE TABLE IF NOT EXISTS abuse_egress_minutes (minute INTEGER PRIMARY KEY, bytes REAL NOT NULL DEFAULT 0);
     `);
@@ -191,16 +191,26 @@ export class TenantAbuseControls {
     else this.storage.sql.exec("UPDATE abuse_storage SET bytes=? WHERE key=?",bytes,key);
   }
 
-  admitVm(id: string, lineage: string): void {
-    this.storage.transactionSync(()=>{
-      const status=this.status(); this.assertAdmission(status);
-      if(status.eligible && status.usage.vmMinutes >= status.quotas.vmMinutesPerDay) throw new ApiError(429,"new_tenant_vm_quota",`New-account daily VM quota reached (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`);
-      this.storage.sql.exec("INSERT OR IGNORE INTO abuse_vms(id,lineage,accounted_at) VALUES(?,?,?)",id,lineage,Date.now());
+  admitVm(id: string, lineage: string): number | null {
+    return this.storage.transactionSync(()=>{
+      const now=Date.now();
+      const status=this.status(now); this.assertAdmission(status);
+      const existing=this.storage.sql.exec<{reserved_until:number}>("SELECT reserved_until FROM abuse_vms WHERE id=?",id).toArray()[0];
+      if(existing && (!status.eligible || existing.reserved_until>now)) return status.eligible?existing.reserved_until:null;
+      let deadline=0;
+      if(status.eligible) {
+        const reserved=this.storage.sql.exec<{ms:number}>("SELECT COALESCE(SUM(MAX(reserved_until-?,0)),0) ms FROM abuse_vms WHERE id<>?",now,id).one().ms;
+        const available=status.quotas.vmMinutesPerDay*60_000-status.usage.vmMinutes*60_000-reserved;
+        if(available<=0) throw new ApiError(429,"new_tenant_vm_quota",`New-account daily VM quota reached or reserved (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`);
+        deadline=now+Math.min(60_000,available);
+      }
+      this.storage.sql.exec("INSERT INTO abuse_vms(id,lineage,accounted_at,reserved_until) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET reserved_until=excluded.reserved_until",id,lineage,now,deadline);
+      return deadline||null;
     });
   }
 
   finishVm(id: string): void { this.accountVmTime(Date.now()); this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id); }
-  vms(): Array<{id:string;lineage:string}> { return this.storage.sql.exec<{id:string;lineage:string}>("SELECT id,lineage FROM abuse_vms").toArray(); }
+  vms(): Array<{id:string;lineage:string;reserved_until:number}> { return this.storage.sql.exec<{id:string;lineage:string;reserved_until:number}>("SELECT id,lineage,reserved_until FROM abuse_vms").toArray(); }
 
   sampleVm(id: string, egressBytes?: number, now=Date.now()): AbuseStatus {
     this.storage.transactionSync(()=>{

@@ -5,9 +5,13 @@ import { extractApiError, type Env } from "../../worker/src/types.ts";
 
 export class AbuseTestTenant extends TenantDO {
   async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
-    if(op==="init") {
+    if(op==="init" || op==="init-legacy") {
       await this.initTenant({tenantId:String(body.id),name:"Test",keyId:"key",keyHash:"hash",keyPrefix:"test"});
-      await this.configureAbuseIdentity({kind:"self_serve",email:"user@example.com",verified:true,provider:"github",...body.identity as Partial<AbuseIdentity>});
+      if(op==="init-legacy") {
+        await this.env.TENANT_DO.getByName("__console_accounts__").registerOpsTenant({tenantId:String(body.id),kind:"self_serve",signIn:"email",email:"legacy@example.com"});
+      } else {
+        await this.configureAbuseIdentity({kind:"self_serve",email:"user@example.com",verified:true,provider:"github",...body.identity as Partial<AbuseIdentity>});
+      }
       return this.getAbuseStatus();
     }
     if(op==="status") return this.getAbuseStatus();
