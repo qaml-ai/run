@@ -1404,116 +1404,140 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommitHash = await hashObject("commit", newCommitBytes);
 
-    await this.admitObjects([
+    const writeObjects = [
       ...preparedPuts.map((item,index)=>({hash:blobHashes[index]!,data:item.data})),
       {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
-    ]);
-    const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
-
-    if (durability === "serial_r2") {
-      for (let i = 0; i < preparedPuts.length; i += 5) {
-        const batch = preparedPuts.slice(i, i + 5);
-        await Promise.all(batch.map((item) => putObject(this.bucket, "blob", item.data)));
+    ];
+    const tenant = getTenantStub(this.env, this.requireLineage().tenant_id);
+    const reservations: string[] = [];
+    let committed = false;
+    try {
+      // Reserve before any writes, but only charge hot/outbox objects permanently
+      // after the ref CAS commits. A CAS loser must not consume ghost storage.
+      for (const object of writeObjects) {
+        reservations.push(await tenant.beginAbuseStorageWrite(
+          `objects/${object.hash.slice(0, 2)}/${object.hash}`, object.data.byteLength,
+        ));
       }
-      await this.putTreeFast(newTreeEntries);
-      await this.putCommitFast(newCommitObj);
-    } else if (durability === "parallel_r2") {
-      const allObjects: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [
-        ...preparedPuts.map((item, idx) => ({
-          kind: "blob" as const,
-          hash: blobHashes[idx],
-          data: item.data,
-        })),
-        { kind: "tree", hash: newTreeHash, data: newTreeBytes },
-        { kind: "commit", hash: newCommitHash, data: newCommitBytes },
-      ];
-      await putObjectsParallel(this.bucket, allObjects, 6);
-    } else {
-      const largeBlobs: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
-      preparedPuts.forEach((item, idx) => {
-        if (item.data.byteLength > HOT_BLOB_MAX_BYTES) {
-          largeBlobs.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
-        } else {
-          outboxToEnqueue.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
+      const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
+
+      if (durability === "serial_r2") {
+        for (let i = 0; i < preparedPuts.length; i += 5) {
+          const batch = preparedPuts.slice(i, i + 5);
+          await Promise.all(batch.map((item) => putObject(this.bucket, "blob", item.data)));
         }
-      });
-      if (largeBlobs.length > 0) {
-        await putObjectsParallel(this.bucket, largeBlobs, 6);
-      }
-      outboxToEnqueue.push(
-        { kind: "tree", hash: newTreeHash, data: newTreeBytes },
-        { kind: "commit", hash: newCommitHash, data: newCommitBytes },
-      );
-    }
-
-    let liveVm = this.getRunningVmByRef(refName);
-    if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
-      try {
-        await this.vmDaemon(liveVm.vm_id, "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
-      } catch (err) {
-        if (!isVmLostError(err)) throw err;
-        liveVm = null; // the VM is gone and marked lost; the write still lands on the ref
-      }
-    }
-
-    this.ctx.storage.transactionSync(() => {
-      const current = this.getRefRow(refName);
-      if (!current || current.commit_hash !== latestRef.commit_hash) {
-        throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
-      }
-      this.sql.exec(
-        `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
-        newCommitHash,
-        newTreeHash,
-        now,
-        refName,
-      );
-      if (durability !== "serial_r2") {
-        this.putMetaRow("tree", newTreeHash, JSON.stringify(newTreeEntries));
-        this.rememberTree(newTreeHash, newTreeEntries);
-        this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
-        this.indexCommits([newCommitHash]);
+        await this.putTreeFast(newTreeEntries);
+        await this.putCommitFast(newCommitObj);
+      } else if (durability === "parallel_r2") {
+        const allObjects: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [
+          ...preparedPuts.map((item, idx) => ({
+            kind: "blob" as const,
+            hash: blobHashes[idx],
+            data: item.data,
+          })),
+          { kind: "tree", hash: newTreeHash, data: newTreeBytes },
+          { kind: "commit", hash: newCommitHash, data: newCommitBytes },
+        ];
+        await putObjectsParallel(this.bucket, allObjects, 6);
+      } else {
+        const largeBlobs: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
         preparedPuts.forEach((item, idx) => {
-          if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
-            this.sql.exec(
-              `INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`,
-              blobHashes[idx],
-              item.data,
-              item.data.byteLength,
-              now,
-            );
+          if (item.data.byteLength > HOT_BLOB_MAX_BYTES) {
+            largeBlobs.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
+          } else {
+            outboxToEnqueue.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
           }
         });
-      }
-      for (const ob of outboxToEnqueue) {
-        this.sql.exec(
-          `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`,
-          ob.hash,
-          ob.kind,
-          ob.data,
-          now,
+        if (largeBlobs.length > 0) {
+          await putObjectsParallel(this.bucket, largeBlobs, 6);
+        }
+        outboxToEnqueue.push(
+          { kind: "tree", hash: newTreeHash, data: newTreeBytes },
+          { kind: "commit", hash: newCommitHash, data: newCommitBytes },
         );
       }
-      if (liveVm && liveVm.holder === holder) {
+
+      let liveVm = this.getRunningVmByRef(refName);
+      if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
+        try {
+          await this.vmDaemon(liveVm.vm_id, "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
+        } catch (err) {
+          if (!isVmLostError(err)) throw err;
+          liveVm = null; // the VM is gone and marked lost; the write still lands on the ref
+        }
+      }
+
+      this.ctx.storage.transactionSync(() => {
+        const current = this.getRefRow(refName);
+        if (!current || current.commit_hash !== latestRef.commit_hash) {
+          throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
+        }
         this.sql.exec(
-          `UPDATE vms SET head_commit = ?, last_active_at = ? WHERE vm_id = ?`,
+          `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
           newCommitHash,
+          newTreeHash,
           now,
-          liveVm.vm_id,
+          refName,
         );
+        if (durability !== "serial_r2") {
+          this.putMetaRow("tree", newTreeHash, JSON.stringify(newTreeEntries));
+          this.rememberTree(newTreeHash, newTreeEntries);
+          this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
+          this.indexCommits([newCommitHash]);
+          preparedPuts.forEach((item, idx) => {
+            if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
+              this.sql.exec(
+                `INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`,
+                blobHashes[idx],
+                item.data,
+                item.data.byteLength,
+                now,
+              );
+            }
+          });
+        }
+        for (const ob of outboxToEnqueue) {
+          this.sql.exec(
+            `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`,
+            ob.hash,
+            ob.kind,
+            ob.data,
+            now,
+          );
+        }
+        if (liveVm && liveVm.holder === holder) {
+          this.sql.exec(
+            `UPDATE vms SET head_commit = ?, last_active_at = ? WHERE vm_id = ?`,
+            newCommitHash,
+            now,
+            liveVm.vm_id,
+          );
+        }
+      });
+
+      committed = true;
+      for (const token of reservations) await tenant.finishAbuseStorageWrite(token);
+
+      if (outboxToEnqueue.length > 0) {
+        this.triggerAsyncOutboxFlush();
       }
-    });
 
-    if (outboxToEnqueue.length > 0) {
-      this.triggerAsyncOutboxFlush();
+      return {
+        commit: newCommitHash,
+        tree: newTreeHash,
+        changed: [...changedSet],
+        totalBytes,
+      };
+    } finally {
+      if (!committed) {
+        // R2 writes already completed retain their independent bucket accounting.
+        // Failed cancellation stays reserved conservatively for operator recovery.
+        const cancelled = await Promise.allSettled(reservations.map(token => tenant.cancelAbuseStorageWrite(token)));
+        if (cancelled.some(result => result.status === "rejected")) {
+          console.error({ code: "abuse_storage_cancel_failed", message: "Failed to release rejected write reservations" });
+        }
+      }
     }
-
-    return {
-      commit: newCommitHash,
-      tree: newTreeHash,
-      changed: [...changedSet],
-      totalBytes,
-    };
   }
 
   async read(params: {
