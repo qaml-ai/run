@@ -110,12 +110,19 @@ const (
 	capInitExt        uint32 = 1 << 30
 )
 
+// FileOwner is the unprivileged workspace owner, distinct from the mount daemon.
+type FileOwner struct {
+	UID uint32
+	GID uint32
+}
+
 // MountConfig tunes FUSE caching behavior (direct vs writeback+dentry cache).
 type MountConfig struct {
 	WritebackCache  bool
 	CacheTTLSec     uint64
 	ForceFusermount bool
 	ReadOnly        bool
+	Owner           *FileOwner
 }
 
 // TreeEntry describes one immutable file, directory, or symlink in a snapshot manifest.
@@ -278,6 +285,9 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 	now := time.Now()
 	uid := uint32(os.Getuid())
 	gid := uint32(os.Getgid())
+	if cfg.Owner != nil {
+		uid, gid = cfg.Owner.UID, cfg.Owner.GID
+	}
 	root := &cowNode{
 		ino:       fuseRootID,
 		parent:    fuseRootID,

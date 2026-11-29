@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -11,23 +10,21 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
-	"path"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/repo"
 )
 
 type httpBlobFetcher struct {
@@ -76,13 +73,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 	}
 	cmd := exec.Command("bash", "--noprofile", "--norc")
 	cmd.Dir = p.baseDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := append([]string(nil), os.Environ()...)
-	env = append(env, "HOME="+p.baseDir)
-	for k, v := range p.initEnv {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
+	configureTenantCommand(cmd, p.baseDir, p.initEnv)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -363,9 +354,8 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	baseDir := filepath.Join(d.rootDir, req.VMID)
-	stateDir := filepath.Join(baseDir, "state")
-	mountDir := filepath.Join(baseDir, "workspace")
-	if err := os.MkdirAll(mountDir, 0o755); err != nil {
+	stateDir, mountDir, err := prepareSessionDirs(baseDir)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
@@ -375,7 +365,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		token:   req.InternalToken,
 		client:  d.httpCli,
 	}
-	mnt, err := cfcontainer.MountBest(context.Background(), req.Tree, fetcher, stateDir, mountDir)
+	mnt, err := cfcontainer.MountBestOwned(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner())
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
 		writeErr(w, http.StatusInternalServerError, "fuse_mount_failed", err.Error())
@@ -605,49 +595,10 @@ func (d *daemonServer) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	clean := strings.Trim(path.Clean(req.Path), "/")
-	fp := filepath.Join(sess.mountDir, filepath.FromSlash(clean))
-	info, err := os.Stat(fp)
+	resp, err := repo.DirReadFile(sess.mountDir, "", req.Path, req.Offset, req.Limit)
 	if err != nil {
-		if os.IsNotExist(err) {
-			writeErr(w, http.StatusNotFound, "not_found", fmt.Sprintf("path %q not found", clean))
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		writeRepoError(w, err)
 		return
-	}
-	data, err := os.ReadFile(fp)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
-		return
-	}
-	fullSize := int64(len(data))
-	start := req.Offset
-	if start < 0 {
-		start = 0
-	}
-	if start > fullSize {
-		start = fullSize
-	}
-	end := fullSize
-	if req.Limit > 0 && start+req.Limit < end {
-		end = start + req.Limit
-	}
-	slice := data[start:end]
-	bin := bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0
-	resp := map[string]any{
-		"commit": "",
-		"path":   clean,
-		"size":   fullSize,
-		"mode":   int(info.Mode().Perm()),
-		"binary": bin,
-	}
-	if bin {
-		resp["content"] = nil
-		resp["base64"] = base64.StdEncoding.EncodeToString(slice)
-	} else {
-		resp["content"] = string(slice)
-		resp["base64"] = nil
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -668,52 +619,11 @@ func (d *daemonServer) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	type entry struct {
-		Path string `json:"path"`
-		Type string `json:"type"`
-		Size int64  `json:"size"`
-		Mode int    `json:"mode"`
-		Hash string `json:"hash"`
+	entries, err := repo.DirListEntries(sess.mountDir, req.Path, req.Recursive, req.Glob)
+	if err != nil {
+		writeRepoError(w, err)
+		return
 	}
-	entries := []entry{}
-	baseDir := sess.mountDir
-	prefix := strings.Trim(path.Clean(req.Path), "/")
-	if prefix == "." {
-		prefix = ""
-	}
-	walkRoot := baseDir
-	if prefix != "" {
-		walkRoot = filepath.Join(baseDir, filepath.FromSlash(prefix))
-	}
-	_ = filepath.WalkDir(walkRoot, func(fp string, de fs.DirEntry, err error) error {
-		if err != nil || fp == walkRoot {
-			return nil
-		}
-		rel, err := filepath.Rel(baseDir, fp)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if !req.Recursive && de.IsDir() {
-			entries = append(entries, entry{Path: rel, Type: "dir", Mode: 0o755})
-			return filepath.SkipDir
-		}
-		if de.IsDir() {
-			return nil
-		}
-		info, err := de.Info()
-		if err != nil {
-			return nil
-		}
-		entries = append(entries, entry{
-			Path: rel,
-			Type: "file",
-			Size: info.Size(),
-			Mode: int(info.Mode().Perm()),
-		})
-		return nil
-	})
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
@@ -733,50 +643,22 @@ func (d *daemonServer) handleGrepFiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	re, err := regexp.Compile(req.Pattern)
+	matches, err := repo.DirGrepFiles(sess.mountDir, repo.GrepRequest{
+		Pattern: req.Pattern, PathPrefix: req.Path, MaxMatches: req.MaxMatches,
+	})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeRepoError(w, err)
 		return
 	}
-	maxMatches := req.MaxMatches
-	if maxMatches <= 0 {
-		maxMatches = 100
-	}
-	type match struct {
-		Path   string `json:"path"`
-		Line   int    `json:"line"`
-		Column int    `json:"column"`
-		Text   string `json:"text"`
-	}
-	matches := []match{}
-	_ = filepath.WalkDir(sess.mountDir, func(fp string, de fs.DirEntry, err error) error {
-		if err != nil || de.IsDir() || len(matches) >= maxMatches {
-			return nil
-		}
-		rel, err := filepath.Rel(sess.mountDir, fp)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if req.Path != "" && !strings.HasPrefix(rel, strings.TrimLeft(req.Path, "/")) {
-			return nil
-		}
-		data, err := os.ReadFile(fp)
-		if err != nil || bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
-			return nil
-		}
-		for idx, line := range strings.Split(string(data), "\n") {
-			clean := strings.TrimSuffix(line, "\r")
-			if loc := re.FindStringIndex(clean); loc != nil {
-				matches = append(matches, match{Path: rel, Line: idx + 1, Column: loc[0] + 1, Text: clean})
-				if len(matches) >= maxMatches {
-					return io.EOF
-				}
-			}
-		}
-		return nil
-	})
 	writeJSON(w, http.StatusOK, map[string]any{"matches": matches})
+}
+
+func writeRepoError(w http.ResponseWriter, err error) {
+	if ae, ok := apperr.As(err); ok {
+		writeErr(w, ae.Status, string(ae.Code), ae.Message)
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, "internal", "repository read failed")
 }
 
 func (d *daemonServer) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -815,6 +697,16 @@ func main() {
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
 	flag.Parse()
 
+	if err := hardenDaemon(); err != nil {
+		log.Fatalf("daemon isolation: %v", err)
+	}
+	controlToken := os.Getenv("CAMELFS_DAEMON_TOKEN")
+	if len(controlToken) < 32 {
+		log.Fatal("CAMELFS_DAEMON_TOKEN must contain at least 32 bytes")
+	}
+	// Never inherit the control credential into child processes.
+	_ = os.Unsetenv("CAMELFS_DAEMON_TOKEN")
+
 	rootDir := *dataDir
 	if rootDir == "" {
 		var err error
@@ -825,23 +717,13 @@ func main() {
 		defer os.RemoveAll(rootDir)
 	}
 	srv := newDaemonServer(rootDir)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	})
-	mux.HandleFunc("GET /probe", srv.handleProbe)
-	mux.HandleFunc("POST /mount", srv.handleMount)
-	mux.HandleFunc("POST /exec", srv.handleExec)
-	mux.HandleFunc("POST /collect_delta", srv.handleCollectDelta)
-	mux.HandleFunc("POST /ack_delta", srv.handleAckDelta)
-	mux.HandleFunc("POST /apply_ops", srv.handleApplyOps)
-	mux.HandleFunc("POST /read_file", srv.handleReadFile)
-	mux.HandleFunc("POST /list_files", srv.handleListFiles)
-	mux.HandleFunc("POST /grep_files", srv.handleGrepFiles)
-	mux.HandleFunc("GET /stats", srv.handleStats)
-	mux.HandleFunc("POST /unmount", srv.handleUnmount)
-
-	httpSrv := &http.Server{Addr: *listen, Handler: mux}
+	if err := os.MkdirAll(rootDir, 0o711); err != nil {
+		log.Fatalf("mkdir data-dir: %v", err)
+	}
+	if err := os.Chmod(rootDir, 0o711); err != nil {
+		log.Fatalf("protect data-dir: %v", err)
+	}
+	httpSrv := &http.Server{Addr: *listen, Handler: srv.handler(controlToken)}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {

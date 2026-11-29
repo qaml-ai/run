@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -249,7 +251,7 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 		}
 
 		if info.Mode().IsRegular() {
-			data, err := os.ReadFile(fp)
+			data, _, err := safepath.ReadFile(upperDir, rel)
 			if err != nil {
 				return err
 			}
@@ -393,7 +395,7 @@ func (t *DeltaTracker) SyncOps(ops []SyncOp) error {
 			t.lastPuts[rel] = putSig{mode: S_IFLNK | 0o777, linkTarget: target}
 			delete(t.lastDels, rel)
 		case info.Mode().IsRegular():
-			data, err := os.ReadFile(fp)
+			data, _, err := safepath.ReadFile(t.upperDir, rel)
 			if err != nil {
 				return err
 			}

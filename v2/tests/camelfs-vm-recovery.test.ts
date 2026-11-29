@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,7 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-vm-admin";
 const VAULT_SECRET = "test-cf-camelfs-vm-vault-secret-32b!";
 const INTERNAL_SECRET = "test-cf-camelfs-vm-internal-blob-secret";
+const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 const IDLE_TIMEOUT_S = 3;
 
 async function getFreePort(): Promise<number> {
@@ -45,7 +46,7 @@ async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   let lastErr: unknown;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
       if (res.ok) return;
     } catch (err) {
       lastErr = err;
@@ -95,7 +96,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
         "--data-dir",
         join(tempDir, `container-data-${daemonGeneration}`),
       ],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CAMELFS_DAEMON_TOKEN: DAEMON_TOKEN } },
     );
     await waitForHealth(`${containerUrl}/healthz`);
   }
@@ -117,7 +118,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
   async function daemonCollect(vmId: string): Promise<{ puts: unknown[]; deletes: string[]; deltaId?: string }> {
     const res = await fetch(`${containerUrl}/collect_delta`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Camelfs-Daemon-Token": DAEMON_TOKEN },
       body: JSON.stringify({ vmId, twoPhase: true }),
     });
     assert.equal(res.status, 200);
@@ -126,6 +127,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cf-vm-recovery-"));
+    chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
 
     binPath = join(tempDir, "camelfs-cf-containerd");
     execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
@@ -157,6 +159,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
             CAMELFS_SELF_URL: workerUrl,
             CAMELFS_INTERNAL_SECRET: INTERNAL_SECRET,
             CAMELFS_CONTAINER_URL: containerUrl,
+            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             DEFAULT_MODEL: "mock/default",
           },

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
 const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
 const INTERNAL_SECRET = "test-cf-camelfs-internal-blob-secret";
+const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -33,7 +34,7 @@ async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   let lastErr: unknown;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
       if (res.ok) return;
     } catch (err) {
       lastErr = err;
@@ -61,6 +62,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cf-camelfs-"));
+    chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
 
     // 1. Build and start the Cloudflare Container FUSE daemon locally
     const binPath = join(tempDir, "camelfs-cf-containerd");
@@ -74,7 +76,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     containerProc = spawn(
       binPath,
       ["--listen", `127.0.0.1:${containerPort}`, "--data-dir", join(tempDir, "container-data")],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CAMELFS_DAEMON_TOKEN: DAEMON_TOKEN } },
     );
     await waitForHealth(`${containerUrl}/healthz`);
 
@@ -104,6 +106,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
             CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
             CAMELFS_INTERNAL_SECRET: INTERNAL_SECRET,
             CAMELFS_CONTAINER_URL: containerUrl,
+            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             DEFAULT_MODEL: "mock/default",
           },
           r2_buckets: [
@@ -156,6 +159,16 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
       });
     }
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("V2-L3: the daemon rejects unauthenticated control requests", async () => {
+    for (const [method, path] of [["GET", "/healthz"], ["POST", "/exec"], ["POST", "/mount"], ["POST", "/collect_delta"]]) {
+      const denied = await fetch(`${containerUrl}${path}`, { method });
+      assert.equal(denied.status, 401, path);
+    }
+    const allowed = await fetch(`${containerUrl}/healthz`, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("X-Camelfs-Daemon-Protocol"), "2");
   });
 
   it("1. Repo CRUD, hot DO SQLite cache, async R2 archival, history, restore, and O(1) fork work natively on Cloudflare DO + R2", async () => {
@@ -361,6 +374,47 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     assert.equal(r6.status, "completed");
     assert.match(r6.text, /ok=native_r2/);
 
+    await camel.close();
+  });
+
+  it("V2-L2: committed symlinks cannot escape live file, listing, grep, or download reads", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "symlink-security", initialCreditsUsd: 25,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "symlink-security" });
+    const coder = await camel.agents.upsert("symlink-security", {
+      model: "mock/default", repoId: repo.repoId, builtins: ["bash"],
+    });
+    const run = await coder.run(`Create links [CALL:bash ${JSON.stringify({
+      command: "set -e; printf safe > safe.txt; ln -s /etc/passwd passwd-link; ln -s ../outside outside-link; ln -s /etc outside-dir; echo SYMLINKS_READY",
+    })}]`);
+    assert.equal(run.status, "completed");
+    assert.match(run.text, /SYMLINKS_READY/, "the exploit fixture must create committed symlinks");
+    const headers = { Authorization: `Bearer ${apiKey}` };
+    const base = `${workerUrl}/v2/repos/${repo.repoId}`;
+    for (const path of ["passwd-link", "outside-link", "outside-dir/passwd"]) {
+      const res = await fetch(`${base}/files?path=${encodeURIComponent(path)}`, { headers });
+      assert.ok([400, 404].includes(res.status), `live symlink read status ${res.status}`);
+      assert.doesNotMatch(await res.text(), /root:x:0:0/);
+    }
+    const listed = await (await fetch(`${base}/ls`, { headers })).json() as { commit: string };
+    for (const [path, target] of [["passwd-link", "/etc/passwd"], ["outside-link", "../outside"]]) {
+      const read = await camel.repos.read(repo.repoId, { at: listed.commit, path });
+      assert.equal(read.content, target, "immutable reads return link bytes, never its destination");
+    }
+    const download = await fetch(`${base}/read-all`, { headers });
+    assert.equal(download.status, 200);
+    const downloaded = await download.text();
+    assert.doesNotMatch(downloaded, /root:x:0:0|passwd-link|outside-link|outside-dir/);
+    const grep = await fetch(`${base}/grep`, {
+      method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ pattern: "root:x:0:0" }),
+    });
+    assert.equal(grep.status, 200);
+    assert.deepEqual((await grep.json() as { matches: unknown[] }).matches, []);
+    const outsideList = await fetch(`${base}/ls?path=outside-dir/`, { headers });
+    assert.ok([400, 404].includes(outsideList.status));
     await camel.close();
   });
 

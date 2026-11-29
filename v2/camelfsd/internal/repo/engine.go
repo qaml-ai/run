@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/store"
 )
 
@@ -1419,44 +1420,35 @@ func ApplyOpsToDir(workspaceDir string, ops []WorkspaceFileOp) error {
 	return nil
 }
 
-// ScanDirFiles walks workspaceDir and collects all regular files as MaterializedFile entries.
+// ScanDirFiles collects regular files without following symlinks, even when a
+// tenant replaces a path while the snapshot is being read.
 func ScanDirFiles(workspaceDir string) (map[string]MaterializedFile, error) {
 	files := make(map[string]MaterializedFile)
-	if _, err := os.Stat(workspaceDir); errors.Is(err, os.ErrNotExist) {
+	root, err := safepath.OpenRoot(workspaceDir)
+	if errors.Is(err, os.ErrNotExist) {
 		return files, nil
 	}
-	err := filepath.WalkDir(workspaceDir, func(full string, d fs.DirEntry, walkErr error) error {
+	if err != nil {
+		return nil, apperr.Internal("open workspace", err)
+	}
+	defer root.Close()
+	err = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if full == workspaceDir {
+		if rel == "." {
 			return nil
 		}
-		rel, err := filepath.Rel(workspaceDir, full)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
-		info, err := d.Info()
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		data, err := os.ReadFile(full)
+		data, info, err := root.ReadFile(rel)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -1467,8 +1459,7 @@ func ScanDirFiles(workspaceDir string) (map[string]MaterializedFile, error) {
 		if info.Mode()&0o111 != 0 {
 			mode = ExecFileMode
 		}
-		normRel := path.Clean(relSlash)
-		files[normRel] = MaterializedFile{Path: normRel, Mode: mode, Data: data}
+		files[rel] = MaterializedFile{Path: rel, Mode: mode, Data: data}
 		return nil
 	})
 	if err != nil {
@@ -1477,26 +1468,22 @@ func ScanDirFiles(workspaceDir string) (map[string]MaterializedFile, error) {
 	return files, nil
 }
 
-// DirReadFile reads a single file from a live workspace directory on disk.
+// DirReadFile refuses links in every path component. A descriptor pins each
+// directory before the next component is opened, closing the Lstat/read race.
 func DirReadFile(workspaceDir, commitHash, rawPath string, offset, limit int64) (*ReadResponse, error) {
 	normPath, err := NormalizeRelPath(rawPath, false)
 	if err != nil {
 		return nil, err
 	}
-	full := filepath.Join(workspaceDir, filepath.FromSlash(normPath))
-	info, err := os.Lstat(full)
+	if offset < 0 {
+		return nil, apperr.InvalidRequest("offset must be >= 0")
+	}
+	data, info, err := safepath.ReadFile(workspaceDir, normPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, apperr.NotFoundf("path %q not found", normPath)
 		}
-		return nil, apperr.Internal("stat workspace file", err)
-	}
-	if info.IsDir() || !info.Mode().IsRegular() {
-		return nil, apperr.InvalidRequestf("path %q is not a regular file", normPath)
-	}
-	data, err := os.ReadFile(full)
-	if err != nil {
-		return nil, apperr.Internal("read workspace file", err)
+		return nil, apperr.InvalidRequestf("path %q is not a readable regular file", normPath)
 	}
 	mode := DefaultFileMode
 	if info.Mode()&0o111 != 0 {
@@ -1505,87 +1492,71 @@ func DirReadFile(workspaceDir, commitHash, rawPath string, offset, limit int64) 
 	return BuildReadResponse(commitHash, normPath, data, mode, offset, limit), nil
 }
 
-// DirListEntries lists files and directories inside a live workspace directory on disk.
+// DirListEntries lists metadata without following links in the requested path
+// or in directories encountered during the walk.
 func DirListEntries(workspaceDir, dirPrefix string, recursive bool, glob string) ([]TreeEntry, error) {
 	normDir, err := NormalizeRelPath(dirPrefix, true)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(workspaceDir); errors.Is(err, os.ErrNotExist) {
+	root, err := safepath.OpenRoot(workspaceDir)
+	if errors.Is(err, os.ErrNotExist) {
 		return []TreeEntry{}, nil
 	}
-	var entries []TreeEntry
-	root := workspaceDir
-	if normDir != "" {
-		target := filepath.Join(workspaceDir, filepath.FromSlash(normDir))
-		info, err := os.Lstat(target)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return []TreeEntry{}, nil
-			}
-			return nil, apperr.Internal("stat workspace list path", err)
-		}
-		if !info.IsDir() {
-			t := "file"
-			if info.Mode()&os.ModeSymlink != 0 {
-				t = "symlink"
-			}
-			mode := DefaultFileMode
-			if info.Mode()&0o111 != 0 {
-				mode = ExecFileMode
-			}
-			return FilterListEntries([]TreeEntry{{Path: normDir, Type: t, Size: info.Size(), Mode: mode}}, normDir, recursive, glob)
-		}
-		root = target
+	if err != nil {
+		return nil, apperr.Internal("open workspace", err)
 	}
-
-	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, walkErr error) error {
+	defer root.Close()
+	walkRoot := normDir
+	if walkRoot == "" {
+		walkRoot = "."
+	}
+	entries := []TreeEntry{}
+	err = fs.WalkDir(root, walkRoot, func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if full == root {
+		if rel == "." || (rel == walkRoot && d.IsDir()) {
 			return nil
 		}
-		rel, err := filepath.Rel(workspaceDir, full)
-		if err != nil {
-			return err
-		}
-		relSlash := path.Clean(filepath.ToSlash(rel))
-		if filepath.Base(relSlash) == "lost+found" {
+		if path.Base(rel) == "lost+found" {
 			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			entries = append(entries, TreeEntry{Path: relSlash, Type: "dir", Mode: ExecFileMode})
-			if !recursive {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
-			return nil
+			return err
 		}
 		t := "file"
-		if info.Mode()&os.ModeSymlink != 0 {
+		size := info.Size()
+		if d.IsDir() {
+			t = "dir"
+			size = 0
+		} else if info.Mode()&os.ModeSymlink != 0 {
 			t = "symlink"
 		}
 		mode := DefaultFileMode
 		if info.Mode()&0o111 != 0 {
 			mode = ExecFileMode
 		}
-		entries = append(entries, TreeEntry{Path: relSlash, Type: t, Size: info.Size(), Mode: mode})
+		entries = append(entries, TreeEntry{Path: rel, Type: t, Size: size, Mode: mode})
+		if d.IsDir() && !recursive {
+			return fs.SkipDir
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, apperr.Internal("list workspace dir", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return []TreeEntry{}, nil
+		}
+		return nil, apperr.InvalidRequestf("path %q is not a readable repository directory", normDir)
 	}
 	return FilterListEntries(entries, normDir, recursive, glob)
 }
 
-// DirGrepFiles searches text files inside a live workspace directory on disk.
+// DirGrepFiles searches only regular files opened without following symlinks.
 func DirGrepFiles(workspaceDir string, req GrepRequest) ([]GrepMatch, error) {
 	re, err := regexp.Compile(req.Pattern)
 	if err != nil {
@@ -1600,48 +1571,44 @@ func DirGrepFiles(workspaceDir string, req GrepRequest) ([]GrepMatch, error) {
 	if maxMatches <= 0 {
 		maxMatches = 100
 	}
-
-	matches := make([]GrepMatch, 0)
-	if _, err := os.Stat(workspaceDir); errors.Is(err, os.ErrNotExist) {
+	matches := []GrepMatch{}
+	root, err := safepath.OpenRoot(workspaceDir)
+	if errors.Is(err, os.ErrNotExist) {
 		return matches, nil
 	}
+	if err != nil {
+		return nil, apperr.Internal("open workspace", err)
+	}
+	defer root.Close()
 	var allPaths []string
-	err = filepath.WalkDir(workspaceDir, func(full string, d fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if full == workspaceDir {
+		if rel == "." {
 			return nil
 		}
-		rel, err := filepath.Rel(workspaceDir, full)
-		if err != nil {
-			return err
-		}
-		relSlash := path.Clean(filepath.ToSlash(rel))
-		if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") || relSlash == "lost+found" {
+		if rel == ".git" || strings.HasPrefix(rel, ".git/") || rel == "lost+found" {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if matchGrepPrefix(relSlash, prefix, dirOnly) {
-			allPaths = append(allPaths, relSlash)
+		if d.Type().IsRegular() && matchGrepPrefix(rel, prefix, dirOnly) {
+			allPaths = append(allPaths, rel)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, apperr.Internal("grep workspace dir", err)
+		return nil, apperr.InvalidRequest("repository changed while searching")
 	}
 	sort.Strings(allPaths)
-	for _, relSlash := range allPaths {
-		data, err := os.ReadFile(filepath.Join(workspaceDir, filepath.FromSlash(relSlash)))
+	for _, rel := range allPaths {
+		data, _, err := root.ReadFile(rel)
 		if err != nil {
 			continue
 		}
-		if GrepTextLines(re, relSlash, data, maxMatches, &matches) {
+		if GrepTextLines(re, rel, data, maxMatches, &matches) {
 			break
 		}
 	}

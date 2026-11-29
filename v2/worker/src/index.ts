@@ -20,8 +20,9 @@ import {
 } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsContainerDO } from "./camelfs/container-do.ts";
-import { CamelfsLineageDO, deriveCamelfsInternalToken, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
-import { getObject, objectKey } from "./camelfs/objects.ts";
+import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
+import { verifyCamelfsBlobCapability } from "./camelfs/blob-capability.ts";
+import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import {
   computeRepoDiff,
@@ -145,25 +146,26 @@ app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" })
 app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 
 // ---- Internal Native Cloudflare camelFS Endpoints (Container Lazy FUSE + Migration) ----
-app.get("/v2/internal/camelfs/objects/:hash", async (c) => {
-  const expected = await deriveCamelfsInternalToken(c.env);
+// V2-L1: revoke the old global-token route immediately; no compatibility fallback.
+app.get("/v2/internal/camelfs/objects/:hash", (c) => c.body(null, 404, { "Cache-Control": "private, no-store" }));
+app.get("/v2/internal/camelfs/lineages/:lineage/objects/:hash", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const lineage = c.req.param("lineage");
   const provided = c.req.header("X-Camelfs-Internal-Token") ?? "";
-  if (!provided || provided !== expected) {
+  if (!await verifyCamelfsBlobCapability(c.env, lineage, provided)) {
     throw new ApiError(401, "unauthorized", "invalid internal camelfs blob token");
-  }
-  if (!c.env.CAMELFS_BUCKET) {
-    throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET binding is not configured");
   }
   const hash = c.req.param("hash");
   if (!/^[a-f0-9]{64}$/.test(hash)) {
     throw new ApiError(400, "invalid_request", "invalid sha256 object hash");
   }
-  const { data } = await getObject(c.env.CAMELFS_BUCKET, hash, "blob");
+  const data = await getCamelfsLineageStub(c.env, lineage).readOwnedBlob(hash);
+  if (data === null) return c.body(null, 404);
   return new Response(data, {
     status: 200,
     headers: {
       "Content-Type": "application/octet-stream",
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": "private, no-store",
       ETag: `"${hash}"`,
     },
   });
