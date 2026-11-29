@@ -87,7 +87,7 @@ export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "
       console.error({ message: "Authentication limiter storage unavailable; request allowed", code: "auth_limiter_fail_open", kind: input.kind, dimension });
       continue;
     }
-    if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`, { retryAfter: result.retryAfter });
+    if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`);
   }
 }
 
