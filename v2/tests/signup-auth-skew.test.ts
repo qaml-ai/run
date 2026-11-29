@@ -59,6 +59,10 @@ test("OAuth ownership checks remain safe with a pre-upgrade username-trusting di
   const passwordSignup = await post("/v2/admin/console/password-signup", { email: "password@example.com", password: "test-password-long" });
   assert.equal(passwordSignup.status, 201, await passwordSignup.clone().text());
   const passwordBefore = await account("email:password@example.com");
+  const conflictingEmail = await oauth("owner-id", "legacy-owner", "password@example.com");
+  assert.equal(conflictingEmail.status, 200, await conflictingEmail.clone().text());
+  assert.equal((await conflictingEmail.json() as { tenantId: string }).tenantId, seeded.tenantId);
+  assert.equal((await account("email:password@example.com")).tenantId, passwordBefore.tenantId);
   const passwordLink = await oauth("password-claimant", "password-user", "password@example.com");
   assert.equal(passwordLink.status, 409, await passwordLink.clone().text());
   assert.equal((await account("email:password@example.com")).sealedConsoleKey, passwordBefore.sealedConsoleKey);

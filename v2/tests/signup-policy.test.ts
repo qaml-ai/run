@@ -63,6 +63,26 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   assert.equal(passwordAfter.sealedConsoleKey, passwordBefore.sealedConsoleKey);
   assert.equal((await request("/v2/admin/console/password-login", { email: "password@example.com", password: "test-password-long" })).status, 200);
 
+  const conflictLogin = await oauth("password@example.com", { externalId: "verified@example.com" });
+  assert.equal(conflictLogin.status, 200, await conflictLogin.clone().text());
+  assert.equal((await conflictLogin.json() as { tenantId: string }).tenantId, verifiedTenant.tenantId, "stable ID wins over a conflicting email identity");
+  const passwordOwner = await (await request("/_test/console-account", { identityKeys: ["email:password@example.com"] })).json() as { tenantId: string };
+  assert.equal(passwordOwner.tenantId, passwordTenant.tenantId, "conflicting email is never repointed");
+  const directConflict = await request("/_test/console-save", {
+    accountId: (await (await request("/_test/console-account", { identityKeys: ["github:verified@example.com"] })).json() as { id: string }).id,
+    tenantId: verifiedTenant.tenantId, identityKeys: ["github:verified@example.com", "email:password@example.com"],
+  });
+  assert.equal(directConflict.status, 200, await directConflict.clone().text());
+  const outageLogin = await oauth("", { externalId: "verified@example.com", emailVerified: false, emailVerificationUnavailable: true });
+  assert.equal(outageLogin.status, 200, await outageLogin.clone().text());
+  assert.deepEqual((await outageLogin.json() as { previouslyVerifiedEmails: string[] }).previouslyVerifiedEmails, ["password@example.com"]);
+  assert.equal((await oauth("", { externalId: "verified@example.com", emailVerified: false })).status, 200);
+  const noLongerVerified = await oauth("", { externalId: "verified@example.com", emailVerified: false, emailVerificationUnavailable: true });
+  assert.equal(noLongerVerified.status, 200);
+  assert.equal((await noLongerVerified.json() as { previouslyVerifiedEmails?: string[] }).previouslyVerifiedEmails, undefined, "a fresh response without verified email clears historical proof");
+  const newOutage = await oauth("", { externalId: "new-during-outage", emailVerified: false, emailVerificationUnavailable: true });
+  assert.equal(newOutage.status, 503, await newOutage.clone().text());
+
   const victimResponse = await oauth("victim-original@example.com", { externalId: "stable-victim", login: "old-name" });
   assert.equal(victimResponse.status, 200);
   const victim = await victimResponse.json() as { tenantId: string; apiKey: string };
@@ -145,6 +165,8 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   const inventory = async () => (await worker.fetch("https://signup.test/_test/identity-inventory")).json() as Promise<{ githubAliasOnlyAccounts: number }>;
   assert.equal((await inventory()).githubAliasOnlyAccounts, 1);
   const legacyAccount = await (await request("/_test/console-account", { identityKeys: ["email:legacy-owner@example.com"] })).json() as { id: string; sealedConsoleKey: string };
+  const legacyOutage = await oauth("", { externalId: "legacy-id", login: "legacy-alias", emailVerified: false, emailVerificationUnavailable: true });
+  assert.equal(legacyOutage.status, 503, await legacyOutage.clone().text());
   const invalidLegacySave = await request("/_test/console-save", {
     accountId: legacyAccount.id, tenantId: legacyTenant.tenantId,
     identityKeys: ["github:unverified-legacy-claim", "github_login:legacy-alias"],

@@ -23,6 +23,12 @@ export class LegacyTenantDO extends CurrentTenantDO {
 
   async saveConsoleAccount(input: Parameters<CurrentTenantDO["saveConsoleAccount"]>[0]): ReturnType<CurrentTenantDO["saveConsoleAccount"]> {
     if (input.identityKeys.some(key => key.startsWith("github_login:"))) throw new Error("OAuth must not write mutable aliases to an old directory");
+    if (input.accountId) {
+      for (const key of input.identityKeys.filter(key => key.startsWith("email:"))) {
+        const owner = await this.lookupConsoleAccount({ identityKeys: [key] });
+        if (owner && owner.id !== input.accountId) throw new Error("Worker must skip conflicting email keys before calling an old directory");
+      }
+    }
     return super.saveConsoleAccount(input);
   }
 }

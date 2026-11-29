@@ -182,3 +182,19 @@ it("allows existing OAuth users to start sign-in while the signup challenge is p
   expect(JSON.parse(String(init.body)).turnstileToken).toBe("");
   expect(screen.queryByText("Complete verification before continuing.")).toBeNull();
 });
+
+it("submits password sign-in while a configured Turnstile token is unavailable", async () => {
+  const fetchMock = vi.fn(async (path: string) => path === "/console/auth/methods"
+    ? json({ password: true, turnstile_site_key: "test-site-key" })
+    : json({ error: { message: "Complete the security check and try again." } }, 403));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<SignIn onSignedIn={() => {}} />);
+  fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "person@example.com" } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+  const button = screen.getByRole("button", { name: "Sign in with email" });
+  expect((button as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(button);
+  expect(await screen.findByText("Complete the security check and try again.")).toBeTruthy();
+  const call = fetchMock.mock.calls.find(([path]) => path === "/console/auth/password") as unknown as [string, RequestInit];
+  expect(JSON.parse(String(call[1].body)).turnstileToken).toBe("");
+});

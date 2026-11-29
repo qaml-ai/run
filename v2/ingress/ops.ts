@@ -104,7 +104,7 @@ type OpsAuthResult =
   | { ok: false; reason: "unauthenticated" | "forbidden"; viewer?: string; reauthenticate?: boolean };
 
 export function authorizeOperatorIdentity(
-  identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null },
+  identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null; verifiedEmails?: string[] },
   env: OpsEnv,
   method: "console_session" | "oauth",
 ): OpsAuthResult {
@@ -116,6 +116,10 @@ export function authorizeOperatorIdentity(
   const isVerifiedOAuth = identity.provider === "github" || identity.provider === "google";
   if (isVerifiedOAuth && identity.email && isAllowedEmail(identity.email, allowedEmails)) {
     return { ok: true, viewer: identity.email.toLowerCase(), method };
+  }
+  if (identity.provider === "github") {
+    const allowed = identity.verifiedEmails?.find(email => isAllowedEmail(email, allowedEmails));
+    if (allowed) return { ok: true, viewer: allowed.toLowerCase(), method };
   }
   if (identity.provider === "github" && identity.login && allowedGithub.has(identity.login.toLowerCase())) {
     return { ok: true, viewer: identity.email || identity.login, method };

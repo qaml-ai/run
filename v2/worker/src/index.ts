@@ -2001,6 +2001,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     provider?: unknown;
     emailVerified?: unknown;
+    emailVerificationUnavailable?: unknown;
     verifiedEmails?: unknown;
     authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
     turnstileToken?: unknown;
@@ -2043,6 +2044,9 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   // Keep the ownership check here as well as in TenantDO: a deferred directory
   // upgrade can still be running the old username-based lookup implementation.
   const byProvider = await accountsStub.lookupConsoleAccount({ identityKeys: [providerIdentity] });
+  if (!byProvider && body.emailVerificationUnavailable === true) {
+    throw new ApiError(503, "provider_verification_unavailable", "GitHub email verification is temporarily unavailable. New and legacy accounts require verified email. Please retry sign-in shortly.");
+  }
   const existing = byProvider ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails });
   if (existing && !byProvider) {
     const storedEmail = normalizeConsoleEmail(existing.email);
@@ -2089,14 +2093,27 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   }
   // Existing aliases are migration metadata. Never write them during OAuth:
   // an older directory's upsert could transfer another account's username.
-  const saveIdentityKeys = [providerIdentity, ...(email ? [`email:${email}`] : [])];
+  let saveEmail = email;
+  if (byProvider && email) {
+    try {
+      const emailOwner = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });
+      if (emailOwner && emailOwner.id !== byProvider.id) {
+        saveEmail = null;
+        console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
+      }
+    } catch {
+      saveEmail = null;
+      console.warn({ code: "oauth_email_link_unavailable", message: "Stable provider sign-in retained; email link lookup unavailable" });
+    }
+  }
+  const saveIdentityKeys = [providerIdentity, ...(saveEmail ? [`email:${saveEmail}`] : [])];
   if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
   const saved = await accountsStub.saveConsoleAccount({
     accountId: existing?.id,
     tenantId,
     identityKeys: saveIdentityKeys,
-    verifiedEmails,
-    email,
+    verifiedEmails: body.emailVerificationUnavailable === true ? undefined : verifiedEmails,
+    email: saveEmail,
     login,
     name,
     sealedConsoleKey,
@@ -2118,6 +2135,10 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     login: saved.login,
     name: saved.name,
     created: saved.created,
+    existingByProvider: Boolean(byProvider),
+    ...(body.emailVerificationUnavailable === true && byProvider?.providerVerifiedEmails?.length
+      ? { previouslyVerifiedEmails: byProvider.providerVerifiedEmails }
+      : {}),
   });
 });
 

@@ -86,7 +86,7 @@ export function PasswordForm({
         variant={secondary ? "secondary" : undefined}
         className="w-full"
         loading={busy}
-        disabled={!email.trim() || !password || busy || Boolean(turnstileSiteKey && !turnstileToken)}
+        disabled={!email.trim() || !password || busy}
       >
         Sign in with email
       </PixelButton>

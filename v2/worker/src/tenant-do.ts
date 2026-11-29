@@ -3766,6 +3766,11 @@ export class TenantDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_console_identities_account
         ON console_identities(account_id);
+      CREATE TABLE IF NOT EXISTS console_identity_proofs (
+        identity_key TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        verified_emails TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS ops_tenants (
         tenant_id TEXT PRIMARY KEY,
         name TEXT,
@@ -3874,6 +3879,12 @@ export class TenantDO extends DurableObject<Env> {
     return keys.find(key => /^(github|google):/.test(key));
   }
 
+  private saveConsoleIdentityProof(keys: string[], accountId: string, emails: string[] | undefined): void {
+    const key = this.consoleOAuthKey(keys);
+    if (!key || emails === undefined) return;
+    this.ctx.storage.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
+  }
+
   private assertConsoleOAuthLink(account: NonNullable<ReturnType<TenantDO["readConsoleAccountById"]>>, keys: string[]): void {
     const oauthKey = this.consoleOAuthKey(keys);
     if (!oauthKey || !account.passwordHash) return;
@@ -3963,10 +3974,15 @@ export class TenantDO extends DurableObject<Env> {
     passwordHash: string | null;
     passwordSalt: string | null;
     sealedConsoleKey: string | null;
+    providerVerifiedEmails?: string[];
   } | null> {
     this.ensureConsoleAccountTables();
     const byIdent = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
-    if (byIdent) return byIdent;
+    if (byIdent) {
+      const key = this.consoleOAuthKey(input.identityKeys);
+      const proof = key ? this.ctx.storage.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
+      return { ...byIdent, ...(proof ? { providerVerifiedEmails: JSON.parse(proof.verified_emails) as string[] } : {}) };
+    }
     if (input.email) {
       const row = this.ctx.storage.sql
         .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, input.email)
@@ -4032,7 +4048,18 @@ export class TenantDO extends DurableObject<Env> {
       }
 
       if (existing) {
-        const nextEmail = existing.email ?? input.email ?? null;
+        const oauthKey = this.consoleOAuthKey(input.identityKeys);
+        const stableMatch = oauthKey && this.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
+        const skippedEmails = new Set<string>();
+        const identityKeys = input.identityKeys.filter(key => {
+          if (!stableMatch || !key.startsWith("email:")) return true;
+          const owner = this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
+          if (!owner || owner.account_id === existing.id) return true;
+          skippedEmails.add(key.slice(6));
+          console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
+          return false;
+        });
+        const nextEmail = existing.email ?? (input.email && !skippedEmails.has(input.email) ? input.email : null);
         const nextLogin = input.login ?? existing.login ?? null;
         const nextName = input.name ?? existing.name ?? null;
         const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
@@ -4052,10 +4079,11 @@ export class TenantDO extends DurableObject<Env> {
           now,
           existing.id,
         );
-        for (const key of input.identityKeys) {
+        for (const key of identityKeys) {
           if (!key) continue;
           this.saveConsoleIdentity(key, existing.id, now);
         }
+        this.saveConsoleIdentityProof(input.identityKeys, existing.id, input.verifiedEmails);
         return {
           id: existing.id,
           tenantId: existing.tenantId,
@@ -4086,6 +4114,7 @@ export class TenantDO extends DurableObject<Env> {
         if (!key) continue;
         this.saveConsoleIdentity(key, accountId, now);
       }
+      this.saveConsoleIdentityProof(input.identityKeys, accountId, input.verifiedEmails);
       return {
         id: accountId,
         tenantId: input.tenantId,

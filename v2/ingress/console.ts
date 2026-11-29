@@ -126,6 +126,8 @@ export interface SessionPayload {
   provider?: ConsoleProvider;
   /** Email/login came from the sign-in provider, not stored account metadata. */
   identityVerified?: boolean;
+  providerId?: string;
+  verifiedEmails?: string[];
   exp: number;
 }
 
@@ -160,6 +162,10 @@ export async function openConsoleSession(token: string, secret: string, now = Da
           ? parsed.provider
           : undefined,
       ...(parsed.identityVerified === true ? { identityVerified: true } : {}),
+      ...(typeof parsed.providerId === "string" ? { providerId: parsed.providerId } : {}),
+      ...(parsed.identityVerified === true && Array.isArray(parsed.verifiedEmails)
+        ? { verifiedEmails: parsed.verifiedEmails.filter((email): email is string => typeof email === "string" && email.includes("@")).slice(0, 100) }
+        : {}),
       exp: parsed.exp,
     };
   } catch {
@@ -336,6 +342,8 @@ function failAuthRedirect(message: string, setCookies: string[] = [], next?: str
   return redirectWithCookies(`/console/sign-in?${query}`, setCookies);
 }
 
+class GitHubVerificationUnavailable extends Error {}
+
 async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -345,7 +353,7 @@ async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, 
       return await response.json() as T;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("GitHub could not verify")) throw error;
-      if (attempt === 1) throw new Error(`GitHub ${description} verification is temporarily unavailable. Your existing session is unchanged. Please retry sign-in shortly.`);
+      if (attempt === 1) throw new GitHubVerificationUnavailable(`GitHub ${description} verification is temporarily unavailable. Your existing session is unchanged. Please retry sign-in shortly.`);
     }
   }
   throw new Error("GitHub verification is temporarily unavailable. Please retry sign-in shortly.");
@@ -421,6 +429,8 @@ interface AdminAccountResult {
   login: string | null;
   name: string | null;
   created?: boolean;
+  existingByProvider?: boolean;
+  previouslyVerifiedEmails?: string[];
 }
 
 export async function handleConsoleRequest(request: Request, env: ConsoleEnv): Promise<Response | null> {
@@ -569,7 +579,15 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       const user = await fetchGitHubJson<{ id?: number; login?: string; name?: string | null; email?: string | null }>(`${apiBase}/user`, ghHeaders, "profile");
       if (!user.id || !user.login) throw new Error("GitHub account details are unavailable; try again");
 
-      const emails = await fetchGitHubJson<Array<{ email?: string; primary?: boolean; verified?: boolean }>>(`${apiBase}/user/emails`, ghHeaders, "email");
+      let emails: Array<{ email?: string; primary?: boolean; verified?: boolean }> = [];
+      let emailVerificationUnavailable = false;
+      try {
+        emails = await fetchGitHubJson<typeof emails>(`${apiBase}/user/emails`, ghHeaders, "email");
+      } catch (error) {
+        if (!(error instanceof GitHubVerificationUnavailable)) throw error;
+        emailVerificationUnavailable = true;
+        console.warn({ code: "github_email_verification_unavailable", message: "GitHub email verification unavailable; only existing stable identities may sign in" });
+      }
       const primary = emails.find(e => e.primary && e.verified && e.email);
       const verifiedEmail = primary?.email ?? null;
       const verifiedEmails = emails.filter(e => e.verified === true && typeof e.email === "string").map(e => e.email!);
@@ -577,6 +595,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {
         provider: "github",
         emailVerified: Boolean(verifiedEmail),
+        emailVerificationUnavailable,
         verifiedEmails,
         authContext: authContext(request, url),
         inviteCode: signupContext?.inviteCode,
@@ -589,19 +608,36 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       });
       if (!acct.ok) throw new Error(acct.message);
 
+      if (emailVerificationUnavailable && acct.data.existingByProvider && reqCookies[COOKIE_NAME]) {
+        const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, env.CONSOLE_SESSION_SECRET!);
+        if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.identityVerified === true) {
+          // Keep the still-valid proof and its original expiry during the outage.
+          return redirectWithCookies(next ?? "/console/", [...clear, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
+        }
+      }
+      const sessionVerifiedEmails = emailVerificationUnavailable && acct.data.existingByProvider
+        ? acct.data.previouslyVerifiedEmails ?? []
+        : verifiedEmails;
+      const sessionEmail = verifiedEmail ?? sessionVerifiedEmails.find(email => email.toLowerCase() === acct.data.email?.toLowerCase()) ?? sessionVerifiedEmails[0] ?? null;
       const sealed = await sealConsoleSession(
         {
           tenantId: acct.data.tenantId,
           apiKey: acct.data.apiKey,
-          email: verifiedEmail,
+          email: sessionEmail,
           login: user.login,
           name: acct.data.name ?? user.name ?? user.login,
           provider: "github",
-          identityVerified: Boolean(verifiedEmail),
+          identityVerified: sessionVerifiedEmails.length > 0,
+          providerId: String(user.id),
+          verifiedEmails: sessionVerifiedEmails,
           exp: Date.now() + SESSION_TTL_SECONDS * 1000,
         },
         env.CONSOLE_SESSION_SECRET!,
       );
+      const nextUrl = next ? new URL(next, url.origin) : null;
+      if (emailVerificationUnavailable && sessionVerifiedEmails.length === 0 && (nextUrl?.pathname.startsWith("/ops") || nextUrl?.searchParams.get("resource")?.endsWith("/ops/mcp"))) {
+        return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...clear, buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/")], next);
+      }
       return redirectWithCookies(next ?? "/console/", [
         ...clear,
         buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),

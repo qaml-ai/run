@@ -549,10 +549,13 @@ test("GitHub does not use a verified secondary address when the primary address 
   assert.match(new URL(response.headers.get("location")!, "https://run.camelai.com").searchParams.get("error")!, /verified primary/);
 });
 
-test("GitHub transient profile/email failures retry and persistent outages preserve the session with an explanation", async t => {
+test("GitHub email outages preserve stable sign-in and verified proof while new accounts retry", async t => {
   let outage = false;
+  let historicalProof = false;
+  let knownIdentity = true;
   let profileCalls = 0;
   let emailCalls = 0;
+  t.mock.method(console, "warn", () => {});
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "test-only-oauth" });
@@ -568,35 +571,100 @@ test("GitHub transient profile/email failures retry and persistent outages prese
     }
     throw new Error("Unexpected provider request");
   });
-  let accountCalls = 0;
   const env = {
     ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
     ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
     GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
-    V2: { async fetch() {
-      accountCalls++;
-      return Response.json({ tenantId: "tnt_operator", apiKey: "test-only-key", email: "operator@camelai.com", login: "operator" });
+    V2: { async fetch(request: Request) {
+      const body = await request.json() as { emailVerificationUnavailable?: boolean; email: string | null };
+      if (outage) {
+        assert.equal(body.emailVerificationUnavailable, true);
+        assert.equal(body.email, null, "outage never substitutes stored metadata for fresh proof");
+        if (!knownIdentity) return Response.json({ error: { message: "GitHub email verification is temporarily unavailable. Please retry sign-in shortly." } }, { status: 503 });
+      }
+      return Response.json({ tenantId: "tnt_operator", apiKey: "cr_live_tnt_operator.test_only", email: "operator@camelai.com", login: "operator", existingByProvider: knownIdentity, ...(historicalProof ? { previouslyVerifiedEmails: ["operator@camelai.com"] } : {}) });
     } },
   };
-  const callback = async () => {
-    const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/github?next=%2Fops%2F"), env);
+  const callback = async (next = "/ops/", prior = "") => {
+    const start = await worker.fetch(new Request(`https://run.camelai.com/console/auth/github?next=${encodeURIComponent(next)}`), env);
     const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
     return worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${encodeURIComponent(state)}`, {
-      headers: { Cookie: `${cookiePair(getSetCookies(start), "cr_oauth_state")}; ${cookiePair(getSetCookies(start), "cr_oauth_next")}; cr_console=existing-session` },
+      headers: { Cookie: `${cookiePair(getSetCookies(start), "cr_oauth_state")}; ${cookiePair(getSetCookies(start), "cr_oauth_next")}; ${prior}` },
     }), env);
   };
   const success = await callback();
   assert.equal(success.headers.get("location"), "/ops/");
   assert.equal(profileCalls, 2);
   assert.equal(emailCalls, 2);
-  assert.equal(accountCalls, 1);
+  const originalCookie = cookiePair(getSetCookies(success), "cr_console");
   outage = true;
-  const failure = await callback();
-  const failureUrl = new URL(failure.headers.get("location")!, "https://run.camelai.com");
-  assert.equal(failureUrl.pathname, "/console/sign-in", "explicit sign-in route shows the error even with an existing session");
-  assert.equal(failureUrl.searchParams.get("next"), "/ops/");
-  assert.match(failureUrl.searchParams.get("error")!, /temporarily unavailable.*existing session is unchanged.*retry sign-in/i);
-  assert.equal(emailCalls, 4);
-  assert.equal(accountCalls, 1, "an email outage cannot silently provision or replace an operator account");
-  assert.equal(getSetCookies(failure).some(cookie => cookie.startsWith("cr_console=")), false);
+  const consoleOnly = await callback("/console/");
+  assert.equal(consoleOnly.headers.get("location"), "/console/");
+  const consoleSession = await openConsoleSession(cookiePair(getSetCookies(consoleOnly), "cr_console").slice("cr_console=".length), SESSION_SECRET);
+  assert.equal(consoleSession?.identityVerified, undefined);
+  assert.equal(consoleSession?.email, null);
+  const opsRetry = await callback();
+  const retryUrl = new URL(opsRetry.headers.get("location")!, "https://run.camelai.com");
+  assert.equal(retryUrl.pathname, "/console/sign-in");
+  assert.equal(retryUrl.searchParams.get("next"), "/ops/");
+  assert.match(retryUrl.searchParams.get("error")!, /retry sign-in shortly for operator access/);
+  const prior = await callback("/ops/", originalCookie);
+  assert.equal(prior.headers.get("location"), "/ops/");
+  assert.equal(cookiePair(getSetCookies(prior), "cr_console"), originalCookie, "prior verified session keeps its original expiry and proof");
+  historicalProof = true;
+  const recovered = await callback();
+  assert.equal(recovered.headers.get("location"), "/ops/");
+  const recoveredSession = await openConsoleSession(cookiePair(getSetCookies(recovered), "cr_console").slice("cr_console=".length), SESSION_SECRET);
+  assert.equal(recoveredSession?.identityVerified, true);
+  assert.deepEqual(recoveredSession?.verifiedEmails, ["operator@camelai.com"]);
+  knownIdentity = false;
+  const newAccount = await callback();
+  assert.equal(new URL(newAccount.headers.get("location")!, "https://run.camelai.com").pathname, "/console/sign-in");
+  assert.equal(getSetCookies(newAccount).some(cookie => cookie.startsWith("cr_console=")), false);
+});
+
+test("a verified secondary GitHub email authorizes ops and the ops OAuth identity", async t => {
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "test-only-oauth" });
+    if (url.endsWith("/user")) return Response.json({ id: 7766, login: "operator" });
+    if (url.endsWith("/user/emails")) return Response.json([
+      { email: "unverified@example.com", primary: true, verified: false },
+      { email: "personal@example.com", primary: false, verified: true },
+      { email: "operator@camelai.com", primary: false, verified: true },
+    ]);
+    throw new Error("Unexpected provider request");
+  });
+  let oauthEmail: unknown;
+  const env = {
+    ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
+    ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
+    V2: { async fetch(request: Request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/v2/admin/console/oauth-login") {
+        const body = await request.json() as { email: unknown; emailVerified: boolean; verifiedEmails: string[] };
+        assert.equal(body.email, null);
+        assert.equal(body.emailVerified, false, "secondary email never enables new signup");
+        return Response.json({ tenantId: "tnt_operator", apiKey: "cr_live_tnt_operator.test_only", email: "personal@example.com", login: "operator", existingByProvider: true });
+      }
+      if (path === "/oauth/authorize") {
+        oauthEmail = JSON.parse(request.headers.get("x-oauth-session")!).email;
+        return new Response("consent");
+      }
+      return Response.json({ viewer: request.headers.get("x-ops-viewer") });
+    } },
+  };
+  const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/github"), env);
+  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+  const callback = await worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${state}`, { headers: { Cookie: cookiePair(getSetCookies(start), "cr_oauth_state") } }), env);
+  const cookie = cookiePair(getSetCookies(callback), "cr_console");
+  const session = await openConsoleSession(cookie.slice("cr_console=".length), SESSION_SECRET);
+  assert.equal(session?.identityVerified, true);
+  assert.deepEqual(session?.verifiedEmails, ["personal@example.com", "operator@camelai.com"]);
+  const ops = await worker.fetch(new Request("https://run.camelai.com/ops/api/me", { headers: { Cookie: cookie } }), env);
+  assert.equal(ops.status, 200);
+  assert.equal((await ops.json() as { viewer: string }).viewer, "operator@camelai.com");
+  assert.equal((await worker.fetch(new Request("https://run.camelai.com/oauth/authorize", { headers: { Cookie: cookie } }), env)).status, 200);
+  assert.equal(oauthEmail, "operator@camelai.com");
 });
