@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { assertSignupEmailAllowed, verifyTurnstile, signupMode, enforceAuthRateLimit } from "../worker/src/signup-guard.ts";
+import type { Env } from "../worker/src/types.ts";
+
+test("signup configuration and vendored disposable domains", () => {
+  assert.equal(signupMode({}), "oauth_only");
+  assert.equal(signupMode({ SIGNUP_MODE: "open" }), "open");
+  assertSignupEmailAllowed({}, "person@gmail.com");
+  assert.throws(() => assertSignupEmailAllowed({}, "person@mailinator.com"), /Disposable/);
+  assert.throws(() => assertSignupEmailAllowed({}, "person@sub.mailinator.com"), /Disposable/);
+  assert.throws(() => assertSignupEmailAllowed({ DISPOSABLE_DOMAINS_EXTRA: "temporary.example" }, "person@SUB.TEMPORARY.EXAMPLE"), /Disposable/);
+  assertSignupEmailAllowed({ DISPOSABLE_EMAIL_BLOCK_ENABLED: "false" }, "person@mailinator.com");
+});
+
+test("Turnstile verifies success, action and hostname and never logs secrets", async t => {
+  const env = { TURNSTILE_SITE_KEY: "public-key", TURNSTILE_SECRET: "private-key-for-test" };
+  let result: unknown = { success: true, action: "signup", hostname: "run.camelai.com" };
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+    const body = init.body as URLSearchParams;
+    assert.equal(body.get("secret"), env.TURNSTILE_SECRET);
+    assert.equal(body.get("remoteip"), "203.0.113.1");
+    return Response.json(result);
+  });
+  const request = { token: "token", ip: "203.0.113.1", hostname: "run.camelai.com", action: "signup" as const };
+  await verifyTurnstile(env, request);
+  for (const invalid of [{ success: false }, { success: true, action: "signin", hostname: request.hostname }, { success: true, action: "signup", hostname: "evil.example" }]) {
+    result = invalid;
+    await assert.rejects(verifyTurnstile(env, request), /security check failed/);
+  }
+  await verifyTurnstile({}, { ...request, token: undefined });
+});
+
+test("authentication limits fail open when Durable Object storage is unavailable", async t => {
+  const warnings: unknown[] = [];
+  t.mock.method(console, "error", (value: unknown) => { warnings.push(value); });
+  const env = { SIGNUP_GUARD_DO: { getByName() { throw new Error("storage unavailable with sensitive context"); } } } as unknown as Env;
+  await enforceAuthRateLimit(env, { kind: "signin", ip: "203.0.113.1", account: "private@example.com" });
+  assert.equal(warnings.length, 2);
+  assert.doesNotMatch(JSON.stringify(warnings), /private@example|sensitive context|203\.0\.113/);
+});
+
+test("shared SQLite limiter survives eviction; invites are atomic, revocable and hashed", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "signup-guard-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, "wrangler.json");
+  writeFileSync(config, JSON.stringify({
+    name: "signup-guard-test", main: fileURLToPath(new URL("./fixtures/signup-guard-worker.ts", import.meta.url)),
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    durable_objects: { bindings: [{ name: "SIGNUP_GUARD_DO", class_name: "TestSignupGuardDO" }] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TestSignupGuardDO"] }],
+  }));
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  t.after(() => worker.dispose());
+  const send = (path: string, body: unknown) => worker.fetch(`https://test${path}`, { method: "POST", body: JSON.stringify(body) });
+  const attempts = await Promise.all(Array.from({ length: 8 }, () => send("/limit", { kind: "signup", ip: "203.0.113.11", asn: 123 })));
+  assert.equal(attempts.filter(r => r.status === 200).length, 3);
+  assert.equal(attempts.filter(r => r.status === 429).length, 5);
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("signup:ip:203.0.113.11")))).map(x => x.toString(16).padStart(2, "0")).join("");
+  await send("/evict", { name: `rate:${hash}` });
+  assert.equal((await send("/limit", { kind: "signup", ip: "203.0.113.11" })).status, 429);
+  const asnAttempts = await Promise.all(Array.from({ length: 24 }, (_, n) => send("/limit", { kind: "signup", ip: `203.0.114.${n}`, asn: 444 })));
+  assert.equal(asnAttempts.filter(r => r.status === 200).length, 20);
+  const signin = await Promise.all(Array.from({ length: 12 }, (_, n) => send("/limit", { kind: "signin", ip: `203.0.115.${n}`, account: "Person@Example.com" })));
+  assert.equal(signin.filter(r => r.status === 200).length, 10);
+  const minted = await (await send("/mint", {})).json() as { code: string; id: string };
+  const claims = await Promise.all(["a@example.com", "b@example.com"].map(claim => send("/consume", { code: minted.code, claim })));
+  assert.equal(claims.filter(r => r.status === 200).length, 1);
+  assert.equal(claims.filter(r => r.status === 403).length, 1);
+  const winner = claims[0].status === 200 ? "a@example.com" : "b@example.com";
+  assert.equal((await send("/consume", { code: minted.code, claim: winner })).status, 200);
+  assert.doesNotMatch(await (await send("/list", {})).text(), new RegExp(minted.code));
+  assert.equal((await send("/revoke", { id: minted.id })).status, 200);
+  assert.equal((await send("/consume", { code: minted.code, claim: winner })).status, 403);
+  const tenants = await Promise.all(["tnt_first", "tnt_second"].map(tenantId => send("/claim", { email: "one@example.com", tenantId }).then(r => r.json() as Promise<{ tenantId: string }>)));
+  assert.equal(tenants[0].tenantId, tenants[1].tenantId);
+});

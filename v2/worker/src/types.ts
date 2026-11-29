@@ -6,12 +6,35 @@ import type { AgentDO } from "./agent-do.ts";
 import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
+import type { SignupGuardDO } from "./signup-guard-do.ts";
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
 };
 
 export interface Env {
+  SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;
+  SIGNUP_MODE?: "open" | "oauth_only" | "invite";
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET?: string;
+  AUTH_RATE_LIMIT_ENABLED?: string;
+  SIGNUP_IP_LIMIT?: string;
+  SIGNUP_ASN_LIMIT?: string;
+  SIGNIN_IP_LIMIT?: string;
+  SIGNIN_ACCOUNT_LIMIT?: string;
+  SIGNIN_WINDOW_SECONDS?: string;
+  DISPOSABLE_EMAIL_BLOCK_ENABLED?: string;
+  DISPOSABLE_DOMAINS_EXTRA?: string;
+  NEW_TENANT_QUOTAS_ENABLED?: string;
+  NEW_TENANT_DAYS?: string;
+  NEW_TENANT_VM_MINUTES_PER_DAY?: string;
+  NEW_TENANT_R2_BYTES?: string;
+  NEW_TENANT_RUNS_PER_DAY?: string;
+  AUTO_SUSPEND_ENABLED?: string;
+  ABUSE_VM_QUOTA_MULTIPLIER?: string;
+  ABUSE_EGRESS_BYTES_PER_MINUTE?: string;
+  ABUSE_EGRESS_SUSTAINED_MINUTES?: string;
+  OPS_ABUSE_ALERT_TENANT_ID?: string;
   ANALYTICS?: AnalyticsEngineDataset;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
