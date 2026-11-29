@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { getTenantStub } from "./tenant-rpc.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
