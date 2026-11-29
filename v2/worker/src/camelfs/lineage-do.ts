@@ -705,7 +705,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       .toArray() as unknown as Array<{ vm_id: string }>;
     for (const vm of runningVms) {
       await callContainerDaemon(this.env, vm.vm_id, "/unmount", "POST", { vmId: vm.vm_id }).catch(() => {});
-      await destroyContainerInstance(this.env, vm.vm_id).catch(() => {});
+      // A failed destroy here leaves the container to its own orphan alarm (CamelfsContainerDO).
+      await destroyContainerInstance(this.env, vm.vm_id).catch((err) => {
+        console.error("camelfs: destroy container on lineage delete", vm.vm_id, err);
+      });
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);

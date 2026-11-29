@@ -17,6 +17,7 @@ import { ApiError, type Env } from "../types.ts";
  * its owner (a failed mount, a lost VM row, a swallowed destroy).
  */
 const CONTAINER_ORPHAN_IDLE_MS = 10 * 60_000;
+const CONTAINER_ORPHAN_DESTROY_RETRY_MS = 60_000;
 
 /** Default bound on one proxied daemon call; execs pass their own (timeout + grace). */
 const PROXY_DEFAULT_TIMEOUT_MS = 90_000;
@@ -135,12 +136,26 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + Math.max(minMs, CONTAINER_ORPHAN_IDLE_MS));
   }
 
+  /**
+   * Nobody has addressed this container for CONTAINER_ORPHAN_IDLE_MS: its owner lost it (a failed
+   * mount, a lost VM row, a swallowed destroy). Destroy it; a destroy that fails re-arms the alarm so
+   * the instance is not billed until the platform evicts it.
+   */
   async alarm(): Promise<void> {
-    if (this.ctx.container?.running) {
-      console.warn("camelfs container: no call for", CONTAINER_ORPHAN_IDLE_MS, "ms; destroying orphaned container");
-      await this.ctx.container.destroy().catch((err) => {
-        console.error("camelfs container: orphan destroy failed", err);
-      });
+    const container = this.ctx.container;
+    if (!container?.running) return;
+    console.warn(
+      JSON.stringify({
+        event: "camelfs_container_orphan_destroy",
+        idleMs: CONTAINER_ORPHAN_IDLE_MS,
+        vmId: this.ctx.id.name ?? null,
+      }),
+    );
+    try {
+      await container.destroy();
+    } catch (err) {
+      console.error("camelfs container: orphan destroy failed; retrying", err);
+      await this.ctx.storage.setAlarm(Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS);
     }
   }
 
@@ -174,11 +189,13 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return { status: res.status, text, coldStarted, bootMs, execReadyMs };
   }
 
+  /** Owner-driven stop. The orphan alarm stays armed until the destroy succeeded. */
   async destroyContainer(): Promise<void> {
-    await this.ctx.storage.deleteAlarm().catch(() => {});
     if (this.ctx.container?.running) {
       await this.ctx.container.destroy();
     }
+    // The alarm on a stopped container is a no-op, so a failed delete here is harmless.
+    await this.ctx.storage.deleteAlarm().catch(() => {});
   }
 }
 
