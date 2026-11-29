@@ -6,6 +6,7 @@ import { getAgentStub, type AgentDO } from "./agent-do.ts";
 import { parseRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex } from "./crypto.ts";
+import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { listV2Models } from "./models.ts";
 import {
   OAUTH_ACCESS_PREFIX,
@@ -1218,6 +1219,7 @@ function createTenantMcpServer(
       slug: z.string().min(1).max(80).describe("Definition slug identifier"),
       model: z.string().optional().describe("Model ID from list_models"),
       instructions: z.string().optional().describe("System prompt / instructions"),
+      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
       skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
       tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
@@ -1463,6 +1465,7 @@ function createTenantMcpServer(
       definition: z.string().optional().describe("Definition slug to inherit configuration from"),
       model: z.string().optional().describe("Model ID from list_models"),
       instructions: z.string().optional().describe("System prompt / instructions"),
+      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
       skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
       tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
@@ -1490,6 +1493,11 @@ function createTenantMcpServer(
       ) as AgentUpsertInput;
       if (input.skills !== undefined) {
         input.skills = normalizeSkillSelectors(input.skills);
+      }
+      const normalizedInputLanguage =
+        input.language !== undefined ? languageInput(input.language) : undefined;
+      if (normalizedInputLanguage !== undefined) {
+        input.language = normalizedInputLanguage;
       }
       const candidateAgentId = randomId("agt", 8);
       const minted = await mintAgentToken(tenantId, candidateAgentId);
@@ -1568,6 +1576,11 @@ function createTenantMcpServer(
       }
 
       const defCfg = prep.definitionConfig;
+      const resolvedLanguage = resolveUpsertLanguage({
+        inputLanguage: normalizedInputLanguage,
+        definitionLanguage: defCfg?.language,
+        created: prep.created,
+      });
       const queueCfg = input.queue
         ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
         : defCfg?.queue
@@ -1594,6 +1607,7 @@ function createTenantMcpServer(
           input.keyScope !== undefined ? input.keyScope?.trim() || null : defCfg?.keyScope,
         initialModel: prep.model,
         instructions: input.instructions ?? defCfg?.instructions,
+        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
         tools: input.tools ?? defCfg?.tools,
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
@@ -1624,6 +1638,7 @@ function createTenantMcpServer(
         repoId: prep.repoId,
         branch: prep.branch,
         model: initResult.config.model,
+        language: initResult.config.language ?? null,
         created: prep.created,
       };
     },
@@ -1637,6 +1652,7 @@ function createTenantMcpServer(
       agent: agentParam,
       model: z.string().min(1).optional().describe("Model ID from list_models"),
       instructions: z.string().optional().describe("Replace system prompt / instructions"),
+      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       spendLimitUsd: z.number().min(0).optional().describe("Spend limit in USD"),
       compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
       compactOnIdle: compactOnIdleConfigSchema
@@ -1687,6 +1703,7 @@ function createTenantMcpServer(
         ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
         ...(patch.keyScope !== undefined ? { keyScope: patch.keyScope?.trim() || null } : {}),
         ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
+        ...(patch.language !== undefined ? { language: languageInput(patch.language) } : {}),
         ...(patch.spendLimitUsd !== undefined ? { spendLimitUsd: patch.spendLimitUsd } : {}),
         ...(patch.compactThresholdTokens !== undefined
           ? { compactThresholdTokens: Math.floor(patch.compactThresholdTokens) }

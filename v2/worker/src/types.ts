@@ -241,6 +241,7 @@ export interface AgentConfig {
   thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
   instructions: string;
+  language?: string | null;
   definition?: string | null;
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
@@ -266,6 +267,7 @@ export interface AgentUpsertInput {
   thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
   instructions?: string;
+  language?: string | null;
   definition?: string;
   tools?: CustomToolSpec[];
   mcpServers?: McpServerSpec[];

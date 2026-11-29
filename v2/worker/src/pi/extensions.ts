@@ -1913,6 +1913,7 @@ async function upsertChildAgent(
   opts: {
     model: string;
     instructions: string;
+    language?: string | null;
     builtins: BuiltinSuite[];
     skills?: string[];
     compactThresholdTokens?: number;
@@ -1950,6 +1951,7 @@ async function upsertChildAgent(
     key,
     model: opts.model,
     instructions: opts.instructions,
+    ...(opts.language !== undefined ? { language: opts.language } : {}),
     definition: opts.definitionSlug ?? undefined,
     builtins: opts.builtins,
     skills: opts.skills,
@@ -2030,6 +2032,7 @@ export function createCamelRunDelegateExtension(
     const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
       model,
       instructions,
+      language: defCfg?.language !== undefined ? defCfg.language : config.language,
       builtins: childBuiltins,
       skills: defCfg?.skills ?? config.skills,
       compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,

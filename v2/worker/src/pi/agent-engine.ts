@@ -60,6 +60,10 @@ import {
   type StoredRunFile,
   type ToolCallSummary,
 } from "../types.ts";
+import {
+  agentChangeFingerprint as computeAgentChangeFingerprint,
+  buildAgentChangePayload,
+} from "./agent-change.ts";
 import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
@@ -1311,26 +1315,18 @@ export class PiAgentEngine {
     const thinkingLevel: AgentChange["thinkingLevel"] =
       cfg.thinkingLevel ?? (modelRef.provider === "azure" && resolvedModel?.reasoning ? "low" : null);
 
-    return {
+    return buildAgentChangePayload({
       model: modelRef,
       thinkingLevel,
-      instructions: cfg.instructions ? cfg.instructions : null,
+      instructions: cfg.instructions,
+      language: cfg.language,
       tools: enabledTools,
-      // Default to unlimited turns (null clears any previously persisted maxTurns on existing agents);
-      // explicit per-run maxSteps still applies when provided, and spendLimit guards runaway cost.
-      maxTurns: maxTurns ?? null,
-    };
+      maxTurns,
+    });
   }
 
   private agentChangeFingerprint(change: AgentChange): string {
-    const toolNames = Array.isArray(change.tools) ? change.tools.map((t) => t.name) : change.tools;
-    return JSON.stringify({
-      model: change.model,
-      thinkingLevel: change.thinkingLevel,
-      instructions: change.instructions,
-      tools: toolNames,
-      maxTurns: change.maxTurns,
-    });
+    return computeAgentChangeFingerprint(change);
   }
 
   private async handleBillingUsage(ev: BillingUsageEvent): Promise<void> {

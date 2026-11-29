@@ -125,6 +125,7 @@ export interface AgentConfig {
   engine?: AgentEngine;
   model?: string;
   instructions?: string;
+  language?: string | null;
   definition?: string;
   tools?: Array<ToolDefinition | LocalTool<any, any>>;
   mcpServers?: McpServerConfig[];
@@ -193,6 +194,7 @@ export interface AgentSummary {
   commit?: string;
   model?: string;
   instructions?: string;
+  language?: string | null;
   definition?: string | null;
   skills?: string[];
   compactThresholdTokens?: number;
@@ -233,6 +235,7 @@ export interface StatelessRunOptions {
   input: string;
   model?: string;
   instructions?: string;
+  language?: string | null;
   outputSchema?: Record<string, unknown>;
   tools?: ToolDefinition[];
   maxSteps?: number;

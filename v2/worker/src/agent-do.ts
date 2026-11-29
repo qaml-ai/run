@@ -3,6 +3,7 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
+import { resolveStoredLanguage } from "./lib/language.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage, type LifecycleJobContext } from "./pi/agent-engine.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
@@ -2014,6 +2015,7 @@ export class AgentDO extends DurableObject<Env> {
           ? (incoming.keyScope?.trim() || null)
           : (existing?.keyScope ?? null),
       instructions: incoming.instructions ?? existing?.instructions ?? "",
+      language: resolveStoredLanguage(incoming.language, existing?.language),
       definition:
         incoming.definition !== undefined
           ? incoming.definition
@@ -2358,6 +2360,7 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.thinkingLevel !== undefined ? { thinkingLevel: cfg.thinkingLevel } : {}),
       keyScope: cfg.keyScope ?? null,
       instructions: cfg.instructions,
+      language: cfg.language ?? null,
       definition: cfg.definition,
       tools: cfg.tools,
       mcpServers: cfg.mcpServers,
@@ -2644,6 +2647,7 @@ export class AgentDO extends DurableObject<Env> {
       id: newAgentId,
       key: newKey,
       engine: "pi",
+      language: sourceCfg.language ?? null,
       ...(body?.instructions !== undefined ? { instructions: body.instructions } : {}),
       ...(body?.toolIdentity !== undefined ? { toolIdentity: body.toolIdentity } : {}),
       repoId: forkedRepoId,

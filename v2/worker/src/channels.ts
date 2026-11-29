@@ -10,6 +10,7 @@ import {
   randomId,
   sealSecret,
 } from "./crypto.ts";
+import { languageInput } from "./lib/language.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type ChannelView } from "./tenant-do.ts";
 import {
   ApiError,
@@ -46,7 +47,17 @@ export async function createChannelRecord(
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
-  return getTenantStub(env, tenantId).createRoutedChannel(input);
+  const normalizedInput =
+    input.agentConfig?.language !== undefined
+      ? {
+          ...input,
+          agentConfig: {
+            ...input.agentConfig,
+            language: languageInput(input.agentConfig.language),
+          },
+        }
+      : input;
+  return getTenantStub(env, tenantId).createRoutedChannel(normalizedInput);
 }
 
 export async function listChannelRecords(env: Env, tenantId: string): Promise<ChannelView[]> {
@@ -252,6 +263,7 @@ export async function handleChannelInbound(
       thinkingLevel: config.thinkingLevel ?? null,
       keyScope: config.keyScope ?? null,
       instructions: mergedInstructions,
+      language: config.language !== undefined ? languageInput(config.language) : null,
       definition: row.definition,
       tools: config.tools ?? [],
       mcpServers: config.mcpServers ?? [],

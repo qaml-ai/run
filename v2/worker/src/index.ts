@@ -23,6 +23,7 @@ import { CamelfsBlobGateway, CamelfsContainerDO } from "./camelfs/container-do.t
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -619,6 +620,14 @@ app.put("/v2/definitions/:slug", async (c) => {
   if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const slug = c.req.param("slug");
   const config = (await c.req.json()) as AgentUpsertInput;
+  if (config.language !== undefined) {
+    const normalizedLanguage = languageInput(config.language);
+    if (normalizedLanguage === null) {
+      delete config.language;
+    } else {
+      config.language = normalizedLanguage;
+    }
+  }
   if (config.compactOnIdle !== undefined) {
     const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
     if (normalized === null || normalized === undefined) {
@@ -1158,6 +1167,11 @@ app.put("/v2/agents/:key", async (c) => {
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }
+  const normalizedInputLanguage =
+    input.language !== undefined ? languageInput(input.language) : undefined;
+  if (normalizedInputLanguage !== undefined) {
+    input.language = normalizedInputLanguage;
+  }
   if (input.skills !== undefined) {
     input.skills = normalizeSkillSelectors(input.skills);
   }
@@ -1210,6 +1224,11 @@ app.put("/v2/agents/:key", async (c) => {
     : await openSecret(prep.sealedToken, c.env.VAULT_SECRET);
 
   const defCfg = prep.definitionConfig;
+  const resolvedLanguage = resolveUpsertLanguage({
+    inputLanguage: normalizedInputLanguage,
+    definitionLanguage: defCfg?.language,
+    created: prep.created,
+  });
   const queueCfg = input.queue
     ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
     : defCfg?.queue
@@ -1239,6 +1258,7 @@ app.put("/v2/agents/:key", async (c) => {
         keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
         initialModel: prep.model,
         instructions: input.instructions ?? defCfg?.instructions,
+        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
         tools: input.tools ?? defCfg?.tools,
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
@@ -1298,6 +1318,7 @@ app.put("/v2/agents/:key", async (c) => {
       repoId: prep.repoId,
       branch: prep.branch,
       model: initResult.config.model,
+      language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,
       ...(initResult.run ? { run: initResult.run } : {}),
@@ -1597,6 +1618,9 @@ app.post("/v2/runs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth);
   const body = (await c.req.json()) as StatelessRunInput;
+  if (body.language !== undefined) {
+    body.language = languageInput(body.language);
+  }
   // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
   // resolution happen inside executeStatelessRun, before the first model call.
   const tenant = getTenantStub(c.env, auth.tenantId);
@@ -1627,12 +1651,13 @@ app.post("/v2/runs/text", async (c) => {
   const body = await c.req.json().catch(() => null) as {
     input?: string;
     instructions?: string;
+    language?: unknown;
     outputSchema?: Record<string, unknown>;
     timeoutMs?: number;
     model?: string;
     images?: unknown;
   } | null;
-  const { input, instructions, outputSchema, timeoutMs, model, images } = body ?? {};
+  const { input, instructions, language, outputSchema, timeoutMs, model, images } = body ?? {};
   const trimmedModel = model === undefined ? undefined : (typeof model === "string" ? model.trim() : null);
   if (typeof input !== "string" || !input.trim() || (instructions !== undefined && typeof instructions !== "string") ||
       (trimmedModel !== undefined && !trimmedModel) ||
@@ -1641,6 +1666,7 @@ app.post("/v2/runs/text", async (c) => {
         Object.keys(outputSchema).length !== 2))) {
     throw new ApiError(400, "invalid_request", "Text runs need text, a deadline of at most 60000 ms, and optionally JSON object output");
   }
+  const validatedLanguage = language !== undefined ? languageInput(language) : undefined;
   const validatedImages = parseStatelessRunImages(images);
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([c.req.raw.signal, deadline]);
@@ -1658,6 +1684,7 @@ app.post("/v2/runs/text", async (c) => {
     const reply = await executeStatelessRun(c.env, auth.tenantId, {
       input,
       instructions,
+      ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
       outputSchema,
       model: trimmedModel ?? DEFAULT_MODEL_ID,
       ...(validatedImages

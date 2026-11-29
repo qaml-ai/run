@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
+import { languageInput } from "./lib/language.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import {
@@ -1745,6 +1746,14 @@ export class TenantDO extends DurableObject<Env> {
   ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
     this.requireProfile();
     const normalizedConfig: AgentUpsertInput = { ...config };
+    if (normalizedConfig.language !== undefined) {
+      const normalizedLanguage = languageInput(normalizedConfig.language);
+      if (normalizedLanguage === null) {
+        delete normalizedConfig.language;
+      } else {
+        normalizedConfig.language = normalizedLanguage;
+      }
+    }
     if (normalizedConfig.compactOnIdle !== undefined) {
       const normalized = normalizeCompactOnIdleConfig(normalizedConfig.compactOnIdle);
       if (normalized === null || normalized === undefined) {

@@ -1,5 +1,6 @@
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
+import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { DEFAULT_MODEL_ID, addModelUsage, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -76,6 +77,7 @@ export function parseStatelessRunImages(raw: unknown): ParsedStatelessRunImage[]
 export interface StatelessRunInput {
   model?: string;
   instructions?: string;
+  language?: string | null;
   input: string;
   images?: StatelessRunImage[];
   outputSchema?: Record<string, unknown> | null;
@@ -94,7 +96,9 @@ export async function executeStatelessRun(
   if (typeof body.input !== "string") {
     throw new ApiError(400, "invalid_request", "`input` must be a string");
   }
+  const language = body.language !== undefined ? languageInput(body.language) : null;
   const parsedImages = parseStatelessRunImages(body.images);
+  const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
   const model = (body.model || env.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
@@ -169,7 +173,7 @@ export async function executeStatelessRun(
       env,
       tenantId,
       model,
-      instructions: body.instructions,
+      instructions: effectiveInstructions,
       messages,
       tools: toolSchemas,
       outputSchema: body.outputSchema ?? null,
