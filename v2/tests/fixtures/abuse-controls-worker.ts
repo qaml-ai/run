@@ -106,6 +106,11 @@ export class AbuseTestLineage extends DurableObject {
     return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0};
   }
   async statsCalls(id:string) { return await this.ctx.storage.get<number>(`stats:${id}`)??0; }
+  async resumeVmAfterAbuse(id:string) {
+    await this.ctx.storage.put(`resumes:${id}`,(await this.resumeCalls(id))+1);
+    await this.ctx.storage.put(id,false);
+  }
+  async resumeCalls(id:string) { return await this.ctx.storage.get<number>(`resumes:${id}`)??0; }
   async stopVmForAbuse(id:string) { await this.ctx.storage.put(id,true); }
   async stopped(id:string) { return await this.ctx.storage.get<boolean>(id)??false; }
 }
@@ -117,6 +122,7 @@ export default {
     const body=await request.json() as Record<string,unknown>;
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
+    if(op==="vm-resume-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").resumeCalls(String(body.id))});
     try {
       return Response.json(await env.TENANT_DO.getByName(tenant!).fixture(op!,body));
     } catch(error) {

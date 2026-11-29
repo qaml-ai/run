@@ -142,6 +142,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
       await call(tenant,mode==="disabled"?"alarm-disabled":"alarm");
       assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id:vm})).calls,0,"exempt VMs are not sampled");
       assert.equal((await call<{stopped:boolean}>(tenant,"vm-stopped",{id:vm})).stopped,false,"old suspension cannot stop an exempt tenant's VM");
+      assert.equal((await call<{calls:number}>(tenant,"vm-resume-calls",{id:vm})).calls,1,"restore a possible pause before forgetting the exempt VM");
       assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,0);
     }
   });
