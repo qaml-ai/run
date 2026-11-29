@@ -975,9 +975,11 @@ function parseSkillRecordJson(raw: string): SkillRecord | null {
  */
 export class R2SkillStore {
   private readonly bucket: R2Bucket | undefined;
+  private readonly meterEnv: Pick<Env, "TENANT_DO"> | undefined;
 
-  constructor(bucket?: R2Bucket, private readonly meterEnv?: Pick<Env, "TENANT_DO">) {
+  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     this.bucket = bucket;
+    this.meterEnv = meterEnv;
   }
 
   private memoryMap(tenantId: string): Map<string, SkillRecord> {
