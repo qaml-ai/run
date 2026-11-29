@@ -6,6 +6,21 @@ import { abuseMeteredBucket } from "../worker/src/abuse-storage.ts";
 import { ApiError, type Env, type RpcStub } from "../worker/src/types.ts";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
 
+test("RPC callables are invoked without resolving remote bind or apply properties",async()=>{
+  const called:string[]=[];
+  const remote=(name:string,result:unknown)=>new Proxy(()=>result,{
+    get(){throw new Error("RPC function properties must not be resolved");},
+    apply(target,thisArg,args){called.push(name);return Reflect.apply(target,thisArg,args);},
+  });
+  const tenant=compatibleTenantStub({
+    getProfile:remote("profile",{id:"test"}),
+    getAbuseStatus:remote("abuse",{eligible:true}),
+  } as unknown as RpcStub<TenantDO>,"test");
+  assert.deepEqual(await tenant.getProfile(),{id:"test"});
+  assert.equal((await tenant.getAbuseStatus()).eligible,true);
+  assert.deepEqual(called,["profile","abuse"]);
+});
+
 test("old or unavailable TenantDO abuse methods fail open without affecting billing RPCs", async () => {
   for (const unavailable of [{}, new Proxy({}, { get: () => async () => { throw new Error("Old method is unavailable"); } }), new Proxy({}, {get:()=>async()=>{throw {status:404,code:"method_not_found",message:"RPC method does not exist"};}})]) {
     const tenant = compatibleTenantStub(unavailable as RpcStub<TenantDO>, "test");
