@@ -709,7 +709,7 @@ export class PiAgentEngine {
           vmId,
           leaseExpiresAt,
         );
-        void this.host.scheduleNextAlarm();
+        void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
       },
       clearVmSession: (branch, vmId) => {
         sql.exec("DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2", branch, vmId);
@@ -1394,7 +1394,7 @@ export class PiAgentEngine {
           cost: { usd: ev.costUsd, source: "catalog" },
         });
       });
-      void this.host.scheduleNextAlarm();
+      void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
     } else {
       this.persistTrackerProgress(tracker);
     }

@@ -1238,14 +1238,16 @@ async function probeCamelfsHealth(env: Env): Promise<AdminCheck> {
       };
     }
   }
+  // Every deployed config is CAMELFS_BACKEND=cloudflare (the branch above); the HTTP camelfsd
+  // backend below exists for local development and the e2e harness only.
   const baseUrl = env.CAMELFS_URL?.trim();
   if (!baseUrl) {
     return {
       key: "camelfsd",
       label: "camelfsd storage",
-      status: "warn",
+      status: "bad",
       value: "Unconfigured",
-      detail: "CAMELFS_URL is not set on this worker.",
+      detail: "Neither the Cloudflare camelFS bindings (CAMELFS_LINEAGE_DO + CAMELFS_BUCKET) nor CAMELFS_URL is set on this worker.",
     };
   }
   const started = Date.now();

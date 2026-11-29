@@ -1,13 +1,13 @@
 # camelRun v2 (`camelrun-next`)
 
-A clean-sheet rewrite of camelRun built on **100% Cloudflare Workers + SQLite Durable Objects** (zero Postgres, zero D1), paired with a **simplified Go `camelfsd` service** for Git-backed repositories and Firecracker session VMs.
+A clean-sheet rewrite of camelRun built on **100% Cloudflare Workers + SQLite Durable Objects** (zero Postgres, zero D1). Repos live in `CamelfsLineageDO` + R2 and workspace shells run in Cloudflare Containers (`camelfsd/cmd/camelfs-cf-containerd`); the standalone Go `camelfsd` service remains for local development and the e2e harness.
 
 ## Architecture
 
 - **`worker/`** — Cloudflare Worker (`Hono` v2 API, R2 media bucket, Cloudflare Queue webhooks/channels) with **only 2 Durable Object classes** communicating via **native Workers DO RPC**:
   - `TenantDO` — horizontally sharded per-tenant SQLite database + coordinator (`tenant_profile`, `api_keys`, `provider_keys`, `credit_ledger`, `usage_daily`, `definitions`, `agents_index`, `repos`, `webhooks`, `channels`, `active_leases`, `rate_buckets`). Tenant-routed bearer tokens (`cr_live_<tenantId>.<secret>` and `agt_tok_<tenantId>.<agentId>.<secret>`) hit `TenantDO` directly with zero single-region D1 bottleneck.
   - `AgentDO` — per-agent SQLite state (`config`, `messages`, `compactions`, `runs`, `steers`, `events`, `inputs`, `schedules`, `children`, `step_cache`, `vm_session`, `voice_sessions`), streaming turn loop (defaulting to `openrouter/meta/muse-ember`), batch & steer queues, compaction, instant fork, human inputs/approvals, hibernatable WebSockets, QuickJS `codemode`, sub-agent delegation, replay-based workflows, realtime voice broker, and dreaming.
-- **`camelfsd/`** — Standalone Go service for content-addressed Git-like repos (`lineages`, `refs`, `leases`, `write`, `read`, `ls`, `grep`, `history`, `diff`, `restore`, `merge`, `fork`) and session VMs (`1 VM per (lineage, ref)` with persistent bash shells, atomic post-command commits, `billableMs` metering, and outbound compute host multiplexing). Supports both SQLite+FS (`--backend=local`) and 2-table DynamoDB+S3 (`--backend=aws`).
+- **`camelfsd/`** — Standalone Go service for content-addressed Git-like repos (`lineages`, `refs`, `leases`, `write`, `read`, `ls`, `grep`, `history`, `diff`, `restore`, `merge`, `fork`) and session VMs (`1 VM per (lineage, ref)` with persistent bash shells, atomic post-command commits, `billableMs` metering, and outbound compute host multiplexing). Supports SQLite+FS (`--backend=local`); the `--backend=aws` store and the Firecracker VM driver remain in the tree but nothing deployed uses them (`CAMELFS_BACKEND=cloudflare` everywhere).
 - **`sdk/`** — Zero-dependency TypeScript v2 client (`CamelRun`) with SSE streaming and bidirectional WebSocket local-tool serving (`defineTool`).
 - **`tests/`** — End-to-end integration tests running real `workerd` (Miniflare) against a live compiled `camelfsd` server.
 
@@ -78,10 +78,11 @@ pass now. `GET
 
 ## Production v2 route
 
-`worker/wrangler.production.jsonc` deploys `camelrun-v2-prod` to
-`run.camelai.com/v2` and `run.camelai.com/v2/*`. Keep the existing proxied DNS
-record for the AWS load balancer. Cloudflare sends everything outside these
-routes, including `/v1`, `/console`, and `/ops`, to the existing origin.
+`worker/wrangler.production.jsonc` deploys `camelrun-v2-prod`. The ingress Worker
+(`ingress/`, on `run.camelai.com/*` and `agents.camelai.dev/*`) serves `/v2` from it,
+serves the console and `/ops`, and answers `410 V1_OPERATION_RETIRED` on `/v1`,
+`/clients` and `/mcp`. There is no other origin: the Node/Postgres/ECS v1 backend and
+its AWS load balancer were deleted on 2026-11-21.
 
 Create the production R2 buckets (`camelrun-v2-prod-media`,
 `camelrun-v2-prod-camelfs`) and queue named in the configuration. Provide
@@ -111,14 +112,13 @@ cd v2
 npm exec -- wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/production-worker
 ```
 
-Run the filesystem and VM smoke against the candidate daemon. Verify a workload
-that installs dependencies and builds, the expected concurrent VM load, and
-restoring a committed workspace on a replacement host. The pilot uses a single
-direct Firecracker host and its guest image has no outbound network.
+Run the filesystem and VM smoke against the candidate container image
+(`camelfsd/Dockerfile.cf-container`). Verify a workload that installs
+dependencies and builds, the expected concurrent VM load, and restoring a
+committed workspace after a container restart (`vm_lost` → fresh boot from the
+committed head).
 
 After deployment, verify `/v2` and `/v2/health` report the v2 Worker and that
 `/v2/repos` rejects an unauthenticated request. Test an authenticated v2 repo
-write, first command, live edit, stop, and restart with a test tenant. Verify
-the existing production smoke, including `/v1` and the console, on the same
-hostname. To remove v2 ingress, detach the two v2 routes and keep the Worker,
-queue, and data bindings in place.
+write, first command, live edit, stop, and restart with a test tenant, and that
+the console and `/ops` load through ingress.

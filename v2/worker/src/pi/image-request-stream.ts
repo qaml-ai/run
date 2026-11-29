@@ -142,7 +142,13 @@ function waitFor<T>(operation: Promise<T>, signal: AbortSignal, dispose?: (value
 }
 
 function base64(bytes: Uint8Array): Uint8Array {
-  return encoder.encode(btoa(String.fromCharCode(...bytes)));
+  // Build the binary string in slices: spreading a 48 KiB chunk into fromCharCode's arguments
+  // sits one V8 stack-size change away from a RangeError on every image turn.
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 4096) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 4096) as unknown as number[]);
+  }
+  return encoder.encode(btoa(binary));
 }
 
 async function* encodeObject(
