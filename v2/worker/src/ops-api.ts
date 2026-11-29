@@ -69,6 +69,7 @@ import {
   type OpsHistoryTenant,
 } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
+import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
@@ -216,44 +217,8 @@ function accountNameOf(t: HydratedTenant): AdminAccountName {
   };
 }
 
-function isStarterGrantLedgerEntry(entry: { kind: string; refId: string }): boolean {
-  return entry.kind === "grant" || entry.refId.startsWith("starter_grant:");
-}
-
-function effectiveLedgerTotals(snapshot: TenantOpsSnapshot): {
-  purchasedUsd: number;
-  grantedUsd: number;
-  refundedUsd: number;
-  usageUsd: number;
-  firstTopupAt: number | null;
-} {
-  let reclassifiedGrantUsd = 0;
-  let earliestPaidTopupAt: number | null = null;
-  let sawAnyPaidEntry = false;
-  for (const entry of snapshot.ledger) {
-    if ((entry.kind === "topup" || entry.kind === "purchase") && entry.amountUsd > 0) {
-      if (isStarterGrantLedgerEntry(entry)) {
-        reclassifiedGrantUsd += entry.amountUsd;
-      } else {
-        sawAnyPaidEntry = true;
-        earliestPaidTopupAt =
-          earliestPaidTopupAt === null ? entry.createdAt : Math.min(earliestPaidTopupAt, entry.createdAt);
-      }
-    }
-  }
-  const purchasedUsd = Math.max(0, Number((snapshot.ledgerSummary.purchasedUsd - reclassifiedGrantUsd).toFixed(8)));
-  const grantedUsd = Math.max(0, Number((snapshot.ledgerSummary.grantedUsd + reclassifiedGrantUsd).toFixed(8)));
-  const firstTopupAt =
-    reclassifiedGrantUsd > 0
-      ? (sawAnyPaidEntry ? earliestPaidTopupAt : null)
-      : snapshot.ledgerSummary.firstTopupAt;
-  return {
-    purchasedUsd,
-    grantedUsd,
-    refundedUsd: snapshot.ledgerSummary.refundedUsd,
-    usageUsd: snapshot.ledgerSummary.usageUsd,
-    firstTopupAt,
-  };
+function effectiveLedgerTotals(snapshot: TenantOpsSnapshot) {
+  return stripeFundingSummary(snapshot.ledgerSummary, snapshot.ledger);
 }
 
 function payerOf(t: HydratedTenant): AdminPayer {
@@ -1085,7 +1050,7 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
       const entryMonth = entryDate.slice(0, 7);
       const amtMicros = toMicros(Math.abs(entry.amountUsd));
 
-      if ((entry.kind === "topup" || entry.kind === "purchase") && entry.amountUsd > 0 && !isStarterGrantLedgerEntry(entry)) {
+      if (isStripePurchase(entry)) {
         if (entry.createdAt >= win.from && entry.createdAt < win.until) {
           revCur += amtMicros;
           buyersCur.add(t.reg.tenantId);
@@ -1103,7 +1068,7 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
           mRow.amount += amtMicros;
           mRow.buyers.add(t.reg.tenantId);
         }
-      } else if (entry.kind === "refund") {
+      } else if (isStripeRefund(entry)) {
         if (entry.createdAt >= win.from && entry.createdAt < win.until) {
           refCur += amtMicros;
           const dRow = dailyMap.get(entryDate);
@@ -1840,7 +1805,7 @@ function buildSignals(
     }
 
     for (const l of t.snapshot.ledger) {
-      if ((l.kind === "topup" || l.kind === "purchase") && l.amountUsd > 0 && !isStarterGrantLedgerEntry(l)) {
+      if (isStripePurchase(l)) {
         const lDay = dateInTimeZone(l.createdAt, timeZone);
         const lRow = dailyMap.get(lDay);
         if (lRow) {
@@ -2170,6 +2135,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       typeof body.refId === "string" && body.refId.trim()
         ? body.refId.trim()
         : `ops:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+    if (refId.startsWith("stripe:")) {
+      throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payments");
+    }
     const note =
       typeof body.note === "string" && body.note.trim()
         ? `${body.note.trim()} (by ${viewer})`

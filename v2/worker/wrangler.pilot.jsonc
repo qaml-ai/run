@@ -8,7 +8,9 @@
     "nodejs_compat",
     "enhanced_error_serialization"
   ],
+  // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_SELF_URL": "https://run-v2-pilot.camelai.dev",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",

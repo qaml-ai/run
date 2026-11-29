@@ -1,5 +1,76 @@
 # Billing
 
+## v2 credit purchases
+
+camelRun v2 keeps each tenant's balance and credit ledger in its `TenantDO`
+SQLite database. The console billing page starts a Stripe-hosted Checkout
+Session through authenticated `POST /v2/billing/checkout`. The request supplies
+`amountUsd`; credit purchases accept whole cents from $5 to $1,000. Stripe adds
+a 5.5% processing fee, rounded to the nearest cent: $10 of credit costs $10.55.
+The credit amount excludes the fee. Card entry and Radar checks run on Stripe.
+
+The Checkout Session and PaymentIntent carry the same metadata:
+`purpose=agent-runtime-credit`, `credit` as an integer number of micro-USD,
+`order` as the purchase UUID, and `tenant` as the authenticated tenant ID. The
+success and cancellation URLs return to `/console/billing`; the success page
+does not award credit. A verified paid webhook does that.
+
+Configure the following on the v2 Worker, separately for each environment:
+
+| Binding | Type | Meaning |
+| --- | --- | --- |
+| `STRIPE_SECRET_KEY` | Worker secret | Stripe secret or restricted API key for this environment. |
+| `STRIPE_WEBHOOK_SECRET` | Worker secret | Signing secret for the registered webhook endpoint. |
+| `STRIPE_MODE` | Variable | `live` or `test`; must match the key's `live`/`test` prefix and the event's mode. Production is `live`; local, pilot and staging are `test`. |
+| `STRIPE_BILLING_URL` | Optional variable | Full console billing page URL. Production sets `https://run.camelai.com/console/billing`. Otherwise the Worker uses `/console/billing` on `VOICE_PUBLIC_URL`, falling back to the request origin. Use HTTPS; local HTTP loopback URLs are accepted for development. |
+
+Provision secrets through the operator's normal secret-management workflow;
+do not put their values in Wrangler configuration, logs or the repository.
+Without Stripe configuration, purchases remain unavailable.
+
+Register this public **POST** endpoint in the matching Stripe account and mode:
+
+`https://run.camelai.com/v2/billing/stripe/webhook`
+
+Subscribe to these snapshot events:
+
+- `checkout.session.completed`
+- `checkout.session.async_payment_succeeded`
+- `payment_intent.succeeded`
+- `charge.refunded`
+- `refund.updated`
+- `charge.dispute.closed`
+
+The webhook checks the HMAC-SHA256 signature against the raw request body using
+Web Crypto, with a five-minute timestamp tolerance. Unknown events and payments
+for another purpose return 200 without changing credit. Paid events credit once
+per PaymentIntent with ledger reference `stripe:<payment_intent id>` and kind
+`topup`; Checkout and PaymentIntent notifications cannot credit it twice.
+Refunds and lost disputes remove the refunded share of the purchased credit,
+once per refund or dispute ID. A partial refund removes the same proportion of
+credit as the refunded share of the original charge, including its fee. Failed
+storage or Stripe API work returns 5xx for retry; a successful return means the
+ledger work completed.
+
+Ops revenue counts positive `topup` rows with `stripe:` references as purchases.
+Signup grants, migrated balances and administrative additions do not count as
+revenue. First-party reserve replenishment already uses `grant` and remains
+excluded. Existing ledger data is not rewritten.
+These changes resolve [V2-L1 and V2-L2](../../v2/docs/LIMITATIONS.md).
+
+The old endpoint was `POST /v1/billing/stripe/webhook`. Its purchase events were
+`checkout.session.completed` and `checkout.session.async_payment_succeeded`;
+it also handled `charge.refunded`, `charge.dispute.created`,
+`charge.dispute.closed`, invoice notifications and card-check setup sessions.
+The v1 route is retired. Register the v2 URL before enabling purchases in the
+production console. Deployment, secret provisioning and Stripe account changes
+are operator actions.
+
+## Retired v1 billing
+
+The rest of this page describes the Node/Postgres runtime removed on
+2026-11-21. Its routes, tables and operational settings are historical context.
+
 Tenants created by console sign-in pay from **prepaid credit**, like OpenRouter;
 admin tenants from the tenants file are unbilled unless their entry sets
 `"billing": "prepaid"` (the default is `"none"`). Tenants that signed up before

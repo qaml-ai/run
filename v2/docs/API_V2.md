@@ -26,6 +26,8 @@ Standard error envelope:
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }` (AES-GCM sealed with `VAULT_SECRET` in D1)
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, usage: [...] }`
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
+- `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
+- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and lost disputes. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `DELETE /v2/definitions/:slug`
 
 ### Domain Skills (`/v2/skills`)

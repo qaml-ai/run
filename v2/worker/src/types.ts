@@ -27,6 +27,11 @@ export interface Env {
   CODEMODE_SANDBOX?: DurableObjectNamespace;
   ADMIN_SECRET: string;
   VAULT_SECRET: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_MODE?: "test" | "live";
+  /** Full console billing page URL used for Stripe return URLs. */
+  STRIPE_BILLING_URL?: string;
   BUILDER_CUTOVER_CREDIT_TENANT_ID?: string;
   APP_RUNTIME_CREDIT_TENANT_IDS?: string;
   OPS_INTERNAL_DOMAINS?: string;

@@ -8,7 +8,9 @@
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   "workers_dev": true,
   "preview_urls": false,
+  // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_SELF_URL": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",

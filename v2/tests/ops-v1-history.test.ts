@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Hono } from "hono";
 import { DAY_MS, parseAdminWindow, utcDate } from "../../shared/ops-types.ts";
-import type { AdminAccountDetail, AdminAcquisition } from "../../shared/ops-types.ts";
+import type { AdminAccountDetail, AdminAcquisition, AdminSignals } from "../../shared/ops-types.ts";
 import type { Env } from "../worker/src/types.ts";
 import type { OpsRegisteredTenant, TenantOpsSnapshot } from "../worker/src/tenant-do.ts";
 import {
@@ -63,6 +63,7 @@ function usage(daysAgo: number, runsCount: number, model = "mock/echo"): TenantO
 }
 
 function purchase(t: V1OpsHistoryTenant, daysAgo: number, amount: number, refId = `${t.reg.tenantId}-${daysAgo}`): void {
+  if (!refId.startsWith("starter_grant:")) refId = `stripe:${refId}`;
   t.snapshot.ledger.push({ id: `ledger-${refId}`, refId, kind: amount < 0 ? "refund" : "purchase", amountUsd: amount, note: null, createdAt: ago(daysAgo) });
   if (amount < 0) t.snapshot.ledgerSummary.refundedUsd += -amount;
   else {
@@ -580,4 +581,34 @@ test("account registry outages preserve live balances and agent counts for archi
   assert.equal(detail.live_agents, 2);
   assert.equal(detail.account.busy_agents, 1);
   assert.deepEqual(snapshotReads, [live.reg.tenantId]);
+});
+
+test("ops revenue, buyers and product signals exclude manual and migration topups", async (t) => {
+  t.mock.method(Date, "now", () => NOW);
+  const account = tenant("funding-classification", 2);
+  purchase(account, 1, 10);
+  for (const [refId, amountUsd, kind] of [
+    ["ops:adjustment", 10, "topup"],
+    ["migration:balance", 10, "purchase"],
+    ["purchase:cs_live_legacy", 5.1, "topup"],
+  ] as const) {
+    account.snapshot.ledger.push({ id: refId, refId, amountUsd, kind, note: null, createdAt: ago(1) });
+    account.snapshot.ledgerSummary.purchasedUsd += amountUsd;
+  }
+  account.snapshot.profile.balanceUsd = 40.1;
+  const { tenants } = await ops.collectTenants(environment([account]).env, 98, opts);
+  const revenue = ops.buildRevenue(tenants, "30", NOW);
+  assert.equal(revenue.tiles.revenue.current, 10_000_000);
+  assert.equal(revenue.tiles.buyers.current, 1);
+  assert.equal(revenue.tiles.first_purchases.current, 1);
+  assert.equal(revenue.daily.find((row) => row.date === day(1))?.purchases, 1);
+  assert.equal(revenue.free_credit.given, 30_100_000);
+
+  const { env } = environment([account]);
+  const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
+  const response = await app.request(`https://local.test/v2/admin/ops/product-signals?start_date=${day(2)}&end_date=${day(0)}&time_zone=UTC`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
+  assert.equal(response.status, 200);
+  const report = await response.json() as AdminSignals;
+  assert.equal(report.summary.payments, 1);
+  assert.equal(report.summary.amount_minor, 1000);
 });
