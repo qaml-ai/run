@@ -2507,6 +2507,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
     if (vm.state !== "running") {
+      await getTenantStub(this.env,this.requireLineage().tenant_id).finishAbuseVm(vmId,false);
       return { vmId: vm.vm_id, state: vm.state, commit: vm.head_commit, unbilledMs: 0 };
     }
     if (opts?.abuse) {
@@ -2561,7 +2562,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const vmId = vm.vm_id;
     const refreshAbuse = () => abuse ||= Boolean(this.getVmRow(vmId)?.abuse_stop_requested);
     let headCommit = vm.head_commit;
-    let lost = false;
     if(abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
     if (commitWorkspace) {
       try {
@@ -2579,7 +2579,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       } catch (err) {
         refreshAbuse();
         if (isVmLostError(err)) {
-          lost = true; // the container is gone; so is anything uncommitted
+          // vmDaemon usually performed this cleanup already. Keep the return
+          // idempotent for any other checkpoint phase reporting a lost session.
+          // Never unmount it again or charge the unobserved interval.
+          await this.markVmLost(vmId,"final checkpoint reported vm_lost");
+          return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
         } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES || abuse) {
           const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
           this.sql.exec(
@@ -2617,7 +2621,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if(this.env.CAMELFS_CONTAINER_URL) await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId});
       else await destroyContainerInstance(this.env,vmId);
     } else {
-      if (!lost) await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
+      await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
       await destroyContainerInstance(this.env, vmId).catch((err) => {
         console.error("camelfs: destroy container on stop", vmId, err);
       });
@@ -2632,7 +2636,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const now = Date.now();
     const aliveMs = Math.max(now - vm.created_at, 0);
     const unbilledMs = Math.max(aliveMs - vm.billed_ms, 0);
-    const finalState = lost ? "lost" : "stopped";
+    const finalState = "stopped";
     this.sql.exec(
       `UPDATE vms SET state = ?, head_commit = ?, last_active_at = ?, billed_ms = billed_ms + ? WHERE vm_id = ? AND state = 'running'`,
       finalState,

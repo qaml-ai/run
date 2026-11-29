@@ -18,6 +18,8 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   let resumes = 0;
   let pauseStatus=200;
   let statsStatus=200;
+  let snapshotLost=false;
+  let failUnmount=false;
   const daemon = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/pause") { pauses++; res.statusCode=pauseStatus; res.end(pauseStatus===200?"{}":JSON.stringify({error:{code:pauseStatus===410?"vm_lost":"not_found",message:"Missing pause"}})); }
@@ -26,12 +28,16 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
       res.statusCode=status; res.end(status===200?JSON.stringify({egressBytes:0}):JSON.stringify({error:{code:status===410?"vm_lost":"not_found",message:"Missing VM"}}));
     }
     else if (req.url === "/resume") { resumes++; res.end("{}"); }
+    else if (req.url === "/collect_delta" && snapshotLost) {
+      res.statusCode=410;
+      res.end(JSON.stringify({error:{code:"vm_lost",message:"Checkpoint session is gone"}}));
+    }
     else if (req.url === "/collect_delta" && failSnapshot) {
       snapshots++;
       res.statusCode = 503;
       res.end(JSON.stringify({ error: { code: "snapshot_unavailable", message: "Retry snapshot" } }));
     } else if (req.url === "/collect_delta") res.end(JSON.stringify({ puts: [{ path: "kept.txt", mode: 420, base64: Buffer.from("precious data").toString("base64") }], deletes: [], deltaId: "snapshot" }));
-    else if (req.url === "/unmount") { unmounts++; dirty = false; res.end("{}"); }
+    else if (req.url === "/unmount") { unmounts++; dirty = false; res.statusCode=failUnmount?503:200; res.end("{}"); }
     else res.end("{}");
   });
   await new Promise<void>(resolve => daemon.listen(0, "127.0.0.1", resolve));
@@ -116,6 +122,18 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   await call("force-retire");
   assert.equal((await call<State>("state")).state,"lost");
   assert.equal(unmounts,beforeRetire+1);
+  snapshotLost=true;
+  failUnmount=true;
+  for(const action of ["abuse-stop","normal-stop"]) {
+    await call("reset-vm");
+    await call("age-vm");
+    const beforeLostStop=unmounts;
+    await call(action);
+    assert.equal((await call<State>("state")).state,"lost");
+    assert.equal(unmounts,beforeLostStop,"a lost checkpoint must not attempt another unmount");
+    const status=await call<{usage:{vmMinutes:number}}>("tenant-status");
+    assert.ok(status.usage.vmMinutes<1,"lost checkpoint time must not be charged");
+  }
   const inventory=await call<{done:boolean;skipped:number;objects:Array<{key:string;bytes:number}>}>("pruned-inventory");
   assert.equal(inventory.done,true);
   assert.equal(inventory.skipped,1,"a pruned blob is reported and does not block the inventory");
