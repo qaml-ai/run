@@ -52,6 +52,8 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
         VAULT_SECRET,
         CAMELFS_URL: camelfsUrl,
         SIGNUP_MODE: "open",
+        // These independent operator fixtures share one synthetic client IP.
+        SIGNUP_IP_LIMIT: "20",
       },
       durable_objects: {
         bindings: [
