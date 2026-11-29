@@ -8,23 +8,41 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 
 const MP3_BYTES = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0xff, 0xfb, 0x90, 0x64]);
+const PNG_1X1_B64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const SAMPLE_AUDIO_B64 = Buffer.from(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])).toString("base64");
 
 test("POST /v2/speech is billed per character on the platform key and surfaces upstream and settlement failures", { timeout: 60_000 }, async (t) => {
   let nextSpeech: { status: number; body: Buffer | string; contentType: string } | undefined;
   const requests: Array<Record<string, unknown>> = [];
+  let upstreamCalls = 0;
   const upstream = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    if (new URL(req.url ?? "/", "http://127.0.0.1").pathname !== "/v1/audio/speech") {
-      res.writeHead(404);
-      res.end();
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/v1/audio/speech") {
+      upstreamCalls++;
+      requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+      const planned = nextSpeech ?? { status: 200, body: Buffer.from(MP3_BYTES), contentType: "audio/mpeg" };
+      nextSpeech = undefined;
+      res.writeHead(planned.status, { "Content-Type": planned.contentType });
+      res.end(planned.body);
       return;
     }
-    requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
-    const planned = nextSpeech ?? { status: 200, body: Buffer.from(MP3_BYTES), contentType: "audio/mpeg" };
-    nextSpeech = undefined;
-    res.writeHead(planned.status, { "Content-Type": planned.contentType });
-    res.end(planned.body);
+    if (pathname === "/v1/audio/transcriptions") {
+      upstreamCalls++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ text: "transcribed hello", language: "en", duration: 30 }));
+      return;
+    }
+    if (pathname === "/v1/images/generations") {
+      upstreamCalls++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ b64_json: PNG_1X1_B64 }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
   });
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
   t.after(() => { upstream.closeAllConnections(); upstream.close(); });
@@ -183,5 +201,102 @@ export default {
     assert.equal(res.headers.get("x-cost-usd"), "0");
     assert.ok((await res.arrayBuffer()).byteLength > 44);
     assert.deepEqual(await billing(), before);
+  });
+
+  await t.test("platform-key media endpoints gate $0 balance with 402; BYOK bypasses gate and settles at $0 platform cost", async () => {
+    const zeroTenantRes = await worker.fetch(`${origin}/v2/tenants`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Key": adminKey },
+      body: JSON.stringify({ name: "zero-media-tenant", initialCreditsUsd: 0 }),
+    });
+    assert.equal(zeroTenantRes.status, 201);
+    const zeroTenant = (await zeroTenantRes.json()) as { tenantId: string; apiKey: string };
+    const zeroHeaders = { Authorization: `Bearer ${zeroTenant.apiKey}`, "Content-Type": "application/json" };
+
+    // 1. $0 tenant on platform key is refused with 402 before any upstream media call
+    const callsBeforeGate = upstreamCalls;
+    for (const [path, payload] of [
+      ["/v2/speech", { input: "blocked speech" }],
+      ["/v2/transcriptions", { audioBase64: SAMPLE_AUDIO_B64, contentType: "audio/wav" }],
+      ["/v2/images", { prompt: "blocked image" }],
+    ] as const) {
+      const res = await worker.fetch(`${origin}${path}`, {
+        method: "POST",
+        headers: zeroHeaders,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 402, `expected 402 for ${path}, got ${res.status}`);
+      assert.equal(((await res.json()) as { error: { code: string } }).error.code, "insufficient_credits");
+    }
+    assert.equal(upstreamCalls, callsBeforeGate, "balance gate must block before any upstream media call");
+
+    // 2. Configure BYOK OpenAI key on the same $0 tenant: all three media endpoints succeed and debit $0
+    const setByok = await worker.fetch(`${origin}/v2/providers/openai`, {
+      method: "PUT",
+      headers: zeroHeaders,
+      body: JSON.stringify({ apiKey: "sk-user-byok-media", baseUrl: `${mockOrigin}/v1` }),
+    });
+    assert.equal(setByok.status, 200);
+
+    const byokSpeech = await worker.fetch(`${origin}/v2/speech`, {
+      method: "POST",
+      headers: zeroHeaders,
+      body: JSON.stringify({ input: "byok speech" }),
+    });
+    assert.equal(byokSpeech.status, 200, await byokSpeech.clone().text());
+    assert.equal(byokSpeech.headers.get("x-cost-usd"), "0");
+
+    const byokTr = await worker.fetch(`${origin}/v2/transcriptions`, {
+      method: "POST",
+      headers: zeroHeaders,
+      body: JSON.stringify({ audioBase64: SAMPLE_AUDIO_B64, contentType: "audio/wav" }),
+    });
+    assert.equal(byokTr.status, 200, await byokTr.clone().text());
+    const byokTrBody = (await byokTr.json()) as { id: string; text: string; costUsd: number };
+    assert.equal(byokTrBody.text, "transcribed hello");
+    assert.equal(byokTrBody.costUsd, 0.003);
+
+    const byokImg = await worker.fetch(`${origin}/v2/images`, {
+      method: "POST",
+      headers: zeroHeaders,
+      body: JSON.stringify({ prompt: "byok image" }),
+    });
+    assert.equal(byokImg.status, 200, await byokImg.clone().text());
+    const byokImgBody = (await byokImg.json()) as { id: string; costUsd: number };
+    assert.equal(byokImgBody.costUsd, 0.04);
+
+    const zeroBillingRes = await worker.fetch(`${origin}/v2/billing`, { headers: zeroHeaders });
+    assert.equal(zeroBillingRes.status, 200);
+    const zeroBilling = (await zeroBillingRes.json()) as {
+      balanceUsd: number;
+      recent: Array<{ refId: string; amountUsd: number }>;
+    };
+    assert.equal(zeroBilling.balanceUsd, 0, "BYOK media calls must not debit platform balance");
+    for (const refId of [`tr:${byokTrBody.id}`, `img:${byokImgBody.id}`]) {
+      const row = zeroBilling.recent.find((r) => r.refId === refId);
+      assert.ok(row, `expected BYOK settlement ledger row for ${refId}`);
+      assert.equal(row.amountUsd, 0, `expected $0 platform ledger charge for BYOK ${refId}`);
+    }
+
+    // 3. Funded tenant on platform key IS billed for transcription and image generation
+    const beforeFunded = await billing();
+    const platTr = await worker.fetch(`${origin}/v2/transcriptions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ audioBase64: SAMPLE_AUDIO_B64, contentType: "audio/wav" }),
+    });
+    assert.equal(platTr.status, 200, await platTr.clone().text());
+    const platImg = await worker.fetch(`${origin}/v2/images`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt: "platform image" }),
+    });
+    assert.equal(platImg.status, 200, await platImg.clone().text());
+    const afterFunded = await billing();
+    assert.equal(
+      Number((beforeFunded.balanceUsd - afterFunded.balanceUsd).toFixed(8)),
+      0.043,
+      "platform transcription ($0.003) + image ($0.04) must debit balanceUsd",
+    );
   });
 });

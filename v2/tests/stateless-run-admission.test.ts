@@ -22,6 +22,17 @@ function azureSse(text: string): string {
   );
 }
 
+function azureToolCallSse(callId: string, name: string, args: Record<string, unknown>): string {
+  const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+  const argsJson = JSON.stringify(args);
+  return (
+    frame({ type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: callId, name, arguments: "" } }) +
+    frame({ type: "response.function_call_arguments.delta", output_index: 0, delta: argsJson }) +
+    frame({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc_1", call_id: callId, name, arguments: argsJson } }) +
+    frame({ type: "response.completed", response: { id: "resp_tool_1", status: "completed", output: [], usage: { input_tokens: 1_000, output_tokens: 100, total_tokens: 1_100 } } })
+  );
+}
+
 function anthropicSse(text: string): string {
   const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
   return (
@@ -38,11 +49,30 @@ test("POST /v2/runs is admitted like an agent run: balance gate, BYOK key with $
   let azureCalls = 0;
   let anthropicCalls = 0;
   let holdNextAnthropicMs = 0;
+  let azureFailOnSecondStep = false;
   const upstream = createServer(async (req, res) => {
-    for await (const _chunk of req) { /* drain */ }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const bodyText = Buffer.concat(chunks).toString("utf8");
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (path === "/tool/ping") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ pong: true }));
+      return;
+    }
     if (path === "/openai/v1/responses") {
       azureCalls++;
+      if (azureFailOnSecondStep) {
+        if (bodyText.includes("function_call_output")) {
+          azureFailOnSecondStep = false;
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "synthetic step-2 provider outage" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(azureToolCallSse("call_ping_1", "ping", { n: 1 }));
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(azureSse("platform answer"));
       return;
@@ -153,5 +183,18 @@ test("POST /v2/runs is admitted like an agent run: balance gate, BYOK key with $
     const res = await pending;
     assert.equal(res.status, 200, await res.clone().text());
     assert.equal(await busy(), 0, "released when the run returns");
+  });
+
+  await t.test("a provider failure on step 2 still settles step 1's completed usage", async () => {
+    const before = await camel.billing.get();
+    azureFailOnSecondStep = true;
+    const res = await run({
+      input: "call ping then fail on step 2",
+      tools: [{ name: "ping", description: "Ping", url: `${upstreamUrl}/tool/ping` }],
+    });
+    assert.ok(res.status >= 500, `expected provider error status >= 500, got ${res.status}`);
+    const after = await camel.billing.get();
+    assert.ok(after.balanceUsd < before.balanceUsd, "step 1 usage must be debited despite step 2 failure");
+    assert.equal(await busy(), 0, "busy slot is still released");
   });
 });

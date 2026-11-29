@@ -16,7 +16,7 @@ import {
   settlementDueAt,
 } from "./pi/settlement-outbox.ts";
 import { parseRunFiles } from "./run-files.ts";
-import { computeNextScheduleDue, validateScheduleTimeZone } from "./schedules.ts";
+import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import {
   ApiError,
@@ -1819,7 +1819,21 @@ export class AgentDO extends DurableObject<Env> {
       if (!sch.interval_seconds && !sch.cron_expr) {
         this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
       } else {
-        const nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
+        let nextDue: number;
+        try {
+          nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
+        } catch (error) {
+          this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
+          console.warn(
+            JSON.stringify({
+              event: "schedule_disabled_invalid",
+              scheduleId: sch.id,
+              cronExpr: sch.cron_expr,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+          continue;
+        }
         this.ctx.storage.sql.exec(
           `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
           nextDue,
@@ -2805,7 +2819,14 @@ export class AgentDO extends DurableObject<Env> {
       typeof body.intervalSeconds === "number" && body.intervalSeconds > 0
         ? Math.floor(body.intervalSeconds)
         : null;
-    const cronExpr = (body.cronExpr ?? body.cron)?.trim() || null;
+    if (
+      (body.cron !== undefined && typeof body.cron !== "string") ||
+      (body.cronExpr !== undefined && typeof body.cronExpr !== "string")
+    ) {
+      throw new ApiError(400, "invalid_request", "`cron`/`cronExpr` must be a string");
+    }
+    const rawCron = (body.cronExpr ?? body.cron)?.trim() || null;
+    const cronExpr = rawCron ? validateCronExpression(rawCron) : null;
     const timeZone = validateScheduleTimeZone(body.timeZone);
     let parsedRunAt: number | null = null;
     if (body.runAt !== undefined && body.runAt !== null && body.runAt !== "") {

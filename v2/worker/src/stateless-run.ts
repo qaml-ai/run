@@ -1,6 +1,8 @@
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
+import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/egress.ts";
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
+import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { DEFAULT_MODEL_ID, addModelUsage, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -27,6 +29,8 @@ export interface ParsedStatelessRunImage {
 
 export const MAX_STATELESS_RUN_IMAGES = 8;
 export const MAX_STATELESS_RUN_IMAGES_BASE64_BYTES = 20 * 1024 * 1024;
+const MAX_TOOL_WEBHOOK_RESPONSE_BYTES = 1024 * 1024;
+const toolResponseDecoder = new TextDecoder();
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -164,124 +168,8 @@ export async function executeStatelessRun(
   let structuredOutput: unknown = null;
   let error: { code: string; message: string } | null = null;
 
-  for (let step = 0; step < maxSteps; step++) {
-    let stepText = "";
-    const stepCalls: ToolCallInvocation[] = [];
-    let assistantMessage: PiAiMessage | null = null;
-
-    for await (const chunk of streamPiModel({
-      env,
-      tenantId,
-      model,
-      instructions: effectiveInstructions,
-      messages,
-      tools: toolSchemas,
-      outputSchema: body.outputSchema ?? null,
-      signal,
-      prefetchedCredentials,
-    })) {
-      if (chunk.type === "text_delta") {
-        stepText += chunk.delta;
-      } else if (chunk.type === "tool_call") {
-        stepCalls.push({
-          id: chunk.id,
-          name: chunk.name,
-          argumentsJson: chunk.argumentsJson,
-          args: chunk.args,
-        });
-      } else if (chunk.type === "done") {
-        responseCount += 1;
-        const cacheRead = chunk.cacheReadTokens ?? 0;
-        addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead);
-        if (cacheRead) onCacheRead?.(cacheRead);
-        assistantMessage = chunk.message;
-      }
-    }
-
-    if (stepText) finalText = stepText;
-    if (assistantMessage) {
-      messages.push(assistantMessage);
-    }
-
-    if (stepCalls.length === 0) {
-      if (body.outputSchema) {
-        try {
-          structuredOutput = JSON.parse(finalText.trim());
-          if (confirmUsage && (!structuredOutput || typeof structuredOutput !== "object" || Array.isArray(structuredOutput))) {
-            error = { code: "output_missing", message: "The model returned no structured output" };
-          }
-        } catch {
-          if (!confirmUsage) throw new ApiError(422, "output_schema_invalid", "Stateless run response was not valid JSON");
-          error = { code: "output_missing", message: "The model returned no structured output" };
-        }
-      }
-      break;
-    }
-
-    for (const tc of stepCalls) {
-      const spec = toolByName.get(tc.name);
-      if (!spec?.url) {
-        toolCallsSummary.push({ id: tc.id, name: tc.name, ok: false });
-        const errMsg: ToolResultMessage = {
-          role: "toolResult",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          isError: true,
-          content: [{ type: "text", text: JSON.stringify({ error: `Stateless tool '${tc.name}' requires a webhook url` }) }],
-          timestamp: Date.now(),
-        };
-        messages.push(errMsg);
-        continue;
-      }
-
-      try {
-        const res = await fetch(spec.url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(spec.headers ?? {}),
-          },
-          body: JSON.stringify({
-            callId: tc.id,
-            runId,
-            name: tc.name,
-            args: tc.args,
-          }),
-          signal,
-        });
-        const text = await res.text();
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}: ${text}`);
-        }
-        toolCallsSummary.push({ id: tc.id, name: tc.name, ok: true });
-        messages.push({
-          role: "toolResult",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          isError: false,
-          content: [{ type: "text", text }],
-          timestamp: Date.now(),
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        toolCallsSummary.push({ id: tc.id, name: tc.name, ok: false });
-        messages.push({
-          role: "toolResult",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          isError: true,
-          content: [{ type: "text", text: JSON.stringify({ error: msg }) }],
-          timestamp: Date.now(),
-        });
-      }
-    }
-  }
-
-  if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
-    // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.
-    // A BYOK run paid its provider itself and used no VM time: the platform-paid amount is $0 (the catalog cost
-    // stays in `usage.costUsd` for the caller's information), and the usage is recorded as own-key.
-    await settleUsageNow(env, tenantId, {
+  const settleAccumulatedUsage = () =>
+    settleUsageNow(env, tenantId, {
       refId: `srun:${runId}`,
       responseCount,
       model,
@@ -293,6 +181,137 @@ export async function executeStatelessRun(
       note: "POST /v2/runs",
       ...(isByok ? { byok: true } : {}),
     }, "POST /v2/runs");
+
+  let succeeded = false;
+  try {
+    for (let step = 0; step < maxSteps; step++) {
+      let stepText = "";
+      const stepCalls: ToolCallInvocation[] = [];
+      let assistantMessage: PiAiMessage | null = null;
+
+      for await (const chunk of streamPiModel({
+        env,
+        tenantId,
+        model,
+        instructions: effectiveInstructions,
+        messages,
+        tools: toolSchemas,
+        outputSchema: body.outputSchema ?? null,
+        signal,
+        prefetchedCredentials,
+      })) {
+        if (chunk.type === "text_delta") {
+          stepText += chunk.delta;
+        } else if (chunk.type === "tool_call") {
+          stepCalls.push({
+            id: chunk.id,
+            name: chunk.name,
+            argumentsJson: chunk.argumentsJson,
+            args: chunk.args,
+          });
+        } else if (chunk.type === "done") {
+          responseCount += 1;
+          const cacheRead = chunk.cacheReadTokens ?? 0;
+          addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead);
+          if (cacheRead) onCacheRead?.(cacheRead);
+          assistantMessage = chunk.message;
+        }
+      }
+
+      if (stepText) finalText = stepText;
+      if (assistantMessage) {
+        messages.push(assistantMessage);
+      }
+
+      if (stepCalls.length === 0) {
+        if (body.outputSchema) {
+          try {
+            structuredOutput = JSON.parse(finalText.trim());
+            if (confirmUsage && (!structuredOutput || typeof structuredOutput !== "object" || Array.isArray(structuredOutput))) {
+              error = { code: "output_missing", message: "The model returned no structured output" };
+            }
+          } catch {
+            if (!confirmUsage) throw new ApiError(422, "output_schema_invalid", "Stateless run response was not valid JSON");
+            error = { code: "output_missing", message: "The model returned no structured output" };
+          }
+        }
+        break;
+      }
+
+      for (const tc of stepCalls) {
+        const spec = toolByName.get(tc.name);
+        if (!spec?.url) {
+          toolCallsSummary.push({ id: tc.id, name: tc.name, ok: false });
+          const errMsg: ToolResultMessage = {
+            role: "toolResult",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            isError: true,
+            content: [{ type: "text", text: JSON.stringify({ error: `Stateless tool '${tc.name}' requires a webhook url` }) }],
+            timestamp: Date.now(),
+          };
+          messages.push(errMsg);
+          continue;
+        }
+
+        try {
+          const res = await fetchWithoutRedirects(fetch, spec.url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(spec.headers ?? {}),
+            },
+            body: JSON.stringify({
+              callId: tc.id,
+              runId,
+              name: tc.name,
+              args: tc.args,
+            }),
+            signal: withDeadline(EGRESS_DEADLINES.webhookMs, signal),
+          });
+          const text = toolResponseDecoder.decode(
+            await readResponseBytesBounded(res, MAX_TOOL_WEBHOOK_RESPONSE_BYTES),
+          );
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}: ${text}`);
+          }
+          toolCallsSummary.push({ id: tc.id, name: tc.name, ok: true });
+          messages.push({
+            role: "toolResult",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            isError: false,
+            content: [{ type: "text", text }],
+            timestamp: Date.now(),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          toolCallsSummary.push({ id: tc.id, name: tc.name, ok: false });
+          messages.push({
+            role: "toolResult",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            isError: true,
+            content: [{ type: "text", text: JSON.stringify({ error: msg }) }],
+            timestamp: Date.now(),
+          });
+        }
+      }
+    }
+    succeeded = true;
+  } finally {
+    if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
+      if (succeeded) {
+        // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.
+        // A BYOK run paid its provider itself and used no VM time: the platform-paid amount is $0 (the catalog cost
+        // stays in `usage.costUsd` for the caller's information), and the usage is recorded as own-key.
+        await settleAccumulatedUsage();
+      } else {
+        // Settle completed steps even when a later step fails, aborts, or returns invalid structured output,
+        // without masking the original run error if TenantDO is unreachable.
+        await settleAccumulatedUsage().catch(() => {});
+      }
+    }
   }
 
   return {

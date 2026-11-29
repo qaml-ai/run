@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computeNextScheduleDue, validateScheduleTimeZone } from "../worker/src/schedules.ts";
+import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../worker/src/schedules.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 function next(cron: string, from: string, timeZone?: string): string {
@@ -56,4 +56,87 @@ test("invalid timezone values are rejected with HTTP 400", () => {
   assert.equal(validateScheduleTimeZone(undefined), undefined);
   assert.equal(validateScheduleTimeZone("America/Chicago"), "America/Chicago");
   assert.throws(() => computeNextScheduleDue(null, "0 8 * * *", Date.now(), "Invalid/Zone"), ApiError);
+});
+
+test("monthly, yearly, and leap-day cron expressions search beyond 7 days", () => {
+  // Monthly on the 1st at 00:00 UTC
+  assert.equal(next("0 0 1 * *", "2026-01-01T00:00:00Z"), "2026-02-01T00:00:00.000Z");
+  assert.equal(next("0 0 1 * *", "2026-01-15T12:30:00Z"), "2026-02-01T00:00:00.000Z");
+  // Monthly on the 31st skips shorter months (Feb -> Mar)
+  assert.equal(next("0 0 31 * *", "2026-02-01T00:00:00Z"), "2026-03-31T00:00:00.000Z");
+  // Monthly in an IANA timezone across DST
+  assert.equal(next("0 9 1 * *", "2026-03-01T15:00:00Z", "America/Chicago"), "2026-04-01T14:00:00.000Z");
+  // Leap day across 4 years (UTC and timezone)
+  assert.equal(next("0 0 29 2 *", "2024-02-29T00:00:00Z"), "2028-02-29T00:00:00.000Z");
+  assert.equal(next("0 0 29 2 *", "2026-03-01T00:00:00Z", "America/Chicago"), "2028-02-29T06:00:00.000Z");
+  // Leap day across non-leap century boundary (2096 -> 2104)
+  assert.equal(next("0 0 29 2 *", "2096-02-29T00:00:00Z"), "2104-02-29T00:00:00.000Z");
+});
+
+test("cron fields support range steps, min-anchored */n, Sunday 7->0, and DOM/DOW OR semantics", () => {
+  // Range with step: 1-10/2 -> 1, 3, 5, 7, 9
+  assert.equal(next("1-10/2 0 * * *", "2026-01-01T00:00:00Z"), "2026-01-01T00:01:00.000Z");
+  assert.equal(next("1-10/2 0 * * *", "2026-01-01T00:01:00Z"), "2026-01-01T00:03:00.000Z");
+  assert.equal(next("1-10/2 0 * * *", "2026-01-01T00:09:00Z"), "2026-01-02T00:01:00.000Z");
+
+  // */2 on day-of-month is anchored at 1 (1, 3, 5, ...), not 0 (2, 4, 6, ...)
+  assert.equal(next("0 0 */2 * *", "2026-01-01T00:00:00Z"), "2026-01-03T00:00:00.000Z");
+  // */2 on month is anchored at 1 (1, 3, 5, 7, 9, 11), not 0
+  assert.equal(next("0 0 1 */2 *", "2026-01-01T00:00:00Z"), "2026-03-01T00:00:00.000Z");
+
+  // Sunday 7 maps to 0 (2026-01-04 is Sunday)
+  assert.equal(next("0 9 * * 7", "2026-01-03T09:00:00Z"), "2026-01-04T09:00:00.000Z");
+  assert.equal(next("0 9 * * 5-7", "2026-01-03T09:00:00Z"), "2026-01-04T09:00:00.000Z");
+
+  // Standard cron ORs day-of-month and day-of-week when both are restricted.
+  // 2026-01-05 is Monday (matches dow=1); 2026-01-15 is Thursday (matches dom=15).
+  assert.equal(next("0 0 15 * 1", "2026-01-04T00:00:00Z"), "2026-01-05T00:00:00.000Z");
+  assert.equal(next("0 0 15 * 1", "2026-01-12T00:00:00Z"), "2026-01-15T00:00:00.000Z");
+  // Feb 31 OR Mondays in Feb -> matches first Monday in Feb 2026 (Feb 2)
+  assert.equal(next("0 0 31 2 1", "2026-02-01T00:00:00Z"), "2026-02-02T00:00:00.000Z");
+});
+
+test("annual schedules on DST transition days preserve skipped/repeated semantics", () => {
+  // 2026-11-01 01:30 occurs twice in America/Chicago (06:30Z CDT and 07:30Z CST).
+  assert.equal(next("30 1 1 11 *", "2026-11-01T06:30:00Z", "America/Chicago"), "2026-11-01T07:30:00.000Z");
+  // 2026-03-08 02:30 is skipped in America/Chicago; next occurrence is 2027-03-08 02:30 CST (08:30Z).
+  assert.equal(next("30 2 8 3 *", "2026-03-08T07:00:00Z", "America/Chicago"), "2027-03-08T08:30:00.000Z");
+});
+
+test("invalid and impossible cron expressions are rejected with HTTP 400", () => {
+  const invalidExprs = [
+    "",
+    "   ",
+    "@daily",
+    "* * * *",
+    "* * * * * *",
+    "*/0 * * * *",
+    "1-10/0 * * * *",
+    "0 9 * * MON-FRI",
+    "60 * * * *",
+    "0 24 * * *",
+    "0 0 0 * *",
+    "0 0 32 * *",
+    "0 0 * 0 *",
+    "0 0 * 13 *",
+    "0 0 * * 8",
+    "0 10-5 * * *",
+    "0 1,,2 * * *",
+    "0 1/2/3 * * *",
+    "0 0 31 2 *",
+    "0 0 30 2 *",
+    "0 0 31 4 *",
+  ];
+  for (const expr of invalidExprs) {
+    assert.throws(
+      () => validateCronExpression(expr),
+      (error: unknown) => error instanceof ApiError && error.status === 400 && error.code === "invalid_request",
+      `expected 400 invalid_request for ${JSON.stringify(expr)}`,
+    );
+    assert.throws(
+      () => computeNextScheduleDue(null, expr, Date.parse("2026-01-01T00:00:00Z")),
+      (error: unknown) => error instanceof ApiError && error.status === 400 && error.code === "invalid_request",
+      `expected computeNextScheduleDue to reject ${JSON.stringify(expr)}`,
+    );
+  }
 });

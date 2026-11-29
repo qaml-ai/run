@@ -3,8 +3,20 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, ResponseTooLargeError, with
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { MEDIA_SIGNED_URL_TTL_SECONDS, verifyMediaUrlSignature } from "./svg-render.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
+
+async function assertPlatformBalance(env: Env, tenantId: string): Promise<void> {
+  if (platformCreditReserve(env, tenantId)) return;
+  const profile = await getTenantStub(env, tenantId).getProfile();
+  if ((profile?.balanceUsd ?? 0) <= 0) {
+    throw new ApiError(
+      402,
+      "insufficient_credits",
+      "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
+    );
+  }
+}
 
 // Minimal valid 1x1 transparent PNG
 const MINIMAL_PNG_BYTES = new Uint8Array([
@@ -281,10 +293,14 @@ export async function handleTranscriptionRequest(
   const tenantStub = getTenantStub(env, tenantId);
   const cred = await tenantStub.getProviderSecret("openai");
   const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
+  const platformKey = !cred?.apiKey;
   const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
 
   if (useUpstream && audioBytes.byteLength === 0) {
     throw new ApiError(400, "invalid_request", "Audio file is required");
+  }
+  if (useUpstream && platformKey) {
+    await assertPlatformBalance(env, tenantId);
   }
 
   if (env.MEDIA_BUCKET) {
@@ -336,6 +352,8 @@ export async function handleTranscriptionRequest(
       : 0.0006;
 
     // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+    // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
+    // stays in the response for the caller's information), and usage is recorded as own-key.
     await settleUsageNow(env, tenantId, {
       responseCount: 0,
       refId: `tr:${mediaId}`,
@@ -343,8 +361,9 @@ export async function handleTranscriptionRequest(
       inputTokens: 0,
       outputTokens: 0,
       vmMs: 0,
-      costUsd,
+      costUsd: platformKey ? costUsd : 0,
       note: "POST /v2/transcriptions",
+      ...(platformKey ? {} : { byok: true }),
     }, "POST /v2/transcriptions");
 
     return jsonResponse({
@@ -413,12 +432,17 @@ export async function handleSpeechRequest(
   const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
   const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
   const platformKey = !cred?.apiKey;
+  const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
+
+  if (useUpstream && platformKey) {
+    await assertPlatformBalance(env, tenantId);
+  }
 
   let audioBytes: Uint8Array;
   let contentType: string;
   let costUsd = 0;
 
-  if (apiKey && !model.startsWith("mock")) {
+  if (useUpstream && apiKey) {
     let upstream: Response;
     try {
       const base = openAiBase(env, cred);
@@ -511,16 +535,22 @@ export async function handleImageGenerateRequest(
   const tenantStub = getTenantStub(env, tenantId);
   const cred = await tenantStub.getProviderSecret("openai");
   const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
+  const platformKey = !cred?.apiKey;
   const isCustomBaseUrl = Boolean(cred?.baseUrl);
   const model =
     !requestedModel || (!isCustomBaseUrl && requestedModel === "gpt-image-1")
       ? "gpt-image-2.5-flare"
       : requestedModel;
+  const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
+
+  if (useUpstream && platformKey) {
+    await assertPlatformBalance(env, tenantId);
+  }
 
   let imageBytes: Uint8Array = MINIMAL_PNG_BYTES;
   let costUsd = 0;
 
-  if (apiKey && !model.startsWith("mock")) {
+  if (useUpstream && apiKey) {
     const base = openAiBase(env, cred);
     const modelLower = model.toLowerCase();
     const isGptImageModel = modelLower.startsWith("gpt-image-") || modelLower.includes("/gpt-image-");
@@ -641,6 +671,8 @@ export async function handleImageGenerateRequest(
 
   if (costUsd > 0) {
     // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+    // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
+    // stays in the response for the caller's information), and usage is recorded as own-key.
     await settleUsageNow(env, tenantId, {
       responseCount: 0,
       refId: `img:${imageId}`,
@@ -648,8 +680,9 @@ export async function handleImageGenerateRequest(
       inputTokens: 0,
       outputTokens: 0,
       vmMs: 0,
-      costUsd,
+      costUsd: platformKey ? costUsd : 0,
       note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
+      ...(platformKey ? {} : { byok: true }),
     }, "POST /v2/images");
   }
 
