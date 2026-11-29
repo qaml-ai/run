@@ -27,7 +27,7 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
     assert.equal((await tenant.getAbuseStorageReconciliation("key")).pending, true);
     assert.equal(await tenant.reconcileAbuseStorage("key", 0, 0), false);
     assert.equal(await tenant.getAbuseRegistration("test"), undefined);
-    for (const operation of [() => tenant.unsuspendAbuse(), () => tenant.resetAbuseUsage(), () => tenant.raiseAbuseQuota({runsPerDay:500}), () => tenant.inventoryAbuseStorage(), () => tenant.consoleIdentityInventory(),()=>tenant.forceRetireAbuseVm("vm","Reviewed")]) {
+    for (const operation of [() => tenant.unsuspendAbuse(), () => tenant.resetAbuseUsage(), () => tenant.raiseAbuseQuota({runsPerDay:500}), () => tenant.inventoryAbuseStorage(), () => tenant.consoleIdentityInventory(),()=>tenant.forceRetireAbuseVm("vm","Reviewed"),()=>tenant.markAbuseOperator("operator")]) {
       await assert.rejects(operation, error => error instanceof ApiError && error.code === "abuse_upgrade_pending");
     }
   }

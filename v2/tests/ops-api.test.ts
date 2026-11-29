@@ -396,4 +396,26 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   const reportRes = await adminReq("/v2/admin/ops/report", { method: "POST", body: JSON.stringify({ kind: "journeys" }) });
   assert.equal(reportRes.status, 503);
   assert.deepEqual(await reportRes.json(), { error: "report_not_configured" });
+
+  for(const kind of ["operator","operator_made"] as const) {
+    const signup=await adminReq("/v2/admin/console/oauth-login",{
+      method:"POST",body:JSON.stringify({provider:"github",emailVerified:true,externalId:`reclassify-${kind}`,email:`reclassify-${kind}@example.com`,login:`reclassify-${kind}`}),
+    });
+    assert.equal(signup.status,200,await signup.clone().text());
+    const account=await signup.json() as {tenantId:string};
+    const detailPath=`/v2/admin/ops/account?tenant=${account.tenantId}`;
+    const before=await (await adminReq(detailPath)).json() as AdminAccountDetail;
+    assert.equal(before.account.abuse?.eligible,true,"the self-serve eligibility decision is already cached");
+    const registered=await adminReq("/v2/admin/ops/register-tenant",{method:"POST",body:JSON.stringify({tenantId:account.tenantId,kind})});
+    assert.equal(registered.status,200,await registered.clone().text());
+    const after=await (await adminReq(detailPath)).json() as AdminAccountDetail;
+    assert.equal(after.account.abuse?.eligible,false);
+    assert.equal(after.account.abuse?.exemption,"operator");
+    assert.equal(after.account.abuse?.verified,true,"operator reclassification preserves verification");
+    assert.equal(after.account.abuse?.provider,"github","operator reclassification preserves the identity provider");
+    assert.ok(after.account.abuse?.alerts.some(event=>event.kind==="operator_classified" && event.operator==="miguel@camelai.com"));
+  }
+  const registryOnly=await adminReq("/v2/admin/ops/register-tenant",{method:"POST",body:JSON.stringify({tenantId:"registry_only_operator",kind:"operator"})});
+  assert.equal(registryOnly.status,200,await registryOnly.clone().text());
+  assert.equal((await adminReq("/v2/admin/ops/account?tenant=registry_only_operator")).status,404,"registering a missing tenant does not initialize it");
 });

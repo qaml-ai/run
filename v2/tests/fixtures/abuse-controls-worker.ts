@@ -18,6 +18,15 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="grant") { await this.addCredits({amountUsd:10,refId:"admin:grant",kind:"grant"}); return this.getAbuseStatus(); }
     if(op==="infra-grant") { await this.grantInfraCredit({amountUsd:10,refId:"admin:infra"}); return this.getAbuseStatus(); }
     if(op==="expire-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return this.getAbuseStatus(); }
+    if(op==="age-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return {}; }
+    if(op==="maintenance-state" || op==="alarm-step") {
+      if(op==="alarm-step") await this.alarm();
+      return {
+        pending:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_storage_writes").one().n,
+        bytes:this.ctx.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes,
+        alarm:await this.ctx.storage.getAlarm(),
+      };
+    }
     if(op==="seed-raw-media") { await this.env.MEDIA_BUCKET!.put(String(body.key),new Uint8Array(Number(body.bytes))); return {}; }
     if(op==="reset-usage") return this.resetAbuseUsage("Reviewed reset","operator@example.com");
     if(op==="state-counts") return {

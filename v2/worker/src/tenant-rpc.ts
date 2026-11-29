@@ -7,9 +7,9 @@ const abuseMethods = new Set([
   "admitAbuseStorage", "preserveAbuseStorage", "beginAbuseStorageWrite", "beginAbuseStorageDelete",
   "getAbuseStorageReconciliation", "reconcileAbuseStorage", "finishAbuseStorageWrite", "cancelAbuseStorageWrite",
   "failAbuseStorageWrite", "recordAbuseStorageSize", "admitAbuseVm", "finishAbuseVm", "sampleAbuseVm",
-  "unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm",
+  "unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator",
 ]);
-const operatorAbuseMethods = new Set(["unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm"]);
+const operatorAbuseMethods = new Set(["unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator"]);
 
 export function unavailableAbuseStatus(): AbuseStatus {
   return {

@@ -2140,6 +2140,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
         login: typeof item.login === "string" && item.login.trim() ? item.login.trim() : null,
         createdAt: profile?.createdAt,
       });
+      if(profile && (kind==="operator" || kind==="operator_made")) {
+        await getTenantStub(c.env,tenantId).markAbuseOperator(kind,c.req.header("x-ops-viewer")?.trim()||"operator");
+      }
       registered.push(saved);
     }
 

@@ -770,11 +770,18 @@ export class TenantDO extends DurableObject<Env> {
       controls.configure(identity ?? {kind:"operator_made",email:null,verified:false,provider:null});
     }
     controls.expireStorageReservations();
-    if(controls.storageReconciliationKeys(1).length) {
-      const alarm=await this.ctx.storage.getAlarm();
-      if(alarm===null || alarm>Date.now()+60_000) await this.ctx.storage.setAlarm(Date.now()+60_000);
-    }
+    await this.scheduleAbuseStorageMaintenance(controls);
     return controls;
+  }
+
+  private async scheduleAbuseStorageMaintenance(controls:TenantAbuseControls):Promise<void> {
+    const expiry=controls.nextStorageReservationExpiry();
+    const reconcile=controls.storageReconciliationKeys(1).length>0;
+    if(expiry!==null || reconcile) {
+      const next=Math.max(Date.now()+1000,Math.min(expiry??Infinity,reconcile?Date.now()+60_000:Infinity));
+      const alarm=await this.ctx.storage.getAlarm();
+      if(alarm===null || alarm>next) await this.ctx.storage.setAlarm(next);
+    }
   }
 
   async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null|undefined> {
@@ -839,6 +846,10 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async getAbuseStatus(): Promise<AbuseStatus> { return (await this.ensureAbuseIdentity()).status(); }
+  async markAbuseOperator(kind:"operator"|"operator_made",operator?:string):Promise<AbuseStatus> {
+    if(kind!=="operator" && kind!=="operator_made") throw new ApiError(400,"invalid_request","An operator kind is required");
+    return (await this.ensureAbuseIdentity()).markOperator(kind,operator);
+  }
   async assertAbuseAdmission(): Promise<void> { (await this.ensureAbuseIdentity()).assertAdmission(); }
   async admitAbuseRun(id: string): Promise<void> { (await this.ensureAbuseIdentity()).admitRun(id); }
   async admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> {
@@ -848,10 +859,16 @@ export class TenantDO extends DurableObject<Env> {
     this.abuseControls().preserveStorage(objects);
   }
   async beginAbuseStorageWrite(key:string,bytes:number):Promise<string> {
-    return (await this.ensureAbuseIdentity()).beginStorageWrite(key,bytes);
+    const controls=await this.ensureAbuseIdentity();
+    const token=controls.beginStorageWrite(key,bytes);
+    if(token) await this.scheduleAbuseStorageMaintenance(controls);
+    return token;
   }
   async beginAbuseStorageDelete(key:string):Promise<string> {
-    return (await this.ensureAbuseIdentity()).beginStorageDelete(key);
+    const controls=await this.ensureAbuseIdentity();
+    const token=controls.beginStorageDelete(key);
+    if(token) await this.scheduleAbuseStorageMaintenance(controls);
+    return token;
   }
   async getAbuseStorageReconciliation(key:string):Promise<{revision:number;pending:boolean}> {
     return this.abuseControls().storageReconciliation(key);
@@ -991,6 +1008,7 @@ export class TenantDO extends DurableObject<Env> {
       const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
       await this.ctx.storage.setAlarm(Math.min(Date.now()+60_000,...deadlines));
     }
+    await this.scheduleAbuseStorageMaintenance(controls);
   }
 
 

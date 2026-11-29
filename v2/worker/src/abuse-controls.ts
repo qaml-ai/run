@@ -114,6 +114,17 @@ export class TenantAbuseControls {
     this.storage.sql.exec("UPDATE abuse_state SET identity = ?,eligibility=NULL WHERE id = 1", JSON.stringify(merged));
   }
 
+  markOperator(kind:"operator"|"operator_made",operator?:string):AbuseStatus {
+    this.storage.transactionSync(()=>{
+      const raw=this.storage.sql.exec<{identity:string|null}>("SELECT identity FROM abuse_state WHERE id=1").one().identity;
+      const identity=raw?JSON.parse(raw) as AbuseIdentity:{email:null,verified:false,provider:null};
+      // Reclassification changes authorization only. Keep existing provider proof.
+      this.storage.sql.exec("UPDATE abuse_state SET identity=?,eligibility=NULL WHERE id=1",JSON.stringify({...identity,kind}));
+      this.event("operator_classified",kind,operator);
+    });
+    return this.status();
+  }
+
   private accountVmTime(now: number,id:string): void {
     const rows = this.storage.sql.exec<{ id: string; accounted_at: number }>("SELECT id, accounted_at FROM abuse_vms WHERE id=?",id).toArray();
     for (const row of rows) {
@@ -260,6 +271,10 @@ export class TenantAbuseControls {
 
   storageReconciliationKeys(limit=32):string[] {
     return this.storage.sql.exec<{key:string}>("SELECT key FROM abuse_storage_reconcile_due ORDER BY key LIMIT ?",limit).toArray().map(row=>row.key);
+  }
+
+  nextStorageReservationExpiry():number|null {
+    return this.storage.sql.exec<{expires_at:number}>("SELECT expires_at FROM abuse_storage_writes ORDER BY expires_at LIMIT 1").toArray()[0]?.expires_at??null;
   }
 
   storageReconciliation(key:string):{revision:number;pending:boolean} {

@@ -86,6 +86,24 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     await call("expiry-stored","begin-write",{key:"another",bytes:101},429);
   });
 
+  await t.test("pending writes schedule their own expiry and bounded maintenance keeps rescheduling",async()=>{
+    type Maintenance={pending:number;bytes:number;alarm:number|null};
+    await call("expiry-pages","init",{id:"expiry-pages"});
+    const started=Date.now();
+    for(let i=0;i<40;i++) await call("expiry-pages","begin-write",{key:`abandoned-${i}`,bytes:10});
+    const scheduled=await call<Maintenance>("expiry-pages","maintenance-state");
+    assert.equal(scheduled.pending,40);
+    assert.ok(scheduled.alarm!==null && scheduled.alarm>=started+3_600_000 && scheduled.alarm<=Date.now()+3_600_000,"new intents schedule their one-hour expiry without a later admission");
+    await call("expiry-pages","age-pending");
+    const first=await call<Maintenance>("expiry-pages","alarm-step");
+    assert.equal(first.pending,8);
+    assert.equal(first.bytes,80,"only the bounded expired page was reconciled");
+    assert.ok(first.alarm!==null && first.alarm<=Date.now()+2000,"remaining expired intents schedule another maintenance page");
+    const second=await call<Maintenance>("expiry-pages","alarm-step");
+    assert.equal(second.pending,0);
+    assert.equal(second.bytes,0);
+  });
+
   await t.test("warm status reads durable eligibility and totals without rescanning funding or objects",async()=>{
     await call("hot","init",{id:"hot"});
     await call("hot","storage",{objects:[{key:"one",bytes:250},{key:"two",bytes:500}]});
