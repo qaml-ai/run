@@ -1597,8 +1597,21 @@ app.post("/v2/runs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth);
   const body = (await c.req.json()) as StatelessRunInput;
-  const out = await executeStatelessRun(c.env, auth.tenantId, body, c.req.raw.signal);
-  return c.json(out);
+  // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
+  // resolution happen inside executeStatelessRun, before the first model call.
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  const leaseId = randomId("srun", 8);
+  await tenant.checkRateLimit("runs");
+  await tenant.acquireSlot(leaseId, leaseId);
+  try {
+    const out = await executeStatelessRun(c.env, auth.tenantId, body, c.req.raw.signal);
+    return c.json(out);
+  } finally {
+    // The lease expires on its own (600 s) if this release is lost; nothing about money depends on it.
+    await tenant.releaseSlot(leaseId).catch((error) => {
+      console.warn(JSON.stringify({ event: "stateless_run_slot_release_failed", leaseId, error: error instanceof Error ? error.message : String(error) }));
+    });
+  }
 });
 
 app.post("/v2/runs/text", async (c) => {

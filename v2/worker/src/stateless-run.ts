@@ -1,13 +1,15 @@
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
-import { DEFAULT_MODEL_ID, addModelUsage, streamPiModel } from "./pi/models.ts";
+import { DEFAULT_MODEL_ID, addModelUsage, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
+import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import {
   ApiError,
   emptyUsage,
   type CustomToolSpec,
   type Env,
   type LlmToolSchema,
+  type ProviderCredentials,
   type ToolCallInvocation,
   type ToolCallSummary,
 } from "./types.ts";
@@ -103,6 +105,28 @@ export async function executeStatelessRun(
     : Number.POSITIVE_INFINITY;
   const customTools = body.tools ?? [];
 
+  // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
+  // handed to the model loop, so the run can never fall back to a platform key; a platform-paid run needs a
+  // positive balance (a charge may still take it negative: no holds, by policy).
+  const ref = parsePiModelRef(model, env);
+  let isByok = false;
+  let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;
+  if (ref.provider !== "mock") {
+    const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
+    isByok = resolved.isByok;
+    prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
+    if (!isByok && !platformCreditReserve(env, tenantId)) {
+      const profile = await getTenantStub(env, tenantId).getProfile();
+      if ((profile?.balanceUsd ?? 0) <= 0) {
+        throw new ApiError(
+          402,
+          "insufficient_credits",
+          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
+        );
+      }
+    }
+  }
+
   const toolSchemas: LlmToolSchema[] = customTools.map((t) => ({
     name: t.name,
     description: t.description || `Tool ${t.name}`,
@@ -129,6 +153,7 @@ export async function executeStatelessRun(
     },
   ];
   const usage = emptyUsage();
+  if (isByok) usage.byok = true;
   let responseCount = 0;
   const toolCallsSummary: ToolCallSummary[] = [];
   let finalText = "";
@@ -149,6 +174,7 @@ export async function executeStatelessRun(
       tools: toolSchemas,
       outputSchema: body.outputSchema ?? null,
       signal,
+      prefetchedCredentials,
     })) {
       if (chunk.type === "text_delta") {
         stepText += chunk.delta;
@@ -249,6 +275,8 @@ export async function executeStatelessRun(
 
   if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
     // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.
+    // A BYOK run paid its provider itself and used no VM time: the platform-paid amount is $0 (the catalog cost
+    // stays in `usage.costUsd` for the caller's information), and the usage is recorded as own-key.
     await settleUsageNow(env, tenantId, {
       refId: `srun:${runId}`,
       responseCount,
@@ -257,8 +285,9 @@ export async function executeStatelessRun(
       outputTokens: usage.outputTokens,
       cacheReadTokens: usage.cacheReadTokens ?? 0,
       vmMs: 0,
-      costUsd: usage.costUsd,
+      costUsd: isByok ? 0 : usage.costUsd,
       note: "POST /v2/runs",
+      ...(isByok ? { byok: true } : {}),
     }, "POST /v2/runs");
   }
 
