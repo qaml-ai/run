@@ -50,6 +50,20 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     assert.equal((await call("bytes","storage",{objects:[{key:"b",bytes:1000}]})).usage.r2Bytes,1000);
   });
 
+  await t.test("batched storage reservations are atomic and retain single-write accounting",async()=>{
+    await call("batch","init",{id:"batch"});
+    await call("batch","begin-batch",{objects:[{key:"a",bytes:600},{key:"b",bytes:401}]},429);
+    assert.equal((await call("batch","status")).usage.r2Bytes,0,"a rejected batch rolls back every earlier reservation");
+    assert.equal((await call<{pending:number}>("batch","state-counts")).pending,0);
+    const held=await call<{tokens:string[]}>("batch","begin-batch",{objects:[{key:"a",bytes:400},{key:"b",bytes:600}]});
+    assert.equal(held.tokens.length,2);
+    assert.equal((await call("batch","finish-batch",held)).usage.r2Bytes,1000);
+    const duplicate=await call<{tokens:string[]}>("batch","begin-batch",{objects:[{key:"a",bytes:200},{key:"a",bytes:300}]});
+    assert.equal((await call("batch","cancel-batch",duplicate)).usage.r2Bytes,1000);
+    await call("batch","purchase");
+    assert.deepEqual(await call("batch","begin-batch",{objects:[{key:"unmetered",bytes:10000}]}),{tokens:[]});
+  });
+
   await t.test("uncertain writes stay reserved until retry, without discarding concurrent reservations",async()=>{
     await call("writes","init",{id:"writes"});
     const failed=await call<{token:string}>("writes","begin-write",{key:"key",bytes:800});

@@ -864,6 +864,23 @@ export class TenantDO extends DurableObject<Env> {
     if(token) await this.scheduleAbuseStorageMaintenance(controls);
     return token;
   }
+  async beginAbuseStorageWrites(objects:Array<{key:string;bytes:number}>):Promise<string[]> {
+    const controls=await this.ensureAbuseIdentity();
+    if(!controls.status().eligible) return [];
+    const tokens=this.ctx.storage.transactionSync(()=>objects.map(object=>controls.beginStorageWrite(object.key,object.bytes)));
+    if(tokens.length) await this.scheduleAbuseStorageMaintenance(controls);
+    return tokens;
+  }
+  async finishAbuseStorageWrites(tokens:string[]):Promise<void> {
+    if(!tokens.length) return;
+    const controls=this.abuseControls();
+    this.ctx.storage.transactionSync(()=>{ for(const token of tokens) if(token) controls.finishStorageWrite(token); });
+  }
+  async cancelAbuseStorageWrites(tokens:string[]):Promise<void> {
+    if(!tokens.length) return;
+    const controls=this.abuseControls();
+    this.ctx.storage.transactionSync(()=>{ for(const token of tokens) if(token) controls.cancelStorageWrite(token); });
+  }
   async beginAbuseStorageDelete(key:string):Promise<string> {
     const controls=await this.ensureAbuseIdentity();
     const token=controls.beginStorageDelete(key);

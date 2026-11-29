@@ -81,6 +81,9 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="run") { await this.admitAbuseRun(String(body.id)); return this.getAbuseStatus(); }
     if(op==="storage") { await this.admitAbuseStorage(body.objects as Array<{key:string;bytes:number}>); return this.getAbuseStatus(); }
     if(op==="begin-write") return {token:await this.beginAbuseStorageWrite(String(body.key),Number(body.bytes))};
+    if(op==="begin-batch") return {tokens:await this.beginAbuseStorageWrites(body.objects as Array<{key:string;bytes:number}>)};
+    if(op==="finish-batch") { await this.finishAbuseStorageWrites(body.tokens as string[]); return this.getAbuseStatus(); }
+    if(op==="cancel-batch") { await this.cancelAbuseStorageWrites(body.tokens as string[]); return this.getAbuseStatus(); }
     if(op==="finish-write") { await this.finishAbuseStorageWrite(String(body.token)); return this.getAbuseStatus(); }
     if(op==="fail-write") { await this.failAbuseStorageWrite(String(body.token)); return this.getAbuseStatus(); }
     if(op==="storage-size") { await this.recordAbuseStorageSize(String(body.key),Number(body.bytes)); return this.getAbuseStatus(); }

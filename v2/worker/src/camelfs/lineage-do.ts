@@ -1420,16 +1420,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
     ];
     const tenant = getTenantStub(this.env, this.requireLineage().tenant_id);
-    const reservations: string[] = [];
+    let reservations: string[] = [];
     let committed = false;
     try {
       // Reserve before any writes, but only charge hot/outbox objects permanently
       // after the ref CAS commits. A CAS loser must not consume ghost storage.
-      for (const object of writeObjects) {
-        reservations.push(await tenant.beginAbuseStorageWrite(
-          `objects/${object.hash.slice(0, 2)}/${object.hash}`, object.data.byteLength,
-        ));
-      }
+      reservations = await tenant.beginAbuseStorageWrites(writeObjects.map(object=>({
+        key:`objects/${object.hash.slice(0, 2)}/${object.hash}`, bytes:object.data.byteLength,
+      })));
       const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
 
       if (durability === "serial_r2") {
@@ -1527,7 +1525,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       });
 
       committed = true;
-      for (const token of reservations) await tenant.finishAbuseStorageWrite(token);
+      if(reservations.length) await tenant.finishAbuseStorageWrites(reservations);
 
       if (outboxToEnqueue.length > 0) {
         this.triggerAsyncOutboxFlush();
@@ -1543,8 +1541,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (!committed) {
         // R2 writes already completed retain their independent bucket accounting.
         // Failed cancellation stays reserved conservatively for operator recovery.
-        const cancelled = await Promise.allSettled(reservations.map(token => tenant.cancelAbuseStorageWrite(token)));
-        if (cancelled.some(result => result.status === "rejected")) {
+        try { if(reservations.length) await tenant.cancelAbuseStorageWrites(reservations); }
+        catch {
           console.error({ code: "abuse_storage_cancel_failed", message: "Failed to release rejected write reservations" });
         }
       }
