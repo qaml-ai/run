@@ -54,6 +54,7 @@ export class TenantAbuseControls {
       CREATE TABLE IF NOT EXISTS abuse_runs (id TEXT PRIMARY KEY, day TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_storage (key TEXT PRIMARY KEY, bytes INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_storage_writes(token TEXT PRIMARY KEY,key TEXT NOT NULL,bytes INTEGER NOT NULL,failed INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS abuse_storage_versions(key TEXT PRIMARY KEY,revision INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS abuse_vms (id TEXT PRIMARY KEY, lineage TEXT NOT NULL, accounted_at INTEGER NOT NULL, egress_bytes INTEGER NOT NULL DEFAULT 0, egress_at INTEGER NOT NULL DEFAULT 0, high_minutes INTEGER NOT NULL DEFAULT 0, reserved_until INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS abuse_events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, operator TEXT);
       CREATE TABLE IF NOT EXISTS abuse_egress_minutes (minute INTEGER PRIMARY KEY, bytes REAL NOT NULL DEFAULT 0);
@@ -142,7 +143,10 @@ export class TenantAbuseControls {
         total+=Math.max(bytes-old,0);
       }
       if(status.eligible && total>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
-      for(const [key,bytes] of unique) this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",key,bytes);
+      for(const [key,bytes] of unique) {
+        this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",key,bytes);
+        this.advanceStorageRevision(key);
+      }
     });
   }
 
@@ -151,6 +155,7 @@ export class TenantAbuseControls {
     for(const {key,bytes} of objects) {
       if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
       this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",key,bytes);
+      this.advanceStorageRevision(key);
     }
   }
 
@@ -164,7 +169,39 @@ export class TenantAbuseControls {
       if(status.eligible && bytes>old && status.usage.r2Bytes+Math.max(bytes-old,0)>status.quotas.r2Bytes) throw new ApiError(429,"new_tenant_storage_quota",`New-account storage quota reached (${status.quotas.r2Bytes} bytes). Purchase credits or contact support.`);
       const token=crypto.randomUUID();
       this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes) VALUES(?,?,?)",token,key,bytes);
+      this.advanceStorageRevision(key);
       return token;
+    });
+  }
+
+  beginStorageDelete(key:string):string {
+    return this.storage.transactionSync(()=>{
+      const token=crypto.randomUUID();
+      this.storage.sql.exec("INSERT INTO abuse_storage_writes(token,key,bytes) VALUES(?,?,0)",token,key);
+      this.advanceStorageRevision(key);
+      return token;
+    });
+  }
+
+  private advanceStorageRevision(key:string):void {
+    this.storage.sql.exec("INSERT INTO abuse_storage_versions(key,revision) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET revision=revision+1",key);
+  }
+
+  storageReconciliation(key:string):{revision:number;pending:boolean} {
+    const revision=this.storage.sql.exec<{revision:number}>("SELECT revision FROM abuse_storage_versions WHERE key=?",key).toArray()[0]?.revision??0;
+    const pending=this.storage.sql.exec("SELECT 1 FROM abuse_storage_writes WHERE key=? LIMIT 1",key).toArray().length>0;
+    return {revision,pending};
+  }
+
+  reconcileStorage(key:string,revision:number,bytes:number):boolean {
+    if(!Number.isSafeInteger(bytes)||bytes<0) throw new ApiError(400,"invalid_storage_size","Object size must be a non-negative integer");
+    return this.storage.transactionSync(()=>{
+      const current=this.storageReconciliation(key);
+      if(current.pending || current.revision!==revision) return false;
+      if(bytes===0) this.storage.sql.exec("DELETE FROM abuse_storage WHERE key=?",key);
+      else this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes",key,bytes);
+      this.advanceStorageRevision(key);
+      return true;
     });
   }
 
@@ -172,23 +209,35 @@ export class TenantAbuseControls {
     this.storage.transactionSync(()=>{
       const pending=this.storage.sql.exec<{key:string;bytes:number}>("SELECT key,bytes FROM abuse_storage_writes WHERE token=?",token).toArray()[0];
       if(!pending) return;
-      this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=excluded.bytes",pending.key,pending.bytes);
+      // RPC completion order need not match R2 commit order. Keep the high-water
+      // reservation until a revision-checked HEAD observes the settled object.
+      this.storage.sql.exec("INSERT INTO abuse_storage(key,bytes) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",pending.key,pending.bytes);
       this.storage.sql.exec("DELETE FROM abuse_storage_writes WHERE token=? OR (key=? AND failed=1)",token,pending.key);
+      this.advanceStorageRevision(pending.key);
     });
   }
 
   cancelStorageWrite(token:string):void {
-    this.storage.sql.exec("DELETE FROM abuse_storage_writes WHERE token=?",token);
+    this.storage.transactionSync(()=>{
+      const pending=this.storage.sql.exec<{key:string}>("SELECT key FROM abuse_storage_writes WHERE token=?",token).toArray()[0];
+      this.storage.sql.exec("DELETE FROM abuse_storage_writes WHERE token=?",token);
+      if(pending) this.advanceStorageRevision(pending.key);
+    });
   }
 
   failStorageWrite(token:string):void {
-    this.storage.sql.exec("UPDATE abuse_storage_writes SET failed=1 WHERE token=?",token);
+    this.storage.transactionSync(()=>{
+      const pending=this.storage.sql.exec<{key:string}>("SELECT key FROM abuse_storage_writes WHERE token=?",token).toArray()[0];
+      this.storage.sql.exec("UPDATE abuse_storage_writes SET failed=1 WHERE token=?",token);
+      if(pending) this.advanceStorageRevision(pending.key);
+    });
   }
 
   recordStorageSize(key:string,bytes:number):void {
     this.storage.sql.exec("DELETE FROM abuse_storage_writes WHERE key=? AND failed=1",key);
     if(bytes===0) this.storage.sql.exec("DELETE FROM abuse_storage WHERE key=?",key);
     else this.storage.sql.exec("UPDATE abuse_storage SET bytes=? WHERE key=?",bytes,key);
+    this.advanceStorageRevision(key);
   }
 
   admitVm(id: string, lineage: string): number | null {
