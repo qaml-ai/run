@@ -194,6 +194,38 @@ const setting = (attributes: Record<string, string>, name: string, preview: stri
   return value;
 };
 
+const FIXED_LETTER_SPACING_UNITS: Record<string, number> = {
+  "": 1,
+  px: 1,
+  pt: 96 / 72,
+  pc: 16,
+  in: 96,
+  cm: 96 / 2.54,
+  mm: 96 / 25.4,
+};
+
+interface ParsedLetterSpacing {
+  value: number;
+  unit: string;
+  fixed: boolean;
+}
+
+function parseLetterSpacing(raw: string | undefined): ParsedLetterSpacing | undefined {
+  if (!raw) return undefined;
+  const match = raw.trim().match(/^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(px|pt|pc|in|cm|mm|em)?$/i);
+  if (!match) return undefined;
+  const value = Number.parseFloat(match[1]!);
+  if (!Number.isFinite(value) || value === 0) return undefined;
+  const unit = (match[2] ?? "").toLowerCase();
+  return { value, unit, fixed: unit !== "em" };
+}
+
+function letterSpacingGap(parsed: ParsedLetterSpacing | undefined, size: number): number {
+  if (!parsed) return 0;
+  if (parsed.unit === "em") return parsed.value * size;
+  return parsed.value * (FIXED_LETTER_SPACING_UNITS[parsed.unit] ?? 0);
+}
+
 function parseNumericFontSize(raw: string | undefined): number | undefined {
   if (!raw) return undefined;
   const cleaned = raw.replace(/\s*!important\s*$/i, "").trim();
@@ -266,10 +298,9 @@ export function renderTextbox(
     ? `${baseFontAttrs} letter-spacing="${escapeXml(letterSpacing)}"`
     : baseFontAttrs;
 
-  // Non-zero px letter-spacing does not scale linearly with font-size, so measure directly at candidate size.
-  const fixedPxLetterSpacing = letterSpacing !== undefined &&
-    /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:px)?$/i.test(letterSpacing) &&
-    Number.parseFloat(letterSpacing) !== 0;
+  // Non-zero fixed-unit letter-spacing (px, pt, etc.) does not scale linearly with font-size, so measure directly at candidate size.
+  const parsedLetterSpacing = parseLetterSpacing(letterSpacing);
+  const fixedPxLetterSpacing = parsedLetterSpacing?.fixed === true;
 
   const cached = new Map<string, LineBox>();
   const empty: Box = { x: 0, y: 0, width: 0, height: 0 };
@@ -301,18 +332,23 @@ export function renderTextbox(
     return advance;
   };
 
-  // Ink bounds of one line. A line whose characters need more than one font bucket is measured run by run and the
-  // runs are placed at explicit offsets (see splitFontRuns), because resvg 2.6.2 draws .notdef boxes when a single
-  // chunk mixes scripts; a single-bucket line is measured whole, exactly as before.
+  // Ink bounds of one line. A line whose characters need more than one font bucket or bidi level is measured run by
+  // run in visual order and placed at explicit offsets (see splitFontRuns), because resvg 2.6.2 draws .notdef boxes
+  // when a single chunk mixes scripts; a single-bucket LTR line is measured whole, exactly as before.
   const measureLine = (value: string, size: number): LineBox => {
     const runs = splitFontRuns(value);
-    if (runs.length <= 1) return safeMeasure(value, measureFontAttrs, size) ?? empty;
+    if (runs.length <= 1 && (runs.length === 0 || runs[0] === value)) {
+      return safeMeasure(value, measureFontAttrs, size) ?? empty;
+    }
     const inks = runs.map(run => runInkOf(run, size));
     const offsets: number[] = [];
+    // resvg applies letter-spacing only between glyphs within a chunk, so preserve one gap between adjacent chunks
+    // on the same line without adding trailing overhang after the last chunk.
+    const interChunkGap = letterSpacingGap(parsedLetterSpacing, size);
     let pen = 0;
     for (let index = 0; index < runs.length; index++) {
       offsets.push(pen);
-      if (index < runs.length - 1) pen += advanceOf(runs[index]!, size);
+      if (index < runs.length - 1) pen += advanceOf(runs[index]!, size) + interChunkGap;
     }
     const placed = runs.map((text, index) => ({ text, offset: offsets[index]! }));
     const inked = inks.map((ink, index) => ({ ink, offset: offsets[index]! })).filter(({ ink }) => ink.width > 0 || ink.height > 0);

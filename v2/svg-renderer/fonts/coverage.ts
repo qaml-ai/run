@@ -1,6 +1,40 @@
+import bidiModule, { type Bidi } from "bidi-js";
+
 export type BundledExtraScriptId = "decorated" | "arabic" | "hebrew" | "thai";
 export type OnDemandScriptId = "cjk-sc" | "cjk-kr";
 export type ExtraScriptId = BundledExtraScriptId | OnDemandScriptId;
+
+const createBidi = (typeof bidiModule === "function" ? bidiModule : bidiModule.default) as () => Bidi;
+const bidi = createBidi();
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+// Single BMP proxy character for each UAX #9 bidi class so non-BMP codepoints (emoji, math, etc.)
+// are passed as single UTF-16 code units to bidi-js (whose getEmbeddingLevels iterates UTF-16 units).
+const BIDI_BMP_PROXY: Record<string, string> = {
+  L: "A",
+  R: "\u05d0",
+  AL: "\u0627",
+  EN: "0",
+  ES: "+",
+  ET: "$",
+  AN: "\u0660",
+  CS: ",",
+  NSM: "\u0301",
+  BN: "\u200b",
+  B: "\n",
+  S: "\t",
+  WS: " ",
+  ON: "\u2605",
+  LRO: "\u202d",
+  RLO: "\u202e",
+  LRE: "\u202a",
+  RLE: "\u202b",
+  PDF: "\u202c",
+  LRI: "\u2066",
+  RLI: "\u2067",
+  FSI: "\u2068",
+  PDI: "\u2069",
+};
 
 type RangeList = ReadonlyArray<readonly [number, number]>;
 
@@ -205,20 +239,31 @@ export function detectExtraScripts(input: string): {
  * Font "bucket" a codepoint is shaped with. resvg 2.6.2 shapes a whole text chunk with one fallback font at a time
  * and gives up (drawing .notdef boxes) when that font produces a different glyph count than the primary font did —
  * which happens whenever a run that needs a script font (Arabic joining, Indic conjuncts) or the math font (which
- * decomposes `ã` into two glyphs) shares a chunk with other text. Splitting a line into one positioned chunk per
- * bucket keeps every chunk shapeable by a single font. Returns `undefined` for neutral characters (whitespace,
- * combining marks, format controls) that attach to whichever run they follow.
+ * decomposes `ã` into two glyphs) shares a chunk with other text. Emoji also get their own bucket because
+ * `NotoEmoji.ttf` ships 1.27em space/digit/`#`/`*` glyphs that widen any adjacent space or number when they share a
+ * chunk with emoji. Splitting a line into one positioned chunk per (bidi level, bucket) keeps every chunk shapeable
+ * by a single font in UAX #9 visual order.
  */
-export type FontBucket = "base" | "math" | ExtraScriptId;
+export type FontBucket = "base" | "math" | "emoji" | ExtraScriptId;
+
+type RawBucket = FontBucket | "space" | "attach";
 
 const mathAlphanumerics: RangeList = [[0x1d400, 0x1d7ff]];
-const neutralRanges: RangeList = [
-  [0x09, 0x0a], [0x0d, 0x0d], [0x20, 0x20], [0xa0, 0xa0], [0x300, 0x36f], [0x1ab0, 0x1aff], [0x2000, 0x200f],
-  [0x20d0, 0x20ff], [0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfeff, 0xfeff], [0xe0100, 0xe01ef],
+const spaceRanges: RangeList = [
+  [0x09, 0x0a], [0x0d, 0x0d], [0x20, 0x20], [0xa0, 0xa0],
 ];
+const attachRanges: RangeList = [
+  [0x300, 0x36f], [0x1ab0, 0x1aff], [0x2000, 0x200f], [0x20d0, 0x20ff],
+  [0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfeff, 0xfeff], [0xe0100, 0xe01ef],
+];
+const emojiCharacterRe = /[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}]/u;
+const markOrFormatRe = /[\p{M}\p{Cf}]/u;
+const keycapBaseRe = /^[0-9#*]$/;
 
-function fontBucket(point: number): FontBucket | undefined {
-  if (inRanges(point, neutralRanges)) return undefined;
+function rawFontBucket(character: string): RawBucket {
+  const point = character.codePointAt(0)!;
+  if (inRanges(point, spaceRanges)) return "space";
+  if (inRanges(point, attachRanges)) return "attach";
   if (point < 0x591) return "base";
   if (inRanges(point, mathAlphanumerics)) return "math";
   for (const [id, ranges] of bundledExtraRanges) {
@@ -227,33 +272,167 @@ function fontBucket(point: number): FontBucket | undefined {
   for (const id of ON_DEMAND_IDS) {
     if (inRanges(point, onDemandRanges[id])) return id;
   }
-  // Script-specific marks sit inside their script ranges above; any other mark or format control is neutral.
-  return /[\p{M}\p{Cf}]/u.test(String.fromCodePoint(point)) ? undefined : "base";
+  if (point >= 0x2000 && emojiCharacterRe.test(character)) return "emoji";
+  // Script-specific marks sit inside their script ranges above; any other mark or format control attaches.
+  return markOrFormatRe.test(character) ? "attach" : "base";
 }
 
 /**
- * Splits one line of text into runs that each shape with a single font bucket (see {@link fontBucket}). Neutral
- * characters attach to the run before them (or to the first run when the line starts with them), so an RTL word
- * group such as `محمد علي` stays one run and keeps its visual order. A line that needs a single bucket comes back
- * as one run, so Latin-only layouts are unchanged.
+ * Splits one line of text into positioned runs in UAX #9 visual order (LTR paragraph base, matching SVG default
+ * `direction: ltr`) so each chunk shapes with a single font bucket and uniform bidi embedding level.
+ *
+ * - ASCII spaces, digits `0-9`, `#`, and `*` stay out of `"emoji"` chunks (except keycap sequences
+ *   `[0-9#*]\uFE0F?\u20E3`) so `NotoEmoji.ttf`'s 1.27em spaces and digits are never used for ordinary text.
+ * - Adjacent Hebrew/Arabic words separated by space at the same odd level stay in one RTL chunk; spaces at the
+ *   boundary of an odd-level RTL chunk stay `"base"` so resvg does not place them on the wrong side of the word.
+ * - Non-RTL chunks at odd levels (punctuation/spaces/brackets/emoji between RTL words) have their grapheme
+ *   clusters reversed and mirrored (UAX #9 L4) because resvg shapes chunks without RTL characters left-to-right.
+ * - Single-bucket LTR lines come back as one run, so Latin-only layouts are unchanged.
  */
 export function splitFontRuns(text: string): string[] {
-  const runs: string[] = [];
-  let current = "";
-  let currentBucket: FontBucket | undefined;
-  for (const character of text) {
-    const bucket = fontBucket(character.codePointAt(0)!);
-    if (bucket === undefined || currentBucket === undefined || bucket === currentBucket) {
-      current += character;
-      currentBucket ??= bucket;
+  const chars = Array.from(text);
+  if (chars.length === 0) return [];
+
+  const rawBuckets: RawBucket[] = new Array(chars.length);
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    if (keycapBaseRe.test(ch)) {
+      if (chars[i + 1] === "\u20e3") {
+        rawBuckets[i] = "emoji";
+        rawBuckets[i + 1] = "emoji";
+        i += 1;
+        continue;
+      }
+      if (chars[i + 1] === "\ufe0f" && chars[i + 2] === "\u20e3") {
+        rawBuckets[i] = "emoji";
+        rawBuckets[i + 1] = "emoji";
+        rawBuckets[i + 2] = "emoji";
+        i += 2;
+        continue;
+      }
+    }
+    rawBuckets[i] = rawFontBucket(ch);
+  }
+
+  // Compute UAX #9 bidi embedding levels with a 1-to-1 BMP proxy so astral codepoints (emoji, math)
+  // get their true bidi character class instead of surrogate-unit fallback `L`.
+  const proxy = chars.map(ch => ch.length === 1 ? ch : (BIDI_BMP_PROXY[bidi.getBidiCharTypeName(ch)] ?? "\u2605")).join("");
+  const emb = bidi.getEmbeddingLevels(proxy, "ltr");
+  const levels = emb.levels;
+  let maxLevel = 0;
+  for (let i = 0; i < levels.length; i++) {
+    if (levels[i]! > maxLevel) maxLevel = levels[i]!;
+  }
+  const hasRtl = maxLevel > 0;
+
+  // Resolve attaching marks / format controls (VS16, ZWNJ, combining marks) to their base character's bucket.
+  const buckets: Array<FontBucket | "space"> = new Array(chars.length);
+  for (let i = 0; i < chars.length; i++) {
+    const rb = rawBuckets[i]!;
+    if (rb !== "attach") {
+      buckets[i] = rb;
       continue;
     }
-    runs.push(current);
-    current = character;
-    currentBucket = bucket;
+    if (i > 0 && buckets[i - 1] !== "space") {
+      buckets[i] = buckets[i - 1]!;
+    } else {
+      let j = i + 1;
+      while (j < chars.length && (rawBuckets[j] === "attach" || rawBuckets[j] === "space")) j++;
+      buckets[i] = j < chars.length ? (rawBuckets[j] as FontBucket) : "base";
+    }
   }
-  if (current) runs.push(current);
-  return runs;
+
+  // Resolve spaces: never attach to "emoji"; at odd levels only attach to arabic/hebrew when flanked on both
+  // sides by the same RTL script at the same level; at even levels attach to preceding non-emoji bucket (or base).
+  const finalBuckets: FontBucket[] = new Array(chars.length);
+  for (let i = 0; i < chars.length; i++) {
+    const b = buckets[i]!;
+    if (b !== "space") {
+      finalBuckets[i] = b;
+      continue;
+    }
+    const lvl = levels[i]!;
+    if (lvl % 2 === 1) {
+      let p = i - 1;
+      while (p >= 0 && buckets[p] === "space" && levels[p] === lvl) p--;
+      let n = i + 1;
+      while (n < chars.length && buckets[n] === "space" && levels[n] === lvl) n++;
+      const prevB = p >= 0 && levels[p] === lvl ? buckets[p] : undefined;
+      const nextB = n < chars.length && levels[n] === lvl ? buckets[n] : undefined;
+      if (prevB && prevB === nextB && (prevB === "arabic" || prevB === "hebrew")) {
+        finalBuckets[i] = prevB;
+      } else {
+        finalBuckets[i] = "base";
+      }
+    } else {
+      const prevB = i > 0 && levels[i - 1] === lvl ? finalBuckets[i - 1] : undefined;
+      finalBuckets[i] = prevB && prevB !== "emoji" ? prevB : "base";
+    }
+  }
+
+  // Group into maximal logical runs of equal (level, bucket).
+  const runs: Array<{ start: number; end: number; level: number; bucket: FontBucket }> = [];
+  for (let i = 0; i < chars.length;) {
+    const lvl = levels[i]!;
+    const bucket = finalBuckets[i]!;
+    let j = i + 1;
+    while (j < chars.length && levels[j] === lvl && finalBuckets[j] === bucket) j++;
+    runs.push({ start: i, end: j, level: lvl, bucket });
+    i = j;
+  }
+
+  if (!hasRtl) {
+    return runs.map(run => chars.slice(run.start, run.end).join(""));
+  }
+
+  // UAX #9 L2: reverse contiguous sequences of runs with level >= lvl, from maxLevel down to 1.
+  for (let lvl = maxLevel; lvl >= 1; lvl--) {
+    for (let i = 0; i < runs.length;) {
+      if (runs[i]!.level < lvl) {
+        i++;
+        continue;
+      }
+      let j = i;
+      while (j < runs.length && runs[j]!.level >= lvl) j++;
+      for (let a = i, b = j - 1; a < b; a++, b--) {
+        const tmp = runs[a]!;
+        runs[a] = runs[b]!;
+        runs[b] = tmp;
+      }
+      i = j;
+    }
+  }
+
+  const mirrored = bidi.getMirroredCharactersMap(proxy, levels);
+
+  return runs.map(run => {
+    if (run.level % 2 === 0 || run.bucket === "arabic" || run.bucket === "hebrew") {
+      return chars.slice(run.start, run.end).join("");
+    }
+    // Non-RTL chunk at an odd level: reverse grapheme clusters and apply UAX #9 L4 character mirroring so
+    // resvg (which lays out non-RTL chunks LTR) draws the glyphs in exact RTL visual order.
+    const clusters: string[] = [];
+    for (let k = run.start; k < run.end; k++) {
+      const raw = chars[k]!;
+      const ch = mirrored.get(k) ?? raw;
+      if (clusters.length > 0 && rawBuckets[k] === "attach") {
+        clusters[clusters.length - 1] += ch;
+      } else {
+        clusters.push(ch);
+      }
+    }
+    return clusters.reverse().join("");
+  });
+}
+
+function recordOnDemandFallback(point: number, loadedOnDemand: ReadonlySet<OnDemandScriptId> | undefined, fallbackScripts: Set<OnDemandScriptId> | undefined): void {
+  if (!fallbackScripts) return;
+  for (const id of ON_DEMAND_IDS) {
+    if (!loadedOnDemand?.has(id) && inRanges(point, onDemandRanges[id])) {
+      fallbackScripts.add(id);
+      return;
+    }
+  }
 }
 
 export function supportsCodepoint(character: string, loadedOnDemand?: ReadonlySet<OnDemandScriptId>): boolean {
@@ -279,25 +458,70 @@ export function supportsCodepoint(character: string, loadedOnDemand?: ReadonlySe
  * 3. Replaces ZWJ (U+200D) inside emoji sequences with ZWNJ (U+200C) (preserving Indic/Arabic ZWJ shaping)
  *    and inserts ZWNJ between adjacent Regional Indicators (U+1F1E6–U+1F1FF) so ZWJ emoji sequences and
  *    flags draw their component glyphs instead of tofu boxes.
- * 4. Replaces uncovered characters with their NFKC compatibility decomposition (keeping supported
- *    chars and substituting any remaining unsupported printable chars with "?") while preserving
+ * 4. Replaces uncovered grapheme clusters with their NFKC compatibility decomposition (keeping supported
+ *    chars and substituting any remaining unsupported grapheme cluster with a single "?") while preserving
  *    safe whitespace/joiner/variation characters and any bundled or loaded on-demand script fonts.
+ *    If `fallbackScripts` is supplied, records any on-demand script IDs whose characters fell back to "?".
  * 5. Breaks f+f / f+i / f+l ligatures with U+200C (ZWNJ) so Noto Sans/Serif ligature shaping
  *    cannot stall glyph fallback for trailing math/emoji runs.
  */
-export function normalizeMissingGlyphs(text: string, loadedOnDemand?: ReadonlySet<OnDemandScriptId>): string {
+export function normalizeMissingGlyphs(
+  text: string,
+  loadedOnDemand?: ReadonlySet<OnDemandScriptId>,
+  fallbackScripts?: Set<OnDemandScriptId>,
+): string {
   const preprocessed = text
     .normalize("NFC")
     .replace(/[\u{1F3FB}-\u{1F3FF}\u20E3\u{E0020}-\u{E007F}]/gu, "")
     .replace(/(?<=[\p{Extended_Pictographic}\uFE0F])\u200d|\u200d(?=[\p{Extended_Pictographic}\uFE0F])/gu, "\u200c")
     .replace(/([\u{1F1E6}-\u{1F1FF}])(?=[\u{1F1E6}-\u{1F1FF}])/gu, "$1\u200c");
-  const safe = Array.from(preprocessed, character => {
-    if (supportsCodepoint(character, loadedOnDemand)) return character;
-    const normalized = character.normalize("NFKC");
-    if (normalized !== character) {
-      return Array.from(normalized, part => supportsCodepoint(part, loadedOnDemand) ? part : "?").join("");
+
+  let safe = "";
+  for (const { segment } of graphemeSegmenter.segment(preprocessed)) {
+    const codepoints = Array.from(segment);
+    if (codepoints.every(cp => supportsCodepoint(cp, loadedOnDemand))) {
+      safe += segment;
+      continue;
     }
-    return "?";
-  }).join("");
+    const anySupported = codepoints.some(cp => supportsCodepoint(cp, loadedOnDemand));
+    if (!anySupported) {
+      for (const cp of codepoints) {
+        recordOnDemandFallback(cp.codePointAt(0)!, loadedOnDemand, fallbackScripts);
+      }
+      const normalized = segment.normalize("NFKC");
+      if (normalized !== segment) {
+        const parts = Array.from(normalized);
+        if (parts.some(part => supportsCodepoint(part, loadedOnDemand))) {
+          safe += parts.map(part => {
+            if (supportsCodepoint(part, loadedOnDemand)) return part;
+            recordOnDemandFallback(part.codePointAt(0)!, loadedOnDemand, fallbackScripts);
+            return "?";
+          }).join("");
+          continue;
+        }
+      }
+      // One "?" per unsupported grapheme cluster (e.g. Devanagari "अर्जुन" -> "???").
+      safe += "?";
+      continue;
+    }
+    // Mixed cluster (e.g. supported base + unsupported combining mark): keep supported parts, substitute unsupported.
+    for (const cp of codepoints) {
+      if (supportsCodepoint(cp, loadedOnDemand)) {
+        safe += cp;
+        continue;
+      }
+      recordOnDemandFallback(cp.codePointAt(0)!, loadedOnDemand, fallbackScripts);
+      const normalized = cp.normalize("NFKC");
+      if (normalized !== cp) {
+        safe += Array.from(normalized, part => supportsCodepoint(part, loadedOnDemand) ? part : "?").join("");
+      } else {
+        safe += "?";
+      }
+    }
+  }
   return safe.replace(/f(?=[fil])/g, "f\u200c");
+}
+
+export function orderedOnDemandScripts(scripts: ReadonlySet<OnDemandScriptId>): OnDemandScriptId[] {
+  return ON_DEMAND_IDS.filter(id => scripts.has(id));
 }

@@ -171,9 +171,15 @@ export default {
       const png = renderer.render();
       try {
         if (png.width !== input.width || png.height !== input.height) throw new Error("Unexpected SVG output dimensions");
-        return new Response(new Uint8Array(png.asPng()), {
-          headers: { "content-type": "image/png", "x-image-width": String(png.width), "x-image-height": String(png.height) },
-        });
+        const headers: Record<string, string> = {
+          "content-type": "image/png",
+          "x-image-width": String(png.width),
+          "x-image-height": String(png.height),
+        };
+        if (input.fallbackScripts.length > 0) {
+          headers["x-fallback-scripts"] = input.fallbackScripts.join(",");
+        }
+        return new Response(new Uint8Array(png.asPng()), { headers });
       } finally {
         png.free();
       }

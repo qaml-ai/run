@@ -11,10 +11,13 @@ import type { OnDemandScriptId } from "./fonts/coverage.ts";
 export const ON_DEMAND_FONT_TIMEOUTS = {
   /** Deadline for the R2 `get` plus body read. */
   r2Ms: 2_500,
-  /** Deadline per CDN mirror. */
+  /** Deadline per CDN mirror (covering both response headers and body). */
   cdnMs: 3_000,
-  /** Deadline for one whole load across all sources; also the age past which a shared load counts as dead. */
-  loadMs: 8_000,
+  /**
+   * Deadline for one whole load across all sources (R2 + edge cache + 2 CDN mirrors + headroom); also the age past
+   * which a shared load counts as dead. Long enough that the second mirror still gets a full window if R2 and mirror 1 hang.
+   */
+  loadMs: 12_000,
   /** Longest a single render waits for a font before drawing its text as "?". */
   waitMs: 4_000,
   /** How long a failed load is remembered before the next render tries again. */
@@ -128,15 +131,27 @@ export class OnDemandFontLoader {
   private start(id: OnDemandScriptId, request: OnDemandFontRequest): InFlightLoad {
     const startedAt = this.now();
     const load: InFlightLoad = { startedAt, task: Promise.resolve(undefined) };
-    load.task = withDeadline(this.fetchBytes(id, request.bucket), this.timeouts.loadMs, `font ${id} load`)
-      .then(bytes => {
-        if (!bytes) throw new Error("no source returned the font");
+    const fetchTask = this.fetchBytes(id, request.bucket).then(bytes => {
+      if (bytes && bytes.byteLength > 0) {
+        // Populate the isolate cache and clear any failure memo even if `loadMs` expired just before the fetch settled.
         this.cache.set(id, bytes);
         this.failedAt.delete(id);
         return bytes;
+      }
+      return undefined;
+    });
+    // Prevent unhandled rejections if the underlying fetch fails after `withDeadline` already settled `load.task`.
+    fetchTask.catch(() => {});
+
+    load.task = withDeadline(fetchTask, this.timeouts.loadMs, `font ${id} load`)
+      .then(bytes => {
+        if (!bytes) throw new Error("no source returned the font");
+        return bytes;
       })
       .catch((error: unknown) => {
-        this.failedAt.set(id, this.now());
+        if (!this.cache.has(id)) {
+          this.failedAt.set(id, this.now());
+        }
         this.log("svg_font_load_failed", {
           font: id,
           durationMs: this.now() - startedAt,
@@ -190,13 +205,20 @@ export class OnDemandFontLoader {
 
     // 3. Pinned immutable CDN mirrors, filling the edge cache on success.
     for (const url of spec.urls) {
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(new Error(`${url} timed out after ${this.timeouts.cdnMs} ms`)),
+        this.timeouts.cdnMs,
+      );
       try {
-        const response = await this.deps.fetch(url, { signal: AbortSignal.timeout(this.timeouts.cdnMs) });
+        const startedMirror = this.now();
+        const response = await this.deps.fetch(url, { signal: controller.signal });
         if (!response.ok) {
           sourceErrors.push(`${url}: HTTP ${response.status}`);
           continue;
         }
-        const bytes = new Uint8Array(await withDeadline(response.arrayBuffer(), this.timeouts.cdnMs, `${url} body`));
+        const remaining = Math.max(1, this.timeouts.cdnMs - Math.max(0, this.now() - startedMirror));
+        const bytes = new Uint8Array(await withDeadline(response.arrayBuffer(), remaining, `${url} body`));
         if (bytes.byteLength === 0) {
           sourceErrors.push(`${url}: empty body`);
           continue;
@@ -210,6 +232,8 @@ export class OnDemandFontLoader {
         return bytes;
       } catch (error) {
         sourceErrors.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        clearTimeout(timer);
       }
     }
 

@@ -49,7 +49,10 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.equal(normalizeMissingGlyphs("李小龙", new Set(["cjk-sc"])), "李小龙");
   assert.equal(normalizeMissingGlyphs("김철수", new Set(["cjk-kr"])), "김철수");
   assert.equal(normalizeMissingGlyphs("محمد علي"), "محمد علي");
-  assert.equal(normalizeMissingGlyphs("अर्जुन शर्मा"), "?????? ?????", "Devanagari is substituted until resvg-wasm ships a newer rustybuzz");
+  assert.equal(normalizeMissingGlyphs("अर्जुन शर्मा"), "??? ??", "Devanagari is substituted with one ? per grapheme cluster until resvg-wasm ships a newer rustybuzz");
+  assert.equal(normalizeMissingGlyphs("अर्जुन"), "???");
+  assert.equal(normalizeMissingGlyphs("किरण"), "???");
+  assert.equal(normalizeMissingGlyphs("दिव्या"), "??");
   assert.equal(normalizeMissingGlyphs("שלום · สวัสดี"), "שלום · สวัสดี");
   assert.equal(normalizeMissingGlyphs("꧁Luna꧂ · Shadowツ"), "꧁Luna꧂ · Shadowツ");
   assert.equal(normalizeMissingGlyphs("꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄"), "꧁ ꧂ ツ 彡 乂 ღ ꒰ ꒱ 𓆩 𓆪 ｡ ㅤ ༄");
@@ -86,19 +89,50 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.equal(normalizeMissingGlyphs("1️⃣"), "1\uFE0F");
   assert.equal(normalizeMissingGlyphs("🏴󠁧󠁢󠁥󠁮󠁧󠁿"), "🏴");
 
-  // Font runs: one chunk per font bucket, neutral characters (spaces, marks, joiners) attach to the run before them,
-  // single-bucket lines stay whole so Latin layouts are untouched.
+  // Font runs: UAX #9 visual order (LTR base) split by bidi level & font bucket; spaces/digits/#/asterisk stay out of
+  // emoji chunks (except keycap emoji sequences); single-bucket LTR lines stay whole so Latin layouts are untouched.
   assert.deepEqual(splitFontRuns("Welcome, محمد علي!"), ["Welcome, ", "محمد علي", "!"]);
-  assert.deepEqual(splitFontRuns(normalizeMissingGlyphs("अर्जुन शर्मा 🎉")), ["?????? ????? 🎉"], "Devanagari is already ? by the time runs are split");
-  assert.deepEqual(splitFontRuns("فاطمة ★"), ["فاطمة ", "★"]);
+  assert.deepEqual(splitFontRuns(normalizeMissingGlyphs("अर्जुन शर्मा 🎉")), ["??? ?? ", "🎉"], "Devanagari is one ? per grapheme cluster and emoji is its own chunk");
+  assert.deepEqual(splitFontRuns("فاطمة ★"), ["فاطمة", " ", "★"]);
   assert.deepEqual(splitFontRuns("Conceição 𝑱𝒐𝒌𝒆𝒓"), ["Conceição ", "𝑱𝒐𝒌𝒆𝒓"]);
-  assert.deepEqual(splitFontRuns("Ana 🇧\u200c🇷 محمد"), ["Ana 🇧\u200c🇷 ", "محمد"]);
+  assert.deepEqual(splitFontRuns("Ana 🇧\u200c🇷 محمد"), ["Ana ", "🇧\u200c🇷", " ", "محمد"]);
   assert.deepEqual(splitFontRuns("꧁Luna꧂ · Shadowツ"), ["꧁", "Luna", "꧂ ", "· Shadow", "ツ"]);
   assert.deepEqual(splitFontRuns("李小龙 · 김철수"), ["李小龙 ", "· ", "김철수"]);
-  assert.deepEqual(splitFontRuns(" محمد"), [" محمد"]);
-  assert.deepEqual(splitFontRuns("Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ 𝑨"), ["Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ ", "𝑨"]);
-  assert.deepEqual(splitFontRuns("Staf\u200cf 🎉 ✓ Ⓡⓘⓣⓐ"), ["Staf\u200cf 🎉 ✓ Ⓡⓘⓣⓐ"]);
+  assert.deepEqual(splitFontRuns(" محمد"), [" ", "محمد"]);
+  assert.deepEqual(splitFontRuns("Maria da Conceição Gonçalves · Staf\u200cf 🎉 ★ 𝑨"), ["Maria da Conceição Gonçalves · Staf\u200cf ", "🎉", " ", "★", " ", "𝑨"]);
+  assert.deepEqual(splitFontRuns("Staf\u200cf 🎉 ✓ Ⓡⓘⓣⓐ"), ["Staf\u200cf ", "🎉", " ✓ Ⓡⓘⓣⓐ"]);
+  assert.deepEqual(splitFontRuns("Maria da Conceição"), ["Maria da Conceição"]);
   assert.deepEqual(splitFontRuns(""), []);
+
+  // Round-5 UAX #9 RTL bidi cases: two Hebrew/Arabic runs across punctuation/symbols/emoji reverse visually,
+  // numbers in RTL stay LTR inside the reversed stretch (on the left), and paired brackets mirror at odd levels.
+  assert.deepEqual(splitFontRuns("שלום. מה נשמע"), ["מה נשמע", " .", "שלום"]);
+  assert.deepEqual(splitFontRuns("שלום, מה שלומך?"), ["מה שלומך", " ,", "שלום", "?"]);
+  assert.deepEqual(splitFontRuns("محمد ★ علي"), ["علي", " ", "★", " ", "محمد"]);
+  assert.deepEqual(splitFontRuns("Welcome, محمد2009!"), ["Welcome, ", "2009", "محمد", "!"]);
+  assert.deepEqual(splitFontRuns("שלום 42"), ["42", " ", "שלום"]);
+  assert.deepEqual(splitFontRuns("שרה כהן-לוי"), ["לוי", "-", "שרה כהן"]);
+  assert.deepEqual(splitFontRuns("مرحبا. كيف حالك"), ["كيف حالك", " .", "مرحبا"]);
+  assert.deepEqual(splitFontRuns("سارة 2"), ["2", " ", "سارة"]);
+  assert.deepEqual(splitFontRuns("محمد 🔥 علي"), ["علي", " ", "🔥", " ", "محمد"]);
+  assert.deepEqual(splitFontRuns("שלום (עולם)"), ["(", "עולם", ") ", "שלום"]);
+  assert.deepEqual(splitFontRuns("שלום 42 עולם"), ["עולם", " ", "42", " ", "שלום"]);
+
+  // Emoji chunk isolation: spaces, digits 0-9, #, and * stay in the base font (never 1.27em NotoEmoji),
+  // while keycap emoji sequences [0-9#*]\uFE0F?\u20E3 stay intact in the emoji bucket.
+  assert.deepEqual(splitFontRuns("🌸 さくら"), ["🌸", " ", "さくら"]);
+  assert.deepEqual(splitFontRuns("🎉 محمد"), ["🎉", " ", "محمد"]);
+  assert.deepEqual(splitFontRuns("🇧\u200c🇷 ꧁Luna꧂"), ["🇧\u200c🇷", " ", "꧁", "Luna", "꧂"]);
+  assert.deepEqual(splitFontRuns("שלום 99 🔥"), ["99", " ", "שלום", " ", "🔥"]);
+  assert.deepEqual(splitFontRuns("99 🔥"), ["99 ", "🔥"]);
+  assert.deepEqual(splitFontRuns("#1 *2 🔥"), ["#1 *2 ", "🔥"]);
+  assert.deepEqual(splitFontRuns("1️⃣ #️⃣ *️⃣"), ["1️⃣", " ", "#️⃣", " ", "*️⃣"]);
+
+  // fallbackScripts reports only transient on-demand CJK scripts whose characters drew as "?".
+  assert.deepEqual(prepareSvg('<svg width="100" height="40"><text x="0" y="20">東京</text></svg>', undefined).fallbackScripts, ["cjk-sc"]);
+  assert.deepEqual(prepareSvg('<svg width="100" height="40"><text x="0" y="20">東京 김철수</text></svg>', undefined).fallbackScripts, ["cjk-sc", "cjk-kr"]);
+  assert.deepEqual(prepareSvg('<svg width="100" height="40"><text x="0" y="20">東京</text></svg>', undefined, undefined, new Set(["cjk-sc"])).fallbackScripts, []);
+  assert.deepEqual(prepareSvg('<svg width="100" height="40"><text x="0" y="20">अर्जुन शर्मा</text></svg>', undefined).fallbackScripts, []);
 });
 
 test("textbox inherits styles, locks layout style, passes through visual attributes, centers consistently, and formats helpful errors", () => {
@@ -188,6 +222,55 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   assert.ok(Math.abs(mixedSpans[1]!.x - mixedSpans[0]!.x - ("Welcome, ".length * 50 + 10) * 0.2) < 1e-6, `second run starts after the first run's advance: ${JSON.stringify(mixedSpans)}`);
   assert.ok(Math.abs(mixedSpans[2]!.x - mixedSpans[1]!.x - ("محمد علي".length * 50 + 10) * 0.2) < 1e-6, `third run starts after the second run's advance: ${JSON.stringify(mixedSpans)}`);
   assert.match(mixedRuns.svg, /^<svg[^>]*><text [^>]*>(<tspan [^>]*>[^<]*<\/tspan>){3}<\/text><\/svg>$/, "a single-line textbox is still one <text> element");
+
+  // RTL bidi chunk ordering in <textbox>: `سارة 2`, `שלום. מה נשמע`, and `Welcome, محمد2009!` place chunks in
+  // UAX #9 visual order (increasing x from left to right).
+  const rtlNum = prepareSvg(
+    '<svg width="400" height="80"><textbox x="10" y="10" width="380" height="60" font-size="20">سارة 2</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const rtlNumSpans = [...rtlNum.svg.matchAll(/<tspan x="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)].map(m => ({ x: Number(m[1]), text: m[2] }));
+  assert.deepEqual(rtlNumSpans.map(s => s.text), ["2", " ", "سارة"]);
+  assert.ok(rtlNumSpans[0]!.x < rtlNumSpans[1]!.x && rtlNumSpans[1]!.x < rtlNumSpans[2]!.x, `2 must be to the left of سارة: ${JSON.stringify(rtlNumSpans)}`);
+
+  const rtlDot = prepareSvg(
+    '<svg width="500" height="80"><textbox x="10" y="10" width="480" height="60" font-size="20">שלום. מה נשמע</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const rtlDotSpans = [...rtlDot.svg.matchAll(/<tspan x="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)].map(m => ({ x: Number(m[1]), text: m[2] }));
+  assert.deepEqual(rtlDotSpans.map(s => s.text), ["מה נשמע", " .", "שלום"]);
+  assert.ok(rtlDotSpans[0]!.x < rtlDotSpans[1]!.x && rtlDotSpans[1]!.x < rtlDotSpans[2]!.x);
+
+  // letter-spacing preserves one gap between adjacent chunks (for both px and em) without adding trailing overhang.
+  const lsPx = prepareSvg(
+    '<svg width="700" height="80"><textbox x="10" y="10" width="680" height="60" font-size="20" letter-spacing="6px">Welcome, محمد علي!</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const lsPxSpans = [...lsPx.svg.matchAll(/<tspan x="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)].map(m => ({ x: Number(m[1]), text: m[2] }));
+  assert.deepEqual(lsPxSpans.map(s => s.text), ["Welcome, ", "محمد علي", "!"]);
+  assert.ok(Math.abs((lsPxSpans[1]!.x - lsPxSpans[0]!.x) - ("Welcome, ".length * 50 * 0.2 + 6)) < 1e-6, `px letter-spacing preserved at chunk 0->1: ${JSON.stringify(lsPxSpans)}`);
+  assert.ok(Math.abs((lsPxSpans[2]!.x - lsPxSpans[1]!.x) - ("محمد علي".length * 50 * 0.2 + 6)) < 1e-6, `px letter-spacing preserved at chunk 1->2: ${JSON.stringify(lsPxSpans)}`);
+
+  const lsEm = prepareSvg(
+    '<svg width="700" height="80"><textbox x="10" y="10" width="680" height="60" font-size="20" letter-spacing="0.25em">99 🔥</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const lsEmSpans = [...lsEm.svg.matchAll(/<tspan x="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)].map(m => ({ x: Number(m[1]), text: m[2] }));
+  assert.deepEqual(lsEmSpans.map(s => s.text), ["99 ", "🔥"]);
+  assert.ok(Math.abs((lsEmSpans[1]!.x - lsEmSpans[0]!.x) - ("99 ".length * 50 * 0.2 + 5)) < 1e-6, `0.25em at 20px = 5px gap between chunks: ${JSON.stringify(lsEmSpans)}`);
+  // Right-aligned check verifies no trailing letter-spacing overhang after the last chunk.
+  const lsEnd = prepareSvg(
+    '<svg width="700" height="80"><textbox x="10" y="10" width="680" height="60" font-size="20" align="end" letter-spacing="10px">99 🔥</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const lsEndSpans = [...lsEnd.svg.matchAll(/<tspan x="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)].map(m => ({ x: Number(m[1]), text: m[2] }));
+  const expectedRightEdge = lsEndSpans[1]!.x + "🔥".length * 50 * 0.2;
+  assert.ok(Math.abs(expectedRightEdge - 690) < 1e-6, `last chunk ends flush at x+width without trailing overhang: rightEdge=${expectedRightEdge}`);
 
   // A single-bucket line is one tspan, exactly as before.
   const singleRun = prepareSvg(
@@ -539,10 +622,11 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       );
     }
 
-    // Devanagari draws as "?" (rustybuzz 0.7.0 misplaces its vowel signs), never as overlapping letters or boxes.
-    for (const [name, fallback] of [["किरण", "????"], ["अर्जुन शर्मा", "?????? ?????"], ["दिव्या", "??????"]] as const) {
+    // Devanagari draws as one "?" per grapheme cluster (rustybuzz 0.7.0 misplaces its vowel signs), never as overlapping letters or boxes.
+    for (const [name, fallback] of [["अर्जुन", "???"], ["किरण", "???"], ["अर्जुन शर्मा", "??? ??"], ["दिव्या", "??"]] as const) {
       const [realImg, qImg] = await Promise.all([renderLine(name), renderLine(fallback)]);
       assert.equal(Buffer.compare(realImg.buffer, qImg.buffer), 0, `Devanagari "${name}" should render as "${fallback}"`);
+      assert.equal(realImg.response.headers.get("x-fallback-scripts"), null, "Devanagari is not a transient on-demand fallback script");
     }
 
     // Distinct same-length strings in each script must produce distinct PNGs (proving real glyphs, not identical tofu boxes).
@@ -678,6 +762,123 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       [20, 180, 600, 140],
       [20, 340, 600, 140],
     ]);
+  });
+
+  await t.test("RTL bidi word order, emoji space/digit widths, and letter-spacing across chunks render accurately in <textbox>", async () => {
+    const inkStats = async (pngBuf: Buffer) => {
+      const { data, info } = await sharp(pngBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      let minX = info.width, maxX = -1, leftInk = 0, rightInk = 0;
+      for (let y = 0; y < info.height; y++) {
+        for (let x = 0; x < info.width; x++) {
+          if (data[(y * info.width + x) * 4 + 3]! > 20) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+          }
+        }
+      }
+      const mid = (minX + maxX) / 2;
+      for (let y = 0; y < info.height; y++) {
+        for (let x = 0; x < info.width; x++) {
+          if (data[(y * info.width + x) * 4 + 3]! > 20) {
+            if (x < mid) leftInk++;
+            else rightInk++;
+          }
+        }
+      }
+      return { minX, maxX, width: maxX >= minX ? maxX - minX + 1 : 0, leftInk, rightInk };
+    };
+
+    // All round-5 RTL/bidi examples plus preserved mixed/LTR/RTL strings render with zero tofu boxes inside their box.
+    const bidiSamples = [
+      "שלום. מה נשמע",
+      "שלום, מה שלומך?",
+      "محمد ★ علي",
+      "Welcome, محمد2009!",
+      "שלום 42",
+      "שרה כהן-לוי",
+      "مرحبا. كيف حالك",
+      "سارة 2",
+      "محمد 🔥 علي",
+      "Welcome, محمد علي!",
+      "Ana 🇧🇷 محمد",
+      "فاطمة ★",
+      "שלום (עולם)",
+      "שלום 42 עולם",
+    ];
+    for (const sample of bidiSamples) {
+      const { buffer } = await renderPng(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="80"><textbox x="20" y="14" width="600" height="52" font-size="32">${sample}</textbox></svg>`,
+      );
+      assert.equal(await countTofuBoxes(buffer), 0, `bidi sample "${sample}" drew a tofu box`);
+      await assertAllInkInsideBoxes(buffer, [[20, 14, 600, 52]]);
+    }
+
+    // Pixel-level RTL ordering check: in "ששש. י", the wide first word "ששש" must appear on the RIGHT and narrow "י"
+    // on the LEFT (more ink on right half); in "י. ששש" the reverse holds (more ink on left half).
+    const [{ buffer: hebrewDotA }, { buffer: hebrewDotB }] = await Promise.all([
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">ששש. י</textbox></svg>'),
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">י. ששש</textbox></svg>'),
+    ]);
+    const [hebrewDotAStats, hebrewDotBStats] = await Promise.all([inkStats(hebrewDotA), inkStats(hebrewDotB)]);
+    assert.ok(
+      hebrewDotAStats.rightInk > hebrewDotAStats.leftInk * 1.4,
+      `expected "ששש. י" to place wide "ששש" on the right and narrow "י" on the left: ${JSON.stringify(hebrewDotAStats)}`,
+    );
+    assert.ok(
+      hebrewDotBStats.leftInk > hebrewDotBStats.rightInk * 1.4,
+      `expected "י. ששש" to place wide "ששש" on the left and narrow "י" on the right: ${JSON.stringify(hebrewDotBStats)}`,
+    );
+
+    // Pixel-level RTL number check: in "سارة 2", "2" belongs on the LEFT of "سارة" (matching "2 سارة"),
+    // and in "شسشس 1", the wider Arabic word sits on the right half.
+    const [{ buffer: sara2 }, { buffer: twoSara }, { buffer: arabicNum }] = await Promise.all([
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">سارة 2</textbox></svg>'),
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">2 سارة</textbox></svg>'),
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">شسشس 1</textbox></svg>'),
+    ]);
+    assert.equal(Buffer.compare(sara2, twoSara), 0, 'expected "سارة 2" to render identically to "2 سارة" (2 on the left)');
+    const arabicNumStats = await inkStats(arabicNum);
+    assert.ok(
+      arabicNumStats.rightInk > arabicNumStats.leftInk * 1.2,
+      `expected "شسشس 1" to place narrow "1" on the left and wide "شسشس" on the right: ${JSON.stringify(arabicNumStats)}`,
+    );
+
+    // Emoji spacing regression: spaces and digits next to emoji must use Noto Sans (~0.26em space, ~0.57em digit),
+    // NOT NotoEmoji.ttf's 1.27em glyphs.
+    const { buffer: numFire } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><textbox x="10" y="10" width="380" height="60" font-size="40">99 🔥</textbox></svg>',
+    );
+    const numFireStats = await inkStats(numFire);
+    // Previously 99 🔥 was 4 × 50.8px ≈ 198px ink width in NotoEmoji; with Noto Sans digits+space it is ~103px.
+    assert.ok(numFireStats.width < 130, `expected "99 🔥" to avoid 1.27em NotoEmoji digits/space, got width=${numFireStats.width}`);
+
+    const { buffer: flowerSakura } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="80"><textbox x="10" y="10" width="380" height="60" font-size="40">🌸 さくら</textbox></svg>',
+    );
+    const flowerSakuraStats = await inkStats(flowerSakura);
+    // Previously 🌸 さくら was ~220px ink width (with 50.8px NotoEmoji space); with Noto Sans space it is ~175px.
+    assert.ok(flowerSakuraStats.width < 195, `expected "🌸 さくら" to avoid 1.27em NotoEmoji space, got width=${flowerSakuraStats.width}`);
+
+    for (const emojiSample of ["🎉 محمد", "🇧🇷 ꧁Luna꧂", "שלום 99 🔥", "1️⃣ #️⃣ *️⃣"]) {
+      const { buffer } = await renderPng(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="460" height="80"><textbox x="10" y="10" width="440" height="60" font-size="32">${emojiSample}</textbox></svg>`,
+      );
+      assert.equal(await countTofuBoxes(buffer), 0, `"${emojiSample}" drew a tofu box`);
+      await assertAllInkInsideBoxes(buffer, [[10, 10, 440, 60]]);
+    }
+
+    // letter-spacing across chunk boundaries preserves the gap between chunks without overflowing the box.
+    const [{ buffer: lsOff }, { buffer: lsOn }] = await Promise.all([
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="460" height="80"><textbox x="10" y="10" width="440" height="60" font-size="32">99 🔥</textbox></svg>'),
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="460" height="80"><textbox x="10" y="10" width="440" height="60" font-size="32" letter-spacing="10px">99 🔥</textbox></svg>'),
+    ]);
+    const [offStats, onStats] = await Promise.all([inkStats(lsOff), inkStats(lsOn)]);
+    // 3 inter-glyph gaps ("9"->"9", "9"->" ", " "->"🔥") × 10px = 30px wider (previously only 20px, dropping the chunk boundary gap).
+    assert.ok(
+      onStats.width - offStats.width >= 26,
+      `expected letter-spacing="10px" on "99 🔥" to widen by ~30px across the chunk boundary, got ${onStats.width - offStats.width}px`,
+    );
+    await assertAllInkInsideBoxes(lsOn, [[10, 10, 440, 60]]);
   });
 
   await t.test("too-small textbox returns 400 with position, dimensions, and text preview", async () => {

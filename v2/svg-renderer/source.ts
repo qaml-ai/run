@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { SaxesParser } from "saxes";
 import { imageHeader, imageIntact } from "../worker/src/lib/image-header.ts";
 import { SVG_RENDER_LIMITS as LIMITS } from "./limits.ts";
-import { normalizeMissingGlyphs, type OnDemandScriptId } from "./fonts/coverage.ts";
+import { normalizeMissingGlyphs, orderedOnDemandScripts, type OnDemandScriptId } from "./fonts/coverage.ts";
 import {
   escapeXml as escape,
   extractInheritedFromDeclarations,
@@ -229,6 +229,7 @@ export function prepareSvg(
   }
 
   let width = 0, height = 0, decodedPixels = 0, elements = 0, textboxCount = 0;
+  const fallbackScripts = new Set<OnDemandScriptId>();
   const parts: string[] = [];
   const stack: string[] = [];
   const elementStack: ElementNode[] = [];
@@ -311,7 +312,7 @@ export function prepareSvg(
     styleStack.pop();
     if (textbox) {
       if (!measure) throw new Error("Textbox layout requires the SVG renderer");
-      parts.push(renderTextbox(textbox.attributes, normalizeMissingGlyphs(textbox.text, loadedOnDemand), measure, textbox.inherited, textbox.index));
+      parts.push(renderTextbox(textbox.attributes, normalizeMissingGlyphs(textbox.text, loadedOnDemand, fallbackScripts), measure, textbox.inherited, textbox.index));
       textbox = undefined;
       return;
     }
@@ -321,10 +322,10 @@ export function prepareSvg(
     if (textbox) textbox.text += value;
     else if (stack.at(-1) === "style") {
       parts.push(escape(fontCss(value)));
-    } else parts.push(escape(stack.some(element => element === "text") ? normalizeMissingGlyphs(value, loadedOnDemand) : value));
+    } else parts.push(escape(stack.some(element => element === "text") ? normalizeMissingGlyphs(value, loadedOnDemand, fallbackScripts) : value));
   };
   parser.on("text", text);
   parser.on("cdata", text);
   parser.write(svg).close();
-  return { svg: parts.join(""), width, height };
+  return { svg: parts.join(""), width, height, fallbackScripts: orderedOnDemandScripts(fallbackScripts) };
 }

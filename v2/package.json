@@ -23,6 +23,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@resvg/resvg-wasm": "2.6.2",
     "agents": "^0.34.0",
+    "bidi-js": "1.1.0",
     "hono": "^4.13.16",
     "jose": "^6.2.15",
     "saxes": "6.0.0",

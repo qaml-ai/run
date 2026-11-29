@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { OnDemandFontLoader, type OnDemandFontSpec } from "../svg-renderer/on-demand-fonts.ts";
+import { ON_DEMAND_FONT_TIMEOUTS, OnDemandFontLoader, type OnDemandFontSpec } from "../svg-renderer/on-demand-fonts.ts";
 
 const specs: Record<"cjk-sc" | "cjk-kr", OnDemandFontSpec> = {
   "cjk-sc": { r2Key: "svg-fonts/sc.otf", urls: ["https://cdn.test/sc.otf", "https://mirror.test/sc.otf"] },
@@ -110,4 +110,53 @@ test("the load deadline bounds a source that streams forever, and the failure is
   assert.equal(loader.failureRemembered("cjk-kr"), true);
   assert.equal(events[0]!.event, "svg_font_load_failed");
   assert.match(String(events[0]!.error), /timed out/);
+});
+
+test("a late font load that resolves after loadMs still populates the cache and clears the failure memo", async () => {
+  let release!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { release = resolve; });
+  const loader = new OnDemandFontLoader(specs, {
+    fetch: () => pending,
+    log: () => {},
+    timeouts: { r2Ms: 20, cdnMs: 500, loadMs: 50, waitMs: 30, failureMemoMs: 60_000 },
+  });
+
+  // First acquire times out at waitMs (30ms), then loadMs (50ms) expires and marks failureRemembered.
+  assert.equal(await loader.acquire("cjk-kr"), undefined);
+  await sleep(40);
+  assert.equal(loader.failureRemembered("cjk-kr"), true);
+  assert.equal(loader.cached("cjk-kr"), undefined);
+
+  // Underlying fetch settles shortly after loadMs: bytes must be kept and failure memo cleared (not poisoned for 60s).
+  release(fontResponse(28));
+  await sleep(20);
+  assert.equal(loader.cached("cjk-kr")?.byteLength, 28);
+  assert.equal(loader.failureRemembered("cjk-kr"), false);
+  assert.equal((await loader.acquire("cjk-kr"))?.byteLength, 28);
+});
+
+test("default loadMs covers R2 plus both CDN mirrors so mirror 2 still gets a full window when R2 and mirror 1 hang", async () => {
+  assert.ok(
+    ON_DEMAND_FONT_TIMEOUTS.loadMs >= ON_DEMAND_FONT_TIMEOUTS.r2Ms + 2 * ON_DEMAND_FONT_TIMEOUTS.cdnMs,
+    `loadMs (${ON_DEMAND_FONT_TIMEOUTS.loadMs}) must cover r2Ms + 2*cdnMs`,
+  );
+  const urls: string[] = [];
+  const loader = new OnDemandFontLoader(specs, {
+    fetch: (url, { signal }) => {
+      urls.push(url);
+      if (url === "https://cdn.test/sc.otf") {
+        // Mirror 1 hangs until its per-mirror AbortSignal fires.
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      return Promise.resolve(fontResponse(40));
+    },
+    log: () => {},
+    // Scaled-down proportions matching default timeouts: r2=30, cdn=40, load=150 (>= 30 + 2*40), wait=200.
+    timeouts: { r2Ms: 30, cdnMs: 40, loadMs: 150, waitMs: 200, failureMemoMs: 1_000 },
+  });
+  const result = await loader.acquire("cjk-sc", { bucket: { get: never } });
+  assert.equal(result?.byteLength, 40);
+  assert.deepEqual(urls, ["https://cdn.test/sc.otf", "https://mirror.test/sc.otf"]);
 });
