@@ -56,6 +56,26 @@ test("Turnstile outages fail open with redacted warnings but invalid tokens fail
   await assert.rejects(verifyTurnstile(env, { ...request, token: "" }), /Complete the security check/);
 });
 
+test("Siteverify secret and server errors fail open loudly without leaking request data", async t => {
+  const logged: unknown[] = [];
+  t.mock.method(console, "error", (value: unknown) => { logged.push(value); });
+  let errors: unknown = [];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ success: false, "error-codes": errors }));
+  const env = { TURNSTILE_SITE_KEY: "public-key", TURNSTILE_SECRET: "private-secret" };
+  const request = { token: "private-token", ip: "203.0.113.1", hostname: "run.camelai.com", action: "signin" as const };
+  for (const code of ["missing-input-secret", "invalid-input-secret", "bad-request", "internal-error"]) {
+    errors = [code, "private-response-data"];
+    await verifyTurnstile(env, request);
+  }
+  assert.equal(logged.length, 4);
+  assert.ok(logged.every(entry => (entry as {code:string}).code === "turnstile_configuration_error"));
+  assert.doesNotMatch(JSON.stringify(logged), /private-|203\.0\.113|run\.camelai/);
+  for (const code of ["missing-input-response", "invalid-input-response", "timeout-or-duplicate", "unknown-error"]) {
+    errors = [code];
+    await assert.rejects(verifyTurnstile(env, request), /security check failed/);
+  }
+});
+
 test("rate limits group IPv6 /64 and only charge accounts for failed passwords", async () => {
   assert.equal(authRateLimitIp("2001:db8:1234:5678::1"), "2001:db8:1234:5678::/64");
   assert.equal(authRateLimitIp("2001:0db8:1234:5678:1111:2222:3333:4444"), "2001:db8:1234:5678::/64");

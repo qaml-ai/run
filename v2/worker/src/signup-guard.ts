@@ -44,7 +44,7 @@ export async function verifyTurnstile(
   if (typeof input.token !== "string" || !input.token || input.token.length > 2048 || !input.hostname) {
     throw new ApiError(403, "turnstile_required", "Complete the security check and try again.");
   }
-  let result: { success?: boolean; hostname?: string; action?: string };
+  let result: { success?: boolean; hostname?: string; action?: string; "error-codes"?: unknown };
   try {
     const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
       method: "POST",
@@ -56,6 +56,16 @@ export async function verifyTurnstile(
     if (!result || typeof result.success !== "boolean") throw new Error("Invalid Siteverify response");
   } catch {
     console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
+    return;
+  }
+  // Siteverify reports a bad secret as HTTP 200 with success:false. These
+  // backend configuration failures cannot be repaired by another user challenge.
+  const serviceErrors = new Set(["missing-input-secret", "invalid-input-secret", "bad-request", "internal-error"]);
+  const errors = Array.isArray(result["error-codes"])
+    ? result["error-codes"].filter((code): code is string => typeof code === "string" && serviceErrors.has(code))
+    : [];
+  if (result.success === false && errors.length) {
+    console.error({ message: "Turnstile server configuration or service failure; request allowed", code: "turnstile_configuration_error", errors });
     return;
   }
   if (result.success !== true || result.hostname !== input.hostname || result.action !== input.action) {
