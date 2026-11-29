@@ -17,7 +17,7 @@ interface ReadState {
   };
 }
 
-test("TenantDO ops aggregates: running totals via trigger, one-time backfill, and bounded usage-ledger pruning", async (t) => {
+test("TenantDO ops aggregates: running totals via trigger, one-time backfill, daily-row pruning (usage-row prune off by default)", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-tenant-ops-agg-"));
   const config = join(dir, "wrangler.json");
   writeFileSync(
@@ -91,19 +91,19 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, an
   );
   assert.equal(ops.topAgentUsage?.find((u) => u.agentId === "agt_c")?.endUsers, 2);
 
-  // The ops load pruned the 120-day usage rows, kept the 100-day topup, and changed no balance.
+  // Usage-row pruning is off by default (GET /v2/billing lists the newest 50 rows by age-agnostic
+  // order), so every ledger row is still there; the ops load changed no balance.
   const afterOps = await send<ReadState>("read");
   assert.equal(afterOps.aggregates.pendingBackfill, false);
   assert.deepEqual(
     afterOps.ledger.map((r) => r.ref_id).sort(),
-    ["initial_grant", "live:1", "live:2", "old:topup", "recent:1", "recent:2"].sort(),
+    ["initial_grant", "live:1", "live:2", "old:1", "old:2", "old:3", "old:topup", "recent:1", "recent:2"].sort(),
   );
-  assert.ok(afterOps.ledger.every((r) => r.kind !== "usage" || r.created_at > Date.now() - 90 * 86_400_000));
-  assert.equal(afterOps.balance, balanceBefore, "pruning never touches the balance");
+  assert.equal(afterOps.balance, balanceBefore, "an ops load never touches the balance");
   assert.deepEqual(
     afterOps.aggregates.totals.filter((r) => r.kind === "usage").map((r) => [r.total_usd, r.row_count]),
     [[-8, 7]],
-    "totals keep the pruned rows",
+    "totals come from the aggregates, not a rescan",
   );
 
   // A second load reads the same figures from the aggregates alone.
@@ -114,7 +114,7 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, an
     (ops2.topAgentUsage ?? []).map((u) => [u.agentId, u.responses]).sort(),
     [["agt_a", 3], ["agt_b", 2], ["agt_c", 2]],
   );
-  // A 30-day window excludes the pruned, 120-day-old agent and counts the other two.
+  // A 30-day window excludes the 120-day-old agent and counts the other two.
   const ops30 = await send<TenantOpsSnapshot>("ops", { lookbackDays: 30 });
   assert.equal(ops30.agentsRanCurrent, 2);
   assert.deepEqual((ops30.topAgentUsage ?? []).map((u) => u.agentId).sort(), ["agt_b", "agt_c"]);

@@ -234,7 +234,14 @@ function extractAgentFeatureKeys(input: {
   return [...keys].sort();
 }
 
-/** `usage` ledger rows older than this are pruned; funding rows never are. */
+/**
+ * Pruning `usage` ledger rows is OFF by default: GET /v2/billing shows a tenant its newest 50
+ * ledger rows regardless of age, so a quiet tenant could see old usage rows disappear. Turn it on
+ * once customer-visible history is served from the aggregates (or a retention is agreed); the
+ * totals, per-agent counts and usage_daily never depend on a pruned row either way.
+ */
+const LEDGER_USAGE_PRUNE_ENABLED = false;
+/** `usage` ledger rows older than this are pruned when LEDGER_USAGE_PRUNE_ENABLED; funding rows never are. */
 const LEDGER_USAGE_RETENTION_MS = 90 * 86_400_000;
 /** Rows one prune pass deletes; getOpsSnapshot runs one pass, so a backlog drains over ops loads. */
 const LEDGER_PRUNE_BATCH_ROWS = 5_000;
@@ -576,14 +583,16 @@ export class TenantDO extends DurableObject<Env> {
    */
   private pruneUsageLedger(now: number): void {
     const sql = this.ctx.storage.sql;
-    const before = now - LEDGER_USAGE_RETENTION_MS;
-    sql.exec(
-      `DELETE FROM credit_ledger WHERE rowid IN (
-         SELECT rowid FROM credit_ledger WHERE kind = 'usage' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2
-       )`,
-      before,
-      LEDGER_PRUNE_BATCH_ROWS,
-    );
+    if (LEDGER_USAGE_PRUNE_ENABLED) {
+      const before = now - LEDGER_USAGE_RETENTION_MS;
+      sql.exec(
+        `DELETE FROM credit_ledger WHERE rowid IN (
+           SELECT rowid FROM credit_ledger WHERE kind = 'usage' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2
+         )`,
+        before,
+        LEDGER_PRUNE_BATCH_ROWS,
+      );
+    }
     const oldestDay = new Date(now - OPS_DAILY_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
     sql.exec(`DELETE FROM agent_actors_daily WHERE day < ?1`, oldestDay);
     sql.exec(`DELETE FROM agent_usage_daily WHERE day < ?1`, oldestDay);
