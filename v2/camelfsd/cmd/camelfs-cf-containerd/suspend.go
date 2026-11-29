@@ -23,47 +23,157 @@ func processEffectiveUID(status string) (int, error) {
 	return 0, fmt.Errorf("process uid unavailable")
 }
 
-// Production commands run as UID 1000, while the daemon and FUSE helper run as
-// root. Stop every tenant process, including commands that made a new session,
-// before collecting the final checkpoint. Re-scan after stopping parents so a
-// concurrent fork cannot leave a new process running.
-func pauseTenantProcesses() error {
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("tenant pause requires the production root daemon")
+type tenantProcess struct {
+	pid, parent, group, uid int
+	started                 string
+}
+
+func readTenantProcess(pid int) (tenantProcess, error) {
+	dir := filepath.Join("/proc", strconv.Itoa(pid))
+	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return tenantProcess{}, err
 	}
-	stopped := make(map[int]bool)
+	// The command name can contain spaces and parentheses. Fields after its final
+	// ')' begin with state (field 3); starttime (field 22) fences PID reuse.
+	end := strings.LastIndexByte(string(stat), ')')
+	if end < 0 {
+		return tenantProcess{}, fmt.Errorf("invalid process stat")
+	}
+	fields := strings.Fields(string(stat)[end+1:])
+	if len(fields) < 20 {
+		return tenantProcess{}, fmt.Errorf("short process stat")
+	}
+	parent, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return tenantProcess{}, err
+	}
+	group, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return tenantProcess{}, err
+	}
+	status, err := os.ReadFile(filepath.Join(dir, "status"))
+	if err != nil {
+		return tenantProcess{}, err
+	}
+	uid, err := processEffectiveUID(string(status))
+	if err != nil {
+		return tenantProcess{}, err
+	}
+	return tenantProcess{pid: pid, parent: parent, group: group, uid: uid, started: fields[19]}, nil
+}
+
+func tenantProcesses() ([]tenantProcess, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var processes []tenantProcess
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		process, err := readTenantProcess(pid)
+		if err == nil {
+			processes = append(processes, process)
+		}
+	}
+	return processes, nil
+}
+
+// Local daemons can host several sessions beside unrelated same-UID processes.
+// Scope their pause to this shell's group and descendants. The production image
+// opts into container-wide UID 1000 scanning in its dedicated PID namespace so
+// detached tenant sessions cannot escape suspension.
+func (p *persistentShell) pauseProcesses(containerScope bool) error {
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
+	p.paused.Store(true)
+	if p.pausedProcesses == nil {
+		p.pausedProcesses = make(map[int]string)
+	}
+	root := int(p.processPID.Load())
+	if !containerScope && root == 0 {
+		return nil
+	}
+	if !containerScope {
+		current, err := readTenantProcess(root)
+		started, _ := p.processStarted.Load().(string)
+		if err != nil || started == "" || current.started != started {
+			return nil
+		}
+	}
 	for {
-		entries, err := os.ReadDir("/proc")
+		processes, err := tenantProcesses()
 		if err != nil {
 			return err
 		}
-		newProcess := false
-		for _, entry := range entries {
-			pid, err := strconv.Atoi(entry.Name())
-			if err != nil || stopped[pid] {
+		selected := map[int]bool{root: true}
+		for pid := range p.pausedProcesses {
+			selected[pid] = true
+		}
+		for changed := true; changed; {
+			changed = false
+			for _, process := range processes {
+				if !selected[process.pid] && ((containerScope && process.uid == 1000) || process.group == root || selected[process.parent]) {
+					selected[process.pid] = true
+					changed = true
+				}
+			}
+		}
+		added := false
+		for _, process := range processes {
+			if !selected[process.pid] || p.pausedProcesses[process.pid] == process.started {
 				continue
 			}
-			raw, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "status"))
-			if err != nil {
-				continue // exited during the scan
-			}
-			uid, err := processEffectiveUID(string(raw))
-			if err != nil || uid != 1000 {
+			current, err := readTenantProcess(process.pid)
+			if err != nil || current.started != process.started {
 				continue
 			}
-			if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil && err != syscall.ESRCH {
+			if err := syscall.Kill(process.pid, syscall.SIGSTOP); err != nil && err != syscall.ESRCH {
 				return err
 			}
-			stopped[pid] = true
-			newProcess = true
+			p.pausedProcesses[process.pid] = process.started
+			added = true
 		}
-		if !newProcess {
+		if !added {
 			return nil
 		}
 	}
 }
 
-func (d *daemonServer) handlePause(w http.ResponseWriter, r *http.Request) {
+func (p *persistentShell) resumeProcesses() error {
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
+	for pid, started := range p.pausedProcesses {
+		current, err := readTenantProcess(pid)
+		if err != nil || current.started != started {
+			delete(p.pausedProcesses, pid)
+			continue
+		}
+		if err := syscall.Kill(pid, syscall.SIGCONT); err != nil && err != syscall.ESRCH {
+			return err
+		}
+		delete(p.pausedProcesses, pid)
+	}
+	p.paused.Store(false)
+	return nil
+}
+
+func (p *persistentShell) killPausedProcesses() {
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
+	for pid, started := range p.pausedProcesses {
+		current, err := readTenantProcess(pid)
+		if err == nil && current.started == started {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		delete(p.pausedProcesses, pid)
+	}
+}
+
+func (d *daemonServer) sessionControl(w http.ResponseWriter, r *http.Request, resume bool) {
 	var req struct {
 		VMID string `json:"vmId"`
 	}
@@ -76,10 +186,22 @@ func (d *daemonServer) handlePause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
-	sess.shell.paused.Store(true)
-	if err := pauseTenantProcesses(); err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "pause_failed", "could not pause tenant processes")
+	var err error
+	if resume {
+		err = sess.shell.resumeProcesses()
+	} else {
+		err = sess.shell.pauseProcesses(d.containerProcessScope)
+	}
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "pause_failed", "could not change tenant process state")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"paused": true})
+	writeJSON(w, http.StatusOK, map[string]bool{"paused": !resume})
+}
+
+func (d *daemonServer) handlePause(w http.ResponseWriter, r *http.Request) {
+	d.sessionControl(w, r, false)
+}
+func (d *daemonServer) handleResume(w http.ResponseWriter, r *http.Request) {
+	d.sessionControl(w, r, true)
 }

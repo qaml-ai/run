@@ -55,14 +55,18 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 }
 
 type persistentShell struct {
-	paused  atomic.Bool
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdout  *bufio.Reader
-	stderr  *bufio.Reader
-	baseDir string
-	initEnv map[string]string
+	paused          atomic.Bool
+	processPID      atomic.Int64
+	processStarted  atomic.Value
+	pauseMu         sync.Mutex
+	pausedProcesses map[int]string
+	mu              sync.Mutex
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	stdout          *bufio.Reader
+	stderr          *bufio.Reader
+	baseDir         string
+	initEnv         map[string]string
 }
 
 func newPersistentShell(baseDir string, initEnv map[string]string) *persistentShell {
@@ -70,6 +74,8 @@ func newPersistentShell(baseDir string, initEnv map[string]string) *persistentSh
 }
 
 func (p *persistentShell) ensureStartedLocked() error {
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
 	if p.paused.Load() {
 		return fmt.Errorf("VM is paused by an operator control")
 	}
@@ -95,6 +101,10 @@ func (p *persistentShell) ensureStartedLocked() error {
 		return err
 	}
 	p.cmd = cmd
+	p.processPID.Store(int64(cmd.Process.Pid))
+	if process, err := readTenantProcess(cmd.Process.Pid); err == nil {
+		p.processStarted.Store(process.started)
+	}
 	p.stdin = stdin
 	p.stdout = bufio.NewReader(stdoutPipe)
 	p.stderr = bufio.NewReader(stderrPipe)
@@ -102,11 +112,14 @@ func (p *persistentShell) ensureStartedLocked() error {
 }
 
 func (p *persistentShell) killLocked() {
+	p.killPausedProcesses()
 	if p.cmd != nil && p.cmd.Process != nil {
 		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 		_, _ = p.cmd.Process.Wait()
 	}
 	p.cmd = nil
+	p.processPID.Store(0)
+	p.processStarted.Store("")
 	p.stdin = nil
 	p.stdout = nil
 	p.stderr = nil
@@ -281,11 +294,13 @@ type vmSession struct {
 }
 
 type daemonServer struct {
-	controlResponseBytes atomic.Uint64
-	rootDir              string
-	mu                   sync.RWMutex
-	sessions             map[string]*vmSession
-	httpCli              *http.Client
+	controlResponseBytes  atomic.Uint64
+	containerProcessScope bool
+	mountMu               sync.Mutex
+	rootDir               string
+	mu                    sync.RWMutex
+	sessions              map[string]*vmSession
+	httpCli               *http.Client
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
@@ -340,6 +355,17 @@ func (d *daemonServer) handleProbe(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
+	if d.containerProcessScope {
+		d.mountMu.Lock()
+		defer d.mountMu.Unlock()
+		d.mu.RLock()
+		occupied := len(d.sessions) != 0
+		d.mu.RUnlock()
+		if occupied {
+			writeErr(w, http.StatusConflict, "container_occupied", "a dedicated container accepts one VM session")
+			return
+		}
+	}
 	var req struct {
 		VMID          string                  `json:"vmId"`
 		Tree          []cfcontainer.TreeEntry `json:"tree"`
@@ -709,7 +735,11 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 func main() {
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
+	containerProcessScope := flag.Bool("container-process-scope", false, "Pause every tenant process in this dedicated container PID namespace")
 	flag.Parse()
+	if *containerProcessScope && (os.Getpid() != 1 || os.Geteuid() != 0) {
+		log.Fatal("container-process-scope requires the root PID 1 daemon in a dedicated container")
+	}
 
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
@@ -731,6 +761,7 @@ func main() {
 		defer os.RemoveAll(rootDir)
 	}
 	srv := newDaemonServer(rootDir)
+	srv.containerProcessScope = *containerProcessScope
 	if err := os.MkdirAll(rootDir, 0o711); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}
