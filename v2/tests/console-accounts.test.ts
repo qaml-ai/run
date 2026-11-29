@@ -152,10 +152,26 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   });
   assert.equal(linkRes.status, 200);
 
-  // Signing in via GitHub with matching login lands directly in the pre-seeded tenant with $75 balance
+  // A legacy alias has no immutable provider ID yet. A recycled username alone
+  // must neither authenticate that account nor attach a new provider ID to it.
+  const aliasWithoutEmail = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", externalId: "unverified-alias-claimant", login: "mikeys", emailVerified: false,
+  });
+  assert.equal(aliasWithoutEmail.status, 403);
+  const recycledAlias = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", externalId: "verified-alias-claimant", login: "mikeys",
+    email: "different-owner@example.com", emailVerified: true,
+  });
+  assert.equal(recycledAlias.status, 200);
+  const recycledAccount = await recycledAlias.json() as { tenantId: string; created: boolean };
+  assert.equal(recycledAccount.created, true);
+  assert.notEqual(recycledAccount.tenantId, seeded.tenantId);
+
+  // The verified email can safely migrate the legacy account to a stable ID.
   const linkedGhRes = await adminPost("/v2/admin/console/oauth-login", {
     provider: "github", emailVerified: true,
     externalId: "7777",
+    email: "miguel@camelai.com",
     login: "mikeys",
     name: "Miguel",
   });

@@ -2029,7 +2029,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
 
   const identityKeys = [`${provider}:${externalId}`];
-  if (provider === "github" && login) identityKeys.push(`github_login:${login.toLowerCase()}`);
+  // Usernames are mutable; only the provider ID and verified email authenticate.
   if (email) identityKeys.push(`email:${email}`);
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);

@@ -3777,19 +3777,14 @@ export class TenantDO extends DurableObject<Env> {
 
   private findConsoleAccountByIdentityKeys(keys: string[]): ReturnType<TenantDO["readConsoleAccountById"]> {
     for (const key of keys) {
-      if (!key) continue;
+      // Mutable GitHub logins remain display/migration metadata, never proof of identity.
+      if (!key || key.startsWith("github_login:")) continue;
       const ident = this.ctx.storage.sql
         .exec<{ account_id: string }>(`SELECT account_id FROM console_identities WHERE identity_key = ?1 LIMIT 1`, key)
         .toArray()[0];
       if (ident) {
         const acct = this.readConsoleAccountById(ident.account_id);
         if (!acct) continue;
-        if (key.startsWith("github_login:") && keys.some(candidate => candidate.startsWith("github:"))) {
-          const bound = this.ctx.storage.sql.exec<{ identity_key: string }>(
-            "SELECT identity_key FROM console_identities WHERE account_id = ?1 AND identity_key LIKE 'github:%'", acct.id,
-          ).toArray();
-          if (bound.length > 0 && !bound.some(identity => keys.includes(identity.identity_key))) continue;
-        }
         this.assertConsoleOAuthLink(acct, keys);
         return acct;
       }
