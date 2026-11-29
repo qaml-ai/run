@@ -19,7 +19,7 @@ test("real HTTP routes enforce durable abuse admission and retain suspended acco
   writeFileSync(config, JSON.stringify({
     name: "abuse-admission-test",
     main: fileURLToPath(new URL("./fixtures/abuse-admission-worker.ts", import.meta.url)),
-    compatibility_date: "2026-11-19",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: ADMIN_KEY,

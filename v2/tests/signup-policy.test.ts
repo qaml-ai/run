@@ -13,7 +13,7 @@ test("signup modes enforce verified OAuth, preserve password login, block dispos
   const config = join(dir, "wrangler.json");
   writeFileSync(config, JSON.stringify({
     name: "signup-policy-test", main: fileURLToPath(new URL("./fixtures/signup-policy-worker.ts", import.meta.url)),
-    compatibility_date: "2026-11-19", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: ADMIN, VAULT_SECRET: "test-only-signup-policy-vault", AUTH_RATE_LIMIT_ENABLED: "false", DISPOSABLE_DOMAINS_EXTRA: "throwaway.example" },
     durable_objects: { bindings: [
       { name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
