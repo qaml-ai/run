@@ -190,6 +190,16 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     const hist = await camel.repos.history(repo.repoId, { limit: 10 });
     assert.equal(hist.commits.length, 3); // initial + w1 + w2
 
+    // Reads at an older commit hash resolve through the commit_index membership table (a point
+    // lookup), not a BFS over the history; a hash from outside the lineage is still a 404.
+    const atW1 = await camel.repos.read(repo.repoId, { path: "src/index.ts", at: w1.commit });
+    assert.equal(atW1.content, "export const greeting = 'hello_cf';\n");
+    assert.equal(atW1.commit, w1.commit);
+    await assert.rejects(
+      camel.repos.read(repo.repoId, { path: "src/index.ts", at: "f".repeat(64) }),
+      (e: unknown) => (e as { status?: number }).status === 404,
+    );
+
     // Verify async R2 outbox flushes cleanly and commit exists in R2
     const outboxRes = await fetch(
       `${workerUrl}/v2/internal/camelfs/lineages/${encodeURIComponent(repo.lineage)}/outbox?flush=1&verifyR2Hash=${encodeURIComponent(w2.commit)}`,

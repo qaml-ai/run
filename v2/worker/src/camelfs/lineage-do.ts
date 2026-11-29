@@ -161,6 +161,8 @@ export const MAX_EXEC_TIMEOUT_S = Math.floor((PROXY_MAX_TIMEOUT_MS - EXEC_CALL_G
 // the alarm after this delay, up to STOP_SYNC_MAX_FAILURES times before the VM is stopped anyway.
 const STOP_SYNC_RETRY_MS = 60_000;
 const STOP_SYNC_MAX_FAILURES = 5;
+// A failed async outbox flush retries from the alarm after this delay.
+const OUTBOX_RETRY_MS = 5_000;
 
 function isVmLostError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
@@ -282,6 +284,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         data BLOB NOT NULL,
         created_at INTEGER NOT NULL
       );
+
+      -- Every commit hash that belongs to this lineage (64-byte rows, never pruned). Membership
+      -- checks for "read at commit X" are a point lookup instead of a BFS over the whole history.
+      CREATE TABLE IF NOT EXISTS commit_index (
+        hash TEXT PRIMARY KEY
+      );
     `);
     const vmColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(vms)`).toArray() as unknown as Array<{ name: string }>).map((c) => c.name),
@@ -370,9 +378,30 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   private triggerAsyncOutboxFlush(): void {
     this.ctx.waitUntil(
-      this.flushOutboxToR2().catch(async () => {
-        await this.ctx.storage.setAlarm(Date.now() + 5_000).catch(() => {});
+      this.flushOutboxToR2().catch(async (err) => {
+        console.warn("camelfs: outbox flush failed; retrying from alarm", err instanceof Error ? err.message : String(err));
+        await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS).catch(() => {});
       }),
+    );
+  }
+
+  /** One alarm per DO: arm it for `at` unless an earlier one is already pending. */
+  private async armAlarmNoLaterThan(at: number): Promise<void> {
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing !== null && existing <= at) return;
+    await this.ctx.storage.setAlarm(at);
+  }
+
+  private indexCommits(hashes: string[]): void {
+    for (const h of hashes) {
+      if (h) this.sql.exec(`INSERT OR IGNORE INTO commit_index (hash) VALUES (?)`, h);
+    }
+  }
+
+  private isIndexedCommit(hash: string): boolean {
+    return (
+      this.sql.exec(`SELECT 1 FROM commit_index WHERE hash = ? LIMIT 1`, hash).toArray().length > 0 ||
+      this.sql.exec(`SELECT 1 FROM meta_objects WHERE hash = ? AND kind = 'commit' LIMIT 1`, hash).toArray().length > 0
     );
   }
 
@@ -426,6 +455,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       hash,
       JSON.stringify(commit),
     );
+    this.indexCommits([hash]);
     return hash;
   }
 
@@ -514,21 +544,29 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   private async resolveLineageCommit(targetHash: string): Promise<CommitObject> {
+    if (this.isIndexedCommit(targetHash)) {
+      return this.getCommitFast(targetHash);
+    }
+    // Not indexed (a lineage from before commit_index existed): walk the history from the refs and
+    // index everything visited so this is a one-time cost per lineage.
     const refs = this.sql.exec(`SELECT commit_hash FROM refs`).toArray() as unknown as Array<{
       commit_hash: string;
     }>;
     const queue = refs.map((r) => r.commit_hash);
     const seen = new Set<string>();
+    let found: CommitObject | null = null;
     while (queue.length > 0) {
       const h = queue.shift()!;
       if (!h || seen.has(h)) continue;
       seen.add(h);
       const c = await this.getCommitFast(h);
-      if (h === targetHash) return c;
+      if (h === targetHash) found = c;
       for (const p of c.parents) {
         if (!seen.has(p)) queue.push(p);
       }
     }
+    this.ctx.storage.transactionSync(() => this.indexCommits([...seen]));
+    if (found) return found;
     throw new ApiError(404, "not_found", `commit "${targetHash}" not found in lineage`);
   }
 
@@ -616,6 +654,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           JSON.stringify(initCommitObj),
         );
       }
+      this.indexCommits([commitHash]);
       if (initTreeBytes && initCommitBytes) {
         this.sql.exec(
           `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)`,
@@ -691,6 +730,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           r.tree ?? "",
           r.updatedAt || createdAt,
         );
+        this.indexCommits([r.commit]);
         importedRefs++;
       }
     });
@@ -1083,6 +1123,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           newCommitHash,
           JSON.stringify(newCommitObj),
         );
+        this.indexCommits([newCommitHash]);
         preparedPuts.forEach((item, idx) => {
           if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
             this.sql.exec(
@@ -1331,6 +1372,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         newCommit,
         JSON.stringify(newCommitObj),
       );
+      this.indexCommits([newCommit]);
       this.sql.exec(
         `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
         newCommit,
@@ -1894,6 +1936,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             built.commit,
             JSON.stringify(built.commitObj),
           );
+          this.indexCommits([built.commit]);
           this.sql.exec(
             `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'tree', ?, ?)`,
             built.tree,
@@ -2131,15 +2174,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (Number.isFinite(nextAt)) {
       // One alarm per DO: never push out an earlier one (an outbox retry, a pending reap).
-      const existing = await this.ctx.storage.getAlarm();
-      const wanted = Math.max(nextAt, Date.now() + 1000);
-      await this.ctx.storage.setAlarm(existing !== null && existing < wanted ? existing : wanted);
+      await this.armAlarmNoLaterThan(Math.max(nextAt, Date.now() + 1000));
     }
   }
 
   async alarm(): Promise<void> {
     if (this.countOutbox() > 0) {
-      await this.flushOutboxToR2().catch(() => {});
+      await this.flushOutboxToR2().catch((err) => {
+        console.warn("camelfs: alarm outbox flush failed", err instanceof Error ? err.message : String(err));
+      });
     }
     const now = Date.now();
     const running = this.sql
@@ -2158,14 +2201,23 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (leaseExpired || idleExpired) {
         await this.stopVmInternal(vm.vm_id, true).catch((err) => {
           console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
+          // The row still looks reapable, so without a backoff the alarm would retry at 1 Hz
+          // (one collect_delta round trip per second). The sync-failure path already deferred
+          // the row to its retry time; MAX keeps that and only lifts rows nothing deferred.
+          const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
+          this.sql.exec(
+            `UPDATE vms SET lease_expires_at = MAX(lease_expires_at, ?), last_active_at = MAX(last_active_at, ?)
+             WHERE vm_id = ? AND state = 'running'`,
+            retryAt,
+            retryAt - (vm.idle_timeout_s > 0 ? vm.idle_timeout_s * 1000 : 0),
+            vm.vm_id,
+          );
         });
       }
     }
     await this.scheduleReapAlarm();
     if (this.countOutbox() > 0) {
-      const existing = await this.ctx.storage.getAlarm();
-      const wanted = Date.now() + 5_000;
-      await this.ctx.storage.setAlarm(existing !== null && existing < wanted ? existing : wanted);
+      await this.armAlarmNoLaterThan(Date.now() + OUTBOX_RETRY_MS);
     }
   }
 }
