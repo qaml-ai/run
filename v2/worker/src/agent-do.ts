@@ -399,8 +399,10 @@ export class AgentDO extends DurableObject<Env> {
     // Tenant-webhook events: with no enabled webhook there is nothing to deliver, so skip the outbox
     // rows and alarm pushes entirely. With one, the row is committed (and the alarm armed) at least once.
     this.ctx.waitUntil(
-      getTenantStub(this.env, tenantId)
-        .listEnabledWebhookTargets()
+      // The stub lookup runs inside the chain so a synchronous throw (missing binding) takes the
+      // fail-open path below instead of escaping the event recorder.
+      Promise.resolve()
+        .then(() => getTenantStub(this.env, tenantId).listEnabledWebhookTargets())
         .then(async (hooks) => {
           if (hooks.length === 0 || this.destroying || !this.sqlReady) return;
           insert();
@@ -1531,7 +1533,10 @@ export class AgentDO extends DurableObject<Env> {
       const earliest = Math.max(now + 250, Math.min(...candidates));
       // Only a FUTURE row is a valid de-dup target. A row with a past time is the job that is running
       // right now (or about to be deleted on completion), so skipping the push would leave nothing armed.
-      if (existing && existing.time > now && existing.time <= earliest + PERIODIC_JOB_SLACK_MS) return;
+      // It must also not be EARLIER than needed: a stale early row (its candidate gone) would wake
+      // the agent for nothing and break "never earlier than the owed row", so only a row within the
+      // slack on either side is left alone.
+      if (existing && existing.time > now && Math.abs(existing.time - earliest) <= PERIODIC_JOB_SLACK_MS) return;
       await engine.lifecycle.jobs.push({
         id: "camelrun:periodic",
         fn: "camelrun_periodic",

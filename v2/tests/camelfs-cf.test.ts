@@ -230,8 +230,13 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     const beforeRes = await fetch(storageUrl, { headers: { "X-Admin-Key": ADMIN_SECRET } });
     assert.equal(beforeRes.status, 200);
     const before = (await beforeRes.json()) as StorageStatsView;
-    assert.ok(before.hotBlobs.rows >= 2, `expected cached blobs: ${JSON.stringify(before)}`);
-    assert.ok(before.metaObjects.rows >= 5, `expected cached trees+commits: ${JSON.stringify(before)}`);
+    // The 1 s maintenance alarm armed by each flush may already have pruned the caches by now (slow
+    // runners take longer than a second to get here); only assert they were populated when it has not.
+    const prunedByAlarm = before.lastMaintenanceAt > 0 && before.hotBlobs.rows === 0;
+    if (!prunedByAlarm) {
+      assert.ok(before.hotBlobs.rows >= 2, `expected cached blobs: ${JSON.stringify(before)}`);
+      assert.ok(before.metaObjects.rows >= 5, `expected cached trees+commits: ${JSON.stringify(before)}`);
+    }
     assert.equal(before.commitIndex.rows, 3);
     assert.ok(before.databaseSizeBytes > 0);
 
