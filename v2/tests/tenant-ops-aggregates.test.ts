@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import type { TenantOpsSnapshot } from "../worker/src/tenant-do.ts";
+
+interface ReadState {
+  ledger: Array<{ ref_id: string; amount_usd: number; kind: string; note: string | null; created_at: number }>;
+  balance: number;
+  aggregates: {
+    totals: Array<{ kind: string; total_usd: number; row_count: number }>;
+    agentDaily: Array<{ day: string; note: string; responses: number }>;
+    pendingBackfill: boolean;
+  };
+}
+
+test("TenantDO ops aggregates: running totals via trigger, one-time backfill, and bounded usage-ledger pruning", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "camelrun-tenant-ops-agg-"));
+  const config = join(dir, "wrangler.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      name: "tenant-ops-aggregates-test",
+      main: fileURLToPath(new URL("./fixtures/tenant-ops-aggregates-worker.ts", import.meta.url)),
+      compatibility_date: "2026-03-01",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      durable_objects: { bindings: [{ name: "TEST_TENANT", class_name: "OpsAggregatesTestTenant" }] },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["OpsAggregatesTestTenant"] }],
+    }),
+  );
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  t.after(() => worker.dispose());
+
+  const tenant = "agg-tenant";
+  const send = async <T>(mode: string, body: Record<string, unknown> = {}, status = 200): Promise<T> => {
+    const res = await worker.fetch(`https://tenant-ops.test/${mode}/${tenant}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(res.status, status, await res.clone().text());
+    return res.json() as Promise<T>;
+  };
+
+  await send("init", { amount: 100 });
+
+  // Rows from before the trigger existed: an old agent (120 days, past the 90-day usage retention),
+  // a recent agent, and a purchase that must survive pruning.
+  await send("legacy", {
+    rows: [
+      { ref: "old:1", amountUsd: -1, kind: "usage", note: "Agent alpha (agt_a)", ageDays: 120 },
+      { ref: "old:2", amountUsd: -1, kind: "usage", note: "Agent alpha (agt_a)", ageDays: 120 },
+      { ref: "old:3", amountUsd: -1, kind: "usage", note: "Agent alpha (agt_a)", ageDays: 119 },
+      { ref: "old:topup", amountUsd: 10, kind: "topup", note: "stripe", ageDays: 100 },
+      { ref: "recent:1", amountUsd: -2, kind: "usage", note: "Agent beta (agt_b)", ageDays: 2 },
+      { ref: "recent:2", amountUsd: -2, kind: "usage", note: "Agent beta (agt_b)", ageDays: 1 },
+    ],
+  });
+
+  // Live charges go through settleUsage and the trigger (before any backfill ran).
+  await send("settle", { ref: "live:1", amount: 0.5, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u1" });
+  await send("settle", { ref: "live:2", amount: 0.5, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u2" });
+  await send("settle", { ref: "live:1", amount: 0.5, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u1" }); // replay
+
+  const beforeOps = await send<ReadState>("read");
+  assert.equal(beforeOps.aggregates.pendingBackfill, true, "legacy rows are folded in lazily, by the first ops load");
+  assert.deepEqual(
+    beforeOps.aggregates.totals.map((r) => [r.kind, r.row_count]),
+    [["usage", 2]],
+    "the trigger counted only the two live charges so far",
+  );
+  const balanceBefore = beforeOps.balance;
+  assert.equal(balanceBefore, 99, "two live charges of $0.50, replay deduplicated");
+
+  const ops = await send<TenantOpsSnapshot>("ops", { lookbackDays: 400 });
+  assert.equal(ops.ledgerSummary.usageUsd, 8, "3 + 4 legacy + 1 live usage");
+  assert.equal(ops.ledgerSummary.purchasedUsd, 10);
+  assert.equal(ops.ledgerSummary.grantedUsd, 100, "initial credits");
+  assert.equal(ops.agentsRanCurrent, 3);
+  assert.deepEqual(
+    (ops.topAgentUsage ?? []).map((u) => [u.agentId, u.responses, u.activeDays]).sort(),
+    [
+      ["agt_a", 3, 2],
+      ["agt_b", 2, 2],
+      ["agt_c", 2, 1],
+    ],
+  );
+  assert.equal(ops.topAgentUsage?.find((u) => u.agentId === "agt_c")?.endUsers, 2);
+
+  // The ops load pruned the 120-day usage rows, kept the 100-day topup, and changed no balance.
+  const afterOps = await send<ReadState>("read");
+  assert.equal(afterOps.aggregates.pendingBackfill, false);
+  assert.deepEqual(
+    afterOps.ledger.map((r) => r.ref_id).sort(),
+    ["initial_grant", "live:1", "live:2", "old:topup", "recent:1", "recent:2"].sort(),
+  );
+  assert.ok(afterOps.ledger.every((r) => r.kind !== "usage" || r.created_at > Date.now() - 90 * 86_400_000));
+  assert.equal(afterOps.balance, balanceBefore, "pruning never touches the balance");
+  assert.deepEqual(
+    afterOps.aggregates.totals.filter((r) => r.kind === "usage").map((r) => [r.total_usd, r.row_count]),
+    [[-8, 7]],
+    "totals keep the pruned rows",
+  );
+
+  // A second load reads the same figures from the aggregates alone.
+  const ops2 = await send<TenantOpsSnapshot>("ops", { lookbackDays: 400 });
+  assert.equal(ops2.ledgerSummary.usageUsd, 8);
+  assert.equal(ops2.agentsRanCurrent, 3);
+  assert.deepEqual(
+    (ops2.topAgentUsage ?? []).map((u) => [u.agentId, u.responses]).sort(),
+    [["agt_a", 3], ["agt_b", 2], ["agt_c", 2]],
+  );
+  // A 30-day window excludes the pruned, 120-day-old agent and counts the other two.
+  const ops30 = await send<TenantOpsSnapshot>("ops", { lookbackDays: 30 });
+  assert.equal(ops30.agentsRanCurrent, 2);
+  assert.deepEqual((ops30.topAgentUsage ?? []).map((u) => u.agentId).sort(), ["agt_b", "agt_c"]);
+
+  // Further live charges keep flowing into the aggregates after the backfill.
+  await send("settle", { ref: "live:3", amount: 1, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u1" });
+  const ops3 = await send<TenantOpsSnapshot>("ops", { lookbackDays: 30 });
+  assert.equal(ops3.ledgerSummary.usageUsd, 9);
+  assert.equal(ops3.topAgentUsage?.find((u) => u.agentId === "agt_c")?.responses, 3);
+});

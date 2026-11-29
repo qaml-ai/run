@@ -234,6 +234,13 @@ function extractAgentFeatureKeys(input: {
   return [...keys].sort();
 }
 
+/** `usage` ledger rows older than this are pruned; funding rows never are. */
+const LEDGER_USAGE_RETENTION_MS = 90 * 86_400_000;
+/** Rows one prune pass deletes; getOpsSnapshot runs one pass, so a backlog drains over ops loads. */
+const LEDGER_PRUNE_BATCH_ROWS = 5_000;
+/** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
+const OPS_DAILY_RETENTION_DAYS = 730;
+
 function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
   if (!match) return null;
@@ -465,7 +472,121 @@ export class TenantDO extends DurableObject<Env> {
     if (!usageColumns.some(({ name }) => name === "own_key_runs")) {
       this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN own_key_runs INTEGER NOT NULL DEFAULT 0");
     }
+    this.ensureOpsAggregates();
     this.schemaReady = true;
+  }
+
+  /**
+   * Running aggregates for the ops snapshot, so /ops never scans credit_ledger on the hottest DO.
+   *
+   * `ledger_totals` (per kind: sum, first row time, row count) and `agent_usage_daily` (per day and
+   * agent note: response rows, newest row time) are maintained by an AFTER INSERT trigger on
+   * credit_ledger, so every writer, present and future, keeps them current without touching the
+   * money path. Rows that predate the trigger are folded in once by `backfillOpsAggregates`
+   * (rowid <= the cutoff recorded here); rows after it are the trigger's. Deleting a ledger row
+   * never changes the totals, which is what lets `pruneUsageLedger` drop old usage rows.
+   */
+  private ensureOpsAggregates(): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS ledger_totals (
+        kind TEXT PRIMARY KEY,
+        total_usd REAL NOT NULL DEFAULT 0,
+        first_at INTEGER,
+        row_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS agent_usage_daily (
+        day TEXT NOT NULL,
+        note TEXT NOT NULL,
+        responses INTEGER NOT NULL DEFAULT 0,
+        last_at INTEGER NOT NULL,
+        PRIMARY KEY (day, note)
+      );
+      CREATE TABLE IF NOT EXISTS ops_aggregate_state (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS credit_ledger_ops_aggregates_ai AFTER INSERT ON credit_ledger BEGIN
+        INSERT INTO ledger_totals (kind, total_usd, first_at, row_count)
+          VALUES (NEW.kind, NEW.amount_usd, NEW.created_at, 1)
+          ON CONFLICT(kind) DO UPDATE SET
+            total_usd = total_usd + excluded.total_usd,
+            first_at = MIN(first_at, excluded.first_at),
+            row_count = row_count + 1;
+        INSERT INTO agent_usage_daily (day, note, responses, last_at)
+          SELECT strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch'), NEW.note, 1, NEW.created_at
+          WHERE NEW.kind = 'usage' AND NEW.note LIKE 'Agent %(%)'
+          ON CONFLICT(day, note) DO UPDATE SET
+            responses = responses + 1,
+            last_at = MAX(last_at, excluded.last_at);
+      END;
+    `);
+    const state = sql.exec<{ v: string }>(`SELECT v FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'`).toArray();
+    if (state.length === 0) {
+      const maxRowid = Number(
+        sql.exec<{ max_rowid: number | null }>(`SELECT MAX(rowid) AS max_rowid FROM credit_ledger`).one().max_rowid ?? 0,
+      );
+      sql.exec(`INSERT INTO ops_aggregate_state (k, v) VALUES ('backfill_cutoff_rowid', ?1)`, String(maxRowid));
+    }
+  }
+
+  /** Folds the ledger rows that predate the aggregate trigger into the aggregates, once (a full scan, off the money path). */
+  private backfillOpsAggregates(): void {
+    const sql = this.ctx.storage.sql;
+    const cutoffRow = sql
+      .exec<{ v: string }>(`SELECT v FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'`)
+      .toArray()[0];
+    if (!cutoffRow) return;
+    const cutoff = Number(cutoffRow.v);
+    this.ctx.storage.transactionSync(() => {
+      if (cutoff > 0) {
+        sql.exec(
+          `INSERT INTO ledger_totals (kind, total_usd, first_at, row_count)
+           SELECT kind, COALESCE(SUM(amount_usd), 0), MIN(created_at), COUNT(*) FROM credit_ledger
+           WHERE rowid <= ?1 GROUP BY kind
+           ON CONFLICT(kind) DO UPDATE SET
+             total_usd = total_usd + excluded.total_usd,
+             first_at = MIN(COALESCE(first_at, excluded.first_at), excluded.first_at),
+             row_count = row_count + excluded.row_count`,
+          cutoff,
+        );
+        sql.exec(
+          `INSERT INTO agent_usage_daily (day, note, responses, last_at)
+           SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS day, note, COUNT(*), MAX(created_at)
+           FROM credit_ledger
+           WHERE rowid <= ?1 AND kind = 'usage' AND note LIKE 'Agent %(%)'
+           GROUP BY day, note
+           ON CONFLICT(day, note) DO UPDATE SET
+             responses = responses + excluded.responses,
+             last_at = MAX(last_at, excluded.last_at)`,
+          cutoff,
+        );
+      }
+      sql.exec(`DELETE FROM ops_aggregate_state WHERE k = 'backfill_cutoff_rowid'`);
+    });
+  }
+
+  /**
+   * Drops `usage` ledger rows older than LEDGER_USAGE_RETENTION_MS in one bounded batch, and
+   * agent_actors_daily days past the longest ops lookback. The balance is `tenant_profile.balance_usd`,
+   * kept per charge; the kind totals and per-agent counts live in the aggregates; usage_daily keeps the
+   * per-day cost. A pruned row is needed by none of them. Funding rows (topup, purchase, grant, refund)
+   * are never pruned: they are few and the ops ledger lists them. Settlement replays are deduplicated
+   * on ref_id, so retention must outlast any retry window: 90 days does, by far.
+   */
+  private pruneUsageLedger(now: number): void {
+    const sql = this.ctx.storage.sql;
+    const before = now - LEDGER_USAGE_RETENTION_MS;
+    sql.exec(
+      `DELETE FROM credit_ledger WHERE rowid IN (
+         SELECT rowid FROM credit_ledger WHERE kind = 'usage' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2
+       )`,
+      before,
+      LEDGER_PRUNE_BATCH_ROWS,
+    );
+    const oldestDay = new Date(now - OPS_DAILY_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+    sql.exec(`DELETE FROM agent_actors_daily WHERE day < ?1`, oldestDay);
+    sql.exec(`DELETE FROM agent_usage_daily WHERE day < ?1`, oldestDay);
   }
 
   private readProfileOrNull(): TenantProfile | null {
@@ -3797,6 +3918,8 @@ export class TenantDO extends DurableObject<Env> {
     if (!profile) return null;
     const now = Date.now();
     this.pruneExpiredLeases(now);
+    this.backfillOpsAggregates();
+    this.pruneUsageLedger(now);
 
     const activeRows = this.ctx.storage.sql
       .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
@@ -3920,7 +4043,7 @@ export class TenantDO extends DurableObject<Env> {
         kind: string;
         total: number;
         first_at: number | null;
-      }>(`SELECT kind, COALESCE(SUM(amount_usd), 0) AS total, MIN(created_at) AS first_at FROM credit_ledger GROUP BY kind`)
+      }>(`SELECT kind, total_usd AS total, first_at FROM ledger_totals`)
       .toArray();
 
     let purchasedUsd = 0;
@@ -3948,37 +4071,34 @@ export class TenantDO extends DurableObject<Env> {
       }
     }
 
-    // Per-agent response counts, active days, and distinct agents ran from credit_ledger (authoritative for all settled runs)
+    // Per-agent response counts, active days, and distinct agents ran come from agent_usage_daily
+    // (one row per day and agent note, kept by the credit_ledger trigger), by day like end users.
     const currentFromMs = opts?.currentFromMs ?? now - clampedDays * 86_400_000;
     const currentUntilMs = opts?.currentUntilMs ?? now + 86_400_000;
     const previousFromMs = opts?.previousFromMs ?? currentFromMs - (currentUntilMs - currentFromMs);
 
+    const curFromDay = new Date(currentFromMs).toISOString().slice(0, 10);
+    const curUntilDay = new Date(Math.max(currentFromMs, currentUntilMs - 1)).toISOString().slice(0, 10);
+    const prevFromDay = new Date(previousFromMs).toISOString().slice(0, 10);
+
     const agentsRanCurrent = Number(
       this.ctx.storage.sql
         .exec<{ cnt: number }>(
-          `SELECT COUNT(DISTINCT note) AS cnt
-           FROM credit_ledger
-           WHERE kind = 'usage' AND note LIKE 'Agent %(%)' AND created_at >= ?1 AND created_at < ?2`,
-          currentFromMs,
-          currentUntilMs,
+          `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day <= ?2`,
+          curFromDay,
+          curUntilDay,
         )
         .one().cnt ?? 0,
     );
     const agentsRanPrevious = Number(
       this.ctx.storage.sql
         .exec<{ cnt: number }>(
-          `SELECT COUNT(DISTINCT note) AS cnt
-           FROM credit_ledger
-           WHERE kind = 'usage' AND note LIKE 'Agent %(%)' AND created_at >= ?1 AND created_at < ?2`,
-          previousFromMs,
-          currentFromMs,
+          `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day < ?2`,
+          prevFromDay,
+          curFromDay,
         )
         .one().cnt ?? 0,
     );
-
-    const curFromDay = new Date(currentFromMs).toISOString().slice(0, 10);
-    const curUntilDay = new Date(Math.max(currentFromMs, currentUntilMs - 1)).toISOString().slice(0, 10);
-    const prevFromDay = new Date(previousFromMs).toISOString().slice(0, 10);
     const endUsersCurrent = Number(
       this.ctx.storage.sql
         .exec<{ cnt: number }>(
@@ -4006,16 +4126,16 @@ export class TenantDO extends DurableObject<Env> {
         last_at: number;
       }>(
         `SELECT note,
-                COUNT(*) AS responses,
-                COUNT(DISTINCT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch')) AS active_days,
-                MAX(created_at) AS last_at
-         FROM credit_ledger
-         WHERE kind = 'usage' AND note LIKE 'Agent %(%)' AND created_at >= ?1 AND created_at < ?2
+                SUM(responses) AS responses,
+                COUNT(*) AS active_days,
+                MAX(last_at) AS last_at
+         FROM agent_usage_daily
+         WHERE day >= ?1 AND day <= ?2
          GROUP BY note
          ORDER BY responses DESC, last_at DESC
          LIMIT 50`,
-        currentFromMs,
-        currentUntilMs,
+        curFromDay,
+        curUntilDay,
       )
       .toArray();
 
