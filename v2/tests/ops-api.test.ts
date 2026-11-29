@@ -107,7 +107,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
       name: "Ann Developer",
     }),
   });
-  assert.equal(ghRes.status, 200);
+  assert.equal(ghRes.status, 200, await ghRes.clone().text());
   const ann = (await ghRes.json()) as { tenantId: string; apiKey: string };
 
   //    b) Staff Google OAuth user (@camelai.com — excluded from self-serve growth counts, marked staff)

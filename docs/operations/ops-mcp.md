@@ -71,6 +71,7 @@ current incomplete day.
 | `tenants` | None | Registered tenant IDs, names, account kinds, sign-in providers, email/login metadata and timestamps |
 | `account` | Required `tenant`: account ID matching `[A-Za-z0-9_.:@-]{1,200}`; optional `days`: integer 1–365, default 30 | Identity and limits, balances, model usage, daily responses, agent configuration, channel names, integration counts and MCP clients |
 | `invites` | None | Invite IDs, notes, expiry, remaining uses and revocation status; secret codes are never listed |
+| `legacy-github-inventory` | None | Count of accounts with a GitHub username alias and no immutable GitHub ID; no account mutation |
 
 The `mcp` report measures OAuth token activity, not individual MCP calls. Its `limitations` field explains the
 attribution and retention limits. The `account` report includes the backend's masked, truncated agent system-prompt
@@ -89,9 +90,11 @@ origin; omitting this header still permits report tools but rejects mutation too
 
 | Tool | Inputs | Effect |
 |---|---|---|
-| `unsuspend_account` | `tenantId`, nonempty `reason` | Restores admission for the account and records why; stored data is preserved |
+| `unsuspend_account` | `tenantId`, nonempty `reason` | Resets current-day run/VM usage and anomaly streaks, resumes retained paused VMs and restores admission; stored data is preserved |
 | `raise_abuse_quota` | `tenantId`; one or more positive integers: `vmMinutesPerDay`, `runsPerDay`, `r2Bytes` | Raises new-account quota overrides; lowering a quota is rejected |
 | `inventory_account_storage` | `tenantId` | Advances one bounded page of existing media, skills and camelFS storage inventory; repeat until `done: true` before enabling legacy storage quotas |
+| `reset_abuse_usage` | `tenantId`, nonempty `reason` | Resets current-day run/VM usage and anomaly streaks; preserves storage bytes and suspension state |
+| `force_retire_vm` | `tenantId`, `vmId`, nonempty `reason`, `confirm: true` | Stops and retires a stuck VM; uncheckpointed workspace changes can be lost |
 | `mint_signup_invite` | Optional `expiresInHours`, `uses`, `note` | Creates an invite and returns its secret code once; minting is not idempotent |
 | `revoke_signup_invite` | Invite `id` from the list or mint response | Prevents further account creation with that invite |
 
