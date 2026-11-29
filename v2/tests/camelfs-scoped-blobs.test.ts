@@ -44,7 +44,7 @@ test("V2-L1: lineage capabilities and durable ownership close cross-tenant blob 
     },
     r2_buckets: [...(base.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelfs-security" }],
     durable_objects: { bindings: [
-      ...(base.durable_objects?.bindings ?? []).filter((b: { name?: string }) => b.name !== "CODEMODE_SANDBOX"),
+      ...(base.durable_objects?.bindings ?? []).filter((b: { name?: string }) => !["CODEMODE_SANDBOX", "SIGNUP_GUARD_DO"].includes(b.name ?? "")),
       { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
       { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
     ] },

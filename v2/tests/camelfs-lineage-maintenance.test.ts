@@ -23,7 +23,7 @@ test("lineage DO backfills legacy meta sizes once and deleteLineage clears commi
       r2_buckets: [...(base.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelfs-maint-test" }],
       durable_objects: {
         bindings: [
-          ...(base.durable_objects?.bindings ?? []).filter((b: { name?: string }) => b.name !== "CODEMODE_SANDBOX"),
+          ...(base.durable_objects?.bindings ?? []).filter((b: { name?: string }) => !["CODEMODE_SANDBOX", "SIGNUP_GUARD_DO"].includes(b.name ?? "")),
           { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
           { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
         ],
@@ -60,4 +60,10 @@ test("lineage DO backfills legacy meta sizes once and deleteLineage clears commi
   assert.equal(gone.commits.n, 0, "commit_index cleared");
   assert.equal(gone.meta.n, 0);
   assert.equal(gone.cache, 0, "tree cache cleared");
+
+  const race = await call<{ accepted: number; rejected: number; expectedBytes: number; usage: number }>("cas-reservations");
+  assert.equal(race.accepted, 1, "one concurrent ref CAS wins");
+  assert.equal(race.rejected, 1, "one concurrent ref CAS loses");
+  assert.ok(race.expectedBytes > 0);
+  assert.equal(race.usage, race.expectedBytes, "rejected hot/outbox objects consume no storage quota");
 });

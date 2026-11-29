@@ -1,5 +1,6 @@
 import app, { AgentDO, TenantDO, VoiceCallDO, CamelfsContainerDO, CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
+import { encodeCommitBytes, encodeTreeBytes, type CommitObject, type TreeEntry } from "../../worker/src/camelfs/objects.ts";
 
 /** Exposes raw SQLite and schema re-init so a test can seed pre-migration lineage rows. */
 export class CamelfsLineageDO extends RuntimeLineageDO {
@@ -10,6 +11,23 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
       treeCache: Map<string, unknown>;
     };
     switch (action) {
+      case "cas-reservations": {
+        const tenant = this.env.TENANT_DO.getByName("t");
+        await tenant.initTenant({ tenantId: "t", name: "CAS fixture", keyId: "key", keyHash: "hash", keyPrefix: "test" });
+        await tenant.configureAbuseIdentity({ kind: "self_serve", email: "cas@example.com", verified: true, provider: "github" });
+        const initial = await this.createLineage({ lineage: "l", tenantId: "t" });
+        const results = await Promise.allSettled(["winner-a", "winner-b"].map(content => this.write({
+          expectedCommit: initial.commit, puts: [{ path: "conflict.txt", content }], durability: "sqlite_async_r2",
+        })));
+        const metadata = self.sql.exec<{ kind: string; json_body: string }>("SELECT kind,json_body FROM meta_objects").toArray();
+        const expectedBytes = metadata.reduce((sum, row) => sum + (row.kind === "tree"
+          ? encodeTreeBytes(JSON.parse(row.json_body) as TreeEntry[]).byteLength
+          : encodeCommitBytes(JSON.parse(row.json_body) as CommitObject).byteLength), 0)
+          + self.sql.exec<{ bytes: number }>("SELECT COALESCE(SUM(size),0) bytes FROM hot_blobs").one().bytes;
+        return { accepted: results.filter(result => result.status === "fulfilled").length,
+          rejected: results.filter(result => result.status === "rejected").length,
+          expectedBytes, usage: (await tenant.getAbuseStatus()).usage.r2Bytes };
+      }
       case "seed-legacy": {
         self.sql.exec(`INSERT OR IGNORE INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at) VALUES (1, 'l', 't', 'main', 1)`);
         for (let i = 0; i < Number(body.rows); i++) {
