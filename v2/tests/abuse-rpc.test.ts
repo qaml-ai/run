@@ -22,7 +22,7 @@ test("RPC callables are invoked without resolving remote bind or apply propertie
 });
 
 test("old or unavailable TenantDO abuse methods fail open without affecting billing RPCs", async () => {
-  for (const unavailable of [{}, new Proxy({}, { get: () => async () => { throw new Error("The RPC receiver does not implement the method"); } }), new Proxy({}, {get:()=>async()=>{throw {status:404,code:"method_not_found",message:"RPC method does not exist"};}})]) {
+  for (const unavailable of [{}, new Proxy({}, { get: (_target,method) => async () => { throw new Error(`The RPC receiver does not implement the method "${String(method)}".`); } }), new Proxy({}, {get:()=>async()=>{throw {status:404,code:"method_not_found",message:"RPC method does not exist"};}})]) {
     const tenant = compatibleTenantStub(unavailable as RpcStub<TenantDO>, "test");
     await tenant.configureAbuseIdentity({ kind: "self_serve", email: null, verified: false, provider: "password" });
     await tenant.assertAbuseAdmission();
@@ -54,13 +54,15 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
 });
 
 test("operator actions preserve backend failures instead of labeling them as version skew",async()=>{
-  const backendFailure={status:503,code:"snapshot_unavailable",message:"Checkpoint storage is unavailable"};
-  for(const method of ["unsuspendAbuse","raiseAbuseQuota","resetAbuseUsage","inventoryAbuseStorage","consoleIdentityInventory","forceRetireAbuseVm","markAbuseOperator"] as const) {
-    const tenant=compatibleTenantStub({[method]:async()=>{throw backendFailure;}} as unknown as RpcStub<TenantDO>,"test");
-    const invoke=tenant[method] as (...args:unknown[])=>Promise<unknown>;
-    await assert.rejects(()=>invoke(),error=>error instanceof ApiError && error.status===503 && error.code===backendFailure.code && error.message===backendFailure.message);
+  for(const message of ["Checkpoint storage is unavailable","Snapshot retry is not implemented","The RPC receiver does not implement the method \"unsuspendAbuse\"."]) {
+    const backendFailure={status:503,code:"snapshot_unavailable",message};
+    for(const method of ["unsuspendAbuse","raiseAbuseQuota","resetAbuseUsage","inventoryAbuseStorage","consoleIdentityInventory","forceRetireAbuseVm","markAbuseOperator"] as const) {
+      const tenant=compatibleTenantStub({[method]:async()=>{throw backendFailure;}} as unknown as RpcStub<TenantDO>,"test");
+      const invoke=tenant[method] as (...args:unknown[])=>Promise<unknown>;
+      await assert.rejects(()=>invoke(),error=>error instanceof ApiError && error.status===503 && error.code===backendFailure.code && error.message===backendFailure.message);
+    }
   }
-  const unexpected=new Error("Unexpected storage failure");
+  const unexpected=new Error("Storage recovery is not implemented");
   const tenant=compatibleTenantStub({unsuspendAbuse:async()=>{throw unexpected;}} as unknown as RpcStub<TenantDO>,"test");
   await assert.rejects(()=>tenant.unsuspendAbuse(),error=>error===unexpected);
 });

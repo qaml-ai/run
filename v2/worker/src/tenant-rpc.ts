@@ -39,7 +39,13 @@ export function compatibleTenantStub(stub: RpcStub<TenantDO>, tenantId: string):
         } catch(error) {
           const api=extractApiError(error);
           const message=api?.message??(error instanceof Error?error.message:"");
-          const missing=absent || api?.code==="method_not_found" || api?.code==="rpc_method_not_found" || /no such method|unknown method|not a function|not implemented|does not implement|method.*(?:not found|does not exist)/i.test(message);
+          const knownMissing=absent || api?.code==="method_not_found" || api?.code==="rpc_method_not_found";
+          const namedRpcMissing=new RegExp(`RPC receiver does not implement the method ["']${property}["']`,"i").test(message);
+          // Structured backend failures are not evidence of an old TenantDO.
+          // Workerd's native missing-RPC error names the requested method.
+          const missing=knownMissing || (operatorAbuseMethods.has(property)
+            ? !api && namedRpcMissing
+            : /no such method|unknown method|not a function|not implemented|does not implement|method.*(?:not found|does not exist)/i.test(message));
           if(operatorAbuseMethods.has(property) && !missing) {
             if(api) throw new ApiError(api.status,api.code,api.message);
             throw error;
