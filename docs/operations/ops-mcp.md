@@ -13,7 +13,8 @@ Open `/mcp` in Claude Code and sign in to camelRun. The endpoint uses camelRun's
 server. Its public discovery document is `https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp`.
 The access token must be issued for the resource `https://run.camelai.com/ops/mcp`; a token issued for `/mcp`
 or an agent MCP endpoint cannot authorize an ops request. Signing in does not grant operator access.
-An older console session must sign in again so the ops grant records the identity verified by the sign-in provider.
+An older console session must sign in again before accessing the ops dashboard, API or MCP endpoint. This ensures
+the operator identity comes from the sign-in provider.
 
 Cloudflare Access must have a **Bypass** policy for these two exact paths:
 

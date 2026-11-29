@@ -15,7 +15,7 @@
  */
 
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { openConsoleSession, type ConsoleEnv } from "./console.ts";
+import { clearSessionCookies, openConsoleSession, type ConsoleEnv } from "./console.ts";
 import { handleOpsMcpRequest } from "./ops-mcp.ts";
 
 export interface OpsEnv extends ConsoleEnv {
@@ -101,7 +101,7 @@ function isAllowedEmail(email: string, extraAllowedEmails: Set<string>): boolean
 
 type OpsAuthResult =
   | { ok: true; viewer: string; method: "admin_key" | "cloudflare_access" | "console_session" | "oauth" }
-  | { ok: false; reason: "unauthenticated" | "forbidden"; viewer?: string };
+  | { ok: false; reason: "unauthenticated" | "forbidden"; viewer?: string; reauthenticate?: boolean };
 
 function authorizeOperatorIdentity(
   identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null },
@@ -219,6 +219,11 @@ export async function authorizeOpsRequest(request: Request, env: OpsEnv): Promis
   if (rawCookie && env.CONSOLE_SESSION_SECRET) {
     const session = await openConsoleSession(rawCookie, env.CONSOLE_SESSION_SECRET);
     if (session) {
+      // V2-L3: legacy cookies can contain stored account metadata rather than
+      // provider-verified identity. Require fresh sign-in on every ops route.
+      if (session.identityVerified !== true && session.provider !== "password") {
+        return { ok: false, reason: "unauthenticated", reauthenticate: true };
+      }
       return authorizeOperatorIdentity(session, env, "console_session");
     }
   }
@@ -321,17 +326,19 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
   const auth = await authorizeOpsRequest(request, env);
 
   if (!auth.ok) {
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    if (auth.reauthenticate) {
+      for (const cookie of clearSessionCookies(url)) headers.append("Set-Cookie", cookie);
+    }
     if (isApi || isMcp) {
+      if (isMcp && auth.reason === "unauthenticated") {
+        headers.set("WWW-Authenticate", `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/ops/mcp"`);
+      }
       return Response.json(
         { error: auth.reason === "forbidden" ? "admin_required" : "sign_in_required" },
         {
           status: auth.reason === "forbidden" ? 403 : 401,
-          headers: {
-            "Cache-Control": "no-store",
-            ...(isMcp && auth.reason === "unauthenticated" ? {
-              "WWW-Authenticate": `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/ops/mcp"`,
-            } : {}),
-          },
+          headers,
         },
       );
     }
@@ -339,12 +346,10 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
       return forbiddenHtmlResponse(auth.viewer);
     }
     const targetNext = pathname === "/ops" ? `/ops/${search}` : `${pathname}${search}`;
+    headers.set("Location", `${auth.reauthenticate ? "/console/sign-in" : "/console/"}?next=${encodeURIComponent(targetNext)}`);
     return new Response(null, {
       status: 302,
-      headers: {
-        Location: `/console/?next=${encodeURIComponent(targetNext)}`,
-        "Cache-Control": "no-store",
-      },
+      headers,
     });
   }
 

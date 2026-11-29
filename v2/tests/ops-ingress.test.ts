@@ -61,6 +61,58 @@ test("unauthenticated browser requests to /ops redirect to /console/?next=/ops/ 
   assert.equal(icon.status, 200);
 });
 
+test("legacy console identities require sign-in again across every ops route", async () => {
+  let backendCalls = 0;
+  const env = {
+    ASSETS: createAssetsStub(),
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    ADMIN_SECRET,
+    OPS_ALLOWED_GITHUB: "legacy-operator",
+    V2: { fetch: async () => { backendCalls++; return Response.json({ ok: true }); } },
+  };
+  const paths = [
+    "/ops", "/ops?tab=health&days=7", "/ops/", "/ops/?tab=health&days=7",
+    "/ops/api", "/ops/api/health", "/ops/mcp",
+  ];
+  for (const provider of ["google", "github"] as const) {
+    for (const identityVerified of [undefined, false]) {
+      const token = await sealConsoleSession({
+        tenantId: "tnt_legacy_operator",
+        apiKey: "cr_live_tnt_legacy_operator.test_only",
+        email: "operator@camelai.com",
+        login: "legacy-operator",
+        provider,
+        identityVerified,
+        exp: Date.now() + 60_000,
+      }, SESSION_SECRET);
+      for (const path of paths) {
+        const response = await worker.fetch(new Request(`https://run.camelai.com${path}`, {
+          headers: { Cookie: `cr_console=${token}` },
+        }), env);
+        const label = `${provider}, verified=${identityVerified}, ${path}`;
+        if (path.startsWith("/ops/api") || path === "/ops/mcp") {
+          assert.equal(response.status, 401, label);
+          assert.deepEqual(await response.json(), { error: "sign_in_required" }, label);
+        } else {
+          assert.equal(response.status, 302, label);
+          const requested = new URL(path, "https://run.camelai.com");
+          const next = requested.pathname === "/ops" ? `/ops/${requested.search}` : path;
+          assert.equal(response.headers.get("location"), `/console/sign-in?next=${encodeURIComponent(next)}`, label);
+        }
+        if (path === "/ops/mcp") {
+          assert.equal(response.headers.get("www-authenticate"),
+            'Bearer resource_metadata="https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp"', label);
+        }
+        const cleared = response.headers.getSetCookie();
+        assert.equal(cleared.length, 2, label);
+        assert.ok(cleared.every(cookie => cookie.startsWith("cr_console=;") && /(?:^|; )Max-Age=0(?:;|$)/.test(cookie)), label);
+        assert.deepEqual(cleared.map(cookie => /(?:^|; )Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"], label);
+        assert.equal(backendCalls, 0, label);
+      }
+    }
+  }
+});
+
 test("non-operator signed-in users and unverified password signups get 403 Forbidden", async () => {
   const env = {
     ASSETS: createAssetsStub(),
@@ -78,6 +130,7 @@ test("non-operator signed-in users and unverified password signups get 403 Forbi
       email: "user@gmail.com",
       login: "user@gmail.com",
       provider: "google",
+      identityVerified: true,
       exp: Date.now() + 60_000,
     },
     SESSION_SECRET,
@@ -105,6 +158,7 @@ test("non-operator signed-in users and unverified password signups get 403 Forbi
       email: "attacker@camelai.com",
       login: "attacker@camelai.com",
       provider: "password",
+      identityVerified: true,
       exp: Date.now() + 60_000,
     },
     SESSION_SECRET,
@@ -147,6 +201,7 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
       email: "alex@camelai.com",
       login: "alex",
       provider: "google",
+      identityVerified: true,
       exp: Date.now() + 60_000,
     },
     SESSION_SECRET,
@@ -220,6 +275,7 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
       email: null,
       login: "mikeys",
       provider: "github",
+      identityVerified: true,
       exp: Date.now() + 60_000,
     },
     SESSION_SECRET,
@@ -340,6 +396,7 @@ test("normalizes bare Cloudflare Access team slug and accepts CF_Authorization c
       email: "personal@example.com",
       login: "personal@example.com",
       provider: "google",
+      identityVerified: true,
       exp: Date.now() + 60_000,
     },
     SESSION_SECRET,

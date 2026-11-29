@@ -84,6 +84,7 @@ async function sessionCookie(email: string, provider: "google" | "password" = "g
     apiKey: "cr_live_tnt_mcp_test.test_only",
     email,
     provider,
+    identityVerified: true,
     exp: Date.now() + 60_000,
   }, SESSION_SECRET);
   return `cr_console=${token}`;
@@ -219,6 +220,36 @@ test("ops MCP rejects non-operators and unverified password identities with 403"
     assert.deepEqual(await response.json(), { error: "admin_required" });
   }
   assert.equal(calls.length, 0);
+});
+
+test("ops MCP requires legacy console cookies to reauthenticate before any report call", async () => {
+  const { env, calls } = environment();
+  env.OPS_ALLOWED_GITHUB = "legacy-operator";
+  for (const provider of ["google", "github"] as const) {
+    for (const identityVerified of [undefined, false]) {
+      const token = await sealConsoleSession({
+        tenantId: "tnt_legacy_operator",
+        apiKey: "cr_live_tnt_legacy_operator.test_only",
+        email: "operator@camelai.com",
+        login: "legacy-operator",
+        provider,
+        identityVerified,
+        exp: Date.now() + 60_000,
+      }, SESSION_SECRET);
+      const response = await rpc(env, "tools/call", { name: "tenants" }, {
+        Cookie: `cr_console=${token}`,
+        "X-Ops-Viewer": "operator@camelai.com",
+      });
+      assert.equal(response.status, 401);
+      assert.deepEqual(await response.json(), { error: "sign_in_required" });
+      assert.equal(response.headers.get("www-authenticate"), `Bearer resource_metadata="${RESOURCE_METADATA}"`);
+      const cleared = response.headers.getSetCookie();
+      assert.equal(cleared.length, 2);
+      assert.ok(cleared.every(cookie => cookie.startsWith("cr_console=;") && /(?:^|; )Max-Age=0(?:;|$)/.test(cookie)));
+      assert.deepEqual(cleared.map(cookie => /(?:^|; )Path=([^;]+)/.exec(cookie)?.[1]).sort(), ["/", "/console"]);
+      assert.equal(calls.length, 0);
+    }
+  }
 });
 
 test("ops MCP rejects authenticated cross-origin browser requests before backend calls", async () => {
