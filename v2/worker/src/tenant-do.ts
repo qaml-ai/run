@@ -261,6 +261,9 @@ export function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
 }
 
+const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
+const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
+
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
   private textRunSchemaReady = false;
@@ -1460,7 +1463,9 @@ export class TenantDO extends DurableObject<Env> {
   async renewSlot(runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> {
     this.ensureSql();
     const now = Date.now();
-    const expiresAt = now + ttlMs;
+    const tomb = this.ctx.storage.kv.get<number>(`slot_released:${runId}`);
+    if (tomb !== undefined && tomb > now) return { expiresAt: now }; // released: a late renew must not resurrect it
+    const expiresAt = now + Math.min(Math.max(ttlMs, 0), MAX_SLOT_RENEW_TTL_MS);
     this.ctx.storage.sql.exec(
       `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
        VALUES (?1, ?2, ?3, ?4)
@@ -1476,6 +1481,12 @@ export class TenantDO extends DurableObject<Env> {
   async releaseSlot(runId: string): Promise<void> {
     this.ensureSql();
     this.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+    const now = Date.now();
+    this.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
+    // Drop expired tombstones so the kv doesn't grow without bound.
+    for (const [k, v] of this.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
+      if (v <= now) this.ctx.storage.kv.delete(k);
+    }
   }
 
   async claimTextRun(key: string): Promise<void> {

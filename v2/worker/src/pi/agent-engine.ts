@@ -104,6 +104,8 @@ import {
 
 // Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
 const SLOT_LEASE_TTL_MS = 600_000;
+// Mirrors camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S (PROXY_MAX 20 min - 30 s grace): a command can never run longer, so a lease never needs more.
+const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
 const SLOT_RENEW_INTERVAL_MS = 120_000;
 
 const BG = BACKGROUND_CONTEXT;
@@ -698,7 +700,7 @@ export class PiAgentEngine {
    * is logged and the next opportunity retries.
    */
   private renewConcurrencySlotIfDue(tracker: ActiveRunTracker, needUntil = 0, now = Date.now()): void {
-    if (!tracker.slotAcquired) return;
+    if (!tracker.slotAcquired || tracker.settling || tracker.settled) return;
     const remaining = tracker.slotExpiresAt - now;
     const ttl = Math.max(SLOT_LEASE_TTL_MS, needUntil - now);
     if (remaining > SLOT_LEASE_TTL_MS - SLOT_RENEW_INTERVAL_MS && (needUntil === 0 || needUntil <= tracker.slotExpiresAt)) {
@@ -720,7 +722,8 @@ export class PiAgentEngine {
   private renewConcurrencySlotForCommand(timeoutS: number): void {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) return;
-    this.renewConcurrencySlotIfDue(tracker, Date.now() + timeoutS * 1000 + SLOT_RENEW_INTERVAL_MS);
+    const boundedS = Math.min(Math.max(Number.isFinite(timeoutS) ? timeoutS : 60, 1), MAX_COMMAND_LEASE_TIMEOUT_S);
+    this.renewConcurrencySlotIfDue(tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
   }
 
   private recordVmBillableMs(billableMs: number): void {

@@ -80,3 +80,54 @@ test("concurrency lease is renewable past its TTL and renewal never re-checks th
   assert.equal((await slot("acquire", { runId: "run-b", agentId: "agent-b" })).status, 200);
   assert.equal(await busy(), 1);
 });
+
+test("renewSlot caps the TTL and a renew after release does not resurrect the lease", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "native-concurrency-slot-cap-"));
+  const config = join(dir, "wrangler.json");
+  const admin = "fixture-slot-admin";
+  writeFileSync(
+    config,
+    JSON.stringify({
+      name: "native-concurrency-slot-cap-test",
+      main: fileURLToPath(new URL("./fixtures/concurrency-slot-worker.ts", import.meta.url)),
+      compatibility_date: "2026-03-01",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      vars: { ADMIN_SECRET: admin, VAULT_SECRET: "fixture-slot-vault-32-bytes-minimum!", DEFAULT_MODEL: "mock/default" },
+      durable_objects: {
+        bindings: [
+          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "AGENT_DO", class_name: "AgentDO" },
+        ],
+      },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
+    }),
+  );
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  t.after(() => worker.dispose());
+  const origin = "https://slot.test";
+  const fetcher = worker.fetch.bind(worker) as unknown as typeof fetch;
+  const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: admin, name: "slot-cap-owner", initialCreditsUsd: 1 });
+  const slot = async <T>(action: string, body: Record<string, unknown> = {}): Promise<{ status: number; json: T }> => {
+    const res = await worker.fetch(`${origin}/_slot_fixture/${owner.tenantId}/${action}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    return { status: res.status, json: (await res.json()) as T };
+  };
+  const busy = async () => (await slot<{ active: number }>("busy")).json.active;
+
+  // A model-controlled timeout cannot pin a lease for months: renewal is capped at 30 minutes.
+  await slot("acquire", { runId: "run-cap", agentId: "agent-cap" });
+  const huge = await slot<{ expiresAt: number }>("renew", { runId: "run-cap", agentId: "agent-cap", ttlMs: 10_000_000_000 });
+  assert.ok(huge.json.expiresAt <= Date.now() + 30 * 60_000 + 1000, "TTL capped at 30 min");
+  assert.ok(huge.json.expiresAt > Date.now() + 29 * 60_000);
+
+  // A late renew (a waitUntil RPC that lands after the awaited release) must not resurrect the lease.
+  assert.equal(await busy(), 1);
+  await slot("release", { runId: "run-cap" });
+  assert.equal(await busy(), 0);
+  await slot("renew", { runId: "run-cap", agentId: "agent-cap", ttlMs: 60_000 });
+  assert.equal(await busy(), 0, "renew after release left no lease");
+});

@@ -39,6 +39,9 @@ import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { extractApiError, type Env } from "../types.ts";
 
+/** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
+const MAX_VM_EXEC_TIMEOUT_S = 1170;
+
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
@@ -1156,7 +1159,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           command: commandStr,
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
-          timeoutS: options?.timeout ? Math.ceil(options.timeout) : 60,
+          timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,
