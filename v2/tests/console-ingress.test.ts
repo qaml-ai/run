@@ -135,8 +135,8 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
           return Response.json({
             tenantId: "tnt_0123456789abcdef",
             apiKey,
-            email: "octocat@github.com",
-            login: "octocat",
+            email: "stale@camelai.com",
+            login: "stale-operator",
             name: "The Octocat",
             created: true,
           });
@@ -191,6 +191,8 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
   assert.equal(opened?.apiKey, apiKey);
   assert.equal(opened?.provider, "github");
   assert.equal(opened?.email, "octocat@github.com");
+  assert.equal(opened?.login, "octocat");
+  assert.equal(opened?.identityVerified, true);
 
   // 3. /console/v2/me injects Bearer token and augments with signed-in user info
   const meRes = await worker.fetch(
@@ -202,6 +204,53 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
   assert.equal(meJson.email, "octocat@github.com");
   assert.equal(meJson.login, "octocat");
   assert.equal(meJson.signIn, "github");
+});
+
+test("GitHub sessions never replace missing verified email with stored account email", async t => {
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.endsWith("/login/oauth/access_token")) return Response.json({ access_token: "gho_test_token" });
+    if (url.endsWith("/user")) return Response.json({ id: 4242, login: "current-user", email: "unverified@camelai.com" });
+    if (url.endsWith("/user/emails")) return Response.json([{ email: "unverified@camelai.com", primary: true, verified: false }]);
+    throw new Error(`Unexpected external fetch: ${url}`);
+  });
+  const env = {
+    ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
+    ADMIN_SECRET,
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    GITHUB_CLIENT_ID: "gh_client_id",
+    GITHUB_CLIENT_SECRET: "gh_client_secret",
+    V2: {
+      async fetch(request: Request): Promise<Response> {
+        assert.equal(new URL(request.url).pathname, "/v2/admin/console/oauth-login");
+        const body = await request.json() as { email: unknown; login: unknown };
+        assert.equal(body.email, null);
+        assert.equal(body.login, "current-user");
+        return Response.json({
+          tenantId: "tnt_no_verified_email",
+          apiKey: "cr_live_tnt_no_verified_email.test_only",
+          email: "stale@camelai.com",
+          login: "stale-operator",
+          name: "Stored account name",
+          created: false,
+        });
+      },
+    },
+  };
+  const start = await worker.fetch(new Request("https://run.camelai.com/console/auth/github"), env);
+  const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+  const stateCookie = cookiePair(getSetCookies(start), "cr_oauth_state");
+  const callback = await worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test_only&state=${encodeURIComponent(state)}`, {
+    headers: { Cookie: stateCookie },
+  }), env);
+  assert.equal(callback.status, 302);
+  assert.equal(callback.headers.get("location"), "/console/");
+  const cookie = cookiePair(getSetCookies(callback), "cr_console");
+  const session = await openConsoleSession(cookie.slice("cr_console=".length), SESSION_SECRET);
+  assert.equal(session?.email, null);
+  assert.equal(session?.login, "current-user");
+  assert.equal(session?.provider, "github");
+  assert.equal(session?.identityVerified, true);
 });
 
 test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async t => {
@@ -268,8 +317,8 @@ test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async 
           return Response.json({
             tenantId: "tnt_abcdef0123456789",
             apiKey,
-            email: "founder@gmail.com",
-            login: "founder@gmail.com",
+            email: "stale@camelai.com",
+            login: "stale-operator",
             name: "Founder",
             created: false,
           });
@@ -304,6 +353,8 @@ test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async 
   assert.equal(opened?.apiKey, apiKey);
   assert.equal(opened?.provider, "google");
   assert.equal(opened?.email, "founder@gmail.com");
+  assert.equal(opened?.login, "founder@gmail.com");
+  assert.equal(opened?.identityVerified, true);
 });
 
 test("supports email/password signup, login, CSRF enforcement, and logout", async () => {
@@ -358,7 +409,9 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
   );
   assert.equal(signup.status, 201);
   const signupCookie = cookiePair(getSetCookies(signup), "cr_console");
-  assert.equal((await openConsoleSession(signupCookie.slice("cr_console=".length), SESSION_SECRET))?.provider, "password");
+  const signupSession = await openConsoleSession(signupCookie.slice("cr_console=".length), SESSION_SECRET);
+  assert.equal(signupSession?.provider, "password");
+  assert.equal(signupSession?.identityVerified, undefined);
 
   // Wrong password -> 401
   const badLogin = await worker.fetch(
@@ -390,4 +443,18 @@ test("rejects expired or tampered console session cookies", async () => {
 
   const valid = await sealConsoleSession({ apiKey: "cr_live_tnt_1.a_b", exp: Date.now() + 60_000 }, SESSION_SECRET);
   assert.equal(await openConsoleSession(valid, "wrong-secret"), null);
+});
+
+test("only an explicit true identity verification marker survives session opening", async () => {
+  for (const identityVerified of [undefined, false, true]) {
+    const token = await sealConsoleSession({
+      apiKey: "cr_live_tnt_identity.test_only",
+      provider: "github",
+      email: "operator@camelai.com",
+      identityVerified,
+      exp: Date.now() + 60_000,
+    }, SESSION_SECRET);
+    const opened = await openConsoleSession(token, SESSION_SECRET);
+    assert.equal(opened?.identityVerified, identityVerified === true ? true : undefined);
+  }
 });

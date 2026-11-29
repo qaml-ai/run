@@ -10,7 +10,8 @@
  *   2. Valid signed-in `cr_console` session cookie whose verified OAuth/OIDC email ends in
  *      `@camelai.com` or `@qaml.ai` (or matches `OPS_ALLOWED_EMAILS` / `AGENT_ADMIN_EMAILS`),
  *      or GitHub login matches `OPS_ALLOWED_GITHUB`, OR
- *   3. Direct `X-Admin-Key` matching `env.ADMIN_SECRET` (for operator API calls / scripts).
+ *   3. Direct `X-Admin-Key` matching `env.ADMIN_SECRET` (for operator API calls / scripts), OR
+ *   4. Only at `/ops/mcp`, a resource-bound v2 OAuth token with the same verified operator identity.
  */
 
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -99,8 +100,32 @@ function isAllowedEmail(email: string, extraAllowedEmails: Set<string>): boolean
 }
 
 type OpsAuthResult =
-  | { ok: true; viewer: string; method: "admin_key" | "cloudflare_access" | "console_session" }
+  | { ok: true; viewer: string; method: "admin_key" | "cloudflare_access" | "console_session" | "oauth" }
   | { ok: false; reason: "unauthenticated" | "forbidden"; viewer?: string };
+
+function authorizeOperatorIdentity(
+  identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null },
+  env: OpsEnv,
+  method: "console_session" | "oauth",
+): OpsAuthResult {
+  const allowedEmails = new Set([
+    ...parseCsvLower(env.OPS_ALLOWED_EMAILS),
+    ...parseCsvLower(env.AGENT_ADMIN_EMAILS),
+  ]);
+  const allowedGithub = parseCsvLower(env.OPS_ALLOWED_GITHUB);
+  const isVerifiedOAuth = identity.provider === "github" || identity.provider === "google";
+  if (isVerifiedOAuth && identity.email && isAllowedEmail(identity.email, allowedEmails)) {
+    return { ok: true, viewer: identity.email.toLowerCase(), method };
+  }
+  if (identity.provider === "github" && identity.login && allowedGithub.has(identity.login.toLowerCase())) {
+    return { ok: true, viewer: identity.email || identity.login, method };
+  }
+  return {
+    ok: false,
+    reason: "forbidden",
+    viewer: identity.email || identity.login || identity.tenantId || "signed-in user",
+  };
+}
 
 export function resolveCloudflareAccessIssuer(rawTeam: string | undefined): URL | null {
   const team = rawTeam?.trim();
@@ -194,25 +219,27 @@ export async function authorizeOpsRequest(request: Request, env: OpsEnv): Promis
   if (rawCookie && env.CONSOLE_SESSION_SECRET) {
     const session = await openConsoleSession(rawCookie, env.CONSOLE_SESSION_SECRET);
     if (session) {
-      const allowedEmails = new Set([
-        ...parseCsvLower(env.OPS_ALLOWED_EMAILS),
-        ...parseCsvLower(env.AGENT_ADMIN_EMAILS),
-      ]);
-      const allowedGithub = parseCsvLower(env.OPS_ALLOWED_GITHUB);
-      const isVerifiedOAuth = session.provider === "github" || session.provider === "google";
+      return authorizeOperatorIdentity(session, env, "console_session");
+    }
+  }
 
-      if (isVerifiedOAuth && session.email && isAllowedEmail(session.email, allowedEmails)) {
-        return { ok: true, viewer: session.email.toLowerCase(), method: "console_session" };
+  // V2-L3: only the MCP resource accepts OAuth. Validate in the worker that owns
+  // the existing token store, then apply exactly the console identity policy.
+  if (new URL(request.url).pathname === "/ops/mcp" && env.ADMIN_SECRET) {
+    const authorization = request.headers.get("authorization");
+    if (/^Bearer\s+aro_/i.test(authorization ?? "")) {
+      const response = await env.V2.fetch(new Request(new URL("/v2/admin/ops/oauth-identity", request.url), {
+        headers: { Authorization: authorization!, "X-Admin-Key": env.ADMIN_SECRET },
+      }));
+      if (response.ok) {
+        const identity = await response.json() as {
+          tenantId: string; email: string | null; login: string | null; provider: string | null;
+        };
+        return authorizeOperatorIdentity(identity, env, "oauth");
       }
-      if (session.provider === "github" && session.login && allowedGithub.has(session.login.toLowerCase())) {
-        return { ok: true, viewer: session.email || session.login, method: "console_session" };
+      if (response.status !== 401) {
+        throw new Error("Unable to validate ops OAuth credentials");
       }
-
-      return {
-        ok: false,
-        reason: "forbidden",
-        viewer: session.email || session.login || session.tenantId || "signed-in user",
-      };
     }
   }
 
@@ -297,7 +324,15 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     if (isApi || isMcp) {
       return Response.json(
         { error: auth.reason === "forbidden" ? "admin_required" : "sign_in_required" },
-        { status: auth.reason === "forbidden" ? 403 : 401, headers: { "Cache-Control": "no-store" } },
+        {
+          status: auth.reason === "forbidden" ? 403 : 401,
+          headers: {
+            "Cache-Control": "no-store",
+            ...(isMcp && auth.reason === "unauthenticated" ? {
+              "WWW-Authenticate": `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/ops/mcp"`,
+            } : {}),
+          },
+        },
       );
     }
     if (auth.reason === "forbidden") {

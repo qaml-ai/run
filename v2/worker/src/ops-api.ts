@@ -51,7 +51,7 @@ import {
 } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { verifyAdminHeader } from "./auth.ts";
-import { listAllOAuthGrants, listTenantOAuthGrants, type OAuthGrantRecord } from "./oauth.ts";
+import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
 import {
   loadAllSignupSources,
   normalizeSignupSource,
@@ -1947,6 +1947,25 @@ export async function recordOpsTenantRegistration(
 }
 
 export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
+  // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
+  // same token resolver as hosted MCP and returns only its verified identity.
+  app.get("/v2/admin/ops/oauth-identity", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const bearer = /^Bearer\s+(\S+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
+    const identity = bearer ? await resolveOAuthAccessToken(
+      c.env, bearer, c.executionCtx, `${oauthResourceOriginFor(c.req.raw, c.env)}/ops/mcp`,
+    ) : null;
+    if (!identity || !(await getTenantStub(c.env, identity.tenantId).getProfile())) {
+      return c.json({ error: "invalid_token" }, 401, { "Cache-Control": "no-store" });
+    }
+    return c.json({
+      tenantId: identity.tenantId,
+      email: identity.email,
+      login: identity.login,
+      provider: identity.provider,
+    }, 200, { "Cache-Control": "no-store" });
+  });
+
   app.get("/v2/admin/ops/me", (c) => {
     requireAdmin(c.env, c.req.raw);
     const viewer = c.req.header("x-ops-viewer")?.trim() || "admin";
