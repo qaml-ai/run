@@ -25,8 +25,17 @@ import (
 //   - On unprivileged hosts (e.g. local Linux dev UID 1000 without CAP_SYS_ADMIN):
 //     falls back to single-layer unprivileged CowFuse via fusermount3.
 func MountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, nil)
+}
+
+// MountBestOwned gives workspace files to the tenant without granting daemon privileges.
+func MountBestOwned(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner) (*MountSession, error) {
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner)
+}
+
+func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner) (*MountSession, error) {
 	if os.Geteuid() == 0 {
-		sess, err := MountOverlay(ctx, manifest, fetcher, stateDir, mountDir)
+		sess, err := mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, owner)
 		if err == nil {
 			return sess, nil
 		}
@@ -36,12 +45,17 @@ func MountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, s
 	return MountWithConfig(ctx, manifest, fetcher, stateDir, mountDir, MountConfig{
 		WritebackCache: false,
 		CacheTTLSec:    0,
+		Owner:          owner,
 	})
 }
 
 // MountOverlay mounts Read-Only Lazy FUSE at stateDir/lower, a RAM tmpfs at stateDir/ovstate
 // (holding upper/ and work/), and native kernel overlayfs at mountDir.
 func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
+	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil)
+}
+
+func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner) (*MountSession, error) {
 	lowerDir := filepath.Join(stateDir, "lower")
 	ovState := filepath.Join(stateDir, "ovstate")
 	for _, p := range []string{lowerDir, ovState, mountDir} {
@@ -65,10 +79,20 @@ func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 		return nil, err
 	}
 
+	if owner != nil {
+		if err := os.Chown(upperDir, int(owner.UID), int(owner.GID)); err != nil {
+			if onTmpfs {
+				_ = unix.Unmount(ovState, unix.MNT_DETACH)
+			}
+			return nil, fmt.Errorf("set workspace owner: %w", err)
+		}
+	}
+
 	// Mount Read-Only Lazy FUSE as lowerdir with long dentry/attr TTL.
 	roSess, err := MountWithConfig(ctx, manifest, fetcher, filepath.Join(stateDir, "ro-state"), lowerDir, MountConfig{
 		CacheTTLSec: 3600,
 		ReadOnly:    true,
+		Owner:       owner,
 	})
 	if err != nil {
 		if onTmpfs {
@@ -299,47 +323,55 @@ func (s *MountSession) ApplyOps(ops []LiveOp) error {
 	s.ovMu.Lock()
 	defer s.ovMu.Unlock()
 
+	uid, gid := os.Getuid(), os.Getgid()
+	if s.Server != nil {
+		uid, gid = int(s.Server.uid), int(s.Server.gid)
+	}
+	writer, err := openWorkspaceWriter(s.MountDir, uid, gid)
+	if err != nil {
+		return err
+	}
+	defer writer.close()
+
 	for _, op := range ops {
 		switch op.Kind {
 		case "put":
-			clean := strings.Trim(path.Clean(op.Path), "/")
-			if clean == "" || clean == "." {
-				continue
-			}
-			dst := filepath.Join(s.MountDir, filepath.FromSlash(clean))
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			clean, err := applyPath(op.Path)
+			if err != nil {
 				return err
 			}
-			perm := os.FileMode(op.Mode & 0o777)
+			perm := op.Mode & 0o777
 			if perm == 0 {
 				perm = 0o644
 			}
-			if err := os.WriteFile(dst, op.Data, perm); err != nil {
+			if err := writer.put(clean, op.Data, perm); err != nil {
 				return err
 			}
-			s.ovBaseline[clean] = commitSig{hash: sha256.Sum256(op.Data), mode: S_IFREG | uint32(perm)}
+			s.ovBaseline[clean] = commitSig{hash: sha256.Sum256(op.Data), mode: S_IFREG | perm}
 			s.ovTouchLocked(clean)
 		case "delete":
-			clean := strings.Trim(path.Clean(op.Path), "/")
-			if clean == "" || clean == "." {
-				continue
+			clean, err := applyPath(op.Path)
+			if err != nil {
+				return err
 			}
-			dst := filepath.Join(s.MountDir, filepath.FromSlash(clean))
-			_ = os.RemoveAll(dst)
+			if err := writer.remove(clean); err != nil {
+				return err
+			}
 			delete(s.ovBaseline, clean)
 			s.ovTouchLocked(clean)
 		case "move":
-			fromClean := strings.Trim(path.Clean(op.From), "/")
-			toClean := strings.Trim(path.Clean(op.Path), "/")
-			if fromClean == "" || toClean == "" || fromClean == toClean {
-				continue
-			}
-			src := filepath.Join(s.MountDir, filepath.FromSlash(fromClean))
-			dst := filepath.Join(s.MountDir, filepath.FromSlash(toClean))
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			fromClean, err := applyPath(op.From)
+			if err != nil {
 				return err
 			}
-			if err := os.Rename(src, dst); err != nil {
+			toClean, err := applyPath(op.Path)
+			if err != nil {
+				return err
+			}
+			if fromClean == toClean {
+				continue
+			}
+			if err := writer.move(fromClean, toClean); err != nil {
 				return err
 			}
 			if sig, ok := s.ovBaseline[fromClean]; ok {

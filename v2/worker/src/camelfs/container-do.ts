@@ -28,8 +28,17 @@ export const EXEC_CALL_GRACE_MS = 30_000;
 
 export class CamelfsContainerDO extends DurableObject<Env> {
   private readonly port = 8080;
+  private starting?: Promise<Awaited<ReturnType<CamelfsContainerDO["startContainer"]>>>;
 
-  private async ensureStarted(opts?: { enableInternet?: boolean }): Promise<{
+  private ensureStarted(opts?: { enableInternet?: boolean }) {
+    if (!this.starting) {
+      this.starting = this.startContainer(opts).finally(() => { this.starting = undefined; });
+    }
+    return this.starting;
+  }
+
+  private async startContainer(opts?: { enableInternet?: boolean }): Promise<{
+    controlToken: string;
     container: Container;
     coldStarted: boolean;
     bootMs: number;
@@ -40,11 +49,17 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       throw new ApiError(500, "container_unavailable", "ctx.container is not bound on CamelfsContainerDO");
     }
     const t0 = Date.now();
+    let controlToken = await this.ctx.storage.get<string>("daemon-control-token-v1");
+    // An instance started before daemon authentication must never receive a control request.
+    if (container.running && !controlToken) await container.destroy();
     if (!container.running) {
+      controlToken = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+      await this.ctx.storage.put("daemon-control-token-v1", controlToken);
       const images = (container as unknown as { images?: Record<string, string> }).images;
       const imageRef = images?.camelfs ?? (images ? Object.values(images)[0] : undefined);
       const startOpts: Record<string, unknown> = {
         enableInternet: opts?.enableInternet ?? true,
+        env: { CAMELFS_DAEMON_TOKEN: controlToken },
       };
       if (imageRef) {
         startOpts.image = imageRef;
@@ -54,8 +69,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       container.start(startOpts as Parameters<Container["start"]>[0]);
 
       try {
-        const execReadyMs = await this.waitForDaemon(container, t0);
-        return { container, coldStarted: true, bootMs: Date.now() - t0, execReadyMs };
+        const execReadyMs = await this.waitForDaemon(container, t0, controlToken);
+        return { container, controlToken, coldStarted: true, bootMs: Date.now() - t0, execReadyMs };
       } catch (err) {
         // start() already ran: a container that never answered is still billed until destroyed.
         await this.destroyContainer().catch((destroyErr) => {
@@ -64,10 +79,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         throw err;
       }
     }
-    return { container, coldStarted: false, bootMs: 0, execReadyMs: 0 };
+    return { container, controlToken: controlToken!, coldStarted: false, bootMs: 0, execReadyMs: 0 };
   }
 
-  private async waitForDaemon(container: Container, t0: number): Promise<number> {
+  private async waitForDaemon(container: Container, t0: number, controlToken: string): Promise<number> {
     const containerWithExtras = container as unknown as {
       monitor?: () => Promise<void>;
       exec?: (
@@ -113,13 +128,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     while (Date.now() < deadline) {
       try {
         const res = await tcp.fetch("http://container/healthz", {
+          headers: { "X-Camelfs-Daemon-Token": controlToken },
           signal: AbortSignal.timeout(2_000),
         });
-        if (res.ok) {
+        if (res.ok && res.headers.get("X-Camelfs-Daemon-Protocol") === "2") {
           await res.body?.cancel().catch(() => {});
           return execReadyMs;
         }
-        lastErr = `HTTP ${res.status}`;
+        lastErr = res.ok ? "daemon authentication protocol is missing" : `HTTP ${res.status}`;
         await res.body?.cancel().catch(() => {});
       } catch (err) {
         lastErr = err instanceof Error ? err.message : String(err);
@@ -175,13 +191,16 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     await this.armOrphanAlarm(bound + 60_000);
-    const { container, coldStarted, bootMs, execReadyMs } = await this.ensureStarted({
+    const { container, controlToken, coldStarted, bootMs, execReadyMs } = await this.ensureStarted({
       enableInternet: true,
     });
     const tcp = container.getTcpPort(this.port);
     const res = await tcp.fetch(`http://container${path}`, {
       method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      headers: {
+        "X-Camelfs-Daemon-Token": controlToken,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
       body,
       signal: AbortSignal.timeout(bound),
     });
@@ -221,12 +240,16 @@ export async function callContainerDaemon<T>(
   let text: string;
 
   if (env.CAMELFS_CONTAINER_URL) {
+    if (!env.CAMELFS_CONTAINER_TOKEN) {
+      throw new ApiError(503, "container_auth_missing", "CAMELFS_CONTAINER_TOKEN is required for the local daemon override");
+    }
     const base = env.CAMELFS_CONTAINER_URL.replace(/\/+$/, "");
     const res = await fetch(`${base}${path}`, {
       method,
       headers: {
         ...(bodyStr !== undefined ? { "Content-Type": "application/json" } : {}),
         "X-Camel-Vm-Id": vmId,
+        "X-Camelfs-Daemon-Token": env.CAMELFS_CONTAINER_TOKEN,
       },
       body: bodyStr,
       signal: AbortSignal.timeout(Math.min(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS)),

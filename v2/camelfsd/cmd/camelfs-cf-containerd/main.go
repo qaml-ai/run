@@ -73,13 +73,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 	}
 	cmd := exec.Command("bash", "--noprofile", "--norc")
 	cmd.Dir = p.baseDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := append([]string(nil), os.Environ()...)
-	env = append(env, "HOME="+p.baseDir)
-	for k, v := range p.initEnv {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
+	configureTenantCommand(cmd, p.baseDir, p.initEnv)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -360,9 +354,8 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	baseDir := filepath.Join(d.rootDir, req.VMID)
-	stateDir := filepath.Join(baseDir, "state")
-	mountDir := filepath.Join(baseDir, "workspace")
-	if err := os.MkdirAll(mountDir, 0o755); err != nil {
+	stateDir, mountDir, err := prepareSessionDirs(baseDir)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
@@ -372,7 +365,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		token:   req.InternalToken,
 		client:  d.httpCli,
 	}
-	mnt, err := cfcontainer.MountBest(context.Background(), req.Tree, fetcher, stateDir, mountDir)
+	mnt, err := cfcontainer.MountBestOwned(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner())
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
 		writeErr(w, http.StatusInternalServerError, "fuse_mount_failed", err.Error())
@@ -704,6 +697,16 @@ func main() {
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
 	flag.Parse()
 
+	if err := hardenDaemon(); err != nil {
+		log.Fatalf("daemon isolation: %v", err)
+	}
+	controlToken := os.Getenv("CAMELFS_DAEMON_TOKEN")
+	if len(controlToken) < 32 {
+		log.Fatal("CAMELFS_DAEMON_TOKEN must contain at least 32 bytes")
+	}
+	// Never inherit the control credential into child processes.
+	_ = os.Unsetenv("CAMELFS_DAEMON_TOKEN")
+
 	rootDir := *dataDir
 	if rootDir == "" {
 		var err error
@@ -714,23 +717,13 @@ func main() {
 		defer os.RemoveAll(rootDir)
 	}
 	srv := newDaemonServer(rootDir)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	})
-	mux.HandleFunc("GET /probe", srv.handleProbe)
-	mux.HandleFunc("POST /mount", srv.handleMount)
-	mux.HandleFunc("POST /exec", srv.handleExec)
-	mux.HandleFunc("POST /collect_delta", srv.handleCollectDelta)
-	mux.HandleFunc("POST /ack_delta", srv.handleAckDelta)
-	mux.HandleFunc("POST /apply_ops", srv.handleApplyOps)
-	mux.HandleFunc("POST /read_file", srv.handleReadFile)
-	mux.HandleFunc("POST /list_files", srv.handleListFiles)
-	mux.HandleFunc("POST /grep_files", srv.handleGrepFiles)
-	mux.HandleFunc("GET /stats", srv.handleStats)
-	mux.HandleFunc("POST /unmount", srv.handleUnmount)
-
-	httpSrv := &http.Server{Addr: *listen, Handler: mux}
+	if err := os.MkdirAll(rootDir, 0o711); err != nil {
+		log.Fatalf("mkdir data-dir: %v", err)
+	}
+	if err := os.Chmod(rootDir, 0o711); err != nil {
+		log.Fatalf("protect data-dir: %v", err)
+	}
+	httpSrv := &http.Server{Addr: *listen, Handler: srv.handler(controlToken)}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {

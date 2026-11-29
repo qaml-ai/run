@@ -12,7 +12,9 @@
   Immutable reads return stored link bytes; live reads refuse links. Deployment pending.
 - V2-L3 (high): the container daemon accepts unauthenticated control requests and
   tenant commands run as root in its PID namespace. Tenant code can read the daemon's
-  memory and change its mount. Open pending the separate container isolation fix.
+  memory and change its mount. Fixed in the separate daemon isolation commit:
+  authenticated control, unprivileged shells, protected process memory and state,
+  and safe root writes through tenant-controlled paths. Deployment pending.
 
 ## Blob ownership
 
@@ -59,3 +61,61 @@ is accepted without either configured secret.
    or restore the compromised key.
 
 These are operator actions, not actions executed by this change.
+
+## Human-operated rollout: C
+
+1. Finish the A+B rollout first. Drain/checkpoint legitimate running work and stop
+   existing sessions before changing daemon authentication. Destroying an old
+   container can discard its uncommitted workspace.
+2. Build and upload the C image, then deploy the C Worker selecting that image as
+   one coordinated release. Do not switch the image alone under the A+B Worker:
+   it cannot supply the new daemon credential. The new Worker requires protocol
+   version 2 in authenticated readiness responses, so an old image fails closed.
+3. Replace every pre-C container and let its Durable Objects sleep so deferred
+   updates activate. The new container DO also destroys a running instance that
+   has no persisted control token before proxying any request. This is a safety
+   net, not a substitute for draining work or verifying fleet replacement.
+4. Smoke-test an actual new Cloudflare container: authorized exec and checkpoint,
+   unauthenticated control rejection, tenant UID 1000, zero effective capabilities,
+   `NoNewPrivs: 1`, and denied opens of `/proc/1/environ` and `/proc/1/mem`. Verify
+   normal file edits and a subsequent reboot/restore before reopening access.
+
+The Worker generates a fresh 256-bit daemon token on each container start and
+stores it only in that container DO. It passes the token in the daemon's startup
+environment, then on internal HTTP requests. The daemon fails startup without a
+token, removes it from the environment inherited by children, and authenticates
+every endpoint, including health and probe. No operator-managed daemon secret is
+needed in production. `CAMELFS_CONTAINER_TOKEN` is only for the local daemon URL
+override and must match the local daemon's `CAMELFS_DAEMON_TOKEN`.
+
+Before serving requests, the daemon re-execs with `no_new_privs` inherited by all
+runtime threads and disables process dumpability. Tenant bash runs at UID/GID
+1000 with no supplementary groups and an explicit environment. Root retains
+the capabilities required for FUSE/overlay mounts. FUSE/workspace files belong
+to the tenant; daemon state is root-only. Root file operations use no-follow
+directory descriptors and atomic replacement so symlinks or hardlinks cannot
+turn a file edit into a write to daemon-owned files.
+
+Residual boundary: tenant and daemon share the container kernel, PID namespace,
+and network namespace. Tenant code can see process IDs and contact port 8080,
+but cannot authenticate, read daemon memory/environment, or regain privileges
+through setuid/file-capability executables. HTTP is confined to this VM; tenant
+processes lack raw-socket/network-admin capabilities. Kernel vulnerabilities and
+resource exhaustion remain outside this fix. Do not grant tenant processes root
+or additional capabilities.
+
+## Validation
+
+The local suite covers scoped blob reads, old-route rejection, distinct mount
+capabilities, durable ownership across pruning/forks, committed absolute and
+relative symlinks, daemon authentication, root-write confinement, and real shell
+process isolation. The root-run process test denies both daemon-PID and PID-1
+environment/memory opens and writes successfully to its tenant-owned workspace.
+The container image builds. A smoke test of that exact image with the daemon as
+PID 1 verifies UID 1000, zero effective capabilities, `no_new_privs`, denied PID-1
+memory/environment access, authenticated control, real FUSE writes and symlink
+refusal. All five native Cloudflare camelFS integration tests
+and all three VM recovery tests pass using local workerd and a privileged
+Docker/FUSE test container. The scoped-blob and lineage-maintenance workerd tests,
+the complete camelfsd Go suite, and the v2 typecheck also pass. Checks ran one at
+a time. Actual Cloudflare deployment and fleet replacement remain operator work.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
 const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
 const INTERNAL_SECRET = "test-cf-camelfs-internal-blob-secret";
+const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -33,7 +34,7 @@ async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
   let lastErr: unknown;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
       if (res.ok) return;
     } catch (err) {
       lastErr = err;
@@ -61,6 +62,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cf-camelfs-"));
+    chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
 
     // 1. Build and start the Cloudflare Container FUSE daemon locally
     const binPath = join(tempDir, "camelfs-cf-containerd");
@@ -74,7 +76,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     containerProc = spawn(
       binPath,
       ["--listen", `127.0.0.1:${containerPort}`, "--data-dir", join(tempDir, "container-data")],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CAMELFS_DAEMON_TOKEN: DAEMON_TOKEN } },
     );
     await waitForHealth(`${containerUrl}/healthz`);
 
@@ -104,6 +106,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
             CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
             CAMELFS_INTERNAL_SECRET: INTERNAL_SECRET,
             CAMELFS_CONTAINER_URL: containerUrl,
+            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             DEFAULT_MODEL: "mock/default",
           },
           r2_buckets: [
@@ -156,6 +159,16 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
       });
     }
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("V2-L3: the daemon rejects unauthenticated control requests", async () => {
+    for (const [method, path] of [["GET", "/healthz"], ["POST", "/exec"], ["POST", "/mount"], ["POST", "/collect_delta"]]) {
+      const denied = await fetch(`${containerUrl}${path}`, { method });
+      assert.equal(denied.status, 401, path);
+    }
+    const allowed = await fetch(`${containerUrl}/healthz`, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
+    assert.equal(allowed.status, 200);
+    assert.equal(allowed.headers.get("X-Camelfs-Daemon-Protocol"), "2");
   });
 
   it("1. Repo CRUD, hot DO SQLite cache, async R2 archival, history, restore, and O(1) fork work natively on Cloudflare DO + R2", async () => {
