@@ -19,7 +19,13 @@ export default {
     const body = await request.json() as Parameters<RuntimeLineageDO["write"]>[0] & { target: string };
     let result: unknown;
     switch (match[2]) {
-      case "create": result = await stub.createLineage({ lineage: match[1]!, tenantId: `tenant-${match[1]}` }); break;
+      case "create": {
+        const tenantId = `tenant-${match[1]}`;
+        const tenant = env.TENANT_DO.getByName(tenantId);
+        await tenant.initTenant({ tenantId, name: "Security fixture", keyId: "key", keyHash: "hash", keyPrefix: "test" });
+        result = await stub.createLineage({ lineage: match[1]!, tenantId });
+        break;
+      }
       case "write": result = await stub.write(body); break;
       case "boot": result = await stub.bootOrReuseVm({ lineage: match[1]!, holder: "fixture" }); break;
       case "forget": result = await stub.forgetBlobIndex(); break;
