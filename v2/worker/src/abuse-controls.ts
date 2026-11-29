@@ -48,7 +48,14 @@ export function abuseConfig(env: Env) {
 
 /** Synchronous SQL decisions keep admissions atomic across every Worker isolate. */
 export class TenantAbuseControls {
-  constructor(private storage: DurableObjectStorage, private env: Env, private profile: () => Profile) {
+  private storage:DurableObjectStorage;
+  private env:Env;
+  private profile:()=>Profile;
+
+  constructor(storage: DurableObjectStorage, env: Env, profile: () => Profile) {
+    this.storage=storage;
+    this.env=env;
+    this.profile=profile;
     storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS abuse_state (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT, overrides TEXT, reason TEXT, suspended_at INTEGER);
       INSERT OR IGNORE INTO abuse_state(id) VALUES(1);
