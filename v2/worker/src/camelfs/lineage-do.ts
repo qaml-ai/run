@@ -1,6 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
 import { randomId } from "../crypto.ts";
-import { deriveCamelfsBlobCapability } from "./blob-capability.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -420,8 +419,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   /** Only hashes from this lineage's trusted trees may reach the shared object store. */
-  async readOwnedBlob(hash: string): Promise<Uint8Array | null> {
-    if (!this.getLineageMeta()) return null;
+  async ownsBlob(hash: string): Promise<boolean> {
+    if (!this.getLineageMeta()) return false;
     const owns = () => this.sql.exec(`SELECT 1 FROM blob_index WHERE hash = ?`, hash).toArray().length > 0;
     if (!owns()) {
       // Existing lineages predate blob_index. Backfill their current refs and live VM snapshots,
@@ -431,14 +430,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')`)
         .toArray() as unknown as Array<{ hash: string }>;
       for (const tree of trees) if (tree.hash) await this.getTreeFast(tree.hash);
-      if (!owns()) return null;
+      if (!owns()) return false;
     }
-    try {
-      return await this.getBlobFast(hash);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) return null;
-      throw err;
-    }
+    return true;
   }
 
   private countOutbox(): number {
@@ -1742,21 +1736,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     const vmId = encodeVmId(meta.lineage);
 
-    const selfBase = (this.env.CAMELFS_SELF_URL || "").replace(/\/+$/, "");
-    if (!selfBase) {
-      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
-      throw new ApiError(
-        503,
-        "camelfs_not_configured",
-        "CAMELFS_SELF_URL must be configured so containers can fetch lazy FUSE blobs",
-      );
-    }
-    const internalToken = await deriveCamelfsBlobCapability(this.env, meta.lineage);
-    const blobPath = `/internal/camelfs/lineages/${encodeURIComponent(meta.lineage)}/objects`;
-    const blobBaseUrl = selfBase.endsWith("/v2")
-      ? `${selfBase}${blobPath}`
-      : `${selfBase}/v2${blobPath}`;
-
     try {
       await callContainerDaemon(this.env, vmId, "/mount", "POST", {
         vmId,
@@ -1765,8 +1744,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         commit: lease.commit,
         tree,
         env: req.env ?? {},
-        blobBaseUrl,
-        internalToken,
       });
     } catch (err) {
       // The container may already be running (mount or probe failed after start): stop it, or it is

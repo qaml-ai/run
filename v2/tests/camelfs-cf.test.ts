@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
@@ -10,11 +10,11 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
 const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
-const INTERNAL_SECRET = "test-cf-camelfs-internal-blob-secret";
 const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
 
 async function getFreePort(): Promise<number> {
@@ -55,7 +55,7 @@ interface StorageStatsView {
 
 describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLineageDO + R2 <-> live FUSE containerd)", () => {
   let tempDir: string;
-  let containerProc: ChildProcess | undefined;
+  let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
   let containerUrl: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
   let workerUrl: string;
@@ -71,14 +71,13 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
       stdio: "pipe",
     });
 
-    const containerPort = await getFreePort();
-    containerUrl = `http://127.0.0.1:${containerPort}`;
-    containerProc = spawn(
-      binPath,
-      ["--listen", `127.0.0.1:${containerPort}`, "--data-dir", join(tempDir, "container-data")],
-      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CAMELFS_DAEMON_TOKEN: DAEMON_TOKEN } },
-    );
-    await waitForHealth(`${containerUrl}/healthz`);
+    containers = await startLocalCamelfsHarness({
+      binaryPath: binPath,
+      dataDir: tempDir,
+      controlToken: DAEMON_TOKEN,
+      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
+    });
+    containerUrl = containers.controlUrl;
 
     // 2. Start real Cloudflare workerd with CAMELFS_BACKEND=cloudflare (NO external camelfsd!)
     const workerPort = await getFreePort();
@@ -93,18 +92,16 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
         {
           ...baseConfig,
           name: "camelrun-v2-cf-camelfs-test",
-          main: join(ROOT, "worker/src/index.ts"),
+          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
           vars: {
             ADMIN_SECRET,
             VAULT_SECRET,
             CAMELFS_BACKEND: "cloudflare",
             CAMELFS_URL: "",
-            CAMELFS_SELF_URL: workerUrl,
             // Tiny storage budgets so the maintenance pass actually prunes in test 1.
             CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",
             CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "1",
             CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
-            CAMELFS_INTERNAL_SECRET: INTERNAL_SECRET,
             CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             DEFAULT_MODEL: "mock/default",
@@ -147,17 +144,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
 
   after(async () => {
     await worker?.dispose().catch(() => {});
-    const proc = containerProc;
-    if (proc && proc.exitCode === null && proc.signalCode === null) {
-      await new Promise<void>((resolve) => {
-        proc.once("exit", () => resolve());
-        proc.kill("SIGTERM");
-        setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
-          resolve();
-        }, 3000);
-      });
-    }
+    await containers?.close();
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -168,7 +155,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     }
     const allowed = await fetch(`${containerUrl}/healthz`, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
     assert.equal(allowed.status, 200);
-    assert.equal(allowed.headers.get("X-Camelfs-Daemon-Protocol"), "2");
+    assert.equal(allowed.headers.get("X-Camelfs-Daemon-Protocol"), "3");
   });
 
   it("1. Repo CRUD, hot DO SQLite cache, async R2 archival, history, restore, and O(1) fork work natively on Cloudflare DO + R2", async () => {

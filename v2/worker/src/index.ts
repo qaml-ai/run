@@ -19,9 +19,8 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { CamelfsContainerDO } from "./camelfs/container-do.ts";
+import { CamelfsBlobGateway, CamelfsContainerDO } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
-import { verifyCamelfsBlobCapability } from "./camelfs/blob-capability.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import {
@@ -107,7 +106,7 @@ import {
   processEventsQueueBatch,
 } from "./webhooks.ts";
 
-export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO };
+export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway };
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -145,32 +144,7 @@ app.get("/v2", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 
-// ---- Internal Native Cloudflare camelFS Endpoints (Container Lazy FUSE + Migration) ----
-// V2-L1: revoke the old global-token route immediately; no compatibility fallback.
-app.get("/v2/internal/camelfs/objects/:hash", (c) => c.body(null, 404, { "Cache-Control": "private, no-store" }));
-app.get("/v2/internal/camelfs/lineages/:lineage/objects/:hash", async (c) => {
-  c.header("Cache-Control", "private, no-store");
-  const lineage = c.req.param("lineage");
-  const provided = c.req.header("X-Camelfs-Internal-Token") ?? "";
-  if (!await verifyCamelfsBlobCapability(c.env, lineage, provided)) {
-    throw new ApiError(401, "unauthorized", "invalid internal camelfs blob token");
-  }
-  const hash = c.req.param("hash");
-  if (!/^[a-f0-9]{64}$/.test(hash)) {
-    throw new ApiError(400, "invalid_request", "invalid sha256 object hash");
-  }
-  const data = await getCamelfsLineageStub(c.env, lineage).readOwnedBlob(hash);
-  if (data === null) return c.body(null, 404);
-  return new Response(data, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Cache-Control": "private, no-store",
-      ETag: `"${hash}"`,
-    },
-  });
-});
-
+// ---- Internal Native Cloudflare camelFS Admin Endpoints ----
 app.get("/v2/internal/camelfs/lineages/:lineage/outbox", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
