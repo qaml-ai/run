@@ -184,7 +184,7 @@ export function assertPlatformModelPriced(rawModel: string, isByok: boolean): vo
     400,
     "model_price_unknown",
     `Model '${rawModel}' has no known price, so it cannot be billed to platform credits. ` +
-      "Choose a model from GET /v1/models, or add your own provider key (BYOK) to use it.",
+      "Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.",
   );
 }
 

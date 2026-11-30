@@ -2580,7 +2580,7 @@ export class PiAgentEngine {
     if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model)) {
       return failImmediately(
         "model_price_unknown",
-        `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v1/models, or add your own provider key (BYOK) to use it.`,
+        `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
       );
     }
 
