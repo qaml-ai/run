@@ -1699,7 +1699,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       status = await (await fetch(`${control}?runId=${queued.id}`)).json();
     } while (status !== "completed" && Date.now() < deadline);
     assert.equal(status, "completed");
-    assert.equal(await (await fetch(`${control}?runId=${paused.id}`)).json(), "failed");
+    // pi owns expiry: the expired question is answered for the person and the run goes on.
+    assert.equal(await (await fetch(`${control}?runId=${paused.id}`)).json(), "completed");
     const replay = await agent.run("Do not run this again", { idempotencyKey: "queued" });
     assert.equal(replay.id, queued.id);
     const messages = await agent.history();

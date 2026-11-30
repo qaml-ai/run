@@ -1177,53 +1177,24 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
-  private async expirePendingInputRow(
-    inp: { id: string; run_id: string; tool_call_id: string; prompt_json: string | null },
-    now: number,
-  ): Promise<boolean> {
+  /**
+   * Safety net for an input row that is past its deadline while pi has not woken its parked call yet (a late
+   * alarm, or an answer that arrived after the deadline). pi owns expiry: the call wakes at its `until`,
+   * returns the expired result and the run continues (see `PiAgentEngine.handleInputExpired`). This only
+   * marks the row expired and says so, once; it never fails or aborts the run.
+   */
+  private expirePendingInputRow(
+    inp: { id: string; run_id: string },
+  ): boolean {
     const updatedInput = this.ctx.storage.sql.exec(
       `UPDATE inputs SET status = 'expired', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
       inp.id,
     );
     if (!updatedInput.rowsWritten) return false;
-
-    let recordExpiry = false;
-    if (this.env.ANALYTICS) {
-      try {
-        recordExpiry = this.ctx.storage.sql.exec<{ status: string }>(
-          "SELECT status FROM runs WHERE id = ?1 LIMIT 1", inp.run_id,
-        ).toArray()[0]?.status === "input_required";
-      } catch {
-        // Keep analytics reads out of the input-expiry failure path.
-      }
-    }
-    const expired = this.ctx.storage.sql.exec(
-      `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('input_required', 'cancelled')`,
-      JSON.stringify({ code: "input_expired", message: "Pending human input timed out" }),
-      now,
-      inp.run_id,
-    );
-    // A cancelled run already has a terminal datapoint, even if an old input remains pending.
-    if (expired.rowsWritten > 0 && recordExpiry) this.recordTerminalRunAnalytics(inp.run_id);
-
-    await this.ensurePiEngine().abortExpiredInput(inp).catch(() => {});
-
     this.recordAndBroadcastEvent(inp.run_id, "input_resolved", {
       id: inp.id,
       status: "expired",
     });
-
-    if (!expired.rowsWritten) return true;
-
-    this.recordAndBroadcastEvent(inp.run_id, "run_failed", {
-      runId: inp.run_id,
-      error: { code: "input_expired", message: "Pending human input timed out" },
-    });
-    const failedRec = this.materializeRunRecord(inp.run_id);
-    const followerIds = this.followerIdsFor(inp.run_id);
-    this.finalizeFollowers(failedRec, followerIds);
-    this.notifyRunWaiters(inp.run_id);
-    for (const id of followerIds) this.notifyRunWaiters(id);
     return true;
   }
 
@@ -1669,14 +1640,7 @@ export class AgentDO extends DurableObject<Env> {
       candidates.push(Number(schedRows[0].next_due_at));
     }
 
-    const inputRows = this.ctx.storage.sql
-      .exec<{ expires_at: number }>(
-        `SELECT MIN(expires_at) AS expires_at FROM inputs WHERE status = 'pending'`,
-      )
-      .toArray();
-    if (inputRows[0]?.expires_at) {
-      candidates.push(Number(inputRows[0].expires_at));
-    }
+    // Input expiry is pi's: its parked call's `until` is the pi:sleep job, so no inputs term here.
 
     const vmRows = this.ctx.storage.sql
       .exec<{ lease_expires_at: number }>(
@@ -1739,13 +1703,6 @@ export class AgentDO extends DurableObject<Env> {
 
   private async hasDuePeriodicWork(now: number, cfg: AgentConfig): Promise<boolean> {
     const sql = this.ctx.storage.sql;
-    if (
-      sql
-        .exec(`SELECT 1 FROM inputs WHERE status = 'pending' AND expires_at <= ?1 LIMIT 1`, now)
-        .toArray().length > 0
-    ) {
-      return true;
-    }
     if (
       sql.exec(`SELECT 1 FROM vm_session WHERE lease_expires_at <= ?1 LIMIT 1`, now).toArray()
         .length > 0
@@ -2027,22 +1984,15 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
 
     try {
-      // 1. Expire stale pending human inputs
+      // 1. Safety net: mark overdue pending inputs expired. pi expires them (its parked call wakes at its
+      // deadline and the run continues); this never fails or aborts a run.
       const expiredInputs = this.ctx.storage.sql
-        .exec<{
-          id: string;
-          run_id: string;
-          tool_call_id: string;
-          prompt_json: string | null;
-        }>(
-          `SELECT id, run_id, tool_call_id, prompt_json FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
+        .exec<{ id: string; run_id: string }>(
+          `SELECT id, run_id FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
           now,
         )
         .toArray();
-      for (const inp of expiredInputs) {
-        await this.expirePendingInputRow(inp, now);
-        if (stopping()) return;
-      }
+      for (const inp of expiredInputs) this.expirePendingInputRow(inp);
 
       this.reportStalledRuns(now);
       this.ctx.waitUntil(this.drainRunQueue());
@@ -3031,11 +2981,7 @@ export class AgentDO extends DurableObject<Env> {
       );
     }
     if (inp.expires_at <= Date.now()) {
-      await this.expirePendingInputRow(inp, Date.now());
-      if (!this.destroying) {
-        void this.scheduleNextAlarm();
-        this.ctx.waitUntil(this.drainRunQueue());
-      }
+      this.expirePendingInputRow(inp);
       throw new ApiError(410, "input_expired", `Input '${inputId}' has expired`);
     }
 

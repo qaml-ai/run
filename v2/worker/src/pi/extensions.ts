@@ -863,6 +863,11 @@ export interface CamelRunHumanExtensionOptions {
   onInputRequired?: (event: HumanInputRequiredEvent) => void | Promise<void>;
   /** Called if a parked human input call is cancelled/aborted while parked. */
   onInputCancelled?: (inputId: string) => void | Promise<void>;
+  /**
+   * Called when a parked tool or gate wakes expired. pi owns expiry: the call returns its expired result and
+   * the run continues; this lets AgentDO mark the `inputs` row expired and emit the events.
+   */
+  onInputExpired?: (inputId: string) => void | Promise<void>;
 }
 
 type AskHumanCheckpoint = {
@@ -925,6 +930,7 @@ export function createCamelRunHumanExtension(
       const sig = inputId ? await api.readSignal(HumanInputSignal, inputId, context) : undefined;
 
       if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
+        if (inputId) await options?.onInputExpired?.(inputId);
         return {
           isError: true,
           output: [{ type: "text", text: "Human input request expired before a response arrived." }],
@@ -978,7 +984,12 @@ export function createCamelRunHumanExtension(
 
       if (sig) {
         if (sig.kind === "expired") {
-          return { block: `Approval for tool '${call.name}' expired` };
+          await options.onInputExpired?.(inputId);
+          return {
+            block:
+              `The user did not respond in a timely manner, so '${call.name}' was not approved and did not run. ` +
+              "Continue without it, or ask again later.",
+          };
         }
         const approved = sig.value.approved === true || sig.value.action === "accept";
         if (approved) {
@@ -1462,6 +1473,8 @@ export interface CamelRunMcpExtensionOptions {
   getActor?: () => string | undefined;
   defaultInputTimeoutMs?: number;
   onInputRequired?: (event: HumanInputRequiredEvent) => void | Promise<void>;
+  /** Called when a parked MCP input wakes expired (pi owns expiry; the call returns an `input_expired` error). */
+  onInputExpired?: (inputId: string) => void | Promise<void>;
   /** Called if MCP tool discovery fails for any server (so callers do not cache an empty toolset). */
   onDiscoveryError?: (serverName: string, error: unknown) => void;
   fetch?: typeof globalThis.fetch;
@@ -1696,6 +1709,7 @@ function buildSignedRuntimeMcpTool(
       if (api.wake && api.checkpoint) {
         const sig = await api.readSignal(HumanInputSignal, api.checkpoint.inputId, context);
         if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
+          await options.onInputExpired?.(api.checkpoint.inputId);
           return {
             isError: true,
             output: [

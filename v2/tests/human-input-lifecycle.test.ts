@@ -408,7 +408,7 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
     }
   });
 
-  it("d. alarm() expiry appends expired tool result, emits tool_call_end + input_resolved (expired), and drains queue", async () => {
+  it("d. an expired input is answered for the person: the run goes on, tool_call_end + input_resolved (expired) once, and the queue drains", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,
       adminKey: ADMIN_SECRET,
@@ -436,22 +436,20 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
       const drained = await waitForRunStatus(agent, queued.id, "completed");
       assert.equal(drained.status, "completed");
 
-      const expiredRun = await agent.getRun(paused.id);
-      assert.equal(expiredRun.status, "failed");
+      // docs/guides/human-input.md: "the runtime answers for the person, and the model goes on with its turn".
+      const expiredRun = await waitForRunStatus(agent, paused.id, "completed");
+      assert.equal(expiredRun.status, "completed", JSON.stringify(expiredRun.error));
       assert.equal(expiredRun.inputs[0]?.status, "expired");
-      assert.equal(
-        typeof expiredRun.error === "object" ? expiredRun.error?.code : undefined,
-        "input_expired",
-      );
+      assert.ok(!expiredRun.error, "an expired input does not fail the run");
 
       const history = await agent.history({ limit: 50 });
       const toolMsg = history.find((m) => m.runId === paused.id && m.role === "tool");
-      assert.ok(toolMsg, "Expected synthetic tool message on input expiry");
+      assert.ok(toolMsg, "Expected the tool result on input expiry");
       const content = toolMsg.content as Record<string, unknown>;
       assert.equal(content.toolCallId, inp.toolCallId);
       assert.equal(content.toolName, "ask_human");
       assert.equal(content.isError, true);
-      assert.equal(content.text, "<harness>\n[error] Tool ask_human was aborted\n</harness>");
+      assert.match(String(content.text), /expired before a response arrived/);
 
       const events = await agent.events({ runId: paused.id });
       const toolEnd = events.find((e) => e.type === "tool_call_end");
@@ -459,14 +457,14 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
       assert.equal(eventData(toolEnd).callId, inp.toolCallId);
       assert.equal(eventData(toolEnd).name, "ask_human");
       assert.equal(eventData(toolEnd).ok, false);
-      assert.equal(eventData(toolEnd).error, "Not answered: the request for input expired.");
 
-      const inputResolved = events.find((e) => e.type === "input_resolved");
-      assert.ok(inputResolved);
-      assert.equal(eventData(inputResolved).id, inp.id);
-      assert.equal(eventData(inputResolved).status, "expired");
+      const resolved = events.filter((e) => e.type === "input_resolved");
+      assert.equal(resolved.length, 1, "input_resolved is emitted exactly once");
+      assert.equal(eventData(resolved[0]!).id, inp.id);
+      assert.equal(eventData(resolved[0]!).status, "expired");
 
-      assert.ok(events.some((e) => e.type === "run_failed"));
+      assert.ok(!events.some((e) => e.type === "run_failed"));
+      assert.ok(events.some((e) => e.type === "run_completed"));
     } finally {
       await camel.close();
     }

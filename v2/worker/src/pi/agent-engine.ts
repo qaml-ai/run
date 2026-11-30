@@ -1134,6 +1134,7 @@ export class PiAgentEngine {
           },
           onInputRequired: (ev) => this.handleInputRequired(ev),
           onInputCancelled: (inputId) => this.handleInputCancelled(inputId),
+          onInputExpired: (inputId) => this.handleInputExpired(inputId),
         }),
       );
     }
@@ -1350,6 +1351,7 @@ export class PiAgentEngine {
         getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
         getActor: () => this.getOrRehydrateActiveTracker()?.actor,
         onInputRequired: (ev) => this.handleInputRequired(ev),
+        onInputExpired: (inputId) => this.handleInputExpired(inputId),
         onDiscoveryError: () => {
           hadDiscoveryError = true;
         },
@@ -1616,6 +1618,37 @@ export class PiAgentEngine {
       `UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
       inputId,
     );
+  }
+
+  /**
+   * pi owns the expiry of human input: its parked tool or gate woke past `until` and is about to return the
+   * expired result, so the run goes on (docs/guides/human-input.md: "the runtime answers for the person, and
+   * the model goes on with its turn"). Mark the row expired and say so, exactly once, then put the run back
+   * to running. Replay-safe: a rerun finds the row resolved and the run running, and does nothing.
+   */
+  async handleInputExpired(inputId: string): Promise<void> {
+    try {
+      const sql = this.host.ctx.storage.sql;
+      const row = sql
+        .exec<{ run_id: string; status: string }>(`SELECT run_id, status FROM inputs WHERE id = ?1 LIMIT 1`, inputId)
+        .toArray()[0];
+      if (!row) return;
+      const won = sql.exec(
+        `UPDATE inputs SET status = 'expired', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
+        inputId,
+      ).rowsWritten > 0;
+      if (won) {
+        this.host.recordAndBroadcastEvent(row.run_id, "input_resolved", { id: inputId, status: "expired" });
+      } else if (row.status !== "expired") {
+        return; // answered or cancelled: that path owns the run
+      }
+      const paused = sql
+        .exec(`SELECT 1 FROM runs WHERE id = ?1 AND status = 'input_required' LIMIT 1`, row.run_id)
+        .toArray().length > 0;
+      if (paused) await this.resumeRunAfterInput(row.run_id, inputId, this.host.getConfig());
+    } catch (error) {
+      console.error("input expiry bookkeeping failed", inputId, error);
+    }
   }
 
   private findMostRecentActiveRunId(): string | null {
@@ -2776,22 +2809,6 @@ export class PiAgentEngine {
     return tracker.runId;
   }
 
-  async abortExpiredInput(inp: {
-    id: string;
-    run_id: string;
-    tool_call_id: string;
-    prompt_json: string | null;
-  }): Promise<void> {
-    await this.stopActiveTrackerForAbort(inp.run_id);
-    await this.ensureStarted();
-    await this.harness.abort(inp.run_id).catch(() => {});
-    await this.finalizeAbortedInputs(
-      inp.run_id,
-      [inp],
-      "Not answered: the request for input expired.",
-    );
-  }
-
   async supersedePendingInputRuns(actor?: string): Promise<string[]> {
     const pausedRuns = this.host.ctx.storage.sql
       .exec<{ id: string; actor: string | null }>(
@@ -2854,6 +2871,52 @@ export class PiAgentEngine {
     return closedIds;
   }
 
+  /**
+   * The run's input is resolved (answered, or expired in pi): re-attach its tracker (also after an eviction),
+   * take its concurrency slot back, and mark it running again.
+   */
+  private async resumeRunAfterInput(runId: string, inputId: string, cfg: AgentConfig): Promise<void> {
+    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
+
+    // Re-attach or resume tracker for this run (handles both in-memory & post-eviction resume!)
+    let tracker = this.activeTracker;
+    if (!tracker || tracker.runId !== runId || tracker.settled) {
+      const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
+        `SELECT id, status, actor, output_schema_json, spend_limit_usd, baseline_entry_id, pi_progress_json
+         FROM runs WHERE id = ?1 LIMIT 1`,
+        runId,
+      ).one();
+      tracker = this.rehydrateTracker(runRow);
+      tracker.pausedForInput = false;
+      this.activeTracker = tracker;
+      if (this.host.hasEventSubscribers()) {
+        await this.startWatchForTracker(tracker);
+      }
+      this.trackSubmissionSettlement(tracker);
+    } else {
+      tracker.pausedForInput = false;
+      if (!tracker.watchHandle && this.host.hasEventSubscribers()) {
+        await this.startWatchForTracker(tracker);
+      }
+      if (!tracker.watchPromise) {
+        this.trackSubmissionSettlement(tracker);
+      }
+    }
+
+    if (!tracker.slotAcquired) {
+      await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
+      tracker.slotAcquired = true;
+      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
+    }
+
+    this.host.setActiveRunId(runId);
+    this.host.ctx.storage.sql.exec(`UPDATE runs SET status = 'running' WHERE id = ?1`, runId);
+    this.host.recordAndBroadcastEvent(runId, "run_resumed", {
+      runId: runId,
+      inputId: inputId,
+    });
+  }
+
   async respondToInput(
     inputRow: {
       id: string;
@@ -2910,45 +2973,7 @@ export class PiAgentEngine {
     await this.ensureRoot(cfg);
     await this.ensureMcpExtensionReady(cfg);
 
-    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
-
-    // Re-attach or resume tracker for this run (handles both in-memory & post-eviction resume!)
-    let tracker = this.activeTracker;
-    if (!tracker || tracker.runId !== inputRow.run_id || tracker.settled) {
-      const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, spend_limit_usd, baseline_entry_id, pi_progress_json
-         FROM runs WHERE id = ?1 LIMIT 1`,
-        inputRow.run_id,
-      ).one();
-      tracker = this.rehydrateTracker(runRow);
-      tracker.pausedForInput = false;
-      this.activeTracker = tracker;
-      if (this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
-      }
-      this.trackSubmissionSettlement(tracker);
-    } else {
-      tracker.pausedForInput = false;
-      if (!tracker.watchHandle && this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
-      }
-      if (!tracker.watchPromise) {
-        this.trackSubmissionSettlement(tracker);
-      }
-    }
-
-    if (!tracker.slotAcquired) {
-      await tenantStub.acquireSlot(inputRow.run_id, cfg.id, SLOT_LEASE_TTL_MS);
-      tracker.slotAcquired = true;
-      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
-    }
-
-    this.host.setActiveRunId(inputRow.run_id);
-    this.host.ctx.storage.sql.exec(`UPDATE runs SET status = 'running' WHERE id = ?1`, inputRow.run_id);
-    this.host.recordAndBroadcastEvent(inputRow.run_id, "run_resumed", {
-      runId: inputRow.run_id,
-      inputId: inputRow.id,
-    });
+    await this.resumeRunAfterInput(inputRow.run_id, inputRow.id, cfg);
 
     const wait = body?.wait !== undefined ? Boolean(body.wait) : true;
     const settlement = wait ? this.host.waitForRunSettlement(inputRow.run_id) : undefined;

@@ -100,4 +100,40 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     assert.equal(after[0]!.expires_at, first.expires_at);
     await gate(agent.id, "advanceClock", -HOUR);
   });
+
+  await t.test("an expired approval resolves once, the run continues and the tool does not run", async () => {
+    let ran = 0;
+    const refund = defineTool({
+      name: "issueRefund",
+      description: "Issue refund",
+      parameters: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
+      requiresApproval: true,
+      execute: async () => { ran += 1; return { ok: true }; },
+    });
+    const agent = await camel.agents.upsert("gate-expiry", { model: "mock/default", tools: [refund], builtins: ["human"] });
+    const paused = await agent.run(`Refund [CALL:issueRefund {"amount":5}]`);
+    assert.equal(paused.status, "input_required");
+    const input = paused.inputs[0]!;
+
+    // The deadline passes in pi's clock. Both the pi:sleep job and camelRun's own periodic tick fire.
+    await gate(agent.id, "advanceClock", 15 * 24 * HOUR);
+    await control(agent.id, "fire");
+    await eventually(async () => (await gate<GateState>(agent.id, "gateState", paused.id)).run?.status === "completed",
+      "the run did not go on after the input expired");
+    await control(agent.id, "fire");
+    await gate(agent.id, "advanceClock", -15 * 24 * HOUR);
+
+    const state = await gate<GateState>(agent.id, "gateState", paused.id);
+    assert.equal(state.inputs.length, 1);
+    assert.equal(state.inputs[0]!.status, "expired");
+    assert.equal(state.run?.error_json, null, "an expired input does not fail the run");
+    assert.equal(state.events.filter((e) => e === "input_resolved").length, 1, "resolved exactly once");
+    assert.equal(state.events.filter((e) => e === "run_failed").length, 0);
+    assert.equal(state.events.filter((e) => e === "run_resumed").length, 1);
+    assert.equal(ran, 0, "an expired approval is never given");
+    const record = await agent.getRun(paused.id);
+    assert.equal(record.status, "completed", JSON.stringify(record.error));
+    assert.equal(record.inputs[0]?.status, "expired");
+    await assert.rejects(() => agent.answerInput(input.id, { approved: true }), /already expired|resolved|409/i, "a late answer is refused");
+  });
 });
