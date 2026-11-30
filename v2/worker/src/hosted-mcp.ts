@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { redactAgentConfigFields, redactDefinition } from "./lib/redact.ts";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -113,49 +114,6 @@ const compactOnIdleConfigSchema = z
     keepRecentTokens: z.number().int().min(0).optional(),
   })
   .nullable();
-
-const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
-
-function redactHeaderRecord(headers: unknown): Record<string, string> | undefined {
-  if (!headers || typeof headers !== "object" || Array.isArray(headers)) return undefined;
-  return Object.fromEntries(Object.keys(headers as Record<string, unknown>).map((k) => [k, "***"]));
-}
-
-function redactSecretObject(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redactSecretObject);
-  if (!value || typeof value !== "object") return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    if (key === "headers" && item && typeof item === "object" && !Array.isArray(item)) {
-      out[key] = redactHeaderRecord(item);
-    } else if (SECRET_KEY_RE.test(key)) {
-      out[key] = "***";
-    } else {
-      out[key] = redactSecretObject(item);
-    }
-  }
-  return out;
-}
-
-function redactAgentConfigFields<T extends Record<string, unknown>>(obj: T): T {
-  const copy: Record<string, unknown> = { ...obj };
-  delete copy.agentToken;
-  delete copy.sealedToken;
-  if (Array.isArray(copy.mcpServers)) {
-    copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));
-  }
-  if (Array.isArray(copy.tools)) {
-    copy.tools = copy.tools.map((t) => redactSecretObject(t));
-  }
-  return copy as T;
-}
-
-function redactDefinition<T extends { config: Record<string, unknown> }>(def: T): T {
-  return {
-    ...def,
-    config: redactAgentConfigFields(def.config),
-  };
-}
 
 function parseMcpCursor(cursor?: string): number {
   if (cursor === undefined || cursor === null || cursor === "") return 0;
