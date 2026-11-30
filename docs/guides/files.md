@@ -1,5 +1,7 @@
 # Files
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 On Workers, use `POST /v1/repos` to create a repo and mount it with
 `{ repo, path, mode }`. Reads can name a ref or an immutable version.
 `/v1/volumes` and its subpaths return 410 on Workers. The volume API and SDK

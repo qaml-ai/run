@@ -1,5 +1,7 @@
 # Monitors
 
+> **Not available in camelRun v2.** This page describes a v1 feature that the v2 runtime does not implement, on the retired `/v1` API (production answers `410 V1_OPERATION_RETIRED`). It is kept for reference. See the [v2 API reference](../../v2/docs/API_V2.md).
+
 A monitor lets an agent wait for something without spending model tokens while nothing happens. It is a small
 script, the check, that the runtime runs on an interval. The agent is woken only when the check says so.
 

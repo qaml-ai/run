@@ -1,5 +1,7 @@
 # Structured output
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Give a run an output schema and its answer comes back as an object in that
 shape, as `run.output`. The schema can be zod, TypeBox or plain JSON Schema, or a
 pydantic model in Python. The agent works as usual (tools, code, files) and then

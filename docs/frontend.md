@@ -1,5 +1,7 @@
 # Frontend guide
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](quickstart.md), [concepts](concepts.md) and the [v2 API reference](../v2/docs/API_V2.md).
+
 Put a streaming chat with an agent in your app: your users talk to their own agents, the agent's
 replies stream in as they are written, its tool calls show as cards (or as your own components), and
 its questions and approvals are answered in place.

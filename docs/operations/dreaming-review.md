@@ -1,5 +1,7 @@
 # Dreaming review
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 Both backends implement the session transcript API and opt-in dreaming. Migration:
 `129_dreaming.sql`. Production remains read-only. This branch is intended for the
 PR requested after Claude's review; no deployment is part of this work.

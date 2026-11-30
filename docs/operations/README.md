@@ -1,5 +1,7 @@
 # Operating the agent runtime
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 These pages are for people who run the agent runtime or work on its code: how it is built, configured,
 deployed and billed, and what isolates tenants and generated code. To build on the hosted runtime, start
 with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.

@@ -1,5 +1,7 @@
 # Decisions
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 `POST /v1/decisions` answers typed questions about a state (a message, a record, a document) with a decision model:
 yes/no, one of a set of options, or a level on a scale, each with calibrated probabilities instead of text. It is
 fast (a few hundred milliseconds) and cheap (about $0.00002 for three questions about a short message), so it suits

@@ -1,5 +1,7 @@
 # Auto top-up on end-user credits
 
+> **Not available in camelRun v2.** This page describes a v1 feature that the v2 runtime does not implement, on the retired `/v1` API (production answers `410 V1_OPERATION_RETIRED`). It is kept for reference. See the [v2 API reference](../../v2/docs/API_V2.md).
+
 With [end-user credits](end-user-credits.md), your users spend a balance you credit after
 they pay. An auto top-up charges a person's saved card when their balance runs low, and
 credits them. For example: "when I'm below $10, add $5, at most $50 a month".

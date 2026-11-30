@@ -1,23 +1,36 @@
 # Tenant isolation contract
 
-Every request is authenticated as a tenant: an operator token from the tenants
-file or secret, a console session, an API token, or an agent's own token on the
-SDK routes. Each agent, volume, definition, channel and schedule records its
-tenant, and every API access check compares it with the caller's; another
-tenant's agent is not found. Tests prove tenant A cannot list, read, prompt,
-inspect or delete tenant B's agents. Per-tenant limits bound hosted agents
-(`maxAgents`), model spend (`maxMonthlyCost`) and, for prepaid tenants, credit.
+Every v2 request is authenticated as one of:
 
-- **Generated code:** v8-exec (a bare V8 isolate per execution) confines generated JavaScript to the exposed
-  capabilities. Tenant ownership is enforced by the runtime around it, not by
-  the sandbox.
-- **Application tools:** Tool implementations are trusted code in the tenant's
-  application. Applications must limit them to the intended data and
-  credentials; model-supplied arguments are not a trusted source of identity.
-- **Shared chat (Studio):** Anyone who can reach Studio's `/a/:agentId` can
-  access that agent's shared conversation and send prompts. Studio's developer
-  access protects inspection and configuration data, not the conversation.
-- **Host resources:** Guest execution limits do not isolate all host-process
-  memory, filesystem permissions and network access; hosting customers'
-  arbitrary Node/Python tool implementations would need a separate isolation
-  boundary.
+- a tenant API key: `cr_live_<tenantId>.<id>_<secret>`;
+- an agent token: `agt_tok_<tenantId>.<agentId>.<secret>`;
+- an OAuth access token from the hosted OAuth server;
+- the operator's `X-Admin-Key` together with an explicit `X-Tenant-Id`.
+
+The code is in `v2/worker/src/auth.ts`.
+
+- **Routing.** A token carries its tenant id. The Worker sends the request to
+  that tenant's `TenantDO`, which compares the token's SHA-256 hash with its
+  own `api_keys` or agent index. It then resolves the agent within that tenant
+  only (`authorizeAndPrepareRun`). Another tenant's agent isn't found.
+- **State.** Each tenant's keys, credit, definitions, skills, repos, channels
+  and webhooks live in its own `TenantDO`. Each agent's history, runs and
+  events live in its own `AgentDO`. No database is shared between tenants.
+- **Scopes.** An agent token is limited to one agent, with `agent:run`,
+  `agent:read` and `agent:input` (`v2/worker/src/lib/scopes.ts`). It can't
+  delete the agent or change its configuration. Tenant keys and OAuth tokens
+  carry scopes checked per route.
+- **Generated code.** Codemode runs in a per-agent QuickJS sandbox DO, and
+  shell commands run as an unprivileged user in a container that belongs to
+  one repo lineage (see [Sandbox](sandbox.md)). Tenant ownership is enforced
+  by the Worker and DOs around them, not by the sandbox.
+- **Repo blobs.** A lineage reads only blobs in its own `blob_index`. The
+  container gets no blob credential (`v2/docs/CAMELFS_SECURITY.md`).
+- **Application tools.** Tools served by the tenant's SDK process, webhook or
+  MCP server are trusted code in the tenant's application. Applications must
+  limit them to the intended data and credentials. Model-supplied arguments
+  aren't a trusted source of identity; signed tool calls carry the agent
+  subject (`sub`) and the authenticated actor (`act`).
+- **The operator key.** `ADMIN_SECRET` acts as any tenant. It's a single
+  secret with no scoping; keep it to operators and to ingress.
+- **Network.** Container egress is unfiltered (see [Sandbox](sandbox.md#workspace-shells-bash)).

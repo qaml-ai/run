@@ -1,5 +1,7 @@
 # Lambda managed computers
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 Managed computers use AWS Lambda MicroVMs by default. `AGENT_COMPUTER_PROVIDER=boat`
 selects Boat for new sessions. Each session records its provider; existing sessions
 keep their provider, cleanup and metering when the setting changes. Keep Boat's

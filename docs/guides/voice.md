@@ -1,5 +1,7 @@
 # Voice and audio
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Agents hear audio: attach a voice note or a recording to a message, and the
 runtime transcribes it before the model sees it, so every model, Claude
 included, reads what was said. `POST /v1/transcriptions` transcribes audio on

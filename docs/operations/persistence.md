@@ -1,5 +1,7 @@
 # Persistence
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 Nothing is serialized per streamed delta. Each agent has two append-only logs:
 
 - `transcript.jsonl`: one durable record per finished native Pi message
