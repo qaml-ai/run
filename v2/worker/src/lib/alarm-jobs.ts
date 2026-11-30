@@ -18,6 +18,18 @@
 
 export type AlarmJobOutcome = void | "keep" | { readonly rescheduleAt: number };
 
+/**
+ * What a job's failures mean, stated on every push (never inferred from its name):
+ * - `retry`: money- or state-critical work (settlement delivery, run watch, pi's recovery wake). Kept and
+ *   retried forever, with the backoff capped at 10 minutes.
+ * - `best-effort`: dropped after `BEST_EFFORT_MAX_FAILURES` consecutive failures (dream, idle compaction).
+ */
+export type AlarmJobRetry = "retry" | "best-effort";
+
+export const BEST_EFFORT_MAX_FAILURES = 5;
+/** A `retry` job reports every this many consecutive failures. */
+export const REPEATED_FAILURE_REPORT_EVERY = 5;
+
 export interface AlarmJob {
   readonly id: string;
   readonly fn: string;
@@ -25,6 +37,8 @@ export interface AlarmJob {
   readonly payload?: unknown;
   /** An interval job: kept after it runs and due again at the next multiple of this many ms. */
   readonly intervalMs?: number;
+  /** Failure policy; a job without one is treated as `retry`. */
+  readonly retry?: AlarmJobRetry;
 }
 
 export interface AlarmJobsOptions {
@@ -36,6 +50,10 @@ export interface AlarmJobsOptions {
   readonly deadmanMs?: number;
   /** Called on a job error; default `console.error`. */
   readonly onError?: (job: AlarmJob, error: unknown) => void;
+  /** A best-effort job failed `failures` times in a row and was dropped. */
+  readonly onDrop?: (job: AlarmJob, failures: number, error: unknown) => void;
+  /** A retried job failed `failures` times in a row (every 5th); it stays. */
+  readonly onRepeatedFailure?: (job: AlarmJob, failures: number, error: unknown) => void;
 }
 
 type Row = {
@@ -45,6 +63,7 @@ type Row = {
   payload: string | null;
   interval_ms: number | null;
   errors: number;
+  retry: string | null;
 };
 
 export const ALARM_JOBS_TABLE = "camelrun_alarm_jobs";
@@ -62,6 +81,8 @@ export class AlarmJobs {
   private readonly now: () => number;
   private readonly deadmanMs: number;
   private readonly onError: (job: AlarmJob, error: unknown) => void;
+  private readonly onDrop: (job: AlarmJob, failures: number, error: unknown) => void;
+  private readonly onRepeatedFailure: (job: AlarmJob, failures: number, error: unknown) => void;
   private rows: Map<string, Row> | null = null;
   /** The alarm this isolate last set, `null` for none, `undefined` before it was read. */
   private armedAt: number | null | undefined;
@@ -79,6 +100,12 @@ export class AlarmJobs {
     this.onError = options.onError ?? ((job, error) => {
       console.error(`alarm job ${job.id} (${job.fn}) failed`, error);
     });
+    this.onDrop = options.onDrop ?? ((job, failures, error) => {
+      console.error(`alarm job ${job.id} (${job.fn}) dropped after ${failures} consecutive failures`, error);
+    });
+    this.onRepeatedFailure = options.onRepeatedFailure ?? ((job, failures, error) => {
+      console.error(`alarm job ${job.id} (${job.fn}) has failed ${failures} times in a row`, error);
+    });
   }
 
   private load(): Map<string, Row> {
@@ -91,11 +118,17 @@ export class AlarmJobs {
          time INTEGER NOT NULL,
          payload TEXT,
          interval_ms INTEGER,
-         errors INTEGER NOT NULL DEFAULT 0
+         errors INTEGER NOT NULL DEFAULT 0,
+         retry TEXT
        ) WITHOUT ROWID`,
     );
+    // A table the previous release created has no `retry` column; adding a nullable one is safe for a rollback
+    // (its statements name their columns).
+    if (!sql.exec<{ name: string }>(`PRAGMA table_info(${ALARM_JOBS_TABLE})`).toArray().some((c) => c.name === "retry")) {
+      sql.exec(`ALTER TABLE ${ALARM_JOBS_TABLE} ADD COLUMN retry TEXT`);
+    }
     const rows = new Map<string, Row>();
-    for (const row of sql.exec<Row>(`SELECT id, fn, time, payload, interval_ms, errors FROM ${ALARM_JOBS_TABLE}`)) {
+    for (const row of sql.exec<Row>(`SELECT id, fn, time, payload, interval_ms, errors, retry FROM ${ALARM_JOBS_TABLE}`)) {
       rows.set(row.id, { ...row });
     }
     this.rows = rows;
@@ -114,6 +147,16 @@ export class AlarmJobs {
   async start(): Promise<void> {
     this.load();
     await this.rearm();
+  }
+
+  /**
+   * Delete the platform alarm, for an object about to wipe its storage. The only other alarm calls live in this
+   * class, so the cached armed time cannot go stale.
+   */
+  async clearAlarm(): Promise<void> {
+    await this.rearmQueue.catch(() => {});
+    await this.storage.deleteAlarm();
+    this.armedAt = null;
   }
 
   /** Drop in-memory state, as after `deleteAll()`. The next call reads the table again. */
@@ -155,6 +198,7 @@ export class AlarmJobs {
     const time = Math.floor(job.time);
     const payload = job.payload === undefined ? null : JSON.stringify(job.payload);
     const intervalMs = job.intervalMs && job.intervalMs > 0 ? Math.floor(job.intervalMs) : null;
+    const retry = job.retry === "best-effort" ? "best-effort" : "retry";
     const existing = rows.get(job.id);
     this.bump(job.id);
     if (
@@ -163,21 +207,23 @@ export class AlarmJobs {
       existing.time === time &&
       existing.payload === payload &&
       existing.interval_ms === intervalMs &&
+      existing.retry === retry &&
       existing.errors === 0
     ) {
       return false;
     }
     this.storage.sql.exec(
-      `INSERT INTO ${ALARM_JOBS_TABLE} (id, fn, time, payload, interval_ms, errors) VALUES (?1, ?2, ?3, ?4, ?5, 0)
+      `INSERT INTO ${ALARM_JOBS_TABLE} (id, fn, time, payload, interval_ms, errors, retry) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
        ON CONFLICT(id) DO UPDATE SET fn = excluded.fn, time = excluded.time, payload = excluded.payload,
-         interval_ms = excluded.interval_ms, errors = 0`,
+         interval_ms = excluded.interval_ms, errors = 0, retry = excluded.retry`,
       job.id,
       job.fn,
       time,
       payload,
       intervalMs,
+      retry,
     );
-    rows.set(job.id, { id: job.id, fn: job.fn, time, payload, interval_ms: intervalMs, errors: 0 });
+    rows.set(job.id, { id: job.id, fn: job.fn, time, payload, interval_ms: intervalMs, errors: 0, retry });
     this.nextAfterRun.delete(job.id);
     return true;
   }
@@ -259,10 +305,12 @@ export class AlarmJobs {
       ran.push(row.id);
       let outcome: AlarmJobOutcome = undefined;
       let failed = false;
+      let failure: unknown;
       try {
         outcome = await dispatch(job);
       } catch (error) {
         failed = true;
+        failure = error;
         this.onError(job, error);
       } finally {
         this.running.delete(row.id);
@@ -271,7 +319,7 @@ export class AlarmJobs {
       const current = this.load().get(row.id);
       if (!current) continue;
       if (failed) {
-        this.recordError(current);
+        this.recordError(current, job, failure);
         continue;
       }
       if (current.errors > 0) {
@@ -301,13 +349,27 @@ export class AlarmJobs {
     return ran;
   }
 
-  private recordError(row: Row): void {
+  private recordError(row: Row, job: AlarmJob, error: unknown): void {
     const errors = row.errors + 1;
+    if (row.retry === "best-effort" && errors >= BEST_EFFORT_MAX_FAILURES) {
+      this.cancelSync(row.id);
+      this.report(() => this.onDrop(job, errors, error));
+      return;
+    }
+    if (errors % REPEATED_FAILURE_REPORT_EVERY === 0) this.report(() => this.onRepeatedFailure(job, errors, error));
     const time = this.now() + Math.min(ERROR_BACKOFF_MS * 2 ** (errors - 1), MAX_ERROR_BACKOFF_MS);
     this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1, errors = ?2 WHERE id = ?3`, time, errors, row.id);
     row.time = time;
     row.errors = errors;
     this.nextAfterRun.delete(row.id);
+  }
+
+  private report(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      console.error("alarm job report failed", error);
+    }
   }
 
   private effectiveTime(row: Row): number {
@@ -331,6 +393,7 @@ function toJob(row: Row): AlarmJob {
     time: row.time,
     ...(row.payload !== null ? { payload: JSON.parse(row.payload) as unknown } : {}),
     ...(row.interval_ms !== null ? { intervalMs: row.interval_ms } : {}),
+    retry: row.retry === "best-effort" ? "best-effort" : "retry",
   };
 }
 
