@@ -144,7 +144,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     }
   });
 
-  await t.test("funding or disabled quotas stop monitoring a previously suspended tenant",async()=>{
+  await t.test("funding or disabling both controls stops monitoring a previously suspended tenant",async()=>{
     for(const mode of ["purchase","disabled"] as const) {
       const tenant=`exempt-suspended-${mode}`;
       const vm=`vm-${tenant}`;
@@ -194,9 +194,105 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     const result=await call("log-only","sample",{id:"vm",at:Date.now(),config:{AUTO_SUSPEND_MODE:"log"}});
     assert.equal(result.suspended,false); assert.equal(result.autoSuspendMode,"log");
     assert.ok(result.alerts.some(event=>event.kind==="would_suspend"));
-    const disabled=await call("log-only","sample",{id:"vm",at:Date.now()+60_000,bytes:100000,config:{NEW_TENANT_QUOTAS_ENABLED:"false"}});
+    const disabled=await call("log-only","sample",{id:"vm",at:Date.now()+60_000,bytes:100000,config:{AUTO_SUSPEND_ENABLED:"false",NEW_TENANT_QUOTAS_ENABLED:"false"}});
     assert.equal(disabled.exemption,"disabled"); assert.equal(disabled.suspended,false);
     assert.equal((await call<{egress:number}>("log-only","state-counts")).egress,0);
+  });
+
+  await t.test("quotas off and log mode observe VM time and egress without suspending or stopping work",async()=>{
+    const tenant="observe-without-quotas";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"config",{config:{NEW_TENANT_QUOTAS_ENABLED:"false",AUTO_SUSPEND_ENABLED:"true",AUTO_SUSPEND_MODE:"log"}});
+    // This also exercises the cached eligibility decision across flag/age changes.
+    const initial=await call(tenant,"age",{ms:8*86_400_000});
+    assert.equal(initial.eligible,false);
+    assert.equal(initial.anomalyEligible,true,"old unpaid accounts are still observed");
+    assert.equal(initial.exemption,"disabled");
+    for(let i=0;i<5;i++) await call(tenant,"run",{id:`unlimited-${i}`});
+    await call(tenant,"storage",{objects:[{key:"unlimited",bytes:5000}]});
+    assert.equal((await call<{token:string}>(tenant,"begin-write",{key:"unmetered",bytes:5000})).token,"");
+    const ids=["observed-one","observed-two"];
+    for(const id of ids) await call(tenant,"vm",{id});
+    await call(tenant,"advance-vms",{ms:300_000});
+    await call(tenant,"alarm");
+    const base=Date.now();
+    for(let minute=1;minute<=3;minute++) {
+      for(const id of ids) await call(tenant,"sample",{id,bytes:minute*60,at:base+minute*60_000});
+    }
+    await call(tenant,"alarm");
+    const observed=await call(tenant,"status");
+    assert.equal(observed.suspended,false);
+    assert.equal(observed.reason,null);
+    assert.equal(observed.suspendedAt,null);
+    assert.ok(observed.usage.vmMinutes>=10);
+    assert.equal(observed.usage.runs,0,"quota counters stay disabled");
+    assert.equal(observed.usage.r2Bytes,0,"storage metering stays disabled");
+    assert.ok(observed.alerts.some(event=>event.kind==="would_suspend" && /VM usage/.test(event.reason)));
+    assert.ok(observed.alerts.some(event=>event.kind==="would_suspend" && /egress/.test(event.reason)));
+    assert.ok(observed.alerts.every(event=>event.kind!=="suspended"));
+    const alerts=await call<Array<{eventType:string}>>(tenant,"alerts");
+    assert.ok(alerts.some(event=>event.eventType==="tenant.suspension_detected"),"observation uses the ops alert path");
+    assert.ok(alerts.every(event=>event.eventType!=="tenant.suspended"));
+    for(const id of ids) {
+      assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id})).calls,2);
+      assert.equal((await call<{calls:number}>(tenant,"vm-stop-calls",{id})).calls,0);
+      assert.equal((await call<{stopped:boolean}>(tenant,"vm-stopped",{id})).stopped,false);
+    }
+    assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,2,"observation keeps sampling active VMs");
+    assert.ok((await call<{alarm:number}>(tenant,"maintenance-state")).alarm>Date.now());
+    await call(tenant,"run",{id:"after-anomaly"});
+    await call(tenant,"vm",{id:"after-anomaly"});
+    await call(tenant,"finish-vm",{id:"after-anomaly"});
+  });
+
+  await t.test("observation excludes funded, operator and verified staff tenants with quotas disabled",async()=>{
+    for(const [tenant,identity,funding] of [
+      ["observe-paid",{},"purchase"], ["observe-grant",{},"grant"], ["observe-infra",{},"infra-grant"],
+      ["observe-operator",{kind:"operator"},null], ["observe-operator-made",{kind:"operator_made"},null],
+      ["observe-staff",{email:"staff@camelai.com"},null], ["observe-first-party",{},null],
+    ] as const) {
+      await call(tenant,"init",{id:tenant,identity});
+      await call(tenant,"config",{config:{NEW_TENANT_QUOTAS_ENABLED:"false",AUTO_SUSPEND_ENABLED:"true",AUTO_SUSPEND_MODE:"log"}});
+      if(tenant==="observe-first-party") await call(tenant,"config",{config:{APP_RUNTIME_CREDIT_TENANT_IDS:tenant}});
+      if(funding) await call(tenant,funding);
+      assert.equal((await call(tenant,"status")).anomalyEligible,false,tenant);
+      await call(tenant,"vm",{id:tenant});
+      await call(tenant,"alarm");
+      assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,0);
+      assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id:tenant})).calls,0);
+      assert.equal((await call(tenant,"status")).alerts.length,0);
+    }
+  });
+
+  await t.test("switching to log mode ignores old suspension and missing observer RPCs fail open",async()=>{
+    const tenant="observe-old-state",id="old-state-vm";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"vm",{id});
+    await call(tenant,"suspend");
+    await call(tenant,"config",{config:{NEW_TENANT_QUOTAS_ENABLED:"false",AUTO_SUSPEND_ENABLED:"true",AUTO_SUSPEND_MODE:"log"}});
+    await call(tenant,"vm-legacy-observation",{id,legacy:true});
+    await call(tenant,"alarm");
+    assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id})).calls,0,"old RPCs must not fall back to mutating telemetry");
+    assert.equal((await call<{calls:number}>(tenant,"vm-stop-calls",{id})).calls,0);
+    assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,1,"upgrade retries keep the observation registered");
+    await call(tenant,"vm-legacy-observation",{id,legacy:false});
+    await call(tenant,"alarm");
+    assert.equal((await call<{calls:number}>(tenant,"vm-stats-calls",{id})).calls,1);
+    assert.equal((await call<{calls:number}>(tenant,"vm-stop-calls",{id})).calls,0);
+    await call(tenant,"run",{id:"old-state-run"});
+    await call(tenant,"vm",{id:"old-state-next-vm"});
+  });
+
+  await t.test("log mode leaves enabled quota enforcement independent",async()=>{
+    const tenant="observe-with-quotas",id="quota-only-stop";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"config",{config:{AUTO_SUSPEND_ENABLED:"true",AUTO_SUSPEND_MODE:"log"}});
+    await call(tenant,"vm",{id});
+    await call(tenant,"advance-vms",{ms:300_000});
+    const status=await call(tenant,"alarm");
+    assert.equal(status.suspended,false);
+    assert.ok(status.alerts.some(event=>event.kind==="would_suspend"));
+    assert.equal((await call<{calls:number}>(tenant,"vm-stop-calls",{id})).calls,1,"daily quota enforcement still stops an over-budget VM");
   });
 
   await t.test("operator usage reset clears current triggers and preserves stored data",async()=>{

@@ -980,16 +980,21 @@ export class TenantDO extends DurableObject<Env> {
         const namespace=this.env.CAMELFS_LINEAGE_DO;
         if(!namespace) continue;
         const lineage=namespace.get(namespace.idFromName(vm.lineage));
-        // Funding, account age and disabled controls take precedence over an old
-        // suspension. Resume a paused VM before dropping its recovery registration.
-        if(!controls.status().eligible) {
+        // Funding and operator/staff exemptions disable both controls. Quota
+        // flags and account age alone must not disable anomaly observation.
+        let status=controls.status();
+        if(!status.eligible && !status.anomalyEligible) {
           await lineage.resumeVmAfterAbuse(vm.id);
           controls.finishVm(vm.id,false);
           continue;
         }
         let sample: {stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}|undefined;
         let probeError:unknown;
-        try { sample=await lineage.getVmAbuseStats(vm.id); } catch(error) { probeError=error; }
+        try {
+          sample=status.autoSuspendMode === "log"
+            ? await lineage.getVmAbuseObservation(vm.id)
+            : await lineage.getVmAbuseStats(vm.id);
+        } catch(error) { probeError=error; }
         if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
         // Remove a confirmed lost VM before computing elapsed usage or anomalies. The
         // unobserved interval may include downtime and must not trigger suspension.
@@ -998,10 +1003,11 @@ export class TenantDO extends DurableObject<Env> {
           controls.requireVmRecovery(vm.id,"The VM checkpoint could not be completed. Resume or force-retire this VM.");
           continue;
         }
-        let status=controls.status();
-        if(!status.eligible) { await lineage.resumeVmAfterAbuse(vm.id); controls.finishVm(vm.id,false); continue; }
-        if(sample && status.eligible) status=controls.sampleVm(vm.id,sample.egressBytes);
-        let stop=status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
+        status=controls.status();
+        if(!status.eligible && !status.anomalyEligible) { await lineage.resumeVmAfterAbuse(vm.id); controls.finishVm(vm.id,false); continue; }
+        if(sample) status=controls.sampleVm(vm.id,sample.egressBytes);
+        const suspensionEnforced=status.anomalyEligible && status.autoSuspendMode === "enforce" && status.suspended;
+        let stop=suspensionEnforced || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
         if(!stop) {
           try { controls.admitVm(vm.id,vm.lineage); }
           catch(error) {
@@ -1013,7 +1019,7 @@ export class TenantDO extends DurableObject<Env> {
         // an unobserved VM never supplies evidence for automatic suspension.
         if(!sample && !stop) throw probeError;
         if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
-        if(stop || status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
+        if(stop) {
           await lineage.stopVmForAbuse(vm.id);
           controls.finishVm(vm.id);
         }

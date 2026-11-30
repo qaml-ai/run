@@ -15,6 +15,8 @@ export interface AbuseStatus {
   provider: AbuseIdentity["provider"] | null;
   eligible: boolean;
   exemption: string | null;
+  /** Anomaly observation is independent of quota admission and account age. */
+  anomalyEligible: boolean;
   suspended: boolean;
   reason: string | null;
   suspendedAt: number | null;
@@ -158,23 +160,24 @@ export class TenantAbuseControls {
     const identity = row.identity ? JSON.parse(row.identity) as AbuseIdentity : null;
     const overrides = row.overrides ? JSON.parse(row.overrides) as Partial<AbuseQuotas> : null;
     const config = abuseConfig(this.env);
-    const cacheKey=JSON.stringify([row.identity,profile.createdAt,config.enabled,config.days,this.env.OPS_INTERNAL_DOMAINS,this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID,this.env.APP_RUNTIME_CREDIT_TENANT_IDS]);
-    let cached=row.eligibility?JSON.parse(row.eligibility) as {key:string;until:number;exemption:string|null}:null;
-    if(!cached || cached.key!==cacheKey || cached.until<=now) {
+    // V2-L6: cache only account exemptions. Quota flags/age must not disable
+    // observation, and a flag change must not reuse the old combined cache.
+    const cacheKey=JSON.stringify(["account-exemptions-v2",row.identity,this.env.OPS_INTERNAL_DOMAINS,this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID,this.env.APP_RUNTIME_CREDIT_TENANT_IDS]);
+    let cached=row.eligibility?JSON.parse(row.eligibility) as {key:string;exemption:string|null}:null;
+    if(!cached || cached.key!==cacheKey) {
       const internal=new Set((this.env.OPS_INTERNAL_DOMAINS??"camelai.com,qaml.ai").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean));
       const staff=identity?.verified && internal.has(identity.email?.split("@").pop()?.toLowerCase()??"");
       const operator=!identity || identity.kind==="operator_made" || identity.kind==="operator" || profile.id===this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID || (this.env.APP_RUNTIME_CREDIT_TENANT_IDS??"").split(",").map(s=>s.trim()).includes(profile.id);
-      const aged=now-profile.createdAt>=config.days*86_400_000;
-      let exemption=!config.enabled?"disabled":operator?"operator":staff?"staff":aged?"account_age":null;
+      let exemption=operator?"operator":staff?"staff":null;
       if(exemption===null) {
         const funded=this.storage.sql.exec<{ref_id:string}>("SELECT ref_id FROM credit_ledger WHERE kind IN ('purchase','topup','grant') AND amount_usd>0 AND ref_id<>'initial_grant' LIMIT 1").toArray()[0];
         const infra=this.storage.sql.exec("SELECT 1 FROM infra_credit_refs WHERE kind='grant' AND amount_usd>0 AND ref_id<>'initial_infra_grant' LIMIT 1").toArray().length>0;
         if(funded || infra) exemption=funded?.ref_id.startsWith("stripe:")?"purchase":"grant";
       }
-      cached={key:cacheKey,until:exemption===null?profile.createdAt+config.days*86_400_000:Number.MAX_SAFE_INTEGER,exemption};
+      cached={key:cacheKey,exemption};
       this.storage.sql.exec("UPDATE abuse_state SET eligibility=? WHERE id=1",JSON.stringify(cached));
     }
-    const exemption=cached.exemption;
+    const exemption=!config.enabled?"disabled":cached.exemption??(now-profile.createdAt>=config.days*86_400_000?"account_age":null);
     if(exemption===null) {
       this.expireStorageReservations(now);
     }
@@ -184,6 +187,7 @@ export class TenantAbuseControls {
     return {
       verified: identity?.verified ?? null, provider: identity?.provider ?? null,
       eligible: exemption === null, exemption, suspended: row.reason !== null,
+      anomalyEligible: config.autoSuspend && cached.exemption === null,
       reason: row.reason, suspendedAt: row.suspended_at,autoSuspendMode:config.autoSuspendMode,
       usage: { day, runs: daily?.runs ?? 0, vmMinutes: (daily?.vm_ms ?? 0)/60_000, r2Bytes: bytes },
       quotas: {...config.quotas,...overrides}, overrides,
@@ -193,7 +197,7 @@ export class TenantAbuseControls {
   }
 
   assertAdmission(status=this.status()): void {
-    if (status.eligible && status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}. Contact support.`);
+    if (status.anomalyEligible && status.autoSuspendMode === "enforce" && status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}. Contact support.`);
   }
 
   admitRun(id: string): void {
@@ -349,10 +353,12 @@ export class TenantAbuseControls {
     return this.storage.transactionSync(()=>{
       const now=Date.now();
       const status=this.status(now); this.assertAdmission(status);
-      if(!status.eligible) return null;
+      if(!status.eligible && !status.anomalyEligible) return null;
       const existing=this.storage.sql.exec<{reserved_until:number;accounted_at:number}>("SELECT reserved_until,accounted_at FROM abuse_vms WHERE id=?",id).toArray()[0];
-      if(existing && (!status.eligible || existing.reserved_until>now)) return status.eligible?existing.reserved_until:null;
-      let deadline=0;
+      if(existing && existing.reserved_until>now) return existing.reserved_until;
+      // With quotas disabled, this deadline schedules observation only. It
+      // reserves no quota and cannot deny or stop work.
+      let deadline=now+60_000;
       if(status.eligible) {
         const reserved=this.storage.sql.exec<{ms:number}>("SELECT COALESCE(SUM(MAX(MAX(reserved_until,?)-accounted_at,0)),0) ms FROM abuse_vms WHERE id<>?",now,id).one().ms;
         const unconfirmed=existing?Math.max(0,now-existing.accounted_at):0;
@@ -360,14 +366,15 @@ export class TenantAbuseControls {
         if(available<=0) throw new ApiError(429,"new_tenant_vm_quota",`New-account daily VM quota reached or reserved (${status.quotas.vmMinutesPerDay} minutes). Purchase credits or contact support.`);
         deadline=now+Math.min(60_000,available);
       }
-      this.storage.sql.exec("INSERT INTO abuse_vms(id,lineage,accounted_at,reserved_until) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET reserved_until=excluded.reserved_until",id,lineage,now,deadline);
+      this.storage.sql.exec("INSERT INTO abuse_vms(id,lineage,accounted_at,reserved_until) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET reserved_until=excluded.reserved_until",id,lineage,now,status.eligible?deadline:0);
       return deadline||null;
     });
   }
 
   finishVm(id: string,account=true): void {
     this.storage.transactionSync(()=>{
-      if(account && this.status().eligible) this.accountVmTime(Date.now(),id);
+      const status=this.status();
+      if(account && (status.eligible || status.anomalyEligible)) this.accountVmTime(Date.now(),id);
       this.storage.sql.exec("DELETE FROM abuse_vms WHERE id=?",id);
       this.storage.sql.exec("DELETE FROM abuse_vm_recovery WHERE vm_id=?",id);
     });
@@ -387,9 +394,9 @@ export class TenantAbuseControls {
   sampleVm(id: string, egressBytes?: number, now=Date.now()): AbuseStatus {
     this.storage.transactionSync(()=>{
       let status=this.status(now);
-      if(status.eligible) { this.accountVmTime(now,id); status=this.status(now); }
+      if(status.eligible || status.anomalyEligible) { this.accountVmTime(now,id); status=this.status(now); }
       const config=abuseConfig(this.env);
-      if(!status.eligible || !config.autoSuspend || status.suspended) return;
+      if(!status.anomalyEligible || (status.suspended && config.autoSuspendMode === "enforce")) return;
       if(status.usage.vmMinutes > status.quotas.vmMinutesPerDay*config.vmMultiplier) this.suspend(`VM usage exceeded ${config.vmMultiplier} times the daily quota`,now);
       if(egressBytes===undefined || !Number.isSafeInteger(egressBytes)||egressBytes<0) return;
       const row=this.storage.sql.exec<{egress_bytes:number;egress_at:number;high_minutes:number}>("SELECT egress_bytes,egress_at,high_minutes FROM abuse_vms WHERE id=?",id).toArray()[0];

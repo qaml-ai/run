@@ -13,6 +13,9 @@ export class TenantDO extends RuntimeTenantDO {
       this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",300*60_000);
     }
     if (action === "allow-vm") this.ctx.storage.kv.delete("reject-vm");
+    if (action === "mode-log") this.env.AUTO_SUSPEND_MODE="log";
+    if (action === "mode-enforce") this.env.AUTO_SUSPEND_MODE="enforce";
+    if (action === "exhaust-vm-quota") this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),60_000);
     if (action === "alarm") await this.alarm();
     if (action === "purchase") this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('fixture-payment','stripe:fixture',10,'purchase',?)",Date.now());
     if (action === "operator") await this.configureAbuseIdentity({kind:"operator_made",email:"operator@example.com",verified:true,provider:"github"});
@@ -42,6 +45,7 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
       return created;
     }
     if (action === "suspend") { await tenant.fixture("suspend"); return null; }
+    if (action === "mode-log" || action === "mode-enforce" || action === "exhaust-vm-quota") { await tenant.fixture(action); return null; }
     if (action === "unsuspend") { await tenant.unsuspendAbuse("Reviewed", "fixture"); return null; }
     if (action === "force-retire") return tenant.forceRetireAbuseVm("fixture-vm","Failed checkpoint","fixture");
     if (action === "age-vm") { await tenant.fixture("age-vm"); return null; }
@@ -75,6 +79,8 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
     if (action === "alarm") { await this.alarm(); return null; }
     if (action === "state") return this.ctx.storage.sql.exec("SELECT state,sync_failures,abuse_stop_requested,billed_ms,created_at,last_active_at FROM vms WHERE vm_id='fixture-vm'").one();
     if (action === "abuse-stats") return this.getVmAbuseStats("fixture-vm");
+    if (action === "abuse-observation") return this.getVmAbuseObservation("fixture-vm");
+    if (action === "exec-empty") return this.execVm("fixture-vm",{execId:"fixture-empty-command",command:""});
     if (action === "read") return this.read({ path: "kept.txt" });
     if (action === "reject-vm") {
       await tenant.fixture("reject-vm");

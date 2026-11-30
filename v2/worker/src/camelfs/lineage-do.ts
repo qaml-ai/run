@@ -2043,7 +2043,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const status=await getTenantStub(this.env,this.requireLineage().tenant_id).getAbuseStatus();
-    if(status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}`);
+    if(status.suspended && status.autoSuspendMode==="enforce" && status.anomalyEligible===true) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}`);
     if(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay) throw new ApiError(429,"new_tenant_vm_quota","New-account daily VM quota reached. Purchase credits or contact support.");
     const inProgressStop = this.stopping.get(vmId);
     if (inProgressStop) await inProgressStop.catch(() => {});
@@ -2456,6 +2456,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async getVmAbuseStats(vmId:string):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
+    return this.readVmAbuseStats(vmId,true);
+  }
+
+  /** Log-mode observation cannot trigger new stops, even against older daemon images.
+   * Earlier persisted enforcement/recovery still requires the operator recovery action. */
+  async getVmAbuseObservation(vmId:string):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
+    return this.readVmAbuseStats(vmId,false);
+  }
+
+  private async readVmAbuseStats(vmId:string,cleanup:boolean):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
     const vm=this.getVmRow(vmId);
     // Admission precedes /mount. A missing row can be a cold boot still in flight.
     if(!vm) return {stopped:false};
@@ -2466,6 +2476,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       return {stopped:false,egressBytes:stats.egressBytes};
     } catch(error) {
       if(!isVmUnavailableError(error)) throw error;
+      if(!cleanup) {
+        // A definite missing session can end observation accounting. A 404 may
+        // instead mean an old daemon lacks the endpoint, so leave it untouched.
+        if(isVmLostError(error)) return {stopped:true};
+        throw error;
+      }
       await this.retireUnavailableVm(vmId,error,"abuse probe found no VM session");
       return {stopped:true};
     }

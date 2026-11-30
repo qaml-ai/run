@@ -11,6 +11,7 @@ export class AbuseTestTenant extends TenantDO {
     }} as unknown as Env["EVENTS_QUEUE"]});
   }
   async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
+    if(op==="config") { Object.assign(this.env,body.config); return this.getAbuseStatus(); }
     if(op==="init" || op==="init-legacy") {
       await this.initTenant({tenantId:String(body.id),name:"Test",keyId:"key",keyHash:"hash",keyPrefix:"test"});
       if(op==="init-legacy") {
@@ -98,9 +99,11 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="alarm") { await this.alarm(); return this.getAbuseStatus(); }
     if(op==="alarm-disabled") {
       const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
+      const autoBefore=this.env.AUTO_SUSPEND_ENABLED;
       this.env.NEW_TENANT_QUOTAS_ENABLED="false";
+      this.env.AUTO_SUSPEND_ENABLED="false";
       try { await this.alarm(); return await this.getAbuseStatus(); }
-      finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; }
+      finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; this.env.AUTO_SUSPEND_ENABLED=autoBefore; }
     }
     if(op==="sample") {
       const profile=await this.getProfile();
@@ -112,9 +115,14 @@ export class AbuseTestTenant extends TenantDO {
 }
 
 export class AbuseTestLineage extends DurableObject {
+  async getVmAbuseObservation(id:string) {
+    if(await this.ctx.storage.get<boolean>(`legacy:${id}`)) throw new Error('The RPC receiver does not implement the method "getVmAbuseObservation".');
+    return this.getVmAbuseStats(id);
+  }
+  async legacyObservation(id:string,legacy:boolean) { await this.ctx.storage.put(`legacy:${id}`,legacy); }
   async getVmAbuseStats(id:string) {
     await this.ctx.storage.put(`stats:${id}`,(await this.statsCalls(id))+1);
-    return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0,recoveryRequired:await this.ctx.storage.get<boolean>(`required:${id}`)??false};
+    return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:await this.ctx.storage.get<number>(`egress:${id}`)??0,recoveryRequired:await this.ctx.storage.get<boolean>(`required:${id}`)??false};
   }
   async configure(id:string,failResume:boolean,required:boolean) { await this.ctx.storage.put({[`fail-resume:${id}`]:failResume,[`required:${id}`]:required}); }
   async statsCalls(id:string) { return await this.ctx.storage.get<number>(`stats:${id}`)??0; }
@@ -124,7 +132,8 @@ export class AbuseTestLineage extends DurableObject {
     await this.ctx.storage.put(id,false);
   }
   async resumeCalls(id:string) { return await this.ctx.storage.get<number>(`resumes:${id}`)??0; }
-  async stopVmForAbuse(id:string) { await this.ctx.storage.put(id,true); }
+  async stopVmForAbuse(id:string) { await this.ctx.storage.put(`stops:${id}`,(await this.stopCalls(id))+1); await this.ctx.storage.put(id,true); }
+  async stopCalls(id:string) { return await this.ctx.storage.get<number>(`stops:${id}`)??0; }
   async stopped(id:string) { return await this.ctx.storage.get<boolean>(id)??false; }
 }
 
@@ -136,6 +145,8 @@ export default {
     if(op==="vm-config") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").configure(String(body.id),Boolean(body.failResume),Boolean(body.required)); return Response.json({}); }
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
+    if(op==="vm-legacy-observation") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").legacyObservation(String(body.id),Boolean(body.legacy)); return Response.json({}); }
+    if(op==="vm-stop-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopCalls(String(body.id))});
     if(op==="vm-resume-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").resumeCalls(String(body.id))});
     try {
       return Response.json(await env.TENANT_DO.getByName(tenant!).fixture(op!,body));

@@ -12,7 +12,7 @@
   "vars": {
     "SIGNUP_MODE": "open",
     "NEW_TENANT_QUOTAS_ENABLED": "false",
-    "AUTO_SUSPEND_ENABLED": "false",
+    "AUTO_SUSPEND_ENABLED": "true",
     "AUTO_SUSPEND_MODE": "log",
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",

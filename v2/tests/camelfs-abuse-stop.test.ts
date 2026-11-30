@@ -72,6 +72,29 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   };
   type State = { state: string; sync_failures: number; abuse_stop_requested: number; billed_ms:number;created_at:number;last_active_at:number };
   await call("init");
+  const initialState=await call<State>("state");
+  for(const status of [404,503,410]) {
+    statsStatus=status;
+    if(status===410) assert.equal((await call<{stopped:boolean}>("abuse-observation")).stopped,true);
+    else await call("abuse-observation",status);
+    assert.deepEqual(await call<State>("state"),initialState,"observation cannot mutate or retire a VM");
+    assert.equal(unmounts,0,"observation cannot unmount an old or missing daemon session");
+    assert.equal(pauses,0);
+    assert.equal(resumes,0);
+  }
+  statsStatus=200;
+  assert.deepEqual(await call("abuse-observation"),{stopped:false,egressBytes:0});
+  await call("suspend");
+  await call("exec-empty",403);
+  await call("mode-log");
+  await call("exec-empty",400);
+  await call("exhaust-vm-quota");
+  await call("exec-empty",429);
+  await call("mode-enforce");
+  await call("purchase");
+  await call("exec-empty",400);
+  await call("self-serve");
+  await call("unsuspend");
   await call("suspend");
   await call("abuse-stop", 503);
   assert.ok(pauses > 0);
@@ -93,8 +116,9 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   assert.equal(unmounts, 0);
   assert.equal(dirty, true);
   failSnapshot = false;
+  const beforeRecoveryResumes=resumes;
   await call("unsuspend");
-  assert.equal(resumes,1);
+  assert.equal(resumes,beforeRecoveryResumes+1);
   assert.equal((await call<State>("state")).abuse_stop_requested,0);
   await call("clear-busy");
   await call("normal-stop");
@@ -214,4 +238,11 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   assert.equal(inventory.done,true);
   assert.equal(inventory.skipped,1,"a pruned blob is reported and does not block the inventory");
   assert.ok(inventory.objects.length>0,"existing objects remain counted alongside the pruned blob");
+
+  await call("reset-vm");
+  statsStatus=404;
+  const beforeEnforcedCleanup=unmounts;
+  assert.equal((await call<{stopped:boolean}>("abuse-stats")).stopped,true);
+  assert.equal((await call<State>("state")).state,"lost");
+  assert.equal(unmounts,beforeEnforcedCleanup+1,"enforcement still retires an incompatible daemon");
 });
