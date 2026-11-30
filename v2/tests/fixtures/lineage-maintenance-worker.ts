@@ -70,6 +70,9 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
         const results = await Promise.allSettled(["restore-a", "restore-b"].map(message => this.restore({
           ref: head.name, targetCommit: head.commit_hash, expectedCommit: head.commit_hash, message,
         })));
+        // A committed restore starts a background R2 flush with its own write
+        // reservation. Join it before asserting that all reservations settled.
+        await this.flushOutboxToR2();
         const metadata = self.sql.exec<{kind: string; json_body: string}>("SELECT kind,json_body FROM meta_objects").toArray();
         const expectedBytes = metadata.reduce((sum, row) => sum + (row.kind === "tree"
           ? encodeTreeBytes(JSON.parse(row.json_body) as TreeEntry[]).byteLength

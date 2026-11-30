@@ -100,17 +100,24 @@ func TestTenantCannotReadDaemonProcess(t *testing.T) {
 			}
 		}
 		assertTrustedHelperPrivileges()
-		// Test the daemon's actual PID and PID 1. Opening mem must fail; merely
-		// reading offset zero is insufficient because it returns EIO even to root.
+		// Always test the hardened daemon. A root daemon also protects PID 1 in
+		// production's dedicated namespace. A nonroot local host can have an
+		// unrelated, same-UID init process that this daemon does not harden.
+		protectedPIDs := strconv.Itoa(os.Getpid())
+		if os.Geteuid() == 0 {
+			protectedPIDs += " 1"
+		}
+		// Opening mem must fail; merely reading offset zero is insufficient
+		// because it returns EIO even to root.
 		probe := fmt.Sprintf(`
 set -eu
 test "$(id -u)" != 0 || { echo "tenant is root" >&2; exit 30; }
-for p in %d 1; do
+for p in %s; do
   if (exec 3< /proc/$p/environ) 2>/dev/null; then echo "process $p environ is readable" >&2; exit 31; fi
   if (exec 3< /proc/$p/mem) 2>/dev/null; then echo "process $p memory is readable" >&2; exit 32; fi
 done
 awk '/^CapEff:/ { if ($2 != "0000000000000000") { print "tenant retains effective capabilities"; exit 33 } } /^NoNewPrivs:/ { seen=1; if ($2 != "1") { print "no_new_privs is unset"; exit 34 } } END { if (!seen) { print "no_new_privs status is missing"; exit 35 } }' /proc/self/status
-`, os.Getpid())
+`, protectedPIDs)
 		root, err := os.MkdirTemp("", "camelfs-shell-isolation-")
 		if err != nil {
 			t.Fatal(err)
