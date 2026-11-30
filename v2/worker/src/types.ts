@@ -318,7 +318,7 @@ export interface AgentUpsertInput {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
-  /** Corrective retries when the answer does not match `outputSchema` (default 2, 0 = never retry, max 5). */
+  /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
   outputSchemaRetries?: number | null;
   maxSteps?: number;
   supersedeInputs?: boolean;
@@ -404,7 +404,7 @@ export interface StartRunInput {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
-  /** Corrective retries when the answer does not match `outputSchema` (default 2, 0 = never retry, max 5). */
+  /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
   outputSchemaRetries?: number | null;
   maxSteps?: number;
   spendLimitUsd?: number;

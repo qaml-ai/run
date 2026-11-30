@@ -30,8 +30,11 @@ import { compile, type JsonSchema } from "@earendil-works/pi-schema";
  * takes the first, in creation order, that completes with `{ continue }`.
  */
 
-/** Corrective retries allowed per run when `outputSchemaRetries` is not given. */
-export const DEFAULT_OUTPUT_SCHEMA_RETRIES = 2;
+/**
+ * Corrective retries allowed per run when `outputSchemaRetries` is not given. Zero: retries are opt-in, so runs that
+ * already send `outputSchema` keep their behavior and cost (graded and flagged, never re-asked).
+ */
+export const DEFAULT_OUTPUT_SCHEMA_RETRIES = 0;
 /** Upper bound for `outputSchemaRetries`: every retry is a full model generation. */
 export const MAX_OUTPUT_SCHEMA_RETRIES = 5;
 

@@ -53,8 +53,9 @@ test("gradeAnswer: JSON parse + JSON Schema, never throws", () => {
     maxRetries: 2,
     errors: gradeAnswer('{"count":"x"}', COUNT_SCHEMA).errors,
   });
-  assert.equal(normalizeOutputSchemaRetries(undefined), 2);
-  assert.equal(normalizeOutputSchemaRetries(null), 2);
+  assert.equal(normalizeOutputSchemaRetries(undefined), 0);
+  assert.equal(normalizeOutputSchemaRetries(null), 0);
+  assert.equal(normalizeOutputSchemaRetries(2), 2);
   assert.equal(normalizeOutputSchemaRetries(0), 0);
   assert.equal(normalizeOutputSchemaRetries(99), 5);
 });
@@ -119,7 +120,7 @@ test("output grader: invalid answers are sent back with the errors, up to output
   await t.test("invalid answer, then valid: retried once, errors sent to the model, ends valid", async () => {
     const agent = await newAgent("grader-retry");
     const { result: run, counters } = await measured(agent.id, () =>
-      agent.run('Report the count [JSON:{"count":"seven"}]', { outputSchema: COUNT_SCHEMA }));
+      agent.run('Report the count [JSON:{"count":"seven"}]', { outputSchema: COUNT_SCHEMA, outputSchemaRetries: 2 }));
     assert.equal(run.status, "completed", JSON.stringify(run));
     assert.deepEqual(run.outputGrade, { status: "valid", attempts: 2, retries: 1, maxRetries: 2, errors: [] });
     assert.deepEqual(run.output, { count: 1 });
@@ -138,7 +139,7 @@ test("output grader: invalid answers are sent back with the errors, up to output
   await t.test("a valid first answer is graded once and never retried", async () => {
     const agent = await newAgent("grader-valid");
     const { result: run, counters } = await measured(agent.id, () =>
-      agent.run('Report the count [JSON:{"count":7}]', { outputSchema: COUNT_SCHEMA }));
+      agent.run('Report the count [JSON:{"count":7}]', { outputSchema: COUNT_SCHEMA, outputSchemaRetries: 2 }));
     assert.deepEqual(run.outputGrade, { status: "valid", attempts: 1, retries: 0, maxRetries: 2, errors: [] });
     assert.deepEqual(run.output, { count: 7 });
     assert.equal((await userMessages(agent.id)).length, 2);
@@ -150,7 +151,7 @@ test("output grader: invalid answers are sent back with the errors, up to output
   await t.test("always invalid: stops after the max, answer stands and is flagged, run still completes", async () => {
     const agent = await newAgent("grader-always-invalid");
     const { result: run, counters } = await measured(agent.id, () =>
-      agent.run("Give me a code", { outputSchema: IMPOSSIBLE_SCHEMA }));
+      agent.run("Give me a code", { outputSchema: IMPOSSIBLE_SCHEMA, outputSchemaRetries: 2 }));
     console.log("always-invalid rows: %j", counters);
     assert.equal(run.status, "completed", JSON.stringify(run));
     assert.equal(run.outputGrade?.status, "invalid");
@@ -170,6 +171,17 @@ test("output grader: invalid answers are sent back with the errors, up to output
     assert.equal(again.outputGrade?.retries, 1);
     assert.equal(again.outputGrade?.maxRetries, 1);
     assert.equal(again.outputGrade?.attempts, 2);
+  });
+
+  await t.test("default is 0 retries: an invalid answer is flagged but not sent back", async () => {
+    const agent = await newAgent("grader-default");
+    const run = await agent.run("Give me a code", { outputSchema: IMPOSSIBLE_SCHEMA });
+    assert.equal(run.status, "completed");
+    assert.equal(run.outputGrade?.status, "invalid");
+    assert.equal(run.outputGrade?.attempts, 1);
+    assert.equal(run.outputGrade?.retries, 0);
+    assert.equal(run.outputGrade?.maxRetries, 0);
+    assert.deepEqual(await gradeEvents(agent.id, run.id), []);
   });
 
   await t.test("outputSchemaRetries: 0 never retries but still flags the answer", async () => {

@@ -225,7 +225,7 @@ export interface RunOptions {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown>;
-  /** Corrective retries when the answer does not match `outputSchema`: default 2, 0 disables, max 5. */
+  /** Corrective retries when the answer does not match `outputSchema`: default 0 (opt-in), max 5. */
   outputSchemaRetries?: number;
   maxSteps?: number;
   spendLimitUsd?: number;
