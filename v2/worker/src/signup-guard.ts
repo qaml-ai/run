@@ -146,9 +146,17 @@ export async function consumeSignupInvite(env: Env, code: unknown, claimId: stri
   if (typeof code !== "string" || !code || !await inviteDirectory(env).consume(await sha256Hex(code.trim()), await sha256Hex(claimId))) throw new ApiError(403, "invite_required", "A valid, unused operator invite code is required to create an account.");
 }
 
-/** Reserve the tenant identity before asynchronous signup work. Concurrent
- * callbacks for an email must never mint keys against different tenants. */
-export async function claimSignupTenant(env: Env, email: string, proposedTenantId: string): Promise<string> {
+export type SignupReservationIdentity =
+  | { kind: "password"; email: string }
+  | { kind: "oauth"; email: string; provider: "github" | "google"; externalId: string };
+
+/** Reserve all signup identities atomically before creating a tenant. Structured
+ * keys separate password and OAuth email scopes even when an email contains ':'.
+ * The fresh directory intentionally does not adopt ambiguous legacy reservations;
+ * existing accounts resolve through the console account directory first. */
+export async function claimSignupTenant(env: Env, identity: SignupReservationIdentity, proposedTenantId: string): Promise<string> {
   if (!env.SIGNUP_GUARD_DO) throw new ApiError(503, "signup_unavailable", "Account creation is temporarily unavailable. Please try again later.");
-  return env.SIGNUP_GUARD_DO.getByName(`signup:${await sha256Hex(email.trim().toLowerCase())}`).claimTenant(proposedTenantId);
+  const keys = [await sha256Hex(JSON.stringify([identity.kind, "email", identity.email.trim().toLowerCase()]))];
+  if (identity.kind === "oauth") keys.push(await sha256Hex(JSON.stringify(["oauth", "provider", identity.provider, identity.externalId])));
+  return env.SIGNUP_GUARD_DO.getByName("signup-reservations-v2").claimTenantIdentities(keys, proposedTenantId);
 }

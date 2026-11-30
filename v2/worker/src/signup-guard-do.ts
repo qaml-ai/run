@@ -1,9 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
 import type { SignupInvite } from "./signup-guard.ts";
 
-/** V2-L5. Each rate-limit dimension has its own object; only invite administration
- * uses a shared directory. SQLite, not isolate memory, arbitrates admission.
+/** V2-L5. Each rate-limit dimension has its own object. Invite administration and
+ * atomic signup reservations use separate shared directories. SQLite, not
+ * isolate memory, arbitrates admission.
  */
 export class SignupGuardDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -14,12 +15,35 @@ export class SignupGuardDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS invite_claims (invite_id TEXT NOT NULL, claim_hash TEXT NOT NULL, PRIMARY KEY(invite_id, claim_hash));
       CREATE TABLE IF NOT EXISTS invite_audit (id INTEGER PRIMARY KEY, invite_id TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS signup_identity (id INTEGER PRIMARY KEY CHECK (id=1), tenant_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS signup_reservations (identity_hash TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
     `);
   }
 
   async claimTenant(proposedTenantId: string): Promise<string> {
     this.ctx.storage.sql.exec("INSERT OR IGNORE INTO signup_identity(id, tenant_id) VALUES (1, ?)", proposedTenantId);
     return this.ctx.storage.sql.exec<{ tenant_id: string }>("SELECT tenant_id FROM signup_identity WHERE id=1").one().tenant_id;
+  }
+
+  async claimTenantIdentities(identityHashes: string[], proposedTenantId: string): Promise<string> {
+    return this.ctx.storage.transactionSync(() => {
+      const keys = [...new Set(identityHashes)];
+      let tenantId: string | undefined;
+      for (const key of keys) {
+        const row = this.ctx.storage.sql.exec<{ tenant_id: string }>(
+          "SELECT tenant_id FROM signup_reservations WHERE identity_hash = ?", key,
+        ).toArray()[0];
+        if (!row) continue;
+        if (tenantId && tenantId !== row.tenant_id) {
+          throw new ApiError(409, "signup_identity_conflict", "These sign-in identities belong to different pending accounts. Retry with your original sign-in method or contact support.");
+        }
+        tenantId = row.tenant_id;
+      }
+      tenantId ??= proposedTenantId;
+      for (const key of keys) {
+        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO signup_reservations(identity_hash, tenant_id) VALUES (?, ?)", key, tenantId);
+      }
+      return tenantId;
+    });
   }
 
   async take(limit: number, windowMs: number): Promise<{ allowed: boolean; retryAfter: number }> {

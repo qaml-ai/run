@@ -138,6 +138,39 @@ test("shared SQLite limiter survives eviction; invites are atomic, revocable and
   assert.doesNotMatch(await (await send("/list", {})).text(), new RegExp(minted.code));
   assert.equal((await send("/revoke", { id: minted.id })).status, 200);
   assert.equal((await send("/consume", { code: minted.code, claim: winner })).status, 403);
-  const tenants = await Promise.all(["tnt_first", "tnt_second"].map(tenantId => send("/claim", { email: "one@example.com", tenantId }).then(r => r.json() as Promise<{ tenantId: string }>)));
+  const tenants = await Promise.all(["tnt_first", "tnt_second"].map(tenantId => send("/claim", { identity: { kind: "password", email: "one@example.com" }, tenantId }).then(r => r.json() as Promise<{ tenantId: string }>)));
   assert.equal(tenants[0].tenantId, tenants[1].tenantId);
+
+  // Legacy reservations cannot prove which signup scope owns the tenant.
+  // A password email containing "oauth:" previously collided with OAuth.
+  const oldClaim = await send("/legacy-claim", { email: "oauth:scope@example.com", tenantId: "tnt_legacy_ambiguous" });
+  assert.equal(oldClaim.status, 200);
+  const passwordScope = await (await send("/claim", { identity: { kind: "password", email: "oauth:scope@example.com" }, tenantId: "tnt_password_scope" })).json() as { tenantId: string };
+  const oauthScope = await (await send("/claim", { identity: { kind: "oauth", email: "scope@example.com", provider: "github", externalId: "scope-user" }, tenantId: "tnt_oauth_scope" })).json() as { tenantId: string };
+  assert.equal(passwordScope.tenantId, "tnt_password_scope");
+  assert.equal(oauthScope.tenantId, "tnt_oauth_scope");
+
+  const providerClaims = await Promise.all(["first", "second"].map(label => send("/claim", {
+    identity: { kind: "oauth", email: `${label}@example.com`, provider: "github", externalId: "same-provider-user" }, tenantId: `tnt_${label}_email`,
+  }).then(async response => {
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json() as Promise<{ tenantId: string }>;
+  })));
+  assert.equal(providerClaims[0].tenantId, providerClaims[1].tenantId, "one immutable provider ID reserves one tenant across email changes");
+  const otherProvider = await send("/claim", {
+    identity: { kind: "oauth", email: "second@example.com", provider: "google", externalId: "other-provider-user" }, tenantId: "tnt_other_provider",
+  });
+  assert.equal(otherProvider.status, 200);
+  assert.equal((await otherProvider.json() as { tenantId: string }).tenantId, providerClaims[0].tenantId, "verified email joins different providers in the same atomic registry");
+
+  await send("/claim", { identity: { kind: "oauth", email: "separate@example.com", provider: "google", externalId: "separate-user" }, tenantId: "tnt_separate" });
+  const conflicting = await send("/claim", { identity: { kind: "oauth", email: "separate@example.com", provider: "github", externalId: "same-provider-user" }, tenantId: "tnt_conflict" });
+  assert.equal(conflicting.status, 409, "conflicting reserved identities must never merge tenants");
+  const separate = await send("/claim", { identity: { kind: "oauth", email: "separate@example.com", provider: "google", externalId: "separate-user" }, tenantId: "tnt_replaced" });
+  assert.equal(separate.status, 200);
+  assert.equal((await separate.json() as { tenantId: string }).tenantId, "tnt_separate", "refused claims preserve both reservations");
+  await send("/evict", { name: "signup-reservations-v2" });
+  const afterEviction = await send("/claim", { identity: { kind: "oauth", email: "first@example.com", provider: "github", externalId: "same-provider-user" }, tenantId: "tnt_after_eviction" });
+  assert.equal(afterEviction.status, 200);
+  assert.equal((await afterEviction.json() as { tenantId: string }).tenantId, providerClaims[0].tenantId);
 });

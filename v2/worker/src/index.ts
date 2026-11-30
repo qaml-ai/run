@@ -2168,7 +2168,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     assertSignupEmailAllowed(c.env, email);
     if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
   }
-  const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, `oauth:${email!}`, randomId("tnt", 8));
+  const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, { kind: "oauth", email: email!, provider, externalId }, randomId("tnt", 8));
   const displayName = name || login || email || `${provider}-${externalId}`;
   // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
   // Every new self-serve tenant receives $5 BYOK infra-only credit, granted atomically with the tenant itself.
@@ -2319,7 +2319,7 @@ app.post("/v2/admin/console/password-signup", async (c) => {
 
   if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
   const { hash, salt } = await hashPassword(password);
-  const tenantId = await claimSignupTenant(c.env, email, randomId("tnt", 8));
+  const tenantId = await claimSignupTenant(c.env, { kind: "password", email }, randomId("tnt", 8));
   if (signupSource) {
     // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
     // console's retry redoes the whole thing. Nothing here is swallowed.

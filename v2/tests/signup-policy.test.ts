@@ -68,6 +68,23 @@ test("signup defaults open while preserving OAuth-only, invite and abuse control
   assert.equal(passwordAfter.sealedConsoleKey, passwordBefore.sealedConsoleKey);
   assert.equal((await request("/v2/admin/console/password-login", { email: "password@example.com", password: "test-password-long" })).status, 200);
 
+  const prefixedPassword = await signup("oauth:reservation-victim@example.com");
+  assert.equal(prefixedPassword.status, 201, await prefixedPassword.clone().text());
+  const prefixedAccount = await prefixedPassword.json() as { tenantId: string; apiKey: string };
+  const reservationVictim = await oauth("reservation-victim@example.com");
+  assert.equal(reservationVictim.status, 200, await reservationVictim.clone().text());
+  const reservationAccount = await reservationVictim.json() as { tenantId: string; apiKey: string };
+  assert.notEqual(reservationAccount.tenantId, prefixedAccount.tenantId, "password email text cannot impersonate the OAuth reservation scope");
+  assert.notEqual(reservationAccount.apiKey, prefixedAccount.apiKey);
+  for (const account of [prefixedAccount, reservationAccount]) {
+    const me = await worker.fetch("https://signup.test/v2/me", { headers: { Authorization: `Bearer ${account.apiKey}` } });
+    assert.equal(me.status, 200);
+    assert.equal((await me.json() as { tenantId: string }).tenantId, account.tenantId);
+  }
+  const prefixedLogin = await request("/v2/admin/console/password-login", { email: "oauth:reservation-victim@example.com", password: "test-password-long" });
+  assert.equal(prefixedLogin.status, 200);
+  assert.equal((await prefixedLogin.json() as { tenantId: string }).tenantId, prefixedAccount.tenantId);
+
   const conflictLogin = await oauth("password@example.com", { externalId: "verified@example.com" });
   assert.equal(conflictLogin.status, 200, await conflictLogin.clone().text());
   assert.equal((await conflictLogin.json() as { tenantId: string }).tenantId, verifiedTenant.tenantId, "stable ID wins over a conflicting email identity");
@@ -142,6 +159,19 @@ test("signup defaults open while preserving OAuth-only, invite and abuse control
     assert.equal(credits.balanceUsd, 5, "concurrent signup grants platform credit once");
     assert.equal(credits.infraCreditUsd, 5, "concurrent signup grants infrastructure credit once");
   }
+  const changedEmailResponses = await Promise.all(["first", "second"].map(label => oauth(`${label}-provider-race@example.com`, { externalId: "same-provider-changed-email" })));
+  const changedEmailAccounts: Array<{ tenantId: string; apiKey: string }> = [];
+  for (const response of changedEmailResponses) {
+    assert.equal(response.status, 200, await response.clone().text());
+    changedEmailAccounts.push(await response.json() as { tenantId: string; apiKey: string });
+  }
+  assert.equal(changedEmailAccounts[0].tenantId, changedEmailAccounts[1].tenantId, "concurrent first callbacks reserve one tenant even if the provider email changes");
+  assert.equal(changedEmailAccounts[0].apiKey, changedEmailAccounts[1].apiKey, "both callbacks return the committed console key");
+  const changedEmailBilling = await worker.fetch("https://signup.test/v2/billing", { headers: { Authorization: `Bearer ${changedEmailAccounts[0].apiKey}` } });
+  assert.equal(changedEmailBilling.status, 200);
+  const changedEmailCredits = await changedEmailBilling.json() as { balanceUsd: number; infraCreditUsd: number };
+  assert.equal(changedEmailCredits.balanceUsd, 5);
+  assert.equal(changedEmailCredits.infraCreditUsd, 5);
   const passwordInvite = await (await worker.fetch("https://signup.test/_test/invite")).json() as { id: string; code: string };
   assert.equal((await signup("invited-password@example.com", "invite", { inviteCode: passwordInvite.code })).status, 201);
 
