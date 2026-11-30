@@ -31,11 +31,12 @@ export const PI_WAKE_FN = "pi_wake";
 
 /**
  * While pi has work running, an alarm fires at each multiple of this interval: if the isolate died, the
- * alarm starts the object again and pi resumes from its tables. It is camelRun's run-watch interval, so
- * the recovery alarm and the run watch (stall reports, queued runs) are one alarm, once a minute. An alarm
+ * alarm starts the object again and pi resumes from its tables. It divides camelRun's run-watch interval (a minute), so
+ * the recovery alarm and the run watch (stall reports, queued runs) are one alarm, every 30 s (the agents
+ * package's recovery interval; the tick keeps its next time in memory and writes no rows). An alarm
  * also counts as activity, so a long model call is not mistaken for an idle object.
  */
-export const PI_ACTIVE_INTERVAL_MS = 60_000;
+export const PI_ACTIVE_INTERVAL_MS = 30_000;
 
 /**
  * Memory-limit breaker. A wake of pi that finds `pi:active` still armed means the last isolate died with pi
@@ -107,7 +108,7 @@ function assistantText(entry: EntryRecord | undefined): string {
  * cannot do on a Durable Object is wake itself, as its scheduler lives in memory. pi reports when it needs a
  * process through `onWake` (`{ active, at }`), and this host keeps two alarm jobs in step with it:
  *
- * - `pi:active` while `active`: an interval job, due at each minute boundary. Its row is written when pi
+ * - `pi:active` while `active`: an interval job, due at each 30 s boundary. Its row is written when pi
  *   becomes active and deleted when it goes idle; the ticks between write nothing. It is the recovery
  *   alarm pi's contract asks for: if the isolate dies mid-run, the alarm starts the object, the job
  *   reopens pi, and pi recovers its running tasks.

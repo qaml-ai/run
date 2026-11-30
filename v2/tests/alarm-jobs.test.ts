@@ -319,8 +319,8 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     assert.equal(state.run, "running");
     const active = state.jobs.find((j) => j.id === "pi:active");
     assert.ok(active, "pi:active is armed while the run is active");
-    assert.equal(active.interval_ms, MINUTE);
-    assert.equal(active.time % MINUTE, 0, "on the run-watch minute boundary");
+    assert.equal(active.interval_ms, MINUTE / 2);
+    assert.equal(active.time % (MINUTE / 2), 0, "on a 30 s boundary, which divides the run-watch minute");
     const alarm = await w.alarmAt();
     assert.ok(alarm !== null && alarm <= active.time, "the alarm is armed for the recovery tick");
     // Kill the isolate with the recovery tick due; nothing but the alarm touches the object after.

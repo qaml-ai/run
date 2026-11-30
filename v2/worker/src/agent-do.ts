@@ -1615,7 +1615,7 @@ export class AgentDO extends DurableObject<Env> {
 
     const now = Date.now();
     const candidates: number[] = [];
-    // While pi has work, its recovery alarm ticks on the same minute boundaries and the alarm handler checks
+    // While pi has work, its recovery alarm ticks on boundaries that divide the run watch's minute, so it checks at least as often, and the alarm handler checks
     // for due periodic work on each tick, so the run watch needs no job of its own. When pi goes idle it
     // calls back here, and the watch takes over for a run still open.
     if (this.watchableRuns().length > 0 && !this.alarmJobs.get(PI_ACTIVE_JOB)) {
