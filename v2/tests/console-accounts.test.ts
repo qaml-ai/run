@@ -169,4 +169,50 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   });
   assert.equal(linkedMeRes.status, 200);
   assert.equal(((await linkedMeRes.json()) as { balanceUsd: number }).balanceUsd, 75);
+
+  // 6. Security (F1): OAuth login MUST NOT silently link into an unverified password-only account
+  const victimPwSignup = await adminPost("/v2/admin/console/password-signup", {
+    email: "victim@example.com",
+    password: "attacker-chosen-password",
+    name: "Pre-Hijack",
+  });
+  assert.equal(victimPwSignup.status, 201);
+
+  for (const provider of ["google", "github"] as const) {
+    const blockedOAuth = await adminPost("/v2/admin/console/oauth-login", {
+      provider,
+      externalId: `${provider}-victim-real-id`,
+      email: "victim@example.com",
+      login: provider === "github" ? "realvictim" : "victim@example.com",
+      name: "Real Victim",
+    });
+    assert.equal(blockedOAuth.status, 409, `${provider} OAuth must not link into password-only account`);
+    const errBody = (await blockedOAuth.json()) as { error: { code: string } };
+    assert.equal(errBody.error.code, "password_account_exists");
+  }
+
+  // 7. Security (F1): Recycled GitHub usernames MUST NOT hijack existing accounts
+  // 7a. Regular GitHub account (`devuser`, externalId 9001) cannot be hijacked by a new externalId reusing login `devuser`
+  const recycledRegularRes = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github",
+    externalId: "9999001",
+    login: "devuser",
+    name: "Recycled Handle Attacker",
+  });
+  assert.equal(recycledRegularRes.status, 200);
+  const recycledRegular = (await recycledRegularRes.json()) as { tenantId: string; created: boolean };
+  assert.equal(recycledRegular.created, true);
+  assert.notEqual(recycledRegular.tenantId, gh1.tenantId);
+
+  // 7b. Admin-linked account (`MikeyS`, claimed once by externalId 7777) cannot be hijacked by a recycled handle
+  const recycledLinkedRes = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github",
+    externalId: "9999777",
+    login: "mikeys",
+    name: "Recycled Admin-Link Attacker",
+  });
+  assert.equal(recycledLinkedRes.status, 200);
+  const recycledLinked = (await recycledLinkedRes.json()) as { tenantId: string; created: boolean };
+  assert.equal(recycledLinked.created, true);
+  assert.notEqual(recycledLinked.tenantId, seeded.tenantId);
 });

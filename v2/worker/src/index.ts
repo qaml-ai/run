@@ -24,6 +24,7 @@ import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
+import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -1770,7 +1771,42 @@ app.delete("/v2/channels/:id", async (c) => {
   return c.json({ deleted: true });
 });
 
+const MAX_CHANNEL_WEBHOOK_BYTES = 1024 * 1024; // 1 MiB
+
+async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) => {
+  const rawBody = await readBoundedRequestText(c.req.raw, MAX_CHANNEL_WEBHOOK_BYTES);
   let authedTenantId: string | undefined;
   if (c.req.header("Authorization")) {
     try {
@@ -1783,7 +1819,6 @@ app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) 
       if (!(await channelUsesAuthorizationSignature(c.env, c.req.param("id")))) throw error;
     }
   }
-  const rawBody = await c.req.text();
   const isLegacyWebhook = c.req.path.startsWith("/channels/webhook/");
   const out = await handleChannelInbound(
     c.env,
@@ -1899,9 +1934,7 @@ app.post("/v2/webhooks", async (c) => {
     events?: string[];
     secret?: string;
   };
-  if (typeof body.url !== "string" || !body.url.startsWith("http")) {
-    throw new ApiError(400, "invalid_request", "`url` must be a valid HTTP(S) URL");
-  }
+  assertSafeWebhookUrl(body.url, c.env);
   const created = await createWebhookRecord(c.env, auth.tenantId, body);
   return c.json(created, 201);
 });
@@ -2009,12 +2042,18 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
         : null;
   const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
 
-  const identityKeys = [`${provider}:${externalId}`];
-  if (provider === "github" && login) identityKeys.push(`github_login:${login.toLowerCase()}`);
+  const primaryIdentityKey = `${provider}:${externalId}`;
+  const identityKeys = [primaryIdentityKey];
   if (email) identityKeys.push(`email:${email}`);
+  const unclaimedGithubLogin = provider === "github" && login ? login.toLowerCase() : null;
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
-  const existing = await accountsStub.lookupConsoleAccount({ identityKeys, email });
+  const existing = await accountsStub.lookupConsoleAccount({
+    identityKeys: [primaryIdentityKey],
+    email,
+    unclaimedGithubLogin,
+    rejectPasswordLink: true,
+  });
   const tenantId = existing?.tenantId ?? randomId("tnt", 8);
   const displayName = name || login || email || `${provider}-${externalId}`;
   // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
@@ -2042,6 +2081,8 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     login,
     name,
     sealedConsoleKey,
+    unclaimedGithubLogin,
+    rejectPasswordLink: true,
   });
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,

@@ -1240,7 +1240,7 @@ export class PiAgentEngine {
                 status: string;
                 result_json: string | null;
               }>(
-                `SELECT * FROM children WHERE id = ?1 OR child_agent_id = ?1 OR child_agent_key = ?1 LIMIT 1`,
+                `SELECT * FROM children WHERE id = ?1 OR child_agent_id = ?1 OR child_agent_key = ?1 ORDER BY rowid DESC LIMIT 1`,
                 idOrAgentId,
               )
               .toArray()[0];

@@ -13,6 +13,7 @@ import {
   oauthIssuerFor,
   oauthProtectedResourceDocument,
   oauthResourceOriginFor,
+  parseOAuthResourceTarget,
   resolveOAuthAccessToken,
 } from "./oauth.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
@@ -258,7 +259,8 @@ interface McpExtra {
 
 interface WaitingElicitation {
   agentId: string;
-  reply: (message: Record<string, unknown>) => void;
+  requireTrusted: boolean;
+  reply: (message: Record<string, unknown>, trustedResponder: boolean) => void;
 }
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
@@ -542,7 +544,7 @@ function createProgressReporter(extra: McpExtra) {
 
 type FollowItem =
   | { kind: "event"; runId: string | null; event: { type: string; data: Record<string, unknown> } }
-  | { kind: "reply"; input: PendingInputView; message: Record<string, unknown> }
+  | { kind: "reply"; input: PendingInputView; message: Record<string, unknown>; trustedResponder: boolean }
   | { kind: "poll" }
   | { kind: "aborted" };
 
@@ -936,7 +938,10 @@ export async function serveHostedTenantMcp(
   let session: TenantMcpSession;
 
   if (rawBearer?.startsWith(OAUTH_ACCESS_PREFIX)) {
-    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx);
+    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx, {
+      kind: "tenant",
+      origin: publicOrigin,
+    });
     if (!oauth) {
       return mcpUnauthorized(request, publicOrigin);
     }
@@ -2290,7 +2295,20 @@ export async function servePerAgentMcp(
   let trustedResponder: boolean;
 
   if (rawBearer?.startsWith(OAUTH_ACCESS_PREFIX)) {
-    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx);
+    let resolvedFromAudience: Awaited<ReturnType<ReturnType<typeof getTenantStub>["resolveAgent"]>> | undefined;
+    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx, {
+      kind: "agent",
+      origin: publicOrigin,
+      matchesAgent: async (tenantId, agentRef) => {
+        const resolved = await getTenantStub(env, tenantId).resolveAgent(idOrKey);
+        resolvedFromAudience = resolved;
+        if (!resolved) {
+          // Do not leak whether a different agent exists (401 instead of 404).
+          return agentRef === idOrKey;
+        }
+        return agentRef === resolved.id || agentRef === resolved.key;
+      },
+    });
     if (!oauth) {
       return mcpUnauthorized(request, publicOrigin, idOrKey);
     }
@@ -2299,7 +2317,7 @@ export async function servePerAgentMcp(
     if (!profile) {
       return mcpUnauthorized(request, publicOrigin, idOrKey);
     }
-    const resolved = await tenantStub.resolveAgent(idOrKey);
+    const resolved = resolvedFromAudience !== undefined ? resolvedFromAudience : await tenantStub.resolveAgent(idOrKey);
     if (!resolved) {
       return Response.json(
         { error: { code: "agent_not_found", message: `Agent '${idOrKey}' not found` } },
@@ -2308,7 +2326,7 @@ export async function servePerAgentMcp(
     }
     runCreds = { kind: "oauth", tenantId: oauth.tenantId, grantId: oauth.grantId };
     agentId = resolved.id;
-    trustedResponder = true;
+    trustedResponder = parseOAuthResourceTarget(oauth.resource).kind !== "agent";
   } else {
     let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
     try {
@@ -2376,7 +2394,18 @@ export async function servePerAgentMcp(
     for (const reply of elicitationReplies) {
       const pending = waitingElicitations.get(reply.id);
       if (pending?.agentId === agentId) {
-        pending.reply(reply);
+        if (pending.requireTrusted && !trustedResponder) {
+          return Response.json(
+            {
+              error: {
+                code: "forbidden",
+                message: "A tenant credential must respond to signed tool inputs",
+              },
+            },
+            { status: 403, headers: AGENT_MCP_CORS },
+          );
+        }
+        pending.reply(reply, trustedResponder);
         continue;
       }
       const inputId = (reply.id as string).slice(ELICIT_PREFIX.length);
@@ -2594,7 +2623,14 @@ async function conversePerAgent(opts: {
           askedIds.add(nextUnasked.id);
           waitingElicitations.set(elicitId, {
             agentId,
-            reply: (message) => inbox.push({ kind: "reply", input: nextUnasked, message }),
+            requireTrusted: Boolean(nextUnasked.prompt?.elicitation),
+            reply: (message, replyTrusted) =>
+              inbox.push({
+                kind: "reply",
+                input: nextUnasked,
+                message,
+                trustedResponder: replyTrusted,
+              }),
           });
           const label = String(
             nextUnasked.prompt?.question ??
@@ -2619,7 +2655,7 @@ async function conversePerAgent(opts: {
           stub,
           item.input,
           item.message,
-          trustedResponder,
+          trustedResponder && item.trustedResponder,
         );
         current = await stub.getRun(targetRunId);
         if (!settled) {

@@ -11,6 +11,7 @@ import {
   sealSecret,
 } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
+import { assertSafeWebhookUrl, isValidSlackResponseUrl } from "./lib/webhook-url.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type ChannelView } from "./tenant-do.ts";
 import {
   ApiError,
@@ -46,6 +47,9 @@ export async function createChannelRecord(
 ): Promise<ChannelView> {
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
+  }
+  if (input.outboundUrl !== undefined && input.outboundUrl !== "") {
+    assertSafeWebhookUrl(input.outboundUrl, env);
   }
   const normalizedInput =
     input.agentConfig?.language !== undefined
@@ -159,11 +163,14 @@ export async function handleChannelInbound(
     return { challenge: body.challenge };
   }
 
+  let signatureVerified = false;
   if (!authenticatedTenantId && row.sealedSecret) {
     await verifyChannelSignature(
       rawBody, headers, await openSecret(row.sealedSecret, env.VAULT_SECRET), webhookSettings,
     );
+    signatureVerified = true;
   }
+  const allowBodyReplyUrl = Boolean(row.sealedSecret && signatureVerified);
 
   let threadId = "default";
   let promptText = "";
@@ -175,8 +182,8 @@ export async function handleChannelInbound(
       : body) as Record<string, unknown>;
     threadId = String(ev.thread_ts ?? ev.ts ?? body.threadId ?? "default");
     promptText = String(ev.text ?? body.text ?? body.prompt ?? "");
-    if (typeof body.response_url === "string") {
-      dynamicReplyUrl = body.response_url;
+    if (allowBodyReplyUrl && isValidSlackResponseUrl(body.response_url)) {
+      dynamicReplyUrl = body.response_url.trim();
     }
   } else if (row.kind === "email") {
     threadId = String(body.inReplyTo ?? body.threadId ?? body.messageId ?? body.from ?? "default");
@@ -192,8 +199,8 @@ export async function handleChannelInbound(
         : "";
       promptText = `${prefix}Untrusted webhook payload (JSON):\n\`\`\`json\n${rawBody.slice(0, 64_000)}\n\`\`\``;
     }
-    if (typeof body.replyUrl === "string") {
-      dynamicReplyUrl = body.replyUrl;
+    if (allowBodyReplyUrl && typeof body.replyUrl === "string" && body.replyUrl.trim()) {
+      dynamicReplyUrl = assertSafeWebhookUrl(body.replyUrl, env).toString();
     }
   }
 

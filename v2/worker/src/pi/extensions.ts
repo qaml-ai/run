@@ -382,6 +382,27 @@ export interface CamelRunRepoExtensionOptions {
   renderTimeoutMs?: number;
 }
 
+export function normalizeCheckpointRef(name?: string): string {
+  const raw = name?.trim();
+  if (!raw) return `refs/checkpoints/cp-${Date.now()}`;
+  const stripped = raw.replace(/^refs\/checkpoints\//, "");
+  if (
+    !stripped ||
+    stripped.length > 200 ||
+    stripped.startsWith("refs/") ||
+    stripped.startsWith("/") ||
+    stripped.endsWith("/") ||
+    stripped.endsWith(".lock") ||
+    stripped.includes("..") ||
+    stripped.includes("//") ||
+    !/^[A-Za-z0-9._/-]+$/.test(stripped) ||
+    stripped.split("/").some((seg) => !seg || seg.startsWith(".") || seg.endsWith("."))
+  ) {
+    throw new Error(`Invalid checkpoint name '${raw}': must be a safe name under refs/checkpoints/`);
+  }
+  return `refs/checkpoints/${stripped}`;
+}
+
 export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOptions): Extension {
   const getCfs = () => options.client ?? new CamelFsClient(options.env, options.tenantId);
 
@@ -474,11 +495,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       const refsRes = await cfs.listRefs(lineage, branch);
       const head = refsRes.refs.find((r) => r.name === branch) ?? refsRes.refs[0];
       if (!head) throw new Error(`Branch '${branch}' not found`);
-      const tagName =
-        args.name && args.name.trim()
-          ? args.name.trim().replace(/^refs\/checkpoints\//, "")
-          : `cp-${Date.now()}`;
-      const checkpointRef = tagName.startsWith("refs/") ? tagName : `refs/checkpoints/${tagName}`;
+      const checkpointRef = normalizeCheckpointRef(args.name);
       const out = await cfs.updateRef(lineage, {
         ref: checkpointRef,
         commit: head.commit,
@@ -1911,6 +1928,7 @@ async function upsertChildAgent(
   tenantId: string,
   key: string,
   opts: {
+    existingId?: string | null;
     model: string;
     instructions: string;
     language?: string | null;
@@ -1927,10 +1945,10 @@ async function upsertChildAgent(
   },
 ): Promise<{ id: string; key: string }> {
   const tenantStub = getTenantStub(env, tenantId);
-  const existing = await tenantStub.resolveAgent(key);
-  const id = existing?.id ?? randomId("agt", 8);
+  const existingId = opts.existingId !== undefined ? opts.existingId : (await tenantStub.resolveAgent(key))?.id ?? null;
+  const id = existingId ?? randomId("agt", 8);
 
-  if (!existing) {
+  if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
     const sealedToken = await sealSecret(token, env.VAULT_SECRET);
     await tenantStub.upsertAgentIndex({
@@ -2007,6 +2025,16 @@ export function createCamelRunDelegateExtension(
     const defEntry = defSlug ? await tenantStub.getDefinition(defSlug) : null;
     const defCfg = defEntry?.config;
     const childKey = args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`;
+    const existingTarget = await tenantStub.resolveAgent(childKey);
+    if (existingTarget) {
+      const knownChild =
+        options.getChildAgent?.(existingTarget.id) ?? options.getChildAgent?.(childKey) ?? null;
+      if (existingTarget.id === config.id || !knownChild || knownChild.childAgentId !== existingTarget.id) {
+        throw new Error(
+          `Cannot delegate to key '${childKey}': an unrelated agent with this key already exists`,
+        );
+      }
+    }
     const model = args.model ?? defCfg?.model ?? config.model;
     const instructions = args.instructions ?? defCfg?.instructions ?? config.instructions;
     const childBuiltins = (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate");
@@ -2030,6 +2058,7 @@ export function createCamelRunDelegateExtension(
     }
 
     const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
+      existingId: existingTarget?.id ?? null,
       model,
       instructions,
       language: defCfg?.language !== undefined ? defCfg.language : config.language,
@@ -2118,8 +2147,12 @@ export function createCamelRunDelegateExtension(
     ),
     async execute(args) {
       const child = options.getChildAgent?.(args.childId);
-      const agentId = child?.childAgentId ?? args.childId;
-      const out = await getAgentStub(options.env, agentId).startRun({
+      if (!child) {
+        throw new Error(
+          `Unknown child agent '${args.childId}': only child agents created by this agent can be messaged`,
+        );
+      }
+      const out = await getAgentStub(options.env, child.childAgentId).startRun({
         prompt: args.prompt,
         whileRunning: args.whileRunning === "steer" ? "steer" : "queue",
         wait: Boolean(args.wait ?? false),
@@ -2140,8 +2173,13 @@ export function createCamelRunDelegateExtension(
     ),
     async execute(args) {
       const child = options.getChildAgent?.(args.childId);
-      const agentId = child?.childAgentId ?? args.childId;
-      const prevRun = child?.result as { id?: string } | undefined;
+      if (!child) {
+        throw new Error(
+          `Unknown child agent '${args.childId}': only child agents created by this agent can be awaited`,
+        );
+      }
+      const agentId = child.childAgentId;
+      const prevRun = child.result as { id?: string } | undefined;
       const runId = args.runId ?? prevRun?.id;
       const stub = getAgentStub(options.env, agentId);
       const deadline = Date.now() + 30_000;
@@ -2154,16 +2192,14 @@ export function createCamelRunDelegateExtension(
             rec.status === "cancelled" ||
             rec.status === "input_required")
         ) {
-          if (child) {
-            options.recordChildAgent?.({
-              id: child.id,
-              childAgentId: child.childAgentId,
-              childAgentKey: child.childAgentKey,
-              parentRunId: options.getRunId?.() ?? "",
-              status: rec.status === "completed" ? "completed" : "failed",
-              result: rec,
-            });
-          }
+          options.recordChildAgent?.({
+            id: child.id,
+            childAgentId: child.childAgentId,
+            childAgentKey: child.childAgentKey,
+            parentRunId: options.getRunId?.() ?? "",
+            status: rec.status === "completed" ? "completed" : "failed",
+            result: rec,
+          });
           return textOutput(rec);
         }
         await new Promise((r) => setTimeout(r, 50));

@@ -1,4 +1,6 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
+import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openSecret, randomId, signWebhookPayload } from "./crypto.ts";
 import { getTenantStub, type WebhookView } from "./tenant-do.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
@@ -10,6 +12,7 @@ export async function createWebhookRecord(
   tenantId: string,
   input: { url: string; events?: string[]; secret?: string },
 ): Promise<WebhookView & { secret: string }> {
+  assertSafeWebhookUrl(input.url, env);
   return getTenantStub(env, tenantId).createWebhook(input);
 }
 
@@ -102,10 +105,11 @@ export async function deliverWebhookMessage(
       ) {
         return;
       }
+      const safeUrl = assertSafeWebhookUrl(hook.url, env).toString();
       const secret = await openSecret(hook.sealedSecret, env.VAULT_SECRET);
       const { signature, timestamp } = await signWebhookPayload(envelope, secret);
 
-      const res = await fetch(hook.url, {
+      const res = await fetchWithoutRedirects(fetch, safeUrl, {
         method: "POST",
         signal: withDeadline(EGRESS_DEADLINES.webhookMs),
         headers: {
@@ -129,6 +133,7 @@ export async function deliverChannelReplyMessage(
   item: Extract<QueueMessagePayload, { kind: "channel_reply" }>,
 ): Promise<void> {
   if (!item.outboundUrl) return;
+  const safeUrl = assertSafeWebhookUrl(item.outboundUrl, env).toString();
 
   const payload =
     item.channelKind === "slack"
@@ -156,7 +161,7 @@ export async function deliverChannelReplyMessage(
     headers["X-CamelRun-Signature"] = signature;
   }
 
-  const res = await fetch(item.outboundUrl, {
+  const res = await fetchWithoutRedirects(fetch, safeUrl, {
     method: "POST",
     headers,
     body: payload,

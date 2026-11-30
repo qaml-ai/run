@@ -267,6 +267,16 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
     assert.equal((await request("/v2/agents/unscoped", "PUT", {}, admin)).status, 400);
   });
 
+  await t.test("oversized public channel webhook payloads are rejected with 413 before lookup or HMAC", async () => {
+    const huge = JSON.stringify({ text: "x".repeat(1024 * 1024 + 64) });
+    for (const path of [`/channels/webhook/${LEGACY_ID}`, `/v2/channels/${LEGACY_ID}/inbound`]) {
+      const res = await request(path, "POST", huge);
+      assert.equal(res.status, 413, path);
+      const body = (await res.json()) as { error: { code: string } };
+      assert.equal(body.error.code, "payload_too_large");
+    }
+  });
+
   await t.test("deleting a legacy channel removes its public route", async () => {
     await json(await request(`/v2/channels/${LEGACY_ID}`, "DELETE", undefined, scopedAdmin));
     assert.equal((await request(`/channels/webhook/${LEGACY_ID}`, "POST", payload, { "x-trucam-signature": signature })).status, 404);

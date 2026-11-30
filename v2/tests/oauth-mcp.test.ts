@@ -962,4 +962,70 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   const aliasRefreshed = await aliasRefresh.json() as { access_token: string };
   const aliasMcp = await postMcp("/mcp", { jsonrpc: "2.0", id: 26, method: "tools/list" }, aliasRefreshed.access_token);
   assert.equal(aliasMcp.status, 200);
+
+  // 12. Security (F2): Per-agent OAuth token audience enforcement
+  // Create a second agent (`agent-b`) and look up both agents' IDs.
+  const upsertB = await postMcp(
+    "/mcp",
+    {
+      jsonrpc: "2.0",
+      id: 27,
+      method: "tools/call",
+      params: {
+        name: "upsert_agent",
+        arguments: { key: "agent-b", model: "mock/echo", instructions: "Second agent" },
+      },
+    },
+    hostedTokens.access_token,
+  );
+  assert.equal(upsertB.status, 200);
+  const agentARec = (await (
+    await ingressFetch("/v2/agents/chatgpt-helper", { headers: { Authorization: `Bearer ${alice.apiKey}` } })
+  ).json()) as { id: string; key: string };
+  const agentBRec = (await (
+    await ingressFetch("/v2/agents/agent-b", { headers: { Authorization: `Bearer ${alice.apiKey}` } })
+  ).json()) as { id: string; key: string };
+  assert.ok(agentARec.id.startsWith("agt_"));
+  assert.ok(agentBRec.id.startsWith("agt_"));
+
+  const agentATokens = await issueForResource(`${ORIGIN}/v2/agents/chatgpt-helper/mcp`);
+  // Agent-A token MUST work on agent-A by key AND by ID
+  for (const allowedPath of [`/v2/agents/chatgpt-helper/mcp`, `/v2/agents/${agentARec.id}/mcp`]) {
+    const ok = await postMcp(
+      allowedPath,
+      { jsonrpc: "2.0", id: 28, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "ChatGPT", version: "1.0.0" } } },
+      agentATokens.access_token,
+    );
+    assert.equal(ok.status, 200, `agent-A token should work on ${allowedPath}`);
+  }
+  // Agent-A token MUST be rejected on tenant-wide /mcp, /v2/mcp, agent-B (by key & ID), and unknown agent
+  for (const deniedPath of [
+    "/mcp",
+    "/v2/mcp",
+    "/v2/agents/agent-b/mcp",
+    `/v2/agents/${agentBRec.id}/mcp`,
+    "/v2/agents/does-not-exist/mcp",
+  ]) {
+    const denied = await postMcp(
+      deniedPath,
+      { jsonrpc: "2.0", id: 29, method: "initialize" },
+      agentATokens.access_token,
+    );
+    assert.equal(denied.status, 401, `agent-A token must be rejected on ${deniedPath}`);
+  }
+  // Agent-A OAuth token MUST NOT authorize tenant REST API routes
+  const deniedRest = await ingressFetch("/v2/me", {
+    headers: { Authorization: `Bearer ${agentATokens.access_token}` },
+  });
+  assert.equal(deniedRest.status, 401, "agent-scoped OAuth token must not access tenant REST API");
+
+  // Tenant-wide OAuth token STILL works on /mcp AND both per-agent MCP endpoints
+  for (const tenantAllowed of ["/mcp", "/v2/agents/chatgpt-helper/mcp", "/v2/agents/agent-b/mcp"]) {
+    const ok = await postMcp(
+      tenantAllowed,
+      { jsonrpc: "2.0", id: 30, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "ChatGPT", version: "1.0.0" } } },
+      hostedTokens.access_token,
+    );
+    assert.equal(ok.status, 200, `tenant-wide token should work on ${tenantAllowed}`);
+  }
 });

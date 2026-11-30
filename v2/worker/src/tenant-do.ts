@@ -3589,9 +3589,79 @@ export class TenantDO extends DurableObject<Env> {
     return null;
   }
 
+  private accountHasIdentityPrefix(accountId: string, prefix: string): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec<{ found: number }>(
+          `SELECT 1 AS found FROM console_identities WHERE account_id = ?1 AND identity_key LIKE ?2 LIMIT 1`,
+          accountId,
+          `${prefix}%`,
+        )
+        .toArray().length > 0
+    );
+  }
+
+  private findUnclaimedGithubLoginAccount(login: string | null | undefined): ReturnType<TenantDO["readConsoleAccountById"]> {
+    const normalized = login?.trim().toLowerCase();
+    if (!normalized) return null;
+    const acct = this.findConsoleAccountByIdentityKeys([`github_login:${normalized}`]);
+    if (!acct) return null;
+    // Only allow one-time claim of an admin-seeded github_login: link when the account has no
+    // immutable github:<id> identity yet and no password hash. This prevents recycled GitHub
+    // usernames from hijacking existing accounts.
+    if (acct.passwordHash || this.accountHasIdentityPrefix(acct.id, "github:")) {
+      return null;
+    }
+    return acct;
+  }
+
+  private findConsoleAccountByEmail(email: string | null | undefined): ReturnType<TenantDO["readConsoleAccountById"]> {
+    if (!email) return null;
+    const byIdent = this.findConsoleAccountByIdentityKeys([`email:${email}`]);
+    if (byIdent) return byIdent;
+    const row = this.ctx.storage.sql
+      .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, email)
+      .toArray()[0];
+    return row ? this.readConsoleAccountById(row.id) : null;
+  }
+
+  private resolveConsoleAccountForAuth(input: {
+    identityKeys: string[];
+    email?: string | null;
+    unclaimedGithubLogin?: string | null;
+    rejectPasswordLink?: boolean;
+  }): ReturnType<TenantDO["readConsoleAccountById"]> {
+    const primaryKeys = input.rejectPasswordLink
+      ? input.identityKeys.filter((k) => k && !k.startsWith("email:") && !k.startsWith("github_login:"))
+      : input.identityKeys;
+    const byPrimary = this.findConsoleAccountByIdentityKeys(primaryKeys);
+    if (byPrimary) return byPrimary;
+
+    if (input.unclaimedGithubLogin) {
+      const byUnclaimed = this.findUnclaimedGithubLoginAccount(input.unclaimedGithubLogin);
+      if (byUnclaimed) return byUnclaimed;
+    }
+
+    const emailKey = input.identityKeys.find((k) => k.startsWith("email:"))?.slice("email:".length);
+    const byEmail = this.findConsoleAccountByEmail(input.email ?? emailKey ?? null);
+    if (byEmail) {
+      if (input.rejectPasswordLink && byEmail.passwordHash) {
+        throw new ApiError(
+          409,
+          "password_account_exists",
+          "An account with this email already exists with a password. Sign in with email and password instead.",
+        );
+      }
+      return byEmail;
+    }
+    return null;
+  }
+
   async lookupConsoleAccount(input: {
     identityKeys: string[];
     email?: string | null;
+    unclaimedGithubLogin?: string | null;
+    rejectPasswordLink?: boolean;
   }): Promise<{
     id: string;
     tenantId: string;
@@ -3603,15 +3673,7 @@ export class TenantDO extends DurableObject<Env> {
     sealedConsoleKey: string | null;
   } | null> {
     this.ensureConsoleAccountTables();
-    const byIdent = this.findConsoleAccountByIdentityKeys(input.identityKeys);
-    if (byIdent) return byIdent;
-    if (input.email) {
-      const row = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, input.email)
-        .toArray()[0];
-      if (row) return this.readConsoleAccountById(row.id);
-    }
-    return null;
+    return this.resolveConsoleAccountForAuth(input);
   }
 
   async saveConsoleAccount(input: {
@@ -3625,6 +3687,8 @@ export class TenantDO extends DurableObject<Env> {
     passwordSalt?: string | null;
     sealedConsoleKey?: string | null;
     requireNewEmail?: boolean;
+    unclaimedGithubLogin?: string | null;
+    rejectPasswordLink?: boolean;
   }): Promise<{
     id: string;
     tenantId: string;
@@ -3639,18 +3703,19 @@ export class TenantDO extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       let existing = input.accountId ? this.readConsoleAccountById(input.accountId) : null;
       if (!existing) {
-        existing = this.findConsoleAccountByIdentityKeys(input.identityKeys);
-      }
-      if (!existing && input.email) {
-        const row = this.ctx.storage.sql
-          .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, input.email)
-          .toArray()[0];
-        if (row) existing = this.readConsoleAccountById(row.id);
+        existing = this.resolveConsoleAccountForAuth({
+          identityKeys: input.identityKeys,
+          email: input.email,
+          unclaimedGithubLogin: input.unclaimedGithubLogin,
+          rejectPasswordLink: input.rejectPasswordLink,
+        });
       }
 
       if (input.requireNewEmail && existing) {
         throw new ApiError(409, "email_exists", "An account with this email already exists");
       }
+
+      const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
 
       if (existing) {
         const nextEmail = existing.email ?? input.email ?? null;
@@ -3678,10 +3743,16 @@ export class TenantDO extends DurableObject<Env> {
           this.ctx.storage.sql.exec(
             `INSERT INTO console_identities (identity_key, account_id, created_at)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(identity_key) DO UPDATE SET account_id = excluded.account_id`,
+             ON CONFLICT(identity_key) DO NOTHING`,
             key,
             existing.id,
             now,
+          );
+        }
+        if (bindsImmutableGithubId) {
+          this.ctx.storage.sql.exec(
+            `DELETE FROM console_identities WHERE account_id = ?1 AND identity_key LIKE 'github_login:%'`,
+            existing.id,
           );
         }
         return {
@@ -3715,7 +3786,7 @@ export class TenantDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec(
           `INSERT INTO console_identities (identity_key, account_id, created_at)
            VALUES (?1, ?2, ?3)
-           ON CONFLICT(identity_key) DO UPDATE SET account_id = excluded.account_id`,
+           ON CONFLICT(identity_key) DO NOTHING`,
           key,
           accountId,
           now,
