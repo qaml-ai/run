@@ -1,4 +1,5 @@
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
+import { redactAgentConfigFields } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -1359,7 +1360,8 @@ app.get("/v2/agents", async (c) => {
 
 app.get("/v2/agents/:idOrKey", async (c) => {
   const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
-  return c.json(await stub.getState());
+  // MCP and webhook tool headers are write-only: agent tokens with agent:read are handed to browsers.
+  return c.json(redactAgentConfigFields(await stub.getState() as unknown as Record<string, unknown>));
 });
 
 app.patch("/v2/agents/:idOrKey/model", async (c) => {

@@ -1002,6 +1002,49 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const agent2 = (await putAgent2.json()) as { id: string; key: string; agentToken: string };
   assert.ok(agent2.agentToken.startsWith("agt_tok_"));
 
+  // REST GET /v2/agents/:key must not return MCP/webhook-tool header secrets to a tenant key or a
+  // browser-facing agent token (agent tokens carry agent:read).
+  const putSecretAgent = await worker.fetch(`${origin}/v2/agents/rest-secret-agent`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${tenant.apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "openai/gpt-4o-mini",
+      instructions: "rest redaction check",
+      mcpServers: [
+        {
+          name: "internal-crm",
+          url: "https://crm.example.com/mcp",
+          headers: { Authorization: "Bearer SUPER_SECRET_MCP_TOKEN", "X-Api-Key": "sk-secret-123" },
+        },
+      ],
+      tools: [
+        {
+          name: "notify_webhook",
+          description: "Send notification",
+          url: "https://hooks.example.com/notify",
+          headers: { "X-Webhook-Secret": "whsec_top_secret" },
+        },
+      ],
+    }),
+  });
+  assert.equal(putSecretAgent.status, 201);
+  const secretAgent = (await putSecretAgent.json()) as { key: string; agentToken: string };
+  for (const bearer of [tenant.apiKey, secretAgent.agentToken]) {
+    const res = await worker.fetch(`${origin}/v2/agents/${secretAgent.key}`, {
+      headers: { Authorization: `Bearer ${bearer}` },
+    });
+    assert.equal(res.status, 200);
+    const raw = await res.text();
+    for (const secret of ["SUPER_SECRET_MCP_TOKEN", "sk-secret-123", "whsec_top_secret"]) {
+      assert.ok(!raw.includes(secret), `GET /v2/agents/:key leaked ${secret}`);
+    }
+    const state = JSON.parse(raw);
+    assert.equal(state.mcpServers[0].url, "https://crm.example.com/mcp");
+    assert.deepEqual(state.mcpServers[0].headers, { Authorization: "***", "X-Api-Key": "***" });
+    assert.equal(state.tools[0].url, "https://hooks.example.com/notify");
+    assert.deepEqual(state.tools[0].headers, { "X-Webhook-Secret": "***" });
+  }
+
   // Scoped agent token is rejected on tenant `/v2/mcp` with 403
   const forbiddenOnTenant = await postMcp(
     "/v2/mcp",
