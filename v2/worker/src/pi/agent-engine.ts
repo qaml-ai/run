@@ -63,6 +63,7 @@ import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.t
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
   createCamelRunBillingExtension,
@@ -167,7 +168,13 @@ export interface PiAgentHost {
   isDestroying(): boolean;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
   hasWebSocketTool(name: string): boolean;
-  invokeWebSocketTool(name: string, args: Record<string, unknown>, callId: string): Promise<unknown>;
+  /** Sends a tool call to the client socket that registered `name`; `onSocket` runs first with that socket's id. */
+  dispatchWebSocketTool(
+    name: string,
+    args: Record<string, unknown>,
+    callId: string,
+    onSocket: (socketId: string) => void,
+  ): void;
   recordAndBroadcastEvent(
     runId: string | null,
     type: string,
@@ -191,7 +198,13 @@ export interface PiAgentHost {
   onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunSettled?(runId: string): void;
   /** A tool call parked on a signal until `untilAt`: the run watch leaves the run alone meanwhile. */
-  markParked?(taskId: number, runId: string, kind: string, untilAt: number): void;
+  markParked?(
+    taskId: number,
+    runId: string,
+    kind: string,
+    untilAt: number,
+    extra?: { callId?: string; detail?: string },
+  ): void;
   clearParked?(taskId: number): void;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
@@ -994,6 +1007,14 @@ export class PiAgentEngine {
 
     const host = this.host;
     const getActiveRunId = () => this.getOrRehydrateActiveTracker()?.runId;
+    const parkMarker: ParkMarker = {
+      mark: (info) =>
+        host.markParked?.(info.taskId, getActiveRunId() ?? "", info.kind, info.until, {
+          callId: info.callId,
+          ...(info.detail ? { detail: info.detail } : {}),
+        }),
+      clear: (taskId) => host.clearParked?.(taskId),
+    };
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
       tools.push(
@@ -1026,11 +1047,16 @@ export class PiAgentEngine {
                 },
               );
             } else if (host.hasWebSocketTool(spec.name)) {
-              result = await host.invokeWebSocketTool(
-                spec.name,
-                (args ?? {}) as Record<string, unknown>,
-                api.callId,
-              );
+              return executeWebSocketTool({
+                name: spec.name,
+                args: (args ?? {}) as Record<string, unknown>,
+                api,
+                context,
+                marker: parkMarker,
+                hasSocket: (n) => host.hasWebSocketTool(n),
+                dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
+                format: formatCustomToolOutput,
+              });
             } else {
               throw new Error(
                 `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,

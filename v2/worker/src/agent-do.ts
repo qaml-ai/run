@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
-import { ChildRunSettled } from "./pi/park-signals.ts";
+import { ChildRunSettled, ClientToolResult } from "./pi/park-signals.ts";
+import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
 import {
   deliverDueParentNotifications,
   enqueueParentNotification,
@@ -67,6 +69,8 @@ export { computeNextScheduleDue } from "./schedules.ts";
 
 interface WsAttachment {
   tools: string[];
+  /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
+  id?: string;
 }
 
 export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
@@ -74,13 +78,6 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
     throw new ApiError(400, "missing_agent", "Missing agent identifier");
   }
   return env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId)) as unknown as RpcStub<AgentDO>;
-}
-
-interface PendingWsCall {
-  ws: WebSocket;
-  resolve: (val: unknown) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -95,7 +92,9 @@ const PARKED_WAITS_SCHEMA = `
     task_id INTEGER PRIMARY KEY,
     run_id TEXT NOT NULL,
     kind TEXT NOT NULL,
-    until_at INTEGER NOT NULL
+    until_at INTEGER NOT NULL,
+    call_id TEXT,
+    detail TEXT
   );
 `;
 const PARK_WATCH_GRACE_MS = 2 * 60_000;
@@ -105,7 +104,6 @@ const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
  * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
  */
-const WS_TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 /** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
 const MAINTENANCE_BUSY_RETRY_MS = 60_000;
 const PERIODIC_JOB_SLACK_MS = 1_000;
@@ -140,7 +138,6 @@ export class AgentDO extends DurableObject<Env> {
   private destroying = false;
   private storageGeneration = 0;
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
-  private pendingWsCalls = new Map<string, PendingWsCall>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
   private lastEventSeq = 0;
@@ -165,7 +162,8 @@ export class AgentDO extends DurableObject<Env> {
         isDestroying: () => this.destroying,
         ensureAgentRepository: () => this.ensureAgentRepository(),
         hasWebSocketTool: (name: string) => this.findSocketForTool(name) !== null,
-        invokeWebSocketTool: (name, args, callId) => this.dispatchWebSocketTool(name, args, callId),
+        dispatchWebSocketTool: (name, args, callId, onSocket) =>
+          this.dispatchWebSocketTool(name, args, callId, onSocket),
         recordAndBroadcastEvent: (runId, type, data) =>
           this.recordAndBroadcastEvent(runId, type, data),
         broadcastEphemeralEvent: (runId, type, data) =>
@@ -207,11 +205,11 @@ export class AgentDO extends DurableObject<Env> {
             this.ctx.waitUntil(this.drainParentNotifications());
           }
         },
-        markParked: (taskId, runId, kind, untilAt) => {
+        markParked: (taskId, runId, kind, untilAt, extra) => {
           this.mayHaveParkedWaits = true;
           this.ctx.storage.sql.exec(
-            `INSERT OR REPLACE INTO parked_waits (task_id, run_id, kind, until_at) VALUES (?1, ?2, ?3, ?4)`,
-            taskId, runId, kind, untilAt,
+            `INSERT OR REPLACE INTO parked_waits (task_id, run_id, kind, until_at, call_id, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+            taskId, runId, kind, untilAt, extra?.callId ?? null, extra?.detail ?? null,
           );
         },
         clearParked: (taskId) => {
@@ -883,38 +881,67 @@ export class AgentDO extends DurableObject<Env> {
     return null;
   }
 
+  /**
+   * Sends a tool call to the client socket that registered the tool. `onSocket` runs before the frame goes out, so
+   * the park that waits for the answer is already on record when a fast client replies. Nothing waits in memory:
+   * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
+   */
   private dispatchWebSocketTool(
     name: string,
     args: Record<string, unknown>,
     callId: string,
-  ): Promise<unknown> {
+    onSocket: (socketId: string) => void,
+  ): void {
     const ws = this.findSocketForTool(name);
     if (!ws) {
-      return Promise.reject(new Error(`No connected WebSocket registered tool '${name}'`));
+      throw new Error(`No connected WebSocket registered tool '${name}'`);
     }
+    const attachment = ws.deserializeAttachment() as WsAttachment | null;
+    onSocket(attachment?.id ?? "");
+    ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
+  }
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingWsCalls.delete(callId);
-        reject(new Error(`Timed out waiting for WebSocket tool '${name}' (${callId})`));
-      }, WS_TOOL_CALL_TIMEOUT_MS);
-
-      this.pendingWsCalls.set(callId, { ws, resolve, reject, timer });
+  /** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
+  private async deliverClientToolAnswers(
+    rows: Array<{ task_id: number; call_id: string }>,
+    answer: (callId: string) => { ok: boolean; result?: JsonValue; error?: string; at: number },
+  ): Promise<void> {
+    for (const row of rows) {
       try {
-        ws.send(
-          JSON.stringify({
-            type: "tool_call",
-            callId,
-            name,
-            args,
-          }),
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingWsCalls.delete(callId);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const result = await this.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer(row.call_id));
+        if (result === "invalid") console.warn({ message: "Client tool result was invalid", callId: row.call_id });
+      } catch (error) {
+        console.warn({
+          message: "Client tool result delivery failed",
+          callId: row.call_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-    });
+    }
+  }
+
+  private failParkedToolCallsOfSocket(ws: WebSocket, reason: string): Promise<void> {
+    if (!this.parkedWaitsExist()) return Promise.resolve();
+    let id: string | undefined;
+    try {
+      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+    } catch {
+      // the attachment of a closed socket is not always readable
+    }
+    if (!id) return Promise.resolve();
+    const rows = this.ctx.storage.sql
+      .exec<{ task_id: number; call_id: string; detail: string | null }>(
+        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL`,
+      )
+      .toArray()
+      .filter((row) => {
+        try {
+          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
+        } catch {
+          return false;
+        }
+      });
+    return this.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -939,31 +966,57 @@ export class AgentDO extends DurableObject<Env> {
       const tools = Array.isArray(parsed.tools)
         ? parsed.tools.filter((t): t is string => typeof t === "string")
         : [];
-      ws.serializeAttachment({ tools } satisfies WsAttachment);
+      let id: string | undefined;
+      try {
+        id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+      } catch {
+        // a new socket has no attachment yet
+      }
+      ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
       ws.send(JSON.stringify({ type: "tools_registered", tools }));
       return;
     }
 
     if (msgType === "tool_result") {
       const callId = typeof parsed.callId === "string" ? parsed.callId : "";
-      const pending = this.pendingWsCalls.get(callId);
-      if (!pending) {
-        // The call timed out, or this instance was evicted mid-call: the pending map is in memory
-        // only, so the result has no taker. Say so instead of dropping it silently.
-        console.warn({ message: "WebSocket tool result without a pending call", callId });
+      const row = this.parkedWaitsExist()
+        ? this.ctx.storage.sql
+            .exec<{ task_id: number; call_id: string; detail: string | null }>(
+              `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1`,
+              callId,
+            )
+            .toArray()[0]
+        : undefined;
+      if (!row) {
+        // The call timed out or was cancelled (or never existed): there is nothing parked to answer.
+        console.warn({ message: "WebSocket tool result without a parked call", callId });
         return;
       }
-      clearTimeout(pending.timer);
-      this.pendingWsCalls.delete(callId);
-      if (parsed.error) {
-        const errMsg =
-          typeof parsed.error === "string"
-            ? parsed.error
-            : JSON.stringify(parsed.error);
-        pending.reject(new Error(errMsg));
-      } else {
-        pending.resolve(parsed.result ?? null);
+      // Only a socket that registered the tool (or the one the call went to) may answer it.
+      let sender: WsAttachment | null = null;
+      try {
+        sender = ws.deserializeAttachment() as WsAttachment | null;
+      } catch {
+        sender = null;
       }
+      const target = (() => {
+        try {
+          return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
+        } catch {
+          return {};
+        }
+      })();
+      const allowed =
+        (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
+      if (!allowed) {
+        console.warn({ message: "WebSocket tool result from a socket that did not register the tool", callId });
+        return;
+      }
+      const answer = boundedToolAnswer(
+        { result: parsed.result, error: parsed.error },
+        Date.now(),
+      );
+      await this.deliverClientToolAnswers([row], () => answer);
       return;
     }
   }
@@ -974,13 +1027,7 @@ export class AgentDO extends DurableObject<Env> {
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    for (const [callId, pending] of this.pendingWsCalls.entries()) {
-      if (pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingWsCalls.delete(callId);
-        pending.reject(new Error(`Tool WebSocket closed (${code}): ${reason || "disconnected"}`));
-      }
-    }
+    await this.failParkedToolCallsOfSocket(ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
     try {
       ws.close(code, reason);
     } catch {
@@ -989,15 +1036,10 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
-    for (const [callId, pending] of this.pendingWsCalls.entries()) {
-      if (pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingWsCalls.delete(callId);
-        pending.reject(
-          error instanceof Error ? error : new Error("WebSocket error during tool call"),
-        );
-      }
-    }
+    await this.failParkedToolCallsOfSocket(
+      ws,
+      error instanceof Error ? error.message : "WebSocket error during tool call",
+    );
   }
 
   private readRunRowOrNull(runId: string) {
