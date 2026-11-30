@@ -4,6 +4,7 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
+import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage, type LifecycleJobContext } from "./pi/agent-engine.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
@@ -302,6 +303,12 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (!runColumns.some((column) => column.name === "pi_progress_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN pi_progress_json TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "output_schema_retries")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_schema_retries INTEGER");
+    }
+    if (!runColumns.some((column) => column.name === "output_grade_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
     }
     ensureRunSettlementColumn(this.ctx.storage.sql);
     const metaColumns = this.ctx.storage.sql
@@ -956,6 +963,7 @@ export class AgentDO extends DurableObject<Env> {
         batched_into: string | null;
         text: string;
         output_json: string | null;
+        output_grade_json: string | null;
         tool_calls_json: string;
         files_changed_json: string;
         usage_json: string;
@@ -1079,6 +1087,7 @@ export class AgentDO extends DurableObject<Env> {
       status: row.status as RunStatus,
       text: liveOverlay ? liveOverlay.text : row.text,
       output: row.output_json ? JSON.parse(row.output_json) : null,
+      ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
       batchedInto: row.batched_into,
       inputs,
       toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
@@ -1134,6 +1143,12 @@ export class AgentDO extends DurableObject<Env> {
     return this.ctx.storage.sql
       .exec<{ spend_limit_usd: number | null }>("SELECT spend_limit_usd FROM runs WHERE id = ?1", runId)
       .one().spend_limit_usd;
+  }
+
+  private runOutputSchemaRetries(runId: string): number | null {
+    return this.ctx.storage.sql
+      .exec<{ output_schema_retries: number | null }>("SELECT output_schema_retries FROM runs WHERE id = ?1", runId)
+      .toArray()[0]?.output_schema_retries ?? null;
   }
 
   private runActor(runId: string): string | undefined {
@@ -1254,6 +1269,19 @@ export class AgentDO extends DurableObject<Env> {
     if (actor !== undefined && (typeof actor !== "string" || !actor.trim() || actor.length > 200)) {
       throw new ApiError(400, "invalid_actor", "actor must be a non-empty string of at most 200 characters");
     }
+    const rawRetries = body.outputSchemaRetries;
+    if (
+      rawRetries !== undefined &&
+      rawRetries !== null &&
+      (typeof rawRetries !== "number" || !Number.isInteger(rawRetries) || rawRetries < 0 || rawRetries > MAX_OUTPUT_SCHEMA_RETRIES)
+    ) {
+      throw new ApiError(
+        400,
+        "invalid_output_schema_retries",
+        `outputSchemaRetries must be an integer from 0 to ${MAX_OUTPUT_SCHEMA_RETRIES}`,
+      );
+    }
+    const outputSchemaRetries = rawRetries ?? null;
     const idempotencyKey = body.idempotencyKey?.trim() || null;
 
     if (idempotencyKey) {
@@ -1358,8 +1386,8 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10)`,
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)`,
         runId,
         idempotencyKey,
         whileRunning,
@@ -1370,6 +1398,7 @@ export class AgentDO extends DurableObject<Env> {
         now,
         spendLimitUsd ?? null,
         actor ?? null,
+        outputSchemaRetries,
       );
       if (files.length > 0) {
         this.ctx.storage.sql.exec(
@@ -1533,6 +1562,7 @@ export class AgentDO extends DurableObject<Env> {
         outputSchema,
         maxSteps: maxSteps > 0 ? maxSteps : undefined,
         spendLimitUsd: this.runSpendLimit(runId),
+        outputSchemaRetries: this.runOutputSchemaRetries(runId),
         keyScope,
         hints,
         slotAcquired: handedOffSlot,

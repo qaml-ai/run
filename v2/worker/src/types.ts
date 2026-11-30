@@ -1,5 +1,6 @@
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
+import type { OutputGrade } from "./pi/output-grader.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import type { ToolImageRef } from "./tool-images.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -317,6 +318,8 @@ export interface AgentUpsertInput {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
+  /** Corrective retries when the answer does not match `outputSchema` (default 2, 0 = never retry, max 5). */
+  outputSchemaRetries?: number | null;
   maxSteps?: number;
   supersedeInputs?: boolean;
 }
@@ -370,6 +373,8 @@ export interface RunRecord {
   status: RunStatus;
   text: string;
   output: unknown;
+  /** Present for runs with an `outputSchema`: how the final answer fared against it (see docs/API_V2.md). */
+  outputGrade?: OutputGrade;
   batchedInto: string | null;
   inputs: PendingInputView[];
   toolCalls: ToolCallSummary[];
@@ -399,6 +404,8 @@ export interface StartRunInput {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
+  /** Corrective retries when the answer does not match `outputSchema` (default 2, 0 = never retry, max 5). */
+  outputSchemaRetries?: number | null;
   maxSteps?: number;
   spendLimitUsd?: number;
   supersedeInputs?: boolean;
