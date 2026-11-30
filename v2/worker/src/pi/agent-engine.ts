@@ -30,6 +30,8 @@ import {
 } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { PiHarness, ROOT_SESSION } from "agents/harness/pi";
 import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
@@ -62,7 +64,7 @@ import {
   agentChangeFingerprint as computeAgentChangeFingerprint,
   buildAgentChangePayload,
 } from "./agent-change.ts";
-import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
+import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
@@ -1341,6 +1343,11 @@ export class PiAgentEngine {
     if (!snap.extension("camelrun-mcp")) {
       this.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
     }
+    // Hooks run in install order: fit every tool result's images to the model's limits before
+    // camelrun-image-storage moves them to R2.
+    if (!snap.extension("fit-images")) {
+      this.registry.install(createFitImagesExtension(createCloudflareImageProcessor(this.host.env.IMAGES)));
+    }
     if (!snap.extension("camelrun-image-storage")) {
       this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined));
     }
@@ -1828,9 +1835,17 @@ export class PiAgentEngine {
       return { userInput: prompt, verifiedFiles: [] };
     }
     const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
+    // Fit image attachments to the conversation model's limits (pi-durable `fitImage`), unless the
+    // model cannot take images, which keeps the fixed-side resize of oversize images.
+    const modelRef = parsePiModelRef(cfg.model, this.host.env);
+    const model = this.currentModels?.getModel(modelRef.provider, modelRef.modelId);
+    const fit = model && !model.input.includes("image")
+      ? undefined
+      : { limits: imageLimits(model), processor: createCloudflareImageProcessor(this.host.env.IMAGES) };
     const verified = await verifyRunFiles(cfs, refs, {
       env: this.host.env,
       tenantId: cfg.tenantId,
+      ...(fit ? { fit } : {}),
     });
 
     const blocks: (TextContent | ImageContent)[] = [];
