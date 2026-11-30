@@ -190,6 +190,9 @@ export interface PiAgentHost {
   /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
   onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunSettled?(runId: string): void;
+  /** A tool call parked on a signal until `untilAt`: the run watch leaves the run alone meanwhile. */
+  markParked?(taskId: number, runId: string, kind: string, untilAt: number): void;
+  clearParked?(taskId: number): void;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 
@@ -1197,6 +1200,11 @@ export class PiAgentEngine {
           env: this.host.env,
           getConfig: () => this.host.getConfig(),
           getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
+          onPark: ({ taskId, kind, until }) => {
+            const runId = this.getOrRehydrateActiveTracker()?.runId;
+            if (runId) this.host.markParked?.(taskId, runId, kind, until);
+          },
+          onUnpark: (taskId) => this.host.clearParked?.(taskId),
           getRemainingBudgetUsd: () => {
             const tracker = this.getOrRehydrateActiveTracker();
             if (!tracker) return undefined;
@@ -2774,6 +2782,19 @@ export class PiAgentEngine {
       await handle.stop().catch(() => {});
     }
     return tracker.runId;
+  }
+
+  /**
+   * Deliver a signal to a parked pi task (a child run that settled, a client tool result, a webhook callback).
+   * The caller has authenticated the sender; pi keeps a value that arrives before the task parks.
+   */
+  async deliverSignal<T>(
+    taskId: number,
+    token: import("@earendil-works/pi-durable").SignalToken<T>,
+    key: string,
+    value: T,
+  ): Promise<import("@earendil-works/pi-durable").SignalResult> {
+    return this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
   }
 
   async abortExpiredInput(inp: {

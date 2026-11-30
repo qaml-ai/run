@@ -1,0 +1,223 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { after, describe, it } from "node:test";
+import type { AgentConfig, Env } from "../worker/src/types.ts";
+import { FakeToolRuntime, runOnce, runParked } from "./helpers/fake-tool-api.ts";
+
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return {
+        url: `data:text/javascript,${encodeURIComponent(`
+          export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+          export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }
+          export class RpcTarget {}
+        `)}`,
+        shortCircuit: true,
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+after(() => hooks.deregister());
+
+const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
+const { ChildRunSettled } = await import("../worker/src/pi/park-signals.ts");
+
+const VAULT_SECRET = "test-vault-secret-delegate-parks-32bytes!";
+
+function parentConfig(): AgentConfig {
+  return {
+    id: "agt_parent01", tenantId: "tnt_01", key: "parent-agent", model: "mock/default", keyScope: null,
+    instructions: "Parent", builtins: ["delegate"], tools: [], mcpServers: [], queue: { mode: "each", windowMs: 0 },
+    repoId: null, lineage: null, branch: "refs/heads/main", spendLimitUsd: 10, idleTtlSeconds: 300,
+    dreaming: { enabled: false, idleSeconds: 3600 }, createdAt: 1, updatedAt: 1,
+  } as AgentConfig;
+}
+
+function harness(opts: { startStatus?: string } = {}) {
+  const calls: string[] = [];
+  const startBodies: Array<{ body: Record<string, unknown>; parent: Record<string, unknown> }> = [];
+  const parks: Array<{ taskId: number; kind: string; until: number }> = [];
+  const unparks: number[] = [];
+  const children = new Map<string, { id: string; childAgentId: string; childAgentKey: string; status: string; result: unknown }>();
+  const recordOrder: string[] = [];
+  let runRecord: Record<string, unknown> = { id: "run_child_1", status: "running", text: "", usage: { costUsd: 0 } };
+  const childStub = {
+    async initAgent(config: Record<string, unknown>) { return { config, created: true }; },
+    async startDelegatedRun(body: Record<string, unknown>, parent: Record<string, unknown>) {
+      calls.push("startDelegatedRun");
+      recordOrder.push("start");
+      startBodies.push({ body, parent });
+      return { ...runRecord, status: opts.startStatus ?? "running" };
+    },
+    async startRun() { calls.push("startRun"); return runRecord; },
+    async getRun(id: string) { calls.push(`getRun:${id}`); return runRecord; },
+    async getState() { return { lastRun: runRecord }; },
+    async watchChildRun(id: string, parent: Record<string, unknown>) {
+      calls.push(`watchChildRun:${id}:${parent.taskId}`);
+      return runRecord;
+    },
+    async abortRuns() { calls.push("abortRuns"); return { aborted: true, cancelledRunIds: [] }; },
+  };
+  const tenantStub = {
+    async getDefinition() { return null; },
+    async resolveAgent() { return null; },
+    async upsertAgentIndex() {},
+    async updateAgentModel() {},
+  };
+  const env = {
+    VAULT_SECRET,
+    TENANT_DO: { idFromName: (n: string) => n, get: () => tenantStub },
+    AGENT_DO: { idFromName: (n: string) => n, get: () => childStub },
+  } as unknown as Env;
+  const ext = createCamelRunDelegateExtension({
+    env,
+    config: parentConfig(),
+    getRunId: () => "run_parent_1",
+    recordChildAgent: (entry) => {
+      recordOrder.push(`record:${entry.status}`);
+      children.set(entry.id, entry);
+      children.set(entry.childAgentId, entry);
+    },
+    getChildAgent: (id) => children.get(id) ?? null,
+    onPark: (info) => parks.push(info),
+    onUnpark: (taskId) => unparks.push(taskId),
+    waitAgentTimeoutMs: 30_000,
+    delegateTimeoutMs: 3_600_000,
+  });
+  const tool = (name: string) => ext.tools!.find((t) => t.name === name)! as unknown as Parameters<typeof runParked>[0];
+  return { calls, startBodies, parks, unparks, children, recordOrder, tool, setRun: (r: Record<string, unknown>) => { runRecord = r; } };
+}
+
+const text = (res: Record<string, unknown>) =>
+  String((res as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? "");
+
+describe("delegate parks instead of holding the parent's invocation", () => {
+  it("starts the child without waiting, parks on the child's run signal, and returns its answer on the signal", async () => {
+    const h = harness();
+    const rt = new FakeToolRuntime(11);
+    const res = await runParked(h.tool("delegate"), { prompt: "research" }, rt, (park, runtime) => {
+      assert.deepEqual(park.signals, [ChildRunSettled.key("run_child_1")]);
+      assert.equal(park.until, 1_000_000 + 3_600_000);
+      assert.deepEqual(h.parks, [{ taskId: 11, kind: "delegate", until: park.until }]);
+      h.setRun({ id: "run_child_1", status: "completed", text: "the answer", output: null, filesChanged: [], usage: { costUsd: 0.1 } });
+      runtime.deliver(ChildRunSettled, "run_child_1", { runId: "run_child_1", childAgentId: "x", status: "completed", at: 1 });
+    });
+    assert.equal(rt.parks.length, 1);
+    const out = JSON.parse(text(res));
+    assert.equal(out.status, "completed");
+    assert.equal(out.text, "the answer");
+    assert.equal(out.runId, "run_child_1");
+    // The child run starts once, not waiting, with who to tell; the child is recorded before it starts.
+    assert.equal(h.startBodies.length, 1);
+    assert.equal(h.startBodies[0]!.body.wait, false);
+    assert.match(String(h.startBodies[0]!.body.idempotencyKey), /^delegate:/);
+    assert.deepEqual(h.startBodies[0]!.parent, { agentId: "agt_parent01", taskId: 11, tenantId: "tnt_01" });
+    assert.deepEqual(h.recordOrder.slice(0, 2), ["record:running", "start"]);
+    assert.ok(h.recordOrder.includes("record:completed"));
+    assert.deepEqual(h.unparks, [11]);
+    assert.equal(h.calls.filter((c) => c === "startRun").length, 0, "delegate no longer holds the child's startRun({wait:true})");
+  });
+
+  it("a rerun after a crash before the park finds the same child (memoized plan, same idempotency key)", async () => {
+    const h = harness();
+    const rt = new FakeToolRuntime();
+    const first = await runOnce(h.tool("delegate"), { prompt: "go", key: "kid" }, rt);
+    assert.equal(first.kind, "sleep");
+    const second = await runOnce(h.tool("delegate"), { prompt: "go", key: "kid" }, rt);
+    assert.equal(second.kind, "sleep");
+    assert.equal(h.startBodies.length, 1, "the child run starts once");
+    assert.equal(h.recordOrder.filter((e) => e === "start").length, 1);
+  });
+
+  it("a child that finished before the parent parked: the kept signal answers at once, without a second start", async () => {
+    const h = harness();
+    const rt = new FakeToolRuntime();
+    await runOnce(h.tool("delegate"), { prompt: "go" }, rt); // parks; the park is "lost" (crash before it was stored)
+    h.setRun({ id: "run_child_1", status: "completed", text: "early", output: null, filesChanged: [], usage: { costUsd: 0 } });
+    rt.deliver(ChildRunSettled, "run_child_1", { runId: "run_child_1", childAgentId: "x", status: "completed", at: 1 });
+    const res = await runOnce(h.tool("delegate"), { prompt: "go" }, rt);
+    assert.equal(JSON.parse(text(res)).text, "early");
+    assert.equal(h.startBodies.length, 1);
+  });
+
+  it("a child already settled when it starts returns without parking", async () => {
+    const h = harness({ startStatus: "failed" });
+    const rt = new FakeToolRuntime();
+    const res = await runOnce(h.tool("delegate"), { prompt: "go" }, rt);
+    assert.equal(res.kind, undefined);
+    assert.equal(JSON.parse(text(res)).status, "failed");
+    assert.equal(h.parks.length, 0);
+  });
+
+  it("cancel aborts the child and clears the park", async () => {
+    const h = harness();
+    const rt = new FakeToolRuntime(5);
+    const parked = await runOnce(h.tool("delegate"), { prompt: "go" }, rt);
+    rt.checkpoint = parked.checkpoint;
+    await (h.tool("delegate") as unknown as { cancel: (a: never, api: never, c: never) => Promise<void> }).cancel(
+      { prompt: "go" } as never, rt.api(), {} as never);
+    assert.ok(h.calls.includes("abortRuns"));
+    assert.deepEqual(h.unparks, [5]);
+  });
+
+  it("a timeout aborts the child and returns an error result", async () => {
+    const h = harness();
+    const rt = new FakeToolRuntime();
+    const res = await runParked(h.tool("delegate"), { prompt: "go", key: "slowpoke" }, rt, (_park, runtime) => {
+      runtime.expire(ChildRunSettled, "run_child_1");
+    });
+    assert.equal((res as { isError?: boolean }).isError, true);
+    assert.match(text(res), /Timed out waiting for child agent 'slowpoke'/);
+    assert.ok(h.calls.includes("abortRuns"));
+    assert.deepEqual(h.unparks, [7]);
+  });
+});
+
+describe("wait_agent parks instead of polling", () => {
+  async function spawned(h: ReturnType<typeof harness>) {
+    const spawn = h.tool("spawn_agent");
+    const out = JSON.parse(text(await runOnce(spawn, { prompt: "bg" }, new FakeToolRuntime(1))));
+    h.calls.length = 0;
+    return out as { id: string; runId: string };
+  }
+
+  it("registers once, parks on the run's signal, and reads the record once on the signal", async () => {
+    const h = harness();
+    const child = await spawned(h);
+    const rt = new FakeToolRuntime(21);
+    const res = await runParked(h.tool("wait_agent"), { childId: child.id }, rt, (park, runtime) => {
+      assert.deepEqual(park.signals, [ChildRunSettled.key("run_child_1")]);
+      assert.equal(park.until, 1_000_000 + 30_000);
+      h.setRun({ id: "run_child_1", status: "completed", text: "bg done", usage: { costUsd: 0 } });
+      runtime.deliver(ChildRunSettled, "run_child_1", { runId: "run_child_1", childAgentId: "x", status: "completed", at: 1 });
+    });
+    assert.equal(JSON.parse(text(res)).text, "bg done");
+    // Two reads in all (the first check, the record on the signal): never a 50 ms loop.
+    assert.equal(h.calls.filter((c) => c.startsWith("getRun")).length, 2);
+    assert.equal(h.calls.filter((c) => c.startsWith("watchChildRun")).length, 1);
+    assert.deepEqual(h.unparks, [21]);
+  });
+
+  it("returns at once for a run that already settled, with no registration and no park", async () => {
+    const h = harness();
+    const child = await spawned(h);
+    h.setRun({ id: "run_child_1", status: "completed", text: "ready", usage: { costUsd: 0 } });
+    const rt = new FakeToolRuntime();
+    const res = await runOnce(h.tool("wait_agent"), { childId: child.id }, rt);
+    assert.equal(JSON.parse(text(res)).text, "ready");
+    assert.equal(h.calls.filter((c) => c.startsWith("watchChildRun")).length, 0);
+  });
+
+  it("times out with the same error as before when no signal comes", async () => {
+    const h = harness();
+    const child = await spawned(h);
+    const rt = new FakeToolRuntime();
+    await assert.rejects(
+      runParked(h.tool("wait_agent"), { childId: child.id }, rt, (_p, runtime) => runtime.expire(ChildRunSettled, "run_child_1")),
+      new RegExp(`Timed out waiting for child agent '${child.id}'`),
+    );
+    assert.deepEqual(h.unparks, [7]);
+  });
+});

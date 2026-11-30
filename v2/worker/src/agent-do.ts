@@ -5,6 +5,17 @@ import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
+import { ChildRunSettled } from "./pi/park-signals.ts";
+import {
+  deliverDueParentNotifications,
+  enqueueParentNotification,
+  hasDueParentNotification,
+  hasParentNotifications,
+  PARENT_NOTIFY_SCHEMA,
+  parentNotificationDueAt,
+  type ParentDeliveryOutcome,
+  type ParentNotification,
+} from "./pi/parent-notify-outbox.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiHarnessHost } from "./pi/harness-host.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
@@ -72,6 +83,22 @@ interface PendingWsCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/**
+ * A run whose tool call is parked on a signal (a child agent, a client's tool result, a webhook callback) holds no
+ * invocation. It stays `running` while pi is idle, which the run watch would read as a stuck run and tick every
+ * minute. Each park writes a row here (task id, run id, deadline) and removes it when the call wakes or is
+ * cancelled; the watch leaves a run alone while it has a row, until the deadline plus PARK_WATCH_GRACE_MS, so a
+ * wake that never comes is still reported.
+ */
+const PARKED_WAITS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS parked_waits (
+    task_id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    until_at INTEGER NOT NULL
+  );
+`;
+const PARK_WATCH_GRACE_MS = 2 * 60_000;
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
 /**
@@ -93,6 +120,9 @@ const RUN_LIFECYCLE_EVENTS = new Set([
   "run_queued", "run_started", "run_resumed", "input_required",
   "run_completed", "run_failed", "run_cancelled",
 ]);
+const isParentWaitSettled = (status: string): boolean =>
+  status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
+const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown",
@@ -170,8 +200,23 @@ export class AgentDO extends DurableObject<Env> {
             }
           }
           if (!this.destroying && this.sqlReady) {
+            if (this.parkedWaitsExist()) {
+              this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE run_id = ?1`, runId);
+            }
             this.ctx.waitUntil(this.drainRunQueue());
+            this.ctx.waitUntil(this.drainParentNotifications());
           }
+        },
+        markParked: (taskId, runId, kind, untilAt) => {
+          this.mayHaveParkedWaits = true;
+          this.ctx.storage.sql.exec(
+            `INSERT OR REPLACE INTO parked_waits (task_id, run_id, kind, until_at) VALUES (?1, ?2, ?3, ?4)`,
+            taskId, runId, kind, untilAt,
+          );
+        },
+        clearParked: (taskId) => {
+          if (!this.parkedWaitsExist()) return;
+          this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE task_id = ?1`, taskId);
         },
         runWorkflow: (body) => this.executeWorkflowInternal(body, true),
       });
@@ -286,6 +331,8 @@ export class AgentDO extends DurableObject<Env> {
       );
     `);
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
+    this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
+    this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
     const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
     if (!scheduleColumns.some((column) => column.name === "time_zone")) {
       this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
@@ -778,6 +825,11 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     this.dispatchLiveEvent(record);
+
+    if (runId && PARENT_NOTIFY_EVENTS.has(type) && this.parentNotificationsExist()) {
+      // A parent may be parked on this run. The status row is written around this event, so look a tick later.
+      this.ctx.waitUntil(Promise.resolve().then(() => this.drainParentNotifications()));
+    }
 
     const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
       ? this.runActor(runId)
@@ -1592,13 +1644,26 @@ export class AgentDO extends DurableObject<Env> {
 
   private watchableRuns(): Array<{ id: string; status: string; started_at: number }> {
     const sql = this.ctx.storage.sql;
+    const parkedUntil = Date.now() - PARK_WATCH_GRACE_MS;
+    const parked = this.parkedWaitsExist();
     const oldest = (status: string) =>
-      sql
-        .exec<{ id: string; status: string; started_at: number }>(
-          "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
-          status,
-        )
-        .toArray();
+      parked
+        ? sql
+            .exec<{ id: string; status: string; started_at: number }>(
+              `SELECT id, status, started_at FROM runs
+               WHERE status = ? AND batched_into IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?)
+               ORDER BY started_at LIMIT 1`,
+              status,
+              parkedUntil,
+            )
+            .toArray()
+        : sql
+            .exec<{ id: string; status: string; started_at: number }>(
+              "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
+              status,
+            )
+            .toArray();
     const running = oldest("running");
     return oldest("input_required").length > 0 ? running : [...running, ...oldest("queued")];
   }
@@ -1659,6 +1724,15 @@ export class AgentDO extends DurableObject<Env> {
     if (settlementDue !== null) candidates.push(settlementDue);
     // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
     if (hasUnreconciledRuns(this.ctx.storage.sql)) candidates.push(now + 1_000);
+    const parentNotifyDue = this.parentNotificationsExist() ? parentNotificationDueAt(this.ctx.storage.sql) : null;
+    if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
+    // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
+    const parkedDue = this.parkedWaitsExist()
+      ? this.ctx.storage.sql
+          .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits ORDER BY until_at LIMIT 1`)
+          .toArray()[0]?.until_at
+      : undefined;
+    if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
 
     const schedRows = this.ctx.storage.sql
       .exec<{ next_due_at: number }>(
@@ -1768,6 +1842,7 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (this.hasReconcilablePendingChannelReplies()) return true;
     if (hasDueSettlement(sql, now)) return true;
+    if (this.parentNotificationsExist() && hasDueParentNotification(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
       return true;
     }
@@ -2161,6 +2236,8 @@ export class AgentDO extends DurableObject<Env> {
       // retry charge-owed rows whose delivery to TenantDO failed.
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
+      if (stopping()) return;
+      await this.drainParentNotifications(now);
       if (stopping()) return;
       this.reconcilePendingChannelReplies(false, now);
       await this.deliverDueAppWebhooks(now, stopping);
@@ -2680,6 +2757,149 @@ export class AgentDO extends DurableObject<Env> {
     return this.enqueueOrRunPi(body, hints);
   }
 
+  // ---- Delegation: a child run tells the parked parent task when it settles ----
+
+  /**
+   * `startRun` for a parent agent that parks its tool call on the run. The run always starts without waiting; when it
+   * settles (or needs input) this object delivers `ChildRunSettled` to the parent task through the durable outbox in
+   * `pi/parent-notify-outbox.ts`. Only callable by a Worker holding the object's stub, never from the HTTP API.
+   */
+  async startDelegatedRun(
+    body: StartRunInput,
+    parent: { agentId: string; taskId: number; tenantId: string },
+  ): Promise<RunRecord> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (parent.tenantId !== cfg.tenantId) {
+      throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
+    }
+    const rec = await this.startRun({ ...body, wait: false });
+    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    return rec;
+  }
+
+  /** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
+  async watchChildRun(
+    runId: string,
+    parent: { agentId: string; taskId: number; tenantId: string },
+  ): Promise<RunRecord> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (parent.tenantId !== cfg.tenantId) {
+      throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
+    }
+    const rec = this.materializeRunRecord(runId);
+    // A run that already settled is answered by this return value; nothing will signal the parent.
+    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    return rec;
+  }
+
+  private watchRunForParent(
+    runId: string,
+    parent: { agentId: string; taskId: number },
+    tenantId: string,
+  ): void {
+    this.mayHaveParentNotifications = true;
+    enqueueParentNotification(this.ctx.storage.sql, {
+      runId,
+      parentTaskId: parent.taskId,
+      parentAgentId: parent.agentId,
+      tenantId,
+    });
+    // The run may already be settled: deliver now, and keep an alarm for the retry.
+    this.ctx.waitUntil(this.drainParentNotifications());
+    this.ctx.waitUntil(this.scheduleNextAlarm());
+  }
+
+  private parentNotifyDrain: Promise<void> | null = null;
+  /**
+   * Whether `parked_waits` / `parent_notifications` may hold a row. False once a probe found them empty and set
+   * true by every write, so an agent that never delegated costs no SQL read per alarm decision (an empty-table
+   * probe still counts as a row read on Cloudflare's meter).
+   */
+  private mayHaveParkedWaits = true;
+  private mayHaveParentNotifications = true;
+
+  private parkedWaitsExist(): boolean {
+    if (!this.mayHaveParkedWaits) return false;
+    const found = this.ctx.storage.sql.exec(`SELECT 1 FROM parked_waits LIMIT 1`).toArray().length > 0;
+    this.mayHaveParkedWaits = found;
+    return found;
+  }
+
+  private parentNotificationsExist(): boolean {
+    if (!this.mayHaveParentNotifications) return false;
+    const found = hasParentNotifications(this.ctx.storage.sql);
+    this.mayHaveParentNotifications = found;
+    return found;
+  }
+
+  private drainParentNotifications(now = Date.now()): Promise<void> {
+    if (this.destroying || !this.sqlReady) return Promise.resolve();
+    if (this.parentNotifyDrain) return this.parentNotifyDrain;
+    if (!this.parentNotificationsExist()) return Promise.resolve();
+    const generation = this.storageGeneration;
+    const stopping = () => this.destroying || this.storageGeneration !== generation;
+    const work = deliverDueParentNotifications(
+      this.ctx.storage.sql,
+      now,
+      (row) => this.deliverParentNotification(row),
+      stopping,
+    )
+      .catch((error) => {
+        console.warn("Parent notification drain failed", error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        this.parentNotifyDrain = null;
+        if (!stopping()) void this.scheduleNextAlarm();
+      });
+    this.parentNotifyDrain = work;
+    return work;
+  }
+
+  private async deliverParentNotification(row: ParentNotification): Promise<ParentDeliveryOutcome> {
+    const cfg = this.requireConfig();
+    return getAgentStub(this.env, row.parentAgentId).deliverChildRunSettled({
+      tenantId: row.tenantId,
+      parentTaskId: row.parentTaskId,
+      runId: row.runId,
+      childAgentId: cfg.id,
+      status: row.status,
+    });
+  }
+
+  /**
+   * Parent side of the outbox: a child run settled, so signal the parked tool call that waits for it.
+   *
+   * Nothing in pi authenticates a signal, so this does: the message must name this agent's own tenant and a child this
+   * agent created (its `children` table, written before the child run starts). A child of another tenant, or an
+   * agent that was never delegated to, is `rejected`. Idempotent: pi answers `duplicate` to a second delivery.
+   */
+  async deliverChildRunSettled(msg: {
+    tenantId: string;
+    parentTaskId: number;
+    runId: string;
+    childAgentId: string;
+    status: string;
+  }): Promise<ParentDeliveryOutcome> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return "not_found";
+    if (msg.tenantId !== cfg.tenantId) return "rejected";
+    const owned = this.ctx.storage.sql
+      .exec(`SELECT 1 FROM children WHERE child_agent_id = ?1 LIMIT 1`, msg.childAgentId)
+      .toArray();
+    if (owned.length === 0) return "rejected";
+    if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
+    const result = await this.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, {
+      runId: msg.runId,
+      childAgentId: msg.childAgentId,
+      status: msg.status,
+      at: Date.now(),
+    });
+    return result === "invalid" ? "rejected" : result;
+  }
+
   async appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> {
     this.ensureSql();
     this.requireConfig();
@@ -2740,6 +2960,7 @@ export class AgentDO extends DurableObject<Env> {
   }> {
     this.ensureSql();
     const res = await this.ensurePiEngine().abortRuns(body);
+    this.ctx.waitUntil(this.drainParentNotifications());
     for (const runId of res.cancelledRunIds) {
       const followers = this.followerIdsFor(runId);
       if (followers.length > 0) {
