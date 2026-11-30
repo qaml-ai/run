@@ -715,24 +715,29 @@ export async function handleImageGetRequest(
   });
   if (obj.customMetadata?.source === "upload") {
     let maxAge = MEDIA_SIGNED_URL_TTL_SECONDS;
-    if (tenantId && !signed?.requireSignedUrl) {
-      if (!ownerTenant || ownerTenant !== tenantId) {
-        throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
-      }
-    } else {
-      if (tenantId && (!ownerTenant || ownerTenant !== tenantId)) {
-        throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
-      }
-      const verified = ownerTenant
-        ? await verifyMediaUrlSignature(env, imageId, ownerTenant, signed?.exp, signed?.sig)
-        : { valid: false, remainingSeconds: 0 };
+    const hasSignedParams = Boolean(signed?.exp && signed?.sig);
+    if (tenantId && ownerTenant === tenantId && !signed?.requireSignedUrl) {
+      // Authorized owner tenant with media-read scope
+    } else if (hasSignedParams && ownerTenant) {
+      const verified = await verifyMediaUrlSignature(env, imageId, ownerTenant, signed?.exp, signed?.sig);
       if (!verified.valid) {
+        if (tenantId && ownerTenant !== tenantId) {
+          throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
+        }
         if (signed?.requireSignedUrl) {
           throw new ApiError(403, "forbidden", "Missing required scope: media:read");
         }
         throw new ApiError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
       }
       maxAge = Math.min(MEDIA_SIGNED_URL_TTL_SECONDS, verified.remainingSeconds);
+    } else {
+      if (tenantId && (!ownerTenant || ownerTenant !== tenantId)) {
+        throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
+      }
+      if (signed?.requireSignedUrl) {
+        throw new ApiError(403, "forbidden", "Missing required scope: media:read");
+      }
+      throw new ApiError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
     }
     headers.set("Cache-Control", `private, max-age=${maxAge}`);
     headers.set("Vary", "Authorization");

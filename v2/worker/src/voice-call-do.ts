@@ -73,6 +73,8 @@ type Row = {
   elevenPollAttempts?: number;
   elevenSettledDuration?: number;
   elevenDeadlineSettled?: boolean;
+  speechCostUsd?: number;
+  agentCostUsd?: number;
 };
 
 const DEFAULT_AZURE_REALTIME_MODELS = ["gpt-realtime-2.1"];
@@ -643,11 +645,61 @@ export class VoiceCallDO extends DurableObject<Env> {
     };
   }
 
+  private roundUsd(amount: number): number {
+    return Math.round(amount * 1_000_000) / 1_000_000;
+  }
+
+  private priorSpeechCostUsd(row: Row): number {
+    if (row.speechCostUsd !== undefined) return row.speechCostUsd;
+    return Math.max(0, row.call.costUsd - (row.agentCostUsd ?? 0));
+  }
+
+  private syncTotalCost(row: Row): void {
+    const speech = row.speechCostUsd ?? 0;
+    const agent = row.agentCostUsd ?? 0;
+    row.call.costUsd = this.roundUsd(speech + agent);
+  }
+
+  private accruedSpeechCostUsd(row: Row, now = Date.now()): number {
+    if (row.call.provider !== "elevenlabs" || row.speechCostUsd !== undefined) {
+      return this.priorSpeechCostUsd(row);
+    }
+    if (row.call.startedAt == null) return 0;
+    const rate = voicePrice(this.env, `${row.call.provider}/${row.call.model}`);
+    if (!rate || !("perMinute" in rate) || rate.perMinute <= 0) return 0;
+    const elapsedSec = this.elapsed(row, now);
+    return this.roundUsd((elapsedSec / 60) * (rate.perMinute / 1_000_000));
+  }
+
+  private effectiveCostUsd(row: Row, now = Date.now()): number {
+    if (row.call.provider === "elevenlabs") {
+      const accrued = this.accruedSpeechCostUsd(row, now) + (row.agentCostUsd ?? 0);
+      return this.roundUsd(Math.max(row.call.costUsd, accrued));
+    }
+    return row.call.costUsd;
+  }
+
+  private tightenElevenBudgetDeadline(row: Row, now = Date.now()): void {
+    if (row.call.provider !== "elevenlabs" || row.call.spendLimitUsd == null) return;
+    const rate = voicePrice(this.env, `${row.call.provider}/${row.call.model}`);
+    if (!rate || !("perMinute" in rate) || rate.perMinute <= 0) return;
+    const remainingSpeechUsd = Math.max(0, row.call.spendLimitUsd - (row.agentCostUsd ?? 0));
+    const perMinuteUsd = rate.perMinute / 1_000_000;
+    const totalAllowedSpeechMs = Math.floor((remainingSpeechUsd / perMinuteUsd) * 60_000);
+    const baseStart = row.call.startedAt ?? row.createdAt ?? now;
+    const newBudgetExpiresAt = baseStart + totalAllowedSpeechMs;
+    if (row.budgetExpiresAt === undefined || newBudgetExpiresAt < row.budgetExpiresAt) {
+      row.budgetExpiresAt = newBudgetExpiresAt;
+      row.call.expiresAt = Math.min(row.call.expiresAt, newBudgetExpiresAt);
+    }
+  }
+
   private async settleResponse(row: Row, id: string, charge: VoiceCharge): Promise<void> {
     if (!(await this.ctx.storage.get(`response:${id}`))) {
       const cost = await this.recordCharge(row, charge);
       row.call.turns++;
-      row.call.costUsd = Math.round((row.call.costUsd + cost) * 1_000_000) / 1_000_000;
+      row.speechCostUsd = this.roundUsd(this.priorSpeechCostUsd(row) + cost);
+      this.syncTotalCost(row);
       await this.ctx.storage.put({ call: row, [`response:${id}`]: true });
     }
     await this.ctx.storage.delete([`charge:${id}`, `response-start:${id}`]);
@@ -800,7 +852,8 @@ export class VoiceCallDO extends DurableObject<Env> {
   private async commitEleven(row: Row, settlement: { charge: VoiceCharge; by: Ending }): Promise<void> {
     const cost = await this.recordCharge(row, settlement.charge);
     row.call.audioSeconds = settlement.charge.audioSeconds;
-    row.call.costUsd = Math.round(cost * 1_000_000) / 1_000_000;
+    row.speechCostUsd = this.roundUsd(cost);
+    this.syncTotalCost(row);
     row.elevenSettledDuration = settlement.charge.duration ?? settlement.charge.audioSeconds;
     row.elevenDeadlineSettled = settlement.charge.deadline === true;
     await this.finish(row, settlement.by);
@@ -837,7 +890,8 @@ export class VoiceCallDO extends DurableObject<Env> {
   ): Promise<void> {
     const cost = await this.recordCharge(row, reconcile.charge);
     row.call.audioSeconds = Math.ceil(reconcile.totalDuration);
-    row.call.costUsd = Math.round((row.call.costUsd + cost) * 1_000_000) / 1_000_000;
+    row.speechCostUsd = this.roundUsd(this.priorSpeechCostUsd(row) + cost);
+    this.syncTotalCost(row);
     row.elevenSettledDuration = reconcile.totalDuration;
     row.elevenDeadlineSettled = false;
     await this.ctx.storage.put({ call: row, "eleven-reconciled": true });
@@ -867,7 +921,7 @@ export class VoiceCallDO extends DurableObject<Env> {
             duration: authoritativeDuration,
           }) * 1_000_000,
         ) / 1_000_000;
-      const refundUsd = Math.round(Math.max(0, row.call.costUsd - authoritativeCostUsd) * 1_000_000) / 1_000_000;
+      const refundUsd = this.roundUsd(Math.max(0, this.priorSpeechCostUsd(row) - authoritativeCostUsd));
       refund = {
         refId: `voice_elevenlabs:${row.call.id}:refund`,
         refundUsd,
@@ -893,7 +947,8 @@ export class VoiceCallDO extends DurableObject<Env> {
       });
     }
     row.call.audioSeconds = Math.ceil(refund.totalDuration);
-    row.call.costUsd = refund.authoritativeCostUsd;
+    row.speechCostUsd = refund.authoritativeCostUsd;
+    this.syncTotalCost(row);
     row.elevenSettledDuration = refund.totalDuration;
     row.elevenDeadlineSettled = false;
     await this.ctx.storage.put({ call: row, "eleven-reconciled": true });
@@ -1037,8 +1092,9 @@ export class VoiceCallDO extends DurableObject<Env> {
       await this.reply(row, n, "empty", "");
       return;
     }
+    const spentSoFar = this.effectiveCostUsd(row, started);
     const remainingBudget =
-      row.call.spendLimitUsd != null ? Math.max(0, row.call.spendLimitUsd - row.call.costUsd) : undefined;
+      row.call.spendLimitUsd != null ? Math.max(0, this.roundUsd(row.call.spendLimitUsd - spentSoFar)) : undefined;
     if (remainingBudget !== undefined && remainingBudget <= 0) {
       await this.reply(row, n, "error", "");
       if (row.call.state === "live") {
@@ -1065,14 +1121,17 @@ export class VoiceCallDO extends DurableObject<Env> {
             const current = await this.ctx.storage.get<Row>("call");
             if (!current) return;
             if (result.costUsd > 0) {
-              current.call.costUsd = Math.round((current.call.costUsd + result.costUsd) * 1_000_000) / 1_000_000;
+              current.agentCostUsd = this.roundUsd((current.agentCostUsd ?? 0) + result.costUsd);
+              this.syncTotalCost(current);
+              this.tightenElevenBudgetDeadline(current);
               await this.ctx.storage.put("call", current);
+              await this.arm(current);
             }
             await this.reply(current, n, result.outcome, result.reply);
             if (
               current.call.state === "live" &&
               current.call.spendLimitUsd != null &&
-              current.call.costUsd >= current.call.spendLimitUsd
+              this.effectiveCostUsd(current) >= current.call.spendLimitUsd
             ) {
               await this.end(current, { reason: "budget", detail: "Voice call reached its spend limit" }, false).catch(
                 () => {},

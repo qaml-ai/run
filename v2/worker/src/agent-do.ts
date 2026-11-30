@@ -43,7 +43,11 @@ import {
   type StoredMessage,
   type ToolCallSummary,
 } from "./types.ts";
-import { deliverChannelReplyMessage, deliverWebhookMessage } from "./webhooks.ts";
+import {
+  deliverChannelReplyMessage,
+  deliverWebhookMessage,
+  WebhookRetryableError,
+} from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
@@ -146,18 +150,23 @@ export class AgentDO extends DurableObject<Env> {
         getActiveRunId: () => this.activeRunId,
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
-          const followerIds = this.followerIdsFor(runId);
-          if (followerIds.length > 0) {
-            const rec = this.materializeRunRecordOrNull(runId);
-            if (!rec) return;
-            this.finalizeFollowers(rec, followerIds);
-            for (const fid of followerIds) this.notifyRunWaiters(fid);
+          const rec = this.materializeRunRecordOrNull(runId);
+          if (rec) {
+            this.flushPendingChannelReply(runId, rec.text);
+            const followerIds = this.followerIdsFor(runId);
+            if (followerIds.length > 0) {
+              this.finalizeFollowers(rec, followerIds);
+              for (const fid of followerIds) {
+                this.flushPendingChannelReply(fid, rec.text);
+                this.notifyRunWaiters(fid);
+              }
+            }
           }
           if (!this.destroying && this.sqlReady) {
             this.ctx.waitUntil(this.drainRunQueue());
           }
         },
-        runWorkflow: (body) => this.runWorkflow(body),
+        runWorkflow: (body) => this.executeWorkflowInternal(body, true),
       });
     }
     return this.piEngine;
@@ -218,6 +227,11 @@ export class AgentDO extends DurableObject<Env> {
         required INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS idx_app_webhook_deliveries_due ON app_webhook_deliveries(next_attempt_at);
+      CREATE TABLE IF NOT EXISTS pending_channel_replies (
+        run_id TEXT PRIMARY KEY,
+        message_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS inputs (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -438,6 +452,62 @@ export class AgentDO extends DurableObject<Env> {
     );
     this.ctx.waitUntil(this.scheduleNextAlarm());
     return { id };
+  }
+
+  /**
+   * Durably registers an outbound channel reply for an async (`wait: false`) run so that
+   * when the run settles, the reply text is placed on `app_webhook_deliveries` and delivered
+   * with retries. If the run already settled before this RPC arrived, enqueues immediately.
+   */
+  async registerChannelReplyOnRunComplete(
+    runId: string,
+    template: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">,
+  ): Promise<{ queued: boolean }> {
+    this.ensureSql();
+    const existing = this.materializeRunRecordOrNull(runId);
+    if (
+      existing &&
+      (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled")
+    ) {
+      if (!existing.text) return { queued: false };
+      await this.enqueueOutboundDelivery({ ...template, replyText: existing.text });
+      return { queued: true };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO pending_channel_replies (run_id, message_json, created_at)
+       VALUES (?1, ?2, ?3)`,
+      runId,
+      JSON.stringify(template),
+      Date.now(),
+    );
+    return { queued: false };
+  }
+
+  private flushPendingChannelReply(runId: string, replyText: string): void {
+    const row = this.ctx.storage.sql
+      .exec<{ message_json: string }>(
+        `SELECT message_json FROM pending_channel_replies WHERE run_id = ?1 LIMIT 1`,
+        runId,
+      )
+      .toArray()[0];
+    if (!row) return;
+    this.ctx.storage.sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, runId);
+    if (!replyText) return;
+    const template = JSON.parse(row.message_json) as Omit<
+      Extract<QueueMessagePayload, { kind: "channel_reply" }>,
+      "replyText"
+    >;
+    const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
+      ...template,
+      replyText,
+    };
+    this.ctx.storage.sql.exec(
+      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+      randomId("out", 16),
+      JSON.stringify(msg),
+      Date.now(),
+    );
+    this.ctx.waitUntil(this.scheduleNextAlarm());
   }
 
   async ensureAgentRepository(): Promise<{
@@ -1957,7 +2027,12 @@ export class AgentDO extends DurableObject<Env> {
           } else {
             console.warn({ message: "App turn webhook delivery retry", ...delivery });
           }
-          const delay = 1_000 * 2 ** Math.min(attempts, 8);
+          const backoffDelay = 1_000 * 2 ** Math.min(attempts, 8);
+          const retryAfterMs =
+            error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
+              ? error.retryAfterMs
+              : undefined;
+          const delay = retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay;
           this.ctx.storage.sql.exec(
             "UPDATE app_webhook_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
             Date.now() + delay,
@@ -2917,6 +2992,17 @@ export class AgentDO extends DurableObject<Env> {
     idempotencyKey?: string;
     wait?: boolean;
   }): Promise<WorkflowExecutionSummary> {
+    return this.executeWorkflowInternal(body, false);
+  }
+
+  private async executeWorkflowInternal(
+    body: {
+      code: string;
+      idempotencyKey?: string;
+      wait?: boolean;
+    },
+    insideActiveRun: boolean,
+  ): Promise<WorkflowExecutionSummary> {
     if (this.destroying) {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
@@ -2959,6 +3045,13 @@ export class AgentDO extends DurableObject<Env> {
           );
         },
         runAgentStep: async (prompt, opts) => {
+          if (insideActiveRun) {
+            throw new ApiError(
+              409,
+              "workflow_reentrant_agent",
+              "wf.agent() cannot be called from inside an active run on the same agent (would deadlock waiting for the current run). Run the workflow via POST /v2/agents/:id/workflows or delegate to a child agent instead.",
+            );
+          }
           const run = await this.enqueueOrRunPi({
             prompt,
             wait: true,

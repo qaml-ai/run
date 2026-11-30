@@ -3,6 +3,7 @@ import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/egress.ts";
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
+import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { DEFAULT_MODEL_ID, addModelUsage, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -29,6 +30,8 @@ export interface ParsedStatelessRunImage {
 
 export const MAX_STATELESS_RUN_IMAGES = 8;
 export const MAX_STATELESS_RUN_IMAGES_BASE64_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_STATELESS_RUN_MAX_STEPS = 25;
+export const MAX_STATELESS_RUN_MAX_STEPS = 100;
 const MAX_TOOL_WEBHOOK_RESPONSE_BYTES = 1024 * 1024;
 const toolResponseDecoder = new TextDecoder();
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
@@ -87,6 +90,7 @@ export interface StatelessRunInput {
   outputSchema?: Record<string, unknown> | null;
   tools?: CustomToolSpec[];
   maxSteps?: number;
+  spendLimitUsd?: number;
 }
 
 export async function executeStatelessRun(
@@ -109,8 +113,23 @@ export async function executeStatelessRun(
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)
-    ? Math.max(1, Math.trunc(parsedMaxSteps))
-    : Number.POSITIVE_INFINITY;
+    ? Math.min(MAX_STATELESS_RUN_MAX_STEPS, Math.max(1, Math.trunc(parsedMaxSteps)))
+    : DEFAULT_STATELESS_RUN_MAX_STEPS;
+  let spendLimitUsd: number | null = null;
+  if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
+    const parsedSpendLimit = Number(body.spendLimitUsd);
+    if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
+      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
+    }
+    if (parsedSpendLimit <= 0) {
+      throw new ApiError(
+        402,
+        "spend_limit_exceeded",
+        `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
+      );
+    }
+    spendLimitUsd = parsedSpendLimit;
+  }
   const customTools = body.tools ?? [];
 
   // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
@@ -118,6 +137,7 @@ export async function executeStatelessRun(
   // positive balance (a charge may still take it negative: no holds, by policy).
   const ref = parsePiModelRef(model, env);
   let isByok = false;
+  let admittedBalanceUsd: number | null = null;
   let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;
   if (ref.provider !== "mock") {
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
@@ -125,13 +145,15 @@ export async function executeStatelessRun(
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (!isByok && !platformCreditReserve(env, tenantId)) {
       const profile = await getTenantStub(env, tenantId).getProfile();
-      if ((profile?.balanceUsd ?? 0) <= 0) {
+      const balanceUsd = profile?.balanceUsd ?? 0;
+      if (balanceUsd <= 0) {
         throw new ApiError(
           402,
           "insufficient_credits",
           "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
         );
       }
+      admittedBalanceUsd = balanceUsd;
     }
   }
 
@@ -223,6 +245,17 @@ export async function executeStatelessRun(
         messages.push(assistantMessage);
       }
 
+      if (
+        spendLimitUsd !== null &&
+        (usage.costUsd > spendLimitUsd || (stepCalls.length > 0 && usage.costUsd >= spendLimitUsd))
+      ) {
+        error = {
+          code: "spend_limit_exceeded",
+          message: `Run spend limit exceeded ($${usage.costUsd.toFixed(6)} >= $${spendLimitUsd.toFixed(6)})`,
+        };
+        break;
+      }
+
       if (stepCalls.length === 0) {
         if (body.outputSchema) {
           try {
@@ -235,6 +268,22 @@ export async function executeStatelessRun(
             error = { code: "output_missing", message: "The model returned no structured output" };
           }
         }
+        break;
+      }
+
+      if (!isByok && admittedBalanceUsd !== null && usage.costUsd >= admittedBalanceUsd) {
+        error = {
+          code: "insufficient_credits",
+          message: "Tenant balance exhausted during stateless run",
+        };
+        break;
+      }
+
+      if (step + 1 >= maxSteps) {
+        error = {
+          code: "max_steps_exceeded",
+          message: `Stateless run exceeded maxSteps (${maxSteps})`,
+        };
         break;
       }
 
@@ -255,7 +304,8 @@ export async function executeStatelessRun(
         }
 
         try {
-          const res = await fetchWithoutRedirects(fetch, spec.url, {
+          const safeUrl = assertSafeWebhookUrl(spec.url, env).toString();
+          const res = await fetchWithoutRedirects(fetch, safeUrl, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",

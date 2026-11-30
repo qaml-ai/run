@@ -36,6 +36,23 @@ export interface WorkflowSandboxConfig {
   memoryLimitBytes?: number;
 }
 
+const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
+
+interface WorkflowStepEnvelope {
+  [WF_STEP_ENVELOPE_KEY]: true;
+  value: unknown;
+  endSeq: number;
+}
+
+function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>)[WF_STEP_ENVELOPE_KEY] === true &&
+    typeof (value as Record<string, unknown>).endSeq === "number"
+  );
+}
+
 export async function executeAgentWorkflow(
   workflowId: string,
   scope: string,
@@ -144,6 +161,12 @@ export async function executeAgentWorkflow(
         const existing = callbacks.getCachedStep(scope, stepKey);
         if (existing !== undefined) {
           cachedSteps++;
+          if (isWorkflowStepEnvelope(existing)) {
+            if (Number.isFinite(existing.endSeq) && existing.endSeq > stepSeq) {
+              stepSeq = Math.trunc(existing.endSeq);
+            }
+            return { found: true, stepKey, value: existing.value };
+          }
           return { found: true, stepKey, value: existing };
         }
         return { found: false, stepKey };
@@ -151,7 +174,12 @@ export async function executeAgentWorkflow(
 
       if (op === "wf:step_save") {
         const stepKey = String(payload.key ?? "");
-        callbacks.putCachedStep(scope, stepKey, payload.value ?? null);
+        const envelope: WorkflowStepEnvelope = {
+          [WF_STEP_ENVELOPE_KEY]: true,
+          value: payload.value ?? null,
+          endSeq: stepSeq,
+        };
+        callbacks.putCachedStep(scope, stepKey, envelope);
         stepsExecuted++;
         return { saved: true };
       }

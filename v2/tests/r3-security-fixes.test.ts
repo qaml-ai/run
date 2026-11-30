@@ -67,7 +67,7 @@ function makeParentConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
     definition: null,
     tools: [],
     mcpServers: [],
-    toolIdentity: null,
+    toolIdentity: undefined,
     builtins: ["delegate"],
     skills: [],
     repoId: null,
@@ -77,8 +77,10 @@ function makeParentConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
     spendLimitUsd: 10,
     idleTtlSeconds: 3600,
     compactThresholdTokens: 0,
-    compactOnIdle: null,
+    compactOnIdle: undefined,
     dreaming: { enabled: false, idleSeconds: 3600 },
+    createdAt: 1,
+    updatedAt: 1,
     ...overrides,
   };
 }
@@ -141,16 +143,17 @@ describe("F3: delegate extension strict child ownership", () => {
           : null,
     });
 
+    assert.ok(ext.tools);
     const sendTool = ext.tools.find((t) => t.name === "send_message")!;
     const waitTool = ext.tools.find((t) => t.name === "wait_agent")!;
 
     // Unknown / unrelated agent ID MUST be rejected
     await assert.rejects(
-      () => sendTool.execute({ childId: "agt_victim99", prompt: "steal secrets" }, {} as never),
+      () => sendTool.execute({ childId: "agt_victim99", prompt: "steal secrets" }, {} as never, {} as never),
       /Unknown child agent/,
     );
     await assert.rejects(
-      () => waitTool.execute({ childId: "agt_victim99" }, {} as never),
+      () => waitTool.execute({ childId: "agt_victim99" }, {} as never, {} as never),
       /Unknown child agent/,
     );
     assert.deepEqual(contactedAgents, []);
@@ -159,9 +162,10 @@ describe("F3: delegate extension strict child ownership", () => {
     const sendOut = await sendTool.execute(
       { childId: "sub_handle01", prompt: "continue", wait: true },
       {} as never,
+      {} as never,
     );
     assert.match(String((sendOut as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? ""), /child ok/);
-    const waitOut = await waitTool.execute({ childId: "agt_child01" }, {} as never);
+    const waitOut = await waitTool.execute({ childId: "agt_child01" }, {} as never, {} as never);
     assert.match(String((waitOut as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? ""), /child done/);
     assert.deepEqual(contactedAgents, [
       "startRun:agt_child01:continue",
@@ -246,25 +250,26 @@ describe("F3: delegate extension strict child ownership", () => {
           : null,
     });
 
+    assert.ok(ext.tools);
     const delegateTool = ext.tools.find((t) => t.name === "delegate")!;
     const spawnTool = ext.tools.find((t) => t.name === "spawn_agent")!;
 
     await assert.rejects(
-      () => delegateTool.execute({ key: "billing-admin", prompt: "pwn" }, {} as never),
+      () => delegateTool.execute({ key: "billing-admin", prompt: "pwn" }, {} as never, {} as never),
       /unrelated agent/,
     );
     await assert.rejects(
-      () => spawnTool.execute({ key: "agt_billing99", prompt: "pwn" }, {} as never),
+      () => spawnTool.execute({ key: "agt_billing99", prompt: "pwn" }, {} as never, {} as never),
       /unrelated agent/,
     );
     await assert.rejects(
-      () => delegateTool.execute({ key: "parent-agent", prompt: "pwn self" }, {} as never),
+      () => delegateTool.execute({ key: "parent-agent", prompt: "pwn self" }, {} as never, {} as never),
       /unrelated agent/,
     );
     assert.deepEqual(mutated, []);
 
     // Re-delegating to an already-recorded child key is allowed
-    const ok = await delegateTool.execute({ key: "my-child", prompt: "do more" }, {} as never);
+    const ok = await delegateTool.execute({ key: "my-child", prompt: "do more" }, {} as never, {} as never);
     assert.match(String((ok as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? ""), /"status":\s*"completed"/);
     assert.deepEqual(mutated, ["initAgent:my-child", "startRun:my-child"]);
   });
@@ -317,9 +322,10 @@ describe("G3: repo_checkpoint strict refs/checkpoints/ namespacing", () => {
         branch: "refs/heads/feature",
       }),
     });
+    assert.ok(ext.tools);
     const checkpointTool = ext.tools.find((tool) => tool.name === "repo_checkpoint")!;
     await assert.rejects(
-      () => checkpointTool.execute({ name: "refs/heads/main" }, {} as never),
+      () => checkpointTool.execute({ name: "refs/heads/main" }, {} as never, {} as never),
       /Invalid checkpoint name/,
     );
     assert.ok(calls.every((u) => !u.includes("update")), `updateRef must not be called: ${calls}`);
@@ -625,7 +631,6 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
           },
         },
       },
-      createdAt: Date.now(),
       expiresAt: Date.now() + 60_000,
     };
 
@@ -641,7 +646,7 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
             prompt: "start",
             text: "approved and done",
             createdAt: Date.now(),
-          } as RunRecord)
+          } as unknown as RunRecord)
         : ({
             id: "run_elicit_1",
             agentId,
@@ -649,15 +654,27 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
             prompt: "start",
             inputs: [pendingInput],
             createdAt: Date.now(),
-          } as RunRecord);
+          } as unknown as RunRecord);
 
     const tenantStub = {
       async authorizeAndPrepareRun(params: { credKind: string; tokenHash: string }) {
         if (params.credKind === "tenant" && params.tokenHash === tenantKey.keyHash) {
-          return { tenantId, agentId, agentKey: "elicit-agent", balanceUsd: 10 };
+          return {
+            auth: { kind: "tenant" as const, tenantId, scopes: ["*"] },
+            tenantId,
+            agentId,
+            agentKey: "elicit-agent",
+            balanceUsd: 10,
+          };
         }
         if (params.credKind === "agent" && params.tokenHash === agentTok.tokenHash) {
-          return { tenantId, agentId, agentKey: "elicit-agent", balanceUsd: 10 };
+          return {
+            auth: { kind: "agent" as const, tenantId, agentId, scopes: ["agent:run", "agent:read", "agent:input"] },
+            tenantId,
+            agentId,
+            agentKey: "elicit-agent",
+            balanceUsd: 10,
+          };
         }
         throw new Error("unauthorized");
       },
@@ -822,6 +839,8 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
 
     const pendingInput: PendingInputView = {
       id: "inp_signed_r4",
+      runId: "run_elicit_r4",
+      toolCallId: "tc_r4",
       kind: "question",
       status: "pending",
       prompt: {
@@ -836,7 +855,7 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
           },
         },
       },
-      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
     };
 
     const respondCalls: Array<{ inputId: string; trustedResponder: boolean }> = [];
@@ -851,7 +870,7 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
             prompt: "start",
             text: "tenant reply accepted",
             createdAt: Date.now(),
-          } as RunRecord)
+          } as unknown as RunRecord)
         : ({
             id: "run_elicit_r4",
             agentId,
@@ -859,15 +878,27 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
             prompt: "start",
             inputs: [pendingInput],
             createdAt: Date.now(),
-          } as RunRecord);
+          } as unknown as RunRecord);
 
     const tenantStub = {
       async authorizeAndPrepareRun(params: { credKind: string; tokenHash: string }) {
         if (params.credKind === "tenant" && params.tokenHash === tenantKey.keyHash) {
-          return { tenantId, agentId, agentKey: "elicit-r4", balanceUsd: 10 };
+          return {
+            auth: { kind: "tenant" as const, tenantId, scopes: ["*"] },
+            tenantId,
+            agentId,
+            agentKey: "elicit-r4",
+            balanceUsd: 10,
+          };
         }
         if (params.credKind === "agent" && params.tokenHash === agentTok.tokenHash) {
-          return { tenantId, agentId, agentKey: "elicit-r4", balanceUsd: 10 };
+          return {
+            auth: { kind: "agent" as const, tenantId, agentId, scopes: ["agent:run", "agent:read", "agent:input"] },
+            tenantId,
+            agentId,
+            agentKey: "elicit-r4",
+            balanceUsd: 10,
+          };
         }
         throw new Error("unauthorized");
       },

@@ -4,12 +4,18 @@ import {
   parseTenantApiKeyTenant,
   sha256Hex,
 } from "./crypto.ts";
-import { assertCanMintScopes, assertScope, hasScope, scopeGrants } from "./lib/scopes.ts";
+import {
+  assertCanMintScopes,
+  assertScope,
+  canReceiveAgentToken,
+  hasScope,
+  scopeGrants,
+} from "./lib/scopes.ts";
 import { OAUTH_ACCESS_PREFIX, resolveOAuthAccessToken } from "./oauth.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
-export { assertCanMintScopes, assertScope, hasScope, scopeGrants };
+export { assertCanMintScopes, assertScope, canReceiveAgentToken, hasScope, scopeGrants };
 
 function extractRawToken(req: Request, allowQueryToken = false): string | null {
   const authHeader = req.headers.get("authorization") ?? req.headers.get("Authorization");

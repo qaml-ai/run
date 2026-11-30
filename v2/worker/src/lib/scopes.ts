@@ -21,6 +21,12 @@ export function hasScope(auth: AuthContext, required: string | readonly string[]
   return needed.some((req) => scopeGrants(held, req));
 }
 
+export const AGENT_TOKEN_SCOPES = ["agent:run", "agent:read", "agent:input"] as const;
+
+export function canReceiveAgentToken(auth: AuthContext): boolean {
+  return AGENT_TOKEN_SCOPES.every((scope) => hasScope(auth, scope));
+}
+
 export function assertScope(
   auth: AuthContext,
   required: string | readonly string[],

@@ -2387,6 +2387,7 @@ export async function servePerAgentMcp(
   const publicOrigin = publicOriginFor(request, env);
   const rawBearer = extractBearerToken(request);
   let runCreds: McpRunCreds;
+  let auth: AuthContext;
   let agentId: string;
   let trustedResponder: boolean;
 
@@ -2413,12 +2414,13 @@ export async function servePerAgentMcp(
     if (!profile) {
       return mcpUnauthorized(request, publicOrigin, idOrKey);
     }
-    if (
-      !hasScope(
-        { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes },
-        "agent:run",
-      )
-    ) {
+    const oauthAuth: AuthContext = {
+      kind: "oauth",
+      tenantId: oauth.tenantId,
+      keyId: oauth.grantId,
+      scopes: oauth.scopes,
+    };
+    if (!hasScope(oauthAuth, "agent:run")) {
       return Response.json(
         {
           error: "forbidden",
@@ -2435,6 +2437,7 @@ export async function servePerAgentMcp(
       );
     }
     runCreds = { kind: "oauth", tenantId: oauth.tenantId, grantId: oauth.grantId };
+    auth = oauthAuth;
     agentId = resolved.id;
     trustedResponder = parseOAuthResourceTarget(oauth.resource).kind !== "agent";
   } else {
@@ -2484,6 +2487,7 @@ export async function servePerAgentMcp(
       tokenHash: creds.tokenHash,
       agentId: creds.kind === "agent" ? creds.agentId : undefined,
     };
+    auth = prep.auth;
     agentId = prep.agentId;
     trustedResponder = creds.kind === "tenant";
   }
@@ -2501,6 +2505,17 @@ export async function servePerAgentMcp(
     (m) => typeof m?.id === "string" && m.id.startsWith(ELICIT_PREFIX) && m.method === undefined,
   );
   if (elicitationReplies.length > 0) {
+    if (!hasScope(auth, "agent:input")) {
+      return Response.json(
+        {
+          error: {
+            code: "forbidden",
+            message: "Missing required scope: agent:input",
+          },
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
+    }
     for (const reply of elicitationReplies) {
       const pending = waitingElicitations.get(reply.id);
       if (pending?.agentId === agentId) {

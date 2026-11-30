@@ -1649,30 +1649,73 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await this.stopVmInternal(runningVm.vm_id, false, { force: true });
     }
 
+    const postStopNow = Date.now();
+    const postStopRef = this.getRefRow(refName);
+    if (!postStopRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
+    if (req.expectedCommit && postStopRef.commit_hash !== req.expectedCommit) {
+      throw new ApiError(
+        409,
+        "cas_conflict",
+        `expected commit "${req.expectedCommit}" on ref "${refName}", got "${postStopRef.commit_hash}"`,
+      );
+    }
+    if (postStopRef.lease_holder && postStopRef.lease_expires_at > postStopNow && postStopRef.lease_holder !== holder) {
+      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${postStopRef.lease_holder}"`);
+    }
+    const vmAfterStop = this.getRunningVmByRef(refName);
+    if (vmAfterStop) {
+      throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${vmAfterStop.holder}"`);
+    }
+
+    const parentCommit = postStopRef.commit_hash;
     const newCommitObj: CommitObject = {
       tree: targetObj.tree,
-      parents: [curRef.commit_hash],
+      parents: [parentCommit],
       author: (req.author ?? "").trim() || "system",
       message: (req.message ?? "").trim() || "restore",
-      createdAt: now,
+      createdAt: postStopNow,
     };
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommit = await hashObject("commit", newCommitBytes);
 
     this.ctx.storage.transactionSync(() => {
+      const txNow = Date.now();
+      const freshRef = this.getRefRow(refName);
+      if (!freshRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
+      if (req.expectedCommit && freshRef.commit_hash !== req.expectedCommit) {
+        throw new ApiError(
+          409,
+          "cas_conflict",
+          `expected commit "${req.expectedCommit}" on ref "${refName}", got "${freshRef.commit_hash}"`,
+        );
+      }
+      if (freshRef.commit_hash !== parentCommit) {
+        throw new ApiError(
+          409,
+          "cas_conflict",
+          `ref "${refName}" moved from "${parentCommit}" to "${freshRef.commit_hash}" during restore`,
+        );
+      }
+      if (freshRef.lease_holder && freshRef.lease_expires_at > txNow && freshRef.lease_holder !== holder) {
+        throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${freshRef.lease_holder}"`);
+      }
+      const freshVm = this.getRunningVmByRef(refName);
+      if (freshVm) {
+        throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${freshVm.holder}"`);
+      }
       this.putMetaRow("commit", newCommit, JSON.stringify(newCommitObj));
       this.indexCommits([newCommit]);
       this.sql.exec(
         `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
         newCommit,
         newCommitBytes,
-        now,
+        txNow,
       );
       this.sql.exec(
         `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
         newCommit,
         targetObj.tree,
-        now,
+        txNow,
         refName,
       );
     });

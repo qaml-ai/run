@@ -862,7 +862,7 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
     builtins: ["delegate", "files"],
     tools: [],
     mcpServers: [],
-    queue: { mode: "queue" },
+    queue: { mode: "each", windowMs: 0 },
     repoId: null,
     lineage: null,
     branch: "refs/heads/main",
@@ -875,24 +875,26 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
 
   // 1. Parent with keyScope="org_parent", no definition -> inherits "org_parent"
   const extScoped = createCamelRunDelegateExtension({ env, config: makeConfig("org_parent") });
+  assert.ok(extScoped.tools);
   const delegateScoped = extScoped.tools.find((t) => t.name === "delegate")!;
-  await delegateScoped.execute({ prompt: "work 1", key: "child-inherit" }, {} as never);
+  await delegateScoped.execute({ prompt: "work 1", key: "child-inherit" }, {} as never, {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
   assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_parent");
 
   // 2. Parent with keyScope="org_parent", definition specifies keyScope="org_def" -> uses "org_def"
-  await delegateScoped.execute({ prompt: "work 2", key: "child-def-override", definition: "def-with-scope" }, {} as never);
+  await delegateScoped.execute({ prompt: "work 2", key: "child-def-override", definition: "def-with-scope" }, {} as never, {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_def");
   assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_def");
 
   // 3. Parent with keyScope="org_parent", definition omits keyScope -> inherits "org_parent"
-  await delegateScoped.execute({ prompt: "work 3", key: "child-def-inherit", definition: "def-no-scope" }, {} as never);
+  await delegateScoped.execute({ prompt: "work 3", key: "child-def-inherit", definition: "def-no-scope" }, {} as never, {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
   assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_parent");
 
   // 4. Parent with keyScope=null, no definition -> keyScope is null
   const extUnscoped = createCamelRunDelegateExtension({ env, config: makeConfig(null) });
+  assert.ok(extUnscoped.tools);
   const delegateUnscoped = extUnscoped.tools.find((t) => t.name === "delegate")!;
-  await delegateUnscoped.execute({ prompt: "work 4", key: "child-null" }, {} as never);
+  await delegateUnscoped.execute({ prompt: "work 4", key: "child-null" }, {} as never, {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, null);
 });

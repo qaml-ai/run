@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
-import { assertScope } from "./lib/scopes.ts";
+import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import {
@@ -2135,7 +2135,8 @@ export class TenantDO extends DurableObject<Env> {
     balanceUsd: number;
     created: boolean;
     agentId: string;
-    sealedToken: string;
+    canReceiveAgentToken: boolean;
+    sealedToken?: string;
     model: string;
     keyScope: string | null;
     repoId: string | null;
@@ -2166,6 +2167,7 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     // The HTTP boundary verifies the admin secret before making this RPC.
+    let allowAgentToken = true;
     if (params.credKind !== "admin") {
       const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
       if (!verified) {
@@ -2181,6 +2183,7 @@ export class TenantDO extends DurableObject<Env> {
       if (params.preacquireRunId || typeof params.input.prompt === "string") {
         assertScope(callerAuth, "agent:run");
       }
+      allowAgentToken = canReceiveAgentToken(callerAuth);
     }
 
     const txResult = this.ctx.storage.transactionSync(() => {
@@ -2322,7 +2325,8 @@ export class TenantDO extends DurableObject<Env> {
       balanceUsd: profile.balanceUsd,
       created: txResult.created,
       agentId: txResult.agentId,
-      sealedToken: txResult.sealedToken,
+      canReceiveAgentToken: allowAgentToken,
+      ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
       model: txResult.model,
       keyScope: txResult.keyScope,
       repoId: txResult.repoId,

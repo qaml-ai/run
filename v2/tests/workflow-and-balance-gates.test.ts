@@ -149,13 +149,13 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
           description: "requires approval",
           parameters: { type: "object", properties: {} },
           requiresApproval: true,
-          webhookUrl: `${mockUrl}/custom-tool`,
+          url: `${mockUrl}/custom-tool`,
         },
         {
           name: "free_hook",
           description: "no approval required",
           parameters: { type: "object", properties: {} },
-          webhookUrl: `${mockUrl}/custom-tool`,
+          url: `${mockUrl}/custom-tool`,
         },
       ],
     });

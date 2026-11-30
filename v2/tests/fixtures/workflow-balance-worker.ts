@@ -62,7 +62,7 @@ export class AgentDO extends RuntimeAgentDO {
   }
 }
 
-interface FixtureEnv extends Env {
+interface FixtureEnv extends Omit<Env, "TENANT_DO" | "AGENT_DO"> {
   TENANT_DO: DurableObjectNamespace<TenantDO>;
   AGENT_DO: DurableObjectNamespace<AgentDO>;
 }
@@ -122,6 +122,6 @@ export default {
         return toApiErrorResponse(err);
       }
     }
-    return app.fetch(request, env, ctx);
+    return app.fetch(request, env as unknown as Env, ctx);
   },
 };

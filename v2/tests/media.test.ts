@@ -755,20 +755,33 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(fetchedMediaRoute.headers.get("x-content-type-options"), "nosniff");
     assert.deepEqual(new Uint8Array(await fetchedMediaRoute.arrayBuffer()), PNG_1X1_BYTES);
 
-    // Cross-tenant authenticated GET returns 404 media_not_found (even with signed URL params)
+    // Cross-tenant authenticated GET returns 404 media_not_found on bare or tampered URLs,
+    // while a valid signed URL still succeeds even when a client attaches a different tenant's Bearer token.
     const crossGet = await worker.fetch(`${origin}/v2/images/${rawMedia.id}`, {
       headers: { authorization: `Bearer ${noKey.apiKey}` },
     });
     assert.equal(crossGet.status, 404);
     assert.equal(((await crossGet.json()) as { error: { code: string } }).error.code, "media_not_found");
 
+    const crossGetTamperedSigned = await worker.fetch(
+      `${origin}/v2/images/${rawMedia.id}?exp=${signedUrl.searchParams.get("exp")}&sig=${"0".repeat(64)}`,
+      { headers: { authorization: `Bearer ${noKey.apiKey}` } },
+    );
+    assert.equal(crossGetTamperedSigned.status, 404);
+    assert.equal(
+      ((await crossGetTamperedSigned.json()) as { error: { code: string } }).error.code,
+      "media_not_found",
+    );
+
     const crossGetSigned = await worker.fetch(`${origin}${rawMedia.url}`, {
       headers: { authorization: `Bearer ${noKey.apiKey}` },
     });
-    assert.equal(crossGetSigned.status, 404);
+    assert.equal(crossGetSigned.status, 200);
+    assert.deepEqual(new Uint8Array(await crossGetSigned.arrayBuffer()), PNG_1X1_BYTES);
 
-    // R5: Agent tokens, scoped keys (`media:read`, `repo:read`, `agents`, `mcp`), and signed URLs with Bearer headers work;
-    // unrelated narrow scopes (`billing:read`) are rejected on bare URLs but work with a valid signed URL.
+    // R5/R6: Scoped tenant keys (`media:read`, `repo:read`, `agents`, `mcp`) can read bare upload URLs;
+    // agent-scoped tokens and unrelated narrow scopes (`billing:read`) are rejected on bare URLs (403)
+    // to prevent tenant-wide media enumeration, and succeed with a valid signed URL.
     const mintMediaKey = async (name: string, scopes: string[]) => {
       const r = await worker.fetch(`${origin}/v2/tokens`, {
         method: "POST",
@@ -792,7 +805,6 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const billingOnlyKey = await mintMediaKey("billing-only-media", ["billing:read"]);
 
     for (const [label, tok] of [
-      ["agent token", agentToken],
       ["media:read", mediaReadKey],
       ["repo:read", repoReadKey],
       ["agents", agentsKey],
@@ -808,17 +820,26 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       assert.equal(resMed.status, 200, `${label} should read /v2/media/:id`);
     }
 
-    // Narrow unrelated scope rejected on bare URLs
-    const billingBareImg = await worker.fetch(`${origin}/v2/images/${rawMedia.id}`, {
-      headers: { authorization: `Bearer ${billingOnlyKey}` },
-    });
-    assert.equal(billingBareImg.status, 403);
-    const billingBareMedia = await worker.fetch(`${origin}/v2/media/${rawMedia.id}`, {
-      headers: { authorization: `Bearer ${billingOnlyKey}` },
-    });
-    assert.equal(billingBareMedia.status, 403);
+    // Agent-scoped tokens and narrow unrelated scopes are rejected on bare URLs
+    for (const [label, tok] of [
+      ["agent token", agentToken],
+      ["billing:read", billingOnlyKey],
+    ] as const) {
+      const bareImg = await worker.fetch(`${origin}/v2/images/${rawMedia.id}`, {
+        headers: { authorization: `Bearer ${tok}` },
+      });
+      assert.equal(bareImg.status, 403, `${label} must be rejected on bare /v2/images/:id`);
+      const bareMedia = await worker.fetch(`${origin}/v2/media/${rawMedia.id}`, {
+        headers: { authorization: `Bearer ${tok}` },
+      });
+      assert.equal(bareMedia.status, 403, `${label} must be rejected on bare /v2/media/:id`);
+    }
 
-    // Valid signed URL succeeds even when accompanied by a narrow owner Bearer token or an external Bearer header
+    // Valid signed URL succeeds with agent token, narrow owner Bearer token, or external Bearer header
+    const agentSigned = await worker.fetch(`${origin}${rawMedia.url}`, {
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    assert.equal(agentSigned.status, 200);
     const billingSigned = await worker.fetch(`${origin}${rawMedia.url}`, {
       headers: { authorization: `Bearer ${billingOnlyKey}` },
     });

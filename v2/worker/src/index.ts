@@ -16,6 +16,7 @@ import {
   assertCanMintScopes,
   assertTenantScope,
   authenticateRequest,
+  canReceiveAgentToken,
   hasScope,
   parseRequestCredentials,
   verifyAdminHeader,
@@ -1233,9 +1234,13 @@ app.put("/v2/agents/:key", async (c) => {
     preacquireRunId,
   });
 
-  const agentToken = prep.created
-    ? minted.token
-    : await openSecret(prep.sealedToken, c.env.VAULT_SECRET);
+  const agentToken = prep.canReceiveAgentToken
+    ? prep.created
+      ? minted.token
+      : prep.sealedToken
+        ? await openSecret(prep.sealedToken, c.env.VAULT_SECRET)
+        : undefined
+    : undefined;
 
   const defCfg = prep.definitionConfig;
   const resolvedLanguage = resolveUpsertLanguage({
@@ -1328,7 +1333,7 @@ app.put("/v2/agents/:key", async (c) => {
     {
       id: prep.agentId,
       key,
-      agentToken,
+      ...(agentToken ? { agentToken } : {}),
       repoId: prep.repoId,
       branch: prep.branch,
       model: initResult.config.model,
@@ -1543,7 +1548,7 @@ app.post("/v2/agents/:idOrKey/reset-context", async (c) => {
 });
 
 app.post("/v2/agents/:idOrKey/fork", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const { auth, stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
   const body = (await c.req.json().catch(() => ({}))) as {
     key?: string;
     atSeq?: number;
@@ -1566,7 +1571,12 @@ app.post("/v2/agents/:idOrKey/fork", async (c) => {
   ) {
     throw new ApiError(400, "invalid_tool_identity", "Tool identity needs a subject and optional context object");
   }
-  return c.json(await stub.forkAgent(body));
+  const forked = await stub.forkAgent(body);
+  if (!canReceiveAgentToken(auth)) {
+    const { agentToken: _redacted, ...rest } = forked;
+    return c.json(rest);
+  }
+  return c.json(forked);
 });
 
 app.post("/v2/agents/:idOrKey/inputs/:inputId", async (c) => {
@@ -1954,9 +1964,15 @@ const getImageHandler = async (c: {
     }
     if (auth) {
       tenantId = auth.tenantId;
-      if (!hasScope(auth, MEDIA_READ_SCOPES)) {
+      if (auth.kind === "agent" || !hasScope(auth, MEDIA_READ_SCOPES)) {
         if (!hasSignedParams) {
-          throw new ApiError(403, "forbidden", "Missing required scope: media:read");
+          throw new ApiError(
+            403,
+            "forbidden",
+            auth.kind === "agent"
+              ? "Agent-scoped tokens require a signed URL to read media"
+              : "Missing required scope: media:read",
+          );
         }
         requireSignedUrl = true;
       }
