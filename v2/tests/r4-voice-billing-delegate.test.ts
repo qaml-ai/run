@@ -139,6 +139,7 @@ import {
   MAX_HANGUP_ATTEMPTS,
   ELEVENLABS_MAX_DURATION_MS,
   ELEVENLABS_POLL_RETRY_MS,
+  ELEVENLABS_MAX_POLL_WINDOW_MS,
 } from ${JSON.stringify(voiceDoEntry)};
 export { AgentDO };
 
@@ -175,6 +176,8 @@ export class VoiceCallDO extends BaseVoiceCallDO {
   }
   async backdate(patch: {
     shiftMs?: number;
+    startedAt?: number;
+    endedAt?: number | null;
     expiresAt?: number;
     elevenPollAt?: number | null;
   }) {
@@ -188,6 +191,8 @@ export class VoiceCallDO extends BaseVoiceCallDO {
       if (row.endingStartedAt != null) row.endingStartedAt -= patch.shiftMs;
       if (row.elevenPollAt != null) row.elevenPollAt -= patch.shiftMs;
     }
+    if (patch.startedAt !== undefined) row.call.startedAt = patch.startedAt;
+    if (patch.endedAt !== undefined) row.call.endedAt = patch.endedAt;
     if (patch.expiresAt !== undefined) row.call.expiresAt = patch.expiresAt;
     if (patch.elevenPollAt === null) row.elevenPollAt = undefined;
     else if (patch.elevenPollAt !== undefined) row.elevenPollAt = patch.elevenPollAt;
@@ -210,6 +215,7 @@ export default {
         MAX_HANGUP_ATTEMPTS,
         ELEVENLABS_MAX_DURATION_MS,
         ELEVENLABS_POLL_RETRY_MS,
+        ELEVENLABS_MAX_POLL_WINDOW_MS,
       });
     }
     if (url.pathname === "/_test/inspect") {
@@ -301,6 +307,7 @@ export default {
     MAX_HANGUP_ATTEMPTS: number;
     ELEVENLABS_MAX_DURATION_MS: number;
     ELEVENLABS_POLL_RETRY_MS: number;
+    ELEVENLABS_MAX_POLL_WINDOW_MS: number;
   }>("/_test/constants");
   assert.equal(constants.OPENAI_WATCHDOG_MS, 30_000);
   assert.equal(constants.ELEVENLABS_MAX_DURATION_MS, 1_800_000);
@@ -426,9 +433,58 @@ export default {
     assert.equal(hangupCounts.get("rtc_r4_3"), constants.MAX_HANGUP_ATTEMPTS + 1);
   });
 
-  // ---- Finding 4: ElevenLabs deadline delay, active-status polling, elapsed cap, and late post-call delta reconciliation ----
-  await t.test("F4: ElevenLabs delays deadline until maxDuration+grace, reschedules active calls, ignores client endedAt fallback, and reconciles late post-call deltas", async () => {
-    // Part A: Client calls /end after ~0s while call is still active on ElevenLabs
+  // ---- R5: Sideband WS close/error does NOT bypass OpenAI /hangup retries ----
+  await t.test("R5: OpenAI sideband close + /hangup 503 keeps state=ending with retry alarm armed", async () => {
+    hangupFailBudget.set("rtc_r4_4", 2);
+    const call = await json<{ id: string; state: string }>("/v2/voice/calls", {
+      method: "POST",
+      headers,
+      body: {
+        agent: agent.id,
+        provider: "openai",
+        model: "gpt-realtime-2.1",
+        voice: "alloy",
+        subject: "u:sideband-close-retry",
+        sdp: "v=0\r\ns=offer\r\n",
+      },
+    });
+    assert.equal(call.state, "live");
+    const sidebandSocket = sockets.at(-1);
+    assert.ok(sidebandSocket, "expected upstream sideband socket");
+
+    // Abruptly close the sideband socket while /hangup returns 503
+    sidebandSocket.destroy();
+
+    // Wait briefly for the async close handler to run its first /hangup attempt
+    let afterClose: InspectState | undefined;
+    const waitUntil = Date.now() + 5_000;
+    while (Date.now() < waitUntil) {
+      afterClose = await json<InspectState>(`/_test/inspect?callId=${call.id}`);
+      if (afterClose.state === "ending" && afterClose.hangupAttempts >= 1) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.ok(afterClose);
+    assert.equal(afterClose.state, "ending", "sideband close + /hangup 503 must stay ending, not force-finish");
+    assert.equal(afterClose.hangupAttempts, 1);
+    assert.ok(afterClose.alarm !== null, "retry alarm must remain armed after sideband close + /hangup failure");
+    assert.equal(hangupCounts.get("rtc_r4_4"), 1);
+
+    // Retry attempt 2 still gets 503 -> stays ending
+    const retry2 = await json<InspectState>(`/_test/alarm?callId=${call.id}`, { method: "POST" });
+    assert.equal(retry2.state, "ending");
+    assert.equal(retry2.hangupAttempts, 2);
+    assert.equal(hangupCounts.get("rtc_r4_4"), 2);
+
+    // Retry attempt 3 succeeds 200 -> transitions cleanly to ended
+    const retry3 = await json<InspectState>(`/_test/alarm?callId=${call.id}`, { method: "POST" });
+    assert.equal(retry3.state, "ended");
+    assert.equal(retry3.reason, "error");
+    assert.equal(hangupCounts.get("rtc_r4_4"), 3);
+  });
+
+  // ---- Finding 4 + R5: ElevenLabs endedAt fallback, active-status polling + cap, BYOK keyScope agent, and late post-call +/- reconciliation ----
+  await t.test("F4+R5: ElevenLabs uses endedAt on /end fallback, polls active calls up to cap, reconciles +/- deltas, and works on BYOK keyScope agents", async () => {
+    // Part A: Client ends a 60s call via /end -> settles at endedAt + GRACE_MS for 60s (NOT 1800s!)
     const el1 = await json<{ id: string; state: string; connect: { conversationId: string } }>("/v2/voice/calls", {
       method: "POST",
       headers,
@@ -436,7 +492,7 @@ export default {
         agent: agent.id,
         provider: "elevenlabs",
         voice: "alloy",
-        subject: "u:el-premature",
+        subject: "u:el-short-end",
       },
     });
     const conv1 = el1.connect.conversationId;
@@ -448,16 +504,23 @@ export default {
     const afterEnd1 = await json<InspectState>(`/_test/inspect?callId=${el1.id}`);
     assert.equal(afterEnd1.state, "ending");
     assert.ok(afterEnd1.startedAt !== null);
-    // Deadline MUST be >= startedAt + 30m + 15m (45m), NOT endedAt + 15m!
+    assert.ok(afterEnd1.endedAt !== null);
+    // Ended call deadline MUST be endedAt + GRACE_MS (15m), NOT startedAt + 45m
     assert.ok(
-      afterEnd1.alarm !== null && afterEnd1.alarm >= afterEnd1.startedAt + constants.ELEVENLABS_MAX_DURATION_MS + 900_000,
-      `Expected alarm >= startedAt + 45m, got delta ${(afterEnd1.alarm ?? 0) - afterEnd1.startedAt}ms`,
+      afterEnd1.alarm !== null &&
+        afterEnd1.alarm >= afterEnd1.endedAt + 900_000 - 1_000 &&
+        afterEnd1.alarm < afterEnd1.startedAt + constants.ELEVENLABS_MAX_DURATION_MS + 900_000,
+      `Expected alarm around endedAt + 15m, got delta ${(afterEnd1.alarm ?? 0) - afterEnd1.endedAt}ms`,
     );
 
-    // Backdate by 46 minutes so deadline passes, while ElevenLabs reports status="in-progress"
+    // Simulate a 60s call (startedAt = endedAt - 60s), shifted 20m into the past so deadline passes
+    const nowMs = Date.now();
     await json(`/_test/backdate?callId=${el1.id}`, {
       method: "POST",
-      body: { shiftMs: 46 * 60_000 },
+      body: {
+        startedAt: nowMs - 21 * 60_000,
+        endedAt: nowMs - 20 * 60_000,
+      },
     });
     conversationResponses.set(conv1, { statusCode: 200, body: { status: "in-progress" } });
     const whileInProgress = await json<InspectState>(`/_test/alarm?callId=${el1.id}`, { method: "POST" });
@@ -476,7 +539,7 @@ export default {
     const whileProcessing = await json<InspectState>(`/_test/alarm?callId=${el1.id}`, { method: "POST" });
     assert.equal(whileProcessing.state, "ending", "must NOT finalize while ElevenLabs status is processing");
 
-    // Now conversation API fails (500) -> elapsed fallback MUST bill 1800s (max duration), NOT ~0s from client endedAt!
+    // Conversation API fails (500) -> elapsed fallback MUST bill ~60s from endedAt, NOT 1800s!
     await json(`/_test/backdate?callId=${el1.id}`, {
       method: "POST",
       body: { elevenPollAt: Date.now() - 1_000 },
@@ -484,9 +547,89 @@ export default {
     conversationResponses.set(conv1, { statusCode: 500 });
     const settledFallback = await json<InspectState>(`/_test/alarm?callId=${el1.id}`, { method: "POST" });
     assert.equal(settledFallback.state, "ended");
-    assert.equal(settledFallback.audioSeconds, 1800, "elapsed fallback must use capped wall-clock elapsed (1800s), not client endedAt");
+    assert.equal(settledFallback.audioSeconds, 60, "elapsed fallback must use endedAt (60s), not 1800s");
     assert.equal(settledFallback.elevenDeadlineSettled, true);
-    assert.ok(settledFallback.costUsd > 2, `Expected 30-min ElevenLabs cost (>$2), got ${settledFallback.costUsd}`);
+    assert.ok(settledFallback.costUsd > 0 && settledFallback.costUsd < 0.25, `Expected ~60s cost, got ${settledFallback.costUsd}`);
+
+    // Part A2: Un-ended call settles at 1800s when lookup fails, then late webhook reports 60s -> idempotent refund credit
+    const elRefund = await json<{ id: string; state: string; connect: { conversationId: string } }>("/v2/voice/calls", {
+      method: "POST",
+      headers,
+      body: {
+        agent: agent.id,
+        provider: "elevenlabs",
+        voice: "alloy",
+        subject: "u:el-refund",
+      },
+    });
+    const convRefund = elRefund.connect.conversationId;
+    // Let call expire naturally without /end, then clear endedAt to simulate missing endedAt / un-ended max fallback
+    await json(`/v2/voice/calls/${elRefund.id}/end`, {
+      method: "POST",
+      headers,
+      body: { reason: "max_duration" },
+    });
+    await json(`/_test/backdate?callId=${elRefund.id}`, {
+      method: "POST",
+      body: { shiftMs: 46 * 60_000, endedAt: null },
+    });
+    conversationResponses.set(convRefund, { statusCode: 500 });
+    const overbilled = await json<InspectState>(`/_test/alarm?callId=${elRefund.id}`, { method: "POST" });
+    assert.equal(overbilled.state, "ended");
+    assert.equal(overbilled.audioSeconds, 1800, "un-ended call still caps at 1800s");
+    assert.equal(overbilled.elevenDeadlineSettled, true);
+    const overbilledCost = overbilled.costUsd;
+    assert.ok(overbilledCost > 2);
+
+    // Late authoritative post_call_transcription arrives with 60s -> idempotent refund credit
+    const refundPayload = JSON.stringify({
+      type: "post_call_transcription",
+      data: {
+        agent_id: "el_agt_r4",
+        conversation_id: convRefund,
+        metadata: { call_duration_secs: 60, termination_reason: "Client disconnected" },
+      },
+    });
+    const tsRef = Math.floor(Date.now() / 1000);
+    const sigRef = createHmac("sha256", elevenWebhookSecret).update(`${tsRef}.`).update(refundPayload).digest("hex");
+    const refPost = await worker.fetch(`${origin}/v2/voice/providers/elevenlabs/post-call`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "ElevenLabs-Signature": `t=${tsRef},v0=${sigRef}` },
+      body: refundPayload,
+    });
+    assert.equal(refPost.status, 200);
+    const afterRefund = await json<InspectState>(`/_test/inspect?callId=${elRefund.id}`);
+    assert.equal(afterRefund.audioSeconds, 60);
+    assert.equal(afterRefund.elevenDeadlineSettled, false);
+    assert.ok(
+      Math.abs(afterRefund.costUsd - overbilledCost / 30) < 0.0002,
+      `Expected refunded cost ~${overbilledCost / 30}, got ${afterRefund.costUsd}`,
+    );
+    const ledgerRef = await json<{ ledger: Array<{ refId: string; amountUsd: number }> }>(
+      `/_test/ledger?tenant=${tenant.tenantId}`,
+    );
+    const refundRows = ledgerRef.ledger.filter((r) => r.refId.startsWith(`voice_elevenlabs:${elRefund.id}`));
+    assert.deepEqual(
+      refundRows.map((r) => r.refId),
+      [`voice_elevenlabs:${elRefund.id}`, `voice_elevenlabs:${elRefund.id}:refund`],
+    );
+    assert.ok(refundRows[1]!.amountUsd > 0, "refund credit must be positive");
+
+    // Duplicate webhook replay must NOT double-refund
+    const dupRefPost = await worker.fetch(`${origin}/v2/voice/providers/elevenlabs/post-call`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "ElevenLabs-Signature": `t=${tsRef},v0=${sigRef}` },
+      body: refundPayload,
+    });
+    assert.equal(dupRefPost.status, 200);
+    const ledgerRef2 = await json<{ ledger: Array<{ refId: string; amountUsd: number }> }>(
+      `/_test/ledger?tenant=${tenant.tenantId}`,
+    );
+    assert.equal(
+      ledgerRef2.ledger.filter((r) => r.refId.startsWith(`voice_elevenlabs:${elRefund.id}`)).length,
+      2,
+      "duplicate refund webhook must be idempotent",
+    );
 
     // Part B: Deadline-settled call with smaller duration (60s) receives late authoritative post_call_transcription (660s)
     const el2 = await json<{ id: string; state: string; connect: { conversationId: string } }>("/v2/voice/calls", {
@@ -573,6 +716,72 @@ export default {
       2,
       "duplicate post_call_transcription must not double-bill",
     );
+
+    // Part C (R5): ElevenLabs call succeeds on an agent configured with a BYOK LLM keyScope
+    const byokAgent = await json<{ id: string }>("/v2/agents/r5-byok-bot", {
+      method: "PUT",
+      headers,
+      body: { model: "mock/default", keyScope: "org-byok-llm" },
+    });
+    const elByok = await json<{ id: string; state: string; connect: { conversationId: string } }>("/v2/voice/calls", {
+      method: "POST",
+      headers,
+      body: {
+        agent: byokAgent.id,
+        provider: "elevenlabs",
+        voice: "alloy",
+        subject: "u:el-byok-agent",
+      },
+    });
+    assert.equal(elByok.state, "live");
+    await json(`/v2/voice/calls/${elByok.id}/end`, {
+      method: "POST",
+      headers,
+      body: { reason: "requested" },
+    });
+    await json(`/_test/backdate?callId=${elByok.id}`, {
+      method: "POST",
+      body: { shiftMs: 20 * 60_000 },
+    });
+    conversationResponses.set(elByok.connect.conversationId, {
+      statusCode: 200,
+      body: { status: "done", metadata: { call_duration_secs: 45 } },
+    });
+    const byokSettled = await json<InspectState>(`/_test/alarm?callId=${elByok.id}`, { method: "POST" });
+    assert.equal(byokSettled.state, "ended");
+    assert.equal(byokSettled.audioSeconds, 45, "conversation() lookup must succeed on keyScope-configured agents");
+
+    // Part D (R5): Stuck ElevenLabs status="in-progress" stops polling after ELEVENLABS_MAX_POLL_WINDOW_MS and settles
+    const elStuck = await json<{ id: string; state: string; connect: { conversationId: string } }>("/v2/voice/calls", {
+      method: "POST",
+      headers,
+      body: {
+        agent: agent.id,
+        provider: "elevenlabs",
+        voice: "alloy",
+        subject: "u:el-stuck-poll",
+      },
+    });
+    await json(`/v2/voice/calls/${elStuck.id}/end`, {
+      method: "POST",
+      headers,
+      body: { reason: "requested" },
+    });
+    // Backdate past base deadline + ELEVENLABS_MAX_POLL_WINDOW_MS (e.g. 3 hours)
+    await json(`/_test/backdate?callId=${elStuck.id}`, {
+      method: "POST",
+      body: {
+        startedAt: Date.now() - 3 * 60 * 60_000 - 30_000,
+        endedAt: Date.now() - 3 * 60 * 60_000,
+      },
+    });
+    conversationResponses.set(elStuck.connect.conversationId, {
+      statusCode: 200,
+      body: { status: "in-progress" },
+    });
+    const stuckSettled = await json<InspectState>(`/_test/alarm?callId=${elStuck.id}`, { method: "POST" });
+    assert.equal(stuckSettled.state, "ended", "stuck active-status polling must cap and finalize to avoid slot leak");
+    assert.equal(stuckSettled.audioSeconds, 30);
   });
 });
 

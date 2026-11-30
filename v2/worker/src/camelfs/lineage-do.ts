@@ -220,6 +220,10 @@ function isVmLostError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
 }
 
+function isNonRetryableSyncError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 413;
+}
+
 function toBytes(v: unknown): Uint8Array {
   if (v instanceof Uint8Array) return v;
   if (v instanceof ArrayBuffer) return new Uint8Array(v);
@@ -2288,7 +2292,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private async stopVmInternal(
     vmId: string,
     commitWorkspace: boolean,
-    opts?: { force?: boolean },
+    opts?: { force?: boolean; reap?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
@@ -2303,7 +2307,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await inProgress.catch(() => {});
       return this.stopVmInternal(vmId, commitWorkspace, opts);
     }
-    const run = this.stopVmLocked(vm, commitWorkspace);
+    const run = this.stopVmLocked(vm, commitWorkspace, opts);
     this.stopping.set(vmId, run);
     try {
       return await run;
@@ -2315,6 +2319,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private async stopVmLocked(
     vm: VmRow,
     commitWorkspace: boolean,
+    opts?: { force?: boolean; reap?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vmId = vm.vm_id;
     let headCommit = vm.head_commit;
@@ -2334,6 +2339,21 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       } catch (err) {
         if (isVmLostError(err)) {
           lost = true; // the container is gone; so is anything uncommitted
+        } else if (isNonRetryableSyncError(err)) {
+          if (opts?.reap || opts?.force) {
+            console.error(
+              "camelfs: final workspace sync failed with non-retryable error; stopping vm without committing oversized workspace delta",
+              {
+                vmId,
+                status: (err as ApiError).status,
+                code: (err as ApiError).code,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+          } else {
+            // Surface non-retryable 413 directly to explicit stopVm callers without deferring reap timers.
+            throw err;
+          }
         } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES) {
           const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
           this.sql.exec(
@@ -2483,7 +2503,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
       if (leaseExpired || idleExpired) {
-        await this.stopVmInternal(vm.vm_id, true).catch((err) => {
+        await this.stopVmInternal(vm.vm_id, true, { reap: true }).catch((err) => {
           console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
           // The row still looks reapable, so without a backoff the alarm would retry at 1 Hz
           // (one collect_delta round trip per second). The sync-failure path already deferred

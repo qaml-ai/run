@@ -531,12 +531,52 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     });
     assert.equal(agentKeyScopeRes.status, 403, "agent token must not override keyScope");
 
-    // 4. Gemini #2: Agent token MUST NOT read private tenant media/images without a signed URL
+    // 4. R5: Narrow unrelated scopes (`billing:read`) MUST NOT read media/images without a signed URL
+    const billingOnlyRes = await worker.fetch(`${origin}/v2/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${fundedOwner.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "billing-only", scopes: ["billing:read"] }),
+    });
+    assert.equal(billingOnlyRes.status, 201, await billingOnlyRes.clone().text());
+    const billingOnly = (await billingOnlyRes.json()) as { token: string };
     for (const mediaPath of ["/v2/media/img_fake123", "/v2/images/img_fake123"]) {
       const mediaRes = await worker.fetch(`${origin}${mediaPath}`, {
-        headers: { Authorization: `Bearer ${agent.agentToken}` },
+        headers: { Authorization: `Bearer ${billingOnly.token}` },
       });
-      assert.equal(mediaRes.status, 403, `agent token must be forbidden on ${mediaPath}`);
+      assert.equal(mediaRes.status, 403, `billing:read key must be forbidden on ${mediaPath}`);
     }
+
+    // 5. R5: `agent:admin`-only key calling PUT /v2/agents/:key with `{ prompt, whileRunning: "steer" }` MUST NOT bypass `agent:run`
+    const adminOnlyRes = await worker.fetch(`${origin}/v2/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${fundedOwner.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "agent-admin-only", scopes: ["agent:admin"] }),
+    });
+    assert.equal(adminOnlyRes.status, 201, await adminOnlyRes.clone().text());
+    const adminOnly = (await adminOnlyRes.json()) as { token: string };
+    const upsertNoPrompt = await worker.fetch(`${origin}/v2/agents/admin-only-bot`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${adminOnly.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: "mock/default" }),
+    });
+    assert.equal(upsertNoPrompt.status, 201, await upsertNoPrompt.clone().text());
+    const steerBypass = await worker.fetch(`${origin}/v2/agents/admin-only-bot`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${adminOnly.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ prompt: "run without agent:run scope", whileRunning: "steer" }),
+    });
+    assert.equal(steerBypass.status, 403, "agent:admin-only key must be denied PUT with prompt + whileRunning:'steer'");
   });
 });

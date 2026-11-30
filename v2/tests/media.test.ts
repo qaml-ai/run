@@ -767,6 +767,67 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     });
     assert.equal(crossGetSigned.status, 404);
 
+    // R5: Agent tokens, scoped keys (`media:read`, `repo:read`, `agents`, `mcp`), and signed URLs with Bearer headers work;
+    // unrelated narrow scopes (`billing:read`) are rejected on bare URLs but work with a valid signed URL.
+    const mintMediaKey = async (name: string, scopes: string[]) => {
+      const r = await worker.fetch(`${origin}/v2/tokens`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${withKey.apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ name, scopes }),
+      });
+      assert.equal(r.status, 201, await r.clone().text());
+      return ((await r.json()) as { token: string }).token;
+    };
+    const agentRes = await worker.fetch(`${origin}/v2/agents/media-reader`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${withKey.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/default" }),
+    });
+    assert.equal(agentRes.status, 201, await agentRes.clone().text());
+    const { agentToken } = (await agentRes.json()) as { agentToken: string };
+    const mediaReadKey = await mintMediaKey("media-read", ["media:read"]);
+    const repoReadKey = await mintMediaKey("repo-read", ["repo:read"]);
+    const agentsKey = await mintMediaKey("agents-media", ["agents"]);
+    const mcpKey = await mintMediaKey("mcp-media", ["mcp"]);
+    const billingOnlyKey = await mintMediaKey("billing-only-media", ["billing:read"]);
+
+    for (const [label, tok] of [
+      ["agent token", agentToken],
+      ["media:read", mediaReadKey],
+      ["repo:read", repoReadKey],
+      ["agents", agentsKey],
+      ["mcp", mcpKey],
+    ] as const) {
+      const resImg = await worker.fetch(`${origin}/v2/images/${rawMedia.id}`, {
+        headers: { authorization: `Bearer ${tok}` },
+      });
+      assert.equal(resImg.status, 200, `${label} should read /v2/images/:id`);
+      const resMed = await worker.fetch(`${origin}/v2/media/${rawMedia.id}`, {
+        headers: { authorization: `Bearer ${tok}` },
+      });
+      assert.equal(resMed.status, 200, `${label} should read /v2/media/:id`);
+    }
+
+    // Narrow unrelated scope rejected on bare URLs
+    const billingBareImg = await worker.fetch(`${origin}/v2/images/${rawMedia.id}`, {
+      headers: { authorization: `Bearer ${billingOnlyKey}` },
+    });
+    assert.equal(billingBareImg.status, 403);
+    const billingBareMedia = await worker.fetch(`${origin}/v2/media/${rawMedia.id}`, {
+      headers: { authorization: `Bearer ${billingOnlyKey}` },
+    });
+    assert.equal(billingBareMedia.status, 403);
+
+    // Valid signed URL succeeds even when accompanied by a narrow owner Bearer token or an external Bearer header
+    const billingSigned = await worker.fetch(`${origin}${rawMedia.url}`, {
+      headers: { authorization: `Bearer ${billingOnlyKey}` },
+    });
+    assert.equal(billingSigned.status, 200);
+    const externalBearerSigned = await worker.fetch(`${origin}${rawMedia.url}`, {
+      headers: { authorization: "Bearer unrelated_client_token" },
+    });
+    assert.equal(externalBearerSigned.status, 200);
+
     // 2. JSON base64 upload
     const jsonRes = await worker.fetch(`${origin}/v2/media`, {
       method: "POST",

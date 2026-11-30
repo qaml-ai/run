@@ -699,7 +699,7 @@ export async function handleImageGetRequest(
   env: Env,
   imageId: string,
   tenantId?: string,
-  signed?: { exp?: string | null; sig?: string | null },
+  signed?: { exp?: string | null; sig?: string | null; requireSignedUrl?: boolean },
 ): Promise<Response> {
   if (!env.MEDIA_BUCKET) {
     throw new ApiError(501, "media_bucket_unconfigured", "MEDIA_BUCKET R2 binding is not configured");
@@ -715,15 +715,21 @@ export async function handleImageGetRequest(
   });
   if (obj.customMetadata?.source === "upload") {
     let maxAge = MEDIA_SIGNED_URL_TTL_SECONDS;
-    if (tenantId) {
+    if (tenantId && !signed?.requireSignedUrl) {
       if (!ownerTenant || ownerTenant !== tenantId) {
         throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
       }
     } else {
+      if (tenantId && (!ownerTenant || ownerTenant !== tenantId)) {
+        throw new ApiError(404, "media_not_found", `Media '${imageId}' not found`);
+      }
       const verified = ownerTenant
         ? await verifyMediaUrlSignature(env, imageId, ownerTenant, signed?.exp, signed?.sig)
         : { valid: false, remainingSeconds: 0 };
       if (!verified.valid) {
+        if (signed?.requireSignedUrl) {
+          throw new ApiError(403, "forbidden", "Missing required scope: media:read");
+        }
         throw new ApiError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
       }
       maxAge = Math.min(MEDIA_SIGNED_URL_TTL_SECONDS, verified.remainingSeconds);

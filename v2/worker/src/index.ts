@@ -16,6 +16,7 @@ import {
   assertCanMintScopes,
   assertTenantScope,
   authenticateRequest,
+  hasScope,
   parseRequestCredentials,
   verifyAdminHeader,
 } from "./auth.ts";
@@ -1923,19 +1924,48 @@ app.post("/v2/images/render", async (c) => {
   return c.json(rendered);
 });
 
+const MEDIA_READ_SCOPES = ["media:read", "repo:read", "agent:read", "mcp"] as const;
+
 const getImageHandler = async (c: {
   env: Env;
-  req: { raw: Request; header: (name: string) => string | undefined; param: (name: string) => string; query: (name: string) => string | undefined };
+  req: {
+    raw: Request;
+    header: (name: string) => string | undefined;
+    param: (name: string) => string;
+    query: (name: string) => string | undefined;
+  };
 }) => {
+  const exp = c.req.query("exp");
+  const sig = c.req.query("sig");
+  const hasSignedParams = Boolean(exp && sig);
   let tenantId: string | undefined;
+  let requireSignedUrl = false;
+
   if (c.req.header("Authorization")) {
-    const auth = await authenticateRequest(c.env, c.req.raw);
-    assertTenantScope(auth);
-    tenantId = auth.tenantId;
+    let auth: Awaited<ReturnType<typeof authenticateRequest>> | null = null;
+    try {
+      auth = await authenticateRequest(c.env, c.req.raw);
+    } catch (err) {
+      if (!hasSignedParams || !(err instanceof ApiError) || err.status !== 401) {
+        throw err;
+      }
+      // A client may attach a default/unrelated Bearer header when fetching a signed URL;
+      // fall through to signed URL verification below.
+    }
+    if (auth) {
+      tenantId = auth.tenantId;
+      if (!hasScope(auth, MEDIA_READ_SCOPES)) {
+        if (!hasSignedParams) {
+          throw new ApiError(403, "forbidden", "Missing required scope: media:read");
+        }
+        requireSignedUrl = true;
+      }
+    }
   }
   return handleImageGetRequest(c.env, c.req.param("id"), tenantId, {
-    exp: c.req.query("exp"),
-    sig: c.req.query("sig"),
+    exp,
+    sig,
+    requireSignedUrl,
   });
 };
 

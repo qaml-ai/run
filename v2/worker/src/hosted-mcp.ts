@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub, type AgentDO } from "./agent-do.ts";
-import { hasScope, parseRequestCredentials } from "./auth.ts";
+import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex } from "./crypto.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
@@ -25,6 +25,7 @@ import {
   normalizeCompactOnIdleConfig,
   type AgentEventRecord,
   type AgentUpsertInput,
+  type AuthContext,
   type BuiltinSuite,
   type Env,
   type PendingInputView,
@@ -923,8 +924,21 @@ function formatInputRequiredResult(
 // ============================================================================
 
 type TenantMcpSession =
-  | { kind: "tenant"; tenantId: string; tokenHash: string; publicOrigin: string }
-  | { kind: "oauth"; tenantId: string; grantId: string; publicOrigin: string };
+  | {
+      kind: "tenant";
+      tenantId: string;
+      keyId: string;
+      tokenHash: string;
+      scopes: string[];
+      publicOrigin: string;
+    }
+  | {
+      kind: "oauth";
+      tenantId: string;
+      grantId: string;
+      scopes: string[];
+      publicOrigin: string;
+    };
 
 export async function serveHostedTenantMcp(
   request: Request,
@@ -949,10 +963,25 @@ export async function serveHostedTenantMcp(
     if (!profile) {
       return mcpUnauthorized(request, publicOrigin);
     }
+    if (
+      !hasScope(
+        { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes },
+        ["mcp", "agents"],
+      )
+    ) {
+      return Response.json(
+        {
+          error: "forbidden",
+          error_description: "OAuth token lacks required scope for tenant MCP access",
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
+    }
     session = {
       kind: "oauth",
       tenantId: oauth.tenantId,
       grantId: oauth.grantId,
+      scopes: oauth.scopes,
       publicOrigin,
     };
   } else {
@@ -1004,7 +1033,9 @@ export async function serveHostedTenantMcp(
     session = {
       kind: "tenant",
       tenantId: verified.tenantId,
+      keyId: verified.keyId,
       tokenHash: creds.tokenHash,
+      scopes: verified.scopes,
       publicOrigin,
     };
   }
@@ -1030,6 +1061,20 @@ function createTenantMcpServer(
   session: TenantMcpSession,
 ): McpServer {
   const { tenantId, publicOrigin } = session;
+  const auth: AuthContext =
+    session.kind === "oauth"
+      ? {
+          kind: "oauth",
+          tenantId: session.tenantId,
+          keyId: session.grantId,
+          scopes: session.scopes,
+        }
+      : {
+          kind: "tenant",
+          tenantId: session.tenantId,
+          keyId: session.keyId,
+          scopes: session.scopes,
+        };
   const tenantStub = getTenantStub(env, tenantId);
   const cfs = new CamelFsClient(env, tenantId);
 
@@ -1062,19 +1107,24 @@ function createTenantMcpServer(
       idempotentHint?: boolean;
     },
     handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => Promise<unknown>,
-    options?: { skipCap?: boolean },
+    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
   ) {
     server.registerTool(
       name,
       { title, description, inputSchema, annotations: { title, ...annotations } },
       (async (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => {
         try {
+          assertTenantScope(
+            auth,
+            options.scope,
+            options.disallowOAuth ? { disallowOAuth: true } : undefined,
+          );
           const result = await handler(args, extra);
           return {
             content: [
               {
                 type: "text" as const,
-                text: options?.skipCap ? JSON.stringify(result) : cappedResultText(result),
+                text: options.skipCap ? JSON.stringify(result) : cappedResultText(result),
               },
             ],
           };
@@ -1104,6 +1154,7 @@ function createTenantMcpServer(
         url: publicOrigin,
       };
     },
+    { scope: ["tenant:read", "mcp", "agent:read"] },
   );
 
   register(
@@ -1113,6 +1164,7 @@ function createTenantMcpServer(
     {},
     readAnn,
     async () => tenantStub.getBillingSummary(),
+    { scope: "billing:read", disallowOAuth: true },
   );
 
   register(
@@ -1134,7 +1186,7 @@ function createTenantMcpServer(
         availableOnly: available !== false,
         keyScope: keyScope ?? null,
       }),
-    { skipCap: true },
+    { scope: ["models:read", "agent:read", "mcp"], skipCap: true },
   );
 
   register(
@@ -1179,6 +1231,7 @@ function createTenantMcpServer(
       }
       return `Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`;
     },
+    { scope: ["mcp", "agent:read", "docs:read"] },
   );
 
   // ---- Definitions ----
@@ -1202,6 +1255,7 @@ function createTenantMcpServer(
         ),
       };
     },
+    { scope: "definitions:read" },
   );
 
   register(
@@ -1228,6 +1282,7 @@ function createTenantMcpServer(
         config: (def.config ?? {}) as unknown as Record<string, unknown>,
       });
     },
+    { scope: "definitions:read" },
   );
 
   register(
@@ -1269,6 +1324,7 @@ function createTenantMcpServer(
         config: (saved.config ?? {}) as unknown as Record<string, unknown>,
       });
     },
+    { scope: "definitions:write" },
   );
 
   register(
@@ -1292,6 +1348,7 @@ function createTenantMcpServer(
       }
       return { deleted: true, slug: target };
     },
+    { scope: "definitions:write" },
   );
 
   // ---- Skills ----
@@ -1313,6 +1370,7 @@ function createTenantMcpServer(
         tag: tag?.trim() || undefined,
       }),
     }),
+    { scope: "skills:read" },
   );
 
   register(
@@ -1330,6 +1388,7 @@ function createTenantMcpServer(
       }
       return skill;
     },
+    { scope: "skills:read" },
   );
 
   register(
@@ -1353,6 +1412,7 @@ function createTenantMcpServer(
         ...(tags !== undefined ? { tags } : {}),
         ...(files !== undefined ? { files } : {}),
       }),
+    { scope: "skills:write" },
   );
 
   register(
@@ -1368,6 +1428,7 @@ function createTenantMcpServer(
       const res = await skillStore.deleteSkill(tenantId, clean);
       return { ok: true, slug: clean, deleted: res.deleted };
     },
+    { scope: "skills:write" },
   );
 
   // ---- Agents & Messaging ----
@@ -1445,6 +1506,7 @@ function createTenantMcpServer(
       const page = await listAgentsPaginated({ definitionId: target, limit, cursor });
       return { definitionId: target, ...page };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1460,6 +1522,7 @@ function createTenantMcpServer(
     readAnn,
     async ({ limit, cursor, prefix, definitionId }) =>
       listAgentsPaginated({ limit, cursor, prefix, definitionId }),
+    { scope: "agent:read" },
   );
 
   register(
@@ -1473,6 +1536,7 @@ function createTenantMcpServer(
       const state = await stub.getState();
       return redactAgentConfigFields(state as unknown as Record<string, unknown>);
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1661,6 +1725,7 @@ function createTenantMcpServer(
         created: prep.created,
       };
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1760,6 +1825,7 @@ function createTenantMcpServer(
 
       return redactAgentConfigFields(initResult.config as unknown as Record<string, unknown>);
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1789,6 +1855,7 @@ function createTenantMcpServer(
       const { agentToken: _redactedToken, ...safeFork } = forked;
       return safeFork;
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1803,6 +1870,7 @@ function createTenantMcpServer(
       await tenantStub.deleteAgentIndex(entry.id);
       return { deleted: true, id: entry.id, key: entry.key };
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1879,6 +1947,7 @@ function createTenantMcpServer(
         }
       }
     },
+    { scope: "agent:run" },
   );
 
   register(
@@ -1936,6 +2005,7 @@ function createTenantMcpServer(
         }
       }
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1960,6 +2030,7 @@ function createTenantMcpServer(
         messages: page.messages.map(flattenHistoryMessage),
       };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1983,6 +2054,7 @@ function createTenantMcpServer(
         runs: runs.map((r) => summarizeRun({ id: entry.id, key: entry.key }, r)),
       };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -2029,6 +2101,7 @@ function createTenantMcpServer(
       );
       return summarizeRun({ id: entry.id, key: entry.key }, run);
     },
+    { scope: "agent:input" },
   );
 
   register(
@@ -2045,6 +2118,7 @@ function createTenantMcpServer(
       const res = await stub.abortRuns({ keepQueued });
       return { agentId: entry.id, agentKey: entry.key, ...res };
     },
+    { scope: "agent:run" },
   );
 
   // ---- Schedules ----
@@ -2060,6 +2134,7 @@ function createTenantMcpServer(
       const res = await stub.listSchedules();
       return { agentId: entry.id, agentKey: entry.key, schedules: res.schedules };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -2118,6 +2193,7 @@ function createTenantMcpServer(
       });
       return { agentId: entry.id, agentKey: entry.key, ...schedule };
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -2134,6 +2210,7 @@ function createTenantMcpServer(
       await stub.deleteSchedule(scheduleId.trim());
       return { agentId: entry.id, agentKey: entry.key, scheduleId: scheduleId.trim(), deleted: true };
     },
+    { scope: "agent:admin" },
   );
 
   // ---- CamelFS Repositories ----
@@ -2185,6 +2262,7 @@ function createTenantMcpServer(
         ...(typeof page.total === "number" ? { total: page.total } : {}),
       };
     },
+    { scope: "repo:read" },
   );
 
   register(
@@ -2208,6 +2286,7 @@ function createTenantMcpServer(
         glob,
       });
     },
+    { scope: "repo:read" },
   );
 
   register(
@@ -2231,6 +2310,7 @@ function createTenantMcpServer(
         limit,
       });
     },
+    { scope: "repo:read" },
   );
 
   register(
@@ -2262,6 +2342,7 @@ function createTenantMcpServer(
       await tenantStub.updateRepoCommit(repo.repoId, out.commit);
       return out;
     },
+    { scope: "repo:write" },
   );
 
   register(
@@ -2285,6 +2366,7 @@ function createTenantMcpServer(
         maxMatches,
       });
     },
+    { scope: "repo:read" },
   );
 
   return server;
@@ -2330,6 +2412,20 @@ export async function servePerAgentMcp(
     const profile = await tenantStub.getProfile();
     if (!profile) {
       return mcpUnauthorized(request, publicOrigin, idOrKey);
+    }
+    if (
+      !hasScope(
+        { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes },
+        "agent:run",
+      )
+    ) {
+      return Response.json(
+        {
+          error: "forbidden",
+          error_description: "OAuth token lacks required scope for agent MCP access",
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
     }
     const resolved = resolvedFromAudience !== undefined ? resolvedFromAudience : await tenantStub.resolveAgent(idOrKey);
     if (!resolved) {

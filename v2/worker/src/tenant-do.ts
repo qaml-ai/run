@@ -2178,7 +2178,7 @@ export class TenantDO extends DurableObject<Env> {
         scopes: verified.scopes,
       };
       assertScope(callerAuth, "agent:admin");
-      if (params.preacquireRunId) {
+      if (params.preacquireRunId || typeof params.input.prompt === "string") {
         assertScope(callerAuth, "agent:run");
       }
     }

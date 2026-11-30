@@ -729,13 +729,13 @@ func TestOverlayRedirectDirPreservesRenamedLowerContents(t *testing.T) {
 	}
 
 	wantPutContents := map[string]string{
-		"moved/dst/x.txt":    "cross-dir",
-		"new/a.txt":          "from-old-a",
-		"new/edited.txt":     "upper-edited",
-		"new/sub/deep.txt":   "deep-val",
-		"target/a.txt":       "from-old-a",
-		"target/deleted.txt": "to-delete",
-		"target/edited.txt":  "orig-edited",
+		"moved/dst/x.txt":     "cross-dir",
+		"new/a.txt":           "from-old-a",
+		"new/edited.txt":      "upper-edited",
+		"new/sub/deep.txt":    "deep-val",
+		"target/a.txt":        "from-old-a",
+		"target/deleted.txt":  "to-delete",
+		"target/edited.txt":   "orig-edited",
 		"target/sub/deep.txt": "deep-val",
 	}
 	if len(gotPuts) != len(wantPutContents)+2 { // + new/link and target/link

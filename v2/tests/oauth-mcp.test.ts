@@ -1049,4 +1049,23 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     });
     assert.equal(blocked.status, 403, `OAuth token must be forbidden on ${method} ${path}`);
   }
+
+  // 14. Security (R5): OAuth tokens (scopes: ["agents", "mcp"]) MUST NOT call billing, repo, definition, or skill tools on /mcp
+  for (const [toolName, toolArgs] of [
+    ["get_billing", {}],
+    ["list_repos", {}],
+    ["write_file", { repoId: "repo_fake", path: "pwn.txt", content: "no" }],
+    ["upsert_definition", { slug: "oauth-def", model: "mock/echo" }],
+    ["upsert_skill", { slug: "oauth-skill", markdown: "# no" }],
+  ] as const) {
+    const res = await postMcp(
+      "/mcp",
+      { jsonrpc: "2.0", id: 910, method: "tools/call", params: { name: toolName, arguments: toolArgs } },
+      hostedTokens.access_token,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+    assert.equal(body.result?.isError, true, `OAuth token must be denied on MCP tool ${toolName}`);
+    assert.match(body.result?.content?.[0]?.text ?? "", /forbidden|cannot access|Missing required scope/i);
+  }
 });

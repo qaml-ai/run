@@ -70,6 +70,7 @@ type Row = {
   endingStartedAt?: number;
   hangupAttempts?: number;
   elevenPollAt?: number;
+  elevenPollAttempts?: number;
   elevenSettledDuration?: number;
   elevenDeadlineSettled?: boolean;
 };
@@ -119,6 +120,8 @@ const LATE_MS = 300_000;
 const GRACE_MS = 900_000;
 export const ELEVENLABS_MAX_DURATION_MS = 1_800_000;
 export const ELEVENLABS_POLL_RETRY_MS = 60_000;
+export const ELEVENLABS_MAX_POLL_WINDOW_MS = 2 * 60 * 60_000;
+export const ELEVENLABS_MAX_POLL_ATTEMPTS = 120;
 const ELEVENLABS_ACTIVE_STATUSES = new Set(["in-progress", "initiated", "processing"]);
 export const OPENAI_WATCHDOG_MS = 30_000;
 export const MAX_HANGUP_ATTEMPTS = 6;
@@ -359,7 +362,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         throw new ApiError(402, "insufficient_credits", "Voice call spend limit is exhausted");
       }
 
-      const key = await this.resolveProviderKey(tenant, provider, options.keyScope, model);
+      const key = await this.resolveProviderKey(tenant, provider, eleven ? undefined : options.keyScope, model);
       if (eleven && key && !key.platform) {
         throw new ApiError(
           400,
@@ -631,8 +634,11 @@ export class VoiceCallDO extends DurableObject<Env> {
       warning: () => {},
       closed: (_reason, detail) =>
         this.background(async () => {
+          this.sideband = undefined;
           const row = await this.ctx.storage.get<Row>("call");
-          if (row) await this.end(row, { reason: "error", detail }, true);
+          if (row && (row.call.state === "live" || row.call.state === "connecting")) {
+            await this.end(row, { reason: "error", detail }, false);
+          }
         }),
     };
   }
@@ -692,8 +698,11 @@ export class VoiceCallDO extends DurableObject<Env> {
         if (duration === undefined) return;
         const settledDuration = row.elevenSettledDuration ?? row.call.audioSeconds;
         const delta = duration - settledDuration;
-        if (delta <= 0) return;
-        await this.reconcileEleven(row, delta, duration);
+        if (delta > 0) {
+          await this.reconcileEleven(row, delta, duration);
+        } else if (delta < 0) {
+          await this.refundEleven(row, duration);
+        }
         return;
       }
       if (event.type === "call_initiation_failure") {
@@ -726,21 +735,29 @@ export class VoiceCallDO extends DurableObject<Env> {
     });
   }
 
-  private elevenDeadlineAt(row: Row): number {
+  private elevenBaseDeadlineAt(row: Row): number {
     const start = row.call.startedAt ?? row.createdAt ?? (row.call.expiresAt - row.call.maxMinutes * 60_000);
-    return Math.max(start + ELEVENLABS_MAX_DURATION_MS + GRACE_MS, row.elevenPollAt ?? 0);
+    const ended =
+      row.call.endedAt !== null
+        ? Math.min(row.call.endedAt, start + ELEVENLABS_MAX_DURATION_MS)
+        : start + ELEVENLABS_MAX_DURATION_MS;
+    return ended + GRACE_MS;
+  }
+
+  private elevenDeadlineAt(row: Row): number {
+    return Math.max(this.elevenBaseDeadlineAt(row), row.elevenPollAt ?? 0);
   }
 
   private elapsed(row: Row, now: number): number {
     const start = row.call.startedAt ?? now;
-    const end = Math.min(now, start + ELEVENLABS_MAX_DURATION_MS);
+    const end = Math.min(row.call.endedAt ?? now, now, start + ELEVENLABS_MAX_DURATION_MS);
     return Math.max(0, (end - start) / 1000);
   }
 
   private async conversation(row: Row) {
     if (!row.providerCall) return undefined;
     try {
-      const key = await this.resolveProviderKey(row.tenant, "elevenlabs", row.options.keyScope);
+      const key = await this.resolveProviderKey(row.tenant, "elevenlabs", undefined);
       if (key?.platform) return await this.eleven().conversation(key.apiKey, row.providerCall);
     } catch {
       // Fallback to elapsed duration
@@ -774,6 +791,8 @@ export class VoiceCallDO extends DurableObject<Env> {
       const delta = seconds - settledDuration;
       if (delta > 0) {
         await this.reconcileEleven(row, delta, seconds);
+      } else if (delta < 0) {
+        await this.refundEleven(row, seconds);
       }
     }
   }
@@ -823,6 +842,62 @@ export class VoiceCallDO extends DurableObject<Env> {
     row.elevenDeadlineSettled = false;
     await this.ctx.storage.put({ call: row, "eleven-reconciled": true });
     await this.ctx.storage.delete("eleven-reconcile-charge");
+    await this.arm(row);
+  }
+
+  private async refundEleven(row: Row, authoritativeDuration: number): Promise<void> {
+    if (await this.ctx.storage.get("eleven-reconciled")) return;
+    const at = Date.now();
+    const refundKey = "eleven-reconcile-refund";
+    let refund = await this.ctx.storage.get<{
+      refId: string;
+      refundUsd: number;
+      authoritativeCostUsd: number;
+      totalDuration: number;
+    }>(refundKey);
+    if (!refund) {
+      const authoritativeCostUsd =
+        Math.round(
+          computeVoiceCost(this.env, row.call.provider, row.call.model, {
+            key: `voice_elevenlabs:${row.call.id}:authoritative`,
+            startedAt: row.call.startedAt ?? at,
+            at,
+            usage: { ...NO_USAGE },
+            audioSeconds: Math.ceil(authoritativeDuration),
+            duration: authoritativeDuration,
+          }) * 1_000_000,
+        ) / 1_000_000;
+      const refundUsd = Math.round(Math.max(0, row.call.costUsd - authoritativeCostUsd) * 1_000_000) / 1_000_000;
+      refund = {
+        refId: `voice_elevenlabs:${row.call.id}:refund`,
+        refundUsd,
+        authoritativeCostUsd,
+        totalDuration: authoritativeDuration,
+      };
+      await this.ctx.storage.put(refundKey, refund);
+      await this.arm(row);
+    }
+    await this.commitElevenRefund(row, refund);
+  }
+
+  private async commitElevenRefund(
+    row: Row,
+    refund: { refId: string; refundUsd: number; authoritativeCostUsd: number; totalDuration: number },
+  ): Promise<void> {
+    if (row.platform && refund.refundUsd > 0) {
+      await getTenantStub(this.env, row.tenant).addCredits({
+        amountUsd: refund.refundUsd,
+        refId: refund.refId,
+        note: `voice:${row.call.id}:reconcile_refund`,
+        kind: "grant",
+      });
+    }
+    row.call.audioSeconds = Math.ceil(refund.totalDuration);
+    row.call.costUsd = refund.authoritativeCostUsd;
+    row.elevenSettledDuration = refund.totalDuration;
+    row.elevenDeadlineSettled = false;
+    await this.ctx.storage.put({ call: row, "eleven-reconciled": true });
+    await this.ctx.storage.delete("eleven-reconcile-refund");
     await this.arm(row);
   }
 
@@ -1120,7 +1195,8 @@ export class VoiceCallDO extends DurableObject<Env> {
     if (
       (await this.ctx.storage.list({ prefix: "charge:", limit: 1 })).size ||
       (await this.ctx.storage.get("eleven-charge")) ||
-      (await this.ctx.storage.get("eleven-reconcile-charge"))
+      (await this.ctx.storage.get("eleven-reconcile-charge")) ||
+      (await this.ctx.storage.get("eleven-reconcile-refund"))
     ) {
       next.push(now + CHARGE_RETRY_MS);
     }
@@ -1214,7 +1290,15 @@ export class VoiceCallDO extends DurableObject<Env> {
     ) {
       const details = await this.conversation(row);
       const status = details?.status?.toLowerCase();
-      if (status && ELEVENLABS_ACTIVE_STATUSES.has(status)) {
+      const pollAttempts = row.elevenPollAttempts ?? 0;
+      const pollDeadline = this.elevenBaseDeadlineAt(row) + ELEVENLABS_MAX_POLL_WINDOW_MS;
+      if (
+        status &&
+        ELEVENLABS_ACTIVE_STATUSES.has(status) &&
+        pollAttempts < ELEVENLABS_MAX_POLL_ATTEMPTS &&
+        now < pollDeadline
+      ) {
+        row.elevenPollAttempts = pollAttempts + 1;
         row.elevenPollAt = now + ELEVENLABS_POLL_RETRY_MS;
         await this.ctx.storage.put("call", row);
       } else {
@@ -1243,6 +1327,23 @@ export class VoiceCallDO extends DurableObject<Env> {
         }
       } else {
         await this.ctx.storage.delete("eleven-reconcile-charge");
+      }
+    }
+    const reconcileRefund = await this.ctx.storage.get<{
+      refId: string;
+      refundUsd: number;
+      authoritativeCostUsd: number;
+      totalDuration: number;
+    }>("eleven-reconcile-refund");
+    if (reconcileRefund) {
+      if (!(await this.ctx.storage.get("eleven-reconciled"))) {
+        try {
+          await this.commitElevenRefund(row, reconcileRefund);
+        } catch {
+          // Keep `eleven-reconcile-refund` so arm() below schedules the next CHARGE_RETRY_MS attempt.
+        }
+      } else {
+        await this.ctx.storage.delete("eleven-reconcile-refund");
       }
     }
     if (wasEnding && !hangupAttempted && row.call.state === "ending" && row.call.provider === "openai") {

@@ -1402,6 +1402,22 @@ export class PiAgentEngine {
     return computeAgentChangeFingerprint(change);
   }
 
+  private activeRunRow(): { id: string; status: string; max_steps: number } | undefined {
+    return this.host.ctx.storage.sql
+      .exec<{ id: string; status: string; max_steps: number }>(
+        `SELECT id, status, max_steps FROM runs
+         WHERE status IN ('running', 'input_required') AND batched_into IS NULL
+         ORDER BY started_at DESC
+         LIMIT 1`,
+      )
+      .toArray()[0];
+  }
+
+  private activeRunMaxTurns(): number | undefined {
+    const row = this.activeRunRow();
+    return row && row.max_steps > 0 ? row.max_steps : undefined;
+  }
+
   private async syncConversationConfig(
     conv: NonNullable<Awaited<ReturnType<PiAgentEngine["getRootConversation"]>>>,
     cfg: AgentConfig,
@@ -3042,7 +3058,7 @@ export class PiAgentEngine {
     const conv = await this.getRootConversation();
     if (!conv) return false;
 
-    await this.syncConversationConfig(conv, cfg);
+    await this.syncConversationConfig(conv, cfg, this.activeRunMaxTurns());
 
     const view = await conv.context(BG);
     const start = view.head === undefined ? 0 : 1;
@@ -3202,7 +3218,15 @@ export class PiAgentEngine {
       return { summary: "", upToSeq: 0, compactedCount: 0 };
     }
 
-    await this.syncConversationConfig(conv, cfg);
+    if (this.activeRunRow()) {
+      throw new ApiError(
+        409,
+        "agent_busy",
+        "Cannot run automatic compaction while an agent run is active; wait for the run to finish or provide a summary",
+      );
+    }
+
+    await this.syncConversationConfig(conv, cfg, this.activeRunMaxTurns());
     await this.assertPlatformLlmCredits(cfg);
 
     // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
