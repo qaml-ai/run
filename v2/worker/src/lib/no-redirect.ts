@@ -15,3 +15,49 @@ export async function fetchWithoutRedirects(fetcher: Fetcher, input: string | UR
   await response.body?.cancel().catch(() => {});
   throw new TypeError("fetch failed", { cause: new Error(`unexpected redirect (HTTP ${response.status})`) });
 }
+
+/**
+ * Fetches `rawUrl` while manually following up to `maxRedirects` hops and validating the initial
+ * URL and every redirect target via `validateUrl` before sending each request.
+ */
+export async function fetchWithValidatedRedirects(
+  fetcher: Fetcher,
+  rawUrl: string,
+  validateUrl: (url: string) => URL,
+  init: RequestInit = {},
+  maxRedirects = 5,
+): Promise<{ response: Response; finalUrl: string }> {
+  let currentUrl = validateUrl(rawUrl).toString();
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const response = await fetcher(currentUrl, { ...init, redirect: "manual" });
+    if ((response.type as string) === "opaqueredirect") {
+      await response.body?.cancel().catch(() => {});
+      throw new TypeError("fetch failed", { cause: new Error("blocked opaque redirect") });
+    }
+    if (!REDIRECT_STATUSES.has(response.status)) {
+      return { response, finalUrl: currentUrl };
+    }
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => {});
+    if (!location) {
+      throw new TypeError("fetch failed", {
+        cause: new Error(`redirect (HTTP ${response.status}) missing Location header`),
+      });
+    }
+    if (hop === maxRedirects) {
+      throw new TypeError("fetch failed", {
+        cause: new Error(`exceeded maximum of ${maxRedirects} redirects`),
+      });
+    }
+    let resolved: string;
+    try {
+      resolved = new URL(location, currentUrl).toString();
+    } catch {
+      throw new TypeError("fetch failed", { cause: new Error("invalid redirect Location header") });
+    }
+    currentUrl = validateUrl(resolved).toString();
+  }
+  throw new TypeError("fetch failed", {
+    cause: new Error(`exceeded maximum of ${maxRedirects} redirects`),
+  });
+}

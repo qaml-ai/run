@@ -1160,6 +1160,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (req.delete) {
       if (!existing) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
       this.sql.exec(`DELETE FROM refs WHERE name = ?`, refName);
+      if (runningVm) {
+        // The ref was deleted under this VM; stop and destroy the container so it is not orphaned.
+        await this.stopVmInternal(runningVm.vm_id, false, { force: true });
+      }
       return { ref: refName, commit: "", tree: "" };
     }
 

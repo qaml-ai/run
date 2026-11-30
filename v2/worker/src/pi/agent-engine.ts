@@ -64,6 +64,7 @@ import {
 import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
+import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
   createCamelRunBillingExtension,
@@ -196,6 +197,8 @@ interface PiRunProgress {
   attemptTextStart: number;
   partialTextLen: number;
   openToolCalls: string[];
+  delegatedCostUsd?: number;
+  accountedChildRuns?: string[];
 }
 
 type RunProgressEvent =
@@ -209,6 +212,9 @@ interface ActiveRunTracker {
   outputSchema: Record<string, unknown> | null;
   spendLimitUsd: number | null;
   usage: RunUsage;
+  /** Settled USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
+  delegatedCostUsd: number;
+  accountedChildRuns: Set<string>;
   filesChanged: Set<string>;
   toolCalls: ToolCallSummary[];
   openToolCalls: Set<string>;
@@ -596,6 +602,8 @@ export class PiAgentEngine {
       outputSchema: row.output_schema_json ? JSON.parse(row.output_schema_json) : null,
       spendLimitUsd: row.spend_limit_usd ?? null,
       usage: { ...existingRec.usage },
+      delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
+      accountedChildRuns: new Set(progress?.accountedChildRuns ?? []),
       filesChanged: new Set(existingRec.filesChanged),
       toolCalls,
       openToolCalls: new Set(progress?.openToolCalls),
@@ -833,6 +841,10 @@ export class PiAgentEngine {
       attemptTextStart: tracker.attemptTextStart,
       partialTextLen: tracker.partialTextLen,
       openToolCalls: [...tracker.openToolCalls],
+      ...(tracker.delegatedCostUsd > 0 ? { delegatedCostUsd: tracker.delegatedCostUsd } : {}),
+      ...(tracker.accountedChildRuns.size > 0
+        ? { accountedChildRuns: [...tracker.accountedChildRuns] }
+        : {}),
     } satisfies PiRunProgress);
   }
 
@@ -884,22 +896,12 @@ export class PiAgentEngine {
           { open: true },
         ),
         async execute(args, _api, context) {
-          const maxChars = typeof args.maxChars === "number" ? args.maxChars : 16_000;
-          const res = await fetch(args.url, {
-            headers: { "User-Agent": "CamelRun-Worker/2.0" },
-            signal: context.abortSignal,
-          });
-          const text = await res.text();
+          const fetched = await executeWebFetch(args, { signal: context.abortSignal });
           return {
             output: [
               {
                 type: "text",
-                text: JSON.stringify({
-                  url: args.url,
-                  status: res.status,
-                  contentType: res.headers.get("content-type") ?? "text/plain",
-                  body: text.slice(0, maxChars),
-                }),
+                text: JSON.stringify(fetched),
               },
             ],
           };
@@ -973,32 +975,22 @@ export class PiAgentEngine {
             const runId = getActiveRunId() ?? `run_${api.conversationId}`;
             let result: unknown;
             if (spec.url) {
-              const res = await fetch(spec.url, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  "X-CamelRun-Agent": curCfg.id,
-                  "X-CamelRun-Run": runId,
-                  ...(spec.headers ?? {}),
-                },
-                body: JSON.stringify({
+              result = await executeWebhookTool(
+                spec,
+                {
                   callId: api.callId,
                   agentId: curCfg.id,
                   runId,
                   name: spec.name,
                   args: args ?? {},
-                }),
-                signal: context.abortSignal,
-              });
-              const text = await res.text();
-              if (!res.ok) {
-                throw new Error(`Webhook tool '${spec.name}' returned HTTP ${res.status}: ${text}`);
-              }
-              try {
-                result = JSON.parse(text);
-              } catch {
-                result = text;
-              }
+                },
+                {
+                  env: host.env,
+                  agentId: curCfg.id,
+                  runId,
+                  signal: context.abortSignal,
+                },
+              );
             } else if (host.hasWebSocketTool(spec.name)) {
               result = await host.invokeWebSocketTool(
                 spec.name,
@@ -1052,60 +1044,13 @@ export class PiAgentEngine {
   }
 
   private buildCodemodeFsGlobals(): CodemodeGlobal[] {
-    const host = this.host;
-    const onFilesChanged = (files: string[]) => this.recordFilesChanged(files);
-    const onRepoCommit = (tenantId: string, repoId: string, commit: string) =>
-      this.updateRepoCommit(tenantId, repoId, commit);
-    return [
-      {
-        name: "fs.readFile",
-        spread: true,
-        async execute(rawArgs) {
-          const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-          const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
-          const cfg = host.getConfig();
-          const { lineage, branch } = await host.ensureAgentRepository();
-          const cfs = new CamelFsClient(host.env, cfg.tenantId);
-          const res = await cfs.read(lineage, { at: branch, path: filePath });
-          return res.content ?? res.base64 ?? "";
-        },
-      },
-      {
-        name: "fs.writeFile",
-        spread: true,
-        async execute(rawArgs) {
-          const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-          const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
-          const content = String(tuple[1] ?? "");
-          const cfg = host.getConfig();
-          const { repoId, lineage, branch } = await host.ensureAgentRepository();
-          const cfs = new CamelFsClient(host.env, cfg.tenantId);
-          const out = await cfs.write(lineage, {
-            ref: branch,
-            holder: cfg.id,
-            author: `agent:${cfg.id}`,
-            message: `codemode write ${filePath}`,
-            puts: [{ path: filePath, content, mode: 0o644 }],
-          });
-          onFilesChanged(out.changed);
-          await onRepoCommit(cfg.tenantId, repoId, out.commit);
-          return JSON.parse(JSON.stringify(out));
-        },
-      },
-      {
-        name: "fs.readdir",
-        spread: true,
-        async execute(rawArgs) {
-          const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-          const dirPath = String(tuple[0] ?? "");
-          const cfg = host.getConfig();
-          const { lineage, branch } = await host.ensureAgentRepository();
-          const cfs = new CamelFsClient(host.env, cfg.tenantId);
-          const out = await cfs.ls(lineage, { at: branch, path: dirPath, recursive: false });
-          return JSON.parse(JSON.stringify(out.entries));
-        },
-      },
-    ];
+    return createCodemodeFsGlobals({
+      env: this.host.env,
+      getConfig: () => this.host.getConfig(),
+      ensureAgentRepository: () => this.host.ensureAgentRepository(),
+      onFilesChanged: (files) => this.recordFilesChanged(files),
+      onRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),
+    });
   }
 
   private async ensureExtensionsInstalled(cfg: AgentConfig): Promise<void> {
@@ -1126,7 +1071,10 @@ export class PiAgentEngine {
             const limit = this.getOrRehydrateActiveTracker()?.spendLimitUsd;
             return limit === null || limit === undefined ? undefined : limit;
           },
-          getSpentUsd: () => this.getOrRehydrateActiveTracker()?.usage.costUsd ?? 0,
+          getSpentUsd: () => {
+            const tracker = this.getOrRehydrateActiveTracker();
+            return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
+          },
           onSpendLimitExceeded: (ev) => {
             const tracker = this.getOrRehydrateActiveTracker();
             if (tracker) {
@@ -1218,6 +1166,26 @@ export class PiAgentEngine {
           env: this.host.env,
           getConfig: () => this.host.getConfig(),
           getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
+          getRemainingBudgetUsd: () => {
+            const tracker = this.getOrRehydrateActiveTracker();
+            const limit = tracker?.spendLimitUsd;
+            if (limit === null || limit === undefined || !Number.isFinite(limit) || limit < 0) {
+              return undefined;
+            }
+            const spent = tracker.usage.costUsd + tracker.delegatedCostUsd;
+            return Math.max(0, Number((limit - spent).toFixed(8)));
+          },
+          recordDelegatedSpendUsd: (costUsd, childRunId) => {
+            if (!Number.isFinite(costUsd) || costUsd <= 0) return;
+            const tracker = this.getOrRehydrateActiveTracker();
+            if (!tracker) return;
+            if (childRunId) {
+              if (tracker.accountedChildRuns.has(childRunId)) return;
+              tracker.accountedChildRuns.add(childRunId);
+            }
+            tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + costUsd).toFixed(8));
+            this.persistTrackerProgress(tracker);
+          },
           recordChildAgent: (entry) => {
             sql.exec(
               `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
@@ -2184,14 +2152,15 @@ export class PiAgentEngine {
 
         await this.recordRunRepoCommit(tracker, this.host.readConfigOrNull() ?? cfg);
 
+        const effectiveSpentUsd = Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8));
         const postRunSpendError =
           tracker.spendLimitError ??
           (tracker.spendLimitUsd !== null &&
           tracker.spendLimitUsd >= 0 &&
-          tracker.usage.costUsd > tracker.spendLimitUsd
+          effectiveSpentUsd > tracker.spendLimitUsd
             ? {
                 code: "spend_limit_exceeded",
-                message: `Run spend limit exceeded ($${tracker.usage.costUsd.toFixed(6)} > $${tracker.spendLimitUsd.toFixed(6)})`,
+                message: `Run spend limit exceeded ($${effectiveSpentUsd.toFixed(6)} > $${tracker.spendLimitUsd.toFixed(6)})`,
               }
             : null);
 
@@ -2577,6 +2546,8 @@ export class PiAgentEngine {
         outputSchema,
         spendLimitUsd,
         usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
+        delegatedCostUsd: 0,
+        accountedChildRuns: new Set(),
         filesChanged: new Set(),
         toolCalls: [],
         openToolCalls: new Set(),

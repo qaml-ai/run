@@ -47,10 +47,17 @@ import {
 } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret } from "../crypto.ts";
-import { EGRESS_DEADLINES, fetchWithDeadline } from "../lib/egress.ts";
+import {
+  boundResponseBody,
+  EGRESS_DEADLINES,
+  ResponseTooLargeError,
+  withDeadline,
+} from "../lib/egress.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
+import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { lookupCatalogModel } from "../model-catalog-data.ts";
 import {
   discoverMcpTools,
@@ -1496,19 +1503,43 @@ function formatMcpCallResult(res: unknown): ToolExecutionResult {
   return textOutput(res);
 }
 
+export function createSafeMcpFetch(
+  env: WebhookUrlEnv,
+  ms: number,
+  base: typeof globalThis.fetch = globalThis.fetch,
+  signal?: AbortSignal | null,
+  maxBytes = EGRESS_DEADLINES.mcpResponseBytes,
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    assertSafeWebhookUrl(rawUrl, env);
+    const res = await fetchWithoutRedirects(base, input, {
+      ...init,
+      signal: withDeadline(ms, init?.signal ?? signal),
+    });
+    return boundResponseBody(res, maxBytes);
+  };
+}
+
 async function discoverStandardMcpTools(
   server: McpServerSpec,
   options: CamelRunMcpExtensionOptions,
   signal?: AbortSignal,
 ): Promise<ToolRegistration[]> {
+  const safeUrl = assertSafeWebhookUrl(server.url, options.env).toString();
   const fetchImpl = options.fetch;
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
-  // connect() takes no signal; the deadline rides on the transport's fetch instead.
+  // connect() takes no signal; the deadline, SSRF check, no-redirect, and size cap ride on the transport's fetch.
   const transport = new StreamableHttpTransport({
-    url: server.url,
+    url: safeUrl,
     headers: server.headers,
     openGetStream: false,
-    fetch: fetchWithDeadline(EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
+    fetch: createSafeMcpFetch(options.env, EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
   });
 
   try {
@@ -1530,12 +1561,18 @@ async function discoverStandardMcpTools(
           parameters,
           ...(deferred ? { deferred: true as const } : {}),
           async execute(args, _api, context) {
+            const callUrl = assertSafeWebhookUrl(server.url, options.env).toString();
             const callClient = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
             const callTransport = new StreamableHttpTransport({
-              url: server.url,
+              url: callUrl,
               headers: server.headers,
               openGetStream: false,
-              fetch: fetchWithDeadline(EGRESS_DEADLINES.mcpCallMs, fetchImpl, context.abortSignal),
+              fetch: createSafeMcpFetch(
+                options.env,
+                EGRESS_DEADLINES.mcpCallMs,
+                fetchImpl,
+                context.abortSignal,
+              ),
             });
             try {
               await callClient.connect(callTransport);
@@ -1578,6 +1615,12 @@ async function discoverStandardMcpTools(
 
     return tools;
   } catch (streamableErr) {
+    if (
+      (streamableErr instanceof ApiError && streamableErr.code === "invalid_webhook_url") ||
+      streamableErr instanceof ResponseTooLargeError
+    ) {
+      throw streamableErr;
+    }
     // Fallback to stateless JSON-RPC discovery/invocation for lightweight HTTP MCP servers
     try {
       const discovered = await discoverMcpTools(
@@ -1896,6 +1939,10 @@ export interface CamelRunDelegateExtensionOptions {
   /** Static fallback config if `getConfig` is not supplied. */
   config?: AgentConfig;
   getRunId?: () => string;
+  /** Returns the parent run's remaining USD spend budget, or `undefined` when unbounded. */
+  getRemainingBudgetUsd?: () => number | undefined;
+  /** Accounts settled child run spend against the parent run's spend limit tracker. */
+  recordDelegatedSpendUsd?: (costUsd: number, childRunId?: string) => void;
   recordChildAgent?: (entry: {
     id: string;
     childAgentId: string;
@@ -1940,6 +1987,7 @@ async function upsertChildAgent(
     tools?: AgentUpsertInput["tools"];
     mcpServers?: AgentUpsertInput["mcpServers"];
     definitionSlug?: string | null;
+    spendLimitUsd?: number;
     repoId: string | null;
     lineage: string | null;
     branch: string;
@@ -1983,6 +2031,7 @@ async function upsertChildAgent(
     compactOnIdle: opts.compactOnIdle,
     tools: opts.tools,
     mcpServers: opts.mcpServers,
+    ...(opts.spendLimitUsd !== undefined ? { spendLimitUsd: opts.spendLimitUsd } : {}),
     repoId: opts.repoId,
     lineage: opts.lineage,
     branch: opts.branch,
@@ -2005,6 +2054,31 @@ export function createCamelRunDelegateExtension(
     },
     { open: true },
   );
+
+  const resolveChildSpendLimit = (baseLimit?: number): number | undefined => {
+    const remaining = options.getRemainingBudgetUsd?.();
+    const finiteBase =
+      typeof baseLimit === "number" && Number.isFinite(baseLimit) && baseLimit >= 0
+        ? baseLimit
+        : undefined;
+    const finiteRemaining =
+      typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0
+        ? Math.max(0, remaining)
+        : undefined;
+    if (finiteBase !== undefined && finiteRemaining !== undefined) {
+      return Math.min(finiteBase, finiteRemaining);
+    }
+    return finiteRemaining ?? finiteBase;
+  };
+
+  const recordChildSpend = (
+    rec: { id?: string; usage?: { costUsd?: number } } | null | undefined,
+  ): void => {
+    const costUsd = rec?.usage?.costUsd;
+    if (typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0) {
+      options.recordDelegatedSpendUsd?.(costUsd, rec?.id);
+    }
+  };
 
   const runDelegation = async (
     synchronous: boolean,
@@ -2063,6 +2137,8 @@ export function createCamelRunDelegateExtension(
       childBranch = repoRec.defaultRef;
     }
 
+    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
+
     const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
       existingId: existingTarget?.id ?? null,
       model,
@@ -2077,6 +2153,7 @@ export function createCamelRunDelegateExtension(
       tools: defCfg?.tools,
       mcpServers: defCfg?.mcpServers,
       definitionSlug: defEntry?.slug ?? null,
+      spendLimitUsd: childSpendLimit,
       repoId: childRepoId,
       lineage: childLineage,
       branch: childBranch,
@@ -2085,7 +2162,9 @@ export function createCamelRunDelegateExtension(
     const runRecord = await getAgentStub(env, childAgent.id).startRun({
       prompt: args.prompt,
       wait: synchronous,
+      ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
     });
+    recordChildSpend(runRecord);
     const handleId = randomId("sub", 6);
     const parentRunId = options.getRunId?.() ?? "";
 
@@ -2159,11 +2238,25 @@ export function createCamelRunDelegateExtension(
           `Unknown child agent '${args.childId}': only child agents created by this agent can be messaged`,
         );
       }
+      const config = options.getConfig?.() ?? options.config;
+      const childSpendLimit = resolveChildSpendLimit(config?.spendLimitUsd);
+      const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";
+      if (whileRunning === "steer" && childSpendLimit !== undefined && childSpendLimit <= 0) {
+        throw new ApiError(
+          400,
+          "spend_limit_exceeded",
+          "Parent run spend limit exceeded; cannot steer child agent",
+        );
+      }
       const out = await getAgentStub(options.env, child.childAgentId).startRun({
         prompt: args.prompt,
-        whileRunning: args.whileRunning === "steer" ? "steer" : "queue",
+        whileRunning,
         wait: Boolean(args.wait ?? false),
+        ...(childSpendLimit !== undefined && whileRunning !== "steer"
+          ? { spendLimitUsd: childSpendLimit }
+          : {}),
       });
+      recordChildSpend(out);
       return textOutput(out);
     },
   });
@@ -2199,6 +2292,7 @@ export function createCamelRunDelegateExtension(
             rec.status === "cancelled" ||
             rec.status === "input_required")
         ) {
+          recordChildSpend(rec);
           options.recordChildAgent?.({
             id: child.id,
             childAgentId: child.childAgentId,

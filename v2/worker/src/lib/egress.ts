@@ -17,6 +17,14 @@ export const EGRESS_DEADLINES = Object.freeze({
   mcpCallMs: 5 * 60_000,
   /** One webhook or channel-reply delivery, on every path (AgentDO outbox, queue consumer, inline). */
   webhookMs: 10_000,
+  /** Maximum response body size read from a custom tool webhook. */
+  toolWebhookBytes: 1024 * 1024,
+  /** One web_fetch tool call (across its redirect chain and body read). */
+  webFetchMs: 30_000,
+  /** Hard cap on bytes read by web_fetch regardless of maxChars. */
+  webFetchMaxBytes: 2 * 1024 * 1024,
+  /** Maximum response body size read from an external MCP server. */
+  mcpResponseBytes: 4 * 1024 * 1024,
   /** One /v2/decisions request's model work. */
   decisionsMs: 2 * 60_000,
 });
@@ -77,4 +85,52 @@ export async function readResponseBytesBounded(res: Response, maxBytes: number):
     offset += chunk.byteLength;
   }
   return joined;
+}
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+/**
+ * Wraps a Response so reading its body (via `.text()`, `.json()`, `.arrayBuffer()`, or streaming)
+ * fails with `ResponseTooLargeError` once it exceeds `maxBytes`, cancelling the upstream stream.
+ * Rejects declared `Content-Length > maxBytes` immediately before returning.
+ */
+export function boundResponseBody(res: Response, maxBytes: number): Response {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    void res.body?.cancel().catch(() => {});
+    throw new ResponseTooLargeError(maxBytes);
+  }
+  if (!res.body || NULL_BODY_STATUSES.has(res.status) || res.status < 200 || res.status > 599) {
+    return res;
+  }
+  const reader = res.body.getReader();
+  let total = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          controller.error(new ResponseTooLargeError(maxBytes));
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason?: unknown) {
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(stream, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
 }
