@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
 import { toolImageKey, type ToolImageRef } from "./tool-images.ts";
 import { z } from "zod";
+import { fitImage } from "@earendil-works/pi-durable/images/fit";
+import type { ImageLimits, ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { FILE_LIMITS } from "./lib/limits.ts";
 import { CamelFsClient, normalizeRepoPath } from "./camelfs.ts";
 import { ApiError, type Env, type RunFile, type StoredRunFile } from "./types.ts";
@@ -45,6 +47,62 @@ function imageHeaderMatches(base64: string, contentType: string): boolean {
 }
 
 const MAX_RESIZABLE_IMAGE_BYTES = 32 * 1024 * 1024;
+
+/** The conversation model's image limits and the processor that fits attachments to them. */
+export interface AttachmentImageFit {
+  limits: ImageLimits;
+  processor: ImageProcessor;
+}
+
+async function storeFittedImage(
+  bytes: Buffer,
+  mimeType: string,
+  file: RunFile,
+  media: { env: Pick<Env, "MEDIA_BUCKET" | "TENANT_DO">; tenantId: string },
+): Promise<ToolImageRef> {
+  const header = imageHeader(bytes);
+  if (
+    !header || !header.width || !header.height ||
+    bytes.length > FILE_LIMITS.requestImageBytes ||
+    !imageIntact(bytes, header.mimeType)
+  ) {
+    throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
+  }
+  const ref: ToolImageRef = {
+    digest: createHash("sha256").update(bytes).digest("hex"),
+    contentType: mimeType,
+    size: bytes.length,
+    width: header.width,
+    height: header.height,
+  };
+  await abuseMeteredBucket(media.env, media.tenantId, media.env.MEDIA_BUCKET!).put(toolImageKey(media.tenantId, ref), new Uint8Array(bytes), {
+    httpMetadata: { contentType: ref.contentType },
+  });
+  return ref;
+}
+
+/** Fits an attachment image to the model's limits with pi-durable's `fitImage` and stores the result in R2. */
+async function fitAttachmentImage(
+  cfs: CamelFsClient,
+  lineage: string,
+  file: RunFile,
+  size: number,
+  media: { env: Pick<Env, "MEDIA_BUCKET" | "TENANT_DO">; tenantId: string },
+  fit: AttachmentImageFit,
+): Promise<ToolImageRef> {
+  if (size > MAX_RESIZABLE_IMAGE_BYTES) {
+    throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
+  }
+  const read = await cfs.read(lineage, { at: file.commit, path: file.path, limit: size + 1 });
+  if (read.commit !== file.commit || read.size !== size || !read.base64) {
+    throw new ApiError(422, "attachment_invalid", `Attachment ${file.path} could not be read as an image`);
+  }
+  const fitted = await fitImage(new Uint8Array(Buffer.from(read.base64, "base64")), file.contentType, fit.limits, fit.processor);
+  if (fitted.kind !== "fitted") {
+    throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
+  }
+  return storeFittedImage(Buffer.from(fitted.image.data, "base64"), fitted.image.mimeType, file, media);
+}
 
 async function resizeOversizedAttachmentImage(
   cfs: CamelFsClient,
@@ -100,7 +158,7 @@ async function resizeOversizedAttachmentImage(
 export async function verifyRunFiles(
   cfs: CamelFsClient,
   refs: Array<{ lineage: string; file: RunFile }>,
-  media?: { env: Pick<Env, "MEDIA_BUCKET" | "IMAGES" | "TENANT_DO">; tenantId: string },
+  media?: { env: Pick<Env, "MEDIA_BUCKET" | "IMAGES" | "TENANT_DO">; tenantId: string; fit?: AttachmentImageFit },
 ): Promise<StoredRunFile[]> {
   if (refs.length > FILE_LIMITS.attachments) {
     throw new ApiError(413, "attachment_count", `A turn accepts up to ${FILE_LIMITS.attachments} attachments`);
@@ -122,7 +180,13 @@ export async function verifyRunFiles(
       if (header.commit !== file.commit || !header.base64 || !imageHeaderMatches(header.base64, file.contentType)) {
         throw new ApiError(422, "attachment_invalid", `Attachment ${file.path} does not match its image type`);
       }
-      if (entry.size > FILE_LIMITS.requestImageBytes || imageBytes + imageBase64Size(entry.size) > FILE_LIMITS.requestImageBase64Bytes) {
+      if (media?.fit && media.env.MEDIA_BUCKET) {
+        resized = await fitAttachmentImage(cfs, lineage, file, entry.size, media, media.fit);
+        imageBytes += imageBase64Size(resized.size);
+        if (imageBytes > FILE_LIMITS.requestImageBase64Bytes) {
+          throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
+        }
+      } else if (entry.size > FILE_LIMITS.requestImageBytes || imageBytes + imageBase64Size(entry.size) > FILE_LIMITS.requestImageBase64Bytes) {
         if (!media) {
           throw new ApiError(413, "attachment_size", `Image ${file.path} exceeds the model request image limit`);
         }

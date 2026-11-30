@@ -326,11 +326,26 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
   const { unstable_startWorker } = await import("wrangler");
   const png = largePng();
   const expectedDigest = sha256(png);
+  // 4000x4000 pixels: over the 2000px limit pi-durable fits images to, yet small enough for a webhook response.
+  const bigToolPng = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", Buffer.from([0, 0, 0x0f, 0xa0, 0, 0, 0x0f, 0xa0, 8, 6, 0, 0, 0])),
+    pngChunk("IDAT", deflateSync(Buffer.alloc(9))),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]).toString("base64");
   const captured: Array<{ length: number; contentLength?: string; images: string[] }> = [];
   const upstream = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const raw = Buffer.concat(chunks);
+    if (req.url === "/tool-big-image") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ content: [
+        { type: "text", text: "Tool returned a big image" },
+        { type: "image", mimeType: "image/png", data: bigToolPng },
+      ] }));
+      return;
+    }
     if (req.url === "/tool-image") {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ content: [
@@ -341,12 +356,14 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
     }
     const body = JSON.parse(raw.toString("utf8")) as ChatBody;
     captured.push({ length: raw.length, contentLength: req.headers["content-length"], images: chatImages(body) });
-    const wantsTool = body.messages.some(msg => msg.role === "user" && msg.content === "Read the tool image");
-    const hasToolResult = body.messages.some(msg => msg.role === "tool");
+    const lastUser = body.messages.findLast(msg => msg.role === "user")?.content;
+    const wantsBig = lastUser === "Read the big tool image";
+    const wantsTool = wantsBig || lastUser === "Read the tool image";
+    const hasToolResult = body.messages.at(-1)?.role === "tool";
     const toolCall = wantsTool && !hasToolResult;
     const delta = toolCall
       ? { role: "assistant", tool_calls: [{ index: 0, id: "call_image_fixture", type: "function",
-        function: { name: "fixture_image", arguments: "{}" } }] }
+        function: { name: wantsBig ? "fixture_big_image" : "fixture_image", arguments: "{}" } }] }
       : { role: "assistant", content: "image seen" };
     const event = {
       id: "chatcmpl-image", model: "openai/gpt-4o-mini",
@@ -403,6 +420,9 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
     model: "openrouter/openai/gpt-4o-mini", repoId: repo.repoId, builtins: [],
     tools: [{
       name: "fixture_image", description: "Return an image", url: `${providerOrigin}/tool-image`,
+      parameters: { type: "object", properties: {} },
+    }, {
+      name: "fixture_big_image", description: "Return an oversize image", url: `${providerOrigin}/tool-big-image`,
       parameters: { type: "object", properties: {} },
     }],
   });
@@ -524,6 +544,28 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
     const files = (historyRow.content as { files: Array<{ path: string; commit: string; size: number }> }).files;
     assert.deepEqual(files.map(file => ({ path: file.path, commit: file.commit, size: file.size })),
       [{ path, commit, size: original.length }]);
+  });
+
+  await t.test("an oversize image from a non-read tool is fit before it is stored in R2", async () => {
+    const run = await agent.run("Read the big tool image");
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    const request = captured.at(-1)!;
+    assert.equal(request.contentLength, String(request.length));
+    assert.equal(request.images.at(-1), `data:image/png;base64,${tinyPng}`, "the stored image is the fitted one");
+    const entry = (await storedImages()).at(-1)!;
+    assert.equal(entry.kind, "pi.tool-result");
+    assert.equal(entry.inlineLength, 0);
+    assert.ok(entry.recordBytes < 8192);
+  });
+
+  await t.test("an attachment under the old byte cap is still fit to the model's image limits", async () => {
+    const original = largePng(3.5 * 1024 * 1024);
+    assert.ok(original.length < 3.75 * 1024 * 1024, "below the former fixed byte limit");
+    const path = "model-limit.png";
+    const { commit } = await camel.repos.write(repo.repoId, { puts: [{ path, base64: original.toString("base64") }] });
+    const run = await agent.run("Use the model-limit attachment", { files: [{ path, commit, contentType: "image/png" }] });
+    assert.equal(run.status, "completed", JSON.stringify(run.error));
+    assert.equal(captured.at(-1)!.images.at(-1), `data:image/png;base64,${tinyPng}`);
   });
 
   await t.test("Pi Responses, Azure, Codex, Anthropic and Gemini adapters stream R2 images", async () => {
