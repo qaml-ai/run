@@ -1941,8 +1941,16 @@ export interface CamelRunDelegateExtensionOptions {
   getRunId?: () => string;
   /** Returns the parent run's remaining USD spend budget, or `undefined` when unbounded. */
   getRemainingBudgetUsd?: () => number | undefined;
-  /** Accounts settled child run spend against the parent run's spend limit tracker. */
-  recordDelegatedSpendUsd?: (costUsd: number, childRunId?: string) => void;
+  /** Reserves USD budget for an in-flight or unsettled delegated child run. */
+  reserveDelegatedBudgetUsd?: (amountUsd: number, reservationKey: string) => void;
+  /** Releases a previously reserved delegated child budget entry. */
+  releaseDelegatedBudgetUsd?: (reservationKey: string) => void;
+  /** Accounts child run spend (delta-aware) against the parent run's spend limit tracker. */
+  recordDelegatedSpendUsd?: (
+    costUsd: number,
+    childRunId?: string,
+    opts?: { terminal?: boolean },
+  ) => void;
   recordChildAgent?: (entry: {
     id: string;
     childAgentId: string;
@@ -2071,12 +2079,36 @@ export function createCamelRunDelegateExtension(
     return finiteRemaining ?? finiteBase;
   };
 
+  const isTerminalChildStatus = (status: unknown): boolean =>
+    status === "completed" || status === "failed" || status === "cancelled";
+
   const recordChildSpend = (
-    rec: { id?: string; usage?: { costUsd?: number } } | null | undefined,
+    rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
+    terminal?: boolean,
   ): void => {
-    const costUsd = rec?.usage?.costUsd;
-    if (typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0) {
-      options.recordDelegatedSpendUsd?.(costUsd, rec?.id);
+    const isTerminal = terminal ?? isTerminalChildStatus(rec?.status);
+    const rawCost = rec?.usage?.costUsd;
+    const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
+    if (costUsd > 0) {
+      options.recordDelegatedSpendUsd?.(costUsd, rec?.id, { terminal: isTerminal });
+    } else if (isTerminal && rec?.id) {
+      // Release any reserved budget for a child run that settled with $0 spend.
+      options.recordDelegatedSpendUsd?.(0, rec.id, { terminal: true });
+      options.releaseDelegatedBudgetUsd?.(rec.id);
+    }
+  };
+
+  const reserveUnsettledChildBudget = (
+    rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
+    childSpendLimit: number | undefined,
+  ): void => {
+    if (childSpendLimit === undefined || !rec?.id || isTerminalChildStatus(rec.status)) return;
+    const rawCost = rec.usage?.costUsd;
+    const alreadySpent =
+      typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
+    const remainingReservation = Math.max(0, Number((childSpendLimit - alreadySpent).toFixed(8)));
+    if (remainingReservation > 0) {
+      options.reserveDelegatedBudgetUsd?.(remainingReservation, rec.id);
     }
   };
 
@@ -2138,65 +2170,84 @@ export function createCamelRunDelegateExtension(
     }
 
     const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
+    let pendingReservationKey =
+      childSpendLimit !== undefined && childSpendLimit > 0 ? randomId("res", 6) : null;
+    if (pendingReservationKey && childSpendLimit !== undefined) {
+      options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
+    }
 
-    const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
-      existingId: existingTarget?.id ?? null,
-      model,
-      keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
-      instructions,
-      language: defCfg?.language !== undefined ? defCfg.language : config.language,
-      builtins: childBuiltins,
-      skills: defCfg?.skills ?? config.skills,
-      compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
-      compactOnIdle:
-        defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
-      tools: defCfg?.tools,
-      mcpServers: defCfg?.mcpServers,
-      definitionSlug: defEntry?.slug ?? null,
-      spendLimitUsd: childSpendLimit,
-      repoId: childRepoId,
-      lineage: childLineage,
-      branch: childBranch,
-    });
+    try {
+      const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
+        existingId: existingTarget?.id ?? null,
+        model,
+        keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
+        instructions,
+        language: defCfg?.language !== undefined ? defCfg.language : config.language,
+        builtins: childBuiltins,
+        skills: defCfg?.skills ?? config.skills,
+        compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
+        compactOnIdle:
+          defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
+        tools: defCfg?.tools,
+        mcpServers: defCfg?.mcpServers,
+        definitionSlug: defEntry?.slug ?? null,
+        spendLimitUsd: childSpendLimit,
+        repoId: childRepoId,
+        lineage: childLineage,
+        branch: childBranch,
+      });
 
-    const runRecord = await getAgentStub(env, childAgent.id).startRun({
-      prompt: args.prompt,
-      wait: synchronous,
-      ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
-    });
-    recordChildSpend(runRecord);
-    const handleId = randomId("sub", 6);
-    const parentRunId = options.getRunId?.() ?? "";
+      const runRecord = await getAgentStub(env, childAgent.id).startRun({
+        prompt: args.prompt,
+        wait: synchronous,
+        ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+      });
+      if (pendingReservationKey) {
+        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+        pendingReservationKey = null;
+      }
+      const isTerminal = isTerminalChildStatus(runRecord.status);
+      recordChildSpend(runRecord, isTerminal);
+      if (!isTerminal) {
+        reserveUnsettledChildBudget(runRecord, childSpendLimit);
+      }
+      const handleId = randomId("sub", 6);
+      const parentRunId = options.getRunId?.() ?? "";
 
-    options.recordChildAgent?.({
-      id: handleId,
-      childAgentId: childAgent.id,
-      childAgentKey: childKey,
-      parentRunId,
-      status: runRecord.status === "completed" ? "completed" : synchronous ? "failed" : "running",
-      result: runRecord,
-    });
+      options.recordChildAgent?.({
+        id: handleId,
+        childAgentId: childAgent.id,
+        childAgentKey: childKey,
+        parentRunId,
+        status: runRecord.status === "completed" ? "completed" : synchronous ? "failed" : "running",
+        result: runRecord,
+      });
 
-    if (synchronous) {
+      if (synchronous) {
+        return {
+          id: handleId,
+          childAgentId: childAgent.id,
+          childKey,
+          runId: runRecord.id,
+          status: runRecord.status,
+          text: runRecord.text,
+          output: runRecord.output,
+          filesChanged: runRecord.filesChanged,
+        };
+      }
+
       return {
         id: handleId,
         childAgentId: childAgent.id,
         childKey,
         runId: runRecord.id,
         status: runRecord.status,
-        text: runRecord.text,
-        output: runRecord.output,
-        filesChanged: runRecord.filesChanged,
       };
+    } finally {
+      if (pendingReservationKey) {
+        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+      }
     }
-
-    return {
-      id: handleId,
-      childAgentId: childAgent.id,
-      childKey,
-      runId: runRecord.id,
-      status: runRecord.status,
-    };
   };
 
   const delegateTool = defineTool({
@@ -2241,23 +2292,66 @@ export function createCamelRunDelegateExtension(
       const config = options.getConfig?.() ?? options.config;
       const childSpendLimit = resolveChildSpendLimit(config?.spendLimitUsd);
       const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";
-      if (whileRunning === "steer" && childSpendLimit !== undefined && childSpendLimit <= 0) {
+      if (whileRunning === "steer" && childSpendLimit !== undefined) {
+        if (childSpendLimit <= 0) {
+          throw new ApiError(
+            400,
+            "spend_limit_exceeded",
+            "Parent run spend limit exceeded; cannot steer child agent",
+          );
+        }
         throw new ApiError(
           400,
-          "spend_limit_exceeded",
-          "Parent run spend limit exceeded; cannot steer child agent",
+          "invalid_spend_limit",
+          "A run with a spend limit must use whileRunning: queue",
         );
       }
-      const out = await getAgentStub(options.env, child.childAgentId).startRun({
-        prompt: args.prompt,
-        whileRunning,
-        wait: Boolean(args.wait ?? false),
-        ...(childSpendLimit !== undefined && whileRunning !== "steer"
-          ? { spendLimitUsd: childSpendLimit }
-          : {}),
-      });
-      recordChildSpend(out);
-      return textOutput(out);
+      let pendingReservationKey =
+        whileRunning !== "steer" && childSpendLimit !== undefined && childSpendLimit > 0
+          ? randomId("res", 6)
+          : null;
+      if (pendingReservationKey && childSpendLimit !== undefined) {
+        options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
+      }
+      try {
+        const out = await getAgentStub(options.env, child.childAgentId).startRun({
+          prompt: args.prompt,
+          whileRunning,
+          wait: Boolean(args.wait ?? false),
+          ...(childSpendLimit !== undefined && whileRunning !== "steer"
+            ? { spendLimitUsd: childSpendLimit }
+            : {}),
+        });
+        if (pendingReservationKey) {
+          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+          pendingReservationKey = null;
+        }
+        const isTerminal = isTerminalChildStatus(out.status);
+        recordChildSpend(out, isTerminal);
+        if (!isTerminal && !out.batchedInto) {
+          reserveUnsettledChildBudget(out, childSpendLimit);
+        }
+        if (!out.batchedInto) {
+          options.recordChildAgent?.({
+            id: child.id,
+            childAgentId: child.childAgentId,
+            childAgentKey: child.childAgentKey,
+            parentRunId: options.getRunId?.() ?? "",
+            status:
+              out.status === "completed"
+                ? "completed"
+                : out.status === "failed" || out.status === "cancelled"
+                  ? "failed"
+                  : "running",
+            result: out,
+          });
+        }
+        return textOutput(out);
+      } finally {
+        if (pendingReservationKey) {
+          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+        }
+      }
     },
   });
 
@@ -2292,13 +2386,18 @@ export function createCamelRunDelegateExtension(
             rec.status === "cancelled" ||
             rec.status === "input_required")
         ) {
-          recordChildSpend(rec);
+          recordChildSpend(rec, isTerminalChildStatus(rec.status));
           options.recordChildAgent?.({
             id: child.id,
             childAgentId: child.childAgentId,
             childAgentKey: child.childAgentKey,
             parentRunId: options.getRunId?.() ?? "",
-            status: rec.status === "completed" ? "completed" : "failed",
+            status:
+              rec.status === "completed"
+                ? "completed"
+                : rec.status === "input_required"
+                  ? "running"
+                  : "failed",
             result: rec,
           });
           return textOutput(rec);

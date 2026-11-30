@@ -148,6 +148,9 @@ export class AgentDO extends DurableObject<Env> {
           this.activeRunId = runId;
         },
         getActiveRunId: () => this.activeRunId,
+        onRunTerminalInTx: (runId, replyText) => {
+          this.flushPendingChannelReplyInTx(runId, replyText);
+        },
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
           const rec = this.materializeRunRecordOrNull(runId);
@@ -323,13 +326,16 @@ export class AgentDO extends DurableObject<Env> {
       this.lastIdleCompactedSeq = Number(idleCompactRow.v) || 0;
     }
 
-    // Recover queued runs persisted before an isolate restart.
-    if (!this.activeRunId && this.readConfigOrNull()) {
-      const hasQueued = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM runs WHERE status = 'queued' LIMIT 1`)
-        .toArray();
-      if (hasQueued.length > 0) {
-        this.ctx.waitUntil(this.drainRunQueue());
+    // Recover queued runs and any pending channel replies for already-terminal runs persisted before an isolate restart.
+    if (this.readConfigOrNull()) {
+      this.reconcilePendingChannelReplies();
+      if (!this.activeRunId) {
+        const hasQueued = this.ctx.storage.sql
+          .exec<{ id: string }>(`SELECT id FROM runs WHERE status = 'queued' LIMIT 1`)
+          .toArray();
+        if (hasQueued.length > 0) {
+          this.ctx.waitUntil(this.drainRunQueue());
+        }
       }
     }
   }
@@ -483,31 +489,133 @@ export class AgentDO extends DurableObject<Env> {
     return { queued: false };
   }
 
-  private flushPendingChannelReply(runId: string, replyText: string): void {
-    const row = this.ctx.storage.sql
-      .exec<{ message_json: string }>(
-        `SELECT message_json FROM pending_channel_replies WHERE run_id = ?1 LIMIT 1`,
+  private flushPendingChannelReplyInTx(runId: string, replyText: string): number {
+    if (this.destroying || !this.sqlReady) return 0;
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{ run_id: string; message_json: string }>(
+        `SELECT p.run_id, p.message_json
+         FROM pending_channel_replies p
+         LEFT JOIN runs r ON r.id = p.run_id
+         WHERE p.run_id = ?1 OR r.batched_into = ?1`,
         runId,
       )
-      .toArray()[0];
-    if (!row) return;
-    this.ctx.storage.sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, runId);
-    if (!replyText) return;
-    const template = JSON.parse(row.message_json) as Omit<
-      Extract<QueueMessagePayload, { kind: "channel_reply" }>,
-      "replyText"
-    >;
-    const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
-      ...template,
-      replyText,
-    };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-      randomId("out", 16),
-      JSON.stringify(msg),
-      Date.now(),
+      .toArray();
+    if (rows.length === 0) return 0;
+    let enqueued = 0;
+    const now = Date.now();
+    for (const row of rows) {
+      const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
+      if (deleted.rowsWritten === 0) continue;
+      if (!replyText) continue;
+      const template = JSON.parse(row.message_json) as Omit<
+        Extract<QueueMessagePayload, { kind: "channel_reply" }>,
+        "replyText"
+      >;
+      const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
+        ...template,
+        replyText,
+      };
+      sql.exec(
+        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+        randomId("out", 16),
+        JSON.stringify(msg),
+        now,
+      );
+      enqueued++;
+    }
+    return enqueued;
+  }
+
+  private flushPendingChannelReply(runId: string, replyText: string): void {
+    const enqueued = this.flushPendingChannelReplyInTx(runId, replyText);
+    if (enqueued > 0) {
+      this.ctx.waitUntil(this.scheduleNextAlarm());
+    }
+  }
+
+  private hasReconcilablePendingChannelReplies(): boolean {
+    if (this.destroying || !this.sqlReady) return false;
+    return (
+      this.ctx.storage.sql
+        .exec(
+          `SELECT 1
+           FROM pending_channel_replies p
+           LEFT JOIN runs r ON r.id = p.run_id
+           LEFT JOIN runs pr ON pr.id = r.batched_into
+           WHERE r.id IS NULL
+              OR r.status IN ('completed', 'failed', 'cancelled')
+              OR pr.status IN ('completed', 'failed', 'cancelled')
+           LIMIT 1`,
+        )
+        .toArray().length > 0
     );
-    this.ctx.waitUntil(this.scheduleNextAlarm());
+  }
+
+  /**
+   * Moves any `pending_channel_replies` whose run (or `batched_into` primary run) is already
+   * terminal into `app_webhook_deliveries`, so a DO crash between terminal run commit and
+   * `onRunSettled` can never strand a completed channel reply.
+   */
+  private reconcilePendingChannelReplies(scheduleAlarm = true, now = Date.now()): number {
+    if (this.destroying || !this.sqlReady) return 0;
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{
+        run_id: string;
+        message_json: string;
+        status: string | null;
+        text: string | null;
+        primary_status: string | null;
+        primary_text: string | null;
+      }>(
+        `SELECT p.run_id, p.message_json, r.status, r.text,
+                pr.status AS primary_status, pr.text AS primary_text
+         FROM pending_channel_replies p
+         LEFT JOIN runs r ON r.id = p.run_id
+         LEFT JOIN runs pr ON pr.id = r.batched_into
+         WHERE r.id IS NULL
+            OR r.status IN ('completed', 'failed', 'cancelled')
+            OR pr.status IN ('completed', 'failed', 'cancelled')`,
+      )
+      .toArray();
+    if (rows.length === 0) return 0;
+
+    let enqueued = 0;
+    const moveRows = (): void => {
+      for (const row of rows) {
+        const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
+        if (deleted.rowsWritten === 0) continue;
+        const runIsTerminal =
+          row.status === "completed" || row.status === "failed" || row.status === "cancelled";
+        const replyText = runIsTerminal ? (row.text ?? "") : (row.primary_text ?? "");
+        if (!replyText) continue;
+        const template = JSON.parse(row.message_json) as Omit<
+          Extract<QueueMessagePayload, { kind: "channel_reply" }>,
+          "replyText"
+        >;
+        const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
+          ...template,
+          replyText,
+        };
+        sql.exec(
+          "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+          randomId("out", 16),
+          JSON.stringify(msg),
+          now,
+        );
+        enqueued++;
+      }
+    };
+    if (typeof this.ctx.storage.transactionSync === "function") {
+      this.ctx.storage.transactionSync(moveRows);
+    } else {
+      moveRows();
+    }
+    if (enqueued > 0 && scheduleAlarm) {
+      this.ctx.waitUntil(this.scheduleNextAlarm());
+    }
+    return enqueued;
   }
 
   async ensureAgentRepository(): Promise<{
@@ -1534,6 +1642,7 @@ export class AgentDO extends DurableObject<Env> {
       .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries")
       .one();
     if (delivery.due !== null) candidates.push(delivery.due);
+    if (this.hasReconcilablePendingChannelReplies()) candidates.push(now);
 
     const settlementDue = settlementDueAt(this.ctx.storage.sql);
     if (settlementDue !== null) candidates.push(settlementDue);
@@ -1650,6 +1759,7 @@ export class AgentDO extends DurableObject<Env> {
     ) {
       return true;
     }
+    if (this.hasReconcilablePendingChannelReplies()) return true;
     if (hasDueSettlement(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
       return true;
@@ -1989,6 +2099,7 @@ export class AgentDO extends DurableObject<Env> {
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
       if (stopping()) return;
+      this.reconcilePendingChannelReplies(false, now);
       await this.deliverDueAppWebhooks(now, stopping);
     } finally {
       if (!stopping()) await this.scheduleNextAlarm();

@@ -41,15 +41,15 @@ const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
 interface WorkflowStepEnvelope {
   [WF_STEP_ENVELOPE_KEY]: true;
   value: unknown;
-  endSeq: number;
+  /** Legacy pre-R7 field; no longer written or applied since scopes have independent counters. */
+  endSeq?: number;
 }
 
 function isWorkflowStepEnvelope(value: unknown): value is WorkflowStepEnvelope {
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as Record<string, unknown>)[WF_STEP_ENVELOPE_KEY] === true &&
-    typeof (value as Record<string, unknown>).endSeq === "number"
+    (value as Record<string, unknown>)[WF_STEP_ENVELOPE_KEY] === true
   );
 }
 
@@ -60,22 +60,39 @@ export async function executeAgentWorkflow(
   callbacks: WorkflowHostCallbacks,
   sandboxConfig: WorkflowSandboxConfig = {},
 ): Promise<WorkflowExecutionSummary> {
-  let stepSeq = 0;
+  const scopeSeqs = new Map<string, number>();
   let stepsExecuted = 0;
   let cachedSteps = 0;
 
-  const computeStepKey = async (kind: string, payload: unknown): Promise<string> => {
-    const idx = stepSeq++;
+  const normalizeScopePrefix = (raw: unknown): string => (typeof raw === "string" ? raw : "");
+
+  const nextScopeSeq = (scopePrefix: string): number => {
+    const seq = scopeSeqs.get(scopePrefix) ?? 0;
+    scopeSeqs.set(scopePrefix, seq + 1);
+    return seq;
+  };
+
+  const computeStepKey = async (
+    scopePrefix: string,
+    kind: string,
+    payload: unknown,
+  ): Promise<{ stepKey: string; stepScope: string }> => {
+    const idx = nextScopeSeq(scopePrefix);
     const digest = (await sha256Hex(JSON.stringify(payload ?? null))).slice(0, 16);
-    return `s${idx}:${kind}:${digest}`;
+    const localKey = `s${idx}:${kind}:${digest}`;
+    return {
+      stepKey: scopePrefix ? `${scopePrefix}/${localKey}` : localKey,
+      stepScope: scopePrefix ? `${scopePrefix}/s${idx}` : `s${idx}`,
+    };
   };
 
   const runCached = async <T>(
+    scopePrefix: string,
     kind: string,
     keyPayload: unknown,
     compute: () => Promise<T>,
   ): Promise<T> => {
-    const stepKey = await computeStepKey(kind, keyPayload);
+    const { stepKey } = await computeStepKey(scopePrefix, kind, keyPayload);
     const cached = callbacks.getCachedStep(scope, stepKey);
     if (cached !== undefined) {
       cachedSteps++;
@@ -112,6 +129,7 @@ export async function executeAgentWorkflow(
         tuple[1] && typeof tuple[1] === "object" && !Array.isArray(tuple[1])
           ? (tuple[1] as Record<string, unknown>)
           : {};
+      const scopePrefix = normalizeScopePrefix(payload.scopePrefix);
 
       if (op === "wf:agent") {
         const prompt = String(payload.prompt ?? "");
@@ -119,7 +137,9 @@ export async function executeAgentWorkflow(
           payload.opts && typeof payload.opts === "object"
             ? (payload.opts as Record<string, unknown>)
             : {};
-        return runCached("agent", { prompt, opts }, () => callbacks.runAgentStep(prompt, opts));
+        return runCached(scopePrefix, "agent", { prompt, opts }, () =>
+          callbacks.runAgentStep(prompt, opts),
+        );
       }
 
       if (op === "wf:bash") {
@@ -128,17 +148,21 @@ export async function executeAgentWorkflow(
           payload.opts && typeof payload.opts === "object"
             ? (payload.opts as Record<string, unknown>)
             : {};
-        return runCached("bash", { command, opts }, () => callbacks.runBashStep(command, opts));
+        return runCached(scopePrefix, "bash", { command, opts }, () =>
+          callbacks.runBashStep(command, opts),
+        );
       }
 
       if (op === "wf:commit") {
         const message = String(payload.message ?? "workflow checkpoint");
-        return runCached("commit", { message }, () => callbacks.runCommitStep(message));
+        return runCached(scopePrefix, "commit", { message }, () =>
+          callbacks.runCommitStep(message),
+        );
       }
 
       if (op === "wf:sleep") {
         const ms = Math.max(0, Math.min(10_000, Number(payload.ms ?? 0)));
-        return runCached("sleep", { ms }, async () => {
+        return runCached(scopePrefix, "sleep", { ms }, async () => {
           if (ms > 0) {
             await new Promise((r) => setTimeout(r, Math.min(ms, 2_000)));
           }
@@ -152,24 +176,31 @@ export async function executeAgentWorkflow(
           payload.args && typeof payload.args === "object"
             ? (payload.args as Record<string, unknown>)
             : {};
-        return runCached(`tool:${name}`, { name, args }, () => callbacks.runToolStep(name, args));
+        return runCached(scopePrefix, `tool:${name}`, { name, args }, () =>
+          callbacks.runToolStep(name, args),
+        );
+      }
+
+      if (op === "wf:parallel_begin") {
+        const idx = nextScopeSeq(scopePrefix);
+        const parallelScope = scopePrefix ? `${scopePrefix}/p${idx}` : `p${idx}`;
+        return { parallelScope };
       }
 
       if (op === "wf:step_check") {
         const name = String(payload.name ?? "step");
-        const stepKey = await computeStepKey("custom", { name });
+        const { stepKey, stepScope } = await computeStepKey(scopePrefix, "custom", { name });
         const existing = callbacks.getCachedStep(scope, stepKey);
         if (existing !== undefined) {
           cachedSteps++;
-          if (isWorkflowStepEnvelope(existing)) {
-            if (Number.isFinite(existing.endSeq) && existing.endSeq > stepSeq) {
-              stepSeq = Math.trunc(existing.endSeq);
-            }
-            return { found: true, stepKey, value: existing.value };
-          }
-          return { found: true, stepKey, value: existing };
+          return {
+            found: true,
+            stepKey,
+            stepScope,
+            value: isWorkflowStepEnvelope(existing) ? existing.value : existing,
+          };
         }
-        return { found: false, stepKey };
+        return { found: false, stepKey, stepScope };
       }
 
       if (op === "wf:step_save") {
@@ -177,7 +208,6 @@ export async function executeAgentWorkflow(
         const envelope: WorkflowStepEnvelope = {
           [WF_STEP_ENVELOPE_KEY]: true,
           value: payload.value ?? null,
-          endSeq: stepSeq,
         };
         callbacks.putCachedStep(scope, stepKey, envelope);
         stepsExecuted++;
@@ -189,36 +219,108 @@ export async function executeAgentWorkflow(
   };
 
   const wrappedCode = `
-const wf = {
-  agent: (prompt, opts = {}) => __wfHostCall("wf:agent", { prompt: String(prompt), opts }),
-  bash: (command, opts = {}) => __wfHostCall("wf:bash", { command: String(command), opts }),
-  commit: (message = "workflow checkpoint") => __wfHostCall("wf:commit", { message: String(message) }),
-  sleep: (ms = 0) => __wfHostCall("wf:sleep", { ms: Number(ms) || 0 }),
-  tool: (name, args = {}) => __wfHostCall("wf:tool", { name: String(name), args }),
+let __syncScope = null;
+const __stepScopeStack = [];
+const __parallelScopeStack = [];
+const __activeParallelSteps = new Set();
+
+const __singleDeepestParallelStep = () => {
+  if (__activeParallelSteps.size === 0) return null;
+  let deepest = "";
+  for (const s of __activeParallelSteps) {
+    if (s.length > deepest.length) deepest = s;
+  }
+  for (const s of __activeParallelSteps) {
+    if (s !== deepest && !deepest.startsWith(s + "/")) return null;
+  }
+  return deepest;
+};
+
+const __resolveScope = (boundScope) => {
+  if (boundScope !== null) return boundScope;
+  if (__syncScope !== null) return __syncScope;
+  if (__parallelScopeStack.length === 0) {
+    return __stepScopeStack.length > 0 ? __stepScopeStack[__stepScopeStack.length - 1] : "";
+  }
+  const deepestStep = __singleDeepestParallelStep();
+  if (deepestStep !== null) return deepestStep;
+  return __parallelScopeStack[__parallelScopeStack.length - 1];
+};
+
+const __withSyncScope = (scope, fn) => {
+  const prev = __syncScope;
+  __syncScope = scope;
+  try {
+    return fn();
+  } finally {
+    __syncScope = prev;
+  }
+};
+
+const __makeWf = (boundScope) => ({
+  agent: (prompt, opts = {}) =>
+    __wfHostCall("wf:agent", { scopePrefix: __resolveScope(boundScope), prompt: String(prompt), opts }),
+  bash: (command, opts = {}) =>
+    __wfHostCall("wf:bash", { scopePrefix: __resolveScope(boundScope), command: String(command), opts }),
+  commit: (message = "workflow checkpoint") =>
+    __wfHostCall("wf:commit", { scopePrefix: __resolveScope(boundScope), message: String(message) }),
+  sleep: (ms = 0) =>
+    __wfHostCall("wf:sleep", { scopePrefix: __resolveScope(boundScope), ms: Number(ms) || 0 }),
+  tool: (name, args = {}) =>
+    __wfHostCall("wf:tool", { scopePrefix: __resolveScope(boundScope), name: String(name), args }),
   step: async (name, fn) => {
-    const hit = await __wfHostCall("wf:step_check", { name: String(name) });
+    const ownerScope = __resolveScope(boundScope);
+    const hit = await __wfHostCall("wf:step_check", { scopePrefix: ownerScope, name: String(name) });
     if (hit && hit.found) return hit.value;
-    const val = await fn();
-    await __wfHostCall("wf:step_save", { key: hit.stepKey, value: val });
-    return val;
+    const childScope = hit.stepScope;
+    const childWf = __makeWf(childScope);
+    const inParallel = __parallelScopeStack.length > 0;
+    if (inParallel) {
+      __activeParallelSteps.add(childScope);
+    } else {
+      __stepScopeStack.push(childScope);
+    }
+    try {
+      const val = await __withSyncScope(childScope, () => fn(childWf));
+      await __wfHostCall("wf:step_save", { key: hit.stepKey, value: val });
+      return val;
+    } finally {
+      if (inParallel) {
+        __activeParallelSteps.delete(childScope);
+      } else {
+        __stepScopeStack.pop();
+      }
+    }
   },
   parallel: async (tasks) => {
     if (!Array.isArray(tasks)) throw new Error("wf.parallel expects an array");
-    const promises = tasks.map((item, idx) => {
-      if (typeof item === "function") {
-        return Promise.resolve().then(() => item(idx));
-      }
-      if (typeof item === "string") {
-        return wf.agent(item);
-      }
-      if (item && typeof item === "object" && "prompt" in item) {
-        return wf.agent(item.prompt, item);
-      }
-      return Promise.resolve(item);
-    });
-    return Promise.all(promises);
+    const ownerScope = __resolveScope(boundScope);
+    const began = await __wfHostCall("wf:parallel_begin", { scopePrefix: ownerScope });
+    const parallelScope = began.parallelScope;
+    __parallelScopeStack.push(parallelScope);
+    try {
+      const promises = tasks.map((item, idx) => {
+        const branchScope = parallelScope + ".b" + idx;
+        const branchWf = __makeWf(branchScope);
+        if (typeof item === "function") {
+          return Promise.resolve().then(() => __withSyncScope(branchScope, () => item(idx, branchWf)));
+        }
+        if (typeof item === "string") {
+          return branchWf.agent(item);
+        }
+        if (item && typeof item === "object" && "prompt" in item) {
+          return branchWf.agent(item.prompt, item);
+        }
+        return Promise.resolve(item);
+      });
+      return await Promise.all(promises);
+    } finally {
+      __parallelScopeStack.pop();
+    }
   },
-};
+});
+
+const wf = __makeWf(null);
 return await (async () => {
 ${code}
 })();

@@ -649,18 +649,38 @@ export class VoiceCallDO extends DurableObject<Env> {
     return Math.round(amount * 1_000_000) / 1_000_000;
   }
 
+  private migrateLegacyCostBreakdown(row: Row): void {
+    if (row.speechCostUsd !== undefined || row.agentCostUsd !== undefined) return;
+    if (row.call.costUsd <= 0) return;
+    if (row.call.provider === "elevenlabs") {
+      // Pre-upgrade live ElevenLabs calls only billed speech at settlement, so any non-zero
+      // costUsd before settlement came from prior ask_agent turns.
+      if (row.elevenSettledDuration === undefined) {
+        row.agentCostUsd = row.call.costUsd;
+      } else {
+        row.speechCostUsd = row.call.costUsd;
+      }
+    } else {
+      // Pre-upgrade OpenAI Realtime calls accumulated speech turns directly into call.costUsd.
+      row.speechCostUsd = row.call.costUsd;
+    }
+  }
+
   private priorSpeechCostUsd(row: Row): number {
+    this.migrateLegacyCostBreakdown(row);
     if (row.speechCostUsd !== undefined) return row.speechCostUsd;
     return Math.max(0, row.call.costUsd - (row.agentCostUsd ?? 0));
   }
 
   private syncTotalCost(row: Row): void {
+    this.migrateLegacyCostBreakdown(row);
     const speech = row.speechCostUsd ?? 0;
     const agent = row.agentCostUsd ?? 0;
     row.call.costUsd = this.roundUsd(speech + agent);
   }
 
   private accruedSpeechCostUsd(row: Row, now = Date.now()): number {
+    this.migrateLegacyCostBreakdown(row);
     if (row.call.provider !== "elevenlabs" || row.speechCostUsd !== undefined) {
       return this.priorSpeechCostUsd(row);
     }
@@ -672,6 +692,7 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
   private effectiveCostUsd(row: Row, now = Date.now()): number {
+    this.migrateLegacyCostBreakdown(row);
     if (row.call.provider === "elevenlabs") {
       const accrued = this.accruedSpeechCostUsd(row, now) + (row.agentCostUsd ?? 0);
       return this.roundUsd(Math.max(row.call.costUsd, accrued));
@@ -680,6 +701,7 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
   private tightenElevenBudgetDeadline(row: Row, now = Date.now()): void {
+    this.migrateLegacyCostBreakdown(row);
     if (row.call.provider !== "elevenlabs" || row.call.spendLimitUsd == null) return;
     const rate = voicePrice(this.env, `${row.call.provider}/${row.call.model}`);
     if (!rate || !("perMinute" in rate) || rate.perMinute <= 0) return;
@@ -850,6 +872,7 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
   private async commitEleven(row: Row, settlement: { charge: VoiceCharge; by: Ending }): Promise<void> {
+    this.migrateLegacyCostBreakdown(row);
     const cost = await this.recordCharge(row, settlement.charge);
     row.call.audioSeconds = settlement.charge.audioSeconds;
     row.speechCostUsd = this.roundUsd(cost);
@@ -946,6 +969,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         kind: "grant",
       });
     }
+    this.migrateLegacyCostBreakdown(row);
     row.call.audioSeconds = Math.ceil(refund.totalDuration);
     row.speechCostUsd = refund.authoritativeCostUsd;
     this.syncTotalCost(row);
@@ -1121,6 +1145,10 @@ export class VoiceCallDO extends DurableObject<Env> {
             const current = await this.ctx.storage.get<Row>("call");
             if (!current) return;
             if (result.costUsd > 0) {
+              this.migrateLegacyCostBreakdown(current);
+              if (current.call.provider !== "elevenlabs" && current.speechCostUsd === undefined) {
+                current.speechCostUsd = this.priorSpeechCostUsd(current);
+              }
               current.agentCostUsd = this.roundUsd((current.agentCostUsd ?? 0) + result.costUsd);
               this.syncTotalCost(current);
               this.tightenElevenBudgetDeadline(current);

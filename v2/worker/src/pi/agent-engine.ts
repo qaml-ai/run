@@ -184,6 +184,8 @@ export interface PiAgentHost {
   notifyRunWaiters(runId: string): void;
   setActiveRunId(runId: string | null): void;
   getActiveRunId(): string | null;
+  /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
+  onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunSettled?(runId: string): void;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
@@ -198,6 +200,9 @@ interface PiRunProgress {
   partialTextLen: number;
   openToolCalls: string[];
   delegatedCostUsd?: number;
+  delegatedRunCosts?: Record<string, number>;
+  reservedDelegatedCosts?: Record<string, number>;
+  /** Legacy pre-R7 field kept optional for backward-compatible parsing. */
   accountedChildRuns?: string[];
 }
 
@@ -212,9 +217,12 @@ interface ActiveRunTracker {
   outputSchema: Record<string, unknown> | null;
   spendLimitUsd: number | null;
   usage: RunUsage;
-  /** Settled USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
+  /** Settled/reported USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
   delegatedCostUsd: number;
-  accountedChildRuns: Set<string>;
+  /** Per-child-run USD spend already accounted into delegatedCostUsd (tracks deltas across resumed child runs). */
+  delegatedRunCosts: Record<string, number>;
+  /** Per-child-run reserved USD budget for in-flight or unsettled delegated child runs. */
+  reservedDelegatedCosts: Record<string, number>;
   filesChanged: Set<string>;
   toolCalls: ToolCallSummary[];
   openToolCalls: Set<string>;
@@ -595,6 +603,22 @@ export class PiAgentEngine {
       : null;
     const isRunning = row.status === "running";
     const toolCalls = progress ? existingRec.toolCalls : [];
+    const delegatedRunCosts: Record<string, number> = {};
+    if (progress?.delegatedRunCosts) {
+      for (const [childRunId, cost] of Object.entries(progress.delegatedRunCosts)) {
+        if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+          delegatedRunCosts[childRunId] = cost;
+        }
+      }
+    }
+    const reservedDelegatedCosts: Record<string, number> = {};
+    if (progress?.reservedDelegatedCosts) {
+      for (const [resKey, amount] of Object.entries(progress.reservedDelegatedCosts)) {
+        if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
+          reservedDelegatedCosts[resKey] = amount;
+        }
+      }
+    }
     return {
       runId: row.id,
       startedAt: existingRec.startedAt,
@@ -603,7 +627,8 @@ export class PiAgentEngine {
       spendLimitUsd: row.spend_limit_usd ?? null,
       usage: { ...existingRec.usage },
       delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
-      accountedChildRuns: new Set(progress?.accountedChildRuns ?? []),
+      delegatedRunCosts,
+      reservedDelegatedCosts,
       filesChanged: new Set(existingRec.filesChanged),
       toolCalls,
       openToolCalls: new Set(progress?.openToolCalls),
@@ -830,8 +855,20 @@ export class PiAgentEngine {
     this.persistTrackerProgress(tracker);
   }
 
+  private reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
+    let total = 0;
+    for (const amount of Object.values(tracker.reservedDelegatedCosts)) {
+      if (Number.isFinite(amount) && amount > 0) {
+        total += amount;
+      }
+    }
+    return Number(total.toFixed(8));
+  }
+
   private serializeStreamProgress(tracker: ActiveRunTracker): string | null {
     if (tracker.lastEntryId === null) return null;
+    const hasDelegatedRunCosts = Object.keys(tracker.delegatedRunCosts).length > 0;
+    const hasReservedDelegatedCosts = Object.keys(tracker.reservedDelegatedCosts).length > 0;
     return JSON.stringify({
       lastEntryId: tracker.lastEntryId,
       lastMessageEntryId: tracker.lastMessageEntryId,
@@ -842,8 +879,9 @@ export class PiAgentEngine {
       partialTextLen: tracker.partialTextLen,
       openToolCalls: [...tracker.openToolCalls],
       ...(tracker.delegatedCostUsd > 0 ? { delegatedCostUsd: tracker.delegatedCostUsd } : {}),
-      ...(tracker.accountedChildRuns.size > 0
-        ? { accountedChildRuns: [...tracker.accountedChildRuns] }
+      ...(hasDelegatedRunCosts ? { delegatedRunCosts: { ...tracker.delegatedRunCosts } } : {}),
+      ...(hasReservedDelegatedCosts
+        ? { reservedDelegatedCosts: { ...tracker.reservedDelegatedCosts } }
         : {}),
     } satisfies PiRunProgress);
   }
@@ -1168,23 +1206,72 @@ export class PiAgentEngine {
           getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
           getRemainingBudgetUsd: () => {
             const tracker = this.getOrRehydrateActiveTracker();
-            const limit = tracker?.spendLimitUsd;
-            if (limit === null || limit === undefined || !Number.isFinite(limit) || limit < 0) {
+            if (!tracker) return undefined;
+            const limit = tracker.spendLimitUsd;
+            if (limit === null || !Number.isFinite(limit) || limit < 0) {
               return undefined;
             }
-            const spent = tracker.usage.costUsd + tracker.delegatedCostUsd;
-            return Math.max(0, Number((limit - spent).toFixed(8)));
+            const committed =
+              tracker.usage.costUsd +
+              tracker.delegatedCostUsd +
+              this.reservedDelegatedCostUsd(tracker);
+            return Math.max(0, Number((limit - committed).toFixed(8)));
           },
-          recordDelegatedSpendUsd: (costUsd, childRunId) => {
-            if (!Number.isFinite(costUsd) || costUsd <= 0) return;
+          reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
+            if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
             const tracker = this.getOrRehydrateActiveTracker();
             if (!tracker) return;
-            if (childRunId) {
-              if (tracker.accountedChildRuns.has(childRunId)) return;
-              tracker.accountedChildRuns.add(childRunId);
+            if (amountUsd === 0) {
+              if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
+              delete tracker.reservedDelegatedCosts[reservationKey];
+            } else {
+              tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
             }
-            tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + costUsd).toFixed(8));
             this.persistTrackerProgress(tracker);
+          },
+          releaseDelegatedBudgetUsd: (reservationKey) => {
+            if (!reservationKey) return;
+            const tracker = this.getOrRehydrateActiveTracker();
+            if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
+            delete tracker.reservedDelegatedCosts[reservationKey];
+            this.persistTrackerProgress(tracker);
+          },
+          recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
+            if (!Number.isFinite(costUsd) || costUsd < 0) return;
+            const tracker = this.getOrRehydrateActiveTracker();
+            if (!tracker) return;
+            const roundedCost = Number(costUsd.toFixed(8));
+            let changed = false;
+            if (childRunId) {
+              const prev = tracker.delegatedRunCosts[childRunId] ?? 0;
+              const delta = roundedCost > prev ? Number((roundedCost - prev).toFixed(8)) : 0;
+              if (delta > 0) {
+                tracker.delegatedRunCosts[childRunId] = roundedCost;
+                tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + delta).toFixed(8));
+                changed = true;
+              }
+              if (opts?.terminal) {
+                if (childRunId in tracker.reservedDelegatedCosts) {
+                  delete tracker.reservedDelegatedCosts[childRunId];
+                  changed = true;
+                }
+              } else if (delta > 0 && childRunId in tracker.reservedDelegatedCosts) {
+                const prevReserved = tracker.reservedDelegatedCosts[childRunId] ?? 0;
+                const nextReserved = Number(Math.max(0, prevReserved - delta).toFixed(8));
+                if (nextReserved > 0) {
+                  tracker.reservedDelegatedCosts[childRunId] = nextReserved;
+                } else {
+                  delete tracker.reservedDelegatedCosts[childRunId];
+                }
+                changed = true;
+              }
+            } else if (roundedCost > 0) {
+              tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + roundedCost).toFixed(8));
+              changed = true;
+            }
+            if (changed) {
+              this.persistTrackerProgress(tracker);
+            }
           },
           recordChildAgent: (entry) => {
             sql.exec(
@@ -2326,6 +2413,10 @@ export class PiAgentEngine {
       );
       if (updated.rowsWritten === 0) return;
       didFinish = true;
+      this.host.onRunTerminalInTx?.(
+        tracker.runId,
+        completed ? terminal.text : tracker.accumulatedText,
+      );
       // MONEY: the charge owed for this run is committed with its terminal state, on every terminal branch
       // (completed, failed, cancelled). Delivery to TenantDO happens after the transaction and is retried.
       const usage = tracker.usage;
@@ -2547,7 +2638,8 @@ export class PiAgentEngine {
         spendLimitUsd,
         usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
         delegatedCostUsd: 0,
-        accountedChildRuns: new Set(),
+        delegatedRunCosts: {},
+        reservedDelegatedCosts: {},
         filesChanged: new Set(),
         toolCalls: [],
         openToolCalls: new Set(),

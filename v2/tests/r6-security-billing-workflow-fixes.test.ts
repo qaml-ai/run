@@ -866,6 +866,140 @@ describe("B5: ElevenLabs ask_agent budget tracking & settlement preserves agentC
       "costUsd after refund must still include agentCostUsd",
     );
   });
+
+  it("R7: preserves legacy pre-upgrade ElevenLabs and OpenAI Realtime accumulated costUsd on reload", async () => {
+    const makeVoiceHarness = (provider: "elevenlabs" | "openai", initialCostUsd: number, askCostUsd: number) => {
+      const mem = makeMemoryStorage();
+      const waitUntils: Promise<unknown>[] = [];
+      const recordedSpendLimits: Array<number | undefined> = [];
+      const tenantStub = {
+        async settleUsage() {
+          return { settled: true };
+        },
+        async addCredits() {
+          return { balanceUsd: 100 };
+        },
+        async upsertVoiceCallIndex() {},
+        async updateVoiceCallIndex() {},
+        async releaseVoiceCall() {},
+        async listEnabledWebhookTargets() {
+          return [];
+        },
+      };
+      const agentStub = {
+        async startRun(input: { spendLimitUsd?: number }) {
+          recordedSpendLimits.push(input.spendLimitUsd);
+          return {
+            id: `run_legacy_${provider}`,
+            status: "completed",
+            text: "ok",
+            usage: { inputTokens: 10, outputTokens: 10, costUsd: askCostUsd, vmMs: 0 },
+          };
+        },
+        async appendPassiveNote() {},
+      };
+      const env = {
+        ADMIN_SECRET: "adm",
+        VAULT_SECRET,
+        AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD: "0.10",
+        AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD: "0.05",
+        TENANT_DO: mockDoNamespace(
+          new Map<string, Record<string, unknown>>([
+            ["tnt_voice", tenantStub],
+            [
+              "camelrun:voice-elevenlabs-index",
+              {
+                async upsertElevenLabsConversation() {},
+                async deleteElevenLabsConversation() {},
+              },
+            ],
+          ]),
+        ),
+        AGENT_DO: mockDoNamespace(new Map([["agt_voice_legacy", agentStub]])),
+      } as unknown as Env;
+      const ctx = {
+        storage: mem.storage,
+        waitUntil(p: Promise<unknown>) {
+          waitUntils.push(p);
+        },
+      } as unknown as DurableObjectState;
+      const voiceDo = new VoiceCallDO(ctx, env);
+      const startedAt = Date.now() - 30_000;
+      const row = {
+        call: {
+          id: `vc_legacy_${provider}`,
+          agent: "voice-agent",
+          provider,
+          model: provider === "elevenlabs" ? "gemini-2.5-flash-lite" : "gpt-realtime",
+          voice: "alloy",
+          subject: "user_1",
+          maxMinutes: 30,
+          spendLimitUsd: 0.5,
+          state: "live",
+          startedAt,
+          endedAt: null,
+          expiresAt: startedAt + 300_000,
+          reason: null,
+          turns: 1,
+          asks: 1,
+          audioSeconds: 0,
+          costUsd: initialCostUsd, // Legacy pre-upgrade row: costUsd > 0 with agentCostUsd & speechCostUsd both undefined
+          speakers: {},
+          metadata: {},
+        },
+        tenant: "tnt_voice",
+        v2AgentId: "agt_voice_legacy",
+        options: { model: provider === "elevenlabs" ? "gemini-2.5-flash-lite" : "gpt-realtime", spendLimitUsd: 0.5 },
+        providerCall: `conv_legacy_${provider}`,
+        providerAgent: "el_agt_1",
+        platform: true,
+        createdAt: startedAt,
+        seq: 0,
+        lines: [],
+        budgetExpiresAt: startedAt + 300_000,
+      };
+      return { mem, waitUntils, recordedSpendLimits, voiceDo, row };
+    };
+
+    // 1. Legacy live ElevenLabs call ($0.12 prior ask_agent cost) + new ask ($0.05) + settlement
+    const el = makeVoiceHarness("elevenlabs", 0.12, 0.05);
+    await el.mem.storage.put("call", el.row);
+    const elInternal = el.voiceDo as unknown as {
+      ask(r: typeof el.row, req: string): Promise<void>;
+      settleEleven(r: typeof el.row, seconds: number, by: { reason: string }, deadline?: boolean): Promise<void>;
+    };
+    await elInternal.ask(el.row, "second ask");
+    await Promise.all(el.waitUntils);
+    const elAfterAsk = el.mem.map.get("call") as typeof el.row & { agentCostUsd?: number; speechCostUsd?: number };
+    // Remaining budget passed to ask_agent must deduct BOTH legacy $0.12 agent cost AND accrued speech (~$0.075)
+    assert.ok(
+      (el.recordedSpendLimits[0] ?? 1) < 0.35,
+      `expected legacy agent cost + accrued speech subtracted from $0.50, got ${el.recordedSpendLimits[0]}`,
+    );
+    assert.equal(elAfterAsk.agentCostUsd, 0.17, "legacy $0.12 + new $0.05 agentCostUsd must be preserved");
+    assert.equal(elAfterAsk.call.costUsd, 0.17);
+    await elInternal.settleEleven(elAfterAsk, 60, { reason: "ended" }, true);
+    const elAfterSettle = el.mem.map.get("call") as typeof el.row & { agentCostUsd?: number; speechCostUsd?: number };
+    assert.equal(elAfterSettle.agentCostUsd, 0.17);
+    assert.equal(
+      elAfterSettle.call.costUsd,
+      Math.round(((elAfterSettle.speechCostUsd ?? 0) + 0.17) * 1_000_000) / 1_000_000,
+    );
+
+    // 2. Legacy live OpenAI Realtime call ($0.15 prior speech cost) + new ask ($0.06) preserves speechCostUsd
+    const oa = makeVoiceHarness("openai", 0.15, 0.06);
+    await oa.mem.storage.put("call", oa.row);
+    const oaInternal = oa.voiceDo as unknown as {
+      ask(r: typeof oa.row, req: string): Promise<void>;
+    };
+    await oaInternal.ask(oa.row, "check status");
+    await Promise.all(oa.waitUntils);
+    const oaAfterAsk = oa.mem.map.get("call") as typeof oa.row & { agentCostUsd?: number; speechCostUsd?: number };
+    assert.equal(oa.recordedSpendLimits[0], 0.35, "OpenAI ask budget must subtract legacy $0.15 speech cost");
+    assert.equal(oaAfterAsk.speechCostUsd, 0.15, "legacy OpenAI speechCostUsd must not be lost");
+    assert.equal(oaAfterAsk.agentCostUsd, 0.06);
+    assert.equal(oaAfterAsk.call.costUsd, 0.21, "total costUsd must equal legacy speech ($0.15) + agent ($0.06)");
+  });
 });
 
 describe("B6: CamelfsLineageDO restore rechecks expectedCommit after awaited VM shutdown", () => {
@@ -1053,6 +1187,70 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
     assert.equal(siblingCalls, 1, "sibling step after cached nested step must hit cache");
     assert.equal(run2.stepsExecuted, 0);
     assert.equal(run2.cachedSteps, 2);
+  });
+
+  it("R7: replays parallel wf.step() and sibling branches without repeating completed side effects", async () => {
+    const cache = new Map<string, unknown>();
+    let slowCalls = 0;
+    let fastCalls = 0;
+    let afterCalls = 0;
+
+    const code = `
+      const [slowRes, fastRes] = await wf.parallel([
+        () => wf.step("slow_branch", async () => {
+          await wf.sleep(40);
+          return await wf.tool("slow_side_effect", {});
+        }),
+        () => wf.tool("fast_side_effect", {}),
+      ]);
+      const after = await wf.tool("after_parallel", {});
+      return { slowRes, fastRes, after };
+    `;
+
+    const callbacks = {
+      getCachedStep: (scope: string, key: string) => cache.get(`${scope}:${key}`),
+      putCachedStep: (scope: string, key: string, val: unknown) => {
+        cache.set(`${scope}:${key}`, val);
+      },
+      runAgentStep: async () => ({ text: "unused" }),
+      runBashStep: async () => ({ out: "unused" }),
+      runCommitStep: async () => ({ commit: "c1" }),
+      runToolStep: async (name: string) => {
+        if (name === "slow_side_effect") return { slow: ++slowCalls };
+        if (name === "fast_side_effect") return { fast: ++fastCalls };
+        if (name === "after_parallel") return { after: ++afterCalls };
+        throw new Error(`unexpected tool ${name}`);
+      },
+    };
+
+    const run1 = await executeAgentWorkflow("wf_par_1", "wf:parallel-r7", code, callbacks, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(run1.status, "completed", run1.error?.message);
+    assert.deepEqual(run1.result, {
+      slowRes: { slow: 1 },
+      fastRes: { fast: 1 },
+      after: { after: 1 },
+    });
+    assert.equal(slowCalls, 1);
+    assert.equal(fastCalls, 1);
+    assert.equal(afterCalls, 1);
+
+    // Replay: slow_branch, fast_side_effect, AND after_parallel must ALL hit cache with zero side-effect repeats!
+    const run2 = await executeAgentWorkflow("wf_par_2", "wf:parallel-r7", code, callbacks, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(run2.status, "completed", run2.error?.message);
+    assert.deepEqual(run2.result, {
+      slowRes: { slow: 1 },
+      fastRes: { fast: 1 },
+      after: { after: 1 },
+    });
+    assert.equal(slowCalls, 1, "slow_side_effect must not re-run on replay");
+    assert.equal(fastCalls, 1, "fast_side_effect must not re-run on replay");
+    assert.equal(afterCalls, 1, "after_parallel must not re-run on replay");
+    assert.equal(run2.stepsExecuted, 0);
+    assert.equal(run2.cachedSteps, 3);
   });
 
   it("rejects wf.agent() immediately when invoked from inside an active run on the same agent", async () => {
@@ -1333,5 +1531,155 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     assert.equal(registeredAsyncReplies.length, 1);
     assert.equal(registeredAsyncReplies[0]?.runId, "run_async_r6");
     assert.equal(registeredAsyncReplies[0]?.template.outboundUrl, "https://hooks.example.com/async-reply");
+  });
+
+  it("R7: AgentDO reconciles orphaned pending_channel_replies for already-terminal runs into the outbox", async () => {
+    // Simulate a DO crash between finishTrackedRun (terminal run persisted) and onRunSettled:
+    // pending_channel_replies still holds rows for a completed primary run and a follower run.
+    const pendingRows = new Map<string, { run_id: string; message_json: string }>([
+      [
+        "run_done_primary",
+        {
+          run_id: "run_done_primary",
+          message_json: JSON.stringify({
+            kind: "channel_reply",
+            tenantId: "tnt_1",
+            channelId: "ch_1",
+            channelKind: "http",
+            outboundUrl: "https://hooks.example.com/primary-reply",
+          }),
+        },
+      ],
+      [
+        "run_done_follower",
+        {
+          run_id: "run_done_follower",
+          message_json: JSON.stringify({
+            kind: "channel_reply",
+            tenantId: "tnt_1",
+            channelId: "ch_1",
+            channelKind: "http",
+            outboundUrl: "https://hooks.example.com/follower-reply",
+          }),
+        },
+      ],
+      [
+        "run_still_running",
+        {
+          run_id: "run_still_running",
+          message_json: JSON.stringify({
+            kind: "channel_reply",
+            tenantId: "tnt_1",
+            channelId: "ch_1",
+            channelKind: "http",
+            outboundUrl: "https://hooks.example.com/running-reply",
+          }),
+        },
+      ],
+    ]);
+    const runs = new Map<string, { id: string; status: string; text: string; batched_into: string | null }>([
+      ["run_done_primary", { id: "run_done_primary", status: "completed", text: "Primary final answer", batched_into: null }],
+      // Follower still marked running because DO crashed before finalizeFollowers, but primary is completed!
+      ["run_done_follower", { id: "run_done_follower", status: "running", text: "", batched_into: "run_done_primary" }],
+      ["run_still_running", { id: "run_still_running", status: "running", text: "", batched_into: null }],
+    ]);
+    const deliveries: Array<{ id: string; message: Record<string, unknown>; nextAttemptAt: number }> = [];
+    let alarmScheduled = 0;
+
+    const ctx = {
+      storage: {
+        transactionSync(fn: () => void) {
+          fn();
+        },
+        sql: {
+          exec(query: string, ...params: unknown[]) {
+            const q = query.replace(/\s+/g, " ").trim();
+            if (q.startsWith("SELECT p.run_id, p.message_json, r.status")) {
+              const matched: Array<Record<string, unknown>> = [];
+              for (const p of pendingRows.values()) {
+                const r = runs.get(p.run_id) ?? null;
+                const pr = r?.batched_into ? (runs.get(r.batched_into) ?? null) : null;
+                const isTerminal = (s: string | null | undefined) =>
+                  s === "completed" || s === "failed" || s === "cancelled";
+                if (!r || isTerminal(r.status) || isTerminal(pr?.status)) {
+                  matched.push({
+                    run_id: p.run_id,
+                    message_json: p.message_json,
+                    status: r?.status ?? null,
+                    text: r?.text ?? null,
+                    primary_status: pr?.status ?? null,
+                    primary_text: pr?.text ?? null,
+                  });
+                }
+              }
+              return { toArray: () => matched, one: () => matched[0], rowsWritten: 0 };
+            }
+            if (q.startsWith("SELECT 1 FROM pending_channel_replies")) {
+              let found = false;
+              for (const p of pendingRows.values()) {
+                const r = runs.get(p.run_id) ?? null;
+                const pr = r?.batched_into ? (runs.get(r.batched_into) ?? null) : null;
+                const isTerminal = (s: string | null | undefined) =>
+                  s === "completed" || s === "failed" || s === "cancelled";
+                if (!r || isTerminal(r.status) || isTerminal(pr?.status)) {
+                  found = true;
+                  break;
+                }
+              }
+              return { toArray: () => (found ? [{ 1: 1 }] : []), one: () => undefined, rowsWritten: 0 };
+            }
+            if (q.startsWith("DELETE FROM pending_channel_replies WHERE run_id")) {
+              const existed = pendingRows.delete(String(params[0]));
+              return { toArray: () => [], one: () => undefined, rowsWritten: existed ? 1 : 0 };
+            }
+            if (q.startsWith("INSERT INTO app_webhook_deliveries")) {
+              deliveries.push({
+                id: String(params[0]),
+                message: JSON.parse(String(params[1])) as Record<string, unknown>,
+                nextAttemptAt: Number(params[2]),
+              });
+              return { toArray: () => [], one: () => undefined, rowsWritten: 1 };
+            }
+            return { toArray: () => [], one: () => ({}), rowsWritten: 0 };
+          },
+        },
+      },
+      waitUntil(p: Promise<unknown>) {
+        void p.catch(() => {});
+      },
+    } as unknown as DurableObjectState;
+
+    const agentDo = new AgentDO(ctx, {} as Env);
+    const internal = agentDo as unknown as {
+      sqlReady: boolean;
+      scheduleNextAlarm: () => Promise<void>;
+      hasReconcilablePendingChannelReplies: () => boolean;
+      reconcilePendingChannelReplies: (scheduleAlarm?: boolean, now?: number) => number;
+    };
+    internal.sqlReady = true;
+    internal.scheduleNextAlarm = async () => {
+      alarmScheduled++;
+    };
+
+    assert.equal(internal.hasReconcilablePendingChannelReplies(), true);
+    const enqueued = internal.reconcilePendingChannelReplies(true, 1_700_000_000_000);
+    assert.equal(enqueued, 2, "both primary and follower terminal replies must be reconciled");
+    assert.equal(alarmScheduled, 1, "alarm must be scheduled to deliver reconciled replies");
+    assert.equal(deliveries.length, 2);
+    assert.deepEqual(
+      deliveries.map((d) => ({ url: d.message.outboundUrl, text: d.message.replyText })),
+      [
+        { url: "https://hooks.example.com/primary-reply", text: "Primary final answer" },
+        { url: "https://hooks.example.com/follower-reply", text: "Primary final answer" },
+      ],
+    );
+    // Still-running run remains untouched in pending_channel_replies
+    assert.equal(pendingRows.size, 1);
+    assert.equal(pendingRows.has("run_still_running"), true);
+    assert.equal(internal.hasReconcilablePendingChannelReplies(), false);
+
+    // Idempotent second call enqueues nothing
+    assert.equal(internal.reconcilePendingChannelReplies(true, 1_700_000_000_000), 0);
+    assert.equal(deliveries.length, 2);
   });
 });

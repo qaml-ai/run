@@ -311,23 +311,47 @@ test("Fix 3 (unit): web_fetch blocks SSRF URLs, redirect-to-loopback, excess hop
     (err: unknown) => err instanceof TypeError && String(err.cause).includes("exceeded maximum"),
   );
 
-  // Oversized streaming body is rejected & stream is cancelled early
+  // Oversized streaming body (5 MiB) truncates cleanly to maxChars and cancels stream early without throwing
   let pulls = 0;
+  let cancelled = false;
+  const bigChunk = new TextEncoder().encode("a".repeat(1024));
   const bigStream = new ReadableStream<Uint8Array>({
     pull(controller) {
       pulls++;
-      controller.enqueue(new Uint8Array(1024));
+      if (pulls > 5120) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(bigChunk);
+    },
+    cancel() {
+      cancelled = true;
     },
   });
-  await assert.rejects(
-    () =>
-      executeWebFetch(
-        { url: "https://public.example.com/big", maxChars: 100 }, // maxBytes = 400
-        { fetcher: async () => new Response(bigStream, { status: 200 }) },
-      ),
-    ResponseTooLargeError,
+  const truncRes = await executeWebFetch(
+    { url: "https://public.example.com/big", maxChars: 100 }, // maxBytes = 400
+    {
+      fetcher: async () =>
+        new Response(bigStream, {
+          status: 200,
+          headers: { "content-type": "text/html", "content-length": String(5 * 1024 * 1024) },
+        }),
+    },
   );
+  assert.equal(truncRes.status, 200);
+  assert.equal(truncRes.body.length, 100);
+  assert.equal(truncRes.body, "a".repeat(100));
+  assert.equal(cancelled, true, "stream must be cancelled once maxBytes is reached");
   assert.ok(pulls <= 2, `Expected stream to cancel early, got ${pulls} pulls`);
+
+  // Normal webpage > 64 KiB (100 KiB) truncates cleanly to default 16,000 chars without throwing
+  const normalPage = "x".repeat(100 * 1024);
+  const pageRes = await executeWebFetch(
+    { url: "https://public.example.com/article" },
+    { fetcher: async () => new Response(normalPage, { status: 200, headers: { "content-type": "text/html" } }) },
+  );
+  assert.equal(pageRes.status, 200);
+  assert.equal(pageRes.body.length, 16_000);
 });
 
 test("Fix 3 (unit): custom HTTP webhook tools block SSRF in prod, block redirects, and bound response bodies", async () => {
@@ -702,6 +726,207 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
   );
   await delegateTool.execute({ prompt: "after cap" } as never, {} as never, BACKGROUND_CONTEXT);
   assert.equal(startRunCalls.at(-1)?.spendLimitUsd, 0);
+});
+
+test("R7 (unit): async spawn_agent budget reservation, resumed child delta accounting, and send_message steer/handle guards", async () => {
+  const startRunCalls: Array<Record<string, unknown>> = [];
+  const recordedChildren = new Map<
+    string,
+    { id: string; childAgentId: string; childAgentKey: string; status: string; result: unknown }
+  >();
+  const parentLimitUsd = 1.0;
+  const parentSelfSpentUsd = 0.2;
+  let delegatedCostUsd = 0;
+  const delegatedRunCosts: Record<string, number> = {};
+  const reservedDelegatedCosts: Record<string, number> = {};
+  let runCounter = 0;
+
+  const reservedTotal = (): number =>
+    Number(Object.values(reservedDelegatedCosts).reduce((a, b) => a + b, 0).toFixed(8));
+
+  const definitions = new Map<string, { slug: string; config: Record<string, unknown> }>([
+    ["half-def", { slug: "half-def", config: { model: "mock/default", spendLimitUsd: 0.5 } }],
+  ]);
+  const tenantStub = {
+    async getDefinition(slug: string) {
+      return definitions.get(slug) ?? null;
+    },
+    async resolveAgent() {
+      return null;
+    },
+    async upsertAgentIndex() {},
+    async updateAgentModel() {},
+  };
+
+  let failNextStartRun = false;
+  const runRecordsById = new Map<string, Record<string, unknown>>();
+  const agentStub = {
+    async initAgent(incoming: Record<string, unknown>) {
+      return { config: incoming, created: true };
+    },
+    async startRun(input: Record<string, unknown>) {
+      startRunCalls.push(input);
+      if (failNextStartRun) {
+        failNextStartRun = false;
+        throw new Error("simulated startRun failure");
+      }
+      runCounter++;
+      const id = `run_r7_${runCounter}`;
+      const rec = {
+        id,
+        status: input.wait ? "completed" : "running",
+        text: input.wait ? "sync done" : "",
+        output: null,
+        filesChanged: [],
+        usage: { inputTokens: 10, outputTokens: 5, costUsd: input.wait ? 0.05 : 0, vmMs: 0 },
+      };
+      runRecordsById.set(id, rec);
+      return rec;
+    },
+    async getRun(runId: string) {
+      return runRecordsById.get(runId) ?? null;
+    },
+  };
+
+  const env = {
+    VAULT_SECRET,
+    TENANT_DO: { idFromName: (n: string) => n, get: () => tenantStub },
+    AGENT_DO: { idFromName: (n: string) => n, get: () => agentStub },
+  } as unknown as Env;
+
+  const ext = createCamelRunDelegateExtension({
+    env,
+    getConfig: () => makeBaseAgentConfig({ builtins: ["delegate"], spendLimitUsd: 2.0 }),
+    getRunId: () => "run_parent_r7",
+    getRemainingBudgetUsd: () =>
+      Math.max(0, Number((parentLimitUsd - parentSelfSpentUsd - delegatedCostUsd - reservedTotal()).toFixed(8))),
+    reserveDelegatedBudgetUsd: (amountUsd, key) => {
+      if (amountUsd === 0) delete reservedDelegatedCosts[key];
+      else reservedDelegatedCosts[key] = Number(amountUsd.toFixed(8));
+    },
+    releaseDelegatedBudgetUsd: (key) => {
+      delete reservedDelegatedCosts[key];
+    },
+    recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
+      const rounded = Number(costUsd.toFixed(8));
+      if (childRunId) {
+        const prev = delegatedRunCosts[childRunId] ?? 0;
+        const delta = rounded > prev ? Number((rounded - prev).toFixed(8)) : 0;
+        if (delta > 0) {
+          delegatedRunCosts[childRunId] = rounded;
+          delegatedCostUsd = Number((delegatedCostUsd + delta).toFixed(8));
+        }
+        if (opts?.terminal) {
+          delete reservedDelegatedCosts[childRunId];
+        } else if (delta > 0 && childRunId in reservedDelegatedCosts) {
+          const nextRes = Number(Math.max(0, reservedDelegatedCosts[childRunId]! - delta).toFixed(8));
+          if (nextRes > 0) reservedDelegatedCosts[childRunId] = nextRes;
+          else delete reservedDelegatedCosts[childRunId];
+        }
+      } else if (rounded > 0) {
+        delegatedCostUsd = Number((delegatedCostUsd + rounded).toFixed(8));
+      }
+    },
+    recordChildAgent: (entry) => {
+      recordedChildren.set(entry.id, entry);
+      recordedChildren.set(entry.childAgentId, entry);
+    },
+    getChildAgent: (id) => recordedChildren.get(id) ?? null,
+  });
+
+  const spawnTool = ext.tools!.find((t) => t.name === "spawn_agent")!;
+  const sendTool = ext.tools!.find((t) => t.name === "send_message")!;
+  const waitTool = ext.tools!.find((t) => t.name === "wait_agent")!;
+
+  // 1. Concurrent spawn_agent calls reserve budget immediately so aggregate child limits stay <= remaining ($0.80)
+  const [spawn1Out, spawn2Out] = (await Promise.all([
+    spawnTool.execute({ prompt: "async 1", definition: "half-def" } as never, {} as never, BACKGROUND_CONTEXT),
+    spawnTool.execute({ prompt: "async 2", definition: "half-def" } as never, {} as never, BACKGROUND_CONTEXT),
+  ])) as unknown as [
+    { output: Array<{ type: string; text?: string }> },
+    { output: Array<{ type: string; text?: string }> },
+  ];
+  const s1 = JSON.parse(spawn1Out.output[0]!.text!) as { id: string; runId: string };
+  const s2 = JSON.parse(spawn2Out.output[0]!.text!) as { id: string; runId: string };
+
+  assert.equal(startRunCalls[0]?.spendLimitUsd, 0.5, "first async child should get $0.50");
+  assert.equal(startRunCalls[1]?.spendLimitUsd, 0.3, "second async child must only get remaining $0.30");
+  assert.equal(reservedTotal(), 0.8, "both async children must be reserved");
+
+  // 2. Child 1 pauses at input_required ($0.12 spent) -> accounted & reservation reduced to $0.38
+  runRecordsById.set(s1.runId, {
+    id: s1.runId,
+    status: "input_required",
+    usage: { costUsd: 0.12 },
+  });
+  await waitTool.execute({ childId: s1.id } as never, {} as never, BACKGROUND_CONTEXT);
+  assert.equal(delegatedCostUsd, 0.12);
+  assert.equal(reservedDelegatedCosts[s1.runId], 0.38);
+
+  // 3. Child 1 resumes and completes at $0.27 -> extra $0.15 delta is accounted (NOT discarded!) and reservation released
+  runRecordsById.set(s1.runId, {
+    id: s1.runId,
+    status: "completed",
+    text: "resumed done",
+    usage: { costUsd: 0.27 },
+  });
+  await waitTool.execute({ childId: s1.id } as never, {} as never, BACKGROUND_CONTEXT);
+  assert.equal(delegatedCostUsd, 0.27, "resumed child spend delta (+0.15) must be accounted");
+  assert.equal(reservedDelegatedCosts[s1.runId], undefined, "terminal wait_agent must release reservation");
+
+  // 4. Child 2 fails with $0 -> reservation released cleanly
+  runRecordsById.set(s2.runId, {
+    id: s2.runId,
+    status: "failed",
+    usage: { costUsd: 0 },
+  });
+  await waitTool.execute({ childId: s2.id } as never, {} as never, BACKGROUND_CONTEXT);
+  assert.equal(reservedTotal(), 0);
+
+  // 5. Failed spawn_agent releases its temporary reservation cleanly
+  failNextStartRun = true;
+  await assert.rejects(
+    () => spawnTool.execute({ prompt: "will fail", definition: "half-def" } as never, {} as never, BACKGROUND_CONTEXT),
+    /simulated startRun failure/,
+  );
+  assert.equal(reservedTotal(), 0, "failed spawn_agent must not leak reserved budget");
+
+  // 6. send_message rejects whileRunning='steer' whenever a spend limit applies (even when remaining > 0)
+  await assert.rejects(
+    () =>
+      sendTool.execute(
+        { childId: s1.id, prompt: "try steer", whileRunning: "steer" } as never,
+        {} as never,
+        BACKGROUND_CONTEXT,
+      ),
+    (err: unknown) => err instanceof ApiError && err.code === "invalid_spend_limit",
+  );
+
+  // 7. Async send_message updates children.result_json so wait_agent({ childId }) awaits the NEW run
+  const sendOut = (await sendTool.execute(
+    { childId: s1.id, prompt: "follow-up async", whileRunning: "queue", wait: false } as never,
+    {} as never,
+    BACKGROUND_CONTEXT,
+  )) as { output: Array<{ type: string; text?: string }> };
+  const followUp = JSON.parse(sendOut.output[0]!.text!) as { id: string };
+  assert.notEqual(followUp.id, s1.runId);
+  assert.equal(reservedDelegatedCosts[followUp.id], 0.53, "remaining budget ($1.00 - $0.20 - $0.27 = $0.53) reserved");
+  runRecordsById.set(followUp.id, {
+    id: followUp.id,
+    status: "completed",
+    text: "follow-up finished",
+    usage: { costUsd: 0.1 },
+  });
+  const waitedFollowUpOut = (await waitTool.execute(
+    { childId: s1.id } as never,
+    {} as never,
+    BACKGROUND_CONTEXT,
+  )) as { output: Array<{ type: string; text?: string }> };
+  const waitedFollowUp = JSON.parse(waitedFollowUpOut.output[0]!.text!) as { id: string; text: string };
+  assert.equal(waitedFollowUp.id, followUp.id, "wait_agent without runId must await the new send_message run");
+  assert.equal(waitedFollowUp.text, "follow-up finished");
+  assert.equal(delegatedCostUsd, 0.37);
+  assert.equal(reservedTotal(), 0);
 });
 
 // ============================================================================

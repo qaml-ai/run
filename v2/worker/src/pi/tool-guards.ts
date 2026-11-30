@@ -13,6 +13,46 @@ import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../ty
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
 
+/**
+ * Reads at most `maxBytes` from a response body without throwing `ResponseTooLargeError`,
+ * cancelling the upstream stream immediately once the byte cap is reached so memory stays
+ * strictly O(maxBytes) bounded while normal web pages truncate cleanly.
+ */
+async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body || maxBytes <= 0) {
+    await res.body?.cancel().catch(() => {});
+    return "";
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
+        total = maxBytes;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(joined);
+}
+
 export async function executeWebFetch(
   args: { url: string; maxChars?: number },
   opts?: { signal?: AbortSignal; fetcher?: Fetcher },
@@ -34,7 +74,7 @@ export async function executeWebFetch(
     },
     MAX_WEB_FETCH_REDIRECTS,
   );
-  const text = await readResponseTextBounded(response, maxBytes);
+  const text = await readResponseTextPrefix(response, maxBytes);
   return {
     url: finalUrl,
     status: response.status,
