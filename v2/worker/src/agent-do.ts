@@ -5,7 +5,9 @@ import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
-import { PiAgentEngine, type ForkEntryMeta, type ForkPage, type LifecycleJobContext } from "./pi/agent-engine.ts";
+import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
+import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
+import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiHarnessHost } from "./pi/harness-host.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
@@ -86,15 +88,15 @@ const EVENTS_RETAINED = 200;
 const EVENTS_TRIM_EVERY = 32;
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 const APP_WEBHOOK_MAX_ATTEMPTS = 12;
-/** A dream or idle-compaction job holds a model call; well past the 30 s default before it counts as hung. */
-const MAINTENANCE_JOB_HUNG_TIMEOUT_S = 10 * 60;
+/** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
+const LEGACY_JOBS_MIGRATED_KEY = "alarm_jobs_from_cf_agents";
 const RUN_LIFECYCLE_EVENTS = new Set([
   "run_queued", "run_started", "run_resumed", "input_required",
   "run_completed", "run_failed", "run_cancelled",
 ]);
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
-  "attachment_invalid", "attachment_size",
+  "attachment_invalid", "attachment_size", "model_price_unknown",
 ]);
 
 export class AgentDO extends DurableObject<Env> {
@@ -120,11 +122,13 @@ export class AgentDO extends DurableObject<Env> {
   private repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
   private piEngine: PiAgentEngine | null = null;
   private periodicRanInAlarm = false;
+  /** The object's one alarm, shared by pi's wake and camelRun's periodic and maintenance jobs. */
+  private readonly alarmJobs = new AlarmJobs(this.ctx.storage);
 
   private ensurePiEngine(): PiAgentEngine {
     if (!this.piEngine) {
       this.piEngine = new PiAgentEngine({
-        durableObject: this,
+        alarmJobs: this.alarmJobs,
         env: this.env,
         ctx: this.ctx,
         getConfig: () => this.requireConfig(),
@@ -318,6 +322,7 @@ export class AgentDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("ALTER TABLE pi_entry_meta ADD COLUMN repo_commit TEXT");
     }
     this.sqlReady = true;
+    this.startAlarmJobs();
 
     const dreamRow = this.ctx.storage.sql
       .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'last_dreamed_seq' LIMIT 1`)
@@ -1667,7 +1672,10 @@ export class AgentDO extends DurableObject<Env> {
 
     const now = Date.now();
     const candidates: number[] = [];
-    if (this.watchableRuns().length > 0) {
+    // While pi has work, its recovery alarm ticks on the same minute boundaries and the alarm handler checks
+    // for due periodic work on each tick, so the run watch needs no job of its own. When pi goes idle it
+    // calls back here, and the watch takes over for a run still open.
+    if (this.watchableRuns().length > 0 && !this.alarmJobs.get(PI_ACTIVE_JOB)) {
       candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
     }
 
@@ -1735,15 +1743,12 @@ export class AgentDO extends DurableObject<Env> {
       }
     }
 
-    const engine = this.ensurePiEngine();
-    await engine.ensureStarted();
     if (this.destroying || !this.sqlReady) return;
 
     // scheduleNextAlarm runs many times per turn (run start, VM lease save, progress, outbox,
-    // run end). A push with the same id rewrites the cf_agents_jobs row even when nothing changed,
-    // so only write when the due time actually moves: a job already due no later than what we need
-    // (within a second) fires in time and re-arms itself.
-    const existing = engine.lifecycle.jobs.get("camelrun:periodic");
+    // run end). Only write when the due time actually moves: a job already due no later than what
+    // we need (within a second) fires in time and re-arms itself.
+    const existing = this.alarmJobs.get("camelrun:periodic");
     if (candidates.length > 0) {
       const earliest = Math.max(now + 250, Math.min(...candidates));
       // Only a FUTURE row is a valid de-dup target. A row with a past time is the job that is running
@@ -1752,14 +1757,13 @@ export class AgentDO extends DurableObject<Env> {
       // the agent for nothing and break "never earlier than the owed row", so only a row within the
       // slack on either side is left alone.
       if (existing && existing.time > now && Math.abs(existing.time - earliest) <= PERIODIC_JOB_SLACK_MS) return;
-      await engine.lifecycle.jobs.push({
+      await this.alarmJobs.push({
         id: "camelrun:periodic",
         fn: "camelrun_periodic",
         time: earliest,
-        singleflight: true,
       });
     } else if (existing) {
-      await engine.lifecycle.jobs.cancel("camelrun:periodic");
+      await this.alarmJobs.cancel("camelrun:periodic");
     }
   }
 
@@ -1836,7 +1840,63 @@ export class AgentDO extends DurableObject<Env> {
     return false;
   }
 
+  /**
+   * Carry over the `agents` package's pending jobs once, then re-arm from camelRun's own table, so a
+   * job left by an isolate that died (or by the previous release) fires. Runs on the first SQL use of
+   * each isolate.
+   */
+  private startAlarmJobs(): void {
+    const sql = this.ctx.storage.sql;
+    const migrated = sql
+      .exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, LEGACY_JOBS_MIGRATED_KEY)
+      .toArray().length > 0;
+    if (!migrated) {
+      try {
+        this.migrateLegacyJobs();
+      } catch (error) {
+        // Not marked: the next isolate tries again. A stray legacy alarm still runs periodic work.
+        console.error("alarm jobs: carrying over cf_agents_jobs failed", error);
+      }
+    }
+    this.ctx.waitUntil(this.alarmJobs.start().catch((error: unknown) => {
+      console.error("alarm jobs: re-arm on start failed", error);
+    }));
+  }
+
+  /**
+   * The previous release scheduled through the `agents` package's `cf_agents_jobs`. Carry its pending
+   * rows over once, in one transaction with the marker. The table itself is left in place; see
+   * `takeLegacyAgentsJobs`.
+   */
+  private migrateLegacyJobs(): void {
+    const sql = this.ctx.storage.sql;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        const legacy = takeLegacyAgentsJobs(sql);
+        for (const job of legacy?.host ?? []) {
+          const existing = this.alarmJobs.get(job.id);
+          if (!existing || existing.time > job.time) this.alarmJobs.pushSync(job);
+        }
+        // A pending pi wake means pi may have work, perhaps a run cut off by the deploy. Wake it now:
+        // the job reopens pi, which recovers and resumes, and then follows pi's own wake.
+        if (legacy?.piWakeAt !== undefined && !this.alarmJobs.get(PI_ACTIVE_JOB)) {
+          this.alarmJobs.pushSync({
+            id: PI_ACTIVE_JOB,
+            fn: PI_WAKE_FN,
+            time: Math.min(legacy.piWakeAt, Date.now()),
+            intervalMs: PI_ACTIVE_INTERVAL_MS,
+          });
+        }
+        sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)`, LEGACY_JOBS_MIGRATED_KEY, String(Date.now()));
+      });
+    } catch (error) {
+      this.alarmJobs.forget(); // the rows it cached were rolled back
+      throw error;
+    }
+  }
+
   override async alarm(): Promise<void> {
+    this.alarmJobs.noteAlarmFired();
     if (this.destroying) return;
     this.ensureSql();
     const cfg = this.readConfigOrNull();
@@ -1845,37 +1905,40 @@ export class AgentDO extends DurableObject<Env> {
     const generation = this.storageGeneration;
     this.periodicRanInAlarm = false;
 
-    const hasJobsTable =
+    // A run still open in camelRun's tables needs its settlement watcher, which opening the engine
+    // re-attaches after an eviction (pi may have finished while no isolate watched it).
+    if (
       this.ctx.storage.sql
-        .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cf_agents_jobs' LIMIT 1`)
-        .toArray().length > 0;
-    const hadDueLifecycleJob =
-      hasJobsTable &&
-      this.ctx.storage.sql
-        .exec(`SELECT 1 FROM cf_agents_jobs WHERE time <= ?1 LIMIT 1`, Date.now())
-        .toArray().length > 0;
+        .exec(`SELECT 1 FROM runs WHERE status = 'running' AND batched_into IS NULL LIMIT 1`)
+        .toArray().length > 0
+    ) {
+      await this.ensurePiEngine().ensureStarted();
+      if (this.destroying || this.storageGeneration !== generation) return;
+    }
 
-    const engine = this.ensurePiEngine();
-    await engine.ensureStarted();
-    if (this.destroying || this.storageGeneration !== generation) return;
-    await engine.lifecycle.alarm();
+    const ran = await this.alarmJobs.runDue((job) => this.runAlarmJob(job, generation));
     if (this.destroying || this.storageGeneration !== generation) return;
 
-    // On a lifecycle-driven alarm (such as a 30s `pi-wake` heartbeat), only run periodic
-    // maintenance if periodic work is actually due. On a direct/legacy `alarm()` invocation
-    // with no due lifecycle jobs, run periodic maintenance as before.
+    // On an alarm for other jobs (such as pi's recovery tick), only run periodic maintenance if
+    // periodic work is actually due. On an alarm with no due job (a legacy or stray alarm), run it
+    // as before: it re-arms whatever is owed.
     if (
       !this.periodicRanInAlarm &&
-      (!hadDueLifecycleJob || (await this.hasDuePeriodicWork(Date.now(), cfg)))
+      (ran.length === 0 || (await this.hasDuePeriodicWork(Date.now(), cfg)))
     ) {
       await this.runPeriodicTasks();
     }
   }
 
-  async onJob(context: LifecycleJobContext): Promise<void> {
-    if (this.destroying) return;
+  private async runAlarmJob(job: AlarmJob, generation: number): Promise<AlarmJobOutcome> {
+    if (this.destroying || this.storageGeneration !== generation) return "keep";
     this.ensureSql();
-    switch (context.job.fn) {
+    if (PiHarnessHost.owns(job.fn)) {
+      const engine = this.ensurePiEngine();
+      await engine.ensureStarted();
+      return engine.harness.dispatch();
+    }
+    switch (job.fn) {
       case "camelrun_periodic":
         this.periodicRanInAlarm = true;
         await this.runPeriodicTasks();
@@ -1884,14 +1947,15 @@ export class AgentDO extends DurableObject<Env> {
         await this.runDreamJob();
         return;
       case "camelrun_idle_compact":
-        await this.runIdleCompactionJob(context.job.payload);
+        await this.runIdleCompactionJob(job.payload);
         return;
     }
+    console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);
   }
 
   /**
    * Dream consolidation and idle compaction each make a model call, so they run as their own
-   * lifecycle jobs: the periodic job only decides they are due and pushes them, and returns in
+   * alarm jobs: the periodic job only decides they are due and pushes them, and returns in
    * milliseconds instead of holding the job slot (and delaying input expiry, VM lease reaping and
    * schedules) for the length of a model call.
    */
@@ -1901,19 +1965,15 @@ export class AgentDO extends DurableObject<Env> {
     payload?: unknown,
     time: number = Date.now(),
   ): Promise<void> {
-    const engine = this.ensurePiEngine();
-    await engine.ensureStarted();
     // A job already deferred into the future (busy retry) must not be pulled back to "now" by the
     // next periodic tick, or a long run would turn the retry into a busy loop.
-    const existing = engine.lifecycle.jobs.get(id);
+    const existing = this.alarmJobs.get(id);
     if (existing && existing.time > Date.now() && existing.time >= time) return;
-    await engine.lifecycle.jobs.push({
+    await this.alarmJobs.push({
       id,
       fn,
       time,
       ...(payload !== undefined ? { payload } : {}),
-      singleflight: true,
-      hungTimeoutSeconds: MAINTENANCE_JOB_HUNG_TIMEOUT_S,
     });
   }
 
@@ -2753,7 +2813,7 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private ensureWatchingActiveRun(): void {
-    if (this.piEngine?.lifecycle.isStarted()) {
+    if (this.piEngine?.harness.isOpen()) {
       this.piEngine.ensureWatchingActiveRun();
       return;
     }
@@ -3311,6 +3371,7 @@ export class AgentDO extends DurableObject<Env> {
       await reconcileAndFlush();
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
+      this.alarmJobs.forget();
       this.storageGeneration++;
       this.cachedConfig = null;
       this.preRunHints.clear();

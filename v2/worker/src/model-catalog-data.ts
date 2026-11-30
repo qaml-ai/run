@@ -87,6 +87,32 @@ const PI_AI_PROVIDER_CATALOGS: ReadonlyArray<readonly [provider: string, models:
 
 // Custom/legacy non-pi-ai entries + compact OpenRouter table (avoids 307 KiB openrouter.json bundle bloat).
 const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
+  // Retired from pi-ai 1.7.0 (it dropped these from its openai and azure catalogs, and two Gemini previews)
+  // but still named by existing agents, which keep running. Prices, context windows and output limits are
+  // pi-ai 1.6.0 verbatim. Without these rows a retired model silently priced at the $0.50/$2 per Mtok default
+  // (o1-pro is really $150/$600). Rows are deduped after pi-ai, so a future pi-ai that re-adds one wins.
+  ["openai","gpt-4",0,8192,8192,0,30,60,0,0],
+  ["openai","gpt-4-turbo",0,128000,4096,1,10,30,0,0],
+  ["openai","gpt-4.1-nano",0,1047576,32768,1,0.1,0.4,0.025,0],
+  ["openai","gpt-4o-2024-05-13",0,128000,4096,1,5,15,0,0],
+  ["openai","gpt-5-chat-latest",0,128000,16384,1,1.25,10,0.125,0],
+  ["openai","gpt-5.3-codex-spark",1,128000,32000,1,1.75,14,0.175,0],
+  ["openai","o1",1,200000,100000,1,15,60,7.5,0],
+  ["openai","o1-pro",1,200000,100000,1,150,600,0,0],
+  ["openai","o3-mini",1,200000,100000,0,1.1,4.4,0.55,0],
+  ["openai","o4-mini",1,200000,100000,1,1.1,4.4,0.275,0],
+  ["azure","gpt-4",0,8192,8192,0,30,60,0,0],
+  ["azure","gpt-4-turbo",0,128000,4096,1,10,30,0,0],
+  ["azure","gpt-4.1-nano",0,1047576,32768,1,0.1,0.4,0.025,0],
+  ["azure","gpt-4o-2024-05-13",0,128000,4096,1,5,15,0,0],
+  ["azure","gpt-5-chat-latest",0,128000,16384,1,1.25,10,0.125,0],
+  ["azure","gpt-5.3-codex-spark",1,128000,32000,1,1.75,14,0.175,0],
+  ["azure","o1",1,200000,100000,1,15,60,7.5,0],
+  ["azure","o1-pro",1,200000,100000,1,150,600,0,0],
+  ["azure","o3-mini",1,200000,100000,0,1.1,4.4,0.55,0],
+  ["azure","o4-mini",1,200000,100000,1,1.1,4.4,0.275,0],
+  ["gemini","gemini-2.5-computer-use-preview-10-2025",1,128000,64000,1,1.25,10,0,0],
+  ["gemini","gemini-3.1-flash-lite-preview",1,1048576,65536,1,0.25,1.5,0.025,0],
   ["azure","deepseek-v4.1-flash",1,1048576,131072,1,0.3,1.2,0.006],
   ["anthropic","claude-3-5-haiku-latest",0,200000,8192,1,0.8,4,0.08,1.0],
   ["anthropic","claude-sonnet-4-0",1,200000,64000,1,3,15,0.3,3.75],

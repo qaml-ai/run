@@ -55,6 +55,10 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
 - `GET /v2/repos/:repoId/files?at=&path=` / `POST /v2/repos/:repoId/write` / `GET /v2/repos/:repoId/ls` / `POST /v2/repos/:repoId/grep` / `POST /v2/repos/:repoId/restore` / `GET /v2/repos/:repoId/history`
 
 ### Durable Keyed Agents (`/v2/agents`)
+Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models`. Platform-credit runs bill the cost
+OpenRouter reports for the call, else tokens at OpenRouter's published price (cached 6h, stale copy served if the
+refresh fails). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
+
 - `PUT /v2/agents/:key` (`upsert`):
   ```json
   {

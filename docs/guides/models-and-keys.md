@@ -36,6 +36,14 @@ should pick a model that says `true`.
 Any model OpenRouter serves can be named as `openrouter/<its id>`, including one
 released today and not in `GET /v1/models`. The runtime looks that one model up when an
 agent takes it, and the agent keeps its context window, longest reply, images and price.
+On platform credits such a call is billed what OpenRouter itself reports charging for it;
+if a response carries no cost, the tokens are billed at OpenRouter's published price for
+the model (`GET https://openrouter.ai/api/v1/models`, refreshed at most every six hours,
+with the last good copy used if OpenRouter cannot be reached). With no known price at all
+(a model OpenRouter does not list, a router model with variable pricing, or OpenRouter
+unreachable before any copy was cached) a run on platform credits is refused with a 400
+`model_price_unknown`, never billed at a guess. With your own OpenRouter key (BYOK) the
+call is not billed to credits and needs no price.
 If OpenRouter has no such model, or lists no tool support for it, making the agent fails
 with a 400 that says so. If OpenRouter cannot be reached, the agent starts with defaults (a
 128,000-token window, 8,192-token replies) and OpenRouter's errors reach you at the call.

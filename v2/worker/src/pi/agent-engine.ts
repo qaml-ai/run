@@ -33,9 +33,6 @@ import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-searc
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
-import { PiHarness, ROOT_SESSION } from "agents/harness/pi";
-import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
-import type { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
@@ -91,6 +88,8 @@ import {
   type BillingUsageEvent,
   type HumanInputRequiredEvent,
 } from "./extensions.ts";
+import { PiHarnessHost } from "./harness-host.ts";
+import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import { ensurePiHistoryIndexes, readPiHistoryPage } from "./history.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import {
@@ -105,7 +104,9 @@ import {
   type MappedHistoryResult,
 } from "./migrate.ts";
 import {
+  assertPlatformModelPriced,
   buildPiModels,
+  hasKnownModelPrice,
   calculatePiCostUsd,
   completePiModel,
   createProviderRequestExtension,
@@ -167,7 +168,8 @@ export interface PiPendingInputMetadata {
 }
 
 export interface PiAgentHost {
-  readonly durableObject: DurableObject<Env>;
+  /** The object's alarm jobs; pi's wake jobs live there beside camelRun's own. */
+  readonly alarmJobs: AlarmJobs;
   readonly env: Env;
   readonly ctx: DurableObjectState;
   getConfig(): AgentConfig;
@@ -358,18 +360,16 @@ function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetada
 /**
  * Pi durable agent engine owned lazily by `AgentDO`.
  *
- * Composes `Lifecycle` (`agents/lifecycle`) + `PiHarness` (`agents/harness/pi`) over
- * `openPiSessionStore(ctx.storage, { prefix: "pi_" })`.
+ * Opens pi-durable directly (`PiHarnessHost`, over `openDurableObjectSqliteStorage(ctx.storage,
+ * { prefix: "pi_" })`) and wakes it through the object's alarm jobs.
  */
 export class PiAgentEngine {
-  readonly lifecycle: Lifecycle<Env>;
-  readonly harness: PiHarness;
+  readonly harness: PiHarnessHost;
 
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
   private activeTracker: ActiveRunTracker | null = null;
-  private startPromise: Promise<void> | null = null;
   private rootReady = false;
   private historyIndexesReady = false;
   private installedCustomFingerprint = "";
@@ -430,10 +430,12 @@ export class PiAgentEngine {
 
   constructor(host: PiAgentHost) {
     this.host = host;
-    this.lifecycle = new Lifecycle<Env>(host.durableObject);
-
-    this.harness = new PiHarness({
-      harness: async ({ storage, onWake }) => {
+    this.harness = new PiHarnessHost({
+      ctx: host.ctx,
+      jobs: host.alarmJobs,
+      isDestroying: () => host.isDestroying(),
+      onIdle: () => host.scheduleNextAlarm(),
+      open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
         if (!this.currentModels) {
           this.currentModels = await buildPiModels({
@@ -501,21 +503,12 @@ export class PiAgentEngine {
           BG,
         );
       },
-      defaults: {},
     });
-
-    this.lifecycle.use(this.harness);
   }
 
   async ensureStarted(): Promise<void> {
-    if (!this.lifecycle.isStarted()) {
-      this.startPromise ??= this.lifecycle.start().catch((err) => {
-        this.startPromise = null;
-        throw err;
-      });
-      await this.startPromise;
-    }
-    // If the DO was evicted mid-run and woken by `pi-wake`, rehydrate the active run tracker
+    if (!this.harness.isOpen()) await this.harness.pi();
+    // If the DO was evicted mid-run and woken by its pi wake alarm, rehydrate the active run tracker
     // so post-eviction billing, spend limits, outputSchema, and terminal settlement continue.
     const tracker = this.activeTracker ?? this.getOrRehydrateActiveTracker();
     if (tracker?.recovered && !tracker.settled && !tracker.pausedForInput) {
@@ -559,7 +552,7 @@ export class PiAgentEngine {
 
   async steerActiveRun(prompt: string, steerRunId: string, actor?: string): Promise<void> {
     await this.ensureStarted();
-    await this.harness.session(ROOT_SESSION).steer(prompt, {
+    await this.harness.steer(prompt, {
       operationId: steerRunId,
       entry: {
         kind: CamelRunUserEntry.kind,
@@ -588,7 +581,7 @@ export class PiAgentEngine {
     this.activeTracker = tracker;
     if (isRunning) {
       this.host.setActiveRunId(row.id);
-      if (this.lifecycle.isStarted()) {
+      if (this.harness.isOpen()) {
         this.trackSubmissionSettlement(tracker, this.host.hasEventSubscribers());
       }
     }
@@ -704,7 +697,6 @@ export class PiAgentEngine {
     this.installedCustomFingerprint = "";
     this.tmpEntries.clear();
     await this.harness.dispose().catch(() => {});
-    await this.lifecycle.dispose().catch(() => {});
   }
 
   private async getResolvedSkills(): Promise<SkillRecord[]> {
@@ -1416,6 +1408,7 @@ export class PiAgentEngine {
       undefined,
       cfg.keyScope ?? null,
     );
+    assertPlatformModelPriced(cfg.model, resolved.isByok);
     if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
       if ((profile?.balanceUsd ?? 0) <= 0) {
@@ -1906,7 +1899,7 @@ export class PiAgentEngine {
       tracker.aborted ||
       tracker.watchHandle ||
       tracker.watchStarting ||
-      !this.lifecycle.isStarted()
+      !this.harness.isOpen()
     ) {
       return;
     }
@@ -2149,7 +2142,7 @@ export class PiAgentEngine {
       await tracker.watchProcessing?.catch(() => {});
       await this.refreshRunSubmission(tracker);
       if (tracker.lastEntryId === null || tracker.settling || tracker.settled || tracker.aborted) return;
-      const watch = await this.harness.session(ROOT_SESSION).watch({
+      const watch = await this.harness.watch({
         from: (tracker.lastEntryId + 1) as EntryId,
         min: 1,
         max: RUN_ENTRY_PAGE_SIZE,
@@ -2249,7 +2242,7 @@ export class PiAgentEngine {
         if (attachWatch && !tracker.watchHandle) {
           await this.startWatchForTracker(tracker).catch(() => {});
         }
-        const result = await this.harness.wait(tracker.runId, { session: ROOT_SESSION });
+        const result = await this.harness.wait(tracker.runId);
 
         // Give the last watch publication a chance to flush, then finish from Pi's committed transcript.
         tracker.settling = true;
@@ -2633,6 +2626,13 @@ export class PiAgentEngine {
       effectiveScope,
     );
 
+    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model)) {
+      return failImmediately(
+        "model_price_unknown",
+        `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
+      );
+    }
+
     if (!cfg.model.startsWith("mock") && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
@@ -2765,7 +2765,6 @@ export class PiAgentEngine {
           : {}),
       };
       await this.harness.submit(userInput, {
-        session: ROOT_SESSION,
         operationId: runId,
         whenBusy: "followUp",
         entry: { kind: CamelRunUserEntry.kind, data: entryData },
@@ -2845,7 +2844,7 @@ export class PiAgentEngine {
   }): Promise<void> {
     await this.stopActiveTrackerForAbort(inp.run_id);
     await this.ensureStarted();
-    await this.harness.abort({ session: ROOT_SESSION, operationId: inp.run_id }).catch(() => {});
+    await this.harness.abort(inp.run_id).catch(() => {});
     await this.finalizeAbortedInputs(
       inp.run_id,
       [inp],
@@ -2885,7 +2884,7 @@ export class PiAgentEngine {
     }
 
     await this.ensureStarted();
-    await this.harness.abort({ session: ROOT_SESSION }).catch(() => {});
+    await this.harness.abort().catch(() => {});
     const now = Date.now();
     const closedIds: string[] = [];
     for (const paused of matching) {
@@ -3078,9 +3077,9 @@ export class PiAgentEngine {
 
     await this.ensureStarted();
     if (body?.keepQueued && this.activeTracker) {
-      await this.harness.abort({ session: ROOT_SESSION, operationId: this.activeTracker.runId }).catch(() => {});
+      await this.harness.abort(this.activeTracker.runId).catch(() => {});
     } else {
-      await this.harness.abort({ session: ROOT_SESSION }).catch(() => {});
+      await this.harness.abort().catch(() => {});
     }
 
     const now = Date.now();
@@ -3292,7 +3291,7 @@ export class PiAgentEngine {
       return { summary: "", upToSeq: 0, compactedCount: 0 };
     }
 
-    const activeEntries = await this.harness.session(ROOT_SESSION).messages();
+    const activeEntries = await this.harness.messages();
     const contentEntries = activeEntries.filter(
       (e) => isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e),
     );
@@ -3433,7 +3432,7 @@ export class PiAgentEngine {
     const tailPage = conv ? await conv.entries({ order: "descending" }, 1, undefined, BG) : null;
     const upToSeq = Number(tailPage?.items[0]?.id ?? 0);
 
-    await this.harness.session(ROOT_SESSION).reset(summary || undefined);
+    await this.harness.reset(summary || undefined);
     this.host.recordAndBroadcastEvent(null, "context_reset", { upToSeq });
     return { ok: true, upToSeq, summary };
   }
@@ -3766,7 +3765,7 @@ export class PiAgentEngine {
     await this.ensureStarted();
     await this.refreshModels(cfg);
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
-    await this.harness.session(ROOT_SESSION).setModel({
+    await this.harness.setModel({
       provider: modelRef.provider,
       id: modelRef.modelId,
     });
@@ -3930,7 +3929,7 @@ export class PiAgentEngine {
     };
     try {
       const out = await entry.tool.execute(args as never, fakeApi as never, BG);
-      if (out && typeof out === "object" && "sleep" in out) {
+      if (out && typeof out === "object" && "kind" in out && (out.kind === "sleep" || out.kind === "wait")) {
         throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
       }
       const result = out as ToolExecutionResult;
@@ -4074,5 +4073,3 @@ export class PiAgentEngine {
     };
   }
 }
-
-export type { LifecycleJobContext };

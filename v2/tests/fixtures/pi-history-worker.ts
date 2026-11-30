@@ -40,7 +40,11 @@ export class AgentDO extends RuntimeAgentDO {
           const value = Reflect.get(storageTarget, storageProperty, storageTarget);
           return typeof value === "function" ? value.bind(storageTarget) : value;
         },
-      }) : Reflect.get(target, property, target),
+      }) : (() => {
+        // Bind methods (waitUntil, blockConcurrencyWhile, ...) to the real state, not the proxy.
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      })(),
     });
   }
 

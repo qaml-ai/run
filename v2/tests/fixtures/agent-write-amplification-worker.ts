@@ -86,7 +86,7 @@ export class AgentDO extends RuntimeAgentDO {
 
   periodicJobs(): Array<{ id: string; time: number }> {
     return this.ctx.storage.sql
-      .exec<{ id: string; time: number }>("SELECT id, time FROM cf_agents_jobs WHERE id = 'camelrun:periodic'")
+      .exec<{ id: string; time: number }>("SELECT id, time FROM camelrun_alarm_jobs WHERE id = 'camelrun:periodic'")
       .toArray();
   }
 
