@@ -19,7 +19,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 	"golang.org/x/sys/unix"
+)
+
+const (
+	// MaxCowFuseFileSize caps regular file sizes created via truncate/write in cowfuse mode,
+	// preventing sparse file bombs (e.g. `truncate -s 50G`) from causing later OOMs.
+	MaxCowFuseFileSize uint64 = 256 * 1024 * 1024
+	// MaxDeltaFileBytes caps individual file reads during CollectDeltaChunk in both cowfuse and overlay modes.
+	MaxDeltaFileBytes int64 = safepath.DefaultMaxFileBytes
 )
 
 // Linux POSIX S_IFMT constants.
@@ -404,10 +413,12 @@ type MountSession struct {
 	ovStateDir   string
 	ovOnTmpfs    bool
 	ovMu         *sync.Mutex
+	ovLowerPaths map[string]struct{} // files/symlinks present in the read-only lower manifest
 	ovBaseline   map[string]commitSig
 	ovSeq        map[string]uint64 // per-path mutation sequence (ApplyOps) for two-phase acks
 	ovSeqCounter uint64
 	ovPending    pendingSet
+	ovInspect    *overlayInspect // optional test hook for whiteouts/opaque dirs without CAP_MKNOD
 }
 
 // Mount mounts CowFuseServer at mountDir using unprivileged fusermount3 (no CAP_SYS_ADMIN!).
@@ -691,6 +702,33 @@ func (s *CowFuseServer) CollectDelta() (*WorkspaceDelta, error) {
 	return res.Delta, nil
 }
 
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, safepath.ErrFileTooLarge
+	}
+	var rd io.Reader = f
+	if maxBytes > 0 {
+		rd = io.LimitReader(f, maxBytes+1)
+	}
+	data, err := io.ReadAll(rd)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, safepath.ErrFileTooLarge
+	}
+	return data, nil
+}
+
 // CollectDeltaChunk returns one bounded, path-ordered chunk of the puts and deletes since the
 // committed baseline WITHOUT advancing it or clearing the dirty sets. Dirty marks that resolve
 // to nothing to commit (path gone, a directory, or content equal to the baseline) are dropped
@@ -777,8 +815,11 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 		var data []byte
 		var err error
 		if n.upperPath != "" {
-			data, err = os.ReadFile(n.upperPath)
+			data, err = readFileBounded(n.upperPath, MaxDeltaFileBytes)
 			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
 				return nil, fmt.Errorf("read dirty upper file %s: %w", p, err)
 			}
 		}
@@ -1632,6 +1673,10 @@ func (s *CowFuseServer) handleSetattr(ctx context.Context, unique, nodeid uint64
 	newMtimeNsec := le.Uint32(body[60:64])
 	newMode := le.Uint32(body[68:72])
 
+	if valid&fattrSize != 0 && newSize > MaxCowFuseFileSize {
+		return makeErrorReply(unique, -int32(syscall.EFBIG))
+	}
+
 	if valid&(fattrSize|fattrMode) != 0 {
 		s.mu.RLock()
 		n := s.nodes[nodeid]
@@ -1810,6 +1855,9 @@ func (s *CowFuseServer) handleWrite(ctx context.Context, unique, nodeid uint64, 
 	payload := body[40:]
 	if uint32(len(payload)) > size {
 		payload = payload[:size]
+	}
+	if offset > MaxCowFuseFileSize || uint64(len(payload)) > MaxCowFuseFileSize-offset {
+		return makeErrorReply(unique, -int32(syscall.EFBIG))
 	}
 
 	up, err := s.ensureUpperFile(ctx, nodeid, false)

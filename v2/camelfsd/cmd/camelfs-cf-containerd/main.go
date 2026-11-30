@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,7 +17,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +25,7 @@ import (
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/repo"
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 )
 
 const blobBaseURL = "http://camelfs.internal/objects"
@@ -56,14 +57,19 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 	return io.ReadAll(resp.Body)
 }
 
+var errShellClosed = errors.New("shell closed")
+
 type persistentShell struct {
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	stdout  *bufio.Reader
-	stderr  *bufio.Reader
-	baseDir string
-	initEnv map[string]string
+	mu         sync.Mutex
+	closed     bool
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdoutPipe *os.File
+	stderrPipe *os.File
+	stdout     *bufio.Reader
+	stderr     *bufio.Reader
+	baseDir    string
+	initEnv    map[string]string
 }
 
 func newPersistentShell(baseDir string, initEnv map[string]string) *persistentShell {
@@ -71,43 +77,86 @@ func newPersistentShell(baseDir string, initEnv map[string]string) *persistentSh
 }
 
 func (p *persistentShell) ensureStartedLocked() error {
+	if p.closed {
+		return errShellClosed
+	}
 	if p.cmd != nil && p.cmd.Process != nil {
 		return nil
 	}
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return err
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return err
+	}
+
 	cmd := exec.Command("bash", "--noprofile", "--norc")
 	cmd.Dir = p.baseDir
 	configureTenantCommand(cmd, p.baseDir, p.initEnv)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	startErr := cmd.Start()
+	// Parent always closes the child ends after Start.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if startErr != nil {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return startErr
 	}
 	p.cmd = cmd
-	p.stdin = stdin
-	p.stdout = bufio.NewReader(stdoutPipe)
-	p.stderr = bufio.NewReader(stderrPipe)
+	p.stdin = stdinW
+	p.stdoutPipe = stdoutR
+	p.stderrPipe = stderrR
+	p.stdout = bufio.NewReaderSize(stdoutR, execLineBufBytes)
+	p.stderr = bufio.NewReaderSize(stderrR, execLineBufBytes)
 	return nil
 }
 
 func (p *persistentShell) killLocked() {
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+		p.stdin = nil
+	}
 	if p.cmd != nil && p.cmd.Process != nil {
 		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-		_, _ = p.cmd.Process.Wait()
+	}
+	if p.stdoutPipe != nil {
+		_ = p.stdoutPipe.Close()
+		p.stdoutPipe = nil
+	}
+	if p.stderrPipe != nil {
+		_ = p.stderrPipe.Close()
+		p.stderrPipe = nil
+	}
+	if p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Wait()
 	}
 	p.cmd = nil
-	p.stdin = nil
 	p.stdout = nil
 	p.stderr = nil
+}
+
+func (p *persistentShell) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.killLocked()
+	p.mu.Unlock()
 }
 
 func randHex(n int) string {
@@ -157,73 +206,49 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	if !strings.HasSuffix(command, "\n") {
 		script.WriteString("\n")
 	}
-	fmt.Fprintf(&script, "__cf_rc=$?\nprintf '\\n%s:%%s:%%s\\n' \"$__cf_rc\" \"$PWD\"\nprintf '%s\\n' >&2\n", sentinel, sentinel)
+	fmt.Fprintf(&script, "__cf_rc=$?\nprintf '\\n%s:%%s:%%s\\n' \"$__cf_rc\" \"$PWD\"\nprintf '\\n%s\\n' >&2\n", sentinel, sentinel)
 
 	if _, err := io.WriteString(p.stdin, script.String()); err != nil {
 		p.killLocked()
 		return nil, fmt.Errorf("write shell stdin: %w", err)
 	}
 
-	type readOut struct {
-		text      string
-		truncated bool
-		bytes     int64
-		exitCode  int
-		cwd       string
-		err       error
-	}
-	outCh := make(chan readOut, 1)
-	errCh := make(chan readOut, 1)
+	// Capture local reader references so killLocked() nil-ing p.stdout/p.stderr can never panic
+	// a reader goroutine or let a stale goroutine steal output from a future shell process.
+	stdout, stderr, baseDir := p.stdout, p.stderr, p.baseDir
+	outCh := make(chan streamReadResult, 1)
+	errCh := make(chan streamReadResult, 1)
 
 	go func() {
-		buf := newBoundedOutput(execHeadBytes, execTailBytes)
-		prefix := sentinel + ":"
-		for {
-			line, err := p.stdout.ReadString('\n')
-			if err != nil {
-				outCh <- readOut{text: buf.String(), truncated: buf.Truncated(), bytes: buf.Total(), err: err}
-				return
-			}
-			if strings.HasPrefix(line, prefix) {
-				parts := strings.SplitN(strings.TrimSpace(strings.TrimPrefix(line, prefix)), ":", 2)
-				rc := 0
-				cwdOut := p.baseDir
-				if len(parts) >= 1 {
-					rc, _ = strconv.Atoi(parts[0])
-				}
-				if len(parts) == 2 {
-					cwdOut = parts[1]
-				}
-				// Strip the synthetic newline printed before the sentinel.
-				txt := strings.TrimSuffix(buf.String(), "\n")
-				outCh <- readOut{text: txt, truncated: buf.Truncated(), bytes: buf.Total(), exitCode: rc, cwd: cwdOut}
-				return
-			}
-			buf.WriteString(line)
-		}
+		outCh <- readStdoutUntilSentinel(stdout, sentinel, baseDir, execHeadBytes, execTailBytes)
 	}()
 
 	go func() {
-		buf := newBoundedOutput(execHeadBytes, execTailBytes)
-		for {
-			line, err := p.stderr.ReadString('\n')
-			if err != nil {
-				errCh <- readOut{text: buf.String(), truncated: buf.Truncated(), bytes: buf.Total(), err: err}
-				return
-			}
-			if strings.TrimSpace(line) == sentinel {
-				errCh <- readOut{text: buf.String(), truncated: buf.Truncated(), bytes: buf.Total()}
-				return
-			}
-			buf.WriteString(line)
-		}
+		errCh <- readStderrUntilSentinel(stderr, sentinel, execHeadBytes, execTailBytes)
 	}()
 
 	timer := time.NewTimer(time.Duration(timeoutS) * time.Second)
 	defer timer.Stop()
 
-	var so, se readOut
+	var so, se streamReadResult
 	gotOut, gotErr := false, false
+	drainAfterKill := func() {
+		// Pipes are closed by killLocked(), so both reader goroutines exit promptly.
+		// Drain them with a short safety bound to avoid goroutine leaks and preserve partial output.
+		drainTimer := time.NewTimer(time.Second)
+		defer drainTimer.Stop()
+		for !(gotOut && gotErr) {
+			select {
+			case so = <-outCh:
+				gotOut = true
+			case se = <-errCh:
+				gotErr = true
+			case <-drainTimer.C:
+				return
+			}
+		}
+	}
+
 	for !(gotOut && gotErr) {
 		select {
 		case so = <-outCh:
@@ -232,18 +257,23 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 			gotErr = true
 		case <-timer.C:
 			p.killLocked()
+			drainAfterKill()
 			return &execResp{
 				ExitCode: 124, Stdout: so.text, Stderr: se.text, Cwd: "/workspace", TimedOut: true,
 				StdoutTruncated: so.truncated, StderrTruncated: se.truncated, StdoutBytes: so.bytes, StderrBytes: se.bytes,
 			}, nil
 		case <-ctx.Done():
 			p.killLocked()
+			drainAfterKill()
 			return nil, ctx.Err()
 		}
 	}
 	if so.err != nil {
 		p.killLocked()
 		return nil, so.err
+	}
+	if se.err != nil {
+		p.killLocked()
 	}
 
 	reportedCwd := "/workspace"
@@ -282,6 +312,7 @@ type daemonServer struct {
 	rootDir  string
 	mu       sync.RWMutex
 	sessions map[string]*vmSession
+	mounting map[string]struct{}
 	httpCli  *http.Client
 }
 
@@ -289,6 +320,7 @@ func newDaemonServer(rootDir string) *daemonServer {
 	return &daemonServer{
 		rootDir:  rootDir,
 		sessions: make(map[string]*vmSession),
+		mounting: make(map[string]struct{}),
 		httpCli: &http.Client{
 			Timeout:       30 * time.Second,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
@@ -300,6 +332,19 @@ func newDaemonServer(rootDir string) *daemonServer {
 			},
 		},
 	}
+}
+
+func isValidVMID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -357,10 +402,41 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "vmId is required")
 		return
 	}
+	if !isValidVMID(req.VMID) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid vmId")
+		return
+	}
+
+	d.mu.Lock()
+	if _, exists := d.sessions[req.VMID]; exists {
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "vm_already_mounted", "vm session already mounted")
+		return
+	}
+	if _, busy := d.mounting[req.VMID]; busy {
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "vm_already_mounted", "vm session mount already in progress")
+		return
+	}
+	if d.mounting == nil {
+		d.mounting = make(map[string]struct{})
+	}
+	d.mounting[req.VMID] = struct{}{}
+	d.mu.Unlock()
+
+	mounted := false
+	defer func() {
+		if !mounted {
+			d.mu.Lock()
+			delete(d.mounting, req.VMID)
+			d.mu.Unlock()
+		}
+	}()
 
 	baseDir := filepath.Join(d.rootDir, req.VMID)
 	stateDir, mountDir, err := prepareSessionDirs(baseDir)
 	if err != nil {
+		_ = os.RemoveAll(baseDir)
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
@@ -381,7 +457,9 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		shell:    newPersistentShell(mountDir, req.Env),
 	}
 	d.mu.Lock()
+	delete(d.mounting, req.VMID)
 	d.sessions[req.VMID] = sess
+	mounted = true
 	d.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -412,6 +490,10 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := sess.shell.Exec(r.Context(), req.Command, req.Cwd, req.Env, req.TimeoutS)
 	if err != nil {
+		if errors.Is(err, errShellClosed) {
+			writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "exec_failed", err.Error())
 		return
 	}
@@ -461,6 +543,10 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		delta, err = sess.fuse.CollectDelta()
 	}
 	if err != nil {
+		if errors.Is(err, safepath.ErrFileTooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "delta_failed", err.Error())
 		return
 	}
@@ -685,11 +771,15 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	sess.shell.mu.Lock()
-	sess.shell.killLocked()
-	sess.shell.mu.Unlock()
-	_ = sess.fuse.Close()
-	_ = os.RemoveAll(sess.baseDir)
+	if sess.shell != nil {
+		sess.shell.Close()
+	}
+	if sess.fuse != nil {
+		_ = sess.fuse.Close()
+	}
+	if sess.baseDir != "" {
+		_ = os.RemoveAll(sess.baseDir)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -737,10 +827,12 @@ func main() {
 		}
 		srv.mu.Unlock()
 		for _, s := range all {
-			s.shell.mu.Lock()
-			s.shell.killLocked()
-			s.shell.mu.Unlock()
-			_ = s.fuse.Close()
+			if s.shell != nil {
+				s.shell.Close()
+			}
+			if s.fuse != nil {
+				_ = s.fuse.Close()
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

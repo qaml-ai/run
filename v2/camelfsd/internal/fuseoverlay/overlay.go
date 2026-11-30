@@ -3,6 +3,7 @@ package fuseoverlay
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -141,8 +142,14 @@ func defaultInspect() UpperInspect {
 			if info.Mode()&os.ModeCharDevice == 0 {
 				return false
 			}
-			st, ok := info.Sys().(*syscall.Stat_t)
-			return ok && st.Rdev == 0
+			switch st := info.Sys().(type) {
+			case *unix.Stat_t:
+				return st.Rdev == 0
+			case *syscall.Stat_t:
+				return st.Rdev == 0
+			default:
+				return false
+			}
 		},
 		IsOpaque: func(fullPath string) bool {
 			buf := make([]byte, 8)
@@ -155,6 +162,15 @@ func defaultInspect() UpperInspect {
 			return false
 		},
 	}
+}
+
+func isTransientUpperErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, fs.ErrInvalid)
 }
 
 func resolveInspect(inspect *UpperInspect) UpperInspect {
@@ -170,10 +186,12 @@ func resolveInspect(inspect *UpperInspect) UpperInspect {
 	return insp
 }
 
-// CollectUpperDelta walks ONLY overlayfs's upperDir (O(changed paths)).
+// CollectUpperDelta walks ONLY overlayfs's upperDir (O(changed paths)) through a
+// descriptor-pinned safepath.Root so tenant symlink swaps cannot escape upperDir.
 func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspect) (*UpperDelta, error) {
 	start := time.Now()
 	insp := resolveInspect(inspect)
+	customOpaque := inspect != nil && inspect.IsOpaque != nil
 
 	delta := &UpperDelta{}
 	delSet := make(map[string]struct{})
@@ -188,31 +206,40 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 		}
 	}
 
-	err := filepath.WalkDir(upperDir, func(fp string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	root, err := safepath.OpenRoot(upperDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	err = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if isTransientUpperErr(walkErr) {
+				return nil
+			}
+			return walkErr
 		}
-		if fp == upperDir {
+		if rel == "." {
 			return nil
 		}
-		rel, err := filepath.Rel(upperDir, fp)
-		if err != nil {
-			return err
-		}
-		rel = strings.Trim(path.Clean(filepath.ToSlash(rel)), "/")
+		rel = strings.Trim(path.Clean(rel), "/")
 		if rel == "" || rel == "." {
 			return nil
 		}
 		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
-		info, err := os.Lstat(fp)
+		info, err := d.Info()
 		if err != nil {
+			if isTransientUpperErr(err) {
+				return nil
+			}
 			return err
 		}
+		fp := filepath.Join(upperDir, filepath.FromSlash(rel))
 
 		if insp.IsWhiteout(fp, info) {
 			addDelete(rel)
@@ -226,7 +253,11 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 		}
 
 		if info.IsDir() {
-			if insp.IsOpaque(fp) {
+			isOpq := root.IsOpaqueDir(rel)
+			if customOpaque {
+				isOpq = isOpq || insp.IsOpaque(fp)
+			}
+			if isOpq {
 				prefix := rel + "/"
 				for _, bp := range basePaths {
 					if strings.HasPrefix(bp, prefix) {
@@ -238,8 +269,11 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(fp)
+			target, err := root.Readlink(rel)
 			if err != nil {
+				if isTransientUpperErr(err) {
+					return nil
+				}
 				return err
 			}
 			delta.Puts = append(delta.Puts, DeltaPut{
@@ -251,8 +285,11 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 		}
 
 		if info.Mode().IsRegular() {
-			data, _, err := safepath.ReadFile(upperDir, rel)
+			data, _, err := root.ReadFile(rel)
 			if err != nil {
+				if isTransientUpperErr(err) {
+					return nil
+				}
 				return err
 			}
 			delta.Puts = append(delta.Puts, DeltaPut{

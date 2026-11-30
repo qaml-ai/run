@@ -3,6 +3,7 @@ package cfcontainer
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,6 +18,35 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// overlayInspect allows unit tests to simulate overlayfs whiteouts and opaque dirs without CAP_MKNOD.
+type overlayInspect struct {
+	isWhiteout func(rel string, info fs.FileInfo) bool
+	isOpaque   func(rel string) bool
+}
+
+func isOverlayWhiteout(info fs.FileInfo) bool {
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	switch st := info.Sys().(type) {
+	case *unix.Stat_t:
+		return st.Rdev == 0
+	case *syscall.Stat_t:
+		return st.Rdev == 0
+	default:
+		return false
+	}
+}
+
+func isTransientUpperErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, fs.ErrInvalid)
+}
 
 // MountBest mounts the optimal lazy FUSE workspace for the current environment:
 //   - On root + CAP_SYS_ADMIN microVMs (e.g. Cloudflare Containers Linux 6.18 or EC2 Firecracker):
@@ -118,6 +148,7 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 	roSess.UpperDir = upperDir
 	roSess.MountDir = mountDir
 	roSess.ovMu = &sync.Mutex{}
+	roSess.ovLowerPaths = make(map[string]struct{})
 	roSess.ovBaseline = make(map[string]commitSig)
 	roSess.ovSeq = make(map[string]uint64)
 	for _, e := range manifest {
@@ -125,6 +156,7 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 		if clean == "" || clean == "." || e.Type == "dir" {
 			continue
 		}
+		roSess.ovLowerPaths[clean] = struct{}{}
 		roSess.ovBaseline[clean] = commitSig{
 			mode:       normalizeEntryMode(e),
 			linkTarget: e.LinkTarget,
@@ -157,77 +189,153 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	s.ovMu.Lock()
 	defer s.ovMu.Unlock()
 
-	type candidate struct {
-		rel  string
-		full string
-		mode os.FileMode
-		sys  any
-	}
-	var cands []candidate
-	err := filepath.WalkDir(s.UpperDir, func(full string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || full == s.UpperDir {
-			return nil
-		}
-		rel, err := filepath.Rel(s.UpperDir, full)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := os.Lstat(full)
-		if err != nil {
-			return nil
-		}
-		cands = append(cands, candidate{rel: rel, full: full, mode: info.Mode(), sys: info.Sys()})
-		return nil
-	})
-	if err != nil {
+	upperFiles := make(map[string]fs.FileInfo)
+	upperDirs := make(map[string]struct{})
+	whiteouts := make(map[string]struct{})
+	opaqueDirs := make(map[string]struct{})
+
+	root, err := safepath.OpenRoot(s.UpperDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].rel < cands[j].rel })
+	if root != nil {
+		defer root.Close()
+		err = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if isTransientUpperErr(walkErr) {
+					return nil
+				}
+				return walkErr
+			}
+			if rel == "." {
+				return nil
+			}
+			if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				if isTransientUpperErr(err) {
+					return nil
+				}
+				return err
+			}
+
+			isWh := isOverlayWhiteout(info)
+			if s.ovInspect != nil && s.ovInspect.isWhiteout != nil {
+				isWh = isWh || s.ovInspect.isWhiteout(rel, info)
+			}
+			if isWh {
+				whiteouts[rel] = struct{}{}
+				return nil
+			}
+
+			if info.IsDir() {
+				upperDirs[rel] = struct{}{}
+				isOpq := root.IsOpaqueDir(rel)
+				if s.ovInspect != nil && s.ovInspect.isOpaque != nil {
+					isOpq = isOpq || s.ovInspect.isOpaque(rel)
+				}
+				if isOpq {
+					opaqueDirs[rel] = struct{}{}
+				}
+				return nil
+			}
+
+			if info.Mode()&os.ModeSymlink != 0 || info.Mode().IsRegular() {
+				upperFiles[rel] = info
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Determine all baseline paths that have been deleted via:
+	//  1. Direct or ancestor whiteout char(0,0) (e.g. `rm lowerfile` or `rm -rf lowerdir`),
+	//  2. Ancestor opaque directory (e.g. `rm -rf d && mkdir d`) when not recreated in upper,
+	//  3. File/dir type replacement (directory replacing baseline file, or file replacing dir),
+	//  4. Upper-only file deleted without a whiteout (created after mount, committed, then unlinked).
+	deletePaths := make(map[string]struct{})
+	for k := range s.ovBaseline {
+		_, existsInUpper := upperFiles[k]
+		if _, isWh := whiteouts[k]; isWh {
+			deletePaths[k] = struct{}{}
+			continue
+		}
+		if _, isDir := upperDirs[k]; isDir {
+			deletePaths[k] = struct{}{}
+			continue
+		}
+		if !existsInUpper {
+			if _, inLower := s.ovLowerPaths[k]; !inLower {
+				deletePaths[k] = struct{}{}
+				continue
+			}
+		}
+		for anc := path.Dir(k); anc != "." && anc != "/"; anc = path.Dir(anc) {
+			if _, isWh := whiteouts[anc]; isWh {
+				deletePaths[k] = struct{}{}
+				break
+			}
+			if _, isOpq := opaqueDirs[anc]; isOpq && !existsInUpper {
+				deletePaths[k] = struct{}{}
+				break
+			}
+			if _, isFile := upperFiles[anc]; isFile {
+				deletePaths[k] = struct{}{}
+				break
+			}
+		}
+	}
+
+	type deltaItem struct {
+		rel  string
+		del  bool
+		info fs.FileInfo
+	}
+	items := make([]deltaItem, 0, len(deletePaths)+len(upperFiles))
+	for rel := range deletePaths {
+		items = append(items, deltaItem{rel: rel, del: true})
+	}
+	for rel, info := range upperFiles {
+		items = append(items, deltaItem{rel: rel, info: info})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
 
 	res := &CollectResult{Delta: &WorkspaceDelta{}, DeltaID: newDeltaID()}
 	pend := &pendingDelta{id: res.DeltaID}
 	budget := chunkBudget{opts: opts}
-	seenDel := make(map[string]struct{})
 
-	for _, c := range cands {
-		if budget.skip(c.rel) {
+	for _, it := range items {
+		if budget.skip(it.rel) {
 			continue
 		}
 		if budget.full() {
 			res.HasMore = true
 			break
 		}
-		rel := c.rel
+		rel := it.rel
 
-		// OverlayFS whiteout: character device with major=0, minor=0.
-		if c.mode&os.ModeCharDevice != 0 {
-			if st, ok := c.sys.(*syscall.Stat_t); ok && st.Rdev == 0 {
-				if _, existed := s.ovBaseline[rel]; existed {
-					if _, dup := seenDel[rel]; !dup {
-						seenDel[rel] = struct{}{}
-						res.Delta.Deletes = append(res.Delta.Deletes, rel)
-						pend.updates = append(pend.updates, baselineUpdate{path: rel, del: true, seq: s.ovSeq[rel]})
-						budget.add(0)
-						res.NextAfterPath = rel
-					}
-				}
-			}
+		if it.del {
+			res.Delta.Deletes = append(res.Delta.Deletes, rel)
+			pend.updates = append(pend.updates, baselineUpdate{path: rel, del: true, seq: s.ovSeq[rel]})
+			budget.add(0)
+			res.NextAfterPath = rel
 			continue
 		}
 
-		if c.mode&os.ModeSymlink != 0 {
-			target, err := os.Readlink(c.full)
+		mode := it.info.Mode()
+		if mode&os.ModeSymlink != 0 {
+			target, err := root.Readlink(rel)
 			if err != nil {
+				if isTransientUpperErr(err) {
+					continue
+				}
 				return nil, err
 			}
 			sig := commitSig{mode: S_IFLNK | 0o777, linkTarget: target, isSymlink: true}
@@ -244,12 +352,15 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			continue
 		}
 
-		if c.mode.IsRegular() {
-			data, _, err := safepath.ReadFile(s.UpperDir, c.rel)
+		if mode.IsRegular() {
+			data, _, err := root.ReadFileLimit(rel, MaxDeltaFileBytes)
 			if err != nil {
-				return nil, err
+				if isTransientUpperErr(err) {
+					continue
+				}
+				return nil, fmt.Errorf("read upper file %s: %w", rel, err)
 			}
-			perm := uint32(c.mode.Perm())
+			perm := uint32(mode.Perm())
 			if perm == 0 {
 				perm = 0o644
 			}
