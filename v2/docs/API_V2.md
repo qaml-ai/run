@@ -84,11 +84,18 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     "whileRunning": "queue | steer",
     "wait": true,
     "outputSchema": { ... },
+    "outputSchemaRetries": 0,
     "maxSteps": 25,
     "spendLimitUsd": 0.25
   }
   ```
   The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
+
+  **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
+  ```json
+  "outputGrade": { "status": "valid | invalid | unchecked", "attempts": 2, "retries": 1, "maxRetries": 0, "errors": [] }
+  ```
+  `attempts` is the number of answers graded (`retries + 1`); `errors` lists the final answer's problems (at most 10) when `invalid`; `unchecked` means the schema itself could not be compiled, so nothing was enforced. `outputGrade` is present on the `RunRecord` only for runs with an `outputSchema`. Each answer sent back for a retry also emits an `output_graded` event (`{ runId, attempt, status, errors, retrying, retries, maxRetries }`), and `run_completed` carries the final `outputGrade`. `POST /v2/runs` (stateless) is unaffected. This is the first grader of the planned "outcomes" feature; rubric-based grading will report through the same `outputGrade` field.
 
   A tenant credential can set `actor` to an application user it has authenticated. Signed tool calls include that actor in `act` and keep the configured agent subject in `sub`. Runs with a limit or an actor execute individually in batch mode. A steer from a different actor queues as its own run.
 

@@ -66,6 +66,14 @@ import {
 } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
+import {
+  buildOutputGrade,
+  createCamelRunOutputGraderExtension,
+  normalizeOutputSchemaRetries,
+  countCorrections,
+  parseStructuredAnswer,
+  type OutputGrade,
+} from "./output-grader.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
@@ -218,6 +226,8 @@ interface ActiveRunTracker {
   startedAt: number;
   actor?: string;
   outputSchema: Record<string, unknown> | null;
+  /** Corrective retries for an invalid answer (null: default). See `output-grader.ts`. */
+  outputSchemaRetries: number | null;
   spendLimitUsd: number | null;
   usage: RunUsage;
   /** Settled/reported USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
@@ -266,6 +276,7 @@ type ActiveRunRow = {
   status: string;
   actor: string | null;
   output_schema_json: string | null;
+  output_schema_retries: number | null;
   spend_limit_usd: number | null;
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
@@ -290,21 +301,8 @@ function commonPrefixLength(left: string, right: string): number {
 }
 
 function tryParseStructuredOutput(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced?.[1]) {
-      try {
-        return JSON.parse(fenced[1].trim());
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
+  const parsed = parseStructuredAnswer(text);
+  return parsed.ok ? parsed.value : null;
 }
 
 function formatCustomToolOutput(result: unknown): ToolExecutionResult {
@@ -577,7 +575,7 @@ export class PiAgentEngine {
     if (!this.host.readConfigOrNull()) return null;
 
     const row = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, spend_limit_usd, baseline_entry_id, pi_progress_json
+      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -627,6 +625,7 @@ export class PiAgentEngine {
       startedAt: existingRec.startedAt,
       actor: row.actor ?? undefined,
       outputSchema: row.output_schema_json ? JSON.parse(row.output_schema_json) : null,
+      outputSchemaRetries: row.output_schema_retries ?? null,
       spendLimitUsd: row.spend_limit_usd ?? null,
       usage: { ...existingRec.usage },
       delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
@@ -1101,6 +1100,25 @@ export class PiAgentEngine {
       this.registry.install(
         createProviderRequestExtension({
           getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+        }),
+      );
+    }
+
+    if (!snap.extension("camelrun-output-grader")) {
+      this.registry.install(
+        createCamelRunOutputGraderExtension({
+          getGradingConfig: () => {
+            const tracker = this.getOrRehydrateActiveTracker();
+            if (!tracker?.outputSchema) return null;
+            return {
+              schema: tracker.outputSchema,
+              maxRetries: normalizeOutputSchemaRetries(tracker.outputSchemaRetries),
+            };
+          },
+          onGraded: (ev) => {
+            const runId = this.getOrRehydrateActiveTracker()?.runId;
+            if (runId) this.host.recordAndBroadcastEvent(runId, "output_graded", { runId, ...ev });
+          },
         }),
       );
     }
@@ -2270,7 +2288,8 @@ export class PiAgentEngine {
         if (result.status === "done" && !postRunSpendError) {
           const text = result.text || tracker.accumulatedText;
           const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
-          this.finishTrackedRun(tracker, { status: "completed", text, output });
+          const outputGrade = tracker.outputSchema ? await this.gradeFinalAnswer(tracker, tracker.outputSchema, text) : undefined;
+          this.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });
         } else {
           const isCancelled =
             !postRunSpendError &&
@@ -2401,9 +2420,31 @@ export class PiAgentEngine {
     }
   }
 
+  /** Final grade of a run's answer: a pure re-check of the answer that stood, plus the durable retry count. */
+  private async gradeFinalAnswer(
+    tracker: ActiveRunTracker,
+    schema: Record<string, unknown>,
+    text: string,
+  ): Promise<OutputGrade> {
+    const maxRetries = normalizeOutputSchemaRetries(tracker.outputSchemaRetries);
+    let retries = 0;
+    try {
+      const conv = await this.getRootConversation();
+      if (conv) {
+        retries = await countCorrections(
+          (query, limit, cursor) => conv.entries(query, limit, cursor, BG),
+          tracker.answerEntryId ?? undefined,
+        );
+      }
+    } catch {
+      // A failed scan only understates `retries`; the verdict comes from the answer itself.
+    }
+    return buildOutputGrade(text, schema, retries, maxRetries);
+  }
+
   private finishTrackedRun(
     tracker: ActiveRunTracker,
-    terminal: { status: "completed"; text: string; output: unknown } |
+    terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } |
       { status: "failed" | "cancelled"; error: { code: string; message: string } },
   ): void {
     const completed = terminal.status === "completed";
@@ -2415,7 +2456,7 @@ export class PiAgentEngine {
         `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
-             pi_progress_json = NULL, settlement_enqueued_at = ?8
+             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
         terminal.status,
         completed ? terminal.text : tracker.accumulatedText,
@@ -2426,6 +2467,7 @@ export class PiAgentEngine {
         completed ? null : JSON.stringify(terminal.error),
         endedAt,
         tracker.runId,
+        completed && terminal.outputGrade ? JSON.stringify(terminal.outputGrade) : null,
       );
       if (updated.rowsWritten === 0) return;
       didFinish = true;
@@ -2483,6 +2525,7 @@ export class PiAgentEngine {
           runId: tracker.runId,
           text: terminal.text,
           output: terminal.output,
+          ...(terminal.outputGrade ? { outputGrade: terminal.outputGrade } : {}),
           usage: tracker.usage,
         });
       } else {
@@ -2533,6 +2576,7 @@ export class PiAgentEngine {
     actor?: string;
     files: Array<{ lineage: string; file: RunFile }>;
     outputSchema: Record<string, unknown> | null;
+    outputSchemaRetries?: number | null;
     maxSteps?: number;
     spendLimitUsd: number | null;
     keyScope?: string | null;
@@ -2651,6 +2695,7 @@ export class PiAgentEngine {
         startedAt: runRow?.started_at ?? Date.now(),
         actor,
         outputSchema,
+        outputSchemaRetries: params.outputSchemaRetries ?? null,
         spendLimitUsd,
         usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
         delegatedCostUsd: 0,
@@ -2932,7 +2977,7 @@ export class PiAgentEngine {
     let tracker = this.activeTracker;
     if (!tracker || tracker.runId !== inputRow.run_id || tracker.settled) {
       const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, spend_limit_usd, baseline_entry_id, pi_progress_json
+        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json
          FROM runs WHERE id = ?1 LIMIT 1`,
         inputRow.run_id,
       ).one();
