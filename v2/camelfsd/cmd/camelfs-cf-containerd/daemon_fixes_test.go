@@ -20,8 +20,27 @@ import (
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 )
 
+func shellTestWorkspace(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp("", "camelfs-shell-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	// A root-run daemon drops shell credentials to UID 1000. Go's t.TempDir
+	// parent is private to root, so prepare a traversable session parent instead.
+	if err := os.Chmod(root, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	_, workspace, err := prepareSessionDirs(filepath.Join(root, "session"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workspace
+}
+
 func TestPersistentShellTimeoutAndCancelNoNilDerefOrStaleSteal(t *testing.T) {
-	dir := t.TempDir()
+	dir := shellTestWorkspace(t)
 	shell := newPersistentShell(dir, nil)
 	defer shell.Close()
 
@@ -116,7 +135,7 @@ func TestReadStreamUntilSentinelHandlesHugeNewlineLessLines(t *testing.T) {
 }
 
 func TestPersistentShellHugeLineWithoutNewlineAndNoTrailingNewline(t *testing.T) {
-	dir := t.TempDir()
+	dir := shellTestWorkspace(t)
 	shell := newPersistentShell(dir, nil)
 	defer shell.Close()
 
@@ -234,7 +253,7 @@ func TestQueuedExecDoesNotSpawnShellAfterUnmount(t *testing.T) {
 }
 
 func TestPersistentShellCloseInterruptsInFlightExecImmediately(t *testing.T) {
-	dir := t.TempDir()
+	dir := shellTestWorkspace(t)
 	sh := newPersistentShell(dir, nil)
 
 	execDone := make(chan error, 1)
