@@ -59,14 +59,34 @@ export async function handleCreateVoiceCall(c: Context<{ Bindings: Env }>): Prom
   }
   assertAgentAccess(auth, agentRow.id, "run");
 
+  if (auth.kind === "agent") {
+    if (options.keyScope !== undefined) {
+      throw new ApiError(403, "forbidden", "A tenant credential is required to override voice call keyScope");
+    }
+    if (options.subject !== undefined) {
+      throw new ApiError(403, "forbidden", "A tenant credential is required to set the voice call subject");
+    }
+  } else if (options.subject === undefined) {
+    throw new ApiError(400, "invalid_request", "subject: subject is required");
+  }
+
+  const agentKeyScope = agentRow.keyScope?.trim() || undefined;
+  const effectiveKeyScope = auth.kind === "agent" ? agentKeyScope : (options.keyScope ?? agentKeyScope);
+  const effectiveOptions: VoiceCallInput = {
+    ...options,
+    subject: options.subject ?? `agent:${agentRow.id}`,
+    ...(effectiveKeyScope !== undefined ? { keyScope: effectiveKeyScope } : {}),
+  };
+
   const id = "vc_" + crypto.randomUUID().replaceAll("-", "").slice(0, 24);
   const origin = new URL(c.req.url).origin;
   const created = await getVoiceCallStub(c.env, id).createCall({
     id,
     tenant: auth.tenantId,
     v2AgentId: agentRow.id,
-    options,
+    options: effectiveOptions,
     origin,
+    trustedActor: auth.kind !== "agent",
   });
 
   const headers: Record<string, string> = { ...NO_STORE };

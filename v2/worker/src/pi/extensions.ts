@@ -1930,6 +1930,7 @@ async function upsertChildAgent(
   opts: {
     existingId?: string | null;
     model: string;
+    keyScope?: string | null;
     instructions: string;
     language?: string | null;
     builtins: BuiltinSuite[];
@@ -1961,6 +1962,10 @@ async function upsertChildAgent(
       branch: opts.branch,
       definitionSlug: opts.definitionSlug ?? null,
     });
+    const normalizedKeyScope = opts.keyScope?.trim() || null;
+    if (normalizedKeyScope && typeof tenantStub.updateAgentModel === "function") {
+      await tenantStub.updateAgentModel(id, opts.model, Date.now(), normalizedKeyScope);
+    }
   }
 
   await getAgentStub(env, id).initAgent({
@@ -1968,6 +1973,7 @@ async function upsertChildAgent(
     tenantId,
     key,
     model: opts.model,
+    ...(opts.keyScope !== undefined ? { keyScope: opts.keyScope } : {}),
     instructions: opts.instructions,
     ...(opts.language !== undefined ? { language: opts.language } : {}),
     definition: opts.definitionSlug ?? undefined,
@@ -2060,6 +2066,7 @@ export function createCamelRunDelegateExtension(
     const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
       existingId: existingTarget?.id ?? null,
       model,
+      keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
       instructions,
       language: defCfg?.language !== undefined ? defCfg.language : config.language,
       builtins: childBuiltins,

@@ -26,7 +26,7 @@ export const VoiceCallInput = z
     voice: z.string().optional(),
     instructions: z.string().max(8_000).optional(),
     language: z.string().regex(/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i).optional(),
-    subject: z.string().min(1).max(200).refine((value) => !!value.trim(), "subject is required"),
+    subject: z.string().min(1).max(200).refine((value) => !!value.trim(), "subject is required").optional(),
     bucket: z.string().optional(),
     context: z.record(z.string(), z.unknown()).optional(),
     keyScope: z.string().min(1).max(100).optional(),

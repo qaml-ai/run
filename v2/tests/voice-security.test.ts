@@ -12,6 +12,7 @@ import { unstable_startWorker } from "wrangler";
 test("VoiceCallDO enforces credit balance admission and agent-scoped call isolation", { timeout: 60_000 }, async (t) => {
   let openaiCallsCount = 0;
   let elevenCallsCount = 0;
+  const openaiAuthHeaders: string[] = [];
   const sockets: Duplex[] = [];
 
   const mockUpstream = createServer((req, res) => {
@@ -21,6 +22,7 @@ test("VoiceCallDO enforces credit balance admission and agent-scoped call isolat
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "POST" && url.pathname === "/v1/realtime/calls") {
         openaiCallsCount++;
+        openaiAuthHeaders.push(String(req.headers.authorization ?? ""));
         res.writeHead(201, {
           "Content-Type": "application/sdp",
           Location: `https://api.openai.com/v1/realtime/calls/rtc_sec_${openaiCallsCount}`,
@@ -262,7 +264,48 @@ test("VoiceCallDO enforces credit balance admission and agent-scoped call isolat
     assert.equal(agtBRes.status, 201);
     const tokenBHeaders = { Authorization: `Bearer ${agtBRes.data!.agentToken as string}` };
 
-    // Create a live ElevenLabs call owned by agent A (supports transcript injection too).
+    // Agent-scoped tokens cannot set subject or override keyScope on POST /v2/voice/calls.
+    const spoofSubjectRes = await reqJson("/v2/voice/calls", {
+      method: "POST",
+      headers: tokenAHeaders,
+      body: {
+        agent: agentAId,
+        provider: "elevenlabs",
+        voice: "alloy",
+        subject: "spoofed:admin",
+      },
+    });
+    assert.equal(spoofSubjectRes.status, 403);
+    assert.equal((spoofSubjectRes.data!.error as { code: string }).code, "forbidden");
+
+    const spoofScopeRes = await reqJson("/v2/voice/calls", {
+      method: "POST",
+      headers: tokenAHeaders,
+      body: {
+        agent: agentAId,
+        provider: "openai",
+        model: "gpt-realtime-2.1",
+        voice: "alloy",
+        keyScope: "other-org",
+        sdp: "v=0\r\ns=offer\r\n",
+      },
+    });
+    assert.equal(spoofScopeRes.status, 403);
+    assert.equal((spoofScopeRes.data!.error as { code: string }).code, "forbidden");
+
+    // Tenant token omitting subject still gets 400.
+    const missingSubjectTenantRes = await reqJson("/v2/voice/calls", {
+      method: "POST",
+      headers: tenantHeaders,
+      body: {
+        agent: agentAId,
+        provider: "elevenlabs",
+        voice: "alloy",
+      },
+    });
+    assert.equal(missingSubjectTenantRes.status, 400);
+
+    // Create a live ElevenLabs call owned by agent A (omitting subject -> defaults to agent:<id>).
     const callRes = await reqJson("/v2/voice/calls", {
       method: "POST",
       headers: tokenAHeaders,
@@ -270,11 +313,11 @@ test("VoiceCallDO enforces credit balance admission and agent-scoped call isolat
         agent: agentAId,
         provider: "elevenlabs",
         voice: "alloy",
-        subject: "u:a",
         speakers: { s1: "Alice" },
       },
     });
     assert.equal(callRes.status, 201, JSON.stringify(callRes.data));
+    assert.equal(callRes.data!.subject, `agent:${agentAId}`);
     const callId = callRes.data!.id as string;
 
     // Agent B in the SAME tenant must be rejected with 403 on every voice call route.
@@ -350,5 +393,110 @@ test("VoiceCallDO enforces credit balance admission and agent-scoped call isolat
     assert.equal(aEnd.status, 200);
     assert.equal(aEnd.data!.state, "ending");
     assert.equal(aEnd.data!.reason, "done");
+  });
+
+  await t.test("agent-scoped tokens pin voice calls to agentRow.keyScope without escaping to platform or other scopes", async () => {
+    const tenantRes = await reqJson("/v2/tenants", {
+      method: "POST",
+      headers: { "X-Admin-Key": admin },
+      body: { name: "keyscope-voice", initialCreditsUsd: 50 },
+    });
+    assert.equal(tenantRes.status, 201);
+    const tenantHeaders = { Authorization: `Bearer ${tenantRes.data!.apiKey as string}` };
+
+    assert.equal(
+      (
+        await reqJson("/v2/key-scopes/org_a/providers/openai", {
+          method: "PUT",
+          headers: tenantHeaders,
+          body: { apiKey: "sk-org-a-voice-key" },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await reqJson("/v2/key-scopes/org_b/providers/openai", {
+          method: "PUT",
+          headers: tenantHeaders,
+          body: { apiKey: "sk-org-b-voice-key" },
+        })
+      ).status,
+      200,
+    );
+
+    const agtScopedRes = await reqJson("/v2/agents/org-a-voice-bot", {
+      method: "PUT",
+      headers: tenantHeaders,
+      body: { model: "mock/default", keyScope: "org_a" },
+    });
+    assert.equal(agtScopedRes.status, 201);
+    const scopedAgentId = agtScopedRes.data!.id as string;
+    const scopedTokenHeaders = { Authorization: `Bearer ${agtScopedRes.data!.agentToken as string}` };
+
+    // Attempting to override keyScope to org_b is rejected with 403.
+    const overrideRes = await reqJson("/v2/voice/calls", {
+      method: "POST",
+      headers: scopedTokenHeaders,
+      body: {
+        agent: scopedAgentId,
+        provider: "openai",
+        model: "gpt-realtime-2.1",
+        voice: "alloy",
+        keyScope: "org_b",
+        sdp: "v=0\r\ns=offer\r\n",
+      },
+    });
+    assert.equal(overrideRes.status, 403);
+    assert.equal((overrideRes.data!.error as { code: string }).code, "forbidden");
+
+    // Omitting keyScope automatically pins the voice call to org_a's OpenAI key (not platform or org_b).
+    const beforeAuthLen = openaiAuthHeaders.length;
+    const scopedCall = await reqJson("/v2/voice/calls", {
+      method: "POST",
+      headers: scopedTokenHeaders,
+      body: {
+        agent: scopedAgentId,
+        provider: "openai",
+        model: "gpt-realtime-2.1",
+        voice: "alloy",
+        sdp: "v=0\r\ns=offer\r\n",
+      },
+    });
+    assert.equal(scopedCall.status, 201, JSON.stringify(scopedCall.data));
+    assert.equal(openaiAuthHeaders.length, beforeAuthLen + 1);
+    assert.equal(openaiAuthHeaders.at(-1), "Bearer sk-org-a-voice-key");
+    assert.equal(
+      (
+        await reqJson(`/v2/voice/calls/${scopedCall.data!.id}/end`, {
+          method: "POST",
+          headers: scopedTokenHeaders,
+          body: {},
+        })
+      ).status,
+      200,
+    );
+
+    // An agent pinned to a scope with no OpenAI key MUST fail rather than falling back to platform key.
+    const agtMissingRes = await reqJson("/v2/agents/org-missing-voice-bot", {
+      method: "PUT",
+      headers: tenantHeaders,
+      body: { model: "mock/default", keyScope: "org_missing" },
+    });
+    assert.equal(agtMissingRes.status, 201);
+    const missingTokenHeaders = { Authorization: `Bearer ${agtMissingRes.data!.agentToken as string}` };
+    const missingCall = await reqJson("/v2/voice/calls", {
+      method: "POST",
+      headers: missingTokenHeaders,
+      body: {
+        agent: agtMissingRes.data!.id as string,
+        provider: "openai",
+        model: "gpt-realtime-2.1",
+        voice: "alloy",
+        sdp: "v=0\r\ns=offer\r\n",
+      },
+    });
+    assert.equal(missingCall.status, 400);
+    assert.equal((missingCall.data!.error as { code: string }).code, "realtime_unavailable");
   });
 });
