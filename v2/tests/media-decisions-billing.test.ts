@@ -183,7 +183,7 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   // 3. $0 balance WITH BYOK key bypasses balance gate and settles costUsd: 0 + byok: true
   const { env: byokEnv, settlements: byokSettlements } = makeMockEnv({
     balanceUsd: 0,
-    providers: { openai: { apiKey: "sk-customer-byok", baseUrl } },
+    providers: { openai: { provider: "openai", apiKey: "sk-customer-byok", baseUrl } },
     extraEnv: { OPENAI_API_KEY: "sk-platform" },
   });
   const byokTr = await handleTranscriptionRequest(
@@ -285,7 +285,7 @@ test("decisions enforce balance gate, avoid BYOK double-charge, and settle inval
   // 2. $0 balance WITH BYOK key bypasses balance gate and settles costUsd: 0 + byok: true (no double-charge!)
   const { env: byokEnv, settlements: byokSettlements } = makeMockEnv({
     balanceUsd: 0,
-    providers: { openai: { apiKey: "sk-byok-decisions", baseUrl: `${origin}/v1` } },
+    providers: { openai: { provider: "openai", apiKey: "sk-byok-decisions", baseUrl: `${origin}/v1` } },
     extraEnv: { OPENAI_API_KEY: "sk-platform-unused" },
   });
   const byokOut = await runDecisionClassifier(byokEnv, "t_byok", {
