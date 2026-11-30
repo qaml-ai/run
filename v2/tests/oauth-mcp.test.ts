@@ -95,20 +95,24 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
-        CAMELFS_URL: "http://127.0.0.1:1",
+        CAMELFS_BACKEND: "cloudflare",
         VOICE_PUBLIC_URL: ORIGIN,
       },
-      r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
+      r2_buckets: [
+        { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
+        { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
+      ],
       durable_objects: {
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
         ],
       },
       migrations: [
         { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
-        { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
       ],
     }),
   );
@@ -773,8 +777,9 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     providerFetch.mock.restore();
   }
 
-  const issueForResource = async (resource: string | null, cookie = sessionCookie) => {
+  const issueForResource = async (resource: string | null, cookie = sessionCookie, scope?: string) => {
     const query = new URLSearchParams(authQuery);
+    if (scope !== undefined) query.set("scope", scope);
     if (resource !== null) query.set("resource", resource);
     const consent = await ingressFetch(`/oauth/authorize?${query}`, {
       headers: { Cookie: `cr_console=${cookie}` },
@@ -1051,22 +1056,133 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     assert.equal(blocked.status, 403, `OAuth token must be forbidden on ${method} ${path}`);
   }
 
-  // 14. Security (R5): OAuth tokens (scopes: ["agents", "mcp"]) MUST NOT call billing, repo, definition, or skill tools on /mcp
+  // 14. OAuth Hosted MCP tool scoping: OAuth tokens with scope "agents" CAN call all non-billing
+  // Hosted MCP tools (definitions, skills, repos), STILL fail on get_billing (disallowOAuth),
+  // while narrow tenant API keys with scopes: ["agents"] STILL fail with 403 on non-agent tools.
+  const agentsOnlyOAuth = await issueForResource(`${ORIGIN}/mcp`, sessionCookie, "agents");
+
+  const repoCreateRes = await ingressFetch("/v2/repos", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${alice.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ name: "oauth-repo" }),
+  });
+  assert.equal(repoCreateRes.status, 201, await repoCreateRes.clone().text());
+  const createdRepo = (await repoCreateRes.json()) as { repoId: string };
+
   for (const [toolName, toolArgs] of [
-    ["get_billing", {}],
-    ["list_repos", {}],
-    ["write_file", { repoId: "repo_fake", path: "pwn.txt", content: "no" }],
     ["upsert_definition", { slug: "oauth-def", model: "mock/echo" }],
-    ["upsert_skill", { slug: "oauth-skill", markdown: "# no" }],
+    ["list_definitions", {}],
+    ["upsert_skill", { slug: "oauth-skill", description: "OAuth test skill", markdown: "# OAuth skill" }],
+    ["list_skills", {}],
+    ["list_repos", {}],
+    ["write_file", { repoId: createdRepo.repoId, path: "notes/hello.txt", content: "hello from oauth" }],
+    ["read_file", { repoId: createdRepo.repoId, path: "notes/hello.txt" }],
   ] as const) {
     const res = await postMcp(
       "/mcp",
       { jsonrpc: "2.0", id: 910, method: "tools/call", params: { name: toolName, arguments: toolArgs } },
-      hostedTokens.access_token,
+      agentsOnlyOAuth.access_token,
     );
     assert.equal(res.status, 200);
     const body = (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
-    assert.equal(body.result?.isError, true, `OAuth token must be denied on MCP tool ${toolName}`);
-    assert.match(body.result?.content?.[0]?.text ?? "", /forbidden|cannot access|Missing required scope/i);
+    assert.equal(body.result?.isError, undefined, `OAuth scope:"agents" token must succeed on ${toolName}: ${JSON.stringify(body)}`);
   }
+
+  // get_billing MUST still reject OAuth tokens with 403 (disallowOAuth: true)
+  const oauthBillingRes = await postMcp(
+    "/mcp",
+    { jsonrpc: "2.0", id: 911, method: "tools/call", params: { name: "get_billing", arguments: {} } },
+    agentsOnlyOAuth.access_token,
+  );
+  assert.equal(oauthBillingRes.status, 200);
+  const oauthBillingBody = (await oauthBillingRes.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+  assert.equal(oauthBillingBody.result?.isError, true, "OAuth token must still be denied on get_billing");
+  assert.match(oauthBillingBody.result?.content?.[0]?.text ?? "", /cannot access|forbidden/i);
+
+  // Tenant API key with narrow scopes: ["agents"] MUST still be rejected on write_file, upsert_definition, upsert_skill, and get_billing
+  const narrowKeyRes = await ingressFetch("/v2/tokens", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${alice.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ name: "agents-only-key", scopes: ["agents"] }),
+  });
+  assert.equal(narrowKeyRes.status, 201, await narrowKeyRes.clone().text());
+  const narrowKey = (await narrowKeyRes.json()) as { token: string };
+
+  for (const [toolName, toolArgs] of [
+    ["write_file", { repoId: createdRepo.repoId, path: "notes/denied.txt", content: "no" }],
+    ["upsert_definition", { slug: "denied-def", model: "mock/echo" }],
+    ["upsert_skill", { slug: "denied-skill", markdown: "# no" }],
+    ["get_billing", {}],
+  ] as const) {
+    const res = await postMcp(
+      "/mcp",
+      { jsonrpc: "2.0", id: 912, method: "tools/call", params: { name: toolName, arguments: toolArgs } },
+      narrowKey.token,
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+    assert.equal(body.result?.isError, true, `Tenant API key scopes:["agents"] must be denied on ${toolName}`);
+    assert.match(body.result?.content?.[0]?.text ?? "", /Missing required scope|forbidden/i);
+  }
+
+  // 15. RFC 8414 §3.3, RFC 9728 §3.3, and RFC 9207 compliance on legacy host https://agents.camelai.dev
+  const LEGACY_ORIGIN = "https://agents.camelai.dev";
+  const legacyIngressFetch = (path: string, init?: RequestInit) =>
+    ingressWorker.fetch(new Request(`${LEGACY_ORIGIN}${path}`, init), ingressEnv);
+
+  const legacyAsRes = await legacyIngressFetch("/.well-known/oauth-authorization-server");
+  assert.equal(legacyAsRes.status, 200);
+  const legacyAs = (await legacyAsRes.json()) as Record<string, unknown>;
+  assert.equal(legacyAs.issuer, LEGACY_ORIGIN);
+  assert.equal(legacyAs.authorization_endpoint, `${LEGACY_ORIGIN}/oauth/authorize`);
+  assert.equal(legacyAs.token_endpoint, `${LEGACY_ORIGIN}/oauth/token`);
+  assert.equal(legacyAs.registration_endpoint, `${LEGACY_ORIGIN}/oauth/register`);
+  assert.equal(legacyAs.revocation_endpoint, `${LEGACY_ORIGIN}/oauth/revoke`);
+
+  const legacyPrmRes = await legacyIngressFetch("/.well-known/oauth-protected-resource/mcp");
+  assert.equal(legacyPrmRes.status, 200);
+  const legacyPrm = (await legacyPrmRes.json()) as { resource: string; authorization_servers: string[] };
+  assert.equal(legacyPrm.resource, `${LEGACY_ORIGIN}/mcp`);
+  assert.deepEqual(legacyPrm.authorization_servers, [ORIGIN]);
+
+  const legacyUnauthMcp = await legacyIngressFetch("/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: MCP_ACCEPT },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 920, method: "initialize" }),
+  });
+  assert.equal(legacyUnauthMcp.status, 401);
+  assert.match(
+    legacyUnauthMcp.headers.get("www-authenticate") ?? "",
+    /resource_metadata="https:\/\/agents\.camelai\.dev\/\.well-known\/oauth-protected-resource\/mcp"/,
+  );
+
+  // Authorizing directly on https://agents.camelai.dev/oauth/authorize emits iss=https://agents.camelai.dev
+  const legacyAuthConsent = await legacyIngressFetch(`/oauth/authorize?${authQuery}`, {
+    headers: { Cookie: `cr_console=${sessionCookie}` },
+  });
+  assert.equal(legacyAuthConsent.status, 200);
+  const legacyConsentHtml = await legacyAuthConsent.text();
+  const legacyCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(legacyConsentHtml)?.[1];
+  const legacyNonce = /cr_oauth_csrf=([^;]+)/.exec(legacyAuthConsent.headers.get("set-cookie") ?? "")?.[1];
+  assert.ok(legacyCsrf);
+  assert.ok(legacyNonce);
+
+  const legacyApprove = await legacyIngressFetch("/oauth/authorize", {
+    method: "POST",
+    headers: {
+      Cookie: `cr_console=${sessionCookie}; cr_oauth_csrf=${legacyNonce}`,
+      Origin: LEGACY_ORIGIN,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: `${authQuery}&decision=allow&csrf_token=${encodeURIComponent(legacyCsrf)}`,
+  });
+  assert.equal(legacyApprove.status, 302);
+  const legacyCallback = new URL(legacyApprove.headers.get("location")!);
+  assert.equal(legacyCallback.searchParams.get("iss"), LEGACY_ORIGIN);
 });
