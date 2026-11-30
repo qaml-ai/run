@@ -1004,6 +1004,60 @@ A source's `fileArguments` says whether it is sent files: `"on"` or `"off"`.
 - MCP and automatic tool outputs may save 64 MiB per call and 256 MiB per run.
   Explicit `file_import` calls use the volume's 256 MiB file limit and quota.
 
+## Webhook tools that answer later
+
+A webhook tool (a custom tool with a `url`) answers within a few seconds. For a
+job that takes minutes or hours (a build, a human review, a batch), mark the tool
+`async` and let it answer `202 Accepted`; it then sends the result when it has it.
+The agent waits without holding a connection: the runtime holds nothing while it
+waits, and the call survives restarts.
+
+```ts
+await agents.upsert("ci", {
+  model, instructions,
+  tools: [{
+    name: "run_ci",
+    description: "Run CI on a ref and report the result",
+    parameters: { type: "object", properties: { ref: { type: "string" } }, required: ["ref"] },
+    url: "https://tools.example.com/run-ci",
+    async: true,                       // may answer 202 and call back
+    callbackTimeoutMs: 2 * 60 * 60_000, // how long to wait (default 1 hour, 1 second to 24 hours)
+  }],
+});
+```
+
+The request your server gets has the usual `callId`, `agentId`, `runId`, `name` and
+`args`, and a `callback`:
+
+```json
+{ "callId": "call_...", "name": "run_ci", "args": { "ref": "main" },
+  "callback": { "url": "https://run.camelai.com/v2/tool-callbacks/call_...", "method": "POST",
+                "token": "eyJ...", "expiresAt": 1767225600000 } }
+```
+
+- Answer `202` to say the result comes later (start your job first, keyed by
+  `callId`: a retry of the same call carries the same id). Any other `2xx` is the
+  result at once, as for any webhook tool, so a tool can answer quickly when it can;
+  any other status fails the call.
+- When the job is done, `POST` to `callback.url` with `Authorization: Bearer <token>` and
+  `{"result": <json>}`, or `{"error": "why"}` to fail the call. The model sees the
+  result exactly as it would a synchronous one (the same 1 MB limit applies).
+- The callback is **idempotent**: the first result wins and a repeat gets
+  `200 {"status":"duplicate"}`, so retry until you see a `2xx`. `410` means the call
+  no longer waits (it timed out or the run was aborted); `401`/`403` mean a bad,
+  expired or foreign token.
+- `token` is a JWT signed with the runtime's tool identity key, the same key
+  [`/v2/.well-known/jwks.json`](#identity-who-a-call-is-for) publishes (audience
+  `camelrun:tool-callback`, claims `tenant`, `agent`, `req`, `tcid`). It is good for this
+  one call until its deadline, so you can store it with your job and need no other
+  credential. Verify it if you want to know the request came from the runtime.
+- If nothing calls back by the deadline the call fails with
+  `Timed out waiting for the callback of webhook tool ...`.
+- A tool without `async` keeps its behaviour: a `202` is just a result. The tool's
+  `url` is checked like every outbound URL (see below), with no redirects, a 10 second
+  deadline for the request and a 1 MiB bound on your reply; the runtime calls it once
+  per call and never again on a restart.
+
 ## Outbound calls
 
 Every request to a URL you or the model chose (MCP servers, OpenAPI specs and

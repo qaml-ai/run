@@ -3,6 +3,9 @@ import { createHmac } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, describe, it } from "node:test";
 import type { AgentConfig, Env, PendingInputView, RunRecord } from "../worker/src/types.ts";
+import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
+
+const fakeApi = () => new FakeToolRuntime().api();
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -153,7 +156,7 @@ describe("F3: delegate extension strict child ownership", () => {
       /Unknown child agent/,
     );
     await assert.rejects(
-      () => waitTool.execute({ childId: "agt_victim99" }, {} as never, {} as never),
+      () => waitTool.execute({ childId: "agt_victim99" }, fakeApi(), {} as never),
       /Unknown child agent/,
     );
     assert.deepEqual(contactedAgents, []);
@@ -165,7 +168,7 @@ describe("F3: delegate extension strict child ownership", () => {
       {} as never,
     );
     assert.match(String((sendOut as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? ""), /child ok/);
-    const waitOut = await waitTool.execute({ childId: "agt_child01" }, {} as never, {} as never);
+    const waitOut = await waitTool.execute({ childId: "agt_child01" }, fakeApi(), {} as never);
     assert.match(String((waitOut as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? ""), /child done/);
     assert.deepEqual(contactedAgents, [
       "startRun:agt_child01:continue",
@@ -225,6 +228,10 @@ describe("F3: delegate extension strict child ownership", () => {
             mutated.push("startRun:my-child");
             return { id: "run_mc", status: "completed", text: "ok" };
           },
+          async startDelegatedRun() {
+            mutated.push("startRun:my-child");
+            return { id: "run_mc", status: "completed", text: "ok" };
+          },
         },
       ],
     ]);
@@ -255,7 +262,7 @@ describe("F3: delegate extension strict child ownership", () => {
     const spawnTool = ext.tools.find((t) => t.name === "spawn_agent")!;
 
     await assert.rejects(
-      () => delegateTool.execute({ key: "billing-admin", prompt: "pwn" }, {} as never, {} as never),
+      () => delegateTool.execute({ key: "billing-admin", prompt: "pwn" }, fakeApi(), {} as never),
       /unrelated agent/,
     );
     await assert.rejects(
@@ -263,13 +270,13 @@ describe("F3: delegate extension strict child ownership", () => {
       /unrelated agent/,
     );
     await assert.rejects(
-      () => delegateTool.execute({ key: "parent-agent", prompt: "pwn self" }, {} as never, {} as never),
+      () => delegateTool.execute({ key: "parent-agent", prompt: "pwn self" }, fakeApi(), {} as never),
       /unrelated agent/,
     );
     assert.deepEqual(mutated, []);
 
     // Re-delegating to an already-recorded child key is allowed
-    const ok = await delegateTool.execute({ key: "my-child", prompt: "do more" }, {} as never, {} as never);
+    const ok = await delegateTool.execute({ key: "my-child", prompt: "do more" }, fakeApi(), {} as never);
     assert.match(String((ok as { output?: Array<{ text?: string }> }).output?.[0]?.text ?? ""), /"status":\s*"completed"/);
     assert.deepEqual(mutated, ["initAgent:my-child", "startRun:my-child"]);
   });

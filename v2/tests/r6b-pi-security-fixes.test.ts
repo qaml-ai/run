@@ -22,6 +22,9 @@ import {
   createSafeMcpFetch,
 } from "../worker/src/pi/extensions.ts";
 import { getSkillStore } from "../worker/src/skills.ts";
+import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
+
+const fakeApi = () => new FakeToolRuntime().api();
 import { ApiError, type AgentConfig, type Env } from "../worker/src/types.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -617,6 +620,9 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
       initCalls.push(incoming);
       return { config: incoming, created: true };
     },
+    async startDelegatedRun(input: Record<string, unknown>) {
+      return agentStub.startRun(input);
+    },
     async startRun(input: Record<string, unknown>) {
       startRunCalls.push(input);
       runCounter++;
@@ -670,14 +676,14 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
   // 1. Definition with higher spendLimitUsd (5.0) is capped by remaining parent budget (1.0 - 0.65 = 0.35)
   nextChildCost = 0.2;
   nextChildStatus = "completed";
-  await delegateTool.execute({ prompt: "task 1", definition: "expensive-def" } as never, {} as never, BACKGROUND_CONTEXT);
+  await delegateTool.execute({ prompt: "task 1", definition: "expensive-def" } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(initCalls.at(-1)?.spendLimitUsd, 0.35);
   assert.equal(startRunCalls.at(-1)?.spendLimitUsd, 0.35);
   assert.equal(parentSpentUsd, 0.85, "settled child cost must be accounted to parent spend tracker");
 
   // 2. Definition with stricter spendLimitUsd (0.10 < remaining 0.15) keeps 0.10
   nextChildCost = 0.05;
-  await delegateTool.execute({ prompt: "task 2", definition: "cheap-def" } as never, {} as never, BACKGROUND_CONTEXT);
+  await delegateTool.execute({ prompt: "task 2", definition: "cheap-def" } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(initCalls.at(-1)?.spendLimitUsd, 0.1);
   assert.equal(startRunCalls.at(-1)?.spendLimitUsd, 0.1);
   assert.equal(parentSpentUsd, 0.9);
@@ -697,10 +703,10 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
     text: "async done",
     usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.06, vmMs: 0 },
   };
-  await waitTool.execute({ childId: spawnJson.id } as never, {} as never, BACKGROUND_CONTEXT);
+  await waitTool.execute({ childId: spawnJson.id } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(parentSpentUsd, 0.96);
   // Waiting a second time on the same child run must not double-count spend
-  await waitTool.execute({ childId: spawnJson.id } as never, {} as never, BACKGROUND_CONTEXT);
+  await waitTool.execute({ childId: spawnJson.id } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(parentSpentUsd, 0.96);
 
   // 4. send_message (queue) passes remaining budget (0.04) and accounts settled spend
@@ -724,7 +730,7 @@ test("Fix 4 (unit): delegate, spawn_agent, send_message, and wait_agent propagat
       ),
     (err: unknown) => err instanceof ApiError && err.code === "spend_limit_exceeded",
   );
-  await delegateTool.execute({ prompt: "after cap" } as never, {} as never, BACKGROUND_CONTEXT);
+  await delegateTool.execute({ prompt: "after cap" } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(startRunCalls.at(-1)?.spendLimitUsd, 0);
 });
 
@@ -859,7 +865,7 @@ test("R7 (unit): async spawn_agent budget reservation, resumed child delta accou
     status: "input_required",
     usage: { costUsd: 0.12 },
   });
-  await waitTool.execute({ childId: s1.id } as never, {} as never, BACKGROUND_CONTEXT);
+  await waitTool.execute({ childId: s1.id } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(delegatedCostUsd, 0.12);
   assert.equal(reservedDelegatedCosts[s1.runId], 0.38);
 
@@ -870,7 +876,7 @@ test("R7 (unit): async spawn_agent budget reservation, resumed child delta accou
     text: "resumed done",
     usage: { costUsd: 0.27 },
   });
-  await waitTool.execute({ childId: s1.id } as never, {} as never, BACKGROUND_CONTEXT);
+  await waitTool.execute({ childId: s1.id } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(delegatedCostUsd, 0.27, "resumed child spend delta (+0.15) must be accounted");
   assert.equal(reservedDelegatedCosts[s1.runId], undefined, "terminal wait_agent must release reservation");
 
@@ -880,7 +886,7 @@ test("R7 (unit): async spawn_agent budget reservation, resumed child delta accou
     status: "failed",
     usage: { costUsd: 0 },
   });
-  await waitTool.execute({ childId: s2.id } as never, {} as never, BACKGROUND_CONTEXT);
+  await waitTool.execute({ childId: s2.id } as never, fakeApi(), BACKGROUND_CONTEXT);
   assert.equal(reservedTotal(), 0);
 
   // 5. Failed spawn_agent releases its temporary reservation cleanly
@@ -918,8 +924,7 @@ test("R7 (unit): async spawn_agent budget reservation, resumed child delta accou
     usage: { costUsd: 0.1 },
   });
   const waitedFollowUpOut = (await waitTool.execute(
-    { childId: s1.id } as never,
-    {} as never,
+    { childId: s1.id } as never, fakeApi(),
     BACKGROUND_CONTEXT,
   )) as { output: Array<{ type: string; text?: string }> };
   const waitedFollowUp = JSON.parse(waitedFollowUpOut.output[0]!.text!) as { id: string; text: string };

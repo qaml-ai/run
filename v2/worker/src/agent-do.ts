@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
@@ -6,6 +7,18 @@ import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
+import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
+import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
+import {
+  deliverDueParentNotifications,
+  enqueueParentNotification,
+  hasDueParentNotification,
+  hasParentNotifications,
+  PARENT_NOTIFY_SCHEMA,
+  parentNotificationDueAt,
+  type ParentDeliveryOutcome,
+  type ParentNotification,
+} from "./pi/parent-notify-outbox.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
@@ -57,6 +70,8 @@ export { computeNextScheduleDue } from "./schedules.ts";
 
 interface WsAttachment {
   tools: string[];
+  /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
+  id?: string;
 }
 
 export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
@@ -66,20 +81,32 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
   return env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId)) as unknown as RpcStub<AgentDO>;
 }
 
-interface PendingWsCall {
-  ws: WebSocket;
-  resolve: (val: unknown) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
+/**
+ * A run whose tool call is parked on a signal (a child agent, a client's tool result, a webhook callback) holds no
+ * invocation. It stays `running` while pi is idle, which the run watch would read as a stuck run and tick every
+ * minute. Each park writes a row here (task id, run id, deadline) and removes it when the call wakes or is
+ * cancelled; the watch leaves a run alone while it has a row, until the deadline plus PARK_WATCH_GRACE_MS, so a
+ * wake that never comes is still reported.
+ */
+const PARKED_WAITS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS parked_waits (
+    task_id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    until_at INTEGER NOT NULL,
+    call_id TEXT,
+    detail TEXT
+  );
+`;
+const PARK_WATCH_GRACE_MS = 2 * 60_000;
+/** An answered tool call's row stays this long (longer than a callback token lives), so a retried callback is a duplicate. */
+const PARKED_TOMBSTONE_MS = 25 * 3_600_000;
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
  * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
  */
-const WS_TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 /** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
 const MAINTENANCE_BUSY_RETRY_MS = 60_000;
 const PERIODIC_JOB_SLACK_MS = 1_000;
@@ -94,6 +121,9 @@ const RUN_LIFECYCLE_EVENTS = new Set([
   "run_queued", "run_started", "run_resumed", "input_required",
   "run_completed", "run_failed", "run_cancelled",
 ]);
+const isParentWaitSettled = (status: string): boolean =>
+  status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
+const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
@@ -111,7 +141,6 @@ export class AgentDO extends DurableObject<Env> {
   private destroying = false;
   private storageGeneration = 0;
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
-  private pendingWsCalls = new Map<string, PendingWsCall>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
   private lastEventSeq = 0;
@@ -157,7 +186,8 @@ export class AgentDO extends DurableObject<Env> {
         isDestroying: () => this.destroying,
         ensureAgentRepository: () => this.ensureAgentRepository(),
         hasWebSocketTool: (name: string) => this.findSocketForTool(name) !== null,
-        invokeWebSocketTool: (name, args, callId) => this.dispatchWebSocketTool(name, args, callId),
+        dispatchWebSocketTool: (name, args, callId, onSocket) =>
+          this.dispatchWebSocketTool(name, args, callId, onSocket),
         recordAndBroadcastEvent: (runId, type, data) =>
           this.recordAndBroadcastEvent(runId, type, data),
         broadcastEphemeralEvent: (runId, type, data) =>
@@ -193,7 +223,37 @@ export class AgentDO extends DurableObject<Env> {
             }
           }
           if (!this.destroying && this.sqlReady) {
+            if (this.parkedWaitsExist()) {
+              // Rows still parked go with the run; tombstones of answered calls stay as long as a callback's token can.
+              this.ctx.storage.sql.exec(
+                `DELETE FROM parked_waits WHERE (run_id = ?1 AND until_at >= 0) OR (until_at < 0 AND until_at > ?2)`,
+                runId,
+                -(Date.now() - PARKED_TOMBSTONE_MS),
+              );
+            }
             this.ctx.waitUntil(this.drainRunQueue());
+            this.ctx.waitUntil(this.drainParentNotifications());
+          }
+        },
+        markParked: (taskId, runId, kind, untilAt, extra) => {
+          this.mayHaveParkedWaits = true;
+          this.ctx.storage.sql.exec(
+            `INSERT OR REPLACE INTO parked_waits (task_id, run_id, kind, until_at, call_id, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+            taskId, runId, kind, untilAt, extra?.callId ?? null, extra?.detail ?? null,
+          );
+        },
+        clearParked: (taskId, answered) => {
+          if (!this.parkedWaitsExist()) return;
+          // An answered tool call keeps a tombstone (`until_at` = minus the time it was answered), so a repeated callback
+          // or client result is recognised as a duplicate.
+          if (answered) {
+            this.ctx.storage.sql.exec(
+              `UPDATE parked_waits SET until_at = ?2 WHERE task_id = ?1 AND call_id IS NOT NULL`,
+              taskId,
+              -Date.now(),
+            );
+          } else {
+            this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE task_id = ?1`, taskId);
           }
         },
         runWorkflow: (body) => this.executeWorkflowInternal(body, true),
@@ -310,6 +370,8 @@ export class AgentDO extends DurableObject<Env> {
       );
     `);
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
+    this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
+    this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
     const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
     if (!scheduleColumns.some((column) => column.name === "time_zone")) {
       this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
@@ -809,6 +871,11 @@ export class AgentDO extends DurableObject<Env> {
 
     this.dispatchLiveEvent(record);
 
+    if (runId && PARENT_NOTIFY_EVENTS.has(type) && this.parentNotificationsExist()) {
+      // A parent may be parked on this run. The status row is written around this event, so look a tick later.
+      this.ctx.waitUntil(Promise.resolve().then(() => this.drainParentNotifications()));
+    }
+
     const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
       ? this.runActor(runId)
       : undefined;
@@ -861,38 +928,101 @@ export class AgentDO extends DurableObject<Env> {
     return null;
   }
 
+  /**
+   * Sends a tool call to the client socket that registered the tool. `onSocket` runs before the frame goes out, so
+   * the park that waits for the answer is already on record when a fast client replies. Nothing waits in memory:
+   * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
+   */
   private dispatchWebSocketTool(
     name: string,
     args: Record<string, unknown>,
     callId: string,
-  ): Promise<unknown> {
+    onSocket: (socketId: string) => void,
+  ): void {
     const ws = this.findSocketForTool(name);
     if (!ws) {
-      return Promise.reject(new Error(`No connected WebSocket registered tool '${name}'`));
+      throw new Error(`No connected WebSocket registered tool '${name}'`);
     }
+    const attachment = ws.deserializeAttachment() as WsAttachment | null;
+    onSocket(attachment?.id ?? "");
+    ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
+  }
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingWsCalls.delete(callId);
-        reject(new Error(`Timed out waiting for WebSocket tool '${name}' (${callId})`));
-      }, WS_TOOL_CALL_TIMEOUT_MS);
+  /**
+   * The callback door of an async webhook tool (`POST /v2/tool-callbacks/:callId`, authenticated by the call's bearer
+   * token in the Worker). Delivers the posted result to the parked call as `WebhookToolCallback`. Accepts only a
+   * callback for this agent's tenant and run that matches a call parked in `parked_waits`; pi answers `duplicate` to
+   * a repeated callback, which makes retries idempotent.
+   */
+  async deliverToolCallback(msg: {
+    tenantId: string;
+    runId: string;
+    callId: string;
+    ok: boolean;
+    result?: JsonValue;
+    error?: string;
+  }): Promise<"delivered" | "duplicate" | "closed" | "not_found" | "rejected"> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return "not_found";
+    if (msg.tenantId !== cfg.tenantId) return "rejected";
+    const row = this.parkedWaitsExist()
+      ? this.ctx.storage.sql
+          .exec<{ task_id: number; run_id: string; until_at: number }>(
+            `SELECT task_id, run_id, until_at FROM parked_waits WHERE kind = 'webhook_tool' AND call_id = ?1`,
+            msg.callId,
+          )
+          .toArray()[0]
+      : undefined;
+    if (!row) return "closed";
+    if (row.until_at < 0) return "duplicate"; // the call already took its result
+    if (row.run_id !== msg.runId) return "rejected";
+    const answer = boundedToolAnswer(msg.ok ? { result: msg.result } : { error: msg.error ?? "The tool reported a failure" }, Date.now());
+    const result = await this.ensurePiEngine().deliverSignal(row.task_id, WebhookToolCallback, msg.callId, answer);
+    return result === "invalid" ? "rejected" : result;
+  }
 
-      this.pendingWsCalls.set(callId, { ws, resolve, reject, timer });
+  /** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
+  private async deliverClientToolAnswers(
+    rows: Array<{ task_id: number; call_id: string }>,
+    answer: (callId: string) => { ok: boolean; result?: JsonValue; error?: string; at: number },
+  ): Promise<void> {
+    for (const row of rows) {
       try {
-        ws.send(
-          JSON.stringify({
-            type: "tool_call",
-            callId,
-            name,
-            args,
-          }),
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingWsCalls.delete(callId);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const result = await this.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer(row.call_id));
+        if (result === "invalid") console.warn({ message: "Client tool result was invalid", callId: row.call_id });
+      } catch (error) {
+        console.warn({
+          message: "Client tool result delivery failed",
+          callId: row.call_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-    });
+    }
+  }
+
+  private failParkedToolCallsOfSocket(ws: WebSocket, reason: string): Promise<void> {
+    if (!this.parkedWaitsExist()) return Promise.resolve();
+    let id: string | undefined;
+    try {
+      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+    } catch {
+      // the attachment of a closed socket is not always readable
+    }
+    if (!id) return Promise.resolve();
+    const rows = this.ctx.storage.sql
+      .exec<{ task_id: number; call_id: string; detail: string | null }>(
+        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
+      )
+      .toArray()
+      .filter((row) => {
+        try {
+          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
+        } catch {
+          return false;
+        }
+      });
+    return this.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -917,31 +1047,57 @@ export class AgentDO extends DurableObject<Env> {
       const tools = Array.isArray(parsed.tools)
         ? parsed.tools.filter((t): t is string => typeof t === "string")
         : [];
-      ws.serializeAttachment({ tools } satisfies WsAttachment);
+      let id: string | undefined;
+      try {
+        id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+      } catch {
+        // a new socket has no attachment yet
+      }
+      ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
       ws.send(JSON.stringify({ type: "tools_registered", tools }));
       return;
     }
 
     if (msgType === "tool_result") {
       const callId = typeof parsed.callId === "string" ? parsed.callId : "";
-      const pending = this.pendingWsCalls.get(callId);
-      if (!pending) {
-        // The call timed out, or this instance was evicted mid-call: the pending map is in memory
-        // only, so the result has no taker. Say so instead of dropping it silently.
-        console.warn({ message: "WebSocket tool result without a pending call", callId });
+      const row = this.parkedWaitsExist()
+        ? this.ctx.storage.sql
+            .exec<{ task_id: number; call_id: string; detail: string | null }>(
+              `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1 AND until_at > 0`,
+              callId,
+            )
+            .toArray()[0]
+        : undefined;
+      if (!row) {
+        // The call timed out or was cancelled (or never existed): there is nothing parked to answer.
+        console.warn({ message: "WebSocket tool result without a parked call", callId });
         return;
       }
-      clearTimeout(pending.timer);
-      this.pendingWsCalls.delete(callId);
-      if (parsed.error) {
-        const errMsg =
-          typeof parsed.error === "string"
-            ? parsed.error
-            : JSON.stringify(parsed.error);
-        pending.reject(new Error(errMsg));
-      } else {
-        pending.resolve(parsed.result ?? null);
+      // Only a socket that registered the tool (or the one the call went to) may answer it.
+      let sender: WsAttachment | null = null;
+      try {
+        sender = ws.deserializeAttachment() as WsAttachment | null;
+      } catch {
+        sender = null;
       }
+      const target = (() => {
+        try {
+          return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
+        } catch {
+          return {};
+        }
+      })();
+      const allowed =
+        (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
+      if (!allowed) {
+        console.warn({ message: "WebSocket tool result from a socket that did not register the tool", callId });
+        return;
+      }
+      const answer = boundedToolAnswer(
+        { result: parsed.result, error: parsed.error },
+        Date.now(),
+      );
+      await this.deliverClientToolAnswers([row], () => answer);
       return;
     }
   }
@@ -952,13 +1108,7 @@ export class AgentDO extends DurableObject<Env> {
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    for (const [callId, pending] of this.pendingWsCalls.entries()) {
-      if (pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingWsCalls.delete(callId);
-        pending.reject(new Error(`Tool WebSocket closed (${code}): ${reason || "disconnected"}`));
-      }
-    }
+    await this.failParkedToolCallsOfSocket(ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
     try {
       ws.close(code, reason);
     } catch {
@@ -967,15 +1117,10 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
-    for (const [callId, pending] of this.pendingWsCalls.entries()) {
-      if (pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingWsCalls.delete(callId);
-        pending.reject(
-          error instanceof Error ? error : new Error("WebSocket error during tool call"),
-        );
-      }
-    }
+    await this.failParkedToolCallsOfSocket(
+      ws,
+      error instanceof Error ? error.message : "WebSocket error during tool call",
+    );
   }
 
   private readRunRowOrNull(runId: string) {
@@ -1616,13 +1761,26 @@ export class AgentDO extends DurableObject<Env> {
 
   private watchableRuns(): Array<{ id: string; status: string; started_at: number }> {
     const sql = this.ctx.storage.sql;
+    const parkedUntil = Date.now() - PARK_WATCH_GRACE_MS;
+    const parked = this.parkedWaitsExist();
     const oldest = (status: string) =>
-      sql
-        .exec<{ id: string; status: string; started_at: number }>(
-          "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
-          status,
-        )
-        .toArray();
+      parked
+        ? sql
+            .exec<{ id: string; status: string; started_at: number }>(
+              `SELECT id, status, started_at FROM runs
+               WHERE status = ? AND batched_into IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?)
+               ORDER BY started_at LIMIT 1`,
+              status,
+              parkedUntil,
+            )
+            .toArray()
+        : sql
+            .exec<{ id: string; status: string; started_at: number }>(
+              "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
+              status,
+            )
+            .toArray();
     const running = oldest("running");
     return oldest("input_required").length > 0 ? running : [...running, ...oldest("queued")];
   }
@@ -1683,6 +1841,15 @@ export class AgentDO extends DurableObject<Env> {
     if (settlementDue !== null) candidates.push(settlementDue);
     // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
     if (hasUnreconciledRuns(this.ctx.storage.sql)) candidates.push(now + 1_000);
+    const parentNotifyDue = this.parentNotificationsExist() ? parentNotificationDueAt(this.ctx.storage.sql) : null;
+    if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
+    // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
+    const parkedDue = this.parkedWaitsExist()
+      ? this.ctx.storage.sql
+          .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
+          .toArray()[0]?.until_at
+      : undefined;
+    if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
 
     const schedRows = this.ctx.storage.sql
       .exec<{ next_due_at: number }>(
@@ -1779,6 +1946,7 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (this.hasReconcilablePendingChannelReplies()) return true;
     if (hasDueSettlement(sql, now)) return true;
+    if (this.parentNotificationsExist() && hasDueParentNotification(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
       return true;
     }
@@ -2225,6 +2393,8 @@ export class AgentDO extends DurableObject<Env> {
       // retry charge-owed rows whose delivery to TenantDO failed.
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
+      if (stopping()) return;
+      await this.drainParentNotifications(now);
       if (stopping()) return;
       this.reconcilePendingChannelReplies(false, now);
       await this.deliverDueAppWebhooks(now, stopping);
@@ -2746,6 +2916,149 @@ export class AgentDO extends DurableObject<Env> {
     return this.enqueueOrRunPi(body, hints);
   }
 
+  // ---- Delegation: a child run tells the parked parent task when it settles ----
+
+  /**
+   * `startRun` for a parent agent that parks its tool call on the run. The run always starts without waiting; when it
+   * settles (or needs input) this object delivers `ChildRunSettled` to the parent task through the durable outbox in
+   * `pi/parent-notify-outbox.ts`. Only callable by a Worker holding the object's stub, never from the HTTP API.
+   */
+  async startDelegatedRun(
+    body: StartRunInput,
+    parent: { agentId: string; taskId: number; tenantId: string },
+  ): Promise<RunRecord> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (parent.tenantId !== cfg.tenantId) {
+      throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
+    }
+    const rec = await this.startRun({ ...body, wait: false });
+    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    return rec;
+  }
+
+  /** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
+  async watchChildRun(
+    runId: string,
+    parent: { agentId: string; taskId: number; tenantId: string },
+  ): Promise<RunRecord> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (parent.tenantId !== cfg.tenantId) {
+      throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
+    }
+    const rec = this.materializeRunRecord(runId);
+    // A run that already settled is answered by this return value; nothing will signal the parent.
+    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    return rec;
+  }
+
+  private watchRunForParent(
+    runId: string,
+    parent: { agentId: string; taskId: number },
+    tenantId: string,
+  ): void {
+    this.mayHaveParentNotifications = true;
+    enqueueParentNotification(this.ctx.storage.sql, {
+      runId,
+      parentTaskId: parent.taskId,
+      parentAgentId: parent.agentId,
+      tenantId,
+    });
+    // The run may already be settled: deliver now, and keep an alarm for the retry.
+    this.ctx.waitUntil(this.drainParentNotifications());
+    this.ctx.waitUntil(this.scheduleNextAlarm());
+  }
+
+  private parentNotifyDrain: Promise<void> | null = null;
+  /**
+   * Whether `parked_waits` / `parent_notifications` may hold a row. False once a probe found them empty and set
+   * true by every write, so an agent that never delegated costs no SQL read per alarm decision (an empty-table
+   * probe still counts as a row read on Cloudflare's meter).
+   */
+  private mayHaveParkedWaits = true;
+  private mayHaveParentNotifications = true;
+
+  private parkedWaitsExist(): boolean {
+    if (!this.mayHaveParkedWaits) return false;
+    const found = this.ctx.storage.sql.exec(`SELECT 1 FROM parked_waits LIMIT 1`).toArray().length > 0;
+    this.mayHaveParkedWaits = found;
+    return found;
+  }
+
+  private parentNotificationsExist(): boolean {
+    if (!this.mayHaveParentNotifications) return false;
+    const found = hasParentNotifications(this.ctx.storage.sql);
+    this.mayHaveParentNotifications = found;
+    return found;
+  }
+
+  private drainParentNotifications(now = Date.now()): Promise<void> {
+    if (this.destroying || !this.sqlReady) return Promise.resolve();
+    if (this.parentNotifyDrain) return this.parentNotifyDrain;
+    if (!this.parentNotificationsExist()) return Promise.resolve();
+    const generation = this.storageGeneration;
+    const stopping = () => this.destroying || this.storageGeneration !== generation;
+    const work = deliverDueParentNotifications(
+      this.ctx.storage.sql,
+      now,
+      (row) => this.deliverParentNotification(row),
+      stopping,
+    )
+      .catch((error) => {
+        console.warn("Parent notification drain failed", error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        this.parentNotifyDrain = null;
+        if (!stopping()) void this.scheduleNextAlarm();
+      });
+    this.parentNotifyDrain = work;
+    return work;
+  }
+
+  private async deliverParentNotification(row: ParentNotification): Promise<ParentDeliveryOutcome> {
+    const cfg = this.requireConfig();
+    return getAgentStub(this.env, row.parentAgentId).deliverChildRunSettled({
+      tenantId: row.tenantId,
+      parentTaskId: row.parentTaskId,
+      runId: row.runId,
+      childAgentId: cfg.id,
+      status: row.status,
+    });
+  }
+
+  /**
+   * Parent side of the outbox: a child run settled, so signal the parked tool call that waits for it.
+   *
+   * Nothing in pi authenticates a signal, so this does: the message must name this agent's own tenant and a child this
+   * agent created (its `children` table, written before the child run starts). A child of another tenant, or an
+   * agent that was never delegated to, is `rejected`. Idempotent: pi answers `duplicate` to a second delivery.
+   */
+  async deliverChildRunSettled(msg: {
+    tenantId: string;
+    parentTaskId: number;
+    runId: string;
+    childAgentId: string;
+    status: string;
+  }): Promise<ParentDeliveryOutcome> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return "not_found";
+    if (msg.tenantId !== cfg.tenantId) return "rejected";
+    const owned = this.ctx.storage.sql
+      .exec(`SELECT 1 FROM children WHERE child_agent_id = ?1 LIMIT 1`, msg.childAgentId)
+      .toArray();
+    if (owned.length === 0) return "rejected";
+    if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
+    const result = await this.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, {
+      runId: msg.runId,
+      childAgentId: msg.childAgentId,
+      status: msg.status,
+      at: Date.now(),
+    });
+    return result === "invalid" ? "rejected" : result;
+  }
+
   async appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> {
     this.ensureSql();
     this.requireConfig();
@@ -2806,6 +3119,7 @@ export class AgentDO extends DurableObject<Env> {
   }> {
     this.ensureSql();
     const res = await this.ensurePiEngine().abortRuns(body);
+    this.ctx.waitUntil(this.drainParentNotifications());
     for (const runId of res.cancelledRunIds) {
       const followers = this.followerIdsFor(runId);
       if (followers.length > 0) {

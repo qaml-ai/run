@@ -102,6 +102,10 @@ export interface ToolDefinition {
   headers?: Record<string, string>;
   requiresApproval?: boolean;
   deferred?: boolean;
+  /** The webhook may answer `202 Accepted` and POST its result later to the callback in the request. */
+  async?: boolean;
+  /** How long to wait for the callback, in milliseconds (default one hour, 1 second to 24 hours). */
+  callbackTimeoutMs?: number;
 }
 export interface LocalTool<TArgs = Record<string, unknown>, TResult = unknown> extends Omit<ToolDefinition, "url"> {
   execute: (args: TArgs) => TResult | Promise<TResult>;

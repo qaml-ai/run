@@ -69,6 +69,26 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     let lastUser = -1;
     messages.forEach((m, i) => { if (m.role === "user") lastUser = i; });
     const userText = JSON.stringify(messages[lastUser]?.content ?? "");
+    if (/delegate-run/.test(userText)) {
+      if (messages.slice(lastUser + 1).some((m) => m.role === "tool")) {
+        sendChunk(res, body.model, { role: "assistant", content: "" }, null);
+        sendChunk(res, body.model, { content: "parent done" }, "stop");
+      } else {
+        sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+          index: 0, id: "call_delegate", type: "function",
+          function: { name: "delegate", arguments: JSON.stringify({ prompt: "child task: report", key: "budget-child" }) },
+        }] }, "tool_calls");
+      }
+      return;
+    }
+    if (/child task/.test(userText)) {
+      sendChunk(res, body.model, { role: "assistant", content: "" }, null);
+      for (let i = 0; i < 3; i++) sendChunk(res, body.model, { content: "child " }, null);
+      // The child answers a moment late, so a parent that holds its call (or parks) is visible in the totals.
+      await new Promise((r) => setTimeout(r, 300));
+      sendChunk(res, body.model, {}, "stop");
+      return;
+    }
     const wanted = /tools:(\d+)/.exec(userText);
     const done = messages.slice(lastUser + 1).filter((m) => m.role === "tool").length;
     if (wanted && done < Number(wanted[1])) {
@@ -181,6 +201,29 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   };
   console.log(`SQL_BUDGET text-1turn by table: ${byTable(text.agent.stats)}`);
   console.log(`SQL_BUDGET tools-5 by table: ${byTable(tools.agent.stats)}`);
+  // A delegation: the parent's `delegate` call runs a child agent and returns its answer. Both objects are metered
+  // (the parent, and the child, which a first run created and warmed). Reported, not budgeted: the point is the
+  // before/after of how the parent waits.
+  const deleg = await camel.agents.upsert("sql-budget-deleg", {
+    model: "openrouter/openai/gpt-4o-mini",
+    builtins: ["delegate"],
+  });
+  assert.equal((await deleg.run("delegate-run warm up")).status, "completed");
+  await new Promise((r) => setTimeout(r, 1_500));
+  const childId = (await camel.agents.list()).find((a) => a.key === "budget-child")?.id;
+  assert.ok(childId, "the delegation created its child agent");
+  await call("agent", deleg.id, "reset");
+  await call("agent", childId, "reset");
+  const delegRun = await deleg.run("delegate-run measured");
+  assert.equal(delegRun.status, "completed");
+  assert.match(delegRun.text, /parent done/);
+  await new Promise((r) => setTimeout(r, 1_500));
+  const parentStats = sum(await call<Stat[]>("agent", deleg.id, "snapshot"));
+  const childStats = sum(await call<Stat[]>("agent", childId, "snapshot"));
+  console.log(`SQL_BUDGET delegate-1: parentWritten=${parentStats.written} parentRead=${parentStats.read} childWritten=${childStats.written} childRead=${childStats.read} totalWritten=${parentStats.written + childStats.written}`);
+  console.log(`SQL_BUDGET delegate-1 parent by table: ${byTable(parentStats.stats)}`);
+  console.log(`SQL_BUDGET delegate-1 child by table: ${byTable(childStats.stats)}`);
+
   // camelRun's scheduler table, never the agents package's job queue.
   assert.ok(!text.agent.stats.some((s) => s.sql.includes("cf_agents_jobs")), "cf_agents_jobs is no longer used");
   assert.ok(!tools.agent.stats.some((s) => s.sql.includes("sqlite_master")), "no sqlite_master checks during a run");

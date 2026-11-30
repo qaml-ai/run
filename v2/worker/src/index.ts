@@ -95,7 +95,7 @@ import {
   handleUpdateVoiceCall,
   handleVoiceCallTranscript,
 } from "./voice-api.ts";
-import { toolIdentityKeys } from "./tool-identity.ts";
+import { toolIdentityKeys, verifyToolCallbackToken } from "./tool-identity.ts";
 import {
   ApiError,
   errorResponse,
@@ -1836,6 +1836,48 @@ async function readBoundedRequestText(request: Request, maxBytes: number): Promi
   }
   return new TextDecoder().decode(merged);
 }
+
+/**
+ * The callback of an async webhook tool: the tool's server POSTs the result of a call it answered with `202 Accepted`.
+ * Not a tenant API route: it is authenticated by the call's own bearer token (signed with the runtime's tool identity
+ * key, see `signToolCallbackToken`), which names the tenant, agent, run and call and expires with the call's wait.
+ * Idempotent: the first result wins, and a retry gets `200 {"status":"duplicate"}`.
+ */
+const MAX_TOOL_CALLBACK_BYTES = 1_100_000;
+app.post("/v2/tool-callbacks/:callId", async (c) => {
+  const header = c.req.header("authorization") ?? "";
+  const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1];
+  if (!token) throw new ApiError(401, "unauthorized", "A callback needs the bearer token sent with the call");
+  const claims = await verifyToolCallbackToken(c.env, token);
+  if (claims.callId !== c.req.param("callId")) {
+    throw new ApiError(403, "forbidden", "The token is for another call");
+  }
+  const raw = await readBoundedRequestText(c.req.raw, MAX_TOOL_CALLBACK_BYTES);
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new ApiError(400, "invalid_request", "The callback body must be JSON");
+  }
+  const record = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  const hasError = record !== null && "error" in record;
+  if (!record || (!hasError && !("result" in record))) {
+    throw new ApiError(400, "invalid_request", 'The callback body must be {"result": ...} or {"error": "..."}');
+  }
+  const outcome = await getAgentStub(c.env, claims.agent).deliverToolCallback({
+    tenantId: claims.tenant,
+    runId: claims.runId,
+    callId: claims.callId,
+    ok: !hasError,
+    ...(hasError
+      ? { error: typeof record.error === "string" ? record.error : JSON.stringify(record.error) }
+      : { result: (record.result ?? null) as never }),
+  });
+  if (outcome === "delivered") return c.json({ status: "accepted" }, 200);
+  if (outcome === "duplicate") return c.json({ status: "duplicate" }, 200);
+  if (outcome === "rejected") throw new ApiError(403, "forbidden", "The callback does not match the parked call");
+  throw new ApiError(410, "tool_call_closed", "The call is no longer waiting for a result (it finished, timed out or was cancelled)");
+});
 
 app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) => {
   const rawBody = await readBoundedRequestText(c.req.raw, MAX_CHANNEL_WEBHOOK_BYTES);

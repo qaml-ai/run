@@ -72,7 +72,9 @@ import {
   type OutputGrade,
 } from "./output-grader.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
-import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { executeAsyncWebhookTool, executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
   createCamelRunBillingExtension,
@@ -177,7 +179,13 @@ export interface PiAgentHost {
   isDestroying(): boolean;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
   hasWebSocketTool(name: string): boolean;
-  invokeWebSocketTool(name: string, args: Record<string, unknown>, callId: string): Promise<unknown>;
+  /** Sends a tool call to the client socket that registered `name`; `onSocket` runs first with that socket's id. */
+  dispatchWebSocketTool(
+    name: string,
+    args: Record<string, unknown>,
+    callId: string,
+    onSocket: (socketId: string) => void,
+  ): void;
   recordAndBroadcastEvent(
     runId: string | null,
     type: string,
@@ -202,6 +210,15 @@ export interface PiAgentHost {
   onRunSettled?(runId: string): void;
   /** pi's recovery crashed repeatedly and its wake was stopped: fail the runs it was working on. */
   failRunsForCrashLoop(strikes: number): void | Promise<void>;
+  /** A tool call parked on a signal until `untilAt`: the run watch leaves the run alone meanwhile. */
+  markParked?(
+    taskId: number,
+    runId: string,
+    kind: string,
+    untilAt: number,
+    extra?: { callId?: string; detail?: string },
+  ): void;
+  clearParked?(taskId: number, answered?: boolean): void;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 
@@ -1000,6 +1017,14 @@ export class PiAgentEngine {
 
     const host = this.host;
     const getActiveRunId = () => this.getOrRehydrateActiveTracker()?.runId;
+    const parkMarker: ParkMarker = {
+      mark: (info) =>
+        host.markParked?.(info.taskId, getActiveRunId() ?? "", info.kind, info.until, {
+          callId: info.callId,
+          ...(info.detail ? { detail: info.detail } : {}),
+        }),
+      clear: (taskId, answered) => host.clearParked?.(taskId, answered),
+    };
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
       tools.push(
@@ -1014,6 +1039,27 @@ export class PiAgentEngine {
             const curCfg = host.getConfig();
             const runId = getActiveRunId() ?? `run_${api.conversationId}`;
             let result: unknown;
+            if (spec.url && spec.async) {
+              const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {} };
+              return executeAsyncWebhookTool({
+                name: spec.name,
+                api,
+                context,
+                marker: parkMarker,
+                spec,
+                mintCallback: async (expiresAtMs) => ({
+                  url: toolCallbackUrl(host.env, api.callId),
+                  token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
+                }),
+                post: (callback) =>
+                  callWebhookTool(
+                    spec,
+                    { ...payload, callback: { ...callback, method: "POST" } },
+                    { env: host.env, agentId: curCfg.id, runId, signal: context.abortSignal },
+                  ),
+                format: formatCustomToolOutput,
+              });
+            }
             if (spec.url) {
               result = await executeWebhookTool(
                 spec,
@@ -1032,11 +1078,16 @@ export class PiAgentEngine {
                 },
               );
             } else if (host.hasWebSocketTool(spec.name)) {
-              result = await host.invokeWebSocketTool(
-                spec.name,
-                (args ?? {}) as Record<string, unknown>,
-                api.callId,
-              );
+              return executeWebSocketTool({
+                name: spec.name,
+                args: (args ?? {}) as Record<string, unknown>,
+                api,
+                context,
+                marker: parkMarker,
+                hasSocket: (n) => host.hasWebSocketTool(n),
+                dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
+                format: formatCustomToolOutput,
+              });
             } else {
               throw new Error(
                 `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
@@ -1226,6 +1277,11 @@ export class PiAgentEngine {
           env: this.host.env,
           getConfig: () => this.host.getConfig(),
           getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
+          onPark: ({ taskId, kind, until }) => {
+            const runId = this.getOrRehydrateActiveTracker()?.runId;
+            if (runId) this.host.markParked?.(taskId, runId, kind, until);
+          },
+          onUnpark: (taskId) => this.host.clearParked?.(taskId),
           getRemainingBudgetUsd: () => {
             const tracker = this.getOrRehydrateActiveTracker();
             if (!tracker) return undefined;
@@ -2875,6 +2931,19 @@ export class PiAgentEngine {
       await handle.stop().catch(() => {});
     }
     return tracker.runId;
+  }
+
+  /**
+   * Deliver a signal to a parked pi task (a child run that settled, a client tool result, a webhook callback).
+   * The caller has authenticated the sender; pi keeps a value that arrives before the task parks.
+   */
+  async deliverSignal<T>(
+    taskId: number,
+    token: import("@earendil-works/pi-durable").SignalToken<T>,
+    key: string,
+    value: T,
+  ): Promise<import("@earendil-works/pi-durable").SignalResult> {
+    return this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
   }
 
   async supersedePendingInputRuns(actor?: string): Promise<string[]> {

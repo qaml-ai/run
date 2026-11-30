@@ -11,6 +11,7 @@ import {
   type HarnessOptions,
   type InputEntry,
   type SettledSubmissionRecord,
+  type SignalResult,
   type SignalToken,
   type TaskId,
   type UserInput,
@@ -497,7 +498,7 @@ export class PiHarnessHost {
   }
 
   /** Deliver `value` to pi task `taskId` under `key`, for a tool parked on that signal. */
-  async signal<T>(taskId: TaskId, token: SignalToken<T>, key: string, value: T): Promise<unknown> {
+  async signal<T>(taskId: TaskId, token: SignalToken<T>, key: string, value: T): Promise<SignalResult> {
     const pi = await this.pi();
     return this.admit(() => pi.signal(taskId, token, key, value, BG));
   }

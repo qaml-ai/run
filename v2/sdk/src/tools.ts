@@ -17,6 +17,8 @@ export function toWireToolDefinition(tool: ToolDefinition | LocalTool<any, any>)
   if ("url" in tool && tool.url !== undefined) def.url = tool.url;
   if (tool.headers !== undefined) def.headers = tool.headers;
   if (tool.requiresApproval !== undefined) def.requiresApproval = tool.requiresApproval;
+  if ("async" in tool && tool.async !== undefined) def.async = tool.async;
+  if ("callbackTimeoutMs" in tool && tool.callbackTimeoutMs !== undefined) def.callbackTimeoutMs = tool.callbackTimeoutMs;
   return def;
 }
 
