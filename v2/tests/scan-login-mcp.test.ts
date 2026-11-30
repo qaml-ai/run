@@ -106,6 +106,7 @@ test("scan admin MCP forwards the five bounded operations and returns the mint c
     const forwarded = calls.at(-1)!;
     assert.equal(new URL(forwarded.url).pathname, "/__scan/admin");
     assert.equal(forwarded.method, "POST");
+    assert.equal(forwarded.redirect, "manual");
     assert.equal(forwarded.headers.get("Authorization"), `Bearer ${admin}`);
     assert.equal(forwarded.headers.get("Cookie"), null);
     assert.equal(forwarded.headers.get("X-Admin-Key"), null);
