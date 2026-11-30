@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
+import { createConsoleSessionCookie } from "../../shared/console-session.ts";
+import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
-import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
+import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
@@ -27,7 +29,6 @@ import {
   type Env,
   type ProviderApiStyle,
   type ProviderCredentials,
-  type RpcStub,
 } from "./types.ts";
 
 export interface TenantProfile {
@@ -275,6 +276,10 @@ function roundUsd(value: number): number {
   return Number(value.toFixed(8));
 }
 
+export function isScanLoginTenantId(tenantId: string): boolean {
+  return /^tnt_scan_[a-f0-9]{32}$/.test(tenantId);
+}
+
 const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
 const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 
@@ -286,6 +291,7 @@ export class TenantDO extends DurableObject<Env> {
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
+  private scanLoginSchemaReady = false;
   private lastKeyTouchAt = new Map<string, number>();
   private channelMutation: Promise<unknown> = Promise.resolve();
 
@@ -631,6 +637,7 @@ export class TenantDO extends DurableObject<Env> {
       }>(`SELECT * FROM tenant_profile WHERE id = 1`)
       .toArray()[0];
     if (!row) return null;
+    if (isScanLoginTenantId(row.tenant_id) && this.scanLoginAccountStatus() === "removed") return null;
     return {
       id: row.tenant_id,
       name: row.name,
@@ -767,9 +774,15 @@ export class TenantDO extends DurableObject<Env> {
   private async ensureAbuseIdentity():Promise<TenantAbuseControls> {
     const controls=this.abuseControls();
     if(!controls.hasIdentity()) {
-      const identity=await getTenantStub(this.env,"__console_accounts__").getAbuseRegistration(this.requireProfile().id);
-      if(identity===undefined) throw new Error("Abuse registration temporarily unavailable");
-      controls.configure(identity ?? {kind:"operator_made",email:null,verified:false,provider:null});
+      const tenantId = this.requireProfile().id;
+      if (isScanLoginTenantId(tenantId) && this.scanLoginAccountStatus() === "active") {
+        // Dedicated scan accounts stay out of the signup directory and use normal new-tenant admission.
+        controls.configure({ kind: "self_serve", email: null, verified: false, provider: null });
+      } else {
+        const identity = await getTenantStub(this.env, CONSOLE_ACCOUNTS_DO_NAME).getAbuseRegistration(tenantId);
+        if (identity === undefined) throw new Error("Abuse registration temporarily unavailable");
+        controls.configure(identity ?? { kind: "operator_made", email: null, verified: false, provider: null });
+      }
     }
     controls.expireStorageReservations();
     await this.scheduleAbuseStorageMaintenance(controls);
@@ -969,7 +982,11 @@ export class TenantDO extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
     let controls:TenantAbuseControls;
-    try { controls=await this.ensureAbuseIdentity(); }
+    try {
+      this.ensureSql();
+      if (this.scanLoginAccountStatus() === "removed") return;
+      controls=await this.ensureAbuseIdentity();
+    }
     catch {
       console.warn({event:"abuse_alarm_unavailable"});
       try { await this.ctx.storage.setAlarm(Date.now()+60_000); } catch { /* A later admission retries storage. */ }
@@ -1150,14 +1167,13 @@ export class TenantDO extends DurableObject<Env> {
     return this.verifyAgentTokenSync(profile, agentId, tokenHash);
   }
 
-  async createApiKey(input: {
+  private insertApiKey(input: {
     id: string;
     name: string;
     prefix: string;
     keyHash: string;
     scopes: string[];
-  }): Promise<ApiKeyView> {
-    this.requireProfile();
+  }): ApiKeyView {
     const createdAt = Date.now();
     this.ctx.storage.sql.exec(
       `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at)
@@ -1169,7 +1185,6 @@ export class TenantDO extends DurableObject<Env> {
       JSON.stringify(input.scopes),
       createdAt,
     );
-    this.lastKeyTouchAt.set(input.id, createdAt);
     return {
       id: input.id,
       name: input.name,
@@ -1178,6 +1193,13 @@ export class TenantDO extends DurableObject<Env> {
       createdAt,
       lastUsedAt: null,
     };
+  }
+
+  async createApiKey(input: Parameters<TenantDO["insertApiKey"]>[0]): Promise<ApiKeyView> {
+    this.requireProfile();
+    const key = this.insertApiKey(input);
+    this.lastKeyTouchAt.set(input.id, key.createdAt);
+    return key;
   }
 
   async listApiKeys(): Promise<ApiKeyView[]> {
@@ -3783,7 +3805,146 @@ export class TenantDO extends DurableObject<Env> {
     return row ? { callId: row.call_id, tenantId: row.tenant_id, state: row.state } : null;
   }
 
+  // ---- Scan login (dedicated tenant) ----
+
+  private ensureScanLoginTables(): void {
+    if (this.scanLoginSchemaReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS scan_login_tokens (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS scan_login_audit (
+        id INTEGER PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        ip TEXT NOT NULL,
+        token_hash_prefix TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    this.scanLoginSchemaReady = true;
+  }
+
+  private scanLoginAccountStatus(): string | undefined {
+    return this.ctx.storage.sql.exec<{ v: string }>(
+      "SELECT v FROM tenant_kv WHERE k = 'scan_login_account'",
+    ).toArray()[0]?.v;
+  }
+
+  private readScanLoginAccount() {
+    const profile = this.readProfileOrNull();
+    if (!profile || !isScanLoginTenantId(profile.id) || this.scanLoginAccountStatus() !== "active") return null;
+    return { id: profile.id, name: profile.name, createdAt: profile.createdAt };
+  }
+
+  async listScanLoginAccounts() {
+    const account = this.readScanLoginAccount();
+    return { accounts: account ? [account] : [] };
+  }
+
+  async createScanLoginAccount(tenantId: string) {
+    this.ensureSql();
+    if (!isScanLoginTenantId(tenantId) || this.ctx.id.toString() !== this.env.TENANT_DO.idFromName(tenantId).toString()) {
+      return null;
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const account = this.readScanLoginAccount();
+      if (account) return { account, created: false };
+      if (this.scanLoginAccountStatus() || this.readProfileOrNull()) return null;
+      const createdAt = Date.now();
+      const name = "Scan login";
+      const sql = this.ctx.storage.sql;
+      sql.exec(
+        `INSERT INTO tenant_profile
+           (id, tenant_id, name, tier, balance_usd, monthly_cap_usd, concurrency_limit, rate_limit_rpm, created_at)
+         VALUES (1, ?1, ?2, 'pro', 0, 1, 1, 120, ?3)`,
+        tenantId, name, createdAt,
+      );
+      sql.exec("INSERT INTO tenant_kv (k, v) VALUES ('scan_login_account', 'active')");
+      sql.exec("INSERT INTO tenant_kv (k, v) VALUES ('infra_credit_imported', ?1)", String(createdAt));
+      return { account: { id: tenantId, name, createdAt }, created: true };
+    });
+  }
+
+  async removeScanLoginAccount(): Promise<boolean> {
+    if (!this.readScanLoginAccount()) return false;
+    this.ensureScanLoginTables();
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("UPDATE tenant_kv SET v = 'removed' WHERE k = 'scan_login_account'");
+      sql.exec("DELETE FROM scan_login_tokens");
+      sql.exec("DELETE FROM api_keys");
+      return true;
+    });
+  }
+
+  async storeScanLoginToken(id: string, hash: string): Promise<number | null> {
+    if (!this.readScanLoginAccount()) return null;
+    this.ensureScanLoginTables();
+    return this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      const expiresAt = now + SCAN_LOGIN_TTL_SECONDS * 1000;
+      this.ctx.storage.sql.exec("DELETE FROM scan_login_tokens WHERE expires_at <= ?1", now);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO scan_login_tokens (id, token_hash, expires_at) VALUES (?1, ?2, ?3)", id, hash, expiresAt,
+      );
+      return expiresAt;
+    });
+  }
+
+  async revokeScanLoginToken(id: string): Promise<boolean> {
+    if (!this.readScanLoginAccount()) return false;
+    this.ensureScanLoginTables();
+    return this.ctx.storage.sql.exec(
+      "DELETE FROM scan_login_tokens WHERE id = ?1 RETURNING id", id,
+    ).toArray().length > 0;
+  }
+
+  async redeemScanLoginToken(hash: string, ip: string, requestUrl: string): Promise<string | null> {
+    const account = this.readScanLoginAccount();
+    const secret = this.env.CONSOLE_SESSION_SECRET;
+    if (!account || !secret) return null;
+    this.ensureScanLoginTables();
+    const sql = this.ctx.storage.sql;
+    if (!sql.exec(
+      "SELECT 1 FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2", hash, Date.now(),
+    ).toArray().length) return null;
+
+    // Prepare the normal stateless cookie before modifying SQLite. Its API key is the durable
+    // session credential, so the cookie becomes usable only when this transaction commits.
+    const key = await mintTenantApiKey(account.id);
+    const cookie = await createConsoleSessionCookie(
+      { tenantId: account.id, apiKey: key.token, name: account.name },
+      secret,
+      new URL(requestUrl),
+    );
+    return this.ctx.storage.transactionSync(() => {
+      const now = Date.now();
+      if (!this.readScanLoginAccount()) return null;
+      const redeemed = sql.exec(
+        "DELETE FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2 RETURNING id", hash, now,
+      ).toArray();
+      if (!redeemed.length) return null;
+      this.insertApiKey({ id: key.id, name: "scan-login-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      sql.exec(
+        "INSERT INTO scan_login_audit (account_id, ip, token_hash_prefix, created_at) VALUES (?1, ?2, ?3, ?4)",
+        account.id, ip, hash.slice(0, 12), now,
+      );
+      return cookie;
+    });
+  }
+
   // ---- 10. Console Accounts Directory (used on singleton TenantDO "__console_accounts__") ----
+
+  async hasScanLoginAccountConflict(tenantId: string): Promise<boolean> {
+    this.ensureConsoleAccountTables();
+    return this.ctx.storage.sql.exec(
+      `SELECT 1 FROM ops_tenants WHERE tenant_id = ?1
+       UNION ALL SELECT 1 FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
+      tenantId,
+    ).toArray().length > 0;
+  }
 
   private ensureConsoleAccountTables(): void {
     if (this.consoleAccountsSchemaReady) return;
@@ -4194,6 +4355,9 @@ export class TenantDO extends DurableObject<Env> {
     name?: string | null;
     sealedConsoleKey?: string | null;
   }): Promise<{ id: string; tenantId: string; linkedKeys: string[] }> {
+    if (isScanLoginTenantId(input.tenantId)) {
+      throw new ApiError(403, "forbidden", "Scan accounts cannot be linked to console identities");
+    }
     this.ensureConsoleAccountTables();
     const now = Date.now();
     const keys = [...new Set(input.identityKeys.filter(Boolean))];
@@ -4267,6 +4431,9 @@ export class TenantDO extends DurableObject<Env> {
     const tenantId = input.tenantId.trim();
     if (!tenantId) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
+    }
+    if (isScanLoginTenantId(tenantId)) {
+      throw new ApiError(403, "forbidden", "Scan accounts cannot be registered in operations");
     }
     const existing = this.ctx.storage.sql
       .exec<{

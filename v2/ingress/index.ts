@@ -1,7 +1,9 @@
 import { clearSessionCookies, handleConsoleRequest, readConsoleSessionFromRequest, type ConsoleEnv } from "./console.ts";
 import { authorizeOperatorIdentity, handleOpsRequest, type OpsEnv } from "./ops.ts";
+import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
+import { SCAN_LOGIN_HOST, SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
 
-export interface Env extends ConsoleEnv, OpsEnv {
+export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv {
   V2: { fetch(request: Request): Promise<Response> };
   AGENT_OPENAI_APPS_CHALLENGE?: string;
 }
@@ -85,6 +87,11 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { hostname, pathname } = new URL(request.url);
+    // Scan redemption is available only through the dedicated edge Worker.
+    if (isApiHost(hostname) && pathname.startsWith(SCAN_LOGIN_PATH)) return scanLoginNotFound();
+    if (hostname === SCAN_LOGIN_HOST && pathname === SCAN_LOGIN_MCP_PATH) {
+      return handleScanLoginMcpRequest(request, env);
+    }
     if (hostname === "run.camelai.com" && (pathname === "/v2" || pathname.startsWith("/v2/"))) {
       return env.V2.fetch(request);
     }

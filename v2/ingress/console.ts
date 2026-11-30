@@ -9,6 +9,12 @@
  */
 
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
+import {
+  buildCookie, COOKIE_NAME, createConsoleSessionCookie, deriveSessionKey, fromBase64Url,
+  openConsoleSession, toBase64Url, type SessionPayload,
+} from "../shared/console-session.ts";
+
+export { openConsoleSession, sealConsoleSession, type ConsoleProvider, type SessionPayload } from "../shared/console-session.ts";
 
 export interface ConsoleEnv {
   ASSETS?: { fetch(request: Request): Promise<Response> };
@@ -28,20 +34,17 @@ export interface ConsoleEnv {
   GOOGLE_ISSUER?: string;
 }
 
-const COOKIE_NAME = "cr_console";
 const GITHUB_STATE_COOKIE = "cr_oauth_state";
 const GOOGLE_STATE_COOKIE = "cr_google_oauth";
 const NEXT_COOKIE = "cr_oauth_next";
 const SOURCE_COOKIE = "cr_oauth_source";
 const SIGNUP_COOKIE = "cr_oauth_signup";
 const CONSOLE_HEADER = "x-agent-runtime-console";
-const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const OAUTH_STATE_TTL_SECONDS = 600;
 const GOOGLE_DEFAULT_ISSUER = "https://accounts.google.com";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const keyCache = new Map<string, Promise<CryptoKey>>();
 
 interface OidcDiscovery {
   authorization_endpoint: string;
@@ -68,21 +71,6 @@ const SECURITY_HEADERS: Record<string, string> = {
   ].join("; "),
 };
 
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function fromBase64Url(input: string): Uint8Array {
-  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
-  const binary = atob(normalized + pad);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
-
 function randomBase64Url(byteLength: number): string {
   const buf = new Uint8Array(byteLength);
   crypto.getRandomValues(buf);
@@ -101,76 +89,6 @@ function constantTimeEqual(a: string, b: string): boolean {
   let diff = ba.length ^ bb.length;
   for (let i = 0; i < len; i++) diff |= (ba[i] ?? 0) ^ (bb[i] ?? 0);
   return diff === 0;
-}
-
-function deriveSessionKey(secret: string): Promise<CryptoKey> {
-  let cached = keyCache.get(secret);
-  if (!cached) {
-    cached = (async () => {
-      const digest = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-console-session-v2:${secret}`));
-      return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-    })();
-    keyCache.set(secret, cached);
-  }
-  return cached;
-}
-
-export type ConsoleProvider = "github" | "google" | "password";
-
-export interface SessionPayload {
-  tenantId?: string;
-  apiKey: string;
-  email?: string | null;
-  login?: string | null;
-  name?: string | null;
-  provider?: ConsoleProvider;
-  /** Email/login came from the sign-in provider, not stored account metadata. */
-  identityVerified?: boolean;
-  providerId?: string;
-  verifiedEmails?: string[];
-  exp: number;
-}
-
-export async function sealConsoleSession(payload: SessionPayload, secret: string): Promise<string> {
-  const key = await deriveSessionKey(secret);
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(iv);
-  const plain = encoder.encode(JSON.stringify(payload));
-  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
-  return `v2.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(cipher))}`;
-}
-
-export async function openConsoleSession(token: string, secret: string, now = Date.now()): Promise<SessionPayload | null> {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 3 || parts[0] !== "v2") return null;
-    const key = await deriveSessionKey(secret);
-    const iv = fromBase64Url(parts[1]!);
-    const cipher = fromBase64Url(parts[2]!);
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv as BufferSource }, key, cipher as BufferSource);
-    const parsed = JSON.parse(decoder.decode(plain)) as Partial<SessionPayload>;
-    if (typeof parsed.apiKey !== "string" || !parsed.apiKey.startsWith("cr_live_")) return null;
-    if (typeof parsed.exp !== "number" || parsed.exp <= now) return null;
-    return {
-      tenantId: typeof parsed.tenantId === "string" ? parsed.tenantId : undefined,
-      apiKey: parsed.apiKey,
-      email: typeof parsed.email === "string" ? parsed.email : null,
-      login: typeof parsed.login === "string" ? parsed.login : null,
-      name: typeof parsed.name === "string" ? parsed.name : null,
-      provider:
-        parsed.provider === "github" || parsed.provider === "google" || parsed.provider === "password"
-          ? parsed.provider
-          : undefined,
-      ...(parsed.identityVerified === true ? { identityVerified: true } : {}),
-      ...(typeof parsed.providerId === "string" ? { providerId: parsed.providerId } : {}),
-      ...(parsed.identityVerified === true && Array.isArray(parsed.verifiedEmails)
-        ? { verifiedEmails: parsed.verifiedEmails.filter((email): email is string => typeof email === "string" && email.includes("@")).slice(0, 100) }
-        : {}),
-      exp: parsed.exp,
-    };
-  } catch {
-    return null;
-  }
 }
 
 interface OAuthSignupContext {
@@ -247,16 +165,6 @@ export async function readConsoleSessionFromRequest(
   const raw = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
   if (!raw) return null;
   return openConsoleSession(raw, env.CONSOLE_SESSION_SECRET);
-}
-
-function isLocalHttp(url: URL): boolean {
-  return url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
-}
-
-function buildCookie(name: string, value: string, url: URL, maxAge: number, path = "/"): string {
-  const parts = [`${name}=${value}`, `Path=${path}`, "HttpOnly", "SameSite=Lax", `Max-Age=${maxAge}`];
-  if (!isLocalHttp(url)) parts.push("Secure");
-  return parts.join("; ");
 }
 
 export function clearSessionCookies(url: URL): string[] {
@@ -717,7 +625,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         ? acct.data.previouslyVerifiedEmails ?? []
         : verifiedEmails;
       const sessionEmail = verifiedEmail ?? sessionVerifiedEmails.find(email => email.toLowerCase() === acct.data.email?.toLowerCase()) ?? sessionVerifiedEmails[0] ?? null;
-      const sealed = await sealConsoleSession(
+      const sessionCookie = await createConsoleSessionCookie(
         {
           tenantId: acct.data.tenantId,
           apiKey: acct.data.apiKey,
@@ -728,17 +636,17 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
           identityVerified: sessionVerifiedEmails.length > 0,
           providerId: String(user.id),
           verifiedEmails: sessionVerifiedEmails,
-          exp: Date.now() + SESSION_TTL_SECONDS * 1000,
         },
         env.CONSOLE_SESSION_SECRET!,
+        url,
       );
       const nextUrl = next ? new URL(next, url.origin) : null;
       if (emailVerificationUnavailable && sessionVerifiedEmails.length === 0 && (nextUrl?.pathname.startsWith("/ops") || nextUrl?.searchParams.get("resource")?.endsWith("/ops/mcp"))) {
-        return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...clear, buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/")], next);
+        return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...clear, sessionCookie], next);
       }
       return redirectWithCookies(next ?? "/console/", [
         ...clear,
-        buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),
+        sessionCookie,
       ]);
     } catch (caught) {
       return failAuthRedirect(caught instanceof Error ? caught.message : "GitHub sign-in failed", clear, next);
@@ -885,7 +793,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       });
       if (!acct.ok) throw new Error(acct.message);
 
-      const sealed = await sealConsoleSession(
+      const sessionCookie = await createConsoleSessionCookie(
         {
           tenantId: acct.data.tenantId,
           apiKey: acct.data.apiKey,
@@ -894,13 +802,13 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
           name: acct.data.name ?? (typeof claims.name === "string" ? claims.name : claims.email),
           provider: "google",
           identityVerified: true,
-          exp: Date.now() + SESSION_TTL_SECONDS * 1000,
         },
         env.CONSOLE_SESSION_SECRET!,
+        url,
       );
       return redirectWithCookies(next ?? "/console/", [
         ...clear,
-        buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),
+        sessionCookie,
       ]);
     } catch (caught) {
       return failAuthRedirect(caught instanceof Error ? caught.message : "Google sign-in failed", clear, next);
@@ -926,7 +834,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       return jsonError(acct.status === 401 ? 401 : acct.status, acct.code, acct.message);
     }
     const next = typeof body?.next === "string" ? safeNextPath(body.next) : undefined;
-    const sealed = await sealConsoleSession(
+    const sessionCookie = await createConsoleSessionCookie(
       {
         tenantId: acct.data.tenantId,
         apiKey: acct.data.apiKey,
@@ -934,16 +842,16 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         login: acct.data.login ?? acct.data.email,
         name: acct.data.name,
         provider: "password",
-        exp: Date.now() + SESSION_TTL_SECONDS * 1000,
       },
       env.CONSOLE_SESSION_SECRET!,
+      url,
     );
     return Response.json(
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
       {
         headers: {
           "Cache-Control": "no-store",
-          "Set-Cookie": buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),
+          "Set-Cookie": sessionCookie,
         },
       },
     );
@@ -984,7 +892,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       return jsonError(acct.status, acct.code, acct.message);
     }
     const next = typeof body?.next === "string" ? safeNextPath(body.next) : undefined;
-    const sealed = await sealConsoleSession(
+    const sessionCookie = await createConsoleSessionCookie(
       {
         tenantId: acct.data.tenantId,
         apiKey: acct.data.apiKey,
@@ -992,9 +900,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         login: acct.data.login ?? acct.data.email,
         name: acct.data.name,
         provider: "password",
-        exp: Date.now() + SESSION_TTL_SECONDS * 1000,
       },
       env.CONSOLE_SESSION_SECRET!,
+      url,
     );
     return Response.json(
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
@@ -1002,7 +910,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         status: 201,
         headers: {
           "Cache-Control": "no-store",
-          "Set-Cookie": buildCookie(COOKIE_NAME, sealed, url, SESSION_TTL_SECONDS, "/"),
+          "Set-Cookie": sessionCookie,
         },
       },
     );
