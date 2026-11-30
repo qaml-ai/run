@@ -11,6 +11,21 @@ Date.now = () => realNow() + clockOffset;
 export class AgentDO extends BaseAgentDO {
   advanceClock(ms: number): void { clockOffset += ms; }
 
+  /**
+   * Kill the isolate as an out-of-memory recovery would: pi:active due and armed (as when pi works), the
+   * alarm shortly after, and no clean shutdown.
+   */
+  async crashWithActiveRow(): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO camelrun_alarm_jobs (id, fn, time, payload, interval_ms, errors) VALUES ('pi:active', 'pi_wake', ?, NULL, 60000, 0)
+       ON CONFLICT(id) DO UPDATE SET time = excluded.time`,
+      Date.now() - 1,
+    );
+    await this.ctx.storage.setAlarm(Date.now() + 200);
+    await this.ctx.storage.sync();
+    this.ctx.abort("test: recovery ran out of memory");
+  }
+
   /** camelRun's own rows, never pi's tables. */
   gateState(runId: string) {
     const sql = this.ctx.storage.sql;

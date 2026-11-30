@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer, type ServerResponse } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +34,33 @@ interface GateState {
 }
 
 test("pi gate fixes", { timeout: 240_000 }, async (t) => {
+  // A provider whose generation for a prompt containing LOOP never answers, as a model call that exhausts
+  // the isolate's memory every time; any other prompt gets a plain answer.
+  const provider = { loops: 0, release: false, held: [] as ServerResponse[] };
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model: string; messages: Array<{ content?: unknown }> };
+    const text = JSON.stringify(body.messages.map((m) => m.content));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const chunk = (delta: object, finish: string | null) => res.write(`data: ${JSON.stringify({
+      id: "c", object: "chat.completion.chunk", created: 1, model: body.model,
+      choices: [{ index: 0, delta, finish_reason: finish }],
+      ...(finish ? { usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } } : {}),
+    })}\n\n`);
+    if (text.includes("LOOP") && !provider.release) {
+      provider.loops += 1;
+      chunk({ role: "assistant", content: "" }, null);
+      provider.held.push(res);
+      return;
+    }
+    chunk({ role: "assistant", content: "fine" }, null);
+    chunk({}, "stop");
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const providerUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const directory = mkdtempSync(join(tmpdir(), "camelrun-pi-gate-fixes-"));
   const config = join(directory, "wrangler.json");
   writeFileSync(config, JSON.stringify({
@@ -57,8 +85,10 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     rmSync(directory, { recursive: true, force: true });
   });
   const baseUrl = (await worker.url).origin;
+  t.after(() => { for (const res of provider.held) res.destroy(); server.closeAllConnections(); server.close(); });
   const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "gate-fixes", initialCreditsUsd: 10 });
   const camel = new CamelRun({ baseUrl, apiKey });
+  await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });
   t.after(() => camel.close());
 
   const gate = async <T>(agentId: string, method: string, ...args: unknown[]): Promise<T> => {
@@ -135,5 +165,57 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     assert.equal(record.status, "completed", JSON.stringify(record.error));
     assert.equal(record.inputs[0]?.status, "expired");
     await assert.rejects(() => agent.answerInput(input.id, { approved: true }), /already expired|resolved|409/i, "a late answer is refused");
+  });
+
+  await t.test("the crash-loop breaker trips after 3 strikes, fails the run, and resets on success", async () => {
+    const strikes = async (agentId: string, runId: string) => {
+      const kv = (await gate<GateState>(agentId, "gateState", runId)).kv;
+      const raw = kv.find((r) => r.k === "pi_crash_strikes")?.v;
+      return { n: raw ? (JSON.parse(raw) as { n: number }).n : 0, sealed: kv.some((r) => r.k === "pi_crash_sealed") };
+    };
+    const agent = await camel.agents.upsert("crash-loop", { model: "openrouter/openai/gpt-4o-mini", builtins: [] });
+    const queued = await agent.submit("LOOP forever");
+    await eventually(() => provider.loops >= 1, "the first attempt never reached the provider");
+    assert.deepEqual(await strikes(agent.id, queued.id), { n: 0, sealed: false }, "no strike before any crash");
+    const crash = async (agentId = agent.id) => {
+      try { await gate(agentId, "crashWithActiveRow"); } catch { /* the isolate died */ }
+    };
+    // Each death leaves pi:active armed; the alarm opens pi in a fresh isolate (a strike) and recovery
+    // "runs out of memory" again.
+    for (const n of [1, 2]) {
+      await crash();
+      await eventually(async () => (await strikes(agent.id, queued.id)).n === n, `strike ${n} was not recorded`, 8_000);
+    }
+    const loopsBefore = provider.loops;
+    await crash();
+    await eventually(async () => (await gate<GateState>(agent.id, "gateState", queued.id)).run?.status === "failed",
+      "the third strike did not fail the run", 8_000);
+    const state = await gate<GateState>(agent.id, "gateState", queued.id);
+    assert.equal(JSON.parse(state.run!.error_json!).code, "recovery_crash_loop");
+    assert.ok(state.events.includes("run_failed"));
+    assert.equal((await strikes(agent.id, queued.id)).sealed, true);
+    const jobs = (await (await fetch(`${baseUrl}/test-wake/${agent.id}/state`)).json()) as { jobs: Array<{ id: string }> };
+    assert.deepEqual(jobs.jobs.filter((j) => j.id.startsWith("pi:")), [], "pi's wake jobs are gone");
+    // Nothing wakes pi again: no further model call from a late alarm.
+    await control(agent.id, "fire");
+    await delay(500);
+    assert.ok(provider.loops <= loopsBefore + 1, "no more model calls after the breaker tripped");
+
+    // A new request lifts the seal (its turn queues behind pi's own copy of the stuck run, which only
+    // pi's restart limit ends).
+    await agent.submit("say fine");
+    assert.equal((await strikes(agent.id, queued.id)).sealed, false, "a new request lifts the seal");
+
+    // A successful completion clears the count: one strike, then the model answers and the run settles.
+    const other = await camel.agents.upsert("crash-reset", { model: "openrouter/openai/gpt-4o-mini", builtins: [] });
+    const second = await other.submit("LOOP once");
+    await eventually(() => provider.loops >= 2, "the second agent's attempt never reached the provider");
+    await crash(other.id);
+    await eventually(async () => (await strikes(other.id, second.id)).n === 1, "the strike was not recorded");
+    provider.release = true;
+    for (const res of provider.held) res.destroy();
+    await eventually(async () => (await gate<GateState>(other.id, "gateState", second.id)).run?.status === "completed",
+      "the run did not complete once the model answered", 60_000);
+    assert.deepEqual(await strikes(other.id, second.id), { n: 0, sealed: false }, "a settled run resets the count");
   });
 });

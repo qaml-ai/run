@@ -37,6 +37,35 @@ export const PI_WAKE_FN = "pi_wake";
  */
 export const PI_ACTIVE_INTERVAL_MS = 60_000;
 
+/**
+ * Memory-limit breaker. A wake of pi that finds `pi:active` still armed means the last isolate died with pi
+ * working (a crash, an out-of-memory kill, a deploy). Each such open is a strike; a run whose recovery always
+ * runs out of memory would otherwise loop through alarm retries until pi's `restartLimit`, re-running model
+ * calls each time. The agents package sealed a wake after 3 such strikes; so does this host. A strike older
+ * than the window starts the count again (a long run that sees an odd restart is not a loop), and a run settling
+ * clears it (pi going idle does not: a retry backoff parks it too).
+ */
+export const PI_CRASH_STRIKE_LIMIT = 3;
+export const PI_CRASH_STRIKE_WINDOW_MS = 15 * 60_000;
+export const PI_CRASH_STRIKES_KEY = "pi_crash_strikes";
+export const PI_CRASH_SEALED_KEY = "pi_crash_sealed";
+
+export class PiCrashLoopError extends Error {
+  readonly code = "recovery_crash_loop";
+  readonly strikes: number;
+  constructor(strikes: number) {
+    super(`pi recovery crashed ${strikes} times in a row; its wake is stopped`);
+    this.strikes = strikes;
+  }
+}
+
+/** A small string store for the breaker (camelRun's `runtime_kv`). */
+export interface PiKv {
+  get(key: string): string | undefined;
+  set(key: string, value: string): void;
+  delete(key: string): void;
+}
+
 type SqliteStorage = Awaited<ReturnType<typeof openDurableObjectSqliteStorage>>;
 
 export type PiOperationResult =
@@ -53,6 +82,10 @@ export interface PiHarnessHostOptions {
   /** pi went idle (`pi:active` was cancelled). Called after the current call; may be async. */
   readonly onIdle?: () => unknown;
   readonly now?: () => number;
+  /** Where the crash-loop breaker keeps its strikes. Without it the breaker is off. */
+  readonly kv?: PiKv;
+  /** pi's wake was stopped after repeated crashes during recovery. Fail the active run here. */
+  readonly onCrashLoop?: (strikes: number) => unknown;
 }
 
 interface Opened {
@@ -92,6 +125,8 @@ export class PiHarnessHost {
   private readonly isDestroying: () => boolean;
   private readonly onIdle: (() => unknown) | undefined;
   private readonly now: () => number;
+  private readonly kv: PiKv | undefined;
+  private readonly onCrashLoop: ((strikes: number) => unknown) | undefined;
   private opening: Promise<Opened> | undefined;
   private opened: Opened | undefined;
   private lastClose: Promise<unknown> = Promise.resolve();
@@ -103,6 +138,59 @@ export class PiHarnessHost {
     this.isDestroying = options.isDestroying ?? (() => false);
     this.onIdle = options.onIdle;
     this.now = options.now ?? Date.now;
+    this.kv = options.kv;
+    this.onCrashLoop = options.onCrashLoop;
+  }
+
+  /** Whether the breaker stopped pi's wake. */
+  isSealed(): boolean {
+    return this.kv?.get(PI_CRASH_SEALED_KEY) !== undefined;
+  }
+
+  /** A run settled: recovery got through, so the count starts again. */
+  noteRunSettled(): void {
+    this.kv?.delete(PI_CRASH_STRIKES_KEY);
+  }
+
+  /** A new run starts: forget the strikes and lift the seal. */
+  clearCrashLoop(): void {
+    this.kv?.delete(PI_CRASH_STRIKES_KEY);
+    this.kv?.delete(PI_CRASH_SEALED_KEY);
+  }
+
+  /**
+   * Called before the first open in an isolate. Throws `PiCrashLoopError` once sealed, and seals on the
+   * third consecutive recovery that ends with the isolate dying.
+   */
+  private checkCrashLoop(): void {
+    const kv = this.kv;
+    if (!kv) return;
+    if (this.isSealed()) throw new PiCrashLoopError(PI_CRASH_STRIKE_LIMIT);
+    if (!this.jobs.get(PI_ACTIVE_JOB)) return; // pi was idle or parked: no recovery, no strike
+    const now = this.now();
+    let strikes = 0;
+    try {
+      const prev = JSON.parse(kv.get(PI_CRASH_STRIKES_KEY) ?? "null") as { n: number; at: number } | null;
+      if (prev && now - prev.at <= PI_CRASH_STRIKE_WINDOW_MS) strikes = prev.n;
+    } catch {
+      // Unreadable: start again.
+    }
+    strikes += 1;
+    kv.set(PI_CRASH_STRIKES_KEY, JSON.stringify({ n: strikes, at: now }));
+    if (strikes < PI_CRASH_STRIKE_LIMIT) return;
+    kv.set(PI_CRASH_SEALED_KEY, String(now));
+    kv.delete(PI_CRASH_STRIKES_KEY);
+    this.jobs.cancelSync(PI_ACTIVE_JOB);
+    this.jobs.cancelSync(PI_SLEEP_JOB);
+    void this.jobs.rearm().catch(() => {});
+    console.error({ message: "pi recovery crash loop: wake stopped", event: "recovery_crash_loop", strikes });
+    const notify = this.onCrashLoop;
+    if (notify) {
+      void Promise.resolve().then(() => notify(strikes)).catch((error: unknown) => {
+        console.error("pi crash loop: failing the run failed", error);
+      });
+    }
+    throw new PiCrashLoopError(strikes);
   }
 
   /** Whether pi is open in this isolate. */
@@ -126,6 +214,7 @@ export class PiHarnessHost {
 
   private open(): Promise<Opened> {
     if (!this.opening) {
+      this.checkCrashLoop();
       const opening: Promise<Opened> = this.ctx
         .blockConcurrencyWhile(() => this.doOpen(() => opening))
         .catch((error: unknown) => {
@@ -234,6 +323,11 @@ export class PiHarnessHost {
    * and re-read pi's wake. Returns `keep`: the rows follow pi's wake, not the job's outcome.
    */
   async dispatch(): Promise<"keep"> {
+    if (this.isSealed()) {
+      // Stopped after a crash loop: wake nothing until a new run starts.
+      if (this.jobs.cancelSync(PI_ACTIVE_JOB) || this.jobs.cancelSync(PI_SLEEP_JOB)) await this.jobs.rearm();
+      return "keep";
+    }
     const pi = await this.pi();
     pi.resume();
     await new Promise((resolve) => setTimeout(resolve, 0));

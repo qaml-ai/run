@@ -190,6 +190,8 @@ export interface PiAgentHost {
   /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
   onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunSettled?(runId: string): void;
+  /** pi's recovery crashed repeatedly and its wake was stopped: fail the runs it was working on. */
+  failRunsForCrashLoop(strikes: number): void | Promise<void>;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 
@@ -435,6 +437,12 @@ export class PiAgentEngine {
       jobs: host.alarmJobs,
       isDestroying: () => host.isDestroying(),
       onIdle: () => host.scheduleNextAlarm(),
+      kv: {
+        get: (k) => host.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?1", k).toArray()[0]?.v,
+        set: (k, v) => void host.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)", k, v),
+        delete: (k) => void host.ctx.storage.sql.exec("DELETE FROM runtime_kv WHERE k = ?1", k),
+      },
+      onCrashLoop: (strikes) => host.failRunsForCrashLoop(strikes),
       open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
         if (!this.currentModels) {

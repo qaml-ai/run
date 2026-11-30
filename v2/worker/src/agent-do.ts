@@ -6,7 +6,7 @@ import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
-import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiHarnessHost } from "./pi/harness-host.ts";
+import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
@@ -95,7 +95,7 @@ const RUN_LIFECYCLE_EVENTS = new Set([
 ]);
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
-  "attachment_invalid", "attachment_size", "model_price_unknown",
+  "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
 ]);
 
 export class AgentDO extends DurableObject<Env> {
@@ -157,6 +157,7 @@ export class AgentDO extends DurableObject<Env> {
         },
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
+          this.ensurePiEngine().harness.noteRunSettled();
           const rec = this.materializeRunRecordOrNull(runId);
           if (rec) {
             this.flushPendingChannelReply(runId, rec.text);
@@ -174,6 +175,7 @@ export class AgentDO extends DurableObject<Env> {
           }
         },
         runWorkflow: (body) => this.executeWorkflowInternal(body, true),
+        failRunsForCrashLoop: (strikes) => this.failRunsForCrashLoop(strikes),
       });
     }
     return this.piEngine;
@@ -1839,7 +1841,11 @@ export class AgentDO extends DurableObject<Env> {
         .exec(`SELECT 1 FROM runs WHERE status = 'running' AND batched_into IS NULL LIMIT 1`)
         .toArray().length > 0
     ) {
-      await this.ensurePiEngine().ensureStarted();
+      try {
+        await this.ensurePiEngine().ensureStarted();
+      } catch (error) {
+        if (!(error instanceof PiCrashLoopError)) throw error;
+      }
       if (this.destroying || this.storageGeneration !== generation) return;
     }
 
@@ -1857,13 +1863,65 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * The crash-loop breaker stopped pi's wake: its recovery died `strikes` times in a row (typically out of
+   * memory). Fail the runs pi was working on, and say why.
+   */
+  private async failRunsForCrashLoop(strikes: number): Promise<void> {
+    if (this.destroying) return;
+    this.ensureSql();
+    const sql = this.ctx.storage.sql;
+    const error = {
+      code: "recovery_crash_loop",
+      message: "The run was stopped: recovering it crashed the agent repeatedly (likely out of memory).",
+    };
+    const runs = sql
+      .exec<{ id: string }>(`SELECT id FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL`)
+      .toArray();
+    const cfg = this.readConfigOrNull();
+    recordCamelRunAnalytics(this.env.ANALYTICS, {
+      event: "pi_recovery_crash_loop",
+      tenantId: cfg?.tenantId ?? "",
+      agentId: cfg?.id ?? "",
+      runId: runs[0]?.id,
+      errorCode: error.code,
+      errorSummary: `${strikes} consecutive recoveries ended with the isolate dying`,
+    });
+    for (const { id } of runs) {
+      const failed = sql.exec(
+        `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
+        JSON.stringify(error),
+        Date.now(),
+        id,
+      );
+      if (!failed.rowsWritten) continue;
+      sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
+      this.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
+      this.recordTerminalRunAnalytics(id);
+      if (cfg) {
+        void getTenantStub(this.env, cfg.tenantId).releaseSlot(id).catch(() => {});
+      }
+      const rec = this.materializeRunRecord(id);
+      const followerIds = this.followerIdsFor(id);
+      this.finalizeFollowers(rec, followerIds);
+      this.notifyRunWaiters(id);
+      for (const fid of followerIds) this.notifyRunWaiters(fid);
+    }
+    this.activeRunId = null;
+  }
+
   private async runAlarmJob(job: AlarmJob, generation: number): Promise<AlarmJobOutcome> {
     if (this.destroying || this.storageGeneration !== generation) return "keep";
     this.ensureSql();
     if (PiHarnessHost.owns(job.fn)) {
       const engine = this.ensurePiEngine();
-      await engine.ensureStarted();
-      return engine.harness.dispatch();
+      try {
+        await engine.ensureStarted();
+        return await engine.harness.dispatch();
+      } catch (error) {
+        if (error instanceof PiCrashLoopError) return "keep"; // the breaker already stopped the wake
+        throw error;
+      }
     }
     switch (job.fn) {
       case "camelrun_periodic":
@@ -2627,6 +2685,8 @@ export class AgentDO extends DurableObject<Env> {
     if (typeof body.prompt !== "string") {
       throw new ApiError(400, "invalid_request", "`prompt` must be a string");
     }
+    // A new request lifts the crash-loop seal (queue drains do not): it is the caller's retry.
+    this.ensurePiEngine().harness.clearCrashLoop();
     return this.enqueueOrRunPi(body, hints);
   }
 
