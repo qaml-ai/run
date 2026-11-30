@@ -307,7 +307,7 @@ function extractBearerToken(request: Request): string | null {
 
 export function mcpUnauthorized(
   request: Request,
-  publicOrigin: string,
+  resourceOrigin: string,
   agentIdOrKey?: string,
 ): Response {
   const invalid = Boolean(request.headers.get("Authorization"));
@@ -318,7 +318,7 @@ export function mcpUnauthorized(
     : reqPath === "/mcp" || origPath === "/mcp"
       ? "/mcp"
       : "/v2/mcp";
-  const metadata = `${publicOrigin}/.well-known/oauth-protected-resource${resourcePath}`;
+  const metadata = `${resourceOrigin}/.well-known/oauth-protected-resource${resourcePath}`;
   return Response.json(
     {
       error: invalid ? "invalid_token" : "unauthorized",
@@ -948,6 +948,7 @@ export async function serveHostedTenantMcp(
   if (request.method === "OPTIONS") return mcpPreflight();
 
   const publicOrigin = publicOriginFor(request, env);
+  const resourceOrigin = oauthResourceOriginFor(request, env);
   const rawBearer = extractBearerToken(request);
   let session: TenantMcpSession;
 
@@ -957,11 +958,11 @@ export async function serveHostedTenantMcp(
       origin: publicOrigin,
     });
     if (!oauth) {
-      return mcpUnauthorized(request, publicOrigin);
+      return mcpUnauthorized(request, resourceOrigin);
     }
     const profile = await getTenantStub(env, oauth.tenantId).getProfile();
     if (!profile) {
-      return mcpUnauthorized(request, publicOrigin);
+      return mcpUnauthorized(request, resourceOrigin);
     }
     if (
       !hasScope(
@@ -991,7 +992,7 @@ export async function serveHostedTenantMcp(
     } catch (err) {
       const apiErr = extractApiError(err);
       if (apiErr?.status === 401) {
-        return mcpUnauthorized(request, publicOrigin);
+        return mcpUnauthorized(request, resourceOrigin);
       }
       throw err;
     }
@@ -1007,13 +1008,13 @@ export async function serveHostedTenantMcp(
       );
     }
     if (creds.kind !== "tenant") {
-      return mcpUnauthorized(request, publicOrigin);
+      return mcpUnauthorized(request, resourceOrigin);
     }
 
     const tenantStub = getTenantStub(env, creds.tenantId);
     const verified = await tenantStub.verifyApiKey(creds.tokenHash);
     if (!verified) {
-      return mcpUnauthorized(request, publicOrigin);
+      return mcpUnauthorized(request, resourceOrigin);
     }
     if (
       !hasScope(
@@ -1114,9 +1115,12 @@ function createTenantMcpServer(
       { title, description, inputSchema, annotations: { title, ...annotations } },
       (async (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => {
         try {
+          // OAuth grants only issue "agents" or "mcp" (consent: manage agents and MCP tools);
+          // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
+          // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
           assertTenantScope(
             auth,
-            options.scope,
+            session.kind === "oauth" ? ["agents", "mcp"] : options.scope,
             options.disallowOAuth ? { disallowOAuth: true } : undefined,
           );
           const result = await handler(args, extra);
@@ -2385,6 +2389,7 @@ export async function servePerAgentMcp(
   if (request.method === "OPTIONS") return mcpPreflight();
 
   const publicOrigin = publicOriginFor(request, env);
+  const resourceOrigin = oauthResourceOriginFor(request, env);
   const rawBearer = extractBearerToken(request);
   let runCreds: McpRunCreds;
   let auth: AuthContext;
@@ -2407,12 +2412,12 @@ export async function servePerAgentMcp(
       },
     });
     if (!oauth) {
-      return mcpUnauthorized(request, publicOrigin, idOrKey);
+      return mcpUnauthorized(request, resourceOrigin, idOrKey);
     }
     const tenantStub = getTenantStub(env, oauth.tenantId);
     const profile = await tenantStub.getProfile();
     if (!profile) {
-      return mcpUnauthorized(request, publicOrigin, idOrKey);
+      return mcpUnauthorized(request, resourceOrigin, idOrKey);
     }
     const oauthAuth: AuthContext = {
       kind: "oauth",
@@ -2447,13 +2452,13 @@ export async function servePerAgentMcp(
     } catch (err) {
       const apiErr = extractApiError(err);
       if (apiErr?.status === 401) {
-        return mcpUnauthorized(request, publicOrigin, idOrKey);
+        return mcpUnauthorized(request, resourceOrigin, idOrKey);
       }
       throw err;
     }
 
     if (creds.kind !== "tenant" && creds.kind !== "agent") {
-      return mcpUnauthorized(request, publicOrigin, idOrKey);
+      return mcpUnauthorized(request, resourceOrigin, idOrKey);
     }
 
     let prep: Awaited<ReturnType<ReturnType<typeof getTenantStub>["authorizeAndPrepareRun"]>>;
@@ -2470,7 +2475,7 @@ export async function servePerAgentMcp(
     } catch (err) {
       const apiErr = extractApiError(err);
       if (apiErr?.status === 401) {
-        return mcpUnauthorized(request, publicOrigin, idOrKey);
+        return mcpUnauthorized(request, resourceOrigin, idOrKey);
       }
       if (apiErr) {
         return Response.json(

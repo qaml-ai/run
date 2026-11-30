@@ -409,7 +409,7 @@ export function oauthAuthorizeIssuerFor(
   env: Env,
   clientId: string | undefined,
 ): string {
-  return resolveOAuthAuthorizeIssuer(oauthIssuerFor(request, env), clientId);
+  return resolveOAuthAuthorizeIssuer(oauthResourceOriginFor(request, env), clientId);
 }
 
 /** Reached resource origin for RFC 9728 protected-resource metadata. */
@@ -421,6 +421,9 @@ export function oauthResourceOriginFor(request: Request, env: Env): string {
       const cfgUrl = new URL(configured);
       if (url.host === cfgUrl.host || LOOPBACK_HOSTS.has(url.hostname)) {
         return configured;
+      }
+      if (url.protocol === "http:" && cfgUrl.protocol === "https:") {
+        return `https://${url.host}`;
       }
     } catch {
       // Ignore malformed VOICE_PUBLIC_URL
@@ -980,7 +983,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
   // 1. RFC 8414 Authorization Server Metadata
   app.options("/.well-known/oauth-authorization-server", preflight);
   app.get("/.well-known/oauth-authorization-server", (c) => {
-    const origin = oauthIssuerFor(c.req.raw, c.env);
+    const origin = oauthResourceOriginFor(c.req.raw, c.env);
     return c.json(oauthAuthorizationServerMetadata(origin), 200, {
       ...OAUTH_CORS,
       "Cache-Control": "public, max-age=300",
@@ -1217,7 +1220,8 @@ ${hiddenInputs}
     const originHeader = c.req.header("origin");
     if (originHeader) {
       const issuerOrigin = oauthIssuerFor(c.req.raw, c.env);
-      if (originHeader !== url.origin && originHeader !== issuerOrigin) {
+      const resourceOrigin = oauthResourceOriginFor(c.req.raw, c.env);
+      if (originHeader !== url.origin && originHeader !== issuerOrigin && originHeader !== resourceOrigin) {
         return c.html(
           renderHtmlPage("Forbidden", "<h1>Forbidden</h1><p>This form must be submitted from this site.</p>"),
           403,
