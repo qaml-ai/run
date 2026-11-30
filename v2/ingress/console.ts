@@ -240,6 +240,102 @@ function decodeSourceCookie(raw: string | undefined): KeptSignupSource | undefin
   }
 }
 
+function decodeNextCookie(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return safeNextPath(decodeURIComponent(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractRawPathname(rawUrl: string): string | null {
+  const schemeEnd = rawUrl.indexOf("://");
+  if (schemeEnd < 0) return null;
+  const pathStart = rawUrl.indexOf("/", schemeEnd + 3);
+  if (pathStart < 0) return "/";
+  const queryOrHash = rawUrl.search(/[?#]/);
+  return queryOrHash >= pathStart ? rawUrl.slice(pathStart, queryOrHash) : rawUrl.slice(pathStart);
+}
+
+export function resolveSafeProxyTarget(
+  rawTargetPath: string,
+  allowedPrefix: string,
+  search: string,
+  origin: string,
+): URL | null {
+  if (!rawTargetPath.startsWith("/") || rawTargetPath.startsWith("//")) return null;
+  if (rawTargetPath.includes("\\") || rawTargetPath.includes("\0") || /%(?:2f|5c|00)/i.test(rawTargetPath)) {
+    return null;
+  }
+  for (const seg of rawTargetPath.split("/")) {
+    if (seg === "." || seg === "..") return null;
+    let decodedSeg: string;
+    try {
+      decodedSeg = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (
+      decodedSeg === "." ||
+      decodedSeg === ".." ||
+      decodedSeg.includes("/") ||
+      decodedSeg.includes("\\") ||
+      decodedSeg.includes("\0")
+    ) {
+      return null;
+    }
+    if (decodedSeg.includes("%")) {
+      try {
+        const twice = decodeURIComponent(decodedSeg);
+        if (
+          twice === "." ||
+          twice === ".." ||
+          twice.includes("/") ||
+          twice.includes("\\") ||
+          twice.includes("\0")
+        ) {
+          return null;
+        }
+      } catch {
+        // A validly single-encoded literal '%' (e.g. '%25ZZ' -> '%ZZ') is permitted.
+      }
+    }
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawTargetPath);
+  } catch {
+    return null;
+  }
+
+  let normalizedDecoded: URL;
+  let targetUrl: URL;
+  try {
+    normalizedDecoded = new URL(decodedPath, origin);
+    targetUrl = new URL(`${rawTargetPath}${search}`, origin);
+  } catch {
+    return null;
+  }
+
+  const matchesPrefix = (p: string) =>
+    allowedPrefix === ""
+      ? p.startsWith("/")
+      : p === allowedPrefix || p.startsWith(`${allowedPrefix}/`);
+
+  if (
+    normalizedDecoded.origin !== origin ||
+    targetUrl.origin !== origin ||
+    !matchesPrefix(normalizedDecoded.pathname) ||
+    !matchesPrefix(targetUrl.pathname)
+  ) {
+    return null;
+  }
+
+  return targetUrl;
+}
+
 function safeNextPath(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
   if (/^\/(?:console|ops)(?:\/[^\s]*)?$/.test(raw) && !raw.startsWith("/console//") && !raw.startsWith("/ops//")) {
@@ -353,6 +449,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
   const url = new URL(request.url);
   const { pathname, search } = url;
+  const rawPathname = extractRawPathname(request.url) ?? pathname;
 
   // Root redirect on run.camelai.com / agents.camelai.dev -> /console/
   if (pathname === "/" && (request.method === "GET" || request.method === "HEAD")) {
@@ -369,7 +466,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     return redirectWithCookies(`/console/${search}`);
   }
 
-  if (!pathname.startsWith("/console/")) return null;
+  if (!pathname.startsWith("/console/") && !rawPathname.startsWith("/console/")) return null;
 
   const hasAuthBackend = Boolean(env.ADMIN_SECRET && env.CONSOLE_SESSION_SECRET);
 
@@ -430,7 +527,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const expected = reqCookies[GITHUB_STATE_COOKIE] ?? "";
     const state = url.searchParams.get("state") ?? "";
     const code = url.searchParams.get("code") ?? "";
-    const next = safeNextPath(decodeURIComponent(reqCookies[NEXT_COOKIE] ?? ""));
+    const next = decodeNextCookie(reqCookies[NEXT_COOKIE]);
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
 
     if (!state || !expected || !constantTimeEqual(state, expected)) {
@@ -569,7 +666,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const [expected = "", nonce = "", verifier = ""] = (reqCookies[GOOGLE_STATE_COOKIE] ?? "").split(".");
     const state = url.searchParams.get("state") ?? "";
     const code = url.searchParams.get("code") ?? "";
-    const next = safeNextPath(decodeURIComponent(reqCookies[NEXT_COOKIE] ?? ""));
+    const next = decodeNextCookie(reqCookies[NEXT_COOKIE]);
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected)) {
@@ -764,7 +861,12 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
   }
 
   // ---- 2. Authenticated v2 API proxy (/console/v2/* -> env.V2 /v2/*) ----
-  if (pathname === "/console/v2" || pathname.startsWith("/console/v2/")) {
+  const isV2Proxy =
+    pathname === "/console/v2" ||
+    pathname.startsWith("/console/v2/") ||
+    rawPathname === "/console/v2" ||
+    rawPathname.startsWith("/console/v2/");
+  if (isV2Proxy) {
     const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && !isSameOriginMutation(request, url)) {
       return jsonError(403, "forbidden", "Cross-origin console mutation rejected");
@@ -790,8 +892,19 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       return Response.json({ error: { code: "unauthorized", message: "Not signed in" } }, { status: 401, headers });
     }
 
-    const targetPath = pathname.slice("/console".length);
-    const targetUrl = new URL(`${targetPath}${search}`, url.origin);
+    const rawTargetPath =
+      rawPathname === "/console/v2" || rawPathname.startsWith("/console/v2/")
+        ? rawPathname.slice("/console".length)
+        : pathname.slice("/console".length);
+    const targetPath =
+      pathname === "/console/v2" || pathname.startsWith("/console/v2/")
+        ? pathname.slice("/console".length)
+        : rawTargetPath;
+    const rawTargetUrl = resolveSafeProxyTarget(rawTargetPath, "/v2", search, url.origin);
+    const targetUrl = resolveSafeProxyTarget(targetPath, "/v2", search, url.origin);
+    if (!rawTargetUrl || !targetUrl) {
+      return jsonError(400, "invalid_path", "Invalid request path");
+    }
     const forwardHeaders = new Headers();
     forwardHeaders.set("Authorization", `Bearer ${bearerToken}`);
     for (const name of ["accept", "content-type", "last-event-id", "idempotency-key"]) {
@@ -841,11 +954,21 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     return jsonError(405, "method_not_allowed", "Method not allowed");
   }
 
-  const subPath = pathname.slice("/console".length) || "/";
-  const looksLikeAsset = subPath.startsWith("/assets/") || STATIC_EXT.test(subPath);
+  const rawSubPath = rawPathname.startsWith("/console/") ? rawPathname.slice("/console".length) || "/" : "/";
+  const subPath = pathname.startsWith("/console/") ? pathname.slice("/console".length) || "/" : rawSubPath;
+  const looksLikeAsset =
+    subPath.startsWith("/assets/") ||
+    rawSubPath.startsWith("/assets/") ||
+    STATIC_EXT.test(subPath) ||
+    STATIC_EXT.test(rawSubPath);
 
   if (looksLikeAsset) {
-    const assetRes = await env.ASSETS.fetch(new Request(new URL(subPath, url.origin), { method: request.method }));
+    const rawAssetTarget = resolveSafeProxyTarget(rawSubPath, "", "", url.origin);
+    const assetTarget = resolveSafeProxyTarget(subPath, "", "", url.origin);
+    if (!rawAssetTarget || !assetTarget) {
+      return jsonError(400, "invalid_path", "Invalid request path");
+    }
+    const assetRes = await env.ASSETS.fetch(new Request(assetTarget, { method: request.method }));
     if (!assetRes.ok) return assetRes;
     const cache = subPath.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "public, max-age=86400";
     return withSecurityHeaders(assetRes, cache);

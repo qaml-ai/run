@@ -28,10 +28,7 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
-import {
-  createToolSearchExtension,
-  TOOL_SEARCH_TOOL_NAME,
-} from "@earendil-works/pi-durable/tool-search";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { PiHarness, ROOT_SESSION } from "agents/harness/pi";
 import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
@@ -67,6 +64,7 @@ import {
 import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
+import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -255,20 +253,6 @@ type ActiveRunRow = {
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
 };
-
-const FILES_TOOL_NAMES = new Set([
-  "read",
-  "write",
-  "edit",
-  "list_files",
-  "grep_files",
-  "delete_file",
-  "repo_checkpoint",
-  "repo_restore",
-  "repo_history",
-  "repo_diff",
-  "view_image",
-]);
 
 function extractAssistantText(msg: AssistantMessage): string {
   return msg.content
@@ -712,7 +696,11 @@ export class PiAgentEngine {
       .catch(() => undefined);
   }
 
-  private buildExecutionEnv() {
+  private buildExecutionEnv(opts?: {
+    standaloneByok?: boolean;
+    onStandaloneSettlement?: (promise: Promise<void>) => void;
+    onBillableMs?: (billableMs: number) => void;
+  }) {
     const cfg = this.host.getConfig();
     const sql = this.host.ctx.storage.sql;
     return createCamelFsExecutionEnv({
@@ -747,7 +735,13 @@ export class PiAgentEngine {
       clearVmSession: (branch, vmId) => {
         sql.exec("DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2", branch, vmId);
       },
-      onVmBillableMs: (billableMs) => this.recordVmBillableMs(billableMs),
+      onVmBillableMs: (billableMs) => {
+        if (Number.isFinite(billableMs) && billableMs > 0) {
+          opts?.onBillableMs?.(billableMs);
+        }
+        const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok);
+        if (pending) opts?.onStandaloneSettlement?.(pending);
+      },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
     });
   }
@@ -793,13 +787,37 @@ export class PiAgentEngine {
     this.renewConcurrencySlotIfDue(tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
   }
 
-  private recordVmBillableMs(billableMs: number): void {
+  private recordVmBillableMs(billableMs: number, standaloneByok?: boolean): Promise<void> | void {
+    if (!Number.isFinite(billableMs) || billableMs <= 0) return;
     const tracker = this.getOrRehydrateActiveTracker();
-    if (!tracker || !billableMs) return;
-    this.renewConcurrencySlotIfDue(tracker);
-    const cfg = this.host.getConfig();
-    tracker.usage.vmMs += billableMs;
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return;
     const addedCost = calculatePiCostUsd(cfg.model, 0, 0, billableMs, 0);
+    if (!tracker) {
+      // MONEY: standalone VM execution (e.g. workflow bash step outside an active run) must still
+      // record a durable charge-owed row in SQLite and flush it to TenantDO.
+      const owed: OwedSettlement = {
+        refId: `vm:${cfg.id}:${randomId("vm", 8)}`,
+        tenantId: cfg.tenantId,
+        kind: "vm",
+        input: {
+          responseCount: 0,
+          model: cfg.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: billableMs,
+          costUsd: addedCost,
+          note: `Workflow VM ${cfg.key} (${cfg.id})`,
+          agentId: cfg.id,
+          ...(standaloneByok ? { byok: true } : {}),
+        },
+      };
+      const pending = this.owe(owed);
+      this.host.ctx.waitUntil(pending);
+      return pending;
+    }
+    this.renewConcurrencySlotIfDue(tracker);
+    tracker.usage.vmMs += billableMs;
     tracker.usage.costUsd = Number((tracker.usage.costUsd + addedCost).toFixed(8));
     this.persistTrackerProgress(tracker);
   }
@@ -1303,41 +1321,67 @@ export class PiAgentEngine {
     }
   }
 
+  private resolveEnabledTools(cfg: AgentConfig) {
+    return filterEnabledToolEntries(this.registry.snapshot().tools(), cfg, {
+      hasCodemodeSandbox: Boolean(this.host.env.CODEMODE_SANDBOX),
+    });
+  }
+
+  private async assertPlatformLlmCredits(cfg: AgentConfig) {
+    const resolved = await resolveTenantByokProvider(
+      this.host.env,
+      cfg.tenantId,
+      cfg.model,
+      undefined,
+      cfg.keyScope ?? null,
+    );
+    if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+      const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
+      if ((profile?.balanceUsd ?? 0) <= 0) {
+        throw new ApiError(
+          402,
+          "insufficient_credits",
+          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
+        );
+      }
+    }
+    return resolved;
+  }
+
+  private async assertVmComputeCredits(cfg: AgentConfig): Promise<{ isByok: boolean }> {
+    const { isByok } = await resolveTenantByokProvider(
+      this.host.env,
+      cfg.tenantId,
+      cfg.model,
+      undefined,
+      cfg.keyScope ?? null,
+    );
+    if (platformCreditReserve(this.host.env, cfg.tenantId)) {
+      return { isByok };
+    }
+    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
+    const profile = await tenantStub.getProfile();
+    if ((profile?.balanceUsd ?? 0) > 0) {
+      return { isByok };
+    }
+    if (isByok) {
+      const infra = await tenantStub.getInfraCredit().catch(() => null);
+      if ((infra?.remainingUsd ?? 0) > 0) {
+        return { isByok };
+      }
+    }
+    throw new ApiError(
+      402,
+      "insufficient_credits",
+      "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
+    );
+  }
+
   private buildAgentChange(
     cfg: AgentConfig,
     maxTurns?: number,
   ): AgentChange {
-    const builtins = new Set(cfg.builtins ?? []);
-    const customNames = new Set((cfg.tools ?? []).map((t) => t.name));
-    const hasSkills = builtins.has("skills") || (cfg.skills?.length ?? 0) > 0;
-    const hasMcp = (cfg.mcpServers?.length ?? 0) > 0;
-
-    const registeredTools = this.registry.snapshot().tools();
-    const baseEnabled = registeredTools.filter(
-      ({ extension, tool: { name } }) =>
-        customNames.has(name) ||
-        (extension.name === "camelrun-mcp" && hasMcp) ||
-        (FILES_TOOL_NAMES.has(name) && builtins.has("files")) ||
-        (name === "render_image" && builtins.has("images")) ||
-        (name === "bash" && builtins.has("bash")) ||
-        (name === "codemode" && builtins.has("codemode") && Boolean(this.host.env.CODEMODE_SANDBOX)) ||
-        (name === "ask_human" && builtins.has("human")) ||
-        ((name === "read_skill" || name === "search_skills") && hasSkills) ||
-        (extension.name === "camelrun-browser" && builtins.has("browser")) ||
-        (extension.name === "camelrun-delegate" && builtins.has("delegate")) ||
-        (name === "web_fetch" && builtins.has("web_fetch")) ||
-        (name === "web_search" && builtins.has("web_search")) ||
-        (name === "run_workflow" && builtins.has("workflows")),
-    );
-    const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);
-    const enableToolSearch = builtins.has("tool_search") || hasDeferredTools;
-    const toolSearchEntry = enableToolSearch
-      ? registeredTools.find(({ tool: { name } }) => name === TOOL_SEARCH_TOOL_NAME)
-      : undefined;
-    const enabledTools = [
-      ...baseEnabled.map(({ tool }) => tool),
-      ...(toolSearchEntry ? [toolSearchEntry.tool] : []),
-    ];
+    const enabledTools = this.resolveEnabledTools(cfg).map(({ tool }) => tool);
 
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
     const resolvedModel = this.currentModels?.getModel(modelRef.provider, modelRef.modelId);
@@ -3031,6 +3075,8 @@ export class PiAgentEngine {
         : 0;
     if (tailTokensAfterOldest <= 0) return false;
 
+    await this.assertPlatformLlmCredits(cfg);
+
     const effectiveKeepRecentTokens = Math.min(keepRecentTokens, tailTokensAfterOldest);
     const pi = await this.harness.pi();
     const prevHeadId = view.head ? Number(view.head.id) : 0;
@@ -3151,6 +3197,8 @@ export class PiAgentEngine {
     if (contentEntries.length === 0) {
       return { summary: "", upToSeq: 0, compactedCount: 0 };
     }
+
+    await this.assertPlatformLlmCredits(cfg);
 
     // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
     let keepRecentTokens = 0;
@@ -3618,36 +3666,57 @@ export class PiAgentEngine {
     command: string,
     opts?: Record<string, unknown>,
   ): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
-    const execEnv = this.buildExecutionEnv();
+    const cfg = this.host.getConfig();
+    if (!(cfg.builtins ?? []).includes("bash")) {
+      throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
+    }
+    const { isByok } = await this.assertVmComputeCredits(cfg);
+    const pendingSettlements: Promise<void>[] = [];
+    let recordedBillableMs = 0;
+    const execEnv = this.buildExecutionEnv({
+      standaloneByok: isByok,
+      onStandaloneSettlement: (p) => pendingSettlements.push(p),
+      onBillableMs: (ms) => {
+        recordedBillableMs += ms;
+      },
+    });
     const timeoutSeconds =
       typeof opts?.timeoutSeconds === "number" && opts.timeoutSeconds > 0
         ? opts.timeoutSeconds
         : 60;
     let stdout = "";
     let stderr = "";
-    const res = await execEnv.exec(
-      command,
-      {
-        timeout: timeoutSeconds,
-        ...(typeof opts?.cwd === "string" ? { cwd: opts.cwd } : {}),
-        onOutput: (chunk, _ctx, meta) => {
-          if (meta?.stream === "stderr") stderr += chunk;
-          else stdout += chunk;
+    try {
+      const res = await execEnv.exec(
+        command,
+        {
+          timeout: timeoutSeconds,
+          ...(typeof opts?.cwd === "string" ? { cwd: opts.cwd } : {}),
+          onOutput: (chunk, _ctx, meta) => {
+            if (meta?.stream === "stderr") stderr += chunk;
+            else stdout += chunk;
+          },
         },
-      },
-      BG,
-    );
-    if (!res.ok) {
-      throw new Error(res.error.message || "Bash command failed");
+        BG,
+      );
+      if (!res.ok) {
+        throw new Error(res.error.message || "Bash command failed");
+      }
+      return {
+        exitCode: res.value.exitCode,
+        stdout,
+        stderr,
+        ...(recordedBillableMs > 0 ? { billableMs: recordedBillableMs } : {}),
+      };
+    } finally {
+      if (pendingSettlements.length > 0) {
+        await Promise.all(pendingSettlements);
+      }
     }
-    return {
-      exitCode: res.value.exitCode,
-      stdout,
-      stderr,
-    };
   }
 
   async executeCommitStep(message: string): Promise<{ ref: string; commit: string }> {
+    const checkpointRef = normalizeCheckpointRef(message);
     const cfg = this.host.getConfig();
     const { lineage, branch } = await this.host.ensureAgentRepository();
     const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
@@ -3656,10 +3725,6 @@ export class PiAgentEngine {
     if (!head) {
       throw new Error(`Branch '${branch}' not found`);
     }
-    const tagName = message.trim()
-      ? message.trim().replace(/^refs\/checkpoints\//, "").replace(/[^A-Za-z0-9._/-]+/g, "-")
-      : `cp-${Date.now()}`;
-    const checkpointRef = tagName.startsWith("refs/") ? tagName : `refs/checkpoints/${tagName}`;
     return cfs.updateRef(lineage, {
       ref: checkpointRef,
       commit: head.commit,
@@ -3674,12 +3739,32 @@ export class PiAgentEngine {
   ): Promise<unknown> {
     const cfg = this.host.getConfig();
     await this.ensureExtensionsInstalled(cfg);
+    if ((cfg.mcpServers?.length ?? 0) > 0) {
+      await this.ensureMcpExtensionReady(cfg);
+    }
     const snap = this.registry.snapshot();
-    const entry = [...snap.tools()].find((t) => t.tool.name === toolName);
+    const enabled = this.resolveEnabledTools(cfg);
+    const entry = enabled.find((t) => t.tool.name === toolName);
     if (!entry) {
+      const existsInRegistry = [...snap.tools()].some((t) => t.tool.name === toolName);
+      if (existsInRegistry) {
+        throw new ApiError(403, "tool_not_enabled", `Tool '${toolName}' is not enabled on this agent`);
+      }
       throw new ApiError(404, "unknown_tool", `Tool '${toolName}' is not registered on this agent`);
     }
-    const execEnv = this.buildExecutionEnv();
+    if (cfg.tools?.find((t) => t.name === toolName)?.requiresApproval) {
+      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive approval`);
+    }
+    let standaloneByok: boolean | undefined;
+    if (toolName === "bash") {
+      const credits = await this.assertVmComputeCredits(cfg);
+      standaloneByok = credits.isByok;
+    }
+    const pendingSettlements: Promise<void>[] = [];
+    const execEnv = this.buildExecutionEnv({
+      standaloneByok,
+      onStandaloneSettlement: (p) => pendingSettlements.push(p),
+    });
     const fakeApi = {
       callId,
       conversationId: ROOT_CONVERSATION_ID,
@@ -3690,22 +3775,28 @@ export class PiAgentEngine {
       readSignal: async () => undefined,
       snapshot: async () => undefined,
     };
-    const out = await entry.tool.execute(args as never, fakeApi as never, BG);
-    if (out && typeof out === "object" && "sleep" in out) {
-      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
-    }
-    const result = out as ToolExecutionResult;
-    if (result.structuredOutput !== undefined) {
-      return result.structuredOutput;
-    }
-    const text = (result.output ?? [])
-      .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
-      .map((b) => b.text)
-      .join("\n");
     try {
-      return JSON.parse(text);
-    } catch {
-      return text;
+      const out = await entry.tool.execute(args as never, fakeApi as never, BG);
+      if (out && typeof out === "object" && "sleep" in out) {
+        throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
+      }
+      const result = out as ToolExecutionResult;
+      if (result.structuredOutput !== undefined) {
+        return result.structuredOutput;
+      }
+      const text = (result.output ?? [])
+        .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("\n");
+      try {
+        return JSON.parse(text);
+      } catch {
+        return text;
+      }
+    } finally {
+      if (pendingSettlements.length > 0) {
+        await Promise.all(pendingSettlements);
+      }
     }
   }
 
@@ -3716,6 +3807,7 @@ export class PiAgentEngine {
     summary: string;
   }> {
     const cfg = this.host.getConfig();
+    const { isByok, prefetchedProvider } = await this.assertPlatformLlmCredits(cfg);
     const { repoId, lineage, branch } = await this.host.ensureAgentRepository();
     const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
 
@@ -3742,13 +3834,6 @@ export class PiAgentEngine {
     }
     const transcript = lines.join("\n\n").slice(-160_000);
 
-    const { isByok, prefetchedProvider } = await resolveTenantByokProvider(
-      this.host.env,
-      cfg.tenantId,
-      cfg.model,
-      undefined,
-      cfg.keyScope ?? null,
-    );
     const prefetchedCredentials = prefetchedProvider
       ? { [parsePiModelRef(cfg.model, this.host.env).provider]: prefetchedProvider.credentials }
       : undefined;

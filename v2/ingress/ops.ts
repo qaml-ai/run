@@ -15,7 +15,13 @@
  */
 
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { clearSessionCookies, openConsoleSession, type ConsoleEnv } from "./console.ts";
+import {
+  clearSessionCookies,
+  extractRawPathname,
+  openConsoleSession,
+  resolveSafeProxyTarget,
+  type ConsoleEnv,
+} from "./console.ts";
 import { handleOpsMcpRequest } from "./ops-mcp.ts";
 
 export interface OpsEnv extends ConsoleEnv {
@@ -305,6 +311,7 @@ function injectAdminBase(html: string, base: string): string {
 export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<Response | null> {
   const url = new URL(request.url);
   const { pathname, search } = url;
+  const rawPathname = extractRawPathname(request.url) ?? pathname;
 
   // Serve ops favicon publicly if requested at root or under /ops/
   if ((pathname === "/ops-favicon.svg" || pathname === "/ops/ops-favicon.svg") && (request.method === "GET" || request.method === "HEAD")) {
@@ -319,9 +326,20 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     return asset;
   }
 
-  if (pathname !== "/ops" && !pathname.startsWith("/ops/")) return null;
+  if (
+    pathname !== "/ops" &&
+    !pathname.startsWith("/ops/") &&
+    rawPathname !== "/ops" &&
+    !rawPathname.startsWith("/ops/")
+  ) {
+    return null;
+  }
 
-  const isApi = pathname === "/ops/api" || pathname.startsWith("/ops/api/");
+  const isApi =
+    pathname === "/ops/api" ||
+    pathname.startsWith("/ops/api/") ||
+    rawPathname === "/ops/api" ||
+    rawPathname.startsWith("/ops/api/");
   const isMcp = pathname === "/ops/mcp";
   const auth = await authorizeOpsRequest(request, env);
 
@@ -383,8 +401,19 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
       );
     }
 
-    const tail = pathname.slice("/ops/api".length);
-    const targetUrl = new URL(`/v2/admin/ops${tail}${search}`, url.origin);
+    const rawTail =
+      rawPathname === "/ops/api" || rawPathname.startsWith("/ops/api/")
+        ? rawPathname.slice("/ops/api".length)
+        : pathname.slice("/ops/api".length);
+    const tail =
+      pathname === "/ops/api" || pathname.startsWith("/ops/api/")
+        ? pathname.slice("/ops/api".length)
+        : rawTail;
+    const rawTarget = resolveSafeProxyTarget(`/v2/admin/ops${rawTail}`, "/v2/admin/ops", search, url.origin);
+    const targetUrl = resolveSafeProxyTarget(`/v2/admin/ops${tail}`, "/v2/admin/ops", search, url.origin);
+    if (!rawTarget || !targetUrl) {
+      return Response.json({ error: "invalid_path" }, { status: 400, headers: { "Cache-Control": "no-store" } });
+    }
     const forwardHeaders = new Headers();
     forwardHeaders.set("X-Admin-Key", env.ADMIN_SECRET);
     forwardHeaders.set("X-Ops-Viewer", auth.viewer);
