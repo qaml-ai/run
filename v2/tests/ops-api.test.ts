@@ -51,17 +51,22 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_URL: camelfsUrl,
+        SIGNUP_MODE: "open",
+        // These independent operator fixtures share one synthetic client IP.
+        SIGNUP_IP_LIMIT: "20",
       },
       durable_objects: {
         bindings: [
           { name: "TENANT_DO", class_name: "TenantDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
         ],
       },
       migrations: [
         { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        { tag: "signup-guard", new_sqlite_classes: ["SignupGuardDO"] },
       ],
     }),
   );
@@ -97,13 +102,14 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST",
     body: JSON.stringify({
       provider: "github",
+      emailVerified: true,
       externalId: "1001",
       email: "ann@example.com",
       login: "ann-dev",
       name: "Ann Developer",
     }),
   });
-  assert.equal(ghRes.status, 200);
+  assert.equal(ghRes.status, 200, await ghRes.clone().text());
   const ann = (await ghRes.json()) as { tenantId: string; apiKey: string };
 
   //    b) Staff Google OAuth user (@camelai.com — excluded from self-serve growth counts, marked staff)
@@ -111,12 +117,14 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST",
     body: JSON.stringify({
       provider: "google",
+      emailVerified: true,
       externalId: "staff-sub-1",
       email: "alex@camelai.com",
       name: "Alex Team",
     }),
   });
   assert.equal(staffRes.status, 200);
+  const staff = await staffRes.json() as { tenantId: string };
 
   //    c) Operator-created tenant (e.g. camel-bots style) via POST /v2/tenants + explicit register-tenant
   const botRes = await adminReq("/v2/tenants", {
@@ -284,6 +292,84 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   assert.equal(acct.agents[0]?.responses, 2, "AccountDialog agent responses must match actual run count");
   assert.ok(acct.agents[0]?.system_prompt.includes("sk-a…[hidden]"), "secret in system prompt must be masked");
   assert.ok(!acct.agents[0]?.system_prompt.includes("1234567890"));
+  assert.equal(acct.account.abuse?.verified, true);
+  assert.equal(acct.account.abuse?.provider, "github");
+
+  const quota = await adminReq("/v2/admin/ops/account/abuse-quota", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmMinutesPerDay: 120, runsPerDay: 400 }),
+  });
+  assert.equal(quota.status, 200, await quota.clone().text());
+  const quotaDetail = await (await adminReq(`/v2/admin/ops/account?tenant=${ann.tenantId}`)).json() as AdminAccountDetail;
+  assert.equal(quotaDetail.account.abuse?.quotas.vmMinutesPerDay, 120);
+  assert.equal(quotaDetail.account.abuse?.quotas.runsPerDay, 400);
+  const lowered = await adminReq("/v2/admin/ops/account/abuse-quota", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, runsPerDay: 10 }),
+  });
+  assert.equal(lowered.status, 400);
+  const restore = await adminReq("/v2/admin/ops/account/unsuspend", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Operator reviewed account" }),
+  });
+  assert.equal(restore.status, 200, await restore.clone().text());
+  assert.deepEqual((await restore.json() as {vmRecovery:unknown[]}).vmRecovery,[]);
+
+  const reset = await adminReq("/v2/admin/ops/account/reset-usage", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Correct a failed VM measurement" }),
+  });
+  assert.equal(reset.status, 200, await reset.clone().text());
+  const resetBody = await reset.json() as { abuse: { usage: { runs: number; vmMinutes: number }; alerts: Array<{ kind: string; operator?: string }> } };
+  assert.equal(resetBody.abuse.usage.runs, 0);
+  assert.equal(resetBody.abuse.usage.vmMinutes, 0);
+  assert.ok(resetBody.abuse.alerts.some(event => event.kind === "usage_reset" && event.operator === "miguel@camelai.com"));
+  const unconfirmedRetire = await adminReq("/v2/admin/ops/account/force-retire", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmId: "absent-vm", reason: "Recovery failed" }),
+  });
+  assert.equal(unconfirmedRetire.status, 400, "force retirement requires explicit data-loss confirmation");
+  const missingVm = await adminReq("/v2/admin/ops/account/force-retire", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmId: "absent-vm", reason: "Recovery failed", confirm: true }),
+  });
+  assert.equal(missingVm.status, 404, "an operator cannot retire a VM outside the selected tenant");
+  const legacyInventory = await adminReq("/v2/admin/ops/legacy-github-inventory");
+  assert.equal(legacyInventory.status, 200, await legacyInventory.clone().text());
+  assert.deepEqual(await legacyInventory.json(), { githubAliasOnlyAccounts: 0 });
+
+  const inventoryPath = "/v2/admin/ops/account/storage-inventory";
+  const inventoryUnauth = await worker.fetch(`https://ops-api.test${inventoryPath}`, {
+    method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),
+    headers: { "Content-Type": "application/json" },
+  });
+  assert.equal(inventoryUnauth.status, 401);
+  const inventoryPage = await adminReq(inventoryPath, {
+    method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),
+  });
+  assert.equal(inventoryPage.status, 200, await inventoryPage.clone().text());
+  assert.equal(inventoryPage.headers.get("cache-control"), "no-store");
+  const inventory = await inventoryPage.json() as { done: boolean; phase: string; objects: number; bytes: number; status: { verified: boolean } };
+  assert.deepEqual({ done: inventory.done, phase: inventory.phase, objects: inventory.objects, bytes: inventory.bytes }, {
+    done: false, phase: "repos", objects: 0, bytes: 0,
+  });
+  assert.equal(inventory.status.verified, true);
+  for (let i = 0; i < 2; i++) {
+    const complete = await adminReq(inventoryPath, {
+      method: "POST", body: JSON.stringify({ tenantId: staff.tenantId }),
+    });
+    assert.equal(complete.status, 200, await complete.clone().text());
+    assert.equal(((await complete.json()) as { done: boolean }).done, true, "completed inventory can be retried");
+  }
+
+  const minted = await adminReq("/v2/admin/ops/invites", {
+    method: "POST", body: JSON.stringify({ uses: 2, expiresInHours: 24, note: "Pilot" }),
+  });
+  assert.equal(minted.status, 201, await minted.clone().text());
+  const { invite } = await minted.json() as { invite: { id: string; code: string } };
+  assert.ok(invite.code);
+  const listed = await adminReq("/v2/admin/ops/invites");
+  const listText = await listed.text();
+  assert.ok(listText.includes(invite.id));
+  assert.ok(!listText.includes(invite.code), "Listing must never return the secret invite code");
+  const revoked = await adminReq("/v2/admin/ops/invites/revoke", {
+    method: "POST", body: JSON.stringify({ id: invite.id }),
+  });
+  assert.equal(revoked.status, 200, await revoked.clone().text());
 
   const patchRes = await adminReq("/v2/admin/ops/account", {
     method: "PATCH",
@@ -313,4 +399,26 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   const reportRes = await adminReq("/v2/admin/ops/report", { method: "POST", body: JSON.stringify({ kind: "journeys" }) });
   assert.equal(reportRes.status, 503);
   assert.deepEqual(await reportRes.json(), { error: "report_not_configured" });
+
+  for(const kind of ["operator","operator_made"] as const) {
+    const signup=await adminReq("/v2/admin/console/oauth-login",{
+      method:"POST",body:JSON.stringify({provider:"github",emailVerified:true,externalId:`reclassify-${kind}`,email:`reclassify-${kind}@example.com`,login:`reclassify-${kind}`}),
+    });
+    assert.equal(signup.status,200,await signup.clone().text());
+    const account=await signup.json() as {tenantId:string};
+    const detailPath=`/v2/admin/ops/account?tenant=${account.tenantId}`;
+    const before=await (await adminReq(detailPath)).json() as AdminAccountDetail;
+    assert.equal(before.account.abuse?.eligible,true,"the self-serve eligibility decision is already cached");
+    const registered=await adminReq("/v2/admin/ops/register-tenant",{method:"POST",body:JSON.stringify({tenantId:account.tenantId,kind})});
+    assert.equal(registered.status,200,await registered.clone().text());
+    const after=await (await adminReq(detailPath)).json() as AdminAccountDetail;
+    assert.equal(after.account.abuse?.eligible,false);
+    assert.equal(after.account.abuse?.exemption,"operator");
+    assert.equal(after.account.abuse?.verified,true,"operator reclassification preserves verification");
+    assert.equal(after.account.abuse?.provider,"github","operator reclassification preserves the identity provider");
+    assert.ok(after.account.abuse?.alerts.some(event=>event.kind==="operator_classified" && event.operator==="miguel@camelai.com"));
+  }
+  const registryOnly=await adminReq("/v2/admin/ops/register-tenant",{method:"POST",body:JSON.stringify({tenantId:"registry_only_operator",kind:"operator"})});
+  assert.equal(registryOnly.status,200,await registryOnly.clone().text());
+  assert.equal((await adminReq("/v2/admin/ops/account?tenant=registry_only_operator")).status,404,"registering a missing tenant does not initialize it");
 });

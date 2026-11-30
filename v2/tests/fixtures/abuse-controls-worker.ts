@@ -1,0 +1,147 @@
+import { DurableObject } from "cloudflare:workers";
+import { TenantDO } from "../../worker/src/tenant-do.ts";
+import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas } from "../../worker/src/abuse-controls.ts";
+import { ApiError, extractApiError, type Env } from "../../worker/src/types.ts";
+
+export class AbuseTestTenant extends TenantDO {
+  constructor(ctx:DurableObjectState,env:Env) {
+    super(ctx,{...env,EVENTS_QUEUE:{send:async(message:unknown)=>{
+      const alerts=ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
+      ctx.storage.kv.put("fixture-alerts",[...alerts,message]);
+    }} as unknown as Env["EVENTS_QUEUE"]});
+  }
+  async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
+    if(op==="init" || op==="init-legacy") {
+      await this.initTenant({tenantId:String(body.id),name:"Test",keyId:"key",keyHash:"hash",keyPrefix:"test"});
+      if(op==="init-legacy") {
+        await this.env.TENANT_DO.getByName("__console_accounts__").registerOpsTenant({tenantId:String(body.id),kind:"self_serve",signIn:"email",email:"legacy@example.com"});
+      } else {
+        await this.configureAbuseIdentity({kind:"self_serve",email:"user@example.com",verified:true,provider:"github",...body.identity as Partial<AbuseIdentity>});
+      }
+      return this.getAbuseStatus();
+    }
+    if(op==="status") return this.getAbuseStatus();
+    if(op==="alerts") return this.ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
+    if(op==="suspend") { this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='Fixture suspension',suspended_at=?",Date.now()); return this.getAbuseStatus(); }
+    if(op==="grant") { await this.addCredits({amountUsd:10,refId:"admin:grant",kind:"grant"}); return this.getAbuseStatus(); }
+    if(op==="infra-grant") { await this.grantInfraCredit({amountUsd:10,refId:"admin:infra"}); return this.getAbuseStatus(); }
+    if(op==="expire-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return this.getAbuseStatus(); }
+    if(op==="age-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return {}; }
+    if(op==="maintenance-state" || op==="alarm-step") {
+      if(op==="alarm-step") await this.alarm();
+      return {
+        pending:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_storage_writes").one().n,
+        bytes:this.ctx.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes,
+        alarm:await this.ctx.storage.getAlarm(),
+      };
+    }
+    if(op==="seed-raw-media") { await this.env.MEDIA_BUCKET!.put(String(body.key),new Uint8Array(Number(body.bytes))); return {}; }
+    if(op==="reset-usage") return this.resetAbuseUsage("Reviewed reset","operator@example.com");
+    if(op==="state-counts") return {
+      vms:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_vms").one().n,
+      pending:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_storage_writes").one().n,
+      egress:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_egress_minutes").one().n,
+    };
+    if(op==="hot-queries") {
+      const queries:string[]=[];
+      const sql=this.ctx.storage.sql;
+      const trackedSql=new Proxy(sql,{get(target,property){
+        if(property==="exec") return (query:string,...args:SqlStorageValue[])=>{queries.push(query);return target.exec(query,...args);};
+        const value=Reflect.get(target,property,target);return typeof value==="function"?value.bind(target):value;
+      }});
+      const trackedStorage=new Proxy(this.ctx.storage,{get(target,property){
+        if(property==="sql") return trackedSql;
+        const value=Reflect.get(target,property,target);return typeof value==="function"?value.bind(target):value;
+      }});
+      const profile=await this.getProfile();
+      const controls=new TenantAbuseControls(trackedStorage,this.env,()=>profile!);
+      queries.length=0;
+      for(let i=0;i<3;i++) controls.status();
+      return {queries};
+    }
+    if(op==="seed-media") {
+      await this.env.MEDIA_BUCKET!.put(`${body.id}/old-object`,new Uint8Array(650));
+      await this.env.MEDIA_BUCKET!.put("speech/inventory-owned",new Uint8Array(200),{customMetadata:{tenantId:String(body.id)}});
+      await this.env.MEDIA_BUCKET!.put(`skills/${body.id}/old.json`,new Uint8Array(100));
+      await this.env.MEDIA_BUCKET!.put("speech/inventory-other",new Uint8Array(700),{customMetadata:{tenantId:"other-account"}});
+      return {};
+    }
+    if(op==="seed-media-page") {
+      await Promise.all(Array.from({length:Number(body.count)},(_,index)=>this.env.MEDIA_BUCKET!.put(`${body.id}/paged/${String(Number(body.offset)+index).padStart(5,"0")}`,new Uint8Array(1))));
+      return {};
+    }
+    if(op==="reset-inventory") { this.ctx.storage.kv.delete("abuse-storage-inventory"); return {}; }
+    if(op==="inventory") return this.inventoryAbuseStorage();
+    if(op==="inventory-disabled") {
+      const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
+      this.env.NEW_TENANT_QUOTAS_ENABLED="false";
+      try { return await this.inventoryAbuseStorage(); }
+      finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; }
+    }
+    if(op==="run") { await this.admitAbuseRun(String(body.id)); return this.getAbuseStatus(); }
+    if(op==="storage") { await this.admitAbuseStorage(body.objects as Array<{key:string;bytes:number}>); return this.getAbuseStatus(); }
+    if(op==="begin-write") return {token:await this.beginAbuseStorageWrite(String(body.key),Number(body.bytes))};
+    if(op==="begin-batch") return {tokens:await this.beginAbuseStorageWrites(body.objects as Array<{key:string;bytes:number}>)};
+    if(op==="finish-batch") { await this.finishAbuseStorageWrites(body.tokens as string[]); return this.getAbuseStatus(); }
+    if(op==="cancel-batch") { await this.cancelAbuseStorageWrites(body.tokens as string[]); return this.getAbuseStatus(); }
+    if(op==="finish-write") { await this.finishAbuseStorageWrite(String(body.token)); return this.getAbuseStatus(); }
+    if(op==="fail-write") { await this.failAbuseStorageWrite(String(body.token)); return this.getAbuseStatus(); }
+    if(op==="storage-size") { await this.recordAbuseStorageSize(String(body.key),Number(body.bytes)); return this.getAbuseStatus(); }
+    if(op==="vm") { await this.admitAbuseVm(String(body.id),"lineage"); return this.getAbuseStatus(); }
+    if(op==="finish-vm") { await this.finishAbuseVm(String(body.id)); return this.getAbuseStatus(); }
+    if(op==="advance-vms") { this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-?",Number(body.ms)); return this.getAbuseStatus(); }
+    if(op==="purchase") { this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('payment','stripe:test',10,'purchase',?)",Date.now()); return this.getAbuseStatus(); }
+    if(op==="age") { this.ctx.storage.sql.exec("UPDATE tenant_profile SET created_at=created_at-?",Number(body.ms)); return this.getAbuseStatus(); }
+    if(op==="identity") { await this.configureAbuseIdentity(body.identity as AbuseIdentity); return this.getAbuseStatus(); }
+    if(op==="unsuspend") return this.unsuspendAbuse("Reviewed", "operator@example.com");
+    if(op==="raise") return this.raiseAbuseQuota(body as Partial<AbuseQuotas>,"operator@example.com");
+    if(op==="alarm") { await this.alarm(); return this.getAbuseStatus(); }
+    if(op==="alarm-disabled") {
+      const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
+      this.env.NEW_TENANT_QUOTAS_ENABLED="false";
+      try { await this.alarm(); return await this.getAbuseStatus(); }
+      finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; }
+    }
+    if(op==="sample") {
+      const profile=await this.getProfile();
+      const controls=new TenantAbuseControls(this.ctx.storage,{...this.env,...body.config as Partial<Env>},()=>profile!);
+      return controls.sampleVm(String(body.id),Number(body.bytes),Number(body.at));
+    }
+    throw new Error("Unknown fixture operation");
+  }
+}
+
+export class AbuseTestLineage extends DurableObject {
+  async getVmAbuseStats(id:string) {
+    await this.ctx.storage.put(`stats:${id}`,(await this.statsCalls(id))+1);
+    return {stopped:await this.ctx.storage.get<boolean>(id)??false,egressBytes:0,recoveryRequired:await this.ctx.storage.get<boolean>(`required:${id}`)??false};
+  }
+  async configure(id:string,failResume:boolean,required:boolean) { await this.ctx.storage.put({[`fail-resume:${id}`]:failResume,[`required:${id}`]:required}); }
+  async statsCalls(id:string) { return await this.ctx.storage.get<number>(`stats:${id}`)??0; }
+  async resumeVmAfterAbuse(id:string) {
+    await this.ctx.storage.put(`resumes:${id}`,(await this.resumeCalls(id))+1);
+    if(await this.ctx.storage.get<boolean>(`fail-resume:${id}`)) throw new ApiError(503,"resume_unavailable","The VM resume endpoint is unavailable");
+    await this.ctx.storage.put(id,false);
+  }
+  async resumeCalls(id:string) { return await this.ctx.storage.get<number>(`resumes:${id}`)??0; }
+  async stopVmForAbuse(id:string) { await this.ctx.storage.put(id,true); }
+  async stopped(id:string) { return await this.ctx.storage.get<boolean>(id)??false; }
+}
+
+interface FixtureEnv { TENANT_DO:DurableObjectNamespace<AbuseTestTenant>; CAMELFS_LINEAGE_DO:DurableObjectNamespace<AbuseTestLineage> }
+export default {
+  async fetch(request:Request,env:FixtureEnv):Promise<Response> {
+    const [tenant,op]=new URL(request.url).pathname.slice(1).split("/");
+    const body=await request.json() as Record<string,unknown>;
+    if(op==="vm-config") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").configure(String(body.id),Boolean(body.failResume),Boolean(body.required)); return Response.json({}); }
+    if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
+    if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
+    if(op==="vm-resume-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").resumeCalls(String(body.id))});
+    try {
+      return Response.json(await env.TENANT_DO.getByName(tenant!).fixture(op!,body));
+    } catch(error) {
+      const api=extractApiError(error);
+      return Response.json({error:api??{message:error instanceof Error?error.message:String(error)}},{status:api?.status??500});
+    }
+  },
+};

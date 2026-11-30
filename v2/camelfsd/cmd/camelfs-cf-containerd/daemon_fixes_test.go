@@ -16,14 +16,35 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 )
 
+func shellTestWorkspace(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp("", "camelfs-shell-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	// A root-run daemon drops shell credentials to UID 1000. Go's t.TempDir
+	// parent is private to root, so prepare a traversable session parent instead.
+	if err := os.Chmod(root, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	_, workspace, err := prepareSessionDirs(filepath.Join(root, "session"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workspace
+}
+
 func TestPersistentShellTimeoutAndCancelNoNilDerefOrStaleSteal(t *testing.T) {
-	dir := t.TempDir()
+	dir := shellTestWorkspace(t)
 	shell := newPersistentShell(dir, nil)
 	defer shell.Close()
 
-	// Repeatedly cancel an exec while stdout/stderr are flooding lines so killLocked() races
+	// Repeatedly cancel an exec while stdout/stderr are flooding lines so killProc() races
 	// with active reader goroutines, then immediately verify a fresh exec succeeds cleanly.
 	for i := 0; i < 6; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
@@ -114,7 +135,7 @@ func TestReadStreamUntilSentinelHandlesHugeNewlineLessLines(t *testing.T) {
 }
 
 func TestPersistentShellHugeLineWithoutNewlineAndNoTrailingNewline(t *testing.T) {
-	dir := t.TempDir()
+	dir := shellTestWorkspace(t)
 	shell := newPersistentShell(dir, nil)
 	defer shell.Close()
 
@@ -232,7 +253,7 @@ func TestQueuedExecDoesNotSpawnShellAfterUnmount(t *testing.T) {
 }
 
 func TestPersistentShellCloseInterruptsInFlightExecImmediately(t *testing.T) {
-	dir := t.TempDir()
+	dir := shellTestWorkspace(t)
 	sh := newPersistentShell(dir, nil)
 
 	execDone := make(chan error, 1)
@@ -261,7 +282,7 @@ func TestPersistentShellCloseInterruptsInFlightExecImmediately(t *testing.T) {
 	}
 }
 
-func TestVMIDValidationAndDuplicateMountRejection(t *testing.T) {
+func TestVMIDValidationAndDuplicateMountPreservation(t *testing.T) {
 	// Valid vmIds accepted in production & tests.
 	for _, id := range []string{
 		"test",
@@ -301,7 +322,7 @@ func TestVMIDValidationAndDuplicateMountRejection(t *testing.T) {
 		}
 	}
 
-	// Duplicate mount for an existing live session must fail with 409 and leave baseDir intact.
+	// Duplicate mount returns the existing session and leaves its dirty workspace intact.
 	liveID := "vm_live_1"
 	liveBase := filepath.Join(root, liveID)
 	liveMarker := filepath.Join(liveBase, "keep-me")
@@ -311,12 +332,17 @@ func TestVMIDValidationAndDuplicateMountRejection(t *testing.T) {
 	if err := os.WriteFile(liveMarker, []byte("alive"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	d.sessions[liveID] = &vmSession{vmID: liveID, baseDir: liveBase}
+	session := &vmSession{vmID: liveID, baseDir: liveBase, mountDir: liveBase,
+		fuse: &cfcontainer.MountSession{Server: &cfcontainer.CowFuseServer{}}}
+	d.sessions[liveID] = session
 
 	rec := httptest.NewRecorder()
 	d.handleMount(rec, httptest.NewRequest(http.MethodPost, "/mount", strings.NewReader(`{"vmId":"vm_live_1"}`)))
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("duplicate mount status = %d, want 409 (%s)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("duplicate mount status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if d.sessions[liveID] != session {
+		t.Fatal("duplicate mount replaced the live session")
 	}
 	if data, err := os.ReadFile(liveMarker); err != nil || string(data) != "alive" {
 		t.Fatalf("duplicate mount corrupted live session dir: %q, %v", data, err)

@@ -15,8 +15,10 @@ const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp",
-  "product-signals", "revenue", "tenants", "usage",
-];
+  "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory",
+  "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
+].sort();
+const MUTATION_TOOLS = new Set(["unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
 
 interface RpcBody {
   jsonrpc: string;
@@ -367,7 +369,7 @@ test("ops MCP rejects authenticated cross-origin browser requests before backend
   assert.equal(calls.length, 0);
 });
 
-test("ops MCP initializes and lists exactly the read-only GET reports", async () => {
+test("ops MCP lists reports and explicitly labels abuse-control mutation tools", async () => {
   const { env, calls } = environment();
   const initialized = await rpc(env, "initialize", {
     protocolVersion: "2025-06-18",
@@ -385,7 +387,7 @@ test("ops MCP initializes and lists exactly the read-only GET reports", async ()
   assert.match(listed.headers.get("content-type") ?? "", /application\/json/);
   const listBody = await listed.json() as RpcBody;
   assert.deepEqual(listBody.result?.tools?.map((tool) => tool.name).sort(), TOOL_NAMES);
-  assert.ok(listBody.result?.tools?.every((tool) => tool.annotations?.readOnlyHint === true));
+  assert.ok(listBody.result?.tools?.every((tool) => tool.annotations?.readOnlyHint === !MUTATION_TOOLS.has(tool.name)));
   assert.ok(listBody.result?.tools?.every((tool) => !["register-tenant", "me", "report"].includes(tool.name)));
   assert.equal(calls.length, 0);
 });
@@ -666,4 +668,41 @@ test("legacy ops MCP remains retired and never forwards to v2", async () => {
   assert.equal(response.status, 410);
   assert.equal((await response.json() as { code: string }).code, "V1_OPERATION_RETIRED");
   assert.equal(calls.length, 0);
+});
+
+test("ops MCP mutation tools forward operator identity and explicit POST payloads", async () => {
+  const { env, calls } = environment({ ok: true });
+  const cases = [
+    { name: "unsuspend_account", path: "account/unsuspend", args: { tenantId: "tnt_abuse", reason: "Reviewed" } },
+    { name: "raise_abuse_quota", path: "account/abuse-quota", args: { tenantId: "tnt_abuse", runsPerDay: 500 } },
+    { name: "inventory_account_storage", path: "account/storage-inventory", args: { tenantId: "tnt_abuse" } },
+    { name: "reset_abuse_usage", path: "account/reset-usage", args: { tenantId: "tnt_abuse", reason: "Meter correction" } },
+    { name: "force_retire_vm", path: "account/force-retire", args: { tenantId: "tnt_abuse", vmId: "vm_fixture", reason: "Lost VM", confirm: true } },
+    { name: "mint_signup_invite", path: "invites", args: { uses: 2, expiresInHours: 24, note: "Pilot" } },
+    { name: "revoke_signup_invite", path: "invites/revoke", args: { id: "invite_test" } },
+  ];
+  for (const item of cases) {
+    const response = await rpc(env, "tools/call", { name: item.name, arguments: item.args }, {
+      "X-Admin-Key": ADMIN_SECRET, "X-Ops-Viewer": "reviewer@camelai.com",
+    });
+    assert.equal((await response.json() as RpcBody).result?.isError ?? false, false);
+    const forwarded = calls.at(-1)!;
+    assert.equal(new URL(forwarded.url).pathname, `/v2/admin/ops/${item.path}`);
+    assert.equal(forwarded.method, "POST");
+    assert.equal(forwarded.headers.get("x-ops-viewer"), "reviewer@camelai.com");
+    assert.deepEqual(await forwarded.json(), item.args);
+  }
+});
+
+test("ops MCP cookie mutations require the browser CSRF header while reads still work", async () => {
+  const { env, calls } = environment({ ok: true });
+  const headers = { Cookie: await sessionCookie("operator@camelai.com"), Origin: "https://run.camelai.com" };
+  const params = { name: "unsuspend_account", arguments: { tenantId: "tnt_reviewed", reason: "Reviewed" } };
+  const refused = await rpc(env, "tools/call", params, headers);
+  assert.equal((await refused.json() as RpcBody).result?.isError, true);
+  assert.equal(calls.length, 0);
+  const allowed = await rpc(env, "tools/call", params, { ...headers, "X-Agent-Runtime-Console": "1" });
+  assert.equal((await allowed.json() as RpcBody).result?.isError ?? false, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.headers.get("x-ops-viewer"), "operator@camelai.com");
 });

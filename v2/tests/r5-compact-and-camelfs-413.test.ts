@@ -95,7 +95,7 @@ import app, {
 } from ${JSON.stringify(indexEntry)};
 import { BACKGROUND_CONTEXT } from ${JSON.stringify(chordContextEntry)};
 
-export { TenantDO, VoiceCallDO, CamelfsContainerDO };
+export * from ${JSON.stringify(indexEntry)};
 
 export class AgentDO extends BaseAgentDO {
   async inspectMaxTurns(): Promise<{ maxTurns: number | null; activeMaxSteps: number | null }> {
@@ -151,6 +151,13 @@ export default {
     }
     if (url.pathname === "/_r5/lineage/init") {
       const lineage = url.searchParams.get("lineage")!;
+      const tenant = env.TENANT_DO.get(env.TENANT_DO.idFromName("tnt_r5"));
+      await tenant.initTenant({
+        tenantId: "tnt_r5", name: "R5 fixture", keyId: "fixture", keyHash: "fixture", keyPrefix: "test",
+      });
+      await tenant.configureAbuseIdentity({
+        kind: "self_serve", email: "r5@example.com", verified: true, provider: "github",
+      });
       const stub = env.CAMELFS_LINEAGE_DO.get(env.CAMELFS_LINEAGE_DO.idFromName(lineage));
       return Response.json(await stub.createLineage({ tenantId: "tnt_r5", lineage }));
     }

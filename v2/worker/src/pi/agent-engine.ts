@@ -1,3 +1,4 @@
+import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
@@ -1341,7 +1342,7 @@ export class PiAgentEngine {
       this.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
     }
     if (!snap.extension("camelrun-image-storage")) {
-      this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, this.host.env.MEDIA_BUCKET));
+      this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined));
     }
   }
 
@@ -1844,7 +1845,7 @@ export class PiAgentEngine {
 
     for (const f of verified) {
       if (!isImageAttachment(f)) continue;
-      const bucket = this.host.env.MEDIA_BUCKET;
+      const bucket = this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined;
       if (f.resized && bucket) {
         blocks.push(storedPiImage(cfg.tenantId, f.resized));
         continue;

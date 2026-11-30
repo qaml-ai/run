@@ -92,7 +92,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
       compatibility_date: "2026-03-01",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: {
+      vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_URL: "http://127.0.0.1:1",
@@ -101,13 +101,13 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" }],
       durable_objects: {
         bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
         ],
       },
       migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
       ],
     }),
@@ -221,6 +221,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     body: JSON.stringify({
       provider: "google",
       externalId: "google-alice-1",
+      emailVerified: true,
       email: "alice@example.com",
       login: "alice@example.com",
       name: "Alice User",
@@ -868,7 +869,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
 
   const outsiderResponse = await adminFetch("/v2/admin/console/oauth-login", {
     method: "POST", body: JSON.stringify({
-      provider: "google", externalId: "ops-outsider", email: "outsider@example.com", name: "Outside Operator List",
+      provider: "google", externalId: "ops-outsider", emailVerified: true, email: "outsider@example.com", name: "Outside Operator List",
     }),
   });
   assert.equal(outsiderResponse.status, 200);

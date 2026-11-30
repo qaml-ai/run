@@ -1288,6 +1288,7 @@ export class AgentDO extends DurableObject<Env> {
       this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
       const targetRunId = this.activeRunId;
       const steerRunId = randomId("run", 8);
+      await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(steerRunId);
       const now = Date.now();
 
       this.ctx.storage.sql.exec(
@@ -1327,6 +1328,9 @@ export class AgentDO extends DurableObject<Env> {
       return this.materializeRunRecord(steerRunId);
     }
 
+    const runId = hints?.runId ?? randomId("run", 8);
+    await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(runId);
+
     // Supersede parked input_required runs unless explicitly suppressed
     if (body.supersedeInputs !== false) {
       const closedIds = await engine.supersedePendingInputRuns(actor);
@@ -1339,7 +1343,6 @@ export class AgentDO extends DurableObject<Env> {
       }
     }
 
-    const runId = hints?.runId ?? randomId("run", 8);
     if (
       hints &&
       (hints.preacquiredSlot ||

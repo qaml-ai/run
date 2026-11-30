@@ -1,5 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
+import { getTenantStub } from "./tenant-rpc.ts";
+export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
+import { deliverWebhookMessage } from "./webhooks.ts";
+import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
@@ -271,18 +275,14 @@ function roundUsd(value: number): number {
   return Number(value.toFixed(8));
 }
 
-export function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
-  if (!tenantId) {
-    throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
-  }
-  return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
-}
-
 const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
 const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
+  private abuseState?: TenantAbuseControls;
+  private abuseRecoveryInProgress?: Promise<AbuseUnsuspendResult>;
+  private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}>;
   private textRunSchemaReady = false;
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
@@ -758,6 +758,306 @@ export class TenantDO extends DurableObject<Env> {
   async getProfile(): Promise<TenantProfile | null> {
     return this.readProfileOrNull();
   }
+
+  private abuseControls(): TenantAbuseControls {
+    this.ensureSql();
+    return this.abuseState ??= new TenantAbuseControls(this.ctx.storage, this.env, () => this.requireProfile());
+  }
+
+  private async ensureAbuseIdentity():Promise<TenantAbuseControls> {
+    const controls=this.abuseControls();
+    if(!controls.hasIdentity()) {
+      const identity=await getTenantStub(this.env,"__console_accounts__").getAbuseRegistration(this.requireProfile().id);
+      if(identity===undefined) throw new Error("Abuse registration temporarily unavailable");
+      controls.configure(identity ?? {kind:"operator_made",email:null,verified:false,provider:null});
+    }
+    controls.expireStorageReservations();
+    await this.scheduleAbuseStorageMaintenance(controls);
+    return controls;
+  }
+
+  private async scheduleAbuseStorageMaintenance(controls:TenantAbuseControls):Promise<void> {
+    const expiry=controls.nextStorageReservationExpiry();
+    const reconcile=controls.storageReconciliationKeys(1).length>0;
+    if(expiry!==null || reconcile) {
+      const next=Math.max(Date.now()+1000,Math.min(expiry??Infinity,reconcile?Date.now()+60_000:Infinity));
+      const alarm=await this.ctx.storage.getAlarm();
+      if(alarm===null || alarm>next) await this.ctx.storage.setAlarm(next);
+    }
+  }
+
+  async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null|undefined> {
+    this.ensureConsoleAccountTables();
+    const row=this.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];
+    if(!row) return null;
+    return {kind:row.kind==="self_serve"?"self_serve":"operator_made",email:row.email,verified:false,provider:row.sign_in==="github"?"github":row.sign_in==="google"?"google":row.sign_in==="email"?"password":null};
+  }
+
+  /** Advances a bounded inventory page. Safe to retry after an interrupted operator request. */
+  async inventoryAbuseStorage():Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}> {
+    if(this.abuseInventoryStep) return this.abuseInventoryStep;
+    const step=this.inventoryAbuseStorageStep();
+    this.abuseInventoryStep=step;
+    try { return await step; }
+    finally { if(this.abuseInventoryStep===step) this.abuseInventoryStep=undefined; }
+  }
+
+  private async inventoryAbuseStorageStep():Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}> {
+    const controls=await this.ensureAbuseIdentity();
+    const tenantId=this.requireProfile().id;
+    type Cursor={phase:"media"|"repos"|"complete";media?:string;repoAfter?:string;lineage?:{phase:"discover"|"objects";after?:string};skipped?:number};
+    const state=this.ctx.storage.kv.get<Cursor>("abuse-storage-inventory")??{phase:"media" as const};
+    let objects:Array<{key:string;bytes:number}>=[];
+    if(state.phase==="media") {
+      if(this.env.MEDIA_BUCKET) {
+        const page=await this.env.MEDIA_BUCKET.list({cursor:state.media,limit:1000,include:["customMetadata"]});
+        objects=page.objects.filter(o=>o.customMetadata?.tenantId===tenantId || o.key.startsWith(`${tenantId}/`) || o.key.startsWith(`skills/${tenantId}/`)).map(o=>({key:o.key,bytes:o.size}));
+        if(page.truncated) state.media=page.cursor;
+        else { state.phase="repos"; delete state.media; }
+      } else state.phase="repos";
+    } else if(state.phase==="repos") {
+      const repo=this.ctx.storage.sql.exec<{id:string;lineage:string}>("SELECT id,lineage FROM repos WHERE id>? ORDER BY id LIMIT 1",state.repoAfter??"").toArray()[0];
+      if(!repo) state.phase="complete";
+      else {
+        if(!this.env.CAMELFS_LINEAGE_DO) throw new ApiError(503,"storage_inventory_unavailable","Native camelFS binding is required for storage inventory");
+        try {
+          const result=await this.env.CAMELFS_LINEAGE_DO.getByName(repo.lineage).inventoryAbuseStorage(state.lineage);
+          objects=result.objects;
+          state.skipped=(state.skipped??0)+(result.skipped??0);
+          if(result.done) { state.repoAfter=repo.id; delete state.lineage; }
+          else state.lineage=result.cursor;
+        } catch(error) {
+          if(extractApiError(error)?.status!==404) throw error;
+          state.skipped=(state.skipped??0)+1; state.repoAfter=repo.id; delete state.lineage;
+        }
+      }
+    }
+    // Data first, cursor second: a lost response repeats a safe, idempotent page.
+    this.ctx.storage.transactionSync(()=>{
+      controls.preserveStorage(objects,true);
+      this.ctx.storage.kv.put("abuse-storage-inventory",state);
+    });
+    return {done:state.phase==="complete",phase:state.phase,objects:objects.length,bytes:objects.reduce((sum,o)=>sum+o.bytes,0),skipped:state.skipped??0,status:controls.status()};
+  }
+
+  async configureAbuseIdentity(input: AbuseIdentity): Promise<void> {
+    // Legacy accounts have registry metadata but no abuse state yet. Read that
+    // classification before applying fresh provider proof or changing the registry.
+    const controls = input.existingOnly ? await this.ensureAbuseIdentity() : this.abuseControls();
+    controls.configure(input);
+  }
+
+  async getAbuseStatus(): Promise<AbuseStatus> { return (await this.ensureAbuseIdentity()).status(); }
+  async markAbuseOperator(kind:"operator"|"operator_made",operator?:string):Promise<AbuseStatus> {
+    if(kind!=="operator" && kind!=="operator_made") throw new ApiError(400,"invalid_request","An operator kind is required");
+    return (await this.ensureAbuseIdentity()).markOperator(kind,operator);
+  }
+  async assertAbuseAdmission(): Promise<void> { (await this.ensureAbuseIdentity()).assertAdmission(); }
+  async admitAbuseRun(id: string): Promise<void> { (await this.ensureAbuseIdentity()).admitRun(id); }
+  async admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> {
+    (await this.ensureAbuseIdentity()).admitStorage(objects);
+  }
+  async preserveAbuseStorage(objects:Array<{key:string;bytes:number}>):Promise<void> {
+    this.abuseControls().preserveStorage(objects);
+  }
+  async beginAbuseStorageWrite(key:string,bytes:number):Promise<string> {
+    const controls=await this.ensureAbuseIdentity();
+    const token=controls.beginStorageWrite(key,bytes);
+    if(token) await this.scheduleAbuseStorageMaintenance(controls);
+    return token;
+  }
+  async beginAbuseStorageWrites(objects:Array<{key:string;bytes:number}>):Promise<string[]> {
+    const controls=await this.ensureAbuseIdentity();
+    if(!controls.status().eligible) return [];
+    const tokens=this.ctx.storage.transactionSync(()=>objects.map(object=>controls.beginStorageWrite(object.key,object.bytes)));
+    if(tokens.length) await this.scheduleAbuseStorageMaintenance(controls);
+    return tokens;
+  }
+  async finishAbuseStorageWrites(tokens:string[]):Promise<void> {
+    if(!tokens.length) return;
+    const controls=this.abuseControls();
+    this.ctx.storage.transactionSync(()=>{ for(const token of tokens) if(token) controls.finishStorageWrite(token); });
+  }
+  async cancelAbuseStorageWrites(tokens:string[]):Promise<void> {
+    if(!tokens.length) return;
+    const controls=this.abuseControls();
+    this.ctx.storage.transactionSync(()=>{ for(const token of tokens) if(token) controls.cancelStorageWrite(token); });
+  }
+  async beginAbuseStorageDelete(key:string):Promise<string> {
+    const controls=await this.ensureAbuseIdentity();
+    const token=controls.beginStorageDelete(key);
+    if(token) await this.scheduleAbuseStorageMaintenance(controls);
+    return token;
+  }
+  async getAbuseStorageReconciliation(key:string):Promise<{revision:number;pending:boolean}> {
+    return this.abuseControls().storageReconciliation(key);
+  }
+  async reconcileAbuseStorage(key:string,revision:number,bytes:number):Promise<boolean> {
+    return this.abuseControls().reconcileStorage(key,revision,bytes);
+  }
+  async finishAbuseStorageWrite(token:string):Promise<void> {
+    if(!token) return;
+    this.abuseControls().finishStorageWrite(token);
+  }
+  async cancelAbuseStorageWrite(token:string):Promise<void> {
+    if(!token) return;
+    this.abuseControls().cancelStorageWrite(token);
+  }
+  async failAbuseStorageWrite(token:string):Promise<void> {
+    if(!token) return;
+    this.abuseControls().failStorageWrite(token);
+  }
+  async recordAbuseStorageSize(key:string,bytes:number):Promise<void> {
+    this.abuseControls().recordStorageSize(key,bytes);
+  }
+  async resetAbuseUsage(reason?:string,operator?:string):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).resetUsage(reason,operator);
+  }
+  async admitAbuseVm(id: string, lineage: string): Promise<void> {
+    const deadline=(await this.ensureAbuseIdentity()).admitVm(id,lineage);
+    if(deadline===null) return;
+    const next=deadline;
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null || alarm > next) await this.ctx.storage.setAlarm(next);
+  }
+  async finishAbuseVm(id: string, account = true): Promise<void> { this.abuseControls().finishVm(id,account); }
+  async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).sampleVm(id,egressBytes);
+  }
+  async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseUnsuspendResult> {
+    if(this.abuseRecoveryInProgress) return this.abuseRecoveryInProgress;
+    const recovery=(async()=>{
+      const controls=await this.ensureAbuseIdentity();
+      const vmRecovery:AbuseVmRecovery[]=[];
+      for(const vm of controls.vms()) {
+        try {
+          const namespace=this.env.CAMELFS_LINEAGE_DO;
+          if(!namespace) throw new ApiError(503,"camelfs_not_configured","VM recovery is unavailable");
+          await namespace.get(namespace.idFromName(vm.lineage)).resumeVmAfterAbuse(vm.id);
+          controls.clearVmRecovery(vm.id);
+          vmRecovery.push({vmId:vm.id,lineage:vm.lineage,resumed:true});
+        } catch(error) {
+          const api=extractApiError(error);
+          const failure={code:api?.code??"vm_resume_failed",message:api?.message??"VM resume failed. Retry recovery or force-retire the VM."};
+          controls.requireVmRecovery(vm.id,failure.message);
+          vmRecovery.push({vmId:vm.id,lineage:vm.lineage,resumed:false,error:failure});
+        }
+      }
+      const result={...controls.unsuspend(reason,operator),vmRecovery};
+      if(vmRecovery.some(vm=>!vm.resumed)) await this.ctx.storage.setAlarm(Date.now()+60_000);
+      return result;
+    })();
+    this.abuseRecoveryInProgress=recovery;
+    try { return await recovery; }
+    finally { if(this.abuseRecoveryInProgress===recovery) this.abuseRecoveryInProgress=undefined; }
+  }
+  async forceRetireAbuseVm(vmId:string,reason:string,operator?:string):Promise<AbuseStatus> {
+    const controls=await this.ensureAbuseIdentity();
+    const vm=controls.vms().find(candidate=>candidate.id===vmId);
+    if(!vm) throw new ApiError(404,"not_found","No tracked VM with this ID belongs to the tenant");
+    const namespace=this.env.CAMELFS_LINEAGE_DO;
+    if(!namespace) throw new ApiError(503,"camelfs_not_configured","VM control is unavailable");
+    await namespace.get(namespace.idFromName(vm.lineage)).forceRetireVm(vmId);
+    controls.finishVm(vmId);
+    this.ctx.storage.sql.exec("INSERT INTO abuse_events(id,at,kind,reason,operator) VALUES(?,?,?,?,?)",crypto.randomUUID(),Date.now(),"vm_force_retired",`${vmId}: ${reason}`,operator??null);
+    return controls.status();
+  }
+  async raiseAbuseQuota(input:Partial<AbuseQuotas>,operator?:string):Promise<AbuseStatus> {
+    return (await this.ensureAbuseIdentity()).raiseQuota(input,operator);
+  }
+
+  override async alarm(): Promise<void> {
+    if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+    let controls:TenantAbuseControls;
+    try { controls=await this.ensureAbuseIdentity(); }
+    catch {
+      console.warn({event:"abuse_alarm_unavailable"});
+      try { await this.ctx.storage.setAlarm(Date.now()+60_000); } catch { /* A later admission retries storage. */ }
+      return;
+    }
+    for(const vm of controls.vms()) {
+      try {
+        const namespace=this.env.CAMELFS_LINEAGE_DO;
+        if(!namespace) continue;
+        const lineage=namespace.get(namespace.idFromName(vm.lineage));
+        // Funding, account age and disabled controls take precedence over an old
+        // suspension. Resume a paused VM before dropping its recovery registration.
+        if(!controls.status().eligible) {
+          await lineage.resumeVmAfterAbuse(vm.id);
+          controls.finishVm(vm.id,false);
+          continue;
+        }
+        let sample: {stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}|undefined;
+        let probeError:unknown;
+        try { sample=await lineage.getVmAbuseStats(vm.id); } catch(error) { probeError=error; }
+        if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+        // Remove a confirmed lost VM before computing elapsed usage or anomalies. The
+        // unobserved interval may include downtime and must not trigger suspension.
+        if(sample?.stopped) { controls.finishVm(vm.id,false); continue; }
+        if(sample?.recoveryRequired) {
+          controls.requireVmRecovery(vm.id,"The VM checkpoint could not be completed. Resume or force-retire this VM.");
+          continue;
+        }
+        let status=controls.status();
+        if(!status.eligible) { await lineage.resumeVmAfterAbuse(vm.id); controls.finishVm(vm.id,false); continue; }
+        if(sample && status.eligible) status=controls.sampleVm(vm.id,sample.egressBytes);
+        let stop=status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
+        if(!stop) {
+          try { controls.admitVm(vm.id,vm.lineage); }
+          catch(error) {
+            if(error instanceof ApiError && error.code==="new_tenant_vm_quota") stop=true;
+            else throw error;
+          }
+        }
+        // A broken stats endpoint must not prevent an already required stop, but
+        // an unobserved VM never supplies evidence for automatic suspension.
+        if(!sample && !stop) throw probeError;
+        if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+        if(stop || status.suspended || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay)) {
+          await lineage.stopVmForAbuse(vm.id);
+          controls.finishVm(vm.id);
+        }
+      } catch(error) {
+        const api=extractApiError(error);
+        if(api?.code==="vm_recovery_required") controls.requireVmRecovery(vm.id,api.message);
+        // Keep the durable VM row and retry; an unavailable container must not escape enforcement.
+        console.error(JSON.stringify({event:"tenant_abuse_vm_check_failed",tenantId:this.requireProfile().id,vmId:vm.id}));
+      }
+    }
+    for(const key of controls.storageReconciliationKeys()) {
+      try {
+        const bucket=key.startsWith("objects/")?this.env.CAMELFS_BUCKET:this.env.MEDIA_BUCKET;
+        if(!bucket) continue;
+        const snapshot=controls.storageReconciliation(key);
+        if(snapshot.pending) continue;
+        const object=await bucket.head(key);
+        controls.reconcileStorage(key,snapshot.revision,object?.size??0);
+      } catch { console.warn({event:"abuse_expired_write_reconciliation_failed",tenantId:this.requireProfile().id}); }
+    }
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS abuse_alert_deliveries(id TEXT PRIMARY KEY)");
+    if(this.env.OPS_ABUSE_ALERT_TENANT_ID) {
+      const pending=this.ctx.storage.sql.exec<{id:string;at:number;kind:string;reason:string}>("SELECT id,at,kind,reason FROM abuse_events WHERE kind IN ('suspended','would_suspend','vm_recovery_required') AND id NOT IN (SELECT id FROM abuse_alert_deliveries)").toArray();
+      for(const event of pending) {
+        try {
+          const eventType=event.kind==="would_suspend"?"tenant.suspension_detected":event.kind==="vm_recovery_required"?"tenant.vm_recovery_required":"tenant.suspended";
+          const message={kind:"webhook" as const,tenantId:this.env.OPS_ABUSE_ALERT_TENANT_ID,eventType,eventId:event.id,createdAt:event.at,payload:{tenantId:this.requireProfile().id,reason:event.reason}};
+          if(this.env.EVENTS_QUEUE) await this.env.EVENTS_QUEUE.send(message);
+          else await deliverWebhookMessage(this.env,message,true);
+          this.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
+        } catch {
+          console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId:this.requireProfile().id}));
+        }
+      }
+    }
+    const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind IN ('suspended','would_suspend','vm_recovery_required') AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
+    const activeVms=controls.vms();
+    if(activeVms.length || pendingAlerts || controls.storageReconciliationKeys(1).length) {
+      const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
+      await this.ctx.storage.setAlarm(Math.min(Date.now()+60_000,...deadlines));
+    }
+    await this.scheduleAbuseStorageMaintenance(controls);
+  }
+
 
   private verifyApiKeySync(
     profile: TenantProfile,
@@ -1653,6 +1953,13 @@ export class TenantDO extends DurableObject<Env> {
     agentId: string,
     ttlMs = 600_000,
   ): Promise<{ acquired: true; balanceUsd: number; active: number; limit: number }> {
+    try {
+      (await this.ensureAbuseIdentity()).assertAdmission();
+    } catch(error) {
+      const api=extractApiError(error);
+      if(api && api.status>=400 && api.status<500) throw error;
+      console.warn({event:"abuse_admission_fail_open",tenantId:this.readProfileOrNull()?.id,method:"acquireSlot"});
+    }
     return this.acquireSlotSync(this.readProfileOrNull(), runId, agentId, ttlMs);
   }
 
@@ -3497,6 +3804,11 @@ export class TenantDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_console_identities_account
         ON console_identities(account_id);
+      CREATE TABLE IF NOT EXISTS console_identity_proofs (
+        identity_key TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        verified_emails TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS ops_tenants (
         tenant_id TEXT PRIMARY KEY,
         name TEXT,
@@ -3601,98 +3913,100 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
-  private findConsoleAccountByIdentityKeys(keys: string[]): ReturnType<TenantDO["readConsoleAccountById"]> {
-    for (const key of keys) {
-      if (!key) continue;
+  private consoleOAuthKey(keys: string[]): string | undefined {
+    return keys.find(key => /^(github|google):/.test(key));
+  }
+
+  private saveConsoleIdentityProof(keys: string[], accountId: string, emails: string[] | undefined): void {
+    const key = this.consoleOAuthKey(keys);
+    if (!key || emails === undefined) return;
+    this.ctx.storage.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
+  }
+
+  private assertConsoleOAuthLink(account: NonNullable<ReturnType<TenantDO["readConsoleAccountById"]>>, keys: string[]): void {
+    const oauthKey = this.consoleOAuthKey(keys);
+    if (!oauthKey || !account.passwordHash) return;
+    const alreadyLinked = this.ctx.storage.sql.exec(
+      "SELECT 1 FROM console_identities WHERE identity_key = ?1 AND account_id = ?2", oauthKey, account.id,
+    ).toArray().length > 0;
+    if (!alreadyLinked) {
+      // No sender currently verifies password signups. Email ownership alone must
+      // not retain a password that somebody else may have registered first.
+      throw new ApiError(409, "account_link_required", "This email already has a password account. Sign in with its password, or contact support to recover the account and link GitHub or Google.");
+    }
+  }
+
+  private saveConsoleIdentity(key: string, accountId: string, now: number): void {
+    const previous = this.ctx.storage.sql.exec<{ account_id: string }>(
+      "SELECT account_id FROM console_identities WHERE identity_key = ?1", key,
+    ).toArray()[0];
+    if (previous && previous.account_id !== accountId) {
+      // Usernames can be recycled. A new account can authenticate by its stable
+      // provider ID without transferring an older account's username alias.
+      if (key.startsWith("github_login:")) return;
+      if (key.startsWith("email:")) {
+        console.warn({ code: "oauth_email_identity_conflict", message: "Existing email identity retained" });
+        return;
+      }
+      throw new ApiError(409, "identity_conflict", "This sign-in identity changed during account creation. Please sign in again.");
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO console_identities (identity_key, account_id, created_at) VALUES (?1, ?2, ?3)", key, accountId, now,
+    );
+  }
+
+  private findConsoleAccountByIdentityKeys(keys: string[], verifiedEmails: string[] = []): ReturnType<TenantDO["readConsoleAccountById"]> {
+    // A bound immutable provider ID wins over display aliases and changed emails.
+    for (const key of keys.filter(key => key && !key.startsWith("github_login:") && !key.startsWith("email:"))) {
       const ident = this.ctx.storage.sql
         .exec<{ account_id: string }>(`SELECT account_id FROM console_identities WHERE identity_key = ?1 LIMIT 1`, key)
         .toArray()[0];
       if (ident) {
         const acct = this.readConsoleAccountById(ident.account_id);
-        if (acct) return acct;
+        if (!acct) continue;
+        this.assertConsoleOAuthLink(acct, keys);
+        return acct;
       }
     }
-    return null;
-  }
-
-  private accountHasIdentityPrefix(accountId: string, prefix: string): boolean {
-    return (
-      this.ctx.storage.sql
-        .exec<{ found: number }>(
-          `SELECT 1 AS found FROM console_identities WHERE account_id = ?1 AND identity_key LIKE ?2 LIMIT 1`,
-          accountId,
-          `${prefix}%`,
-        )
-        .toArray().length > 0
-    );
-  }
-
-  private findUnclaimedGithubLoginAccount(login: string | null | undefined): ReturnType<TenantDO["readConsoleAccountById"]> {
-    const normalized = login?.trim().toLowerCase();
-    if (!normalized) return null;
-    const acct = this.findConsoleAccountByIdentityKeys([`github_login:${normalized}`]);
-    if (!acct) return null;
-    // Only allow one-time claim of an admin-seeded github_login: link when the account has no
-    // immutable github:<id> identity yet and no password hash. This prevents recycled GitHub
-    // usernames from hijacking existing accounts.
-    if (acct.passwordHash || this.accountHasIdentityPrefix(acct.id, "github:")) {
-      return null;
+    if (keys.some(key => key.startsWith("github:"))) {
+      for (const alias of keys.filter(key => key.startsWith("github_login:"))) {
+        const row = this.ctx.storage.sql.exec<{ account_id: string }>(
+          "SELECT account_id FROM console_identities WHERE identity_key = ?", alias,
+        ).toArray()[0];
+        if (!row) continue;
+        const bound = this.ctx.storage.sql.exec(
+          "SELECT 1 FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github:%' LIMIT 1", row.account_id,
+        ).toArray().length > 0;
+        if (bound) continue;
+        const account = this.readConsoleAccountById(row.account_id);
+        if (!account) continue;
+        if (!account.email || !verifiedEmails.includes(account.email.trim().toLowerCase())) {
+          throw new ApiError(409, "account_link_required", "This GitHub username belongs to a legacy account. Verify that account's email address on GitHub, or contact support to recover and link the account.");
+        }
+        this.assertConsoleOAuthLink(account, keys);
+        return account;
+      }
     }
-    return acct;
-  }
-
-  private findConsoleAccountByEmail(
-    email: string | null | undefined,
-    options?: { ignorePasswordAccounts?: boolean },
-  ): ReturnType<TenantDO["readConsoleAccountById"]> {
-    if (!email) return null;
-    const byIdent = this.findConsoleAccountByIdentityKeys([`email:${email}`]);
-    if (byIdent && !(options?.ignorePasswordAccounts && byIdent.passwordHash)) {
-      return byIdent;
-    }
-    const row = options?.ignorePasswordAccounts
-      ? this.ctx.storage.sql
-          .exec<{ id: string }>(
-            `SELECT id FROM console_accounts WHERE email = ?1 AND password_hash IS NULL LIMIT 1`,
-            email,
-          )
-          .toArray()[0]
-      : this.ctx.storage.sql
-          .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, email)
-          .toArray()[0];
-    return row ? this.readConsoleAccountById(row.id) : null;
-  }
-
-  private resolveConsoleAccountForAuth(input: {
-    identityKeys: string[];
-    email?: string | null;
-    unclaimedGithubLogin?: string | null;
-    rejectPasswordLink?: boolean;
-  }): ReturnType<TenantDO["readConsoleAccountById"]> {
-    const primaryKeys = input.rejectPasswordLink
-      ? input.identityKeys.filter((k) => k && !k.startsWith("email:") && !k.startsWith("github_login:"))
-      : input.identityKeys;
-    const byPrimary = this.findConsoleAccountByIdentityKeys(primaryKeys);
-    if (byPrimary) return byPrimary;
-
-    if (input.unclaimedGithubLogin) {
-      const byUnclaimed = this.findUnclaimedGithubLoginAccount(input.unclaimedGithubLogin);
-      if (byUnclaimed) return byUnclaimed;
-    }
-
-    const emailKey = input.identityKeys.find((k) => k.startsWith("email:"))?.slice("email:".length);
-    const byEmail = this.findConsoleAccountByEmail(input.email ?? emailKey ?? null, {
-      ignorePasswordAccounts: Boolean(input.rejectPasswordLink),
-    });
-    if (byEmail) {
-      return byEmail;
+    for (const key of keys.filter(key => key.startsWith("email:"))) {
+      const row = this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
+      const account = row ? this.readConsoleAccountById(row.account_id) : null;
+      if (account) { this.assertConsoleOAuthLink(account, keys); return account; }
     }
     return null;
+  }
+
+  async consoleIdentityInventory(): Promise<{ githubAliasOnlyAccounts: number }> {
+    this.ensureConsoleAccountTables();
+    const row = this.ctx.storage.sql.exec<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM console_accounts a WHERE EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github_login:%') AND NOT EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github:%')",
+    ).one();
+    return { githubAliasOnlyAccounts: Number(row.count) };
   }
 
   async lookupConsoleAccount(input: {
     identityKeys: string[];
     email?: string | null;
+    verifiedEmails?: string[];
     unclaimedGithubLogin?: string | null;
     rejectPasswordLink?: boolean;
   }): Promise<{
@@ -3704,9 +4018,28 @@ export class TenantDO extends DurableObject<Env> {
     passwordHash: string | null;
     passwordSalt: string | null;
     sealedConsoleKey: string | null;
+    providerVerifiedEmails?: string[];
   } | null> {
     this.ensureConsoleAccountTables();
-    return this.resolveConsoleAccountForAuth(input);
+    const lookupKeys = input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : [...input.identityKeys];
+    if (input.unclaimedGithubLogin && !lookupKeys.some(key => key.startsWith("github_login:"))) lookupKeys.push(`github_login:${input.unclaimedGithubLogin.trim().toLowerCase()}`);
+    const byIdent = this.findConsoleAccountByIdentityKeys(lookupKeys, input.verifiedEmails);
+    if (byIdent) {
+      const key = this.consoleOAuthKey(input.identityKeys);
+      const proof = key ? this.ctx.storage.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
+      return { ...byIdent, ...(proof ? { providerVerifiedEmails: JSON.parse(proof.verified_emails) as string[] } : {}) };
+    }
+    if (input.email) {
+      const row = this.ctx.storage.sql
+        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
+        .toArray()[0];
+      if (row) {
+        const account = this.readConsoleAccountById(row.id);
+        if (account) this.assertConsoleOAuthLink(account, input.identityKeys);
+        return account;
+      }
+    }
+    return null;
   }
 
   async saveConsoleAccount(input: {
@@ -3720,6 +4053,7 @@ export class TenantDO extends DurableObject<Env> {
     passwordSalt?: string | null;
     sealedConsoleKey?: string | null;
     requireNewEmail?: boolean;
+    verifiedEmails?: string[];
     unclaimedGithubLogin?: string | null;
     rejectPasswordLink?: boolean;
   }): Promise<{
@@ -3736,22 +4070,46 @@ export class TenantDO extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       let existing = input.accountId ? this.readConsoleAccountById(input.accountId) : null;
       if (!existing) {
-        existing = this.resolveConsoleAccountForAuth({
-          identityKeys: input.identityKeys,
-          email: input.email,
-          unclaimedGithubLogin: input.unclaimedGithubLogin,
-          rejectPasswordLink: input.rejectPasswordLink,
-        });
+        existing = this.findConsoleAccountByIdentityKeys(input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
+      }
+      if (!existing && input.email) {
+        const row = this.ctx.storage.sql
+          .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
+          .toArray()[0];
+        if (row) existing = this.readConsoleAccountById(row.id);
       }
 
       if (input.requireNewEmail && existing) {
         throw new ApiError(409, "email_exists", "An account with this email already exists");
       }
+      if (existing && existing.tenantId !== input.tenantId) {
+        throw new ApiError(409, "account_changed", "This account changed during sign-in. Please sign in again.");
+      }
+      if (existing) {
+        this.assertConsoleOAuthLink(existing, input.identityKeys);
+        if (input.accountId && this.consoleOAuthKey(input.identityKeys)) {
+          const current = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
+          if (!current || current.id !== existing.id) {
+            throw new ApiError(409, "identity_changed", "This sign-in identity changed during sign-in. Please sign in again.");
+          }
+        }
+      }
 
       const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
 
       if (existing) {
-        const nextEmail = existing.email ?? input.email ?? null;
+        const oauthKey = this.consoleOAuthKey(input.identityKeys);
+        const stableMatch = oauthKey && this.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
+        const skippedEmails = new Set<string>();
+        const identityKeys = input.identityKeys.filter(key => {
+          if (!stableMatch || (!key.startsWith("email:") && !key.startsWith("oauth_email:"))) return true;
+          const owner = this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
+          if (!owner || owner.account_id === existing.id) return true;
+          skippedEmails.add(key.slice(key.startsWith("oauth_email:") ? "oauth_email:".length : "email:".length));
+          console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
+          return false;
+        });
+        const nextEmail = existing.email ?? (input.email && !skippedEmails.has(input.email) ? input.email : null);
         const nextLogin = input.login ?? existing.login ?? null;
         const nextName = input.name ?? existing.name ?? null;
         const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
@@ -3773,23 +4131,12 @@ export class TenantDO extends DurableObject<Env> {
           now,
           existing.id,
         );
-        for (const key of input.identityKeys) {
+        for (const key of identityKeys) {
           if (!key) continue;
-          this.ctx.storage.sql.exec(
-            `INSERT INTO console_identities (identity_key, account_id, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(identity_key) DO NOTHING`,
-            key,
-            existing.id,
-            now,
-          );
+          this.saveConsoleIdentity(key, existing.id, now);
         }
-        if (bindsImmutableGithubId) {
-          this.ctx.storage.sql.exec(
-            `DELETE FROM console_identities WHERE account_id = ?1 AND identity_key LIKE 'github_login:%'`,
-            existing.id,
-          );
-        }
+        this.saveConsoleIdentityProof(input.identityKeys, existing.id, input.verifiedEmails);
+        if (bindsImmutableGithubId) this.ctx.storage.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", existing.id);
         return {
           id: existing.id,
           tenantId: existing.tenantId,
@@ -3818,15 +4165,9 @@ export class TenantDO extends DurableObject<Env> {
       );
       for (const key of input.identityKeys) {
         if (!key) continue;
-        this.ctx.storage.sql.exec(
-          `INSERT INTO console_identities (identity_key, account_id, created_at)
-           VALUES (?1, ?2, ?3)
-           ON CONFLICT(identity_key) DO NOTHING`,
-          key,
-          accountId,
-          now,
-        );
+        this.saveConsoleIdentity(key, accountId, now);
       }
+      this.saveConsoleIdentityProof(input.identityKeys, accountId, input.verifiedEmails);
       return {
         id: accountId,
         tenantId: input.tenantId,

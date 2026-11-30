@@ -5,6 +5,8 @@ import type { AdminAccountDetail, AdminAcquisition, AdminGrowth, AdminHealth, Ad
 import { TooltipProvider } from "../web/components/ui/tooltip";
 import { resetOps } from "../web/lib/ops";
 import { OpsPage } from "../web/pages/ops/ops-page";
+import { AccountDialog } from "../web/pages/ops/account-dialog";
+import { SignupInvites } from "../web/pages/ops/signup-invites";
 
 const NOW = "2026-10-16T15:00:00Z";
 const range = (days: number) => ({ days, start_date: "2026-10-10", end_date: "2026-10-16", previous_start_date: "2026-10-03", incomplete_date: "2026-10-16", time_zone: "UTC" as const });
@@ -321,4 +323,102 @@ test("AccountDialog operator controls adjust credits and update limits with CSRF
     csrf: "1",
     body: { tenantId: "ann", tier: "enterprise", monthlyCapUsd: 1000 },
   });
+});
+
+test("account abuse controls show verification and usage and submit audited restoration and quota changes", async () => {
+  const user = userEvent.setup();
+  const mutations: Array<{ path: string; csrf: string | null; body: unknown }> = [];
+  const detail: AdminAccountDetail = { ...ann, account: { ...ann.account, abuse: {
+    verified: true, provider: "github", eligible: true, exemption: null, suspended: true,
+    reason: "Sustained egress", suspendedAt: Date.parse(NOW),
+    usage: { day: "2026-10-16", runs: 12, vmMinutes: 10, r2Bytes: 2048 },
+    quotas: { runsPerDay: 200, vmMinutesPerDay: 60, r2Bytes: 1073741824 }, overrides: null, alerts: [],
+  } } };
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      mutations.push({ path, csrf: new Headers(init.headers).get("X-Agent-Runtime-Console"), body: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    return Response.json(detail);
+  }));
+  render(<TooltipProvider><AccountDialog tenant="ann" days={30} refresh={0} onClose={() => {}} /></TooltipProvider>);
+  expect(await screen.findByText("Verified (github)")).toBeTruthy();
+  expect(screen.getByText("Suspended: Sustained egress")).toBeTruthy();
+  expect(screen.getByText("12 / 200 runs · 10 / 60 VM minutes")).toBeTruthy();
+  await user.type(screen.getByLabelText("Reason for restoring access"), "Reviewed the workload");
+  await user.click(screen.getByRole("button", { name: "Unsuspend" }));
+  await waitFor(() => expect(mutations).toHaveLength(1));
+  expect(mutations[0]).toEqual({ path: "/api/account/unsuspend", csrf: "1", body: { tenantId: "ann", reason: "Reviewed the workload" } });
+  await user.type(screen.getByLabelText("Raise Runs per day"), "500");
+  await user.click(screen.getByRole("button", { name: "Raise quota" }));
+  await waitFor(() => expect(mutations).toHaveLength(2));
+  expect(mutations[1]).toEqual({ path: "/api/account/abuse-quota", csrf: "1", body: { tenantId: "ann", runsPerDay: 500 } });
+  await user.type(screen.getByLabelText("Reason for resetting usage"), "Correct metering");
+  await user.click(screen.getByRole("button", { name: "Reset usage" }));
+  await waitFor(() => expect(mutations).toHaveLength(3));
+  expect(mutations[2]).toEqual({ path: "/api/account/reset-usage", csrf: "1", body: { tenantId: "ann", reason: "Correct metering" } });
+  await user.type(screen.getByLabelText("VM to force retire"), "vm_fixture");
+  await user.type(screen.getByLabelText("Reason for retiring VM"), "Recovery exhausted");
+  const retire = screen.getByRole("button", { name: "Force retire VM" });
+  expect(retire.hasAttribute("disabled")).toBe(true);
+  await user.click(screen.getByRole("checkbox", { name: /uncheckpointed VM data/ }));
+  await user.click(retire);
+  await waitFor(() => expect(mutations).toHaveLength(4));
+  expect(mutations[3]).toEqual({ path: "/api/account/force-retire", csrf: "1", body: { tenantId: "ann", vmId: "vm_fixture", reason: "Recovery exhausted", confirm: true } });
+});
+
+test("partial VM recovery remains visible and can be retried after access is restored",async()=>{
+  const user=userEvent.setup();
+  let attempts=0;
+  const detail:AdminAccountDetail={...ann,account:{...ann.account,abuse:{
+    verified:true,provider:"github",eligible:true,exemption:null,suspended:false,reason:null,suspendedAt:null,
+    usage:{day:"2026-10-16",runs:0,vmMinutes:0,r2Bytes:2048},
+    quotas:{runsPerDay:200,vmMinutesPerDay:60,r2Bytes:1073741824},overrides:null,alerts:[],
+    recoveryRequiredVms:[{vmId:"failed-vm",lineage:"lineage",reason:"Resume endpoint unavailable"}],
+  }}};
+  vi.stubGlobal("fetch",vi.fn(async(_path:string,init?:RequestInit)=>{
+    if(init?.method==="POST") {
+      attempts++;
+      return Response.json({ok:true,vmRecovery:[
+        {vmId:"failed-vm",lineage:"lineage",resumed:attempts>1,...(attempts===1?{error:{code:"resume_unavailable",message:"Retry this VM"}}:{})},
+        {vmId:"healthy-vm",lineage:"lineage",resumed:true},
+      ]});
+    }
+    return Response.json(detail);
+  }));
+  render(<TooltipProvider><AccountDialog tenant="ann" days={30} refresh={0} onClose={()=>{}} /></TooltipProvider>);
+  await user.type(await screen.findByLabelText("Reason for restoring access"),"Retry retained VM");
+  await user.click(screen.getByRole("button",{name:"Resume retained VMs"}));
+  expect(await screen.findByText("Access restored. 1 VM still needs recovery.")).toBeTruthy();
+  const results=screen.getByRole("list",{name:"VM recovery results"});
+  expect(within(results).getByText("failed-vm: Retry this VM")).toBeTruthy();
+  expect(within(results).getByText("healthy-vm: Resumed")).toBeTruthy();
+  await user.type(screen.getByLabelText("Reason for restoring access"),"Endpoint recovered");
+  await user.click(screen.getByRole("button",{name:"Resume retained VMs"}));
+  expect(await screen.findByText("Access restored.")).toBeTruthy();
+  expect(within(screen.getByRole("list",{name:"VM recovery results"})).getByText("failed-vm: Resumed")).toBeTruthy();
+});
+
+test("operators can mint and revoke invites; secret code is only displayed after mint", async () => {
+  const user = userEvent.setup();
+  const mutations: Array<{ path: string; body: unknown; csrf: string | null }> = [];
+  const invite = { id: "inv_test", note: "Pilot", expiresAt: Date.parse(NOW) + 86400000, remainingUses: 1, revoked: false };
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      mutations.push({ path, body: JSON.parse(String(init.body)), csrf: new Headers(init.headers).get("X-Agent-Runtime-Console") });
+      return Response.json(path.endsWith("/revoke") ? { ok: true } : { invite: { ...invite, code: "invite_test_secret" } });
+    }
+    return Response.json({ invites: [invite] });
+  }));
+  render(<SignupInvites />);
+  await user.click(screen.getByRole("button", { name: "Signup invites" }));
+  expect(await screen.findByText("Pilot")).toBeTruthy();
+  expect(screen.queryByText("invite_test_secret")).toBeNull();
+  await user.type(screen.getByLabelText("Note"), "Pilot");
+  await user.click(screen.getByRole("button", { name: "Mint invite" }));
+  expect(await screen.findByText("invite_test_secret")).toBeTruthy();
+  expect(mutations[0]).toEqual({ path: "/api/invites", csrf: "1", body: { expiresInHours: 24, uses: 1, note: "Pilot" } });
+  await user.click(screen.getByRole("button", { name: "Revoke" }));
+  await waitFor(() => expect(mutations).toHaveLength(2));
+  expect(mutations[1]).toEqual({ path: "/api/invites/revoke", csrf: "1", body: { id: "inv_test" } });
 });

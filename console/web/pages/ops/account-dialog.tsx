@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronRight, XIcon } from "lucide-react";
-import type { AdminAccountAgent, AdminAccountDetail } from "../../../../shared/ops-types";
+import type { AdminAccountAgent, AdminAccountDetail, AdminVmRecovery } from "../../../../shared/ops-types";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -128,6 +128,7 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
       </div>
 
       <OperatorControls account={account} onMutated={onMutated} />
+      {account.abuse && <AbuseControls account={account} onMutated={onMutated} />}
 
       <Block title={<>Agents <span className="font-mono">{count(data.live_agents)}</span> live{data.live_agents > data.agents.length ? `, the ${data.agents.length} most used shown` : ""}</>}>
         {data.agents.length ? (
@@ -138,6 +139,92 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
       </Block>
     </div>
   );
+}
+
+function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
+  const abuse = account.abuse!;
+  const [reason, setReason] = useState("");
+  const [recoveryReason, setRecoveryReason] = useState("");
+  const [vmId, setVmId] = useState("");
+  const [confirmRetire, setConfirmRetire] = useState(false);
+  const [quotas, setQuotas] = useState({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [vmRecovery,setVmRecovery]=useState<AdminVmRecovery[]>([]);
+  const apply = async (path: string, body: Record<string, unknown>) => {
+    setBusy(true);
+    setStatus("");
+    try {
+      const result=await opsMutate<{vmRecovery?:AdminVmRecovery[]}>(path, { tenantId: account.tenant, ...body });
+      if(path==="/api/account/unsuspend") {
+        const recovery=result.vmRecovery??[];
+        setVmRecovery(recovery);
+        const failures=recovery.filter(vm=>!vm.resumed).length;
+        setStatus(failures?`Access restored. ${failures} VM${failures===1?" still needs":"s still need"} recovery.`:"Access restored.");
+      } else setStatus("Saved.");
+      setReason("");
+      setRecoveryReason("");
+      setVmId("");
+      setConfirmRetire(false);
+      setQuotas({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
+      onMutated?.();
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Could not save abuse controls.");
+    } finally { setBusy(false); }
+  };
+  const raise = (event: FormEvent) => {
+    event.preventDefault();
+    const values: Record<string, number> = {};
+    for (const key of ["vmMinutesPerDay", "runsPerDay", "r2Bytes"] as const) {
+      if (!quotas[key].trim()) continue;
+      const value = Number(quotas[key]);
+      if (!Number.isSafeInteger(value) || value < abuse.quotas[key]) {
+        setStatus("Each quota must be a whole number at least as large as the current quota.");
+        return;
+      }
+      values[key] = value;
+    }
+    if (!Object.keys(values).length) { setStatus("Enter at least one quota to raise."); return; }
+    void apply("/api/account/abuse-quota", values);
+  };
+  return <Block title="Signup and abuse controls">
+    <div className="grid gap-3 border p-3.5 text-xs">
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
+        <dt className="text-muted-foreground">Email verification</dt><dd>{abuse.verified === null ? "Not recorded" : abuse.verified ? "Verified" : "Unverified"}{abuse.provider ? ` (${abuse.provider})` : ""}</dd>
+        <dt className="text-muted-foreground">Access</dt><dd>{abuse.suspended ? `Suspended: ${abuse.reason ?? "reason not recorded"}` : "Active"}</dd>
+        <dt className="text-muted-foreground">Automatic suspension</dt><dd>{abuse.autoSuspendMode === "enforce" ? "Enforce" : "Observe only"}</dd>
+        <dt className="text-muted-foreground">New-account quotas</dt><dd>{abuse.eligible ? "Enforced" : abuse.exemption ?? "Not applicable"}</dd>
+        <dt className="text-muted-foreground">Usage on {abuse.usage.day} (UTC)</dt>
+        <dd>{count(abuse.usage.runs)} / {count(abuse.quotas.runsPerDay)} runs · {count(Math.round(abuse.usage.vmMinutes * 100) / 100)} / {count(abuse.quotas.vmMinutesPerDay)} VM minutes</dd>
+        <dt className="text-muted-foreground">Stored R2 bytes</dt><dd>{count(abuse.usage.r2Bytes)} / {count(abuse.quotas.r2Bytes)}</dd>
+      </dl>
+      {(abuse.suspended || (abuse.recoveryRequiredVms?.length??0)>0 || vmRecovery.some(vm=>!vm.resumed)) && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void apply("/api/account/unsuspend", { reason }); }}>
+        <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => setReason(event.target.value)} required disabled={busy} />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !reason.trim()}>{abuse.suspended?"Unsuspend":"Resume retained VMs"}</Button>
+      </form>}
+      {(abuse.recoveryRequiredVms?.length??0)>0 && <ul>{abuse.recoveryRequiredVms!.map(vm=><li key={vm.vmId}>{vm.vmId}: {vm.reason}</li>)}</ul>}
+      {vmRecovery.length>0 && <ul aria-label="VM recovery results">{vmRecovery.map(vm=><li key={vm.vmId}>{vm.vmId}: {vm.resumed?"Resumed":vm.error?.message??"Recovery failed"}</li>)}</ul>}
+      <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/reset-usage", { reason: recoveryReason }); }}>
+        <p>Reset today’s run and VM usage after review. Stored data and byte usage are retained.</p>
+        <Input aria-label="Reason for resetting usage" placeholder="Reason for resetting usage" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !recoveryReason.trim()}>Reset usage</Button>
+      </form>
+      <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/force-retire", { vmId, reason: recoveryReason, confirm: true }); }}>
+        <Input aria-label="VM to force retire" placeholder="VM ID to force retire" value={vmId} onChange={event => setVmId(event.target.value)} required disabled={busy} />
+        <Input aria-label="Reason for retiring VM" placeholder="Reason for retiring VM" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />
+        <label className="flex items-center gap-2"><input type="checkbox" checked={confirmRetire} onChange={event => setConfirmRetire(event.target.checked)} disabled={busy} />I understand uncheckpointed VM data may be discarded.</label>
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !vmId.trim() || !recoveryReason.trim() || !confirmRetire}>Force retire VM</Button>
+      </form>
+      <form className="grid gap-2 border-t pt-3 sm:grid-cols-3" onSubmit={raise}>
+        {([ ["vmMinutesPerDay", "VM minutes per day"], ["runsPerDay", "Runs per day"], ["r2Bytes", "R2 bytes"] ] as const).map(([key, label]) => <label className="grid gap-1" key={key}>
+          {label}<Input type="number" min={abuse.quotas[key]} step="1" aria-label={`Raise ${label}`} placeholder={String(abuse.quotas[key])} value={quotas[key]} onChange={event => setQuotas(current => ({ ...current, [key]: event.target.value }))} disabled={busy} />
+        </label>)}
+        <Button type="submit" size="sm" variant="outline" disabled={busy}>Raise quota</Button>
+      </form>
+      {status && <p role="status">{status}</p>}
+      {abuse.alerts.length > 0 && <details><summary>Abuse-control history</summary><ul className="mt-2 grid gap-1">{abuse.alerts.map(alert => <li key={alert.id}>{when(new Date(alert.at).toISOString())}: {alert.reason}{alert.operator ? ` (${alert.operator})` : ""}</li>)}</ul></details>}
+    </div>
+  </Block>;
 }
 
 function OperatorControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {

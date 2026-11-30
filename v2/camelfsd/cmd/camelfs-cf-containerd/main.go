@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,17 +61,22 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 var errShellClosed = errors.New("shell closed")
 
 type persistentShell struct {
-	execMu     sync.Mutex // serializes Exec() calls; Close() never acquires execMu
-	procMu     sync.Mutex // protects closed, cmd, and pipe handles
-	closed     bool
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	stdoutPipe *os.File
-	stderrPipe *os.File
-	stdout     *bufio.Reader
-	stderr     *bufio.Reader
-	baseDir    string
-	initEnv    map[string]string
+	paused          atomic.Bool
+	processPID      atomic.Int64
+	processStarted  atomic.Value
+	pauseMu         sync.Mutex
+	pausedProcesses map[int]string
+	execMu          sync.Mutex // serializes Exec() calls; Close() never acquires execMu
+	procMu          sync.Mutex // protects closed, cmd, and pipe handles
+	closed          bool
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	stdoutPipe      *os.File
+	stderrPipe      *os.File
+	stdout          *bufio.Reader
+	stderr          *bufio.Reader
+	baseDir         string
+	initEnv         map[string]string
 }
 
 func newPersistentShell(baseDir string, initEnv map[string]string) *persistentShell {
@@ -80,6 +86,11 @@ func newPersistentShell(baseDir string, initEnv map[string]string) *persistentSh
 func (p *persistentShell) ensureStartedLocked() error {
 	if p.closed {
 		return errShellClosed
+	}
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
+	if p.paused.Load() {
+		return fmt.Errorf("VM is paused by an operator control")
 	}
 	if p.cmd != nil && p.cmd.Process != nil {
 		return nil
@@ -121,6 +132,10 @@ func (p *persistentShell) ensureStartedLocked() error {
 		return startErr
 	}
 	p.cmd = cmd
+	p.processPID.Store(int64(cmd.Process.Pid))
+	if process, err := readTenantProcess(cmd.Process.Pid); err == nil {
+		p.processStarted.Store(process.started)
+	}
 	p.stdin = stdinW
 	p.stdoutPipe = stdoutR
 	p.stderrPipe = stderrR
@@ -138,6 +153,8 @@ func (p *persistentShell) detachProcLocked(only *exec.Cmd) (cmd *exec.Cmd, stdin
 	stdoutPipe = p.stdoutPipe
 	stderrPipe = p.stderrPipe
 	p.cmd = nil
+	p.processPID.Store(0)
+	p.processStarted.Store("")
 	p.stdin = nil
 	p.stdoutPipe = nil
 	p.stderrPipe = nil
@@ -168,6 +185,9 @@ func (p *persistentShell) killProc(only *exec.Cmd) {
 	p.procMu.Lock()
 	cmd, stdin, stdoutPipe, stderrPipe := p.detachProcLocked(only)
 	p.procMu.Unlock()
+	if cmd != nil {
+		p.killPausedProcesses()
+	}
 	killDetachedProc(cmd, stdin, stdoutPipe, stderrPipe)
 }
 
@@ -183,6 +203,7 @@ func (p *persistentShell) Close() {
 	p.closed = true
 	cmd, stdin, stdoutPipe, stderrPipe := p.detachProcLocked(nil)
 	p.procMu.Unlock()
+	p.killPausedProcesses()
 	killDetachedProc(cmd, stdin, stdoutPipe, stderrPipe)
 }
 
@@ -350,11 +371,14 @@ type vmSession struct {
 }
 
 type daemonServer struct {
-	rootDir  string
-	mu       sync.RWMutex
-	sessions map[string]*vmSession
-	mounting map[string]struct{}
-	httpCli  *http.Client
+	controlResponseBytes  atomic.Uint64
+	containerProcessScope bool
+	mountMu               sync.Mutex
+	rootDir               string
+	mu                    sync.RWMutex
+	sessions              map[string]*vmSession
+	mounting              map[string]struct{}
+	httpCli               *http.Client
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
@@ -373,6 +397,17 @@ func newDaemonServer(rootDir string) *daemonServer {
 			},
 		},
 	}
+}
+
+func enabledContainerProcessScope(requested bool, pid, uid int) bool {
+	if !requested {
+		return false
+	}
+	if pid != 1 || uid != 0 {
+		log.Printf("container-process-scope unavailable outside root PID 1; using per-session process scope")
+		return false
+	}
+	return true
 }
 
 func isValidVMID(id string) bool {
@@ -447,11 +482,22 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid vmId")
 		return
 	}
-
+	// A retried mount returns the existing session, including its dirty workspace
+	// and shell. Serialize creation and unmount cleanup so retries cannot replace
+	// an active workspace or race removal of an earlier session's directory.
+	d.mountMu.Lock()
+	defer d.mountMu.Unlock()
 	d.mu.Lock()
-	if _, exists := d.sessions[req.VMID]; exists {
+	existing := d.sessions[req.VMID]
+	occupied := len(d.sessions) != 0
+	if existing != nil {
 		d.mu.Unlock()
-		writeErr(w, http.StatusConflict, "vm_already_mounted", "vm session already mounted")
+		writeMountResponse(w, existing)
+		return
+	}
+	if d.containerProcessScope && occupied {
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "container_occupied", "a dedicated container accepts one VM session")
 		return
 	}
 	if _, busy := d.mounting[req.VMID]; busy {
@@ -503,12 +549,16 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	mounted = true
 	d.mu.Unlock()
 
+	writeMountResponse(w, sess)
+}
+
+func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
-		"vmId":     req.VMID,
-		"mountDir": mountDir,
-		"fsMode":   mnt.ModeName(),
-		"stats":    mnt.Server.Stats(),
+		"vmId":     sess.vmID,
+		"mountDir": sess.mountDir,
+		"fsMode":   sess.fuse.ModeName(),
+		"stats":    sess.fuse.Server.Stats(),
 	})
 }
 
@@ -796,7 +846,15 @@ func (d *daemonServer) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "vm session not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, sess.fuse.Server.Stats())
+	// A failure omits the measurement; missing telemetry must never trigger suspension.
+	response := struct {
+		cfcontainer.Stats
+		EgressBytes *uint64 `json:"egressBytes,omitempty"`
+	}{Stats: sess.fuse.Server.Stats()}
+	if n, err := d.egressBytes(); err == nil {
+		response.EgressBytes = &n
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
@@ -804,6 +862,10 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 		VMID string `json:"vmId"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	// Keep a same-ID mount from reusing the directory while the old shell,
+	// FUSE mount and workspace are still being removed.
+	d.mountMu.Lock()
+	defer d.mountMu.Unlock()
 	d.mu.Lock()
 	sess, ok := d.sessions[req.VMID]
 	delete(d.sessions, req.VMID)
@@ -827,7 +889,9 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 func main() {
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
+	containerProcessScope := flag.Bool("container-process-scope", false, "Pause every tenant process in this dedicated container PID namespace")
 	flag.Parse()
+	useContainerProcessScope := enabledContainerProcessScope(*containerProcessScope, os.Getpid(), os.Geteuid())
 
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
@@ -849,6 +913,7 @@ func main() {
 		defer os.RemoveAll(rootDir)
 	}
 	srv := newDaemonServer(rootDir)
+	srv.containerProcessScope = useContainerProcessScope
 	if err := os.MkdirAll(rootDir, 0o711); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}

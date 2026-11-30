@@ -1,0 +1,106 @@
+# Signup abuse controls
+
+This change addresses V2-L5. The controls run in the v2 Worker and SQLite Durable Objects. They do not depend on isolate memory. The ingress sends client IP, ASN and hostname only through admin-authenticated account requests.
+
+## Signup policy
+
+`SIGNUP_MODE` defaults to `open`, including the committed production and pilot configurations. Password signup creates an account immediately with `verified: false`. OAuth signup requires GitHub's verified primary email or Google's verified email claim. Existing password accounts can still sign in.
+
+`open` permits password signup as well as OAuth. `oauth_only` refuses new password signup with a message directing the visitor to GitHub or Google; existing password sign-in still works. `invite` permits either method for a new account with an operator-issued invite. Existing accounts do not need an invite to sign in. Invalid mode values select `open`. Turnstile, shared rate limits and the disposable-domain check still protect open signup.
+
+Invites are random, hashed in storage, revocable, and single-use by default. The default expiry is seven days. A retry for the same email consumes no extra use. Revocation and expiry still apply to retries. OAuth state carries the invite and challenge token in an encrypted, short-lived HttpOnly cookie bound to the provider and OAuth state. Signup reserves one tenant ID for an email before asynchronous work, so concurrent callbacks cannot create separate funded tenants.
+
+Password identities record `verified: false`. OAuth records verification only after the provider proves it. There is no account-email sender, resend endpoint or password-email verification flow in this release. `worker/src/email-sender.ts` defines the future `EmailSender` interface. Password signup and sign-in do not wait for verification or email delivery.
+
+GitHub usernames never authenticate an account. A legacy account without an immutable provider ID can link through a matching verified email; a verified secondary GitHub email also qualifies. If an existing username-only account cannot be matched, sign-in returns `account_link_required` instead of creating another tenant. Operators can count these accounts with `GET /v2/admin/ops/legacy-github-inventory`. OAuth cannot attach to an existing password account while retaining an unverified password. If an unverified password signup preclaimed an address, its verified OAuth owner receives a separate account. The normalized `oauth_email:` identity joins later GitHub/Google sign-ins to that OAuth account; the original password account and its keys stay separate. Explicit password-to-OAuth linking remains unavailable until the password email is verified through the future flow below.
+
+Signup reservations hash structured tuples containing the password/OAuth scope and normalized email. OAuth also reserves the immutable provider ID in the same transaction, so concurrent callbacks with changed emails share one tenant. A fresh reservation directory avoids reusing ambiguous legacy rows; existing console accounts still resolve to their original tenant and key before reservation.
+
+Existing GitHub accounts matched by immutable provider ID can sign in when `/user/emails` is temporarily unavailable. New accounts and legacy linking still require the verified email response. Operator access accepts any verified email returned by GitHub. During an outage, it can use a still-valid verified session or the last verified email proof stored for that exact provider ID and account. Accounts without that proof get console access and an explicit request to retry for ops access. A fresh provider response replaces the stored proof. An existing provider account also keeps access when its email key belongs to another account: the conflicting email link is skipped and logged, never reassigned.
+
+## Planned v2 account email (not implemented)
+
+Implement an Amazon SES-backed `EmailSender` in the v2 Worker, sending from `accounts@mail.camelai.com`. [The historical account-email runbook](../../docs/operations/account-email.md) describes the retired v1 SES setup and useful delivery safeguards; its endpoints, infrastructure and production status are not evidence of a working v2 sender.
+
+- Keep account creation and sign-in immediate. Queue delivery asynchronously with durable retries; a sender outage, bounced message or unverified address must never block signup or sign-in.
+- Store only hashes of random, expiring, single-use verification tokens bound to the account and intended email. Keep tokens and addresses out of logs. Consuming a valid token sets `verified: true` atomically. Apply shared per-IP and per-address/account resend limits, generic responses and bounded retry/backoff. Handle bounces, complaints and suppression without retry storms.
+- Use verified email only to gate free starter credit (including the BYOK infrastructure starter grant) and password-to-OAuth linking. Record each starter grant with a unique ledger key and apply it atomically so repeated links, callbacks and delivery retries cannot grant credit twice. Retain the existing account-linking safeguards until the password account's email is verified; verification must not bypass a conflicting identity mapping. Verification adds no run, VM or sign-in gate.
+- Before enabling delivery, a human must confirm the SES region, sender/domain identity and DKIM, production access and sending quotas, bounce/complaint handling, and least-privilege IAM permission to send as `accounts@mail.camelai.com`. Provision Worker secrets through the approved process. Exercise token expiry/reuse, duplicate grant attempts, delivery failure and resend limits in a nonproduction environment before rollout.
+
+## Configuration
+
+Set these on the v2 Worker unless noted. All numeric values are strings in Wrangler configuration. Positive values override the defaults; invalid numeric values use the default.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `SIGNUP_MODE` | `open` | `open`, `oauth_only` or `invite`; production and pilot explicitly use `open` |
+| `TURNSTILE_SITE_KEY` | unset | Public widget key |
+| `TURNSTILE_SECRET` | unset | Secret for server-side Siteverify |
+| `AUTH_RATE_LIMIT_ENABLED` | `true` | Set `false` to disable authentication rate counters |
+| `SIGNUP_IP_LIMIT` | `3` | Verified-challenge attempts per IP in a rolling hour; IPv6 addresses share a /64 |
+| `SIGNUP_ASN_LIMIT` | `200` | Verified-challenge attempts per ASN in a rolling hour; absent ASN omits this dimension |
+| `SIGNIN_IP_LIMIT` | `30` | Password sign-in attempts per IP per window |
+| `SIGNIN_ACCOUNT_LIMIT` | `10` | Failed password attempts per normalized account per window, after Turnstile; correct passwords are never denied by this bucket |
+| `SIGNIN_WINDOW_SECONDS` | `900` | Rolling password sign-in window |
+| `DISPOSABLE_EMAIL_BLOCK_ENABLED` | `true` | Set `false` to disable the password and OAuth signup domain check |
+| `DISPOSABLE_DOMAINS_EXTRA` | empty | Additional comma/whitespace-separated domains |
+| `NEW_TENANT_QUOTAS_ENABLED` | `true` | Set `false` to disable new-account quotas; production and pilot explicitly set `false` |
+| `NEW_TENANT_DAYS` | `7` | Age below which unpaid self-serve tenants have quotas |
+| `NEW_TENANT_VM_MINUTES_PER_DAY` | `60` | Sum of active VM wall time per UTC day |
+| `NEW_TENANT_R2_BYTES` | `1073741824` | Stored object bytes plus uncertain pending writes |
+| `NEW_TENANT_RUNS_PER_DAY` | `200` | Admitted runs per UTC day |
+| `AUTO_SUSPEND_ENABLED` | `true` | Enable anomaly detection; production and pilot explicitly set `false` |
+| `AUTO_SUSPEND_MODE` | `log` | `log` records/alerts only; `enforce` also suspends and stops VMs |
+| `ABUSE_VM_QUOTA_MULTIPLIER` | `4` | Detect an eligible tenant above four times its VM quota; mode controls enforcement |
+| `ABUSE_EGRESS_BYTES_PER_MINUTE` | `1073741824` | Aggregate outgoing VM traffic threshold |
+| `ABUSE_EGRESS_SUSTAINED_MINUTES` | `5` | Consecutive minute samples required |
+| `OPS_ABUSE_ALERT_TENANT_ID` | unset | Operator tenant whose existing webhooks receive anomaly, suspension and VM recovery events |
+
+Ingress reads effective signup mode and public Turnstile key from the Worker. It does not need the Turnstile secret. The code skips challenge checks when either Turnstile key is missing and logs `turnstile_unconfigured` once on Worker startup/first invocation. This is deliberately fail open. When configured, Siteverify must return success, the expected action and the exact ingress hostname. Explicit validation failures and expired tokens fail closed with a retry message. Siteverify transport, service or malformed-response failures log a redacted warning and fail open. Siteverify's `missing-input-secret`, `invalid-input-secret`, `bad-request` and `internal-error` responses also fail open, with a loud `turnstile_configuration_error` log containing only the known error codes. Cloudflare documents these under [Siteverify error codes](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/#error-codes-reference). Existing OAuth users can start sign-in without waiting for a widget token; the server requires the challenge only when creating an account. The password form also submits without waiting for the widget so the server can decide whether a challenge is required. Challenge tokens last five minutes; a long OAuth flow may need to be restarted.
+
+Authentication rate-counter storage errors log `auth_limiter_fail_open` without IPs, accounts or exception details, and allow the request. Signup IP/ASN counters run after challenge verification. Password IP limits cover attempts; account limits cover only wrong passwords after the challenge. Normal counter refusals return 429 and a retry duration. Invite storage errors do not permit signup.
+
+The disposable-domain snapshot, source commit, date and CC0 license are in `worker/src/data/`. It is bundled, never downloaded at request time. The check includes subdomains. It applies to new password and verified-OAuth signups; existing sign-in is unaffected.
+
+## Resource admission and suspension
+
+Purchases, positive operator/enterprise credit grants, configured first-party tenants, both operator account kinds, and verified staff identities are exempt. Built-in signup starter grants are excluded from this exemption. Accounts older than the configured window are exempt too. Eligibility is cached durably and invalidated by identity/funding changes. Verification alone grants no quota exemption.
+
+Run admission is idempotent by run ID. VM admission reserves up to the next minute from the shared tenant budget before boot and checks suspension again before use. Concurrent boots share that reservation budget. The tenant alarm meters observed live VM wall time every minute and stops VMs when their daily quota is reached. A running operation can therefore exceed its remaining budget by the monitoring interval. R2 checks reserve bytes before writes, including repo objects, media, tool images and skills. Confirmed overwrites and deletions update usage. After one hour, abandoned reservations move to a reconciliation queue and retain their byte charge until a revision-fenced R2 HEAD confirms the stored size. Bounded alarm batches retry without requiring new requests. Storage totals update per key, so admission does not scan the object inventory. Exempt accounts skip storage metering. Metering/storage errors log and fail open; actual R2 errors still propagate. Concurrent writes to one key are accounted conservatively.
+
+Anomaly detection applies only to eligible tenants and only when `AUTO_SUSPEND_ENABLED=true`. In the default `log` mode it records `would_suspend` history and sends `tenant.suspension_detected` alerts without suspending the tenant or stopping VMs for the anomaly. `enforce` blocks new runs/VMs and stops VMs. Independently enabled daily VM quotas can stop VMs when their budget is exhausted. Disabled, paying, granted, operator, staff and aged accounts are never eligible for egress enforcement.
+
+The daemon pauses processes before its final checkpoint. Local daemons target the selected VM's process tree. The dedicated production container uses `--container-process-scope` to include detached UID-1000 tenant processes, without selecting root helpers. If the daemon is not root PID 1, it logs a warning and falls back to per-session scope; this optional flag never prevents startup. A missing local shell PID selects no process tree. Retrying `/mount` for the same VM preserves its existing session and dirty workspace. Lost sessions and old daemons without `/pause` are retired, and their VM accounting stops before anomaly evaluation. Checkpoint failure retries stop after five attempts; the paused workspace is retained for operator recovery. An operator can explicitly force-retire it after acknowledging possible loss of uncheckpointed data.
+
+Egress uses cumulative container network counters, excluding loopback and daemon response payload bytes. Framing and ACK bytes remain included. The default threshold is 1 GiB/minute for five consecutive samples; missing samples and counter resets break the streak. A single spike does not suspend an account.
+
+Suspension history is durable and visible in ops. Configure `OPS_ABUSE_ALERT_TENANT_ID` with an existing webhook subscribed to `tenant.suspension_detected`, `tenant.vm_recovery_required` and, before enforcement, `tenant.suspended`. Delivery is retried. Unsuspending restores admission and resets current-day run/VM usage and anomaly streaks. Every retained VM is resumed independently; failures remain visible and retryable in ops through the per-VM recovery results. Stored data, storage byte usage and audit history remain. Separate audited reset-usage and force-retire actions are available; force-retire also finalizes the VM's billed time. See `SIGNUP_ABUSE_OPS.md`.
+
+Deferred Durable Object upgrades can leave old and new code running together for up to 24 hours. New cross-object admission, identity and metering RPCs treat an unavailable old method as exempt and log `abuse_rpc_fail_open`; they do not break sign-in, runs or writes. A camelFS write reserves and settles its objects in one batch RPC per phase, with atomic rollback if its reservation exceeds quota. Explicit operator actions report `abuse_upgrade_pending` only for missing methods; genuine backend errors retain their status and message.
+
+## Human setup and rollout
+
+1. Review the committed changes and Sprite test results. Build the full container image in a Docker-capable CI/release environment. This task makes no production changes.
+2. Deploy the Worker, `SignupGuardDO` migration/binding, matching ingress/console and new container image with the committed production/pilot values: `SIGNUP_MODE=open`, `NEW_TENANT_QUOTAS_ENABLED=false`, `AUTO_SUSPEND_ENABLED=false`, `AUTO_SUSPEND_MODE=log`. Keep deferred DO updates. Missing abuse methods fail open while old objects drain.
+3. Configure GitHub/Google callbacks and both Turnstile keys on the Worker. Allow the real console hostname. Test immediate password signup, existing password and OAuth sign-in, new-account challenges, shared rate limits, disposable-email refusal and optional invite behavior. Inventory legacy GitHub alias-only accounts; unmatched accounts require explicit recovery, never another tenant.
+4. Let old objects/containers drain (up to the configured 24-hour DO delay). Verify nonproduction `/pause` and `/resume`, capped checkpoint recovery, force-retire, reset usage and unsuspend. Configure the operator webhook for observed and enforced events.
+5. Repeatedly call `POST /v2/admin/ops/account/storage-inventory` for each recent unpaid tenant until `done:true`. Missing objects/pruned history are recorded and skipped; inspect the returned skipped count. Repeat after concurrent legacy writes settle.
+6. Enable daily quotas at a UTC-day boundary after inventory. Historical same-day runs/VM time are not reconstructed. Enable anomaly detection with `AUTO_SUSPEND_ENABLED=true` while retaining `AUTO_SUSPEND_MODE=log`, review observed events and tune thresholds.
+7. Change `AUTO_SUSPEND_MODE=enforce` only after reviewing observation results and the recovery controls. Disabling detection does not itself clear an existing suspension; use the audited unsuspend action.
+
+No email-provider setup is required for open signup. The SES verification and starter-credit follow-up above is documentation only and needs a separate implementation and human-approved sender setup.
+
+## Validation
+
+Validated on 2026-11-29 using committed `git archive` snapshots on disposable Sprites in the `camelai` organization. No local tests, production calls or deployment were used.
+
+- Authentication and ops: signup modes, provider verification, existing password sign-in, Turnstile outages, shared limiter eviction/concurrency, IPv6 grouping, disposable domains, invitations, legacy identity linking against old and new directory code, ops HTTP and MCP mutations, and operator reclassification.
+- Runtime: missing-method compatibility, real HTTP quota admission, paying/operator/staff exemptions, cached eligibility and storage totals, inventory pagination/pruned objects, R2 completion races and expired reservations, concurrent VM reservations, observe-only anomalies, and suspension/unsuspend.
+- Recovery: bounded checkpoint retries, old daemons without pause support, a tenant at 55 recorded VM-minutes whose VM dies during a five-hour observation gap, normal and abuse-stop lost checkpoints, serialized resume/stop, recovery racing an alarm, and restoration of paused paying/operator VMs.
+- Regression: concurrency leases, credit reservations, stateless billing admission, live-daemon camelFS/VM recovery, and console sign-in/Turnstile/ops UI. The first review covered 23 focused v2 test files and three console UI files.
+- Root and v2 typechecks, console build, Worker and ingress bundles, Go vet and the complete Go test suite passed. The Go suite ran in an isolated root PID namespace to preserve its production process-isolation assumptions.
+- The production Worker bundle passed `--dry-run --containers-rollout none`, and the Linux amd64 daemon compiled with `CGO_ENABLED=0`. Docker was unavailable on the test Sprite, so the full container image build remains a Docker-capable CI/release check before rollout.
+
+The follow-up review reran 17 focused v2 files (104 tests) and three console UI files (22 tests). Coverage includes GitHub email API failures and malformed responses, stored verification proof, verified secondary operator emails, conflicting email links, Turnstile secret errors, precise missing-method detection, partial VM resume failures and alerts, retirement billing, and atomic batched storage reservations. The final GitHub and operator RPC files were rerun after their last changes. Root/v2 typechecks, console build and Worker/ingress dry-run bundles passed. The full Go suite passed; the daemon package was rerun after the final mount cleanup fix, including a real FUSE remount race test without skips, followed by the Linux amd64 build.
+
+The full TypeScript suite was not run; validation used the focused files above.

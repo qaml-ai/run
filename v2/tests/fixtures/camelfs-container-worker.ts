@@ -3,7 +3,7 @@ import app, {
 } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
-export { AgentDO, TenantDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway };
+export * from "../../worker/src/index.ts";
 
 export default {
   ...app,

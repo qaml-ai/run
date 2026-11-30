@@ -109,6 +109,7 @@ export async function executeStatelessRun(
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
+  await getTenantStub(env, tenantId).admitAbuseRun(runId);
   const model = (body.model || env.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;

@@ -139,7 +139,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
       compatibility_date: "2026-03-01",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: {
+      vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_URL: upstreamUrl,
@@ -152,13 +152,13 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
       r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "test-media-bucket" }],
       durable_objects: {
         bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
         ],
       },
       migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
       ],
     }),
@@ -200,7 +200,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const googleRes = await adminReq("/v2/admin/console/oauth-login", {
     method: "POST",
     body: {
-      provider: "google",
+      provider: "google", emailVerified: true,
       externalId: "goog-byok-1",
       email: "byok-user@gmail.com",
       name: "BYOK Gmail User",
@@ -215,7 +215,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const githubRes = await adminReq("/v2/admin/console/oauth-login", {
     method: "POST",
     body: {
-      provider: "github",
+      provider: "github", emailVerified: true,
       externalId: "gh-starter-1",
       email: "octo@example.com",
       login: "octodev",
@@ -245,7 +245,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const legacyRes = await adminReq("/v2/admin/console/oauth-login", {
     method: "POST",
     body: {
-      provider: "google",
+      provider: "google", emailVerified: true,
       externalId: "goog-legacy-1",
       email: "legacy@gmail.com",
       name: "Legacy User",

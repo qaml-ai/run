@@ -712,8 +712,8 @@ test("AgentDO compactOnIdle: warm-cache idle alarm, prefix preservation, thresho
   const workerIndexPath = join(ROOT, "worker/src/index.ts").replace(/\\/g, "/");
   writeFileSync(
     entryFile,
-    `import app, { AgentDO as RuntimeAgentDO, TenantDO, VoiceCallDO } from ${JSON.stringify(workerIndexPath)};
-export { TenantDO, VoiceCallDO };
+    `import app, { AgentDO as RuntimeAgentDO } from ${JSON.stringify(workerIndexPath)};
+export * from ${JSON.stringify(workerIndexPath)};
 
 export class AgentDO extends RuntimeAgentDO {
   async inspectIdleAlarm(): Promise<{ alarm: number | null; lastIdleCompactedSeq: number | null }> {

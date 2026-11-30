@@ -994,7 +994,7 @@ import app, {
   VoiceCallDO,
 } from ${JSON.stringify(indexEntry)};
 
-export { AgentDO, TenantDO, VoiceCallDO, CamelfsContainerDO };
+export * from ${JSON.stringify(indexEntry)};
 
 export class CamelfsLineageDO extends BaseCamelfsLineageDO {
   async inspectVms(): Promise<Array<{ vm_id: string; ref: string; state: string }>> {
@@ -1010,6 +1010,13 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/_r6b/lineage/init") {
       const lineage = url.searchParams.get("lineage")!;
+      const tenant = env.TENANT_DO.get(env.TENANT_DO.idFromName("tnt_r6b"));
+      await tenant.initTenant({
+        tenantId: "tnt_r6b", name: "R6b fixture", keyId: "fixture", keyHash: "fixture", keyPrefix: "test",
+      });
+      await tenant.configureAbuseIdentity({
+        kind: "self_serve", email: "r6b@example.com", verified: true, provider: "github",
+      });
       const stub = env.CAMELFS_LINEAGE_DO.get(env.CAMELFS_LINEAGE_DO.idFromName(lineage));
       return Response.json(await stub.createLineage({ tenantId: "tnt_r6b", lineage }));
     }

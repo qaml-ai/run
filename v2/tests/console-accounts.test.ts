@@ -19,20 +19,20 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
       compatibility_date: "2026-03-01",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-      vars: {
+      vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_URL: "http://127.0.0.1:9",
       },
       durable_objects: {
         bindings: [
-          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
           { name: "AGENT_DO", class_name: "AgentDO" },
           { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
         ],
       },
       migrations: [
-        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO"] },
         { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
       ],
     }),
@@ -54,18 +54,18 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     });
 
   // 0. Unauthenticated admin calls are rejected
-  const unauth = await adminPost("/v2/admin/console/oauth-login", { provider: "github", externalId: "1" }, false);
+  const unauth = await adminPost("/v2/admin/console/oauth-login", { provider: "github", emailVerified: true, externalId: "1" }, false);
   assert.equal(unauth.status, 401);
 
   // 1. First GitHub OAuth login provisions a v2 tenant + working console API key
   const gh1Res = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "9001",
     email: "dev@example.com",
     login: "devuser",
     name: "Dev User",
   });
-  assert.equal(gh1Res.status, 200);
+  assert.equal(gh1Res.status, 200, await gh1Res.clone().text());
   const gh1 = (await gh1Res.json()) as { tenantId: string; apiKey: string; created: boolean };
   assert.equal(gh1.created, true);
   assert.ok(gh1.tenantId.startsWith("tnt_"));
@@ -81,7 +81,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
 
   // 2. Subsequent Google OAuth login with the same verified email resolves to the SAME tenant
   const googRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "google",
+    provider: "google", emailVerified: true,
     externalId: "goog-sub-555",
     email: "DEV@EXAMPLE.COM",
     name: "Dev User",
@@ -152,10 +152,25 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   });
   assert.equal(linkRes.status, 200);
 
-  // Signing in via GitHub with matching login lands directly in the pre-seeded tenant with $75 balance
+  // A legacy alias has no immutable provider ID yet. A recycled username alone
+  // must neither authenticate that account nor attach a new provider ID to it.
+  const aliasWithoutEmail = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", externalId: "unverified-alias-claimant", login: "mikeys", emailVerified: false,
+  });
+  assert.equal(aliasWithoutEmail.status, 409);
+  assert.equal((await aliasWithoutEmail.json() as { error: { code: string } }).error.code, "account_link_required");
+  const recycledAlias = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", externalId: "verified-alias-claimant", login: "mikeys",
+    email: "different-owner@example.com", emailVerified: true,
+  });
+  assert.equal(recycledAlias.status, 409, "legacy alias mismatch must not create a second tenant");
+
+  // The verified email can safely migrate the legacy account to a stable ID.
   const linkedGhRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "7777",
+    email: "primary@example.com",
+    verifiedEmails: ["primary@example.com", "miguel@camelai.com"],
     login: "mikeys",
     name: "Miguel",
   });
@@ -170,6 +185,40 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   assert.equal(linkedMeRes.status, 200);
   assert.equal(((await linkedMeRes.json()) as { balanceUsd: number }).balanceUsd, 75);
 
+  // Legacy operator accounts have a registry row but no abuse identity. Their
+  // first OAuth sign-in must retain the registry kind and hydrate its exemption.
+  for (const kind of ["operator_made", "operator"] as const) {
+    const created = await adminPost("/v2/tenants", { name: `Legacy ${kind}`, kind });
+    assert.equal(created.status, 201);
+    const tenant = await created.json() as { tenantId: string };
+    const email = `legacy-${kind}@example.com`;
+    const subject = `legacy-${kind}-subject`;
+    assert.equal((await adminPost("/v2/admin/console/link", { tenantId: tenant.tenantId, email, googleSub: subject })).status, 200);
+    assert.equal((await adminPost("/v2/admin/console/oauth-login", { provider: "google", externalId: subject, email, emailVerified: true })).status, 200);
+    const registry = await worker.fetch("https://console-accounts.test/v2/admin/ops/tenants", { headers: { "X-Admin-Key": ADMIN_KEY } });
+    const registered = await registry.json() as { tenants: Array<{ tenantId: string; kind: string }> };
+    assert.equal(registered.tenants.find(row => row.tenantId === tenant.tenantId)?.kind, kind);
+    const detail = await worker.fetch(`https://console-accounts.test/v2/admin/ops/account?tenant=${tenant.tenantId}`, { headers: { "X-Admin-Key": ADMIN_KEY } });
+    assert.equal(detail.status, 200);
+    const account = await detail.json() as { account: { abuse: { eligible: boolean; exemption: string; verified: boolean } } };
+    assert.equal(account.account.abuse.eligible, false);
+    assert.equal(account.account.abuse.exemption, "operator");
+    assert.equal(account.account.abuse.verified, true);
+  }
+
+  // A legacy self-serve staff account also receives the provider proof on its
+  // first sign-in, rather than losing it while its old abuse state is empty.
+  const staffCreated = await adminPost("/v2/tenants", { name: "Legacy staff", kind: "self_serve" });
+  const staff = await staffCreated.json() as { tenantId: string };
+  assert.equal((await adminPost("/v2/admin/console/link", { tenantId: staff.tenantId, email: "legacy-staff@camelai.com", googleSub: "legacy-staff-subject" })).status, 200);
+  assert.equal((await adminPost("/v2/admin/console/oauth-login", { provider: "google", externalId: "legacy-staff-subject", email: "legacy-staff@camelai.com", emailVerified: true })).status, 200);
+  const staffDetail = await worker.fetch(`https://console-accounts.test/v2/admin/ops/account?tenant=${staff.tenantId}`, { headers: { "X-Admin-Key": ADMIN_KEY } });
+  assert.equal(staffDetail.status, 200);
+  const staffAccount = await staffDetail.json() as { account: { abuse: { eligible: boolean; exemption: string; verified: boolean } } };
+  assert.equal(staffAccount.account.abuse.eligible, false);
+  assert.equal(staffAccount.account.abuse.exemption, "staff");
+  assert.equal(staffAccount.account.abuse.verified, true);
+
   // 6. Security (F1 / R4): Unverified password pre-registration MUST NOT hijack OR DoS OAuth sign-in
   const victimPwSignup = await adminPost("/v2/admin/console/password-signup", {
     email: "victim@example.com",
@@ -181,7 +230,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
 
   // Victim's Google sign-in succeeds with a clean, separate OAuth-only tenant (no hijack AND no 409 DoS!)
   const victimGoogleRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "google",
+    provider: "google", emailVerified: true,
     externalId: "google-victim-real-id",
     email: "victim@example.com",
     login: "victim@example.com",
@@ -195,7 +244,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
 
   // Victim's subsequent GitHub sign-in with the same verified email links to victim's Google tenant via oauth_email:
   const victimGithubRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "github-victim-real-id",
     email: "VICTIM@EXAMPLE.COM",
     login: "realvictim",
@@ -220,13 +269,13 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   // 6b. Concurrent first-time OAuth logins for the same user MUST converge on one tenant + working key
   const [raceA, raceB] = await Promise.all([
     adminPost("/v2/admin/console/oauth-login", {
-      provider: "google",
+      provider: "google", emailVerified: true,
       externalId: "google-race-1",
       email: "race@example.com",
       name: "Race User",
     }),
     adminPost("/v2/admin/console/oauth-login", {
-      provider: "google",
+      provider: "google", emailVerified: true,
       externalId: "google-race-1",
       email: "race@example.com",
       name: "Race User",
@@ -247,8 +296,9 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   // 7. Security (F1): Recycled GitHub usernames MUST NOT hijack existing accounts
   // 7a. Regular GitHub account (`devuser`, externalId 9001) cannot be hijacked by a new externalId reusing login `devuser`
   const recycledRegularRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "9999001",
+    email: "recycled-regular@example.com",
     login: "devuser",
     name: "Recycled Handle Attacker",
   });
@@ -259,8 +309,9 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
 
   // 7b. Admin-linked account (`MikeyS`, claimed once by externalId 7777) cannot be hijacked by a recycled handle
   const recycledLinkedRes = await adminPost("/v2/admin/console/oauth-login", {
-    provider: "github",
+    provider: "github", emailVerified: true,
     externalId: "9999777",
+    email: "recycled-linked@example.com",
     login: "mikeys",
     name: "Recycled Admin-Link Attacker",
   });

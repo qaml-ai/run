@@ -17,6 +17,7 @@ import { McpTab } from "./mcp-tab";
 import { Choice, Hint } from "./parts";
 import { RevenueTab } from "./revenue-tab";
 import { UsageTab } from "./usage-tab";
+import { SignupInvites } from "./signup-invites";
 
 const TAB_LABELS: Record<OpsTab, string> = { growth: "Growth", mcp: "MCP plugins", usage: "Usage", revenue: "Revenue", health: "Health", journeys: "Journeys" };
 
@@ -71,6 +72,7 @@ export function OpsPage() {
           <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
             {me.data && <span className="min-w-0 truncate">Signed in as <span className="text-foreground">{me.data.viewer}</span></span>}
             {activity.updated && <span className="tabular-nums">Updated {clock(activity.updated)}</span>}
+            <SignupInvites />
             <Button variant="outline" size="sm" onClick={() => setRefresh(value => value + 1)} disabled={activity.loading > 0}>
               <RefreshCw className={cn(activity.loading > 0 && "animate-spin")} aria-hidden="true" />Refresh
             </Button>
