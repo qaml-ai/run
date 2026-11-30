@@ -148,6 +148,13 @@ export interface CustomToolSpec {
   headers?: Record<string, string>;
   requiresApproval?: boolean;
   deferred?: boolean;
+  /**
+   * The webhook may answer `202 Accepted` and POST its result later to the callback URL in the request (see
+   * `docs/guides/tools.md`). Without it a `202` is an ordinary result, as before.
+   */
+  async?: boolean;
+  /** How long the call waits for the callback, in milliseconds (default one hour, from 1 second to 24 hours). */
+  callbackTimeoutMs?: number;
 }
 
 export interface McpServerSpec {

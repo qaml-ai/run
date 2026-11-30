@@ -16,7 +16,8 @@ export class AgentDO extends RuntimeAgentDO {
     const sql = this.ctx.storage.sql;
     const rows = <T extends Record<string, SqlStorageValue>>(query: string) => sql.exec<T>(query).toArray();
     return {
-      parked: rows("SELECT task_id, run_id, kind FROM parked_waits"),
+      parked: rows("SELECT task_id, run_id, kind FROM parked_waits WHERE until_at > 0"),
+      answered: rows("SELECT call_id FROM parked_waits WHERE until_at < 0").map((r) => String(r.call_id)),
       notifications: rows("SELECT run_id, parent_task_id, parent_agent_id, attempts FROM parent_notifications"),
       runs: rows("SELECT id, status FROM runs ORDER BY started_at"),
       jobs: rows("SELECT id FROM camelrun_alarm_jobs").map((r) => String(r.id)),

@@ -6,7 +6,7 @@ import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
-import { ChildRunSettled, ClientToolResult } from "./pi/park-signals.ts";
+import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
 import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
 import {
   deliverDueParentNotifications,
@@ -98,6 +98,8 @@ const PARKED_WAITS_SCHEMA = `
   );
 `;
 const PARK_WATCH_GRACE_MS = 2 * 60_000;
+/** An answered tool call's row stays this long (longer than a callback token lives), so a retried callback is a duplicate. */
+const PARKED_TOMBSTONE_MS = 25 * 3_600_000;
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
 /**
@@ -199,7 +201,12 @@ export class AgentDO extends DurableObject<Env> {
           }
           if (!this.destroying && this.sqlReady) {
             if (this.parkedWaitsExist()) {
-              this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE run_id = ?1`, runId);
+              // Rows still parked go with the run; tombstones of answered calls stay as long as a callback's token can.
+              this.ctx.storage.sql.exec(
+                `DELETE FROM parked_waits WHERE (run_id = ?1 AND until_at >= 0) OR (until_at < 0 AND until_at > ?2)`,
+                runId,
+                -(Date.now() - PARKED_TOMBSTONE_MS),
+              );
             }
             this.ctx.waitUntil(this.drainRunQueue());
             this.ctx.waitUntil(this.drainParentNotifications());
@@ -212,9 +219,19 @@ export class AgentDO extends DurableObject<Env> {
             taskId, runId, kind, untilAt, extra?.callId ?? null, extra?.detail ?? null,
           );
         },
-        clearParked: (taskId) => {
+        clearParked: (taskId, answered) => {
           if (!this.parkedWaitsExist()) return;
-          this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE task_id = ?1`, taskId);
+          // An answered tool call keeps a tombstone (`until_at` = minus the time it was answered), so a repeated callback
+          // or client result is recognised as a duplicate.
+          if (answered) {
+            this.ctx.storage.sql.exec(
+              `UPDATE parked_waits SET until_at = ?2 WHERE task_id = ?1 AND call_id IS NOT NULL`,
+              taskId,
+              -Date.now(),
+            );
+          } else {
+            this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE task_id = ?1`, taskId);
+          }
         },
         runWorkflow: (body) => this.executeWorkflowInternal(body, true),
       });
@@ -901,6 +918,40 @@ export class AgentDO extends DurableObject<Env> {
     ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
   }
 
+  /**
+   * The callback door of an async webhook tool (`POST /v2/tool-callbacks/:callId`, authenticated by the call's bearer
+   * token in the Worker). Delivers the posted result to the parked call as `WebhookToolCallback`. Accepts only a
+   * callback for this agent's tenant and run that matches a call parked in `parked_waits`; pi answers `duplicate` to
+   * a repeated callback, which makes retries idempotent.
+   */
+  async deliverToolCallback(msg: {
+    tenantId: string;
+    runId: string;
+    callId: string;
+    ok: boolean;
+    result?: JsonValue;
+    error?: string;
+  }): Promise<"delivered" | "duplicate" | "closed" | "not_found" | "rejected"> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return "not_found";
+    if (msg.tenantId !== cfg.tenantId) return "rejected";
+    const row = this.parkedWaitsExist()
+      ? this.ctx.storage.sql
+          .exec<{ task_id: number; run_id: string; until_at: number }>(
+            `SELECT task_id, run_id, until_at FROM parked_waits WHERE kind = 'webhook_tool' AND call_id = ?1`,
+            msg.callId,
+          )
+          .toArray()[0]
+      : undefined;
+    if (!row) return "closed";
+    if (row.until_at < 0) return "duplicate"; // the call already took its result
+    if (row.run_id !== msg.runId) return "rejected";
+    const answer = boundedToolAnswer(msg.ok ? { result: msg.result } : { error: msg.error ?? "The tool reported a failure" }, Date.now());
+    const result = await this.ensurePiEngine().deliverSignal(row.task_id, WebhookToolCallback, msg.callId, answer);
+    return result === "invalid" ? "rejected" : result;
+  }
+
   /** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
   private async deliverClientToolAnswers(
     rows: Array<{ task_id: number; call_id: string }>,
@@ -931,7 +982,7 @@ export class AgentDO extends DurableObject<Env> {
     if (!id) return Promise.resolve();
     const rows = this.ctx.storage.sql
       .exec<{ task_id: number; call_id: string; detail: string | null }>(
-        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL`,
+        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
       )
       .toArray()
       .filter((row) => {
@@ -982,7 +1033,7 @@ export class AgentDO extends DurableObject<Env> {
       const row = this.parkedWaitsExist()
         ? this.ctx.storage.sql
             .exec<{ task_id: number; call_id: string; detail: string | null }>(
-              `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1`,
+              `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1 AND until_at > 0`,
               callId,
             )
             .toArray()[0]
@@ -1771,7 +1822,7 @@ export class AgentDO extends DurableObject<Env> {
     // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
     const parkedDue = this.parkedWaitsExist()
       ? this.ctx.storage.sql
-          .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits ORDER BY until_at LIMIT 1`)
+          .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
           .toArray()[0]?.until_at
       : undefined;
     if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);

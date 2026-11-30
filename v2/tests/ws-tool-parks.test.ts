@@ -19,7 +19,7 @@ function setup(opts: { sockets?: boolean } = {}) {
       context: BACKGROUND_CONTEXT,
       marker: {
         mark: (info) => { order.push("mark"); marks.push(info); },
-        clear: (id) => clears.push(id),
+        clear: (id, answered) => clears.push(answered ? id + 1000 : id),
       },
       hasSocket: () => opts.sockets !== false,
       dispatch: (name, args, callId, onSocket) => {
@@ -53,7 +53,7 @@ test("the client's answer, delivered as a signal after the call was parked, is t
   const res = (await s.run()) as { output: Array<{ text: string }> };
   assert.equal(res.output[0]!.text, JSON.stringify({ answer: 42 }));
   assert.equal(s.sent.length, 1, "the call is not sent twice");
-  assert.deepEqual(s.clears, [9]);
+  assert.deepEqual(s.clears, [1009], "answered: the call keeps a tombstone for a repeated result");
 });
 
 test("a client error fails the call; an oversized result is refused", async () => {

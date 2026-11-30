@@ -83,6 +83,35 @@ export async function executeWebFetch(
   };
 }
 
+/** The call every webhook tool makes: SSRF-checked URL, no redirects, a deadline, a bounded body. Returns the status and body. */
+export async function callWebhookTool(
+  spec: CustomToolSpec,
+  payload: Record<string, unknown>,
+  opts: {
+    env: WebhookUrlEnv;
+    agentId: string;
+    runId: string;
+    signal?: AbortSignal;
+    fetcher?: Fetcher;
+  },
+): Promise<{ status: number; ok: boolean; text: string }> {
+  const safeUrl = assertSafeWebhookUrl(spec.url, opts.env).toString();
+  const fetcher: Fetcher = opts.fetcher ?? fetch;
+  const res = await fetchWithoutRedirects(fetcher, safeUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CamelRun-Agent": opts.agentId,
+      "X-CamelRun-Run": opts.runId,
+      ...(spec.headers ?? {}),
+    },
+    body: JSON.stringify(payload),
+    signal: withDeadline(EGRESS_DEADLINES.webhookMs, opts.signal),
+  });
+  const text = await readResponseTextBounded(res, EGRESS_DEADLINES.toolWebhookBytes);
+  return { status: res.status, ok: res.ok, text };
+}
+
 export async function executeWebhookTool(
   spec: CustomToolSpec,
   payload: {
@@ -100,27 +129,14 @@ export async function executeWebhookTool(
     fetcher?: Fetcher;
   },
 ): Promise<unknown> {
-  const safeUrl = assertSafeWebhookUrl(spec.url, opts.env).toString();
-  const fetcher: Fetcher = opts.fetcher ?? fetch;
-  const res = await fetchWithoutRedirects(fetcher, safeUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-CamelRun-Agent": opts.agentId,
-      "X-CamelRun-Run": opts.runId,
-      ...(spec.headers ?? {}),
-    },
-    body: JSON.stringify(payload),
-    signal: withDeadline(EGRESS_DEADLINES.webhookMs, opts.signal),
-  });
-  const text = await readResponseTextBounded(res, EGRESS_DEADLINES.toolWebhookBytes);
+  const res = await callWebhookTool(spec, payload, opts);
   if (!res.ok) {
-    throw new Error(`Webhook tool '${spec.name}' returned HTTP ${res.status}: ${text}`);
+    throw new Error(`Webhook tool '${spec.name}' returned HTTP ${res.status}: ${res.text}`);
   }
   try {
-    return JSON.parse(text);
+    return JSON.parse(res.text);
   } catch {
-    return text;
+    return res.text;
   }
 }
 

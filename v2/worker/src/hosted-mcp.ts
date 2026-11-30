@@ -83,6 +83,8 @@ const customToolSchema = z.object({
   headers: z.record(z.string(), z.string()).optional(),
   requiresApproval: z.boolean().optional(),
   deferred: z.boolean().optional(),
+  async: z.boolean().optional(),
+  callbackTimeoutMs: z.number().int().min(1_000).max(86_400_000).optional(),
 });
 
 const mcpServerSchema = z.object({

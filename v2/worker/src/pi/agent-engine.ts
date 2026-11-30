@@ -62,8 +62,9 @@ import {
 import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
-import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
-import { executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { executeAsyncWebhookTool, executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
   createCamelRunBillingExtension,
@@ -205,7 +206,7 @@ export interface PiAgentHost {
     untilAt: number,
     extra?: { callId?: string; detail?: string },
   ): void;
-  clearParked?(taskId: number): void;
+  clearParked?(taskId: number, answered?: boolean): void;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 
@@ -1013,7 +1014,7 @@ export class PiAgentEngine {
           callId: info.callId,
           ...(info.detail ? { detail: info.detail } : {}),
         }),
-      clear: (taskId) => host.clearParked?.(taskId),
+      clear: (taskId, answered) => host.clearParked?.(taskId, answered),
     };
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
@@ -1029,6 +1030,27 @@ export class PiAgentEngine {
             const curCfg = host.getConfig();
             const runId = getActiveRunId() ?? `run_${api.conversationId}`;
             let result: unknown;
+            if (spec.url && spec.async) {
+              const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {} };
+              return executeAsyncWebhookTool({
+                name: spec.name,
+                api,
+                context,
+                marker: parkMarker,
+                spec,
+                mintCallback: async (expiresAtMs) => ({
+                  url: toolCallbackUrl(host.env, api.callId),
+                  token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
+                }),
+                post: (callback) =>
+                  callWebhookTool(
+                    spec,
+                    { ...payload, callback: { ...callback, method: "POST" } },
+                    { env: host.env, agentId: curCfg.id, runId, signal: context.abortSignal },
+                  ),
+                format: formatCustomToolOutput,
+              });
+            }
             if (spec.url) {
               result = await executeWebhookTool(
                 spec,
