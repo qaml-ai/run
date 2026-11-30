@@ -356,6 +356,7 @@ export interface AdminAbuseStatus {
   provider: "password" | "github" | "google" | null;
   eligible: boolean;
   exemption: string | null;
+  anomalyEligible?: boolean;
   suspended: boolean;
   reason: string | null;
     suspendedAt: number | null;

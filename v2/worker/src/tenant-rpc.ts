@@ -14,7 +14,7 @@ const operatorAbuseMethods = new Set(["unsuspendAbuse", "raiseAbuseQuota", "rese
 
 export function unavailableAbuseStatus(): AbuseStatus {
   return {
-    verified: null, provider: null, eligible: false, exemption: "unavailable", suspended: false,
+    verified: null, provider: null, eligible: false, exemption: "unavailable", anomalyEligible: false, suspended: false,
     reason: null, suspendedAt: null, autoSuspendMode: "log",
     usage: { day: new Date().toISOString().slice(0, 10), runs: 0, vmMinutes: 0, r2Bytes: 0 },
     quotas: { runsPerDay: 200, vmMinutesPerDay: 60, r2Bytes: 1024 ** 3 }, overrides: null, alerts: [],
