@@ -62,7 +62,7 @@ fresh from the committed head. Details are in `v2/README.md` and
   (`v2/worker/src/lib/exec-output.ts`).
 - An idle VM is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S`, 60 s by default. A
   running command keeps its VM out of every reaper.
-- VM time is metered and billed per second.
+- VM time is metered in milliseconds and billed at $0.00005 per second (`v2/worker/src/pi/models.ts`).
 
 **Network.** Containers start with internet access (`enableInternet: true` in
 `v2/worker/src/camelfs/container-do.ts`), and there is no egress allowlist.
