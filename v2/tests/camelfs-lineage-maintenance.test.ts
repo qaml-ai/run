@@ -66,4 +66,10 @@ test("lineage DO backfills legacy meta sizes once and deleteLineage clears commi
   assert.equal(race.rejected, 1, "one concurrent ref CAS loses");
   assert.ok(race.expectedBytes > 0);
   assert.equal(race.usage, race.expectedBytes, "rejected hot/outbox objects consume no storage quota");
+
+  const restores = await call<{accepted: number; rejectedCodes: string[]; expectedBytes: number; usage: number; pending: number}>("restore-cas-reservations");
+  assert.equal(restores.accepted, 1, "one restore wins after both reserve their new commit");
+  assert.deepEqual(restores.rejectedCodes, ["cas_conflict"]);
+  assert.equal(restores.usage, restores.expectedBytes, "a rejected restore leaves no nonexistent commit charged");
+  assert.equal(restores.pending, 0, "both restore reservations are finished or canceled");
 });

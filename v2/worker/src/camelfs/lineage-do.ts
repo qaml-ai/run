@@ -1772,51 +1772,68 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommit = await hashObject("commit", newCommitBytes);
-    await this.admitObjects([{hash:newCommit,data:newCommitBytes}]);
-
-    this.ctx.storage.transactionSync(() => {
-      const txNow = Date.now();
-      const freshRef = this.getRefRow(refName);
-      if (!freshRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
-      if (req.expectedCommit && freshRef.commit_hash !== req.expectedCommit) {
-        throw new ApiError(
-          409,
-          "cas_conflict",
-          `expected commit "${req.expectedCommit}" on ref "${refName}", got "${freshRef.commit_hash}"`,
+    const tenant = getTenantStub(this.env, this.requireLineage().tenant_id);
+    let reservations: string[] = [];
+    let committed = false;
+    try {
+      // The admission RPC can let another writer change the ref or lease. Keep
+      // this temporary until the transaction accepts the restore's new commit.
+      reservations = await tenant.beginAbuseStorageWrites([{
+        key: `objects/${newCommit.slice(0, 2)}/${newCommit}`, bytes: newCommitBytes.byteLength,
+      }]);
+      this.ctx.storage.transactionSync(() => {
+        const txNow = Date.now();
+        const freshRef = this.getRefRow(refName);
+        if (!freshRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
+        if (req.expectedCommit && freshRef.commit_hash !== req.expectedCommit) {
+          throw new ApiError(
+            409,
+            "cas_conflict",
+            `expected commit "${req.expectedCommit}" on ref "${refName}", got "${freshRef.commit_hash}"`,
+          );
+        }
+        if (freshRef.commit_hash !== parentCommit) {
+          throw new ApiError(
+            409,
+            "cas_conflict",
+            `ref "${refName}" moved from "${parentCommit}" to "${freshRef.commit_hash}" during restore`,
+          );
+        }
+        if (freshRef.lease_holder && freshRef.lease_expires_at > txNow && freshRef.lease_holder !== holder) {
+          throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${freshRef.lease_holder}"`);
+        }
+        const freshVm = this.getRunningVmByRef(refName);
+        if (freshVm) {
+          throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${freshVm.holder}"`);
+        }
+        this.putMetaRow("commit", newCommit, JSON.stringify(newCommitObj));
+        this.indexCommits([newCommit]);
+        this.sql.exec(
+          `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
+          newCommit,
+          newCommitBytes,
+          txNow,
         );
-      }
-      if (freshRef.commit_hash !== parentCommit) {
-        throw new ApiError(
-          409,
-          "cas_conflict",
-          `ref "${refName}" moved from "${parentCommit}" to "${freshRef.commit_hash}" during restore`,
+        this.sql.exec(
+          `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
+          newCommit,
+          targetObj.tree,
+          txNow,
+          refName,
         );
+      });
+      committed = true;
+      if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
+      this.triggerAsyncOutboxFlush();
+      return { commit: newCommit, tree: targetObj.tree };
+    } finally {
+      if (!committed) {
+        try { if (reservations.length) await tenant.cancelAbuseStorageWrites(reservations); }
+        catch {
+          console.error({ code: "abuse_storage_cancel_failed", message: "Failed to release rejected restore reservations" });
+        }
       }
-      if (freshRef.lease_holder && freshRef.lease_expires_at > txNow && freshRef.lease_holder !== holder) {
-        throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${freshRef.lease_holder}"`);
-      }
-      const freshVm = this.getRunningVmByRef(refName);
-      if (freshVm) {
-        throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${freshVm.holder}"`);
-      }
-      this.putMetaRow("commit", newCommit, JSON.stringify(newCommitObj));
-      this.indexCommits([newCommit]);
-      this.sql.exec(
-        `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
-        newCommit,
-        newCommitBytes,
-        txNow,
-      );
-      this.sql.exec(
-        `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
-        newCommit,
-        targetObj.tree,
-        txNow,
-        refName,
-      );
-    });
-    this.triggerAsyncOutboxFlush();
-    return { commit: newCommit, tree: targetObj.tree };
+    }
   }
 
   // ---- Session VM Endpoints (Cloudflare Container + RO Lazy FUSE + Kernel OverlayFS) ----
