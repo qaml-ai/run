@@ -47,10 +47,17 @@ import {
 } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret } from "../crypto.ts";
-import { EGRESS_DEADLINES, fetchWithDeadline } from "../lib/egress.ts";
+import {
+  boundResponseBody,
+  EGRESS_DEADLINES,
+  ResponseTooLargeError,
+  withDeadline,
+} from "../lib/egress.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
+import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { lookupCatalogModel } from "../model-catalog-data.ts";
 import {
   discoverMcpTools,
@@ -382,6 +389,27 @@ export interface CamelRunRepoExtensionOptions {
   renderTimeoutMs?: number;
 }
 
+export function normalizeCheckpointRef(name?: string): string {
+  const raw = name?.trim();
+  if (!raw) return `refs/checkpoints/cp-${Date.now()}`;
+  const stripped = raw.replace(/^refs\/checkpoints\//, "");
+  if (
+    !stripped ||
+    stripped.length > 200 ||
+    stripped.startsWith("refs/") ||
+    stripped.startsWith("/") ||
+    stripped.endsWith("/") ||
+    stripped.endsWith(".lock") ||
+    stripped.includes("..") ||
+    stripped.includes("//") ||
+    !/^[A-Za-z0-9._/-]+$/.test(stripped) ||
+    stripped.split("/").some((seg) => !seg || seg.startsWith(".") || seg.endsWith("."))
+  ) {
+    throw new Error(`Invalid checkpoint name '${raw}': must be a safe name under refs/checkpoints/`);
+  }
+  return `refs/checkpoints/${stripped}`;
+}
+
 export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOptions): Extension {
   const getCfs = () => options.client ?? new CamelFsClient(options.env, options.tenantId);
 
@@ -474,11 +502,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       const refsRes = await cfs.listRefs(lineage, branch);
       const head = refsRes.refs.find((r) => r.name === branch) ?? refsRes.refs[0];
       if (!head) throw new Error(`Branch '${branch}' not found`);
-      const tagName =
-        args.name && args.name.trim()
-          ? args.name.trim().replace(/^refs\/checkpoints\//, "")
-          : `cp-${Date.now()}`;
-      const checkpointRef = tagName.startsWith("refs/") ? tagName : `refs/checkpoints/${tagName}`;
+      const checkpointRef = normalizeCheckpointRef(args.name);
       const out = await cfs.updateRef(lineage, {
         ref: checkpointRef,
         commit: head.commit,
@@ -1479,19 +1503,43 @@ function formatMcpCallResult(res: unknown): ToolExecutionResult {
   return textOutput(res);
 }
 
+export function createSafeMcpFetch(
+  env: WebhookUrlEnv,
+  ms: number,
+  base: typeof globalThis.fetch = globalThis.fetch,
+  signal?: AbortSignal | null,
+  maxBytes = EGRESS_DEADLINES.mcpResponseBytes,
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    assertSafeWebhookUrl(rawUrl, env);
+    const res = await fetchWithoutRedirects(base, input, {
+      ...init,
+      signal: withDeadline(ms, init?.signal ?? signal),
+    });
+    return boundResponseBody(res, maxBytes);
+  };
+}
+
 async function discoverStandardMcpTools(
   server: McpServerSpec,
   options: CamelRunMcpExtensionOptions,
   signal?: AbortSignal,
 ): Promise<ToolRegistration[]> {
+  const safeUrl = assertSafeWebhookUrl(server.url, options.env).toString();
   const fetchImpl = options.fetch;
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
-  // connect() takes no signal; the deadline rides on the transport's fetch instead.
+  // connect() takes no signal; the deadline, SSRF check, no-redirect, and size cap ride on the transport's fetch.
   const transport = new StreamableHttpTransport({
-    url: server.url,
+    url: safeUrl,
     headers: server.headers,
     openGetStream: false,
-    fetch: fetchWithDeadline(EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
+    fetch: createSafeMcpFetch(options.env, EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
   });
 
   try {
@@ -1513,12 +1561,18 @@ async function discoverStandardMcpTools(
           parameters,
           ...(deferred ? { deferred: true as const } : {}),
           async execute(args, _api, context) {
+            const callUrl = assertSafeWebhookUrl(server.url, options.env).toString();
             const callClient = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
             const callTransport = new StreamableHttpTransport({
-              url: server.url,
+              url: callUrl,
               headers: server.headers,
               openGetStream: false,
-              fetch: fetchWithDeadline(EGRESS_DEADLINES.mcpCallMs, fetchImpl, context.abortSignal),
+              fetch: createSafeMcpFetch(
+                options.env,
+                EGRESS_DEADLINES.mcpCallMs,
+                fetchImpl,
+                context.abortSignal,
+              ),
             });
             try {
               await callClient.connect(callTransport);
@@ -1561,6 +1615,12 @@ async function discoverStandardMcpTools(
 
     return tools;
   } catch (streamableErr) {
+    if (
+      (streamableErr instanceof ApiError && streamableErr.code === "invalid_webhook_url") ||
+      streamableErr instanceof ResponseTooLargeError
+    ) {
+      throw streamableErr;
+    }
     // Fallback to stateless JSON-RPC discovery/invocation for lightweight HTTP MCP servers
     try {
       const discovered = await discoverMcpTools(
@@ -1879,6 +1939,18 @@ export interface CamelRunDelegateExtensionOptions {
   /** Static fallback config if `getConfig` is not supplied. */
   config?: AgentConfig;
   getRunId?: () => string;
+  /** Returns the parent run's remaining USD spend budget, or `undefined` when unbounded. */
+  getRemainingBudgetUsd?: () => number | undefined;
+  /** Reserves USD budget for an in-flight or unsettled delegated child run. */
+  reserveDelegatedBudgetUsd?: (amountUsd: number, reservationKey: string) => void;
+  /** Releases a previously reserved delegated child budget entry. */
+  releaseDelegatedBudgetUsd?: (reservationKey: string) => void;
+  /** Accounts child run spend (delta-aware) against the parent run's spend limit tracker. */
+  recordDelegatedSpendUsd?: (
+    costUsd: number,
+    childRunId?: string,
+    opts?: { terminal?: boolean },
+  ) => void;
   recordChildAgent?: (entry: {
     id: string;
     childAgentId: string;
@@ -1911,8 +1983,11 @@ async function upsertChildAgent(
   tenantId: string,
   key: string,
   opts: {
+    existingId?: string | null;
     model: string;
+    keyScope?: string | null;
     instructions: string;
+    language?: string | null;
     builtins: BuiltinSuite[];
     skills?: string[];
     compactThresholdTokens?: number;
@@ -1920,16 +1995,17 @@ async function upsertChildAgent(
     tools?: AgentUpsertInput["tools"];
     mcpServers?: AgentUpsertInput["mcpServers"];
     definitionSlug?: string | null;
+    spendLimitUsd?: number;
     repoId: string | null;
     lineage: string | null;
     branch: string;
   },
 ): Promise<{ id: string; key: string }> {
   const tenantStub = getTenantStub(env, tenantId);
-  const existing = await tenantStub.resolveAgent(key);
-  const id = existing?.id ?? randomId("agt", 8);
+  const existingId = opts.existingId !== undefined ? opts.existingId : (await tenantStub.resolveAgent(key))?.id ?? null;
+  const id = existingId ?? randomId("agt", 8);
 
-  if (!existing) {
+  if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
     const sealedToken = await sealSecret(token, env.VAULT_SECRET);
     await tenantStub.upsertAgentIndex({
@@ -1942,6 +2018,10 @@ async function upsertChildAgent(
       branch: opts.branch,
       definitionSlug: opts.definitionSlug ?? null,
     });
+    const normalizedKeyScope = opts.keyScope?.trim() || null;
+    if (normalizedKeyScope && typeof tenantStub.updateAgentModel === "function") {
+      await tenantStub.updateAgentModel(id, opts.model, Date.now(), normalizedKeyScope);
+    }
   }
 
   await getAgentStub(env, id).initAgent({
@@ -1949,7 +2029,9 @@ async function upsertChildAgent(
     tenantId,
     key,
     model: opts.model,
+    ...(opts.keyScope !== undefined ? { keyScope: opts.keyScope } : {}),
     instructions: opts.instructions,
+    ...(opts.language !== undefined ? { language: opts.language } : {}),
     definition: opts.definitionSlug ?? undefined,
     builtins: opts.builtins,
     skills: opts.skills,
@@ -1957,6 +2039,7 @@ async function upsertChildAgent(
     compactOnIdle: opts.compactOnIdle,
     tools: opts.tools,
     mcpServers: opts.mcpServers,
+    ...(opts.spendLimitUsd !== undefined ? { spendLimitUsd: opts.spendLimitUsd } : {}),
     repoId: opts.repoId,
     lineage: opts.lineage,
     branch: opts.branch,
@@ -1979,6 +2062,55 @@ export function createCamelRunDelegateExtension(
     },
     { open: true },
   );
+
+  const resolveChildSpendLimit = (baseLimit?: number): number | undefined => {
+    const remaining = options.getRemainingBudgetUsd?.();
+    const finiteBase =
+      typeof baseLimit === "number" && Number.isFinite(baseLimit) && baseLimit >= 0
+        ? baseLimit
+        : undefined;
+    const finiteRemaining =
+      typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0
+        ? Math.max(0, remaining)
+        : undefined;
+    if (finiteBase !== undefined && finiteRemaining !== undefined) {
+      return Math.min(finiteBase, finiteRemaining);
+    }
+    return finiteRemaining ?? finiteBase;
+  };
+
+  const isTerminalChildStatus = (status: unknown): boolean =>
+    status === "completed" || status === "failed" || status === "cancelled";
+
+  const recordChildSpend = (
+    rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
+    terminal?: boolean,
+  ): void => {
+    const isTerminal = terminal ?? isTerminalChildStatus(rec?.status);
+    const rawCost = rec?.usage?.costUsd;
+    const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
+    if (costUsd > 0) {
+      options.recordDelegatedSpendUsd?.(costUsd, rec?.id, { terminal: isTerminal });
+    } else if (isTerminal && rec?.id) {
+      // Release any reserved budget for a child run that settled with $0 spend.
+      options.recordDelegatedSpendUsd?.(0, rec.id, { terminal: true });
+      options.releaseDelegatedBudgetUsd?.(rec.id);
+    }
+  };
+
+  const reserveUnsettledChildBudget = (
+    rec: { id?: string; status?: string; usage?: { costUsd?: number } } | null | undefined,
+    childSpendLimit: number | undefined,
+  ): void => {
+    if (childSpendLimit === undefined || !rec?.id || isTerminalChildStatus(rec.status)) return;
+    const rawCost = rec.usage?.costUsd;
+    const alreadySpent =
+      typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 0;
+    const remainingReservation = Math.max(0, Number((childSpendLimit - alreadySpent).toFixed(8)));
+    if (remainingReservation > 0) {
+      options.reserveDelegatedBudgetUsd?.(remainingReservation, rec.id);
+    }
+  };
 
   const runDelegation = async (
     synchronous: boolean,
@@ -2005,6 +2137,16 @@ export function createCamelRunDelegateExtension(
     const defEntry = defSlug ? await tenantStub.getDefinition(defSlug) : null;
     const defCfg = defEntry?.config;
     const childKey = args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`;
+    const existingTarget = await tenantStub.resolveAgent(childKey);
+    if (existingTarget) {
+      const knownChild =
+        options.getChildAgent?.(existingTarget.id) ?? options.getChildAgent?.(childKey) ?? null;
+      if (existingTarget.id === config.id || !knownChild || knownChild.childAgentId !== existingTarget.id) {
+        throw new Error(
+          `Cannot delegate to key '${childKey}': an unrelated agent with this key already exists`,
+        );
+      }
+    }
     const model = args.model ?? defCfg?.model ?? config.model;
     const instructions = args.instructions ?? defCfg?.instructions ?? config.instructions;
     const childBuiltins = (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate");
@@ -2027,58 +2169,85 @@ export function createCamelRunDelegateExtension(
       childBranch = repoRec.defaultRef;
     }
 
-    const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
-      model,
-      instructions,
-      builtins: childBuiltins,
-      skills: defCfg?.skills ?? config.skills,
-      compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
-      compactOnIdle:
-        defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
-      tools: defCfg?.tools,
-      mcpServers: defCfg?.mcpServers,
-      definitionSlug: defEntry?.slug ?? null,
-      repoId: childRepoId,
-      lineage: childLineage,
-      branch: childBranch,
-    });
+    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
+    let pendingReservationKey =
+      childSpendLimit !== undefined && childSpendLimit > 0 ? randomId("res", 6) : null;
+    if (pendingReservationKey && childSpendLimit !== undefined) {
+      options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
+    }
 
-    const runRecord = await getAgentStub(env, childAgent.id).startRun({
-      prompt: args.prompt,
-      wait: synchronous,
-    });
-    const handleId = randomId("sub", 6);
-    const parentRunId = options.getRunId?.() ?? "";
+    try {
+      const childAgent = await upsertChildAgent(env, config.tenantId, childKey, {
+        existingId: existingTarget?.id ?? null,
+        model,
+        keyScope: defCfg?.keyScope !== undefined ? defCfg.keyScope : (config.keyScope ?? null),
+        instructions,
+        language: defCfg?.language !== undefined ? defCfg.language : config.language,
+        builtins: childBuiltins,
+        skills: defCfg?.skills ?? config.skills,
+        compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
+        compactOnIdle:
+          defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
+        tools: defCfg?.tools,
+        mcpServers: defCfg?.mcpServers,
+        definitionSlug: defEntry?.slug ?? null,
+        spendLimitUsd: childSpendLimit,
+        repoId: childRepoId,
+        lineage: childLineage,
+        branch: childBranch,
+      });
 
-    options.recordChildAgent?.({
-      id: handleId,
-      childAgentId: childAgent.id,
-      childAgentKey: childKey,
-      parentRunId,
-      status: runRecord.status === "completed" ? "completed" : synchronous ? "failed" : "running",
-      result: runRecord,
-    });
+      const runRecord = await getAgentStub(env, childAgent.id).startRun({
+        prompt: args.prompt,
+        wait: synchronous,
+        ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
+      });
+      if (pendingReservationKey) {
+        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+        pendingReservationKey = null;
+      }
+      const isTerminal = isTerminalChildStatus(runRecord.status);
+      recordChildSpend(runRecord, isTerminal);
+      if (!isTerminal) {
+        reserveUnsettledChildBudget(runRecord, childSpendLimit);
+      }
+      const handleId = randomId("sub", 6);
+      const parentRunId = options.getRunId?.() ?? "";
 
-    if (synchronous) {
+      options.recordChildAgent?.({
+        id: handleId,
+        childAgentId: childAgent.id,
+        childAgentKey: childKey,
+        parentRunId,
+        status: runRecord.status === "completed" ? "completed" : synchronous ? "failed" : "running",
+        result: runRecord,
+      });
+
+      if (synchronous) {
+        return {
+          id: handleId,
+          childAgentId: childAgent.id,
+          childKey,
+          runId: runRecord.id,
+          status: runRecord.status,
+          text: runRecord.text,
+          output: runRecord.output,
+          filesChanged: runRecord.filesChanged,
+        };
+      }
+
       return {
         id: handleId,
         childAgentId: childAgent.id,
         childKey,
         runId: runRecord.id,
         status: runRecord.status,
-        text: runRecord.text,
-        output: runRecord.output,
-        filesChanged: runRecord.filesChanged,
       };
+    } finally {
+      if (pendingReservationKey) {
+        options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+      }
     }
-
-    return {
-      id: handleId,
-      childAgentId: childAgent.id,
-      childKey,
-      runId: runRecord.id,
-      status: runRecord.status,
-    };
   };
 
   const delegateTool = defineTool({
@@ -2115,13 +2284,74 @@ export function createCamelRunDelegateExtension(
     ),
     async execute(args) {
       const child = options.getChildAgent?.(args.childId);
-      const agentId = child?.childAgentId ?? args.childId;
-      const out = await getAgentStub(options.env, agentId).startRun({
-        prompt: args.prompt,
-        whileRunning: args.whileRunning === "steer" ? "steer" : "queue",
-        wait: Boolean(args.wait ?? false),
-      });
-      return textOutput(out);
+      if (!child) {
+        throw new Error(
+          `Unknown child agent '${args.childId}': only child agents created by this agent can be messaged`,
+        );
+      }
+      const config = options.getConfig?.() ?? options.config;
+      const childSpendLimit = resolveChildSpendLimit(config?.spendLimitUsd);
+      const whileRunning = args.whileRunning === "steer" ? "steer" : "queue";
+      if (whileRunning === "steer" && childSpendLimit !== undefined) {
+        if (childSpendLimit <= 0) {
+          throw new ApiError(
+            400,
+            "spend_limit_exceeded",
+            "Parent run spend limit exceeded; cannot steer child agent",
+          );
+        }
+        throw new ApiError(
+          400,
+          "invalid_spend_limit",
+          "A run with a spend limit must use whileRunning: queue",
+        );
+      }
+      let pendingReservationKey =
+        whileRunning !== "steer" && childSpendLimit !== undefined && childSpendLimit > 0
+          ? randomId("res", 6)
+          : null;
+      if (pendingReservationKey && childSpendLimit !== undefined) {
+        options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
+      }
+      try {
+        const out = await getAgentStub(options.env, child.childAgentId).startRun({
+          prompt: args.prompt,
+          whileRunning,
+          wait: Boolean(args.wait ?? false),
+          ...(childSpendLimit !== undefined && whileRunning !== "steer"
+            ? { spendLimitUsd: childSpendLimit }
+            : {}),
+        });
+        if (pendingReservationKey) {
+          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+          pendingReservationKey = null;
+        }
+        const isTerminal = isTerminalChildStatus(out.status);
+        recordChildSpend(out, isTerminal);
+        if (!isTerminal && !out.batchedInto) {
+          reserveUnsettledChildBudget(out, childSpendLimit);
+        }
+        if (!out.batchedInto) {
+          options.recordChildAgent?.({
+            id: child.id,
+            childAgentId: child.childAgentId,
+            childAgentKey: child.childAgentKey,
+            parentRunId: options.getRunId?.() ?? "",
+            status:
+              out.status === "completed"
+                ? "completed"
+                : out.status === "failed" || out.status === "cancelled"
+                  ? "failed"
+                  : "running",
+            result: out,
+          });
+        }
+        return textOutput(out);
+      } finally {
+        if (pendingReservationKey) {
+          options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
+        }
+      }
     },
   });
 
@@ -2137,8 +2367,13 @@ export function createCamelRunDelegateExtension(
     ),
     async execute(args) {
       const child = options.getChildAgent?.(args.childId);
-      const agentId = child?.childAgentId ?? args.childId;
-      const prevRun = child?.result as { id?: string } | undefined;
+      if (!child) {
+        throw new Error(
+          `Unknown child agent '${args.childId}': only child agents created by this agent can be awaited`,
+        );
+      }
+      const agentId = child.childAgentId;
+      const prevRun = child.result as { id?: string } | undefined;
       const runId = args.runId ?? prevRun?.id;
       const stub = getAgentStub(options.env, agentId);
       const deadline = Date.now() + 30_000;
@@ -2151,16 +2386,20 @@ export function createCamelRunDelegateExtension(
             rec.status === "cancelled" ||
             rec.status === "input_required")
         ) {
-          if (child) {
-            options.recordChildAgent?.({
-              id: child.id,
-              childAgentId: child.childAgentId,
-              childAgentKey: child.childAgentKey,
-              parentRunId: options.getRunId?.() ?? "",
-              status: rec.status === "completed" ? "completed" : "failed",
-              result: rec,
-            });
-          }
+          recordChildSpend(rec, isTerminalChildStatus(rec.status));
+          options.recordChildAgent?.({
+            id: child.id,
+            childAgentId: child.childAgentId,
+            childAgentKey: child.childAgentKey,
+            parentRunId: options.getRunId?.() ?? "",
+            status:
+              rec.status === "completed"
+                ? "completed"
+                : rec.status === "input_required"
+                  ? "running"
+                  : "failed",
+            result: rec,
+          });
           return textOutput(rec);
         }
         await new Promise((r) => setTimeout(r, 50));

@@ -8,6 +8,7 @@ import {
   streamPiModel,
 } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
+import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, estimateTokens, type Env, type ProviderCredentials } from "./types.ts";
 
 export const DEFAULT_DECISION_MODEL_ID = "openai/gpt-4.1-mini";
@@ -769,6 +770,13 @@ function formatQuestionsForPrompt(
   return out;
 }
 
+interface DecisionItemUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  costUsd: number;
+}
+
 async function evaluateStructuredItem(params: {
   env: Env;
   tenantId: string;
@@ -777,6 +785,7 @@ async function evaluateStructuredItem(params: {
   prefetchedCredentials?: Record<string, ProviderCredentials | null>;
   item: ValidatedDecisionItem;
   signal?: AbortSignal;
+  onUsage?: (usage: DecisionItemUsage) => void;
 }): Promise<{
   answers: Record<string, DecisionAnswer>;
   inputTokens: number;
@@ -784,15 +793,18 @@ async function evaluateStructuredItem(params: {
   cacheReadTokens: number;
   costUsd: number;
 }> {
-  const { env, tenantId, model, keyScope, prefetchedCredentials, item, signal } = params;
+  const { env, tenantId, model, keyScope, prefetchedCredentials, item, signal, onUsage } = params;
   const est = estimateStructuredItemTokens(item);
   let inputTokens = est.inputTokens;
   let outputTokens = est.outputTokens;
   let cacheReadTokens = 0;
+  let costUsd = 0;
   let answers: Record<string, DecisionAnswer>;
 
   if (model === "mock" || model.startsWith("mock/")) {
     answers = computeDeterministicStructuredAnswers(item.stateText, item.questions, item.questionIds);
+    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
   } else {
     const outputSchema = buildStructuredOutputSchema(item.questions, item.questionIds);
     const userPayload = JSON.stringify({
@@ -801,6 +813,7 @@ async function evaluateStructuredItem(params: {
     });
 
     let rawText = "";
+    let gotDone = false;
     for await (const chunk of streamPiModel({
       env,
       tenantId,
@@ -816,10 +829,16 @@ async function evaluateStructuredItem(params: {
       if (chunk.type === "text_delta") {
         rawText += chunk.delta;
       } else if (chunk.type === "done") {
+        gotDone = true;
         inputTokens = chunk.inputTokens;
         outputTokens = chunk.outputTokens;
         cacheReadTokens = chunk.cacheReadTokens ?? 0;
       }
+    }
+
+    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    if (gotDone) {
+      onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
     }
 
     const parsed = parseJsonObject(rawText);
@@ -829,7 +848,6 @@ async function evaluateStructuredItem(params: {
     answers = normalizeStructuredAnswers(parsed, item.questions, item.questionIds);
   }
 
-  const costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
   return { answers, inputTokens, outputTokens, cacheReadTokens, costUsd };
 }
 
@@ -847,6 +865,16 @@ async function resolveProviderContext(
     return { isByok: false };
   }
   const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
+  if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
+    const profile = await getTenantStub(env, tenantId).getProfile();
+    if ((profile?.balanceUsd ?? 0) <= 0) {
+      throw new ApiError(
+        402,
+        "insufficient_credits",
+        "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
+      );
+    }
+  }
   return {
     isByok: resolved.isByok,
     prefetchedCredentials: {
@@ -871,6 +899,8 @@ async function settleDecisionUsage(params: {
   if (costUsd <= 0 && inputTokens <= 0 && outputTokens <= 0) return;
   // MONEY: the decision response is the terminal state; it is not sent until TenantDO acknowledged the charge.
   // One refId for every inline attempt, so a retry can never charge twice.
+  // A BYOK decision paid its provider directly and used no VM time: the platform-paid amount is $0
+  // (the catalog cost stays in the response for the caller's information), and usage is recorded as own-key.
   await settleUsageNow(env, tenantId, {
     refId: `dec:${randomId("d", 8)}`,
     model,
@@ -878,7 +908,7 @@ async function settleDecisionUsage(params: {
     outputTokens,
     cacheReadTokens,
     vmMs: 0,
-    costUsd,
+    costUsd: isByok ? 0 : costUsd,
     note: "POST /v2/decisions",
     ...(actor ? { actor } : {}),
     ...(isByok ? { byok: true } : {}),
@@ -918,65 +948,97 @@ async function runLegacyDecisionClassifier(
 
   const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
 
-  if (model === "mock" || model.startsWith("mock/")) {
-    scores = computeDeterministicScores(req.input, choices, req.instructions);
-  } else {
-    const props: Record<string, Record<string, unknown>> = {};
-    for (const c of choices) {
-      props[c] = { type: "number" };
-    }
-    const schema: Record<string, unknown> = {
-      type: "object",
-      properties: {
-        choice: { type: "string", enum: choices },
-        scores: {
-          type: "object",
-          properties: props,
-          required: choices,
-        },
-      },
-      required: ["choice", "scores"],
-    };
-
-    let rawText = "";
-    for await (const chunk of streamPiModel({
-      env,
-      tenantId,
-      model,
-      keyScope,
-      prefetchedCredentials,
-      instructions: [
-        req.instructions || "Classify the input into exactly one of the allowed choices.",
-        `Allowed choices: ${JSON.stringify(choices)}. Return calibrated probabilities summing to 1.0 in 'scores'.`,
-      ].join("\n"),
-      messages: [{ role: "user", content: req.input, timestamp: Date.now() }],
-      outputSchema: schema,
-      ...(isReasoningModel(model) ? {} : { temperature: 0 }),
-      signal,
-    })) {
-      if (chunk.type === "text_delta") {
-        rawText += chunk.delta;
-      } else if (chunk.type === "done") {
-        inputTokens = chunk.inputTokens;
-        outputTokens = chunk.outputTokens;
-        cacheReadTokens = chunk.cacheReadTokens ?? 0;
-      }
-    }
-
-    const parsed = parseJsonObject(rawText) as {
-      choice?: string;
-      scores?: Record<string, unknown>;
-    } | null;
-    if (parsed?.scores && isPlainObject(parsed.scores)) {
-      scores = normalizeScoreMap(parsed.scores, choices);
-    } else if (parsed?.choice && choices.includes(parsed.choice)) {
-      const raw: Record<string, number> = {};
-      for (const c of choices) {
-        raw[c] = c === parsed.choice ? 0.9 : 0.1 / Math.max(1, choices.length - 1);
-      }
-      scores = normalizeScoreMap(raw, choices);
-    } else {
+  let gotUsage = false;
+  let succeeded = false;
+  let costUsd = 0;
+  try {
+    if (model === "mock" || model.startsWith("mock/")) {
       scores = computeDeterministicScores(req.input, choices, req.instructions);
+      gotUsage = true;
+    } else {
+      const props: Record<string, Record<string, unknown>> = {};
+      for (const c of choices) {
+        props[c] = { type: "number" };
+      }
+      const schema: Record<string, unknown> = {
+        type: "object",
+        properties: {
+          choice: { type: "string", enum: choices },
+          scores: {
+            type: "object",
+            properties: props,
+            required: choices,
+          },
+        },
+        required: ["choice", "scores"],
+      };
+
+      let rawText = "";
+      for await (const chunk of streamPiModel({
+        env,
+        tenantId,
+        model,
+        keyScope,
+        prefetchedCredentials,
+        instructions: [
+          req.instructions || "Classify the input into exactly one of the allowed choices.",
+          `Allowed choices: ${JSON.stringify(choices)}. Return calibrated probabilities summing to 1.0 in 'scores'.`,
+        ].join("\n"),
+        messages: [{ role: "user", content: req.input, timestamp: Date.now() }],
+        outputSchema: schema,
+        ...(isReasoningModel(model) ? {} : { temperature: 0 }),
+        signal,
+      })) {
+        if (chunk.type === "text_delta") {
+          rawText += chunk.delta;
+        } else if (chunk.type === "done") {
+          gotUsage = true;
+          inputTokens = chunk.inputTokens;
+          outputTokens = chunk.outputTokens;
+          cacheReadTokens = chunk.cacheReadTokens ?? 0;
+        }
+      }
+
+      const parsed = parseJsonObject(rawText) as {
+        choice?: string;
+        scores?: Record<string, unknown>;
+      } | null;
+      if (parsed?.scores && isPlainObject(parsed.scores)) {
+        scores = normalizeScoreMap(parsed.scores, choices);
+      } else if (parsed?.choice && choices.includes(parsed.choice)) {
+        const raw: Record<string, number> = {};
+        for (const c of choices) {
+          raw[c] = c === parsed.choice ? 0.9 : 0.1 / Math.max(1, choices.length - 1);
+        }
+        scores = normalizeScoreMap(raw, choices);
+      } else {
+        scores = computeDeterministicScores(req.input, choices, req.instructions);
+      }
+    }
+
+    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    succeeded = true;
+  } finally {
+    if (gotUsage) {
+      const settledCostUsd = succeeded
+        ? costUsd
+        : calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+      const settle = settleDecisionUsage({
+        env,
+        tenantId,
+        model,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        costUsd: settledCostUsd,
+        actor,
+        isByok,
+      });
+      if (succeeded) {
+        await settle;
+      } else {
+        await settle.catch(() => {});
+      }
     }
   }
 
@@ -989,19 +1051,6 @@ async function runLegacyDecisionClassifier(
       bestChoice = c;
     }
   }
-
-  const costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
-  await settleDecisionUsage({
-    env,
-    tenantId,
-    model,
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    costUsd,
-    actor,
-    isByok,
-  });
 
   return {
     choice: bestChoice,
@@ -1031,27 +1080,44 @@ async function runStructuredDecision(
   }
 
   const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
-  const out = await evaluateStructuredItem({
-    env,
-    tenantId,
-    model,
-    keyScope,
-    prefetchedCredentials,
-    item,
-    signal,
-  });
-
-  await settleDecisionUsage({
-    env,
-    tenantId,
-    model,
-    inputTokens: out.inputTokens,
-    outputTokens: out.outputTokens,
-    cacheReadTokens: out.cacheReadTokens,
-    costUsd: out.costUsd,
-    actor,
-    isByok,
-  });
+  const usageRef: { current: DecisionItemUsage | null } = { current: null };
+  let succeeded = false;
+  let out!: Awaited<ReturnType<typeof evaluateStructuredItem>>;
+  try {
+    out = await evaluateStructuredItem({
+      env,
+      tenantId,
+      model,
+      keyScope,
+      prefetchedCredentials,
+      item,
+      signal,
+      onUsage: (u) => {
+        usageRef.current = u;
+      },
+    });
+    succeeded = true;
+  } finally {
+    const billedUsage = usageRef.current;
+    if (billedUsage) {
+      const settle = settleDecisionUsage({
+        env,
+        tenantId,
+        model,
+        inputTokens: billedUsage.inputTokens,
+        outputTokens: billedUsage.outputTokens,
+        cacheReadTokens: billedUsage.cacheReadTokens,
+        costUsd: billedUsage.costUsd,
+        actor,
+        isByok,
+      });
+      if (succeeded) {
+        await settle;
+      } else {
+        await settle.catch(() => {});
+      }
+    }
+  }
 
   return {
     model,
@@ -1118,59 +1184,74 @@ async function runStructuredBatchDecision(
   let totalCostUsd = 0;
 
   let nextIdx = 0;
-  const workerCount = Math.min(BATCH_CONCURRENCY, req.items.length);
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      const idx = nextIdx++;
-      if (idx >= req.items.length) break;
-      if (signal?.aborted) {
-        results[idx] = { error: { message: "Request was aborted" } };
-        continue;
+  let succeeded = false;
+  let roundedCostUsd = 0;
+  try {
+    const workerCount = Math.min(BATCH_CONCURRENCY, req.items.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= req.items.length) break;
+        if (signal?.aborted) {
+          results[idx] = { error: { message: "Request was aborted" } };
+          continue;
+        }
+        try {
+          const validated = validateDecisionItem(req.items[idx]);
+          const evaluated = await evaluateStructuredItem({
+            env,
+            tenantId,
+            model,
+            keyScope,
+            prefetchedCredentials,
+            item: validated,
+            signal,
+            onUsage: (u) => {
+              totalInputTokens += u.inputTokens;
+              totalOutputTokens += u.outputTokens;
+              totalCacheReadTokens += u.cacheReadTokens;
+              totalCostUsd += u.costUsd;
+            },
+          });
+          results[idx] = {
+            answers: evaluated.answers,
+            usage: {
+              inputTokens: evaluated.inputTokens,
+              outputTokens: evaluated.outputTokens,
+            },
+            costUsd: evaluated.costUsd,
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          results[idx] = { error: { message } };
+        }
       }
-      try {
-        const validated = validateDecisionItem(req.items[idx]);
-        const evaluated = await evaluateStructuredItem({
-          env,
-          tenantId,
-          model,
-          keyScope,
-          prefetchedCredentials,
-          item: validated,
-          signal,
-        });
-        totalInputTokens += evaluated.inputTokens;
-        totalOutputTokens += evaluated.outputTokens;
-        totalCacheReadTokens += evaluated.cacheReadTokens;
-        totalCostUsd += evaluated.costUsd;
-        results[idx] = {
-          answers: evaluated.answers,
-          usage: {
-            inputTokens: evaluated.inputTokens,
-            outputTokens: evaluated.outputTokens,
-          },
-          costUsd: evaluated.costUsd,
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        results[idx] = { error: { message } };
+    });
+
+    await Promise.all(workers);
+    roundedCostUsd = Number(totalCostUsd.toFixed(8));
+    succeeded = true;
+  } finally {
+    const settledCostUsd = succeeded ? roundedCostUsd : Number(totalCostUsd.toFixed(8));
+    if (settledCostUsd > 0 || totalInputTokens > 0 || totalOutputTokens > 0) {
+      const settle = settleDecisionUsage({
+        env,
+        tenantId,
+        model,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        cacheReadTokens: totalCacheReadTokens,
+        costUsd: settledCostUsd,
+        actor,
+        isByok,
+      });
+      if (succeeded) {
+        await settle;
+      } else {
+        await settle.catch(() => {});
       }
     }
-  });
-
-  await Promise.all(workers);
-
-  const roundedCostUsd = Number(totalCostUsd.toFixed(8));
-  await settleDecisionUsage({
-    env,
-    tenantId,
-    model,
-    inputTokens: totalInputTokens,
-    outputTokens: totalOutputTokens,
-    cacheReadTokens: totalCacheReadTokens,
-    costUsd: roundedCostUsd,
-    actor,
-    isByok,
-  });
+  }
 
   return {
     model,

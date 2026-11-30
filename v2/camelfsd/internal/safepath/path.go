@@ -2,6 +2,7 @@
 package safepath
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -11,6 +12,13 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// DefaultMaxFileBytes caps full-file reads so a tenant-created sparse or huge file
+// cannot exhaust daemon memory.
+const DefaultMaxFileBytes int64 = 64 * 1024 * 1024
+
+// ErrFileTooLarge is returned when a regular file exceeds the caller's size limit.
+var ErrFileTooLarge = errors.New("file exceeds maximum allowed size")
 
 // Root pins the trusted root directory. Every descendant component is opened
 // relative to an already-open directory with O_NOFOLLOW, including during races
@@ -50,7 +58,129 @@ func (r *Root) Open(name string) (fs.File, error) {
 	return parent, nil
 }
 
+func (r *Root) openParent(name string) (*os.File, string, bool, error) {
+	if !fs.ValidPath(name) || name == "." {
+		return nil, "", false, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	parent := r.dir
+	parts := strings.Split(name, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_NONBLOCK
+		fd, err := unix.Openat(int(parent.Fd()), parts[i], flags, 0)
+		if parent != r.dir {
+			_ = parent.Close()
+		}
+		if err != nil {
+			return nil, "", false, &fs.PathError{Op: "open", Path: name, Err: err}
+		}
+		parent = os.NewFile(uintptr(fd), parts[i])
+	}
+	return parent, parts[len(parts)-1], parent != r.dir, nil
+}
+
+func (r *Root) openDir(name string) (*os.File, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	parent := r.dir
+	parts := strings.Split(name, "/")
+	for _, part := range parts {
+		flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O_NONBLOCK
+		fd, err := unix.Openat(int(parent.Fd()), part, flags, 0)
+		if parent != r.dir {
+			_ = parent.Close()
+		}
+		if err != nil {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+		}
+		parent = os.NewFile(uintptr(fd), part)
+	}
+	return parent, nil
+}
+
+// Readlink reads a symlink target relative to the pinned root without following
+// symlinks in any ancestor directory component.
+func (r *Root) Readlink(name string) (string, error) {
+	parent, base, ownParent, err := r.openParent(name)
+	if err != nil {
+		return "", err
+	}
+	if ownParent {
+		defer parent.Close()
+	}
+	for size := 256; size <= 64*1024; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(int(parent.Fd()), base, buf)
+		if err != nil {
+			return "", &fs.PathError{Op: "readlink", Path: name, Err: err}
+		}
+		if n < size {
+			return string(buf[:n]), nil
+		}
+	}
+	return "", &fs.PathError{Op: "readlink", Path: name, Err: unix.ENAMETOOLONG}
+}
+
+// GetDirXattr reads an extended attribute from a directory via a descriptor pinned
+// with O_NOFOLLOW|O_DIRECTORY, eliminating path-based symlink races.
+func (r *Root) GetDirXattr(name, attr string) ([]byte, error) {
+	dir, err := r.openDir(name)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	for size := 64; size <= 64*1024; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Fgetxattr(int(dir.Fd()), attr, buf)
+		if err == unix.ERANGE {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return buf[:n], nil
+	}
+	return nil, unix.ERANGE
+}
+
+// IsOpaqueDir reports whether the directory at name carries OverlayFS's opaque xattr.
+func (r *Root) IsOpaqueDir(name string) bool {
+	dir, err := r.openDir(name)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	var buf [8]byte
+	for _, attr := range []string{"trusted.overlay.opaque", "user.overlay.opaque"} {
+		n, err := unix.Fgetxattr(int(dir.Fd()), attr, buf[:])
+		if err == nil && n > 0 && buf[0] == 'y' {
+			return true
+		}
+	}
+	return false
+}
+
+// OverlayRedirect returns OverlayFS's redirect xattr value on the directory at name, if present.
+func (r *Root) OverlayRedirect(name string) (string, bool) {
+	for _, attr := range []string{"trusted.overlay.redirect", "user.overlay.redirect"} {
+		val, err := r.GetDirXattr(name, attr)
+		if err == nil {
+			s := strings.TrimRight(string(val), "\x00")
+			if s != "" {
+				return s, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (r *Root) ReadFile(name string) ([]byte, fs.FileInfo, error) {
+	return r.ReadFileLimit(name, DefaultMaxFileBytes)
+}
+
+// ReadFileLimit reads a regular file relative to the pinned root, refusing files
+// larger than maxBytes (when maxBytes > 0) before allocating full file memory.
+func (r *Root) ReadFileLimit(name string, maxBytes int64) ([]byte, fs.FileInfo, error) {
 	f, err := r.Open(name)
 	if err != nil {
 		return nil, nil, err
@@ -63,8 +193,83 @@ func (r *Root) ReadFile(name string) ([]byte, fs.FileInfo, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
 	}
-	data, err := io.ReadAll(f)
-	return data, info, err
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, info, &fs.PathError{Op: "read", Path: name, Err: ErrFileTooLarge}
+	}
+	var rd io.Reader = f
+	if maxBytes > 0 {
+		rd = io.LimitReader(f, maxBytes+1)
+	}
+	data, err := io.ReadAll(rd)
+	if err != nil {
+		return nil, info, err
+	}
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, info, &fs.PathError{Op: "read", Path: name, Err: ErrFileTooLarge}
+	}
+	return data, info, nil
+}
+
+// ReadFileRange reads at most limit bytes (or the remainder when limit == 0) starting at
+// offset using ReadAt, refusing reads larger than maxBytes without reading the full file.
+// head returns up to 8192 bytes from offset 0 for binary sniffing.
+func (r *Root) ReadFileRange(name string, offset, limit, maxBytes int64) (slice []byte, head []byte, info fs.FileInfo, err error) {
+	if offset < 0 || limit < 0 {
+		return nil, nil, nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
+	}
+	f, err := r.Open(name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer f.Close()
+	info, err = f.Stat()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrInvalid}
+	}
+	fullSize := info.Size()
+	start := offset
+	if start > fullSize {
+		start = fullSize
+	}
+	toRead := fullSize - start
+	if limit > 0 && limit < toRead {
+		toRead = limit
+	}
+	if maxBytes > 0 && toRead > maxBytes {
+		return nil, nil, info, &fs.PathError{Op: "read", Path: name, Err: ErrFileTooLarge}
+	}
+	osFile := f.(*os.File)
+	if toRead > 0 {
+		sr := io.NewSectionReader(osFile, start, toRead)
+		slice, err = io.ReadAll(sr)
+		if err != nil {
+			return nil, nil, info, err
+		}
+	} else {
+		slice = []byte{}
+	}
+	if start == 0 {
+		if len(slice) > 8192 {
+			head = slice[:8192]
+		} else {
+			head = slice
+		}
+	} else if fullSize > 0 {
+		sniffLen := fullSize
+		if sniffLen > 8192 {
+			sniffLen = 8192
+		}
+		headBuf := make([]byte, sniffLen)
+		n, rErr := osFile.ReadAt(headBuf, 0)
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return nil, nil, info, rErr
+		}
+		head = headBuf[:n]
+	}
+	return slice, head, info, nil
 }
 
 // ReadDir snapshots metadata through the pinned directory fd, so neither a
@@ -126,12 +331,17 @@ func (i fileInfo) Mode() fs.FileMode {
 
 // ReadFile is the single-file form used by delta exporters as well as repo reads.
 func ReadFile(root, name string) ([]byte, fs.FileInfo, error) {
+	return ReadFileLimit(root, name, DefaultMaxFileBytes)
+}
+
+// ReadFileLimit opens root and reads name with an explicit byte cap.
+func ReadFileLimit(root, name string, maxBytes int64) ([]byte, fs.FileInfo, error) {
 	r, err := OpenRoot(root)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer r.Close()
-	return r.ReadFile(name)
+	return r.ReadFileLimit(name, maxBytes)
 }
 
 var _ fs.ReadDirFS = (*Root)(nil)

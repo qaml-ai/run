@@ -78,6 +78,23 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
   void writer.closed.catch(finish);
   socket.accept();
 
+  async function drainBufferedBefore(limitSeq: number) {
+    while (!ended && duringReplay && duringReplay.length > 0 && duringReplay[0]!.event.seq < limitSeq) {
+      const { event: bufferedEvent, bytes } = duringReplay.shift()!;
+      if (bufferedEvent.seq > cursor) {
+        cursor = bufferedEvent.seq;
+        await writer.write(bytes);
+        queuedBytes -= bytes.byteLength;
+        if (runId && terminalEvents.has(bufferedEvent.type)) {
+          finish();
+          return;
+        }
+      } else {
+        queuedBytes -= bytes.byteLength;
+      }
+    }
+  }
+
   async function replay() {
     await writer.write(encoder.encode(": connected\n\n"));
     const run = runId ? await stub.getRun(runId).catch((error: unknown) => {
@@ -92,11 +109,28 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
     const { nextAfter: head } = await stub.getEvents({ after: "latest", runId });
     while (!ended && cursor < head) {
       const { events } = await stub.getEvents({ after: cursor, runId });
+      if (events.length === 0 || events[0]!.seq > head) {
+        // Keep cursor at the last actually emitted seq (do not jump to `head`) so any
+        // events with seq <= head already buffered in `duringReplay` are still emitted.
+        break;
+      }
       const previous = cursor;
+      let passedHead = false;
       for (const event of events) {
-        if (event.seq > head) break;
-        await writer.write(encode(event));
-        cursor = event.seq;
+        if (event.seq > head) {
+          passedHead = true;
+          break;
+        }
+        // Drain any buffered live events that fill an interior replay gap before advancing cursor.
+        await drainBufferedBefore(event.seq);
+        if (ended) break;
+        if (event.seq > cursor) {
+          await writer.write(encode(event));
+          cursor = event.seq;
+        }
+      }
+      if (passedHead || ended) {
+        break;
       }
       if (cursor === previous) throw new Error("Agent event replay did not advance");
     }

@@ -45,6 +45,7 @@ export class AgentHandle {
   readonly repoId?: string | null;
   readonly branch?: string;
   readonly model?: string;
+  readonly language?: string | null;
   readonly created?: boolean;
   readonly summary: AgentSummary;
 
@@ -72,6 +73,7 @@ export class AgentHandle {
     this.repoId = summary.repoId;
     this.branch = summary.branch;
     this.model = summary.model;
+    this.language = summary.language;
     this.created = summary.created;
     this.localTools = [...localTools];
   }

@@ -14,8 +14,8 @@ test("agent deletion fences stale queue continuations", async (t) => {
     main: fileURLToPath(new URL("./fixtures/agent-teardown-worker.ts", import.meta.url)),
     compatibility_date: "2026-03-01",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    durable_objects: { bindings: [{ name: "TEST_AGENT", class_name: "TeardownTestAgent" }] },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TeardownTestAgent"] }],
+    durable_objects: { bindings: [{ name: "TEST_AGENT", class_name: "TeardownTestAgent" },{name:"TENANT_DO",class_name:"TenantDO"}] },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TeardownTestAgent","TenantDO"] }],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
@@ -30,7 +30,7 @@ test("agent deletion fences stale queue continuations", async (t) => {
     assert.deepEqual(await call("alarm"), { deleted: true, alarmFinished: true, storageEmpty: true });
   });
   await t.test("an accepted waiting run receives its cancellation after deletion", async () => {
-    assert.deepEqual(await call("admission"), { deleted: true, status: "cancelled", storageEmpty: true });
+    assert.deepEqual(await call("admission"), { deleted: true, status: "cancelled", storageEmpty: true, admittedRuns:1 });
   });
   await t.test("a terminal turn's queue drain settles before deletion clears SQLite", async () => {
     assert.deepEqual(await call("drain"), { deleted: true, deletedEarly: false, storageEmpty: true });

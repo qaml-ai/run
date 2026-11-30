@@ -415,6 +415,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           }
         }
       }
+      // When `getResolvedSkills` is provided, it is authoritative for the agent's attached skills;
+      // never fall through to the tenant-wide R2SkillStore and leak unattached tenant skills.
+      return err(new FileError("not_found", `Skill file '${canonicalPath}' not found`, canonicalPath));
     }
 
     // 2. Fallback to R2SkillStore

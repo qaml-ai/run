@@ -146,3 +146,55 @@ describe("v2 console sign-in (GitHub, Google, Email/Password)", () => {
     }
   });
 });
+
+it("oauth_only signup displays provider signup and preserves the existing password login form", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only" })));
+  render(<SignIn onSignedIn={() => {}} />);
+  expect(await screen.findByRole("button", { name: "Sign in with email" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Sign up with email" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
+  expect(screen.getByText(/Create your account with GitHub or Google/)).toBeTruthy();
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(screen.getByRole("link", { name: /Continue with GitHub/ })).toBeTruthy();
+});
+
+it("invite mode shows one invite input for new accounts", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ github: true, google: true, password: true, signup: true, signup_mode: "invite" })));
+  render(<SignIn onSignedIn={() => {}} />);
+  expect(await screen.findByLabelText(/Invite code/)).toBeTruthy();
+  expect(screen.getAllByLabelText(/Invite code/)).toHaveLength(1);
+  expect(screen.getByText("New accounts require an operator-issued invite code.")).toBeTruthy();
+});
+
+it("allows existing OAuth users to start sign-in while the signup challenge is pending", async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only", turnstile_site_key: "test-site-key" });
+    return json({ error: { code: "retry", message: "Please retry shortly." } }, 503);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<SignIn onSignedIn={() => {}} />);
+  fireEvent.click(await screen.findByRole("link", { name: /Continue with GitHub/ }));
+  await screen.findByText("Please retry shortly.");
+  const call = fetchMock.mock.calls.find(([path]) => path === "/console/auth/github");
+  expect(call).toBeTruthy();
+  const init = (call as unknown as [string, RequestInit])[1];
+  expect(init.method).toBe("POST");
+  expect(JSON.parse(String(init.body)).turnstileToken).toBe("");
+  expect(screen.queryByText("Complete verification before continuing.")).toBeNull();
+});
+
+it("submits password sign-in while a configured Turnstile token is unavailable", async () => {
+  const fetchMock = vi.fn(async (path: string) => path === "/console/auth/methods"
+    ? json({ password: true, turnstile_site_key: "test-site-key" })
+    : json({ error: { message: "Complete the security check and try again." } }, 403));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<SignIn onSignedIn={() => {}} />);
+  fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "person@example.com" } });
+  fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } });
+  const button = screen.getByRole("button", { name: "Sign in with email" });
+  expect((button as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(button);
+  expect(await screen.findByText("Complete the security check and try again.")).toBeTruthy();
+  const call = fetchMock.mock.calls.find(([path]) => path === "/console/auth/password") as unknown as [string, RequestInit];
+  expect(JSON.parse(String(call[1].body)).turnstileToken).toBe("");
+});

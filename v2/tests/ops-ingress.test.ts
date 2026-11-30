@@ -61,6 +61,21 @@ test("unauthenticated browser requests to /ops redirect to /console/?next=/ops/ 
   assert.equal(icon.status, 200);
 });
 
+test("transient operator identity lookup failure returns retryable 503 without clearing credentials", async () => {
+  const env = {
+    CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET,
+    V2: { fetch: async () => new Response("temporarily unavailable", { status: 503 }) },
+  };
+  const response = await worker.fetch(new Request("https://run.camelai.com/ops/mcp", {
+    method: "POST", headers: { Authorization: "Bearer aro_transient_fixture" },
+  }), env);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "5");
+  assert.equal(response.headers.get("location"), null);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal((await response.json() as { error: string }).error, "operator_verification_unavailable");
+});
+
 test("legacy console identities require sign-in again across every ops route", async () => {
   let backendCalls = 0;
   const env = {
@@ -468,4 +483,88 @@ test("console OAuth next parameter accepts /ops/ and rejects external redirects"
   );
   const evilCookies = (startEvil.headers as Headers & { getSetCookie: () => string[] }).getSetCookie();
   assert.ok(!evilCookies.some((c) => c.startsWith("cr_oauth_next=")), "external next must be ignored");
+});
+
+test("rejects encoded dot-segment, encoded slash/backslash, and malformed percent-encoding traversal on /ops/api/*", async () => {
+  const forwarded: string[] = [];
+  const env = {
+    ASSETS: createAssetsStub(),
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    ADMIN_SECRET,
+    LEGACY_ECS_FALLBACK: "0",
+    V2: {
+      async fetch(request: Request): Promise<Response> {
+        forwarded.push(new URL(request.url).pathname);
+        return Response.json({ ok: true });
+      },
+    },
+  };
+
+  const teamToken = await sealConsoleSession(
+    {
+      tenantId: "tnt_team",
+      apiKey: "cr_live_tnt_team.abc_secret",
+      email: "operator@camelai.com",
+      login: "operator",
+      provider: "google",
+      identityVerified: true,
+      exp: Date.now() + 60_000,
+    },
+    SESSION_SECRET,
+  );
+
+  const traversalPaths = [
+    "/ops/api/%2e%2e/console/oauth-login",
+    "/ops/api/%2E%2E/tenants",
+    "/ops/api/..%2fconsole",
+    "/ops/api/..%2Fconsole/oauth-login",
+    "/ops/api/foo%5cbar",
+    "/ops/api/foo%5Cbar",
+    "/ops/api/%2e/health",
+    "/ops/api/.%2e/console/oauth-login",
+    "/ops/api/%252e%252e/console/oauth-login",
+    "/ops/api/%ZZ",
+  ];
+
+  const rawPathRequest = (rawUrl: string, init?: RequestInit) => {
+    const req = new Request("https://run.camelai.com/", init);
+    Object.defineProperty(req, "url", { value: rawUrl, configurable: true });
+    return req;
+  };
+
+  for (const path of traversalPaths) {
+    // Operator session cookie (GET) — simulate raw wire URL preserving %2e%2e as delivered by Cloudflare Workers
+    const getRes = await worker.fetch(
+      rawPathRequest(`https://run.camelai.com${path}`, {
+        headers: { Cookie: `cr_console=${teamToken}` },
+      }),
+      env,
+    );
+    assert.equal(getRes.status, 400, `expected 400 for GET ${path}`);
+    assert.deepEqual(await getRes.json(), { error: "invalid_path" });
+
+    // Direct X-Admin-Key mutation (POST)
+    const postRes = await worker.fetch(
+      rawPathRequest(`https://run.camelai.com${path}`, {
+        method: "POST",
+        headers: { "X-Admin-Key": ADMIN_SECRET, "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "github", externalId: "1" }),
+      }),
+      env,
+    );
+    assert.equal(postRes.status, 400, `expected 400 for POST ${path}`);
+    assert.deepEqual(await postRes.json(), { error: "invalid_path" });
+  }
+
+  assert.deepEqual(forwarded, [], "no traversal request may ever reach env.V2");
+
+  // Legitimate path with dots inside a segment still proxies cleanly
+  const validRes = await worker.fetch(
+    new Request("https://run.camelai.com/ops/api/growth?days=7", {
+      headers: { Cookie: `cr_console=${teamToken}` },
+    }),
+    env,
+  );
+  assert.equal(validRes.status, 200);
+  assert.deepEqual(forwarded, ["/v2/admin/ops/growth"]);
 });

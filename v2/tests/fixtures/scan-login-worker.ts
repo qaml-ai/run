@@ -51,6 +51,7 @@ export default {
     const tenants = env.TENANT_DO as unknown as DurableObjectNamespace<TenantDO>;
     const tenant = tenants.getByName(tenantId);
     if (url.pathname === "/_test/state") return Response.json(await tenant.scanLoginTestState());
+    if (url.pathname === "/_test/abuse") return Response.json(await tenant.getAbuseStatus());
     if (url.pathname === "/_test/expire") {
       await tenant.expireScanLoginTestToken(url.searchParams.get("id")!);
       return new Response(null, { status: 204 });

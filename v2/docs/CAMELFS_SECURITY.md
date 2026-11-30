@@ -4,8 +4,8 @@
 
 - V2-L1 (critical): containers receive a platform-wide blob token and the object route
   does not check lineage membership. The authorized pentest read tenant B's private
-  blob with tenant A's token (HTTP 200). Fixed in code: scoped HMAC capability,
-  lineage-owned blob index, retired unscoped route. Deployment pending.
+  blob with tenant A's token (HTTP 200). Fixed in code: lineage-owned blob index and container-DO outbound proxy;
+  both public blob routes are removed. Deployment pending.
 - V2-L2 (high): live repo reads follow committed symlinks outside the workspace,
   including `/etc/passwd`, `/etc/shadow`, and `/proc/self/environ`. Fixed in code:
   descriptor-relative no-follow reads, walks, grep, and snapshot payload reads.
@@ -16,6 +16,11 @@
   authenticated control, unprivileged shells, protected process memory and state,
   and safe root writes through tenant-controlled paths. Deployment pending.
 
+- V2-L4 (defense in depth): even a scoped blob capability unnecessarily lives
+  inside an untrusted VM. Fixed in code: the daemon fetches a fixed internal host,
+  and the platform binds requests to that container's own DO. No blob credential
+  or configurable blob URL is delivered to the container. Deployment pending.
+
 ## Blob ownership
 
 `blob_index` and `indexed_blob_trees` are new per-lineage SQLite tables. They are
@@ -25,60 +30,55 @@ lineages lazily backfill from their current refs; older snapshots are indexed wh
 read or mounted. No global bucket lookup establishes ownership. A missing or
 foreign hash returns the same empty 404. Successful responses are `private, no-store`.
 
-The container receives only `HMAC-SHA256(key, "camelfs-blob-v2:" + lineage)`.
-The dedicated key is `CAMELFS_INTERNAL_SECRET`; when absent, the key is derived
-from `VAULT_SECRET` with the new `camelfs-blob-v2-key` label. No development fallback
-is accepted without either configured secret.
+## Container outbound proxy
 
-## Human-operated rollout: A+B
+The daemon requests `http://camelfs.internal/objects/<hash>`. The raw Container API
+`interceptOutboundHttp` routes that host through the exported `CamelfsBlobGateway`
+Worker entrypoint. Its trusted `ctx.props.containerId` is set by the container DO,
+not by tenant headers or URL parameters. The gateway calls that same DO. The DO
+stores the lineage derived from its verified VM identity, asks the lineage DO for
+ownership, then reads R2 through its own binding. The internal hostname has no
+public route. Tenant processes can call it, but only for blobs owned by their own
+lineage. Redirects are refused, and `/mount` has no `blobBaseUrl` or `internalToken`.
 
-1. Pause tenant runs/container starts and drain/checkpoint existing sessions before
-   rotating secrets. **Replace `CAMELFS_INTERNAL_SECRET` together with the Worker
-   deployment. Do not let old Worker/DO code issue mount payloads with the new key:**
-   it would expose the replacement as another raw global token. Keep starts paused
-   until the new Worker and deferred DO code are active.
-   Its previous value was sent verbatim to containers and must be treated as
-   compromised. Reusing it permits forging the new capabilities. Use a fresh random
-   key, or remove it and use the new VAULT-derived key. If the old configuration
-   already used the derived token, that token does not reveal `VAULT_SECRET`;
-   rotating the vault itself is not required by this finding and would affect
-   unrelated encrypted credentials.
-2. Deploy the A+B Worker first, without a container rollout. The old
-   `/v2/internal/camelfs/objects/:hash` route now unconditionally returns 404.
-   Old containers' blob requests fail closed until replaced. Purge any cached
-   responses for that old URL space because it previously advertised public caching.
-3. Roll out the A+B container image for the no-follow filesystem fixes. A+B does
-   not depend on daemon authentication. A+B changes the mount URL and capability,
-   which the existing daemon fetcher already consumes without a protocol change.
-4. Drain/checkpoint trusted pending work and stop/recreate existing workspace
-   containers; do not leave compromised tenant processes running. Durable Objects
-   use deferred code updates, so a Worker upload alone does not prove all active
-   lineage/container objects or images have been replaced. Coordinate a maintenance
-   window if needed; do not change the deferred-update configuration.
-5. Verify old URL rejection, two-lineage denial/own-blob success, link refusal on
-   live workspaces, and normal file reads on newly booted containers. The secret
-   rotation must precede this verification. Never roll back to the global route
-   or restore the compromised key.
+This uses the installed raw API, not `@cloudflare/containers`: workers-types
+`5.20261104.1`, workerd `1.20261103.1`, Wrangler `4.157.0`, and Miniflare
+`5.20261103.0-beta`. The API supports registration before start; it is reinstalled
+after a stop and on DO activation. The entrypoint/props pattern is documented at
+https://developers.cloudflare.com/containers/configuration/workers-connections/.
 
-These are operator actions, not actions executed by this change.
+## Human-operated rollout
 
-## Human-operated rollout: C
+1. Build and upload the new container image first, without starting instances or
+   changing the running Worker. Pause new tenant work, checkpoint trusted pending
+   changes, and drain/stop all existing workspace containers. Uncommitted changes
+   can be lost when stopping a compromised container.
+2. Deploy the new Worker selecting that new image in the same release. It requires
+   authenticated daemon protocol **3**; older images fail readiness. The image and
+   Worker must change together: an old image expects a supplied blob URL, while an
+   old Worker cannot provide the new outbound binding. Both former public blob
+   routes are absent; requests to them return 404 through the normal router.
+3. Let lineage and container DOs sleep so deferred code updates activate before
+   reopening starts. Verify every pre-release container is replaced; a Worker
+   upload alone does not replace running containers or deferred DO code. Keep the
+   configured deferred-update policy. Purge cached responses under the former
+   `/v2/internal/camelfs/objects/` URL space, which once used public caching.
+4. Delete `CAMELFS_INTERNAL_SECRET` from deployment secrets and remove stale
+   `CAMELFS_SELF_URL` overrides. Neither is used. No replacement blob secret or
+   blob-secret rotation is needed: the old token and all scoped capabilities are
+   dead because there is no HTTP route that accepts them. If the exposed secret
+   was reused elsewhere, rotate it there. An exposed derived token does not reveal
+   `VAULT_SECRET`; do not rotate that unrelated encryption key for this finding.
+5. In newly created containers verify own-lineage blob success, other-lineage 404,
+   forged lineage/VM headers still denied, and both public routes 404. Verify normal
+   reads, writes, reboot/restore, symlink refusal, authenticated control, UID 1000,
+   zero tenant capabilities, `NoNewPrivs: 1`, and denied opens of `/proc/1/environ`
+   and `/proc/1/mem`. Reopen tenant work only after these checks.
 
-1. Finish the A+B rollout first. Drain/checkpoint legitimate running work and stop
-   existing sessions before changing daemon authentication. Destroying an old
-   container can discard its uncommitted workspace.
-2. Build and upload the C image, then deploy the C Worker selecting that image as
-   one coordinated release. Do not switch the image alone under the A+B Worker:
-   it cannot supply the new daemon credential. The new Worker requires protocol
-   version 2 in authenticated readiness responses, so an old image fails closed.
-3. Replace every pre-C container and let its Durable Objects sleep so deferred
-   updates activate. The new container DO also destroys a running instance that
-   has no persisted control token before proxying any request. This is a safety
-   net, not a substitute for draining work or verifying fleet replacement.
-4. Smoke-test an actual new Cloudflare container: authorized exec and checkpoint,
-   unauthenticated control rejection, tenant UID 1000, zero effective capabilities,
-   `NoNewPrivs: 1`, and denied opens of `/proc/1/environ` and `/proc/1/mem`. Verify
-   normal file edits and a subsequent reboot/restore before reopening access.
+Do not roll back to a Worker exposing the former blob routes. These are operator
+actions, not actions executed by this change.
+
+## Daemon isolation
 
 The Worker generates a fresh 256-bit daemon token on each container start and
 stores it only in that container DO. It passes the token in the daemon's startup
@@ -108,24 +108,24 @@ or additional capabilities.
 
 ## Validation
 
-The local suite covers scoped blob reads, old-route rejection, distinct mount
-capabilities, durable ownership across pruning/forks, committed absolute and
-relative symlinks, daemon authentication, root-write confinement, and real shell
-process isolation. The process test verifies that trusted helper processes retain the daemon's
-original `no_new_privs` state while tenant shells have it set. The root-run case
-denies both daemon-PID and PID-1 environment/memory opens and writes successfully to its tenant-owned workspace.
-The container image builds. A smoke test of that exact image with the daemon as
-PID 1 verifies UID 1000, zero effective capabilities, `no_new_privs`, denied PID-1
-memory/environment access, authenticated control, real FUSE writes and symlink
-refusal. All five native Cloudflare camelFS integration tests
-and all three VM recovery tests pass using local workerd and a privileged
-Docker/FUSE test container. The scoped-blob and lineage-maintenance workerd tests,
-the complete camelfsd Go suite, and the v2 typecheck also pass. Checks ran one at
-a time. Actual Cloudflare deployment and fleet replacement remain operator work.
+Regression coverage includes credential-free mount payloads, the real Worker
+entrypoint loopback binding, own/foreign/missing blobs, forged tenant headers,
+durable ownership across pruning/forks, removed public routes, committed absolute
+and relative symlinks, daemon authentication, and root-write confinement. The Go
+fetcher tests reject redirection through legacy mount fields, redirects, and hash
+path injection. Native filesystem suites use one local daemon and outbound proxy
+per VM; they do not contact production. The process test verifies trusted helpers
+retain the daemon's original `no_new_privs` state while tenant shells have it set.
+Its root-run case denies daemon-PID and PID-1 memory/environment reads.
+The real local Containers test uses tenant-UID `curl` through the platform
+interceptor: own blobs succeed, foreign hashes and forged identity headers fail,
+and access remains scoped after restart and warm protocol replacement. The native
+FUSE suites also run as UID 1000, which exercises the setuid `fusermount3` path.
 
 The 2026-11-29 CI regression reproduced in both native FUSE suites under a local
 UID-1000 Docker runner: setting `no_new_privs` on the daemon prevented setuid
 `fusermount3` from gaining mount privileges. Root-only local tests missed this
 path. The fix confines that flag to tenant launches; the daemon stays non-dumpable.
 Replace running containers with the fixed image: an already-set `no_new_privs` bit
-cannot be cleared in a running daemon.
+cannot be cleared in a running daemon. Actual Cloudflare deployment and fleet
+replacement remain operator work.

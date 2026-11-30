@@ -3,7 +3,7 @@
  * - Serves the restored Vite `admin.html` SPA via `env.ASSETS` with `<meta name="admin-base" content="/ops">`
  * - Proxies `/ops/api/*` -> `/v2/admin/ops/*` on `env.V2`, injecting `X-Admin-Key: env.ADMIN_SECRET`
  *   and `X-Ops-Viewer: <operator>`
- * - Serves read-only reports over stateless MCP at `/ops/mcp`, using the same operator check
+ * - Serves reports and explicit abuse-control actions over stateless MCP at `/ops/mcp`
  * - Enforces STRICT operator access control (NEVER public):
  *   1. Valid Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` verified against
  *      `AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`, matching `Cf-Access-Authenticated-User-Email`), OR
@@ -15,7 +15,13 @@
  */
 
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { clearSessionCookies, openConsoleSession, type ConsoleEnv } from "./console.ts";
+import {
+  clearSessionCookies,
+  extractRawPathname,
+  openConsoleSession,
+  resolveSafeProxyTarget,
+  type ConsoleEnv,
+} from "./console.ts";
 import { handleOpsMcpRequest } from "./ops-mcp.ts";
 
 export interface OpsEnv extends ConsoleEnv {
@@ -104,7 +110,7 @@ type OpsAuthResult =
   | { ok: false; reason: "unauthenticated" | "forbidden"; viewer?: string; reauthenticate?: boolean };
 
 export function authorizeOperatorIdentity(
-  identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null },
+  identity: { tenantId?: string; email?: string | null; login?: string | null; provider?: string | null; verifiedEmails?: string[] },
   env: OpsEnv,
   method: "console_session" | "oauth",
 ): OpsAuthResult {
@@ -116,6 +122,10 @@ export function authorizeOperatorIdentity(
   const isVerifiedOAuth = identity.provider === "github" || identity.provider === "google";
   if (isVerifiedOAuth && identity.email && isAllowedEmail(identity.email, allowedEmails)) {
     return { ok: true, viewer: identity.email.toLowerCase(), method };
+  }
+  if (identity.provider === "github") {
+    const allowed = identity.verifiedEmails?.find(email => isAllowedEmail(email, allowedEmails));
+    if (allowed) return { ok: true, viewer: allowed.toLowerCase(), method };
   }
   if (identity.provider === "github" && identity.login && allowedGithub.has(identity.login.toLowerCase())) {
     return { ok: true, viewer: identity.email || identity.login, method };
@@ -305,6 +315,7 @@ function injectAdminBase(html: string, base: string): string {
 export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<Response | null> {
   const url = new URL(request.url);
   const { pathname, search } = url;
+  const rawPathname = extractRawPathname(request.url) ?? pathname;
 
   // Serve ops favicon publicly if requested at root or under /ops/
   if ((pathname === "/ops-favicon.svg" || pathname === "/ops/ops-favicon.svg") && (request.method === "GET" || request.method === "HEAD")) {
@@ -319,11 +330,34 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     return asset;
   }
 
-  if (pathname !== "/ops" && !pathname.startsWith("/ops/")) return null;
+  if (
+    pathname !== "/ops" &&
+    !pathname.startsWith("/ops/") &&
+    rawPathname !== "/ops" &&
+    !rawPathname.startsWith("/ops/")
+  ) {
+    return null;
+  }
 
-  const isApi = pathname === "/ops/api" || pathname.startsWith("/ops/api/");
+  const isApi =
+    pathname === "/ops/api" ||
+    pathname.startsWith("/ops/api/") ||
+    rawPathname === "/ops/api" ||
+    rawPathname.startsWith("/ops/api/");
   const isMcp = pathname === "/ops/mcp";
-  const auth = await authorizeOpsRequest(request, env);
+  let auth: OpsAuthResult;
+  try {
+    auth = await authorizeOpsRequest(request, env);
+  } catch {
+    // A provider/backend outage is not an invalid identity. Keep the session and
+    // explain the retry instead of redirecting an operator through sign-in again.
+    const headers = { "Cache-Control": "no-store", "Retry-After": "5" };
+    const message = "Operator verification is temporarily unavailable. Your session is unchanged; retry this page shortly.";
+    if (isApi || isMcp) return Response.json({ error: "operator_verification_unavailable", message }, { status: 503, headers });
+    return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Retry operator verification</title><p>${message}</p><a href="${escapeHtml(url.pathname + url.search)}">Retry</a></html>`, {
+      status: 503, headers: { ...headers, ...OPS_SECURITY_HEADERS, "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
 
   if (!auth.ok) {
     const headers = new Headers({ "Cache-Control": "no-store" });
@@ -373,8 +407,10 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
     if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
       return Response.json({ error: "cross_site" }, { status: 403, headers: { "Cache-Control": "no-store" } });
     }
-    // MCP POSTs dispatch only reads, so the dashboard's mutation CSRF check does not apply.
-    if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer);
+    // Reading MCP reports remains available without a browser CSRF header. Tools which
+    // change state separately check this capability before dispatching any mutation.
+    if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer,
+      auth.method === "admin_key" || auth.method === "oauth" || isSameOriginMutation(request, url));
     const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && auth.method !== "admin_key" && !isSameOriginMutation(request, url)) {
       return Response.json(
@@ -383,8 +419,19 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
       );
     }
 
-    const tail = pathname.slice("/ops/api".length);
-    const targetUrl = new URL(`/v2/admin/ops${tail}${search}`, url.origin);
+    const rawTail =
+      rawPathname === "/ops/api" || rawPathname.startsWith("/ops/api/")
+        ? rawPathname.slice("/ops/api".length)
+        : pathname.slice("/ops/api".length);
+    const tail =
+      pathname === "/ops/api" || pathname.startsWith("/ops/api/")
+        ? pathname.slice("/ops/api".length)
+        : rawTail;
+    const rawTarget = resolveSafeProxyTarget(`/v2/admin/ops${rawTail}`, "/v2/admin/ops", search, url.origin);
+    const targetUrl = resolveSafeProxyTarget(`/v2/admin/ops${tail}`, "/v2/admin/ops", search, url.origin);
+    if (!rawTarget || !targetUrl) {
+      return Response.json({ error: "invalid_path" }, { status: 400, headers: { "Cache-Control": "no-store" } });
+    }
     const forwardHeaders = new Headers();
     forwardHeaders.set("X-Admin-Key", env.ADMIN_SECRET);
     forwardHeaders.set("X-Ops-Viewer", auth.viewer);

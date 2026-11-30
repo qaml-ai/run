@@ -33,6 +33,14 @@ export class ScheduleStorageAgent extends AgentDO {
     await this.alarm();
     return { from, until: Date.now(), fired: this.fired, ...await this.listSchedules() };
   }
+
+  seedInvalidLegacySchedule(id: string, cronExpr: string) {
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled) VALUES (?1, NULL, ?2, NULL, 'Invalid legacy', 0, 1)",
+      id,
+      cronExpr,
+    );
+  }
 }
 
 export class ChannelStorageTenant extends TenantDO {
@@ -110,6 +118,9 @@ export default {
           ));
           case "schedule-list": return Response.json(await agent.listSchedules());
           case "schedule-alarm": return Response.json(await agent.forceScheduleAlarm(body.id));
+          case "schedule-seed-invalid":
+            await agent.seedInvalidLegacySchedule(body.id, (body as unknown as { cronExpr: string }).cronExpr);
+            return Response.json(null);
         }
       }
       switch (action) {

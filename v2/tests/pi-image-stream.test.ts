@@ -373,7 +373,8 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
     vars: {
       ADMIN_SECRET: adminKey,
       VAULT_SECRET: "fixture-image-vault-32-bytes-minimum",
-      CAMELFS_BACKEND: "cloudflare",
+      // Omit CAMELFS_BACKEND="cloudflare" so local loopback tool webhook fixtures stay allowed
+      // while CAMELFS_LINEAGE_DO + CAMELFS_BUCKET still auto-select the Cloudflare CamelFS backend.
       DEFAULT_MODEL: "mock/default",
       TEST_RESIZED_PNG: tinyPng,
     },

@@ -12,7 +12,7 @@ export function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function fromBase64Url(input: string): Uint8Array {
+export function fromBase64Url(input: string): Uint8Array {
   const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
   const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
   const binary = atob(normalized + pad);
@@ -21,7 +21,7 @@ function fromBase64Url(input: string): Uint8Array {
   return out;
 }
 
-function deriveSessionKey(secret: string): Promise<CryptoKey> {
+export function deriveSessionKey(secret: string): Promise<CryptoKey> {
   let cached = keyCache.get(secret);
   if (!cached) {
     cached = (async () => {
@@ -44,6 +44,8 @@ export interface SessionPayload {
   provider?: ConsoleProvider;
   /** Email/login came from the sign-in provider, not stored account metadata. */
   identityVerified?: boolean;
+  providerId?: string;
+  verifiedEmails?: string[];
   exp: number;
 }
 
@@ -78,6 +80,10 @@ export async function openConsoleSession(token: string, secret: string, now = Da
           ? parsed.provider
           : undefined,
       ...(parsed.identityVerified === true ? { identityVerified: true } : {}),
+      ...(typeof parsed.providerId === "string" ? { providerId: parsed.providerId } : {}),
+      ...(parsed.identityVerified === true && Array.isArray(parsed.verifiedEmails)
+        ? { verifiedEmails: parsed.verifiedEmails.filter((email): email is string => typeof email === "string" && email.includes("@")).slice(0, 100) }
+        : {}),
       exp: parsed.exp,
     };
   } catch {

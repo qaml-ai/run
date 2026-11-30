@@ -55,18 +55,19 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
     const session = await readConsoleSessionFromRequest(request, env);
     const tenantId = session?.tenantId || parseTenantIdFromApiKey(session?.apiKey);
     if (session && tenantId) {
+      const operator = session.identityVerified === true ? authorizeOperatorIdentity(session, env, "console_session") : null;
       forwarded.headers.set("X-Admin-Key", env.ADMIN_SECRET);
       forwarded.headers.set(
         "X-OAuth-Session",
         JSON.stringify({
           tenantId,
-          email: session.email ?? null,
+          email: operator?.ok ? operator.viewer : session.email ?? null,
           login: session.login ?? null,
           name: session.name ?? null,
           // Older cookies may contain stored account emails, not the identity
           // verified by the sign-in provider. Ops consent must reauthenticate.
           provider: session.identityVerified || session.provider === "password" ? session.provider ?? null : null,
-          opsAuthorized: session.identityVerified === true && authorizeOperatorIdentity(session, env, "console_session").ok,
+          opsAuthorized: operator?.ok === true,
         }),
       );
     }

@@ -29,9 +29,10 @@ Streamable HTTP MCP client with `Authorization: Bearer <SCAN_LOGIN_ADMIN_TOKEN>`
 Call `scan_account_create` and confirm the ID with `scan_account_list`, which
 shows the configured account if it exists. The
 account starts with no credits, a $1 monthly spend cap, one concurrent agent
-and no password or OAuth identities. Only the reserved scan tenant can be
-provisioned here. An existing console or ops account, staff identity or
-first-party reserve tenant is ineligible.
+and no password or OAuth identities. It remains subject to the runtime's
+nonstaff tenant quota and abuse policy. Only the reserved scan tenant can
+be provisioned here. An existing console or ops account, staff identity
+or first-party reserve tenant is ineligible.
 
 Deploy `v2/scan-login-edge/wrangler.jsonc` on the more-specific
 `run.camelai.com/__scan/login*` Workers Route with its `V2` service binding.
@@ -94,4 +95,5 @@ returns 404 and redacts query strings in its telemetry. [Cloudflare client IP he
 The tenant Durable Object stores the token's HMAC with its expiration.
 Removing the token, inserting the API key carried inside the normal
 console cookie, and inserting the audit row use one SQLite transaction.
-The read-only operations MCP stays at `/ops/mcp`.
+The general operations MCP stays at `/ops/mcp`. Scan account and token tools
+are available only through the separately authenticated scan admin MCP.

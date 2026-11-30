@@ -11,6 +11,7 @@ import { openConsoleSession } from "../shared/console-session.ts";
 import {
   SCAN_LOGIN_HASH_HEADER, SCAN_LOGIN_IP_HEADER, SCAN_LOGIN_PROOF_HEADER, scanLoginProof, scanLoginTokenHash,
 } from "../shared/scan-login.ts";
+import type { AbuseStatus } from "../worker/src/abuse-controls.ts";
 
 const origin = "https://run.camelai.com";
 const tenantId = "tnt_scan_" + "a".repeat(32);
@@ -165,6 +166,13 @@ test("scan login isolates its dedicated tenant and atomically commits a real con
   const me = await consoleRequest();
   assert.equal(me.status, 200);
   assert.equal((await me.json() as { tenantId: string }).tenantId, tenantId);
+  const abuseResponse = await worker.fetch(`${origin}/_test/abuse`);
+  assert.equal(abuseResponse.status, 200);
+  const abuse = await abuseResponse.json() as AbuseStatus;
+  assert.equal(abuse.eligible, true);
+  assert.equal(abuse.exemption, null);
+  assert.equal(abuse.anomalyEligible, true);
+  assert.equal(abuse.verified, false);
   const session = await openConsoleSession(cookiePair.slice("cr_console=".length), sessionSecret);
   assert.equal(session?.provider, undefined);
   assert.equal(session?.identityVerified, undefined);

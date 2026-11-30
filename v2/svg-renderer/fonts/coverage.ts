@@ -299,7 +299,19 @@ function isRtlCoreBidiType(bidiType: string): boolean {
 }
 
 function isL1Resettable(bidiType: string): boolean {
-  return bidiType === "WS" || bidiType === "FSI" || bidiType === "LRI" || bidiType === "RLI" || bidiType === "PDI";
+  return (
+    bidiType === "WS" ||
+    bidiType === "FSI" ||
+    bidiType === "LRI" ||
+    bidiType === "RLI" ||
+    bidiType === "PDI" ||
+    bidiType === "BN" ||
+    bidiType === "LRE" ||
+    bidiType === "RLE" ||
+    bidiType === "LRO" ||
+    bidiType === "RLO" ||
+    bidiType === "PDF"
+  );
 }
 
 function rawFontBucket(character: string): RawBucket {
@@ -390,8 +402,8 @@ export function splitFontRunsSlice(ctx: ParagraphBidiContext, start: number, end
   if (len <= 0) return [];
   const { chars, rawBuckets, bidiTypes, mirrored } = ctx;
 
-  // Apply UAX #9 Rule L1 on this line slice (resetting S/B and any WS/isolate runs preceding them or at end of line
-  // to paragraph embedding level 0) when the paragraph has any RTL levels.
+  // Apply UAX #9 Rule L1 (with §5.2 retained BN and X9 formatting controls) on this line slice, resetting S/B and
+  // any resettable runs preceding them or at end of line to paragraph embedding level 0 when the paragraph has RTL.
   let lineLevels: Uint8Array;
   let maxLevel = 0;
   if (ctx.hasRtl) {

@@ -7,6 +7,7 @@
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "SIGNUP_MODE": "open",
     "STRIPE_MODE": "test",
     "ADMIN_SECRET": "dev-admin-secret",
     "VAULT_SECRET": "dev-vault-secret-change-in-production-32b",
@@ -48,6 +49,7 @@
       "max_delay": 86400
     },
     "bindings": [
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
       {
         "name": "TENANT_DO",
         "class_name": "TenantDO"
@@ -75,6 +77,7 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["VoiceCallDO"]
-    }
+    },
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] }
   ]
 }

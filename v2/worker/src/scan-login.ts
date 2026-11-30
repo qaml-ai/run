@@ -31,7 +31,7 @@ async function hasAccountConflict(env: Env, tenantId: string): Promise<boolean> 
     || await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).hasScanLoginAccountConflict(tenantId);
 }
 
-// V2-L5: The route is reached via the dedicated edge Worker service binding.
+// V2-L7: The route is reached via the dedicated edge Worker service binding.
 export async function handleScanLogin(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const tenantId = configuredAccount(env);

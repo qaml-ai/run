@@ -1,15 +1,45 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
+import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openSecret, randomId, signWebhookPayload } from "./crypto.ts";
 import { getTenantStub, type WebhookView } from "./tenant-do.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
 
 export type { WebhookView };
 
+export const MAX_WEBHOOK_RETRY_AFTER_MS = 300_000;
+
+export class WebhookRetryableError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, status: number, retryAfterMs?: number) {
+    super(message);
+    this.name = "WebhookRetryableError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export function parseRetryAfterMs(headerValue: string | null, now = Date.now()): number | undefined {
+  const trimmed = headerValue?.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) return undefined;
+    return Math.min(MAX_WEBHOOK_RETRY_AFTER_MS, Math.max(1_000, seconds * 1_000));
+  }
+  const parsedAt = Date.parse(trimmed);
+  if (!Number.isFinite(parsedAt)) return undefined;
+  return Math.min(MAX_WEBHOOK_RETRY_AFTER_MS, Math.max(1_000, parsedAt - now));
+}
+
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
   input: { url: string; events?: string[]; secret?: string },
 ): Promise<WebhookView & { secret: string }> {
+  assertSafeWebhookUrl(input.url, env);
   return getTenantStub(env, tenantId).createWebhook(input);
 }
 
@@ -70,8 +100,12 @@ export async function processEventsQueueBatch(
         await deliverChannelReplyMessage(env, body);
       }
       msg.ack();
-    } catch {
-      msg.retry();
+    } catch (error) {
+      if (error instanceof WebhookRetryableError && error.retryAfterMs !== undefined) {
+        msg.retry({ delaySeconds: Math.max(1, Math.ceil(error.retryAfterMs / 1_000)) });
+      } else {
+        msg.retry();
+      }
     }
   }
 }
@@ -102,10 +136,11 @@ export async function deliverWebhookMessage(
       ) {
         return;
       }
+      const safeUrl = assertSafeWebhookUrl(hook.url, env).toString();
       const secret = await openSecret(hook.sealedSecret, env.VAULT_SECRET);
       const { signature, timestamp } = await signWebhookPayload(envelope, secret);
 
-      const res = await fetch(hook.url, {
+      const res = await fetchWithoutRedirects(fetch, safeUrl, {
         method: "POST",
         signal: withDeadline(EGRESS_DEADLINES.webhookMs),
         headers: {
@@ -117,8 +152,16 @@ export async function deliverWebhookMessage(
         },
         body: envelope,
       });
-      if (!res.ok && (required || res.status >= 500)) {
-        throw new Error(`Webhook ${hook.id} failed with HTTP ${res.status}`);
+      if (!res.ok && (required || res.status >= 500 || res.status === 429)) {
+        const retryAfterMs =
+          res.status === 429 || res.status === 503
+            ? parseRetryAfterMs(res.headers.get("retry-after"))
+            : undefined;
+        throw new WebhookRetryableError(
+          `Webhook ${hook.id} failed with HTTP ${res.status}`,
+          res.status,
+          retryAfterMs,
+        );
       }
     }),
   );
@@ -129,6 +172,7 @@ export async function deliverChannelReplyMessage(
   item: Extract<QueueMessagePayload, { kind: "channel_reply" }>,
 ): Promise<void> {
   if (!item.outboundUrl) return;
+  const safeUrl = assertSafeWebhookUrl(item.outboundUrl, env).toString();
 
   const payload =
     item.channelKind === "slack"
@@ -156,13 +200,21 @@ export async function deliverChannelReplyMessage(
     headers["X-CamelRun-Signature"] = signature;
   }
 
-  const res = await fetch(item.outboundUrl, {
+  const res = await fetchWithoutRedirects(fetch, safeUrl, {
     method: "POST",
     headers,
     body: payload,
     signal: withDeadline(EGRESS_DEADLINES.webhookMs),
   });
-  if (!res.ok && res.status >= 500) {
-    throw new Error(`Channel outbound ${item.channelId} failed with HTTP ${res.status}`);
+  if (!res.ok && (res.status >= 500 || res.status === 429)) {
+    const retryAfterMs =
+      res.status === 429 || res.status === 503
+        ? parseRetryAfterMs(res.headers.get("retry-after"))
+        : undefined;
+    throw new WebhookRetryableError(
+      `Channel outbound ${item.channelId} failed with HTTP ${res.status}`,
+      res.status,
+      retryAfterMs,
+    );
   }
 }

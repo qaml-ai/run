@@ -54,7 +54,7 @@ async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParam
 
 export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
   const auth = await authenticateRequest(env, request);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
   const { live } = configured(env);
   let body: { amountUsd?: unknown; requestId?: unknown };
   try {

@@ -3,6 +3,7 @@ package cfcontainer
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -17,6 +18,37 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// overlayInspect allows unit tests to simulate overlayfs whiteouts, opaque dirs, and redirect_dir
+// xattrs without CAP_MKNOD or CAP_SYS_ADMIN.
+type overlayInspect struct {
+	isWhiteout  func(rel string, info fs.FileInfo) bool
+	isOpaque    func(rel string) bool
+	redirectDir func(rel string) (string, bool)
+}
+
+func isOverlayWhiteout(info fs.FileInfo) bool {
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	switch st := info.Sys().(type) {
+	case *unix.Stat_t:
+		return st.Rdev == 0
+	case *syscall.Stat_t:
+		return st.Rdev == 0
+	default:
+		return false
+	}
+}
+
+func isTransientUpperErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, fs.ErrInvalid)
+}
 
 // MountBest mounts the optimal lazy FUSE workspace for the current environment:
 //   - On root + CAP_SYS_ADMIN microVMs (e.g. Cloudflare Containers Linux 6.18 or EC2 Firecracker):
@@ -101,8 +133,14 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 		return nil, fmt.Errorf("mount ro fuse lowerdir: %w", err)
 	}
 
-	ovOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
-	if err := unix.Mount("overlay", mountDir, "overlay", 0, ovOpts); err != nil {
+	// Disable redirect_dir and metacopy so directory renames copy up files into upperdir instead of
+	// creating metadata-only redirects, and metadata-only chmod/chown copies up full file contents.
+	baseOvOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
+	err = unix.Mount("overlay", mountDir, "overlay", 0, baseOvOpts+",redirect_dir=off,metacopy=off")
+	if errors.Is(err, unix.EINVAL) {
+		err = unix.Mount("overlay", mountDir, "overlay", 0, baseOvOpts+",redirect_dir=off")
+	}
+	if err != nil {
 		_ = roSess.Close()
 		if onTmpfs {
 			_ = unix.Unmount(ovState, unix.MNT_DETACH)
@@ -118,6 +156,7 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 	roSess.UpperDir = upperDir
 	roSess.MountDir = mountDir
 	roSess.ovMu = &sync.Mutex{}
+	roSess.ovLowerPaths = make(map[string]struct{})
 	roSess.ovBaseline = make(map[string]commitSig)
 	roSess.ovSeq = make(map[string]uint64)
 	for _, e := range manifest {
@@ -125,6 +164,7 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 		if clean == "" || clean == "." || e.Type == "dir" {
 			continue
 		}
+		roSess.ovLowerPaths[clean] = struct{}{}
 		roSess.ovBaseline[clean] = commitSig{
 			mode:       normalizeEntryMode(e),
 			linkTarget: e.LinkTarget,
@@ -157,77 +197,282 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 	s.ovMu.Lock()
 	defer s.ovMu.Unlock()
 
-	type candidate struct {
-		rel  string
-		full string
-		mode os.FileMode
-		sys  any
-	}
-	var cands []candidate
-	err := filepath.WalkDir(s.UpperDir, func(full string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || full == s.UpperDir {
-			return nil
-		}
-		rel, err := filepath.Rel(s.UpperDir, full)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := os.Lstat(full)
-		if err != nil {
-			return nil
-		}
-		cands = append(cands, candidate{rel: rel, full: full, mode: info.Mode(), sys: info.Sys()})
-		return nil
-	})
-	if err != nil {
+	upperFiles := make(map[string]fs.FileInfo)
+	upperDirs := make(map[string]struct{})
+	whiteouts := make(map[string]struct{})
+	opaqueDirs := make(map[string]struct{})
+	dirLowerMap := make(map[string]string)
+	redirectedDirs := make(map[string]string)
+
+	root, err := safepath.OpenRoot(s.UpperDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i].rel < cands[j].rel })
+	if root != nil {
+		defer root.Close()
+		err = fs.WalkDir(root, ".", func(rel string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if isTransientUpperErr(walkErr) {
+					return nil
+				}
+				return walkErr
+			}
+			if rel == "." {
+				return nil
+			}
+			if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				if isTransientUpperErr(err) {
+					return nil
+				}
+				return err
+			}
+
+			isWh := isOverlayWhiteout(info)
+			if s.ovInspect != nil && s.ovInspect.isWhiteout != nil {
+				isWh = isWh || s.ovInspect.isWhiteout(rel, info)
+			}
+			if isWh {
+				whiteouts[rel] = struct{}{}
+				return nil
+			}
+
+			if info.IsDir() {
+				upperDirs[rel] = struct{}{}
+				isOpq := root.IsOpaqueDir(rel)
+				if s.ovInspect != nil && s.ovInspect.isOpaque != nil {
+					isOpq = isOpq || s.ovInspect.isOpaque(rel)
+				}
+				if isOpq {
+					opaqueDirs[rel] = struct{}{}
+				}
+				redir, hasRedir := root.OverlayRedirect(rel)
+				if !hasRedir && s.ovInspect != nil && s.ovInspect.redirectDir != nil {
+					redir, hasRedir = s.ovInspect.redirectDir(rel)
+				}
+				if hasRedir {
+					var resolved string
+					if strings.HasPrefix(redir, "/") {
+						resolved = strings.Trim(path.Clean(redir), "/")
+					} else {
+						parent := path.Dir(rel)
+						lowerParent := ""
+						if parent != "." && parent != "/" {
+							if lp, ok := dirLowerMap[parent]; ok {
+								lowerParent = lp
+							} else {
+								lowerParent = parent
+							}
+						}
+						resolved = strings.Trim(path.Clean(path.Join(lowerParent, redir)), "/")
+					}
+					if resolved != "" && resolved != "." && fs.ValidPath(resolved) {
+						dirLowerMap[rel] = resolved
+						redirectedDirs[rel] = resolved
+					}
+				} else if !isOpq {
+					parent := path.Dir(rel)
+					if lp, ok := dirLowerMap[parent]; ok {
+						dirLowerMap[rel] = path.Join(lp, path.Base(rel))
+					}
+				}
+				return nil
+			}
+
+			if info.Mode()&os.ModeSymlink != 0 || info.Mode().IsRegular() {
+				upperFiles[rel] = info
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Defense-in-depth for OverlayFS redirect_dir: if any upper directory carries a redirect xattr
+	// (e.g., on a kernel that ignored redirect_dir=off), project the redirected lower subtree under
+	// the renamed path so committed contents are preserved instead of deleted.
+	type redirectedFile struct {
+		lowerRel string
+		info     fs.FileInfo
+	}
+	redirectedFiles := make(map[string]redirectedFile)
+	var lowerRoot *safepath.Root
+	if len(redirectedDirs) > 0 {
+		if s.lowerDir == "" {
+			return nil, fmt.Errorf("overlay redirect_dir detected without lowerdir")
+		}
+		lowerRoot, err = safepath.OpenRoot(s.lowerDir)
+		if err != nil {
+			return nil, fmt.Errorf("open lowerdir for overlay redirect: %w", err)
+		}
+		defer lowerRoot.Close()
+
+		redirKeys := make([]string, 0, len(redirectedDirs))
+		for k := range redirectedDirs {
+			redirKeys = append(redirKeys, k)
+		}
+		sort.Strings(redirKeys)
+
+		for _, upperDirRel := range redirKeys {
+			lowerDirRel := redirectedDirs[upperDirRel]
+			err = fs.WalkDir(lowerRoot, lowerDirRel, func(lowerRel string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					if isTransientUpperErr(walkErr) {
+						return nil
+					}
+					return walkErr
+				}
+				if lowerRel == lowerDirRel {
+					return nil
+				}
+				suffix := strings.TrimPrefix(lowerRel, lowerDirRel+"/")
+				if suffix == lowerRel || suffix == "" {
+					return nil
+				}
+				projected := upperDirRel + "/" + suffix
+				if projected == ".git" || strings.HasPrefix(projected, ".git/") {
+					if d.IsDir() {
+						return fs.SkipDir
+					}
+					return nil
+				}
+				if d.IsDir() {
+					if _, isWh := whiteouts[projected]; isWh {
+						return fs.SkipDir
+					}
+					if _, isOpq := opaqueDirs[projected]; isOpq {
+						return fs.SkipDir
+					}
+					if _, isFile := upperFiles[projected]; isFile {
+						return fs.SkipDir
+					}
+					if _, hasOwnRedir := redirectedDirs[projected]; hasOwnRedir {
+						return fs.SkipDir
+					}
+					return nil
+				}
+				if _, existsUpper := upperFiles[projected]; existsUpper {
+					return nil
+				}
+				if _, isDir := upperDirs[projected]; isDir {
+					return nil
+				}
+				if _, isWh := whiteouts[projected]; isWh {
+					return nil
+				}
+				info, err := d.Info()
+				if err != nil {
+					if isTransientUpperErr(err) {
+						return nil
+					}
+					return err
+				}
+				if info.Mode()&os.ModeSymlink != 0 || info.Mode().IsRegular() {
+					redirectedFiles[projected] = redirectedFile{lowerRel: lowerRel, info: info}
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, fmt.Errorf("walk redirected lower %s -> %s: %w", upperDirRel, lowerDirRel, err)
+			}
+		}
+	}
+
+	// Determine all baseline paths that have been deleted via:
+	//  1. Direct or ancestor whiteout char(0,0) (e.g. `rm lowerfile` or `rm -rf lowerdir`),
+	//  2. Ancestor opaque directory (e.g. `rm -rf d && mkdir d`) when not recreated in upper or redirected,
+	//  3. File/dir type replacement (directory replacing baseline file, or file replacing dir),
+	//  4. Upper-only file deleted without a whiteout (created after mount, committed, then unlinked).
+	deletePaths := make(map[string]struct{})
+	for k := range s.ovBaseline {
+		_, existsInUpper := upperFiles[k]
+		_, existsInRedirect := redirectedFiles[k]
+		existsInMerged := existsInUpper || existsInRedirect
+		if _, isWh := whiteouts[k]; isWh {
+			deletePaths[k] = struct{}{}
+			continue
+		}
+		if _, isDir := upperDirs[k]; isDir {
+			deletePaths[k] = struct{}{}
+			continue
+		}
+		if !existsInMerged {
+			if _, inLower := s.ovLowerPaths[k]; !inLower {
+				deletePaths[k] = struct{}{}
+				continue
+			}
+		}
+		for anc := path.Dir(k); anc != "." && anc != "/"; anc = path.Dir(anc) {
+			if _, isWh := whiteouts[anc]; isWh {
+				deletePaths[k] = struct{}{}
+				break
+			}
+			if _, isOpq := opaqueDirs[anc]; isOpq && !existsInMerged {
+				deletePaths[k] = struct{}{}
+				break
+			}
+			if _, isFile := upperFiles[anc]; isFile {
+				deletePaths[k] = struct{}{}
+				break
+			}
+		}
+	}
+
+	type deltaItem struct {
+		rel        string
+		del        bool
+		info       fs.FileInfo
+		sourceRoot *safepath.Root
+		sourceRel  string
+	}
+	items := make([]deltaItem, 0, len(deletePaths)+len(upperFiles)+len(redirectedFiles))
+	for rel := range deletePaths {
+		items = append(items, deltaItem{rel: rel, del: true})
+	}
+	for rel, info := range upperFiles {
+		items = append(items, deltaItem{rel: rel, info: info, sourceRoot: root, sourceRel: rel})
+	}
+	for rel, rf := range redirectedFiles {
+		items = append(items, deltaItem{rel: rel, info: rf.info, sourceRoot: lowerRoot, sourceRel: rf.lowerRel})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
 
 	res := &CollectResult{Delta: &WorkspaceDelta{}, DeltaID: newDeltaID()}
 	pend := &pendingDelta{id: res.DeltaID}
 	budget := chunkBudget{opts: opts}
-	seenDel := make(map[string]struct{})
 
-	for _, c := range cands {
-		if budget.skip(c.rel) {
+	for _, it := range items {
+		if budget.skip(it.rel) {
 			continue
 		}
 		if budget.full() {
 			res.HasMore = true
 			break
 		}
-		rel := c.rel
+		rel := it.rel
 
-		// OverlayFS whiteout: character device with major=0, minor=0.
-		if c.mode&os.ModeCharDevice != 0 {
-			if st, ok := c.sys.(*syscall.Stat_t); ok && st.Rdev == 0 {
-				if _, existed := s.ovBaseline[rel]; existed {
-					if _, dup := seenDel[rel]; !dup {
-						seenDel[rel] = struct{}{}
-						res.Delta.Deletes = append(res.Delta.Deletes, rel)
-						pend.updates = append(pend.updates, baselineUpdate{path: rel, del: true, seq: s.ovSeq[rel]})
-						budget.add(0)
-						res.NextAfterPath = rel
-					}
-				}
-			}
+		if it.del {
+			res.Delta.Deletes = append(res.Delta.Deletes, rel)
+			pend.updates = append(pend.updates, baselineUpdate{path: rel, del: true, seq: s.ovSeq[rel]})
+			budget.add(0)
+			res.NextAfterPath = rel
 			continue
 		}
 
-		if c.mode&os.ModeSymlink != 0 {
-			target, err := os.Readlink(c.full)
+		mode := it.info.Mode()
+		if mode&os.ModeSymlink != 0 {
+			target, err := it.sourceRoot.Readlink(it.sourceRel)
 			if err != nil {
+				if isTransientUpperErr(err) {
+					continue
+				}
 				return nil, err
 			}
 			sig := commitSig{mode: S_IFLNK | 0o777, linkTarget: target, isSymlink: true}
@@ -244,12 +489,15 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			continue
 		}
 
-		if c.mode.IsRegular() {
-			data, _, err := safepath.ReadFile(s.UpperDir, c.rel)
+		if mode.IsRegular() {
+			data, _, err := it.sourceRoot.ReadFileLimit(it.sourceRel, MaxDeltaFileBytes)
 			if err != nil {
-				return nil, err
+				if isTransientUpperErr(err) {
+					continue
+				}
+				return nil, fmt.Errorf("read upper file %s: %w", rel, err)
 			}
-			perm := uint32(c.mode.Perm())
+			perm := uint32(mode.Perm())
 			if perm == 0 {
 				perm = 0o644
 			}

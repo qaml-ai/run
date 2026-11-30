@@ -64,7 +64,7 @@ test("scan admin MCP is disabled by default and requires its own bearer", async 
   assert.equal(calls.length, 0);
 });
 
-test("scan admin MCP and read-only operations MCP publish distinct tools", async () => {
+test("scan admin MCP keeps scan tools separate from general operations MCP", async () => {
   const { env, calls } = environment();
   const response = await rpc(env, "tools/list");
   assert.equal(response.status, 200);
@@ -77,8 +77,9 @@ test("scan admin MCP and read-only operations MCP publish distinct tools", async
   const report = await rpc(env, "tools/list", {}, { path: "/ops/mcp", headers: { "X-Admin-Key": opsKey } });
   assert.equal(report.status, 200);
   const reports = await report.json() as { result: { tools: Array<{ name: string; annotations: { readOnlyHint: boolean } }> } };
-  assert.ok(reports.result.tools.length > 0);
-  assert.ok(reports.result.tools.every(({ name, annotations }) => !name.startsWith("scan_") && annotations.readOnlyHint));
+  assert.ok(reports.result.tools.every(({ name }) => !name.startsWith("scan_")));
+  assert.equal(reports.result.tools.find(({ name }) => name === "revenue")?.annotations.readOnlyHint, true);
+  assert.equal(reports.result.tools.find(({ name }) => name === "mint_signup_invite")?.annotations.readOnlyHint, false);
   assert.equal(calls.length, 0);
 });
 

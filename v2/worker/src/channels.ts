@@ -10,6 +10,8 @@ import {
   randomId,
   sealSecret,
 } from "./crypto.ts";
+import { languageInput } from "./lib/language.ts";
+import { assertSafeWebhookUrl, isValidSlackResponseUrl } from "./lib/webhook-url.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type ChannelView } from "./tenant-do.ts";
 import {
   ApiError,
@@ -46,7 +48,20 @@ export async function createChannelRecord(
   if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
-  return getTenantStub(env, tenantId).createRoutedChannel(input);
+  if (input.outboundUrl !== undefined && input.outboundUrl !== "") {
+    assertSafeWebhookUrl(input.outboundUrl, env);
+  }
+  const normalizedInput =
+    input.agentConfig?.language !== undefined
+      ? {
+          ...input,
+          agentConfig: {
+            ...input.agentConfig,
+            language: languageInput(input.agentConfig.language),
+          },
+        }
+      : input;
+  return getTenantStub(env, tenantId).createRoutedChannel(normalizedInput);
 }
 
 export async function listChannelRecords(env: Env, tenantId: string): Promise<ChannelView[]> {
@@ -61,6 +76,8 @@ export async function deleteChannelRecord(
   return getTenantStub(env, tenantId).deleteRoutedChannel(channelId);
 }
 
+const SLACK_SIGNATURE_MAX_SKEW_SECONDS = 300;
+
 async function verifyChannelSignature(
   rawBody: string,
   headers: Headers,
@@ -68,17 +85,34 @@ async function verifyChannelSignature(
   settings?: ChannelWebhookSettings,
 ): Promise<void> {
   const customHeader = settings?.signatureHeader;
-  const signature = (customHeader
-    ? headers.get(customHeader)
-    : headers.get("x-camelrun-signature") ?? headers.get("x-slack-signature"))?.trim();
+  const camelRunSig = customHeader ? null : headers.get("x-camelrun-signature")?.trim();
+  const slackSig = customHeader ? null : headers.get("x-slack-signature")?.trim();
+  const signature = (customHeader ? headers.get(customHeader)?.trim() : camelRunSig || slackSig) ?? "";
   if (!signature) {
     throw new ApiError(401, "missing_signature", "Missing channel signature header");
   }
+
+  const isSlackSignature =
+    settings?.signatureType !== "token" &&
+    (customHeader?.toLowerCase() === "x-slack-signature" || (!customHeader && !camelRunSig && Boolean(slackSig)));
 
   let expected: string;
   if (settings?.signatureType === "token") {
     expected = secret;
   } else {
+    let signedPayload = rawBody;
+    if (isSlackSignature) {
+      const tsRaw = headers.get("x-slack-request-timestamp")?.trim();
+      if (!tsRaw || !/^\d+$/.test(tsRaw)) {
+        throw new ApiError(401, "invalid_signature", "Missing or invalid X-Slack-Request-Timestamp header");
+      }
+      const ts = Number(tsRaw);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isSafeInteger(ts) || Math.abs(nowSec - ts) > SLACK_SIGNATURE_MAX_SKEW_SECONDS) {
+        throw new ApiError(401, "invalid_signature", "Slack request timestamp outside allowed skew window");
+      }
+      signedPayload = `v0:${tsRaw}:${rawBody}`;
+    }
     const encoder = new TextEncoder();
     const keyBytes = secret.startsWith("whsec_")
       ? fromBase64Url(secret.slice("whsec_".length))
@@ -86,7 +120,7 @@ async function verifyChannelSignature(
     const key = await crypto.subtle.importKey(
       "raw", keyBytes as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
     );
-    const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(rawBody)));
+    const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(signedPayload)));
     expected = settings?.signatureEncoding === "base64"
       ? btoa(String.fromCharCode(...digest))
       : bytesToHex(digest);
@@ -96,6 +130,8 @@ async function verifyChannelSignature(
   let candidates: string[];
   if (prefix !== undefined) {
     candidates = signature.startsWith(prefix) ? [signature.slice(prefix.length)] : [];
+  } else if (isSlackSignature) {
+    candidates = signature.startsWith("v0=") ? [signature.slice("v0=".length)] : [];
   } else if (!customHeader && settings?.signatureType !== "token") {
     // Preserve the legacy raw digest, Slack v0=, and CamelRun v1= formats.
     candidates = signature.split(/[,\s]+/).map(value => value.replace(/^(?:sha256|v0|v1)=/, ""));
@@ -148,11 +184,14 @@ export async function handleChannelInbound(
     return { challenge: body.challenge };
   }
 
+  let signatureVerified = false;
   if (!authenticatedTenantId && row.sealedSecret) {
     await verifyChannelSignature(
       rawBody, headers, await openSecret(row.sealedSecret, env.VAULT_SECRET), webhookSettings,
     );
+    signatureVerified = true;
   }
+  const allowBodyReplyUrl = Boolean(row.sealedSecret && signatureVerified);
 
   let threadId = "default";
   let promptText = "";
@@ -164,8 +203,8 @@ export async function handleChannelInbound(
       : body) as Record<string, unknown>;
     threadId = String(ev.thread_ts ?? ev.ts ?? body.threadId ?? "default");
     promptText = String(ev.text ?? body.text ?? body.prompt ?? "");
-    if (typeof body.response_url === "string") {
-      dynamicReplyUrl = body.response_url;
+    if (allowBodyReplyUrl && isValidSlackResponseUrl(body.response_url)) {
+      dynamicReplyUrl = body.response_url.trim();
     }
   } else if (row.kind === "email") {
     threadId = String(body.inReplyTo ?? body.threadId ?? body.messageId ?? body.from ?? "default");
@@ -181,8 +220,8 @@ export async function handleChannelInbound(
         : "";
       promptText = `${prefix}Untrusted webhook payload (JSON):\n\`\`\`json\n${rawBody.slice(0, 64_000)}\n\`\`\``;
     }
-    if (typeof body.replyUrl === "string") {
-      dynamicReplyUrl = body.replyUrl;
+    if (allowBodyReplyUrl && typeof body.replyUrl === "string" && body.replyUrl.trim()) {
+      dynamicReplyUrl = assertSafeWebhookUrl(body.replyUrl, env).toString();
     }
   }
 
@@ -252,6 +291,7 @@ export async function handleChannelInbound(
       thinkingLevel: config.thinkingLevel ?? null,
       keyScope: config.keyScope ?? null,
       instructions: mergedInstructions,
+      language: config.language !== undefined ? languageInput(config.language) : null,
       definition: row.definition,
       tools: config.tools ?? [],
       mcpServers: config.mcpServers ?? [],
@@ -279,8 +319,8 @@ export async function handleChannelInbound(
       wait: options?.wait ?? true,
     });
 
-    if (dynamicReplyUrl && runRecord.text) {
-      const queueMsg: QueueMessagePayload = {
+    if (dynamicReplyUrl) {
+      const replyBase: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText"> = {
         kind: "channel_reply",
         tenantId: row.tenantId,
         channelId: row.id,
@@ -290,11 +330,20 @@ export async function handleChannelInbound(
         threadId,
         agentId,
         runId: runRecord.id,
-        replyText: runRecord.text,
       };
-      // The run already ran and was billed: the reply goes on the agent's durable outbox, which
-      // retries delivery, rather than a Queue send whose failure dropped it silently.
-      await agentStub.enqueueOutboundDelivery(queueMsg);
+      if (runRecord.text) {
+        // The run already ran and was billed: the reply goes on the agent's durable outbox, which
+        // retries delivery, rather than a Queue send whose failure dropped it silently.
+        await agentStub.enqueueOutboundDelivery({ ...replyBase, replyText: runRecord.text });
+      } else if (
+        runRecord.status === "queued" ||
+        runRecord.status === "running" ||
+        runRecord.status === "input_required"
+      ) {
+        // Async delivery (`wait: false`, e.g. legacy `/channels/webhook/:id`): persist the reply
+        // destination durably in AgentDO so run settlement enqueues delivery once completed.
+        await agentStub.registerChannelReplyOnRunComplete(runRecord.id, replyBase);
+      }
     }
 
     return {

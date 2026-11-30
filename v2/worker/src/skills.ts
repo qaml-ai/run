@@ -1,4 +1,5 @@
 import { sha256Hex } from "./crypto.ts";
+import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export const SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9/_-]{0,127}$/;
@@ -974,9 +975,11 @@ function parseSkillRecordJson(raw: string): SkillRecord | null {
  */
 export class R2SkillStore {
   private readonly bucket: R2Bucket | undefined;
+  private readonly meterEnv: Pick<Env, "TENANT_DO"> | undefined;
 
-  constructor(bucket?: R2Bucket) {
+  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     this.bucket = bucket;
+    this.meterEnv = meterEnv;
   }
 
   private memoryMap(tenantId: string): Map<string, SkillRecord> {
@@ -1015,7 +1018,8 @@ export class R2SkillStore {
       return toSkillSummary(record);
     }
 
-    await this.bucket.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
+    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
+    await writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
       httpMetadata: { contentType: "application/json; charset=utf-8" },
       customMetadata: buildSkillCustomMetadata(record),
     });
@@ -1102,7 +1106,8 @@ export class R2SkillStore {
     if (!existing) {
       return { deleted: false };
     }
-    await this.bucket.delete(key);
+    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
+    await writer.delete(key);
     return { deleted: true };
   }
 
@@ -1135,6 +1140,8 @@ export class R2SkillStore {
   }
 }
 
-export function getSkillStore(env: Pick<Env, "MEDIA_BUCKET">): R2SkillStore {
-  return new R2SkillStore(env.MEDIA_BUCKET);
+export function getSkillStore(env: Pick<Env, "MEDIA_BUCKET"> & Partial<Pick<Env, "TENANT_DO">>): R2SkillStore {
+  // Production callers pass the Worker environment. Minimal read-only and unit
+  // harnesses may supply only a bucket.
+  return new R2SkillStore(env.MEDIA_BUCKET, env.TENANT_DO ? { TENANT_DO: env.TENANT_DO } : undefined);
 }

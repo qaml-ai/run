@@ -23,7 +23,7 @@ func TestEveryDaemonEndpointRequiresAuthentication(t *testing.T) {
 		"GET /healthz", "GET /probe", "POST /mount", "POST /exec",
 		"POST /collect_delta", "POST /ack_delta", "POST /apply_ops",
 		"POST /read_file", "POST /list_files", "POST /grep_files",
-		"GET /stats", "POST /unmount", "GET /unknown",
+		"GET /stats", "POST /unmount", "POST /pause", "POST /resume", "GET /unknown",
 	} {
 		method, path, _ := strings.Cut(endpoint, " ")
 		for _, presented := range []string{"", "wrong-control-secret", token[:len(token)-1] + "x"} {
@@ -100,17 +100,24 @@ func TestTenantCannotReadDaemonProcess(t *testing.T) {
 			}
 		}
 		assertTrustedHelperPrivileges()
-		// Test the daemon's actual PID and PID 1. Opening mem must fail; merely
-		// reading offset zero is insufficient because it returns EIO even to root.
+		// Always test the hardened daemon. A root daemon also protects PID 1 in
+		// production's dedicated namespace. A nonroot local host can have an
+		// unrelated, same-UID init process that this daemon does not harden.
+		protectedPIDs := strconv.Itoa(os.Getpid())
+		if os.Geteuid() == 0 {
+			protectedPIDs += " 1"
+		}
+		// Opening mem must fail; merely reading offset zero is insufficient
+		// because it returns EIO even to root.
 		probe := fmt.Sprintf(`
 set -eu
 test "$(id -u)" != 0 || { echo "tenant is root" >&2; exit 30; }
-for p in %d 1; do
+for p in %s; do
   if (exec 3< /proc/$p/environ) 2>/dev/null; then echo "process $p environ is readable" >&2; exit 31; fi
   if (exec 3< /proc/$p/mem) 2>/dev/null; then echo "process $p memory is readable" >&2; exit 32; fi
 done
 awk '/^CapEff:/ { if ($2 != "0000000000000000") { print "tenant retains effective capabilities"; exit 33 } } /^NoNewPrivs:/ { seen=1; if ($2 != "1") { print "no_new_privs is unset"; exit 34 } } END { if (!seen) { print "no_new_privs status is missing"; exit 35 } }' /proc/self/status
-`, os.Getpid())
+`, protectedPIDs)
 		root, err := os.MkdirTemp("", "camelfs-shell-isolation-")
 		if err != nil {
 			t.Fatal(err)
@@ -145,7 +152,7 @@ printf 'protected\n' > "$HOME/startup-nnp"
 			t.Fatal(err)
 		}
 		shell := newPersistentShell(mountDir, map[string]string{"BASH_ENV": startup})
-		defer func() { shell.mu.Lock(); defer shell.mu.Unlock(); shell.killLocked() }()
+		defer shell.Close()
 		res, err := shell.Exec(context.Background(), "(\n"+probe+"\n)\n", "", nil, 5)
 		if err != nil || res.ExitCode != 0 {
 			t.Fatalf("real persistent shell isolation probe failed: %v (%+v)", err, res)

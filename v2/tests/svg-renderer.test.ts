@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { detectExtraScripts, normalizeMissingGlyphs, splitFontRuns } from "../svg-renderer/fonts/coverage.ts";
+import { analyzeParagraphBidi, detectExtraScripts, normalizeMissingGlyphs, splitFontRuns, splitFontRunsSlice } from "../svg-renderer/fonts/coverage.ts";
 import { prepareSvg } from "../svg-renderer/source.ts";
 import { splitBreakOpportunities } from "../svg-renderer/textbox.ts";
 
@@ -150,6 +150,13 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.deepEqual(splitFontRuns("مرحبا، 🔥 أهلا"), ["أهلا", " ", "🔥", " ", "،", "مرحبا"]);
   assert.deepEqual(splitFontRuns("نعم، ★ لا"), ["لا", " ★ ", "،", "نعم"]);
   assert.deepEqual(splitFontRuns("محمد، علي"), ["محمد، علي"]);
+
+  // UAX #9 L1 + §5.2: trailing BN (e.g. ZWNJ) and retained X9 formatting controls (e.g. PDF) do not interrupt
+  // resetting preceding trailing spaces to the paragraph level when wrapping before a following RTL word.
+  const zwnjWrapCtx = analyzeParagraphBidi("X א  \u200c ב");
+  assert.deepEqual(splitFontRunsSlice(zwnjWrapCtx, 0, zwnjWrapCtx.chars.length - 1), ["X ", "א", "  \u200c "]);
+  const x9WrapCtx = analyzeParagraphBidi("X \u202bא  \u202c ב");
+  assert.deepEqual(splitFontRunsSlice(x9WrapCtx, 0, x9WrapCtx.chars.length - 1), ["X ", "\u202b", "א", "  \u202c "]);
 
   // Emoji chunk isolation: spaces, digits 0-9, #, and * stay in the base font (never 1.27em NotoEmoji);
   // keycap sequences have U+20E3 stripped by normalizeMissingGlyphs before splitFontRuns runs.
@@ -310,6 +317,35 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   const wacLine1 = wacSpans.filter(s => s.y === wacSpans[0]!.y && s.text.trim().length > 0);
   assert.deepEqual(wacLine1.map(s => s.text), ["،", "مرحبا"]);
   assert.ok(wacLine1[0]!.x < wacLine1[1]!.x, `Arabic comma must sit at the visual left end of wrapped RTL line 1: ${JSON.stringify(wacLine1)}`);
+
+  // Multi-paragraph RTL/LTR cache keys must not collide when an LTR line's text matches an RTL slice coordinate.
+  const cacheCollision = prepareSvg(
+    '<svg width="400" height="120"><textbox x="10" y="10" width="300" height="100" font-size="20">א.ב\n0:0:3</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const ccSpans = [...cacheCollision.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const ccYs = [...new Set(ccSpans.map(s => s.y))];
+  assert.equal(ccYs.length, 2, `expected 2 lines for "א.ב\\n0:0:3", got ${JSON.stringify(ccSpans)}`);
+  assert.deepEqual(ccSpans.filter(s => s.y === ccYs[0]).map(s => s.text), ["ב", ".", "א"]);
+  assert.deepEqual(ccSpans.filter(s => s.y === ccYs[1]).map(s => s.text), ["0:0:3"]);
+
+  // Wrapping "X א  \u200c ב" right before `ב` resets trailing spaces + ZWNJ cleanly to level 0 after `א`
+  // instead of shifting the trailing spaces between `X` and `א`.
+  const zwnjWrapped = prepareSvg(
+    '<svg width="200" height="140"><textbox x="10" y="10" width="76" height="120" font-size="20" min-font-size="20">X א  \u200c ב</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const zwSpans = [...zwnjWrapped.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const zwYs = [...new Set(zwSpans.map(s => s.y))];
+  assert.equal(zwYs.length, 2, `expected 2 lines when wrapping before ב, got ${JSON.stringify(zwSpans)}`);
+  const zwLine1 = zwSpans.filter(s => s.y === zwYs[0]);
+  assert.deepEqual(zwLine1.map(s => s.text), ["X ", "א", "  \u200c "]);
+  assert.ok(zwLine1[0]!.x < zwLine1[1]!.x && zwLine1[1]!.x < zwLine1[2]!.x, `trailing spaces must stay after א: ${JSON.stringify(zwLine1)}`);
+  assert.deepEqual(zwSpans.filter(s => s.y === zwYs[1]).map(s => s.text), ["ב"]);
 
   // letter-spacing preserves one gap between adjacent chunks (for both px and em) without adding trailing overhang.
   const lsPx = prepareSvg(
