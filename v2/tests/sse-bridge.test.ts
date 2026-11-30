@@ -247,3 +247,58 @@ test("bridgeEvents preserves buffered duringReplay events with seq <= head when 
     { seq: 6, type: "run_completed" },
   ]);
 });
+
+test("bridgeEvents drains buffered duringReplay events across interior replay gaps without dropping or duplicating", async () => {
+  const socket = new FakeSocket();
+  const stub = {
+    async fetch() {
+      return { ok: true, status: 101, webSocket: socket } as unknown as Response;
+    },
+    async getRun() {
+      return { id: "run_1", status: "running" };
+    },
+    async getState() {
+      return { activeRunId: "run_1" };
+    },
+    async getEvents(opts?: { after?: number | "latest"; runId?: string | null }) {
+      if (opts?.after === "latest") {
+        // Live socket delivers events 2..11 while replay is running; AgentDO retains 1,2 and 8,9,10 (evicting 3..7).
+        queueMicrotask(() => {
+          socket.emitEvent(makeEvent(2, "text_delta")); // duplicate of replay seq 2
+          socket.emitEvent(makeEvent(3, "text_delta")); // interior gap -> must emit before seq 8!
+          socket.emitEvent(makeEvent(4, "text_delta")); // interior gap -> must emit before seq 8!
+          socket.emitEvent(makeEvent(5, "text_delta")); // interior gap -> must emit before seq 8!
+          socket.emitEvent(makeEvent(8, "text_delta")); // duplicate of replay seq 8
+          socket.emitEvent(makeEvent(9, "text_delta")); // duplicate of replay seq 9
+          socket.emitEvent(makeEvent(10, "text_delta")); // duplicate of replay seq 10
+          socket.emitEvent(makeEvent(11, "run_completed")); // live tail after head
+        });
+        return { events: [], nextAfter: 10 };
+      }
+      if (opts?.after === 0) {
+        // Interior gap: events 3..7 were evicted while 8..10 <= head remain in replay.
+        return {
+          events: [makeEvent(1), makeEvent(2), makeEvent(8), makeEvent(9), makeEvent(10)],
+          nextAfter: 10,
+        };
+      }
+      return { events: [], nextAfter: Number(opts?.after ?? 0) };
+    },
+  } as unknown as RpcStub<AgentDO>;
+
+  const controller = new AbortController();
+  const res = await bridgeEvents(stub, { after: 0, runId: "run_1", follow: true }, controller.signal);
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.deepEqual(parseSseIds(body), [
+    { seq: 1, type: "text_delta" },
+    { seq: 2, type: "text_delta" },
+    { seq: 3, type: "text_delta" },
+    { seq: 4, type: "text_delta" },
+    { seq: 5, type: "text_delta" },
+    { seq: 8, type: "text_delta" },
+    { seq: 9, type: "text_delta" },
+    { seq: 10, type: "text_delta" },
+    { seq: 11, type: "run_completed" },
+  ]);
+});

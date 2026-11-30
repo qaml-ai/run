@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -494,10 +493,6 @@ func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, e
 			data, _, err := it.sourceRoot.ReadFileLimit(it.sourceRel, MaxDeltaFileBytes)
 			if err != nil {
 				if isTransientUpperErr(err) {
-					continue
-				}
-				if errors.Is(err, safepath.ErrFileTooLarge) {
-					log.Printf("overlay collect: skipping oversized file %s (> %d bytes)", rel, MaxDeltaFileBytes)
 					continue
 				}
 				return nil, fmt.Errorf("read upper file %s: %w", rel, err)

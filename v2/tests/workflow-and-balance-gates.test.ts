@@ -12,7 +12,19 @@ const ADMIN_KEY = "fixture-wf-balance-admin";
 
 test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /compact credit gates", { timeout: 90_000 }, async (t) => {
   let upstreamLlmCalls = 0;
+  let byokOpenAiCalls = 0;
+  let allowAzureSuccess = false;
   let customWebhookCalls = 0;
+
+  const responsesSse = (text: string) =>
+    [
+      `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } })}\n\n`,
+      `event: response.content_part.added\ndata: ${JSON.stringify({ type: "response.content_part.added", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: text })}\n\n`,
+      `event: response.output_text.done\ndata: ${JSON.stringify({ type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text })}\n\n`,
+      `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] } })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { id: "resp_1", status: "completed", usage: { input_tokens: 1000, output_tokens: 500, total_tokens: 1500, input_tokens_details: { cached_tokens: 0 } } } })}\n\n`,
+    ].join("");
 
   const upstream = createServer(async (req, res) => {
     for await (const _chunk of req) { /* drain */ }
@@ -25,8 +37,34 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     }
     if (path === "/openai/v1/responses") {
       upstreamLlmCalls++;
+      if (allowAzureSuccess) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(responsesSse("# Consolidated Memory\n- Learned durable lesson."));
+        return;
+      }
       res.writeHead(500, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "should_not_reach_llm_when_balance_exhausted" }));
+      return;
+    }
+    if (path.startsWith("/byok-openai/")) {
+      byokOpenAiCalls++;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(responsesSse("BYOK OpenAI summary"));
+      return;
+    }
+    if (path === "/camelfs/v1/lineages") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ lineage: "lin_dream_test", defaultRef: "refs/heads/main", commit: "c0", tree: "t0" }));
+      return;
+    }
+    if (path === "/camelfs/v1/lineages/lin_dream_test/read") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "not_found", message: "MEMORY.md not found" } }));
+      return;
+    }
+    if (path === "/camelfs/v1/lineages/lin_dream_test/write") {
+      res.writeHead(409, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "cas_conflict", message: "Simulated write failure" } }));
       return;
     }
     res.writeHead(404);
@@ -49,6 +87,8 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       DEFAULT_MODEL: "azure/gpt-6.2-sol",
       AZURE_OPENAI_SOL_ENDPOINT: mockUrl,
       AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
+      CAMELFS_URL: `${mockUrl}/camelfs`,
+      CAMELFS_DEV_TOKEN: "fixture-camelfs-dev-token",
     },
     durable_objects: {
       bindings: [
@@ -320,5 +360,183 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       body: JSON.stringify({}),
     });
     assert.equal(mockCompactRes.status, 200, await mockCompactRes.clone().text());
+
+    // 6. R4 Finding 2: Switching an existing Azure agent to OpenAI BYOK and calling /compact at $0 balance
+    // MUST sync conv's model to OpenAI BYOK (calling BYOK OpenAI, NEVER stale platform Azure!)
+    const putByok = await worker.fetch(`${origin}/v2/providers/openai`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${brokeOwner.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        apiKey: "sk-byok-test-key",
+        baseUrl: `${mockUrl}/byok-openai/v1`,
+      }),
+    });
+    assert.equal(putByok.status, 200, await putByok.clone().text());
+
+    // Re-seed broke-llm-agent (whose conv was initialized on azure/gpt-6.2-sol) with multiple turns,
+    // then upsert to openai/gpt-5.4 WITHOUT running a turn
+    const s3 = await rawFixture(`agent/${brokeAgent.id}/seed-message`, { text: "Pre-switch Azure message one ".repeat(40) });
+    assert.equal(s3.status, 204);
+    const s4 = await rawFixture(`agent/${brokeAgent.id}/seed-message`, { text: "Pre-switch Azure message two ".repeat(40) });
+    assert.equal(s4.status, 204);
+    await brokeCamel.agents.upsert("broke-llm-agent", {
+      model: "openai/gpt-5.4",
+      builtins: [],
+    });
+
+    const azureCallsBeforeSwitch = upstreamLlmCalls;
+    const byokCallsBeforeSwitch = byokOpenAiCalls;
+    const switchedCompactRes = await worker.fetch(`${origin}/v2/agents/broke-llm-agent/compact`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${brokeOwner.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(switchedCompactRes.status, 200, await switchedCompactRes.clone().text());
+    const switchedJson = (await switchedCompactRes.json()) as { summary: string };
+    assert.equal(upstreamLlmCalls, azureCallsBeforeSwitch, "/compact must not call stale platform Azure after upsert to OpenAI BYOK");
+    assert.ok(byokOpenAiCalls > byokCallsBeforeSwitch, `/compact must execute against synced OpenAI BYOK model (got ${JSON.stringify(switchedJson)})`);
+  });
+
+  await t.test("consolidateDream records LLM charge before cfs.write so write conflicts do not drop billing", async () => {
+    const dreamAgent = await fundedCamel.agents.upsert("dream-bill-first", {
+      model: "azure/gpt-6.2-sol",
+      builtins: [],
+    });
+    const seed = await rawFixture(`agent/${dreamAgent.id}/seed-message`, { text: "Important architectural insight." });
+    assert.equal(seed.status, 204);
+
+    allowAzureSuccess = true;
+    try {
+      const dreamRes = await worker.fetch(`${origin}/v2/agents/dream-bill-first/dream`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${fundedOwner.apiKey}` },
+      });
+      // cfs.write returns 409 cas_conflict, so /dream fails
+      assert.ok(dreamRes.status >= 400, `expected /dream to fail on cfs.write conflict, got ${dreamRes.status}`);
+    } finally {
+      allowAzureSuccess = false;
+    }
+
+    // Even though cfs.write failed, the LLM charge MUST already be settled in the tenant ledger
+    const ledgerRes = await rawFixture(`tenant/${fundedOwner.tenantId}/ledger`);
+    const ledger = (await ledgerRes.json()) as Array<{ refId: string; amountUsd: number; kind: string }>;
+    const dreamEntry = ledger.find((r) => r.refId.startsWith(`dream:${dreamAgent.id}:drm_`));
+    assert.ok(dreamEntry, `expected dream charge in ledger after cfs.write failure: ${JSON.stringify(ledger)}`);
+    assert.ok(dreamEntry.amountUsd < 0, `expected negative usage charge, got ${dreamEntry.amountUsd}`);
+  });
+
+  await t.test("API key scopes, anti-privilege-escalation token minting, and agent-token keyScope/media isolation", async () => {
+    const agent = await fundedCamel.agents.upsert("scope-target", {
+      model: "mock/default",
+      builtins: [],
+    });
+
+    // 1. Mint a read-only API key (`agent:read`)
+    const mintRoRes = await worker.fetch(`${origin}/v2/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${fundedOwner.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "ro-key", scopes: ["agent:read"] }),
+    });
+    assert.equal(mintRoRes.status, 201);
+    const roKey = (await mintRoRes.json()) as { id: string; token: string; scopes: string[] };
+    assert.deepEqual(roKey.scopes, ["agent:read"]);
+
+    // Read-only key CAN read agents
+    assert.equal(
+      (await worker.fetch(`${origin}/v2/agents`, { headers: { Authorization: `Bearer ${roKey.token}` } })).status,
+      200,
+    );
+    assert.equal(
+      (await worker.fetch(`${origin}/v2/agents/scope-target`, { headers: { Authorization: `Bearer ${roKey.token}` } })).status,
+      200,
+    );
+
+    // Read-only key CANNOT mint tokens, list/delete tokens, mutate agents/runs, touch billing, or change providers
+    for (const [method, path, body] of [
+      ["POST", "/v2/tokens", JSON.stringify({ name: "esc", scopes: ["*"] })],
+      ["POST", "/v2/tokens", JSON.stringify({ name: "esc2", scopes: ["agent:read"] })],
+      ["GET", "/v2/tokens", undefined],
+      ["DELETE", `/v2/tokens/${roKey.id}`, undefined],
+      ["POST", "/v2/billing/checkout", JSON.stringify({ amountUsd: 10 })],
+      ["GET", "/v2/billing", undefined],
+      ["PUT", "/v2/providers/openai", JSON.stringify({ apiKey: "sk-x" })],
+      ["PUT", "/v2/agents/scope-target", JSON.stringify({ model: "mock/default" })],
+      ["POST", "/v2/agents/scope-target/runs", JSON.stringify({ prompt: "hi" })],
+      ["DELETE", "/v2/agents/scope-target", undefined],
+    ] as const) {
+      const res = await worker.fetch(`${origin}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${roKey.token}`,
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(body ? { body } : {}),
+      });
+      assert.equal(res.status, 403, `agent:read key must be forbidden on ${method} ${path}`);
+    }
+
+    // 2. Mint a scoped token-minter (`["tokens:write", "agent:read"]`): can mint subset, CANNOT escalate
+    const mintSubRes = await worker.fetch(`${origin}/v2/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${fundedOwner.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "sub-minter", scopes: ["tokens:write", "agent:read"] }),
+    });
+    assert.equal(mintSubRes.status, 201);
+    const subMinter = (await mintSubRes.json()) as { token: string };
+
+    // Minting a held subset (`["agent:read"]`) succeeds
+    const subOk = await worker.fetch(`${origin}/v2/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${subMinter.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "child-ro", scopes: ["agent:read"] }),
+    });
+    assert.equal(subOk.status, 201);
+
+    // Attempting to mint wildcard (`["*"]`), unheld scope (`["agent:run"]`), or broader wildcard (`["agent:*"]`) -> 403!
+    for (const badScopes of [["*"], ["agent:run"], ["agent:*"], ["billing:write"], undefined]) {
+      const escRes = await worker.fetch(`${origin}/v2/tokens`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${subMinter.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "escalated", ...(badScopes !== undefined ? { scopes: badScopes } : {}) }),
+      });
+      assert.equal(escRes.status, 403, `scoped minter must not mint scopes=${JSON.stringify(badScopes)}`);
+    }
+
+    // 3. Gemini #1: Agent token MUST NOT override `keyScope` on POST /v2/agents/:idOrKey/runs
+    const agentKeyScopeRes = await worker.fetch(`${origin}/v2/agents/${agent.id}/runs`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${agent.agentToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ prompt: "hello", keyScope: "other-org" }),
+    });
+    assert.equal(agentKeyScopeRes.status, 403, "agent token must not override keyScope");
+
+    // 4. Gemini #2: Agent token MUST NOT read private tenant media/images without a signed URL
+    for (const mediaPath of ["/v2/media/img_fake123", "/v2/images/img_fake123"]) {
+      const mediaRes = await worker.fetch(`${origin}${mediaPath}`, {
+        headers: { Authorization: `Bearer ${agent.agentToken}` },
+      });
+      assert.equal(mediaRes.status, 403, `agent token must be forbidden on ${mediaPath}`);
+    }
   });
 });

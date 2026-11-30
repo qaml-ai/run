@@ -813,4 +813,208 @@ describe("G1: same-isolate per-agent MCP elicitation trustedResponder enforcemen
     assert.match(sseText, /approved and done/);
     assert.deepEqual(respondCalls, [{ inputId: pendingInput.id, trustedResponder: true }]);
   });
+
+  it("allows a verified tenant reply to settle a signed elicitation when the initiating MCP stream used an agent token", async () => {
+    const tenantId = "tnt_elicit_r4";
+    const agentId = "agt_elicit_r4";
+    const tenantKey = await mintTenantApiKey(tenantId);
+    const agentTok = await mintAgentToken(tenantId, agentId);
+
+    const pendingInput: PendingInputView = {
+      id: "inp_signed_r4",
+      kind: "question",
+      status: "pending",
+      prompt: {
+        question: "Approve signed action",
+        elicitation: {
+          mode: "form",
+          message: "Enter confirmation code",
+          requestedSchema: {
+            type: "object",
+            properties: { code: { type: "string" } },
+            required: ["code"],
+          },
+        },
+      },
+      createdAt: Date.now(),
+    };
+
+    const respondCalls: Array<{ inputId: string; trustedResponder: boolean }> = [];
+    let resolvedRun = false;
+
+    const currentRun = (): RunRecord =>
+      resolvedRun
+        ? ({
+            id: "run_elicit_r4",
+            agentId,
+            status: "completed",
+            prompt: "start",
+            text: "tenant reply accepted",
+            createdAt: Date.now(),
+          } as RunRecord)
+        : ({
+            id: "run_elicit_r4",
+            agentId,
+            status: "input_required",
+            prompt: "start",
+            inputs: [pendingInput],
+            createdAt: Date.now(),
+          } as RunRecord);
+
+    const tenantStub = {
+      async authorizeAndPrepareRun(params: { credKind: string; tokenHash: string }) {
+        if (params.credKind === "tenant" && params.tokenHash === tenantKey.keyHash) {
+          return { tenantId, agentId, agentKey: "elicit-r4", balanceUsd: 10 };
+        }
+        if (params.credKind === "agent" && params.tokenHash === agentTok.tokenHash) {
+          return { tenantId, agentId, agentKey: "elicit-r4", balanceUsd: 10 };
+        }
+        throw new Error("unauthorized");
+      },
+      async resolveAgent() {
+        return { id: agentId, key: "elicit-r4" };
+      },
+      async prepareRunExecution() {
+        return { tenantId, agentId, balanceUsd: 10 };
+      },
+    };
+
+    const agentStub = {
+      async fetch() {
+        return new Response("no ws", { status: 400 });
+      },
+      async startRun() {
+        return currentRun();
+      },
+      async getRun() {
+        return currentRun();
+      },
+      async getRunsWithPendingInputs() {
+        return resolvedRun ? [] : [currentRun()];
+      },
+      async respondToInput(inputId: string, _body: unknown, trustedResponder: boolean) {
+        respondCalls.push({ inputId, trustedResponder });
+        if (!trustedResponder) {
+          throw new Error("untrusted responder must never resolve signed input");
+        }
+        resolvedRun = true;
+        return currentRun();
+      },
+    };
+
+    const env = {
+      VAULT_SECRET,
+      TENANT_DO: mockDoNamespace(new Map([[tenantId, tenantStub]])),
+      AGENT_DO: mockDoNamespace(new Map([[agentId, agentStub]])),
+    } as unknown as Env;
+    const ctx = { waitUntil: () => {} };
+
+    // 1. Initialize & open converse SSE stream using an AGENT token (untrusted initiating stream)
+    const initRes = await servePerAgentMcp(
+      new Request(`https://run.camelai.com/v2/agents/${agentId}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentTok.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: { elicitation: { form: {} } },
+            clientInfo: { name: "AgentStream", version: "1.0.0" },
+          },
+        }),
+      }),
+      env,
+      ctx,
+      agentId,
+    );
+    assert.equal(initRes.status, 200);
+    const sessionId = initRes.headers.get("mcp-session-id") ?? "";
+
+    const converseRes = await servePerAgentMcp(
+      new Request(`https://run.camelai.com/v2/agents/${agentId}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentTok.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Session-Id": sessionId,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "message", arguments: { text: "start" } },
+        }),
+      }),
+      env,
+      ctx,
+      agentId,
+    );
+    assert.equal(converseRes.status, 200);
+    const reader = converseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseText = "";
+    while (!sseText.includes(`"id":"input:${pendingInput.id}"`)) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false, "SSE stream ended before elicitation/create");
+      sseText += decoder.decode(value, { stream: true });
+    }
+
+    // 2. Agent-token reply is still rejected with 403
+    const forgedReply = await servePerAgentMcp(
+      new Request(`https://run.camelai.com/v2/agents/${agentId}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentTok.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: `input:${pendingInput.id}`,
+          result: { action: "accept", content: { code: "forged" } },
+        }),
+      }),
+      env,
+      ctx,
+      agentId,
+    );
+    assert.equal(forgedReply.status, 403);
+    assert.equal(respondCalls.length, 0);
+
+    // 3. Trusted tenant reply succeeds with 202 and settles with trustedResponder=true
+    const tenantReply = await servePerAgentMcp(
+      new Request(`https://run.camelai.com/v2/agents/${agentId}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tenantKey.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: `input:${pendingInput.id}`,
+          result: { action: "accept", content: { code: "approved" } },
+        }),
+      }),
+      env,
+      ctx,
+      agentId,
+    );
+    assert.equal(tenantReply.status, 202);
+
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) sseText += decoder.decode(value, { stream: true });
+      if (done) break;
+    }
+    assert.match(sseText, /tenant reply accepted/);
+    assert.deepEqual(respondCalls, [{ inputId: pendingInput.id, trustedResponder: true }]);
+  });
 });

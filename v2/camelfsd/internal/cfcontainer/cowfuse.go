@@ -820,10 +820,6 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				if errors.Is(err, safepath.ErrFileTooLarge) {
-					log.Printf("cowfuse collect: skipping oversized file %s (> %d bytes)", p, MaxDeltaFileBytes)
-					continue
-				}
 				return nil, fmt.Errorf("read dirty upper file %s: %w", p, err)
 			}
 		}

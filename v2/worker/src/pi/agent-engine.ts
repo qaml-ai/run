@@ -1402,6 +1402,19 @@ export class PiAgentEngine {
     return computeAgentChangeFingerprint(change);
   }
 
+  private async syncConversationConfig(
+    conv: NonNullable<Awaited<ReturnType<PiAgentEngine["getRootConversation"]>>>,
+    cfg: AgentConfig,
+    maxTurns?: number,
+  ): Promise<void> {
+    const nextChange = this.buildAgentChange(cfg, maxTurns);
+    const nextFp = this.agentChangeFingerprint(nextChange);
+    if (nextFp !== this.lastAppliedAgentConfigFp) {
+      await conv.configure(nextChange, BG);
+      this.lastAppliedAgentConfigFp = nextFp;
+    }
+  }
+
   private async handleBillingUsage(ev: BillingUsageEvent): Promise<void> {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) {
@@ -2530,12 +2543,7 @@ export class PiAgentEngine {
 
       const conv = await this.getRootConversation();
       if (conv) {
-        const nextChange = this.buildAgentChange(cfg, maxSteps);
-        const nextFp = this.agentChangeFingerprint(nextChange);
-        if (nextFp !== this.lastAppliedAgentConfigFp) {
-          await conv.configure(nextChange, BG);
-          this.lastAppliedAgentConfigFp = nextFp;
-        }
+        await this.syncConversationConfig(conv, cfg, maxSteps);
       }
 
       const runRow = this.host.ctx.storage.sql
@@ -3034,11 +3042,7 @@ export class PiAgentEngine {
     const conv = await this.getRootConversation();
     if (!conv) return false;
 
-    const nextChange = this.buildAgentChange(cfg);
-    if (!this.lastAppliedAgentConfigFp) {
-      await conv.configure(nextChange, BG);
-      this.lastAppliedAgentConfigFp = this.agentChangeFingerprint(nextChange);
-    }
+    await this.syncConversationConfig(conv, cfg);
 
     const view = await conv.context(BG);
     const start = view.head === undefined ? 0 : 1;
@@ -3198,6 +3202,7 @@ export class PiAgentEngine {
       return { summary: "", upToSeq: 0, compactedCount: 0 };
     }
 
+    await this.syncConversationConfig(conv, cfg);
     await this.assertPlatformLlmCredits(cfg);
 
     // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
@@ -3863,15 +3868,6 @@ export class PiAgentEngine {
     });
 
     const finalDoc = completion.text.trim() || "# Consolidated Agent Memory\n";
-    const writeOut = await cfs.write(lineage, {
-      ref: branch,
-      holder: cfg.id,
-      author: `agent:${cfg.id}`,
-      message: "dream: consolidate MEMORY.md",
-      puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
-    });
-
-    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
     const cacheWriteTokens = completion.message.usage?.cacheWrite ?? 0;
     const dreamCostUsd = isByok
       ? 0
@@ -3884,9 +3880,11 @@ export class PiAgentEngine {
           cacheWriteTokens,
         );
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
-      // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
+      // MONEY: record the charge immediately after the LLM call, BEFORE cfs.write(),
+      // so a write conflict or transient storage error never drops spent LLM usage.
+      const refId = `dream:${cfg.id}:${randomId("drm", 8)}`;
       await this.owe({
-        refId: `dream:${cfg.id}:${writeOut.commit}`,
+        refId,
         tenantId: cfg.tenantId,
         kind: "dream",
         input: {
@@ -3904,6 +3902,15 @@ export class PiAgentEngine {
       });
     }
 
+    const writeOut = await cfs.write(lineage, {
+      ref: branch,
+      holder: cfg.id,
+      author: `agent:${cfg.id}`,
+      message: "dream: consolidate MEMORY.md",
+      puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
+    });
+
+    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
     void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});
 
     this.host.recordAndBroadcastEvent(null, "dream_completed", {

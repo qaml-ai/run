@@ -1028,4 +1028,25 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     );
     assert.equal(ok.status, 200, `tenant-wide token should work on ${tenantAllowed}`);
   }
+
+  // 13. Security (R4): OAuth tokens (scopes: ["agents", "mcp"]) MUST NOT access token management, billing, or tenant config REST endpoints
+  for (const [method, path, body] of [
+    ["POST", "/v2/tokens", JSON.stringify({ name: "escalated", scopes: ["*"] })],
+    ["GET", "/v2/tokens", undefined],
+    ["DELETE", "/v2/tokens/tok_nonexistent", undefined],
+    ["GET", "/v2/billing", undefined],
+    ["POST", "/v2/billing/checkout", JSON.stringify({ amountUsd: 10 })],
+    ["PUT", "/v2/providers/openai", JSON.stringify({ apiKey: "sk-evil" })],
+    ["GET", "/v2/me", undefined],
+  ] as const) {
+    const blocked = await ingressFetch(path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${hostedTokens.access_token}`,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body ? { body } : {}),
+    });
+    assert.equal(blocked.status, 403, `OAuth token must be forbidden on ${method} ${path}`);
+  }
 });

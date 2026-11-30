@@ -76,7 +76,7 @@ export interface Env {
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;
 }
 
-export type AuthKind = "admin" | "tenant" | "agent";
+export type AuthKind = "admin" | "tenant" | "oauth" | "agent";
 
 export interface AuthContext {
   kind: AuthKind;

@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
+import { assertScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import {
@@ -791,7 +792,11 @@ export class TenantDO extends DurableObject<Env> {
 
     let scopes = ["*"];
     try {
-      scopes = JSON.parse(row.scopes_json) as string[];
+      const parsed: unknown = JSON.parse(row.scopes_json);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const cleaned = parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+        if (cleaned.length > 0) scopes = cleaned;
+      }
     } catch {
       scopes = ["*"];
     }
@@ -2166,6 +2171,16 @@ export class TenantDO extends DurableObject<Env> {
       if (!verified) {
         throw new ApiError(401, "unauthorized", "Invalid API key");
       }
+      const callerAuth: AuthContext = {
+        kind: "tenant",
+        tenantId: verified.tenantId,
+        keyId: verified.keyId,
+        scopes: verified.scopes,
+      };
+      assertScope(callerAuth, "agent:admin");
+      if (params.preacquireRunId) {
+        assertScope(callerAuth, "agent:run");
+      }
     }
 
     const txResult = this.ctx.storage.transactionSync(() => {
@@ -2365,6 +2380,9 @@ export class TenantDO extends DurableObject<Env> {
         keyId: verified.keyId,
         scopes: verified.scopes,
       };
+      if (params.operation) {
+        assertScope(auth, `agent:${params.operation}`);
+      }
     } else {
       const verified = this.verifyAgentTokenSync(
         profile,
@@ -2380,6 +2398,9 @@ export class TenantDO extends DurableObject<Env> {
       };
       if (params.operation === "admin") {
         throw new ApiError(403, "forbidden", "Agent token cannot perform admin operations");
+      }
+      if (params.keyScopeOverride !== undefined) {
+        throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
       }
     }
 
@@ -3462,7 +3483,8 @@ export class TenantDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_console_accounts_email
+      DROP INDEX IF EXISTS idx_console_accounts_email;
+      CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
       CREATE TABLE IF NOT EXISTS console_identities (
         identity_key TEXT PRIMARY KEY,
@@ -3615,13 +3637,25 @@ export class TenantDO extends DurableObject<Env> {
     return acct;
   }
 
-  private findConsoleAccountByEmail(email: string | null | undefined): ReturnType<TenantDO["readConsoleAccountById"]> {
+  private findConsoleAccountByEmail(
+    email: string | null | undefined,
+    options?: { ignorePasswordAccounts?: boolean },
+  ): ReturnType<TenantDO["readConsoleAccountById"]> {
     if (!email) return null;
     const byIdent = this.findConsoleAccountByIdentityKeys([`email:${email}`]);
-    if (byIdent) return byIdent;
-    const row = this.ctx.storage.sql
-      .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, email)
-      .toArray()[0];
+    if (byIdent && !(options?.ignorePasswordAccounts && byIdent.passwordHash)) {
+      return byIdent;
+    }
+    const row = options?.ignorePasswordAccounts
+      ? this.ctx.storage.sql
+          .exec<{ id: string }>(
+            `SELECT id FROM console_accounts WHERE email = ?1 AND password_hash IS NULL LIMIT 1`,
+            email,
+          )
+          .toArray()[0]
+      : this.ctx.storage.sql
+          .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, email)
+          .toArray()[0];
     return row ? this.readConsoleAccountById(row.id) : null;
   }
 
@@ -3643,15 +3677,10 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     const emailKey = input.identityKeys.find((k) => k.startsWith("email:"))?.slice("email:".length);
-    const byEmail = this.findConsoleAccountByEmail(input.email ?? emailKey ?? null);
+    const byEmail = this.findConsoleAccountByEmail(input.email ?? emailKey ?? null, {
+      ignorePasswordAccounts: Boolean(input.rejectPasswordLink),
+    });
     if (byEmail) {
-      if (input.rejectPasswordLink && byEmail.passwordHash) {
-        throw new ApiError(
-          409,
-          "password_account_exists",
-          "An account with this email already exists with a password. Sign in with email and password instead.",
-        );
-      }
       return byEmail;
     }
     return null;
@@ -3723,7 +3752,9 @@ export class TenantDO extends DurableObject<Env> {
         const nextName = input.name ?? existing.name ?? null;
         const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
         const nextPasswordSalt = input.passwordSalt ?? existing.passwordSalt ?? null;
-        const nextKey = input.sealedConsoleKey ?? existing.sealedConsoleKey ?? null;
+        const nextKey =
+          existing.sealedConsoleKey ??
+          (existing.tenantId === input.tenantId ? (input.sealedConsoleKey ?? null) : null);
         this.ctx.storage.sql.exec(
           `UPDATE console_accounts
            SET email = ?1, login = ?2, name = ?3, password_hash = ?4, password_salt = ?5,

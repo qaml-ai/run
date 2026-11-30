@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 )
 
 // overlayDirSession builds an overlay-mode session over a plain directory: the kernel
@@ -581,7 +584,7 @@ func TestOverlayRejectsOversizedSparseFileAndDoesNotFollowSymlinkDirs(t *testing
 		t.Fatalf("unexpected puts for symlink dir: %+v", r1.Delta.Puts)
 	}
 
-	// A 50 GiB sparse file must be skipped without OOMing or wedging sibling files in the delta.
+	// A 50 GiB sparse file must fail loudly with safepath.ErrFileTooLarge without OOMing.
 	f, err := os.Create(filepath.Join(dir, "sparse.bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -596,12 +599,9 @@ func TestOverlayRejectsOversizedSparseFileAndDoesNotFollowSymlinkDirs(t *testing
 	if err := os.WriteFile(filepath.Join(dir, "normal.txt"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r2, err := sess.CollectDeltaChunk(CollectOptions{})
-	if err != nil {
-		t.Fatalf("sparse file collect err = %v, want graceful skip", err)
-	}
-	if !equalStrings(putPaths(r2.Delta), []string{"linkdir", "normal.txt"}) {
-		t.Fatalf("puts with oversized sparse file = %v, want [linkdir normal.txt]", putPaths(r2.Delta))
+	_, err = sess.CollectDeltaChunk(CollectOptions{})
+	if !errors.Is(err, safepath.ErrFileTooLarge) {
+		t.Fatalf("sparse file collect err = %v, want errors.Is(_, safepath.ErrFileTooLarge)", err)
 	}
 }
 
@@ -828,8 +828,9 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 		t.Fatalf("write >64MiB errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
 	}
 
-	// Even if an upper file somehow exceeds MaxDeltaFileBytes (e.g. > 64 MiB), CollectDeltaChunk must
-	// skip it without OOMing and still collect sibling dirty files.
+	// If an upper file exceeds MaxDeltaFileBytes (> 64 MiB), CollectDeltaChunk must propagate
+	// safepath.ErrFileTooLarge (so handleCollectDelta fails loudly with HTTP 413 instead of
+	// silently losing the file on final sync/unmount).
 	up := filepath.Join(srv.upperDir, "oversized.blob")
 	f, err := os.Create(up)
 	if err != nil {
@@ -852,11 +853,27 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 	okNode.dirty = true
 	srv.dirtyPaths["ok.txt"] = struct{}{}
 	srv.mu.Unlock()
-	res, err := srv.CollectDeltaChunk(CollectOptions{})
-	if err != nil {
-		t.Fatalf("CollectDeltaChunk oversized err = %v, want graceful skip", err)
+	_, err = srv.CollectDeltaChunk(CollectOptions{})
+	if !errors.Is(err, safepath.ErrFileTooLarge) {
+		t.Fatalf("cowfuse CollectDeltaChunk oversized err = %v, want errors.Is(_, safepath.ErrFileTooLarge)", err)
 	}
-	if !equalStrings(putPaths(res.Delta), []string{"ok.txt"}) {
-		t.Fatalf("CollectDeltaChunk puts = %v, want [ok.txt]", putPaths(res.Delta))
+
+	// Overlay mode must also propagate safepath.ErrFileTooLarge instead of silently skipping.
+	ovSess, ovDir := overlayDirSession(t)
+	ovBig, err := os.Create(filepath.Join(ovDir, "big.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ovBig.Truncate(MaxDeltaFileBytes + 4096); err != nil {
+		_ = ovBig.Close()
+		t.Fatal(err)
+	}
+	_ = ovBig.Close()
+	if err := os.WriteFile(filepath.Join(ovDir, "ok.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ovSess.CollectDeltaChunk(CollectOptions{})
+	if !errors.Is(err, safepath.ErrFileTooLarge) {
+		t.Fatalf("overlay CollectDeltaChunk oversized err = %v, want errors.Is(_, safepath.ErrFileTooLarge)", err)
 	}
 }

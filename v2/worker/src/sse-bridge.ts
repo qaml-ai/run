@@ -78,6 +78,23 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
   void writer.closed.catch(finish);
   socket.accept();
 
+  async function drainBufferedBefore(limitSeq: number) {
+    while (!ended && duringReplay && duringReplay.length > 0 && duringReplay[0]!.event.seq < limitSeq) {
+      const { event: bufferedEvent, bytes } = duringReplay.shift()!;
+      if (bufferedEvent.seq > cursor) {
+        cursor = bufferedEvent.seq;
+        await writer.write(bytes);
+        queuedBytes -= bytes.byteLength;
+        if (runId && terminalEvents.has(bufferedEvent.type)) {
+          finish();
+          return;
+        }
+      } else {
+        queuedBytes -= bytes.byteLength;
+      }
+    }
+  }
+
   async function replay() {
     await writer.write(encoder.encode(": connected\n\n"));
     const run = runId ? await stub.getRun(runId).catch((error: unknown) => {
@@ -104,10 +121,15 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
           passedHead = true;
           break;
         }
-        await writer.write(encode(event));
-        cursor = event.seq;
+        // Drain any buffered live events that fill an interior replay gap before advancing cursor.
+        await drainBufferedBefore(event.seq);
+        if (ended) break;
+        if (event.seq > cursor) {
+          await writer.write(encode(event));
+          cursor = event.seq;
+        }
       }
-      if (passedHead) {
+      if (passedHead || ended) {
         break;
       }
       if (cursor === previous) throw new Error("Agent event replay did not advance");

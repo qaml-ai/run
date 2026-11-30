@@ -13,6 +13,7 @@ import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
   assertAgentAccess,
+  assertCanMintScopes,
   assertTenantScope,
   authenticateRequest,
   parseRequestCredentials,
@@ -347,21 +348,32 @@ app.post("/v2/admin/tenants", createTenantHandler);
 
 app.get("/v2/me", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
   const me = await getTenantStub(c.env, auth.tenantId).getMe();
   return c.json(me);
 });
 
 app.post("/v2/tokens", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
   const body = (await c.req.json().catch(() => ({}))) as {
     name?: string;
-    scopes?: string[];
+    scopes?: unknown;
   };
+  let scopes: string[];
+  if (body.scopes === undefined || (Array.isArray(body.scopes) && body.scopes.length === 0)) {
+    scopes = ["*"];
+  } else if (
+    Array.isArray(body.scopes) &&
+    body.scopes.every((s): s is string => typeof s === "string" && s.trim().length > 0)
+  ) {
+    scopes = body.scopes.map((s) => s.trim());
+  } else {
+    throw new ApiError(400, "invalid_request", "`scopes` must be an array of non-empty strings");
+  }
+  assertCanMintScopes(auth, scopes);
   const minted = await mintTenantApiKey(auth.tenantId);
   const name = body.name?.trim() || "api-key";
-  const scopes = Array.isArray(body.scopes) && body.scopes.length > 0 ? body.scopes : ["*"];
   const created = await getTenantStub(c.env, auth.tenantId).createApiKey({
     id: minted.id,
     name,
@@ -385,14 +397,14 @@ app.post("/v2/tokens", async (c) => {
 
 app.get("/v2/tokens", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["tokens:read", "tokens:write", "admin"], { disallowOAuth: true });
   const tokens = await getTenantStub(c.env, auth.tenantId).listApiKeys();
   return c.json({ tokens });
 });
 
 app.delete("/v2/tokens/:id", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
   const id = c.req.param("id");
   const deleted = await getTenantStub(c.env, auth.tenantId).deleteApiKey(id);
   if (!deleted) {
@@ -547,7 +559,7 @@ app.delete("/v2/key-scopes/:scope", async (c) => {
 
 app.get("/v2/models", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["models:read", "agent:read"]);
   const filtered = await listV2Models(c.env, auth.tenantId, {
     provider: c.req.query("provider"),
     availableOnly: c.req.query("available") === "true",
@@ -558,7 +570,7 @@ app.get("/v2/models", async (c) => {
 
 app.get("/v2/usage", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   const rawDays = Number(c.req.query("days") ?? 30);
   const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 30;
   const rows = await getTenantStub(c.env, auth.tenantId).getUsageDays(days);
@@ -567,7 +579,7 @@ app.get("/v2/usage", async (c) => {
 
 app.get("/v2/billing", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   const tenant = getTenantStub(c.env, auth.tenantId);
   const [summary, infra] = await Promise.all([tenant.getBillingSummary(), tenant.getInfraCredit()]);
   return c.json({
@@ -725,7 +737,7 @@ app.delete("/v2/skills/:slug{.+}", async (c) => {
 
 app.post("/v2/repos", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const body = (await c.req.json().catch(() => ({}))) as { name?: string };
   const created = await getTenantStub(c.env, auth.tenantId).createRepo({ name: body.name });
   return c.json(created, 201);
@@ -733,14 +745,14 @@ app.post("/v2/repos", async (c) => {
 
 app.get("/v2/repos", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repos = await getTenantStub(c.env, auth.tenantId).listRepos();
   return c.json({ repos });
 });
 
 app.get("/v2/repos/:repoId", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repoId = c.req.param("repoId");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(repoId);
   const cfs = new CamelFsClient(c.env, auth.tenantId);
@@ -756,14 +768,14 @@ app.get("/v2/repos/:repoId", async (c) => {
 
 app.delete("/v2/repos/:repoId", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const out = await getTenantStub(c.env, auth.tenantId).deleteRepo(c.req.param("repoId"));
   return c.json(out);
 });
 
 app.get("/v2/repos/:repoId/files", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const path = c.req.query("path") ?? "";
@@ -783,7 +795,7 @@ const READ_ALL_CONCURRENCY = 16;
 
 app.get("/v2/repos/:repoId/read-all", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const at = c.req.query("at") || repo.defaultRef;
@@ -830,7 +842,7 @@ app.get("/v2/repos/:repoId/read-all", async (c) => {
 
 app.post("/v2/repos/:repoId/write", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
@@ -860,7 +872,7 @@ app.post("/v2/repos/:repoId/write", async (c) => {
 
 app.get("/v2/repos/:repoId/ls", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const out = await cfs.ls(repo.lineage, {
@@ -874,7 +886,7 @@ app.get("/v2/repos/:repoId/ls", async (c) => {
 
 app.post("/v2/repos/:repoId/grep", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const body = (await c.req.json()) as {
@@ -894,7 +906,7 @@ app.post("/v2/repos/:repoId/grep", async (c) => {
 
 app.get("/v2/repos/:repoId/history", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const out = await cfs.history(repo.lineage, {
@@ -906,7 +918,7 @@ app.get("/v2/repos/:repoId/history", async (c) => {
 
 app.post("/v2/repos/:repoId/fork", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -945,7 +957,7 @@ function rethrowConflictAs409(err: unknown): never {
 
 app.post("/v2/repos/:repoId/refs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -988,7 +1000,7 @@ app.post("/v2/repos/:repoId/refs", async (c) => {
 
 app.post("/v2/repos/:repoId/lease", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const body = (await c.req.json().catch(() => ({}))) as {
     ref?: unknown;
@@ -1027,7 +1039,7 @@ app.post("/v2/repos/:repoId/lease", async (c) => {
 
 app.get("/v2/repos/:repoId/diff", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const from = c.req.query("from")?.trim() ?? "";
   if (!from) {
@@ -1071,7 +1083,7 @@ app.get("/v2/repos/:repoId/diff", async (c) => {
 
 app.post("/v2/repos/:repoId/restore", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const body = (await c.req.json()) as {
@@ -1330,7 +1342,7 @@ app.put("/v2/agents/:key", async (c) => {
 
 app.get("/v2/agents", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:read");
   const agents = await getTenantStub(c.env, auth.tenantId).listAgents();
   return c.json({ agents });
 });
@@ -1395,6 +1407,9 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
   const body = (await request.json()) as StartRunInput;
   if (body.actor !== undefined && creds.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
+  }
+  if (body.keyScope !== undefined && creds.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
   }
   const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
   const tenantStub = getTenantStub(env, creds.tenantId);
@@ -1617,7 +1632,7 @@ app.post("/v2/agents/:idOrKey/dream", async (c) => {
 
 app.post("/v2/runs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:run");
   const body = (await c.req.json()) as StatelessRunInput;
   if (body.language !== undefined) {
     body.language = languageInput(body.language);
@@ -1641,7 +1656,7 @@ app.post("/v2/runs", async (c) => {
 
 app.post("/v2/runs/text", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:run");
   if (auth.tenantId !== c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
     throw new ApiError(404, "not_found", "Text runs are unavailable for this tenant");
   }
@@ -1705,7 +1720,7 @@ app.post("/v2/runs/text", async (c) => {
 
 app.post("/v2/decisions", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:run");
   const body = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
@@ -1915,6 +1930,7 @@ const getImageHandler = async (c: {
   let tenantId: string | undefined;
   if (c.req.header("Authorization")) {
     const auth = await authenticateRequest(c.env, c.req.raw);
+    assertTenantScope(auth);
     tenantId = auth.tenantId;
   }
   return handleImageGetRequest(c.env, c.req.param("id"), tenantId, {
@@ -2043,13 +2059,15 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
 
   const primaryIdentityKey = `${provider}:${externalId}`;
-  const identityKeys = [primaryIdentityKey];
+  const lookupKeys = [primaryIdentityKey];
+  if (email) lookupKeys.push(`oauth_email:${email}`);
+  const identityKeys = [...lookupKeys];
   if (email) identityKeys.push(`email:${email}`);
   const unclaimedGithubLogin = provider === "github" && login ? login.toLowerCase() : null;
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
   const existing = await accountsStub.lookupConsoleAccount({
-    identityKeys: [primaryIdentityKey],
+    identityKeys: lookupKeys,
     email,
     unclaimedGithubLogin,
     rejectPasswordLink: true,
@@ -2084,6 +2102,26 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     unclaimedGithubLogin,
     rejectPasswordLink: true,
   });
+  let resolvedApiKey = apiKey;
+  if (saved.tenantId !== tenantId) {
+    if (saved.sealedConsoleKey) {
+      resolvedApiKey = await openSecret(saved.sealedConsoleKey, c.env.VAULT_SECRET);
+    } else {
+      const ensured = await ensureTenantConsoleKey(
+        c.env,
+        saved.tenantId,
+        saved.name ?? displayName,
+        null,
+      );
+      resolvedApiKey = ensured.apiKey;
+      await accountsStub.saveConsoleAccount({
+        accountId: saved.id,
+        tenantId: saved.tenantId,
+        identityKeys,
+        sealedConsoleKey: ensured.sealedConsoleKey,
+      });
+    }
+  }
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? displayName,
@@ -2095,7 +2133,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   });
   return c.json({
     tenantId: saved.tenantId,
-    apiKey,
+    apiKey: resolvedApiKey,
     email: saved.email,
     login: saved.login,
     name: saved.name,

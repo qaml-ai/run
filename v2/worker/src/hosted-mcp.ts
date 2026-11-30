@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub, type AgentDO } from "./agent-do.ts";
-import { parseRequestCredentials } from "./auth.ts";
+import { hasScope, parseRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex } from "./crypto.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
@@ -985,6 +985,20 @@ export async function serveHostedTenantMcp(
     const verified = await tenantStub.verifyApiKey(creds.tokenHash);
     if (!verified) {
       return mcpUnauthorized(request, publicOrigin);
+    }
+    if (
+      !hasScope(
+        { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes },
+        ["mcp", "agents"],
+      )
+    ) {
+      return Response.json(
+        {
+          error: "forbidden",
+          error_description: "API key lacks required scope for tenant MCP access",
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
     }
 
     session = {
@@ -2490,7 +2504,6 @@ export async function servePerAgentMcp(
         stub,
         publicOrigin,
         can,
-        trustedResponder,
         elicit: (id, params, ex) =>
           server.server.transport!.send(
             { jsonrpc: "2.0", id, method: "elicitation/create", params } as any,
@@ -2520,7 +2533,6 @@ async function conversePerAgent(opts: {
   stub: RpcStub<AgentDO>;
   publicOrigin: string;
   can: { form: boolean; url: boolean };
-  trustedResponder: boolean;
   elicit: (id: string, params: Record<string, unknown>, extra: McpExtra) => Promise<void>;
   text: string;
   requestId: string;
@@ -2534,7 +2546,6 @@ async function conversePerAgent(opts: {
     stub,
     publicOrigin,
     can,
-    trustedResponder,
     elicit,
     text,
     requestId,
@@ -2655,7 +2666,7 @@ async function conversePerAgent(opts: {
           stub,
           item.input,
           item.message,
-          trustedResponder && item.trustedResponder,
+          item.trustedResponder,
         );
         current = await stub.getRun(targetRunId);
         if (!settled) {
