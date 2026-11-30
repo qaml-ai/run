@@ -60,7 +60,9 @@ function createScanLoginServer(env: ScanLoginMcpEnv, origin: string, adminToken:
           method: "POST",
           headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
           body: JSON.stringify({ ...args, action: tool.action }),
-          redirect: "error",
+          // Neither Worker's compatibility settings enable redirect: "error".
+          // Manual mode lets the non-OK check reject redirects without forwarding the bearer.
+          redirect: "manual",
         }));
         if (!upstream.ok) {
           if (upstream.status === 404) return toolError("The configured scan account or scan login settings are missing.");
