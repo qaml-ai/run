@@ -1,5 +1,7 @@
 # camelRun CLI and MCP server
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 `camelrun` deploys and manages agents from a terminal, a script or CI. Coding
 agents (Claude Code, Cursor, Codex…) get the same operations over MCP, so they can
 write an agent's manifest, deploy it, talk to the agent and read what it did:

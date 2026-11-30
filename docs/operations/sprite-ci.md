@@ -1,5 +1,7 @@
 # CI on the sprite pool (sprite-ci)
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 When GitHub Actions is down or stalled, `scripts/sprite-ci.mjs` runs CI's gates for one commit on the sprite pool
 (`scripts/sprite-test`, the rt-pool sprites) and posts the result on that commit as a commit status named
 `sprite-ci`. It is a fallback for reviewers and for whoever merges: it does not change branch protection, and the

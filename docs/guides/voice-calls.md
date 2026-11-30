@@ -1,5 +1,7 @@
 # Voice calls
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 camelRun can sit in a Discord voice call for your bot and talk with the people in it: a realtime speech-to-speech model
 hears the call and answers aloud, and asks your bot's agent for anything beyond talk. What people say also goes to your
 webhooks, transcribed. Your app keeps its Discord gateway and its bot token; camelRun never sees either.

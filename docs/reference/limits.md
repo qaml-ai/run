@@ -1,5 +1,7 @@
 # Limits
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Every limit a developer can hit, from the runtime's code. Sizes: KiB = 1024
 bytes, MiB = 1024 KiB. Past a size limit the request is refused (400 or 413);
 past a count or rate limit, 409 or 429 (with `Retry-After`). See

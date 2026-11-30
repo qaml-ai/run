@@ -1,5 +1,7 @@
 # SDKs
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 The TypeScript SDK (`@camelai/run`) and the Python SDK
 (`camelai-run`). Start with the [Quickstart](../quickstart.md);
 this page is the reference. The two have the same features, named in each

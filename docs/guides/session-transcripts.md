@@ -1,5 +1,7 @@
 # Session transcripts
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 `GET /v1/agents/{id}/sessions` reads an agent's conversation and its descendants'
 conversations. Use a tenant API key. Browser tokens and agent tokens cannot read
 this endpoint.

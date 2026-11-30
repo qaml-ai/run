@@ -1,5 +1,7 @@
 # Agents as MCP servers
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Every agent is also an MCP server, at `https://run.camelai.com/v1/agents/<agent id>/mcp`
 (Streamable HTTP). Connect Claude, Cursor or any MCP client to it, and the model
 there can talk to your agent. It has one tool, `message`: it sends the agent a

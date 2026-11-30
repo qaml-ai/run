@@ -1,5 +1,7 @@
 # Multi-agent: sub-agents
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 The `delegate` built-in lets an agent hand a task to a **sub-agent** and get its
 answer back as the call's result, while it keeps the conversation. This is the
 OpenAI Agents SDK's `agent.as_tool()` and LangGraph's supervisor. The runtime

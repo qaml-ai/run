@@ -1,5 +1,7 @@
 # Account data: export, deletion and retention
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 What the runtime keeps about an account, how a tenant takes a copy of it or deletes it, and how
 support handles those requests when they arrive by email.
 

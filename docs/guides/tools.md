@@ -1,5 +1,7 @@
 # Tools
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 For native Linux computers and remote browsers, see [Computers](computers.md).
 
 An agent's tools are how it acts. This guide covers where they run, how to write
@@ -705,6 +707,8 @@ made or upserted (`agents.upsert("researcher", { builtins: ["web_search",
 "web_fetch"] })`, or `PATCH /v1/agents/:id/configuration`), or by the definition
 it is made from (whose builtins it then has):
 `"builtins": ["file_link", "file_import", "web_fetch", "web_search", "x_search", "schedule", "ask_user", "delegate", "generate_image", "agents", "decide"]`.
+
+> **v2:** these are v1 builtin names. v2 builtins are the categories `files`, `images`, `browser`, `bash`, `codemode`, `delegate`, `workflows`, `web_search`, `web_fetch`, `human`, `skills` and `tool_search` (`v2/worker/src/types.ts`); there is no `x_search` in v2.
 
 - `file_link` (`{path, method, expiresIn?, maxBytes?, contentType?}`) signs a
   GET or PUT URL for another tool to transfer one workspace file. Default

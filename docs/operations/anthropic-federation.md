@@ -1,5 +1,7 @@
 # Anthropic via Workload Identity Federation
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 The platform can authenticate to Anthropic with its ECS task role instead of a long-lived API key.
 Tenant keys and key scope entries still take precedence. This affects direct Anthropic model calls,
 including background and foreground compaction. OpenRouter and Bedrock credentials stay separate.

@@ -1,5 +1,7 @@
 # Tenants (admin)
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 A tenant is an account: its agents, definitions, volumes, tokens and usage are its own, invisible to other tenants.
 There are two kinds.
 

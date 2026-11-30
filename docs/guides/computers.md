@@ -1,5 +1,7 @@
 # Computers
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Connect an agent to a remote Linux computer or browser from **Computers** in the
 console. The agent calls its computer tools directly, or from `codemode`, just as
 it calls web search. You do not need to host an MCP server for a managed provider.

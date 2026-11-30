@@ -1,5 +1,7 @@
 # Ops dashboard
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 The team's dashboard, the admin site (`src/admin-site.ts`), is at **https://run.camelai.com/ops**. It shows who
 signs up and stays, what they use, the money, and whether the platform is healthy. It reads the runtime's own
 database (and, for the Journeys tab, the operator's journey store) and changes nothing. Cloudflare
