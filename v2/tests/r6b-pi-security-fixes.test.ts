@@ -994,7 +994,7 @@ import app, {
   VoiceCallDO,
 } from ${JSON.stringify(indexEntry)};
 
-export { AgentDO, TenantDO, VoiceCallDO, CamelfsContainerDO };
+export * from ${JSON.stringify(indexEntry)};
 
 export class CamelfsLineageDO extends BaseCamelfsLineageDO {
   async inspectVms(): Promise<Array<{ vm_id: string; ref: string; state: string }>> {

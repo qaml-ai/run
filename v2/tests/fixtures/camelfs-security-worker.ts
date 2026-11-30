@@ -1,6 +1,6 @@
 import app, { AgentDO, TenantDO, VoiceCallDO, CamelfsBlobGateway, CamelfsContainerDO as RuntimeContainerDO, CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
-export { AgentDO, TenantDO, VoiceCallDO, CamelfsBlobGateway };
+export * from "../../worker/src/index.ts";
 
 export class CamelfsContainerDO extends RuntimeContainerDO {
   async interceptedFetch(url: string, method = "GET", headers: Record<string, string> = {}): Promise<Response> {

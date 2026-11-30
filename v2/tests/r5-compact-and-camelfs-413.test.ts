@@ -95,7 +95,7 @@ import app, {
 } from ${JSON.stringify(indexEntry)};
 import { BACKGROUND_CONTEXT } from ${JSON.stringify(chordContextEntry)};
 
-export { TenantDO, VoiceCallDO, CamelfsContainerDO };
+export * from ${JSON.stringify(indexEntry)};
 
 export class AgentDO extends BaseAgentDO {
   async inspectMaxTurns(): Promise<{ maxTurns: number | null; activeMaxSteps: number | null }> {

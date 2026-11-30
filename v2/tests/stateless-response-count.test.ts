@@ -29,8 +29,10 @@ test("stateless usage counts model responses, including tool steps but not indiv
     { input: "[PARALLEL_CALL:first] [PARALLEL_CALL:second] hello", responses: 2, tools: 2 },
   ]) {
     const settlements: Array<Record<string, unknown>> = [];
+    const admissions:string[]=[];
     const env = {
       testTenant: {
+        async admitAbuseRun(id:string) { admissions.push(id); },
         async settleUsage(input: Record<string, unknown>) {
           settlements.push(input);
           return { settled: true };
@@ -43,6 +45,7 @@ test("stateless usage counts model responses, including tool steps but not indiv
       tools: [{ name: "first" }, { name: "second" }],
     }, undefined, true);
     assert.equal(run.status, "completed");
+    assert.deepEqual(admissions,[run.id],"the stateless run passes tenant admission exactly once");
     assert.equal(run.toolCalls.length, fixture.tools);
     assert.equal(settlements.length, 1, "one settlement for the whole run");
     assert.equal(settlements[0]!.responseCount, fixture.responses);
@@ -55,8 +58,10 @@ test("stateless usage counts model responses, including tool steps but not indiv
 
 test("stateless run settles completed steps when a later step fails or output schema validation rejects", async (t) => {
   const settlements: Array<Record<string, unknown>> = [];
+  const admissions:string[]=[];
   const env = {
     testTenant: {
+      async admitAbuseRun(id:string) { admissions.push(id); },
       async settleUsage(input: Record<string, unknown>) {
         settlements.push(input);
         return { settled: true };
@@ -75,6 +80,7 @@ test("stateless run settles completed steps when a later step fails or output sc
     (err: unknown) => err instanceof ApiError && err.status === 422 && err.code === "output_schema_invalid",
   );
   assert.equal(settlements.length, 1);
+  assert.equal(admissions.length,1);
   assert.equal(settlements[0]!.responseCount, 1);
   assert.ok((settlements[0]!.inputTokens as number) > 0);
 
@@ -129,6 +135,7 @@ test("stateless run settles completed steps when a later step fails or output sc
       ),
   );
   assert.equal(settlements.length, 1, "completed step 1 must be settled despite abort before step 2");
+  assert.equal(admissions.length,2);
   assert.equal(settlements[0]!.responseCount, 1);
 
   // 3. Tool webhooks refuse redirects and cap response body size without crashing the run.
@@ -142,6 +149,8 @@ test("stateless run settles completed steps when a later step fails or output sc
     ],
   });
   assert.equal(run.status, "completed");
+  assert.equal(admissions.length,3);
+  assert.equal(admissions[2],run.id);
   assert.deepEqual(
     run.toolCalls.map((c) => ({ name: c.name, ok: c.ok })),
     [
@@ -193,7 +202,9 @@ test("stateless run settles step-1 cost when a real HTTP provider fails on step 
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
   const settlements: Array<Record<string, unknown>> = [];
+  const admissions:string[]=[];
   const testTenant = {
+    async admitAbuseRun(id:string) { admissions.push(id); },
     async getProfile() {
       return { id: "t_stateless", balanceUsd: 5 };
     },
@@ -223,6 +234,7 @@ test("stateless run settles step-1 cost when a real HTTP provider fails on step 
     }),
   );
   assert.equal(llmCalls, 2);
+  assert.equal(admissions.length,1);
   assert.equal(settlements.length, 1, "step 1 usage must be settled after step 2 provider error");
   assert.equal(settlements[0]!.responseCount, 1);
   assert.equal(settlements[0]!.inputTokens, 1_000);

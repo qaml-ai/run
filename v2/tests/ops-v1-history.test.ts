@@ -103,6 +103,7 @@ function bucketFor(value: unknown, compressed = false) {
 
 function environment(live: V1OpsHistoryTenant[] = [], media?: R2Bucket, registryError = false) {
   const snapshotReads: string[] = [];
+  const abuseReads:string[]=[];
   const env = {
     ADMIN_SECRET: "local-archive-test-admin",
     VAULT_SECRET: "local-archive-test-vault",
@@ -118,12 +119,21 @@ function environment(live: V1OpsHistoryTenant[] = [], media?: R2Bucket, registry
           async getOpsSnapshot() { snapshotReads.push(id); return live.find((t) => t.reg.tenantId === id)?.snapshot ?? null; },
           async getProfile() { return live.find((t) => t.reg.tenantId === id)?.snapshot.profile ?? null; },
           async getInfraCredit() { return null; },
+          async getAbuseStatus() {
+            abuseReads.push(id);
+            assert.ok(live.some(tenant=>tenant.reg.tenantId===id),"abuse status is read only for an existing live tenant");
+            return {
+              verified:true,provider:"github",eligible:false,exemption:"account_age",suspended:false,reason:null,suspendedAt:null,autoSuspendMode:"log",
+              usage:{day:day(0),runs:0,vmMinutes:0,r2Bytes:0},
+              quotas:{runsPerDay:200,vmMinutesPerDay:60,r2Bytes:1024**3},overrides:null,alerts:[],
+            };
+          },
         }, { get(target, key) { if (key in target) return target[key as keyof typeof target]; throw new Error(`Unexpected TenantDO operation: ${String(key)}`); } });
       },
     },
     AGENT_DO: { idFromName(id: string) { return id; }, get() { assert.fail("historical agents must not cause live AgentDO reads"); } },
   } as unknown as Env;
-  return { env, snapshotReads };
+  return { env, snapshotReads, abuseReads };
 }
 
 function freeze<T>(value: T): T {
@@ -520,7 +530,7 @@ test("historical account links resolve canonical live IDs while exact IDs retain
   purchase(oldExact, 40, 40);
   purchase(alias, 15, 15);
   const { bucket } = bucketFor(archive([oldExact, alias]));
-  const { env } = environment([canonical, exact], bucket);
+  const { env,abuseReads } = environment([canonical, exact], bucket);
   const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
   const get = async (id: string) => {
     const response = await app.request(`https://local.test/v2/admin/ops/account?tenant=${id}&days=30`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
@@ -538,6 +548,7 @@ test("historical account links resolve canonical live IDs while exact IDs retain
   assert.equal(exactDetail.account.balance, 31_000_000);
   assert.equal(exactDetail.account.purchased, 40_000_000);
   assert.equal(exactDetail.account.signed_up_at, new Date(ago(50)).toISOString());
+  assert.deepEqual(abuseReads,["canonical","canonical","exact-id"]);
 });
 
 test("account route falls back to historical tenants and keeps unknown accounts at 404", async (t) => {
@@ -547,7 +558,7 @@ test("account route falls back to historical tenants and keeps unknown accounts 
   old.snapshot.agents = [{ id: "retired-agent", key: "retired", model: "mock/echo", repoId: null, branch: "main", definition: null, running: true, createdAt: ago(20), updatedAt: ago(19) }];
   old.snapshot.busyAgents = 1;
   const { bucket } = bucketFor(archive([old]));
-  const { env, snapshotReads } = environment([], bucket);
+  const { env, snapshotReads,abuseReads } = environment([], bucket);
   const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
   const response = await app.request(`https://local.test/v2/admin/ops/account?tenant=${old.reg.tenantId}&days=30`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
   assert.equal(response.status, 200);
@@ -562,6 +573,7 @@ test("account route falls back to historical tenants and keeps unknown accounts 
   assert.equal(detail.live_agents, 0);
   assert.deepEqual(detail.agents, []);
   assert.deepEqual(snapshotReads, [], "historical account reads must not initialize a TenantDO");
+  assert.deepEqual(abuseReads,[],"historical account reads must not initialize abuse state");
   const unknown = await app.request("https://local.test/v2/admin/ops/account?tenant=missing", { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
   assert.equal(unknown.status, 404);
 });
@@ -574,13 +586,14 @@ test("account registry outages preserve live balances and agent counts for archi
   live.snapshot.busyAgents = 1;
   const old = tenant("registry-outage", 50);
   const { bucket } = bucketFor(archive([old]));
-  const { env, snapshotReads } = environment([live], bucket, true);
+  const { env, snapshotReads,abuseReads } = environment([live], bucket, true);
   const detail = await ops.buildAccountDetail(env, live.reg.tenantId, "30", NOW);
   assert.ok(detail);
   assert.equal(detail.account.balance, 22_000_000);
   assert.equal(detail.live_agents, 2);
   assert.equal(detail.account.busy_agents, 1);
   assert.deepEqual(snapshotReads, [live.reg.tenantId]);
+  assert.deepEqual(abuseReads,[live.reg.tenantId]);
 });
 
 test("ops revenue, buyers and product signals exclude manual and migration topups", async (t) => {

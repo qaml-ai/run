@@ -1,4 +1,5 @@
 import { AgentDO } from "../../worker/src/agent-do.ts";
+export { TenantDO } from "../../worker/src/tenant-do.ts";
 
 function barrier() {
   let resolve!: () => void;
@@ -49,15 +50,21 @@ export class TeardownTestAgent extends AgentDO {
   }
 
   async deleteWhileAdmissionIsPaused() {
+    const tenant=this.env.TENANT_DO.getByName("tenant");
+    await tenant.initTenant({tenantId:"tenant",name:"Teardown fixture",keyId:"fixture",keyHash:"fixture",keyPrefix:"test"});
+    await tenant.configureAbuseIdentity({kind:"self_serve",email:"teardown@example.com",verified:true,provider:"github"});
     await this.initAgent({ id: "agent", tenantId: "tenant", key: "agent", model: "fixture/model" });
     const gate = this.pauseNextAlarmSchedule();
     const admitted = this.startRun({ prompt: "Fixture run", wait: true });
-    await gate.paused;
+    await Promise.race([
+      gate.paused,
+      admitted.then(()=>{ throw new Error("Run settled before the admission scheduling barrier"); }),
+    ]);
 
     const { deleted } = await this.destroyAgent();
     gate.resume();
     const run = await admitted;
-    return { deleted, status: run.status, storageEmpty: !this.runsTableExists() };
+    return { deleted, status: run.status, storageEmpty: !this.runsTableExists(), admittedRuns:(await tenant.getAbuseStatus()).usage.runs };
   }
 
   async deleteWhileDrainIsPaused() {

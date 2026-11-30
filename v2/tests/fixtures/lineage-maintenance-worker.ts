@@ -57,7 +57,7 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
   }
 }
 
-export { AgentDO, TenantDO, VoiceCallDO, CamelfsContainerDO };
+export * from "../../worker/src/index.ts";
 
 export default {
   ...app,
