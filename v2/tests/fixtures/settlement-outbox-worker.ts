@@ -33,6 +33,31 @@ export class TenantDO extends RuntimeTenantDO {
 }
 
 export class AgentDO extends RuntimeAgentDO {
+  private failNextStartRuns = 0;
+
+  failStartRuns(count: number): void {
+    this.failNextStartRuns = count;
+  }
+
+  override async startRun(...args: Parameters<RuntimeAgentDO["startRun"]>) {
+    if (this.failNextStartRuns > 0) {
+      this.failNextStartRuns--;
+      throw new Error("Synthetic scheduled startRun failure");
+    }
+    return super.startRun(...args);
+  }
+
+  /** Insert a due schedule directly so runPeriodicTasks fires it immediately. */
+  seedDueSchedule(id: string, prompt: string, intervalSeconds = 60): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled)
+       VALUES (?1, ?2, NULL, NULL, ?3, 0, 1)`,
+      id,
+      intervalSeconds,
+      prompt,
+    );
+  }
+
   outbox(): Array<{ refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }> {
     return this.ctx.storage.sql
       .exec<{ ref_id: string; kind: string; attempts: number; next_attempt_at: number; input_json: string }>(
@@ -107,6 +132,16 @@ export class AgentDO extends RuntimeAgentDO {
     await (this as unknown as { runPeriodicTasks(): Promise<void> }).runPeriodicTasks();
   }
 
+  /** Seed a settlement outbox row with an explicit next_attempt_at (e.g., backed off in the future). */
+  seedOutboxRow(refId: string, tenantId: string, costUsd: number, nextAttemptAt = Date.now()): void {
+    enqueueSettlement(this.ctx.storage.sql, {
+      refId,
+      tenantId,
+      kind: "run",
+      input: { model: "azure/gpt-6.2-sol", inputTokens: 1, outputTokens: 1, vmMs: 0, costUsd },
+    }, nextAttemptAt);
+  }
+
   /** Re-deliver a charge now: re-insert its row if it was settled, make it due, drain through the periodic job. */
   async redeliver(refId: string, tenantId: string, costUsd: number): Promise<void> {
     enqueueSettlement(this.ctx.storage.sql, {
@@ -117,6 +152,79 @@ export class AgentDO extends RuntimeAgentDO {
     }, 0);
     this.ctx.storage.sql.exec("UPDATE settlements SET next_attempt_at = 0 WHERE ref_id = ?1", refId);
     await (this as unknown as { runPeriodicTasks(): Promise<void> }).runPeriodicTasks();
+  }
+
+  /**
+   * Race an in-flight triggerDream() that enqueues a billable settlement against destroyAgent(),
+   * while verifying concurrent auxiliary calls (triggerDream, compactHistory) are rejected with 409.
+   */
+  async destroyDuringInFlightDream(refId: string, tenantId: string, costUsd: number): Promise<{
+    deleted: boolean;
+    deletedEarly: boolean;
+    dreamRejectedStatus: number | null;
+    dreamRejectedCode: string | null;
+    compactRejectedStatus: number | null;
+    compactRejectedCode: string | null;
+  }> {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((r) => { resolveStarted = r; });
+    let resolveProceed!: () => void;
+    const proceed = new Promise<void>((r) => { resolveProceed = r; });
+
+    const engine = (this as unknown as {
+      ensurePiEngine(): { consolidateDream: () => Promise<{ ok: boolean; path: string; commit: string; summary: string }> };
+    }).ensurePiEngine();
+    engine.consolidateDream = async () => {
+      resolveStarted();
+      await proceed;
+      enqueueSettlement(this.ctx.storage.sql, {
+        refId,
+        tenantId,
+        kind: "dream",
+        input: { model: "azure/gpt-6.2-sol", inputTokens: 500, outputTokens: 50, vmMs: 0, costUsd },
+      }, Date.now());
+      return { ok: true, path: "MEMORY.md", commit: "c_dream", summary: "ok" };
+    };
+
+    const inFlightDream = this.triggerDream();
+    await started;
+
+    const deletion = this.destroyAgent();
+    const deletedEarly = await Promise.race([
+      deletion.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 50)),
+    ]);
+
+    let dreamRejectedStatus: number | null = null;
+    let dreamRejectedCode: string | null = null;
+    try {
+      await this.triggerDream();
+    } catch (err) {
+      const e = err as { status?: number; code?: string };
+      dreamRejectedStatus = e.status ?? null;
+      dreamRejectedCode = e.code ?? null;
+    }
+
+    let compactRejectedStatus: number | null = null;
+    let compactRejectedCode: string | null = null;
+    try {
+      await this.compactHistory();
+    } catch (err) {
+      const e = err as { status?: number; code?: string };
+      compactRejectedStatus = e.status ?? null;
+      compactRejectedCode = e.code ?? null;
+    }
+
+    resolveProceed();
+    const [, deletionRes] = await Promise.all([inFlightDream, deletion]);
+    return {
+      deleted: deletionRes.deleted,
+      deletedEarly,
+      dreamRejectedStatus,
+      dreamRejectedCode,
+      compactRejectedStatus,
+      compactRejectedCode,
+    };
   }
 }
 
@@ -157,6 +265,24 @@ export default {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();
             await stub.redeliver(body.refId, body.tenantId, body.costUsd);
             return new Response(null, { status: 204 });
+          }
+          case "fail-start-runs": {
+            await stub.failStartRuns(Number(url.searchParams.get("count") ?? "1"));
+            return new Response(null, { status: 204 });
+          }
+          case "seed-due-schedule": {
+            const body = await request.json<{ id: string; prompt: string; intervalSeconds?: number }>();
+            await stub.seedDueSchedule(body.id, body.prompt, body.intervalSeconds);
+            return new Response(null, { status: 204 });
+          }
+          case "seed-outbox": {
+            const body = await request.json<{ refId: string; tenantId: string; costUsd: number; nextAttemptAt?: number }>();
+            await stub.seedOutboxRow(body.refId, body.tenantId, body.costUsd, body.nextAttemptAt);
+            return new Response(null, { status: 204 });
+          }
+          case "destroy-during-dream": {
+            const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();
+            return Response.json(await stub.destroyDuringInFlightDream(body.refId, body.tenantId, body.costUsd));
           }
         }
       }

@@ -11,6 +11,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   const dir = mkdtempSync(join(tmpdir(), "camelfs-abuse-stop-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let failSnapshot = true;
+  let snapshotFailureStatus = 503;
   let unmounts = 0;
   let pauses = 0;
   let dirty = true;
@@ -42,7 +43,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
     }
     else if (req.url === "/collect_delta" && failSnapshot) {
       snapshots++;
-      res.statusCode = 503;
+      res.statusCode = snapshotFailureStatus;
       res.end(JSON.stringify({ error: { code: "snapshot_unavailable", message: "Retry snapshot" } }));
     } else if (req.url === "/collect_delta") res.end(JSON.stringify({ puts: [{ path: "kept.txt", mode: 420, base64: Buffer.from("precious data").toString("base64") }], deletes: [], deltaId: "snapshot" }));
     else if (req.url === "/unmount") { unmounts++; dirty = false; res.statusCode=failUnmount?503:200; res.end("{}"); }
@@ -102,6 +103,26 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   assert.equal((await call<{ content: string }>("read")).content, "precious data");
   await call("reject-vm", 429);
   assert.equal((await call<{ holder: string }>("lease")).holder, "other-holder", "rejected VM admission must release its ref lease");
+
+  // Normal reaping can discard an oversized delta, but an abuse checkpoint must
+  // retain the paused workspace for operator recovery even when it returns 413.
+  await call("reset-vm");
+  failSnapshot = true;
+  snapshotFailureStatus = 413;
+  await call("suspend");
+  const beforeOversizedUnmounts = unmounts;
+  const beforeOversizedSnapshots = snapshots;
+  await call("abuse-stop", 503);
+  for (let i = 0; i < 3; i++) await call("alarm");
+  await call("normal-stop", 409);
+  assert.equal((await call<State>("state")).sync_failures, 5);
+  assert.equal((await call<State>("state")).state, "running");
+  assert.equal(unmounts, beforeOversizedUnmounts);
+  await call("alarm");
+  assert.equal(snapshots - beforeOversizedSnapshots, 5);
+  failSnapshot = false;
+  snapshotFailureStatus = 503;
+  await call("unsuspend");
 
   // A tenant at 55/60 recorded minutes must not be suspended for a lost VM's
   // five-hour unobserved interval, even while another VM remains alive.

@@ -218,4 +218,105 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   assert.equal(staffAccount.account.abuse.eligible, false);
   assert.equal(staffAccount.account.abuse.exemption, "staff");
   assert.equal(staffAccount.account.abuse.verified, true);
+
+  // 6. Security (F1 / R4): Unverified password pre-registration MUST NOT hijack OR DoS OAuth sign-in
+  const victimPwSignup = await adminPost("/v2/admin/console/password-signup", {
+    email: "victim@example.com",
+    password: "attacker-chosen-password",
+    name: "Pre-Hijack",
+  });
+  assert.equal(victimPwSignup.status, 201);
+  const attackerAcct = (await victimPwSignup.json()) as { tenantId: string; apiKey: string };
+
+  // Victim's Google sign-in succeeds with a clean, separate OAuth-only tenant (no hijack AND no 409 DoS!)
+  const victimGoogleRes = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "google", emailVerified: true,
+    externalId: "google-victim-real-id",
+    email: "victim@example.com",
+    login: "victim@example.com",
+    name: "Real Victim",
+  });
+  assert.equal(victimGoogleRes.status, 200);
+  const victimGoogle = (await victimGoogleRes.json()) as { tenantId: string; apiKey: string; created: boolean };
+  assert.equal(victimGoogle.created, true);
+  assert.notEqual(victimGoogle.tenantId, attackerAcct.tenantId, "Google OAuth must not link into attacker password tenant");
+  assert.notEqual(victimGoogle.apiKey, attackerAcct.apiKey);
+
+  // Victim's subsequent GitHub sign-in with the same verified email links to victim's Google tenant via oauth_email:
+  const victimGithubRes = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", emailVerified: true,
+    externalId: "github-victim-real-id",
+    email: "VICTIM@EXAMPLE.COM",
+    login: "realvictim",
+    name: "Real Victim",
+  });
+  assert.equal(victimGithubRes.status, 200);
+  const victimGithub = (await victimGithubRes.json()) as { tenantId: string; apiKey: string; created: boolean };
+  assert.equal(victimGithub.created, false);
+  assert.equal(victimGithub.tenantId, victimGoogle.tenantId, "GitHub OAuth must link to victim's verified OAuth tenant");
+  assert.equal(victimGithub.apiKey, victimGoogle.apiKey);
+
+  // Attacker's password login still only accesses attacker's own isolated tenant
+  const attackerLoginRes = await adminPost("/v2/admin/console/password-login", {
+    email: "victim@example.com",
+    password: "attacker-chosen-password",
+  });
+  assert.equal(attackerLoginRes.status, 200);
+  const attackerLogin = (await attackerLoginRes.json()) as { tenantId: string; apiKey: string };
+  assert.equal(attackerLogin.tenantId, attackerAcct.tenantId);
+  assert.equal(attackerLogin.apiKey, attackerAcct.apiKey);
+
+  // 6b. Concurrent first-time OAuth logins for the same user MUST converge on one tenant + working key
+  const [raceA, raceB] = await Promise.all([
+    adminPost("/v2/admin/console/oauth-login", {
+      provider: "google", emailVerified: true,
+      externalId: "google-race-1",
+      email: "race@example.com",
+      name: "Race User",
+    }),
+    adminPost("/v2/admin/console/oauth-login", {
+      provider: "google", emailVerified: true,
+      externalId: "google-race-1",
+      email: "race@example.com",
+      name: "Race User",
+    }),
+  ]);
+  assert.equal(raceA.status, 200);
+  assert.equal(raceB.status, 200);
+  const raceAJson = (await raceA.json()) as { tenantId: string; apiKey: string };
+  const raceBJson = (await raceB.json()) as { tenantId: string; apiKey: string };
+  assert.equal(raceAJson.tenantId, raceBJson.tenantId, "concurrent OAuth must resolve to same tenantId");
+  assert.equal(raceAJson.apiKey, raceBJson.apiKey, "concurrent OAuth must return the winning tenant's key");
+  const raceMe = await worker.fetch("https://console-accounts.test/v2/me", {
+    headers: { Authorization: `Bearer ${raceBJson.apiKey}` },
+  });
+  assert.equal(raceMe.status, 200);
+  assert.equal(((await raceMe.json()) as { tenantId: string }).tenantId, raceAJson.tenantId);
+
+  // 7. Security (F1): Recycled GitHub usernames MUST NOT hijack existing accounts
+  // 7a. Regular GitHub account (`devuser`, externalId 9001) cannot be hijacked by a new externalId reusing login `devuser`
+  const recycledRegularRes = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", emailVerified: true,
+    externalId: "9999001",
+    email: "recycled-regular@example.com",
+    login: "devuser",
+    name: "Recycled Handle Attacker",
+  });
+  assert.equal(recycledRegularRes.status, 200);
+  const recycledRegular = (await recycledRegularRes.json()) as { tenantId: string; created: boolean };
+  assert.equal(recycledRegular.created, true);
+  assert.notEqual(recycledRegular.tenantId, gh1.tenantId);
+
+  // 7b. Admin-linked account (`MikeyS`, claimed once by externalId 7777) cannot be hijacked by a recycled handle
+  const recycledLinkedRes = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", emailVerified: true,
+    externalId: "9999777",
+    email: "recycled-linked@example.com",
+    login: "mikeys",
+    name: "Recycled Admin-Link Attacker",
+  });
+  assert.equal(recycledLinkedRes.status, 200);
+  const recycledLinked = (await recycledLinkedRes.json()) as { tenantId: string; created: boolean };
+  assert.equal(recycledLinked.created, true);
+  assert.notEqual(recycledLinked.tenantId, seeded.tenantId);
 });

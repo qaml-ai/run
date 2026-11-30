@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { detectExtraScripts, normalizeMissingGlyphs, splitFontRuns } from "../svg-renderer/fonts/coverage.ts";
+import { analyzeParagraphBidi, detectExtraScripts, normalizeMissingGlyphs, splitFontRuns, splitFontRunsSlice } from "../svg-renderer/fonts/coverage.ts";
 import { prepareSvg } from "../svg-renderer/source.ts";
 import { splitBreakOpportunities } from "../svg-renderer/textbox.ts";
 
@@ -118,15 +118,55 @@ test("normalizes font aliases in CSS (including font shorthand) and handles miss
   assert.deepEqual(splitFontRuns("שלום (עולם)"), ["(", "עולם", ") ", "שלום"]);
   assert.deepEqual(splitFontRuns("שלום 42 עולם"), ["עולם", " ", "42", " ", "שלום"]);
 
-  // Emoji chunk isolation: spaces, digits 0-9, #, and * stay in the base font (never 1.27em NotoEmoji),
-  // while keycap emoji sequences [0-9#*]\uFE0F?\u20E3 stay intact in the emoji bucket.
+  // Arabic Mathematical Alphabetic Symbols (U+1EE00+, bidi class AL) sit in base fonts (NotoSansMath)
+  // and are shaped natively RTL by resvg, so they must stay in logical order (not double-reversed) while
+  // adjacent neutral punctuation/brackets/numbers still reverse and mirror as non-RTL odd-level chunks.
+  assert.deepEqual(splitFontRuns("𞸀𞸁"), ["𞸀𞸁"]);
+  assert.deepEqual(splitFontRuns("𞸀 𞸁"), ["𞸀 𞸁"]);
+  assert.deepEqual(splitFontRuns("𞸀. 𞸁"), ["𞸁", " .", "𞸀"]);
+  assert.deepEqual(splitFontRuns("𞸀 (𞸁)"), ["(", "𞸁", ") ", "𞸀"]);
+  assert.deepEqual(splitFontRuns("𞸀 42"), ["42", " ", "𞸀"]);
+  assert.deepEqual(splitFontRuns("Welcome, 𞸀𞸁!"), ["Welcome, ", "𞸀𞸁", "!"]);
+
+  // Long RTL whitespace spans resolve in O(N) time (no quadratic per-space neighbor scanning).
+  const rtlSpaces500 = "א" + " ".repeat(500) + "א";
+  assert.deepEqual(splitFontRuns(rtlSpaces500), [rtlSpaces500]);
+  assert.deepEqual(splitFontRuns("א" + " ".repeat(500) + "42"), ["42", " ".repeat(500), "א"]);
+  const rtlSpaces5000 = "א" + " ".repeat(5000) + "א";
+  const rtlSpaceStart = performance.now();
+  assert.deepEqual(splitFontRuns(rtlSpaces5000), [rtlSpaces5000]);
+  const rtlSpaceElapsedMs = performance.now() - rtlSpaceStart;
+  assert.ok(rtlSpaceElapsedMs < 250, `expected linear-time RTL whitespace resolution, took ${rtlSpaceElapsedMs.toFixed(1)}ms`);
+
+  // Newer Unicode 14/15 emoji (>= U+1F300) default to `L` in Unicode 13 bidi-js, so they must be treated as `ON`
+  // between RTL words/numbers rather than splitting the RTL run.
+  assert.deepEqual(splitFontRuns("محمد 🩷 علي"), ["علي", " ", "🩷", " ", "محمد"]);
+  assert.deepEqual(splitFontRuns("שלום 🫶 עולם"), ["עולם", " ", "🫶", " ", "שלום"]);
+  assert.deepEqual(splitFontRuns("محمد 🫠 2"), ["2", " ", "🫠", " ", "محمد"]);
+
+  // Edge neutral/weak punctuation on odd-level Arabic/Hebrew runs (e.g. Arabic comma `،`) splits off into its own
+  // adjacent run so resvg's per-chunk LTR base does not place it on the wrong side, while interior `،` stays whole.
+  assert.deepEqual(splitFontRuns("محمد، 2024"), ["2024", " ", "،", "محمد"]);
+  assert.deepEqual(splitFontRuns("مرحبا، 🔥 أهلا"), ["أهلا", " ", "🔥", " ", "،", "مرحبا"]);
+  assert.deepEqual(splitFontRuns("نعم، ★ لا"), ["لا", " ★ ", "،", "نعم"]);
+  assert.deepEqual(splitFontRuns("محمد، علي"), ["محمد، علي"]);
+
+  // UAX #9 L1 + §5.2: trailing BN (e.g. ZWNJ) and retained X9 formatting controls (e.g. PDF) do not interrupt
+  // resetting preceding trailing spaces to the paragraph level when wrapping before a following RTL word.
+  const zwnjWrapCtx = analyzeParagraphBidi("X א  \u200c ב");
+  assert.deepEqual(splitFontRunsSlice(zwnjWrapCtx, 0, zwnjWrapCtx.chars.length - 1), ["X ", "א", "  \u200c "]);
+  const x9WrapCtx = analyzeParagraphBidi("X \u202bא  \u202c ב");
+  assert.deepEqual(splitFontRunsSlice(x9WrapCtx, 0, x9WrapCtx.chars.length - 1), ["X ", "\u202b", "א", "  \u202c "]);
+
+  // Emoji chunk isolation: spaces, digits 0-9, #, and * stay in the base font (never 1.27em NotoEmoji);
+  // keycap sequences have U+20E3 stripped by normalizeMissingGlyphs before splitFontRuns runs.
   assert.deepEqual(splitFontRuns("🌸 さくら"), ["🌸", " ", "さくら"]);
   assert.deepEqual(splitFontRuns("🎉 محمد"), ["🎉", " ", "محمد"]);
   assert.deepEqual(splitFontRuns("🇧\u200c🇷 ꧁Luna꧂"), ["🇧\u200c🇷", " ", "꧁", "Luna", "꧂"]);
   assert.deepEqual(splitFontRuns("שלום 99 🔥"), ["99", " ", "שלום", " ", "🔥"]);
   assert.deepEqual(splitFontRuns("99 🔥"), ["99 ", "🔥"]);
   assert.deepEqual(splitFontRuns("#1 *2 🔥"), ["#1 *2 ", "🔥"]);
-  assert.deepEqual(splitFontRuns("1️⃣ #️⃣ *️⃣"), ["1️⃣", " ", "#️⃣", " ", "*️⃣"]);
+  assert.deepEqual(splitFontRuns(normalizeMissingGlyphs("1️⃣ #️⃣ *️⃣")), ["1\uFE0F #\uFE0F *\uFE0F"]);
 
   // fallbackScripts reports only transient on-demand CJK scripts whose characters drew as "?".
   assert.deepEqual(prepareSvg('<svg width="100" height="40"><text x="0" y="20">東京</text></svg>', undefined).fallbackScripts, ["cjk-sc"]);
@@ -175,11 +215,11 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   assert.match(prepared.svg, /fill="#123456"/);
   assert.match(
     prepared.svg,
-    /style="mix-blend-mode:multiply;font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;baseline-shift:0;fill:#123456"/,
+    /style="mix-blend-mode:multiply;font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;baseline-shift:0;direction:ltr;unicode-bidi:normal;fill:#123456"/,
   );
   assert.match(
     prepared.svg,
-    /<tspan x="[^"]+" y="[^"]+" style="font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;baseline-shift:0">Hello<\/tspan>/,
+    /<tspan x="[^"]+" y="[^"]+" style="font-size:24px;font-family:Noto Serif;font-weight:bold;font-style:normal;text-anchor:start;letter-spacing:normal;dominant-baseline:auto;alignment-baseline:auto;word-spacing:0;writing-mode:horizontal-tb;baseline-shift:0;direction:ltr;unicode-bidi:normal">Hello<\/tspan>/,
   );
 
   // CSS/inherited font-size is used as starting size when <textbox> omits explicit font-size,
@@ -243,6 +283,70 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   assert.deepEqual(rtlDotSpans.map(s => s.text), ["מה נשמע", " .", "שלום"]);
   assert.ok(rtlDotSpans[0]!.x < rtlDotSpans[1]!.x && rtlDotSpans[1]!.x < rtlDotSpans[2]!.x);
 
+  // Wrapped RTL paragraphs resolve bidi levels once per paragraph (UAX #9 L1-L2 per wrapped line) so punctuation
+  // (`,` / `?` / `،`) at a wrapped line break lands at the visual left end of the RTL line.
+  const wrappedHebrewComma = prepareSvg(
+    '<svg width="200" height="140"><textbox x="10" y="10" width="90" height="120" font-size="20" min-font-size="20">שלום, מה נשמע</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const whcSpans = [...wrappedHebrewComma.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const whcLine1 = whcSpans.filter(s => s.y === whcSpans[0]!.y && s.text.trim().length > 0);
+  assert.deepEqual(whcLine1.map(s => s.text), [",", "שלום"]);
+  assert.ok(whcLine1[0]!.x < whcLine1[1]!.x, `comma must sit at the visual left end of wrapped RTL line 1: ${JSON.stringify(whcLine1)}`);
+
+  const wrappedHebrewQ = prepareSvg(
+    '<svg width="200" height="140"><textbox x="10" y="10" width="90" height="120" font-size="20" min-font-size="20">שלום? מה נשמע</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const whqSpans = [...wrappedHebrewQ.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const whqLine1 = whqSpans.filter(s => s.y === whqSpans[0]!.y && s.text.trim().length > 0);
+  assert.deepEqual(whqLine1.map(s => s.text), ["?", "שלום"]);
+  assert.ok(whqLine1[0]!.x < whqLine1[1]!.x, `question mark must sit at the visual left end of wrapped RTL line 1: ${JSON.stringify(whqLine1)}`);
+
+  const wrappedArabicComma = prepareSvg(
+    '<svg width="200" height="140"><textbox x="10" y="10" width="100" height="120" font-size="20" min-font-size="20">مرحبا، كيف حالك</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const wacSpans = [...wrappedArabicComma.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const wacLine1 = wacSpans.filter(s => s.y === wacSpans[0]!.y && s.text.trim().length > 0);
+  assert.deepEqual(wacLine1.map(s => s.text), ["،", "مرحبا"]);
+  assert.ok(wacLine1[0]!.x < wacLine1[1]!.x, `Arabic comma must sit at the visual left end of wrapped RTL line 1: ${JSON.stringify(wacLine1)}`);
+
+  // Multi-paragraph RTL/LTR cache keys must not collide when an LTR line's text matches an RTL slice coordinate.
+  const cacheCollision = prepareSvg(
+    '<svg width="400" height="120"><textbox x="10" y="10" width="300" height="100" font-size="20">א.ב\n0:0:3</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const ccSpans = [...cacheCollision.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const ccYs = [...new Set(ccSpans.map(s => s.y))];
+  assert.equal(ccYs.length, 2, `expected 2 lines for "א.ב\\n0:0:3", got ${JSON.stringify(ccSpans)}`);
+  assert.deepEqual(ccSpans.filter(s => s.y === ccYs[0]).map(s => s.text), ["ב", ".", "א"]);
+  assert.deepEqual(ccSpans.filter(s => s.y === ccYs[1]).map(s => s.text), ["0:0:3"]);
+
+  // Wrapping "X א  \u200c ב" right before `ב` resets trailing spaces + ZWNJ cleanly to level 0 after `א`
+  // instead of shifting the trailing spaces between `X` and `א`.
+  const zwnjWrapped = prepareSvg(
+    '<svg width="200" height="140"><textbox x="10" y="10" width="76" height="120" font-size="20" min-font-size="20">X א  \u200c ב</textbox></svg>',
+    undefined,
+    mockMeasure,
+  );
+  const zwSpans = [...zwnjWrapped.svg.matchAll(/<tspan x="([^"]+)" y="([^"]+)"[^>]*>([^<]+)<\/tspan>/g)]
+    .map(m => ({ x: Number(m[1]), y: m[2]!, text: m[3]! }));
+  const zwYs = [...new Set(zwSpans.map(s => s.y))];
+  assert.equal(zwYs.length, 2, `expected 2 lines when wrapping before ב, got ${JSON.stringify(zwSpans)}`);
+  const zwLine1 = zwSpans.filter(s => s.y === zwYs[0]);
+  assert.deepEqual(zwLine1.map(s => s.text), ["X ", "א", "  \u200c "]);
+  assert.ok(zwLine1[0]!.x < zwLine1[1]!.x && zwLine1[1]!.x < zwLine1[2]!.x, `trailing spaces must stay after א: ${JSON.stringify(zwLine1)}`);
+  assert.deepEqual(zwSpans.filter(s => s.y === zwYs[1]).map(s => s.text), ["ב"]);
+
   // letter-spacing preserves one gap between adjacent chunks (for both px and em) without adding trailing overhang.
   const lsPx = prepareSvg(
     '<svg width="700" height="80"><textbox x="10" y="10" width="680" height="60" font-size="20" letter-spacing="6px">Welcome, محمد علي!</textbox></svg>',
@@ -303,14 +407,16 @@ test("textbox inherits styles, locks layout style, passes through visual attribu
   const thaiWords = splitBreakOpportunities("สวัสดีครับยินดีต้อนรับสู่เซิร์ฟเวอร์ของเรา");
   for (const line of thaiLines) assert.ok(thaiWords.some(word => line.startsWith(word)), `line "${line}" starts at a word boundary`);
 
-  // An own style="baseline-shift:…" is dropped and the locked declaration wins.
+  // An own style="baseline-shift:…;direction:rtl;unicode-bidi:bidi-override" is dropped and locked declarations win.
   const shifted = prepareSvg(
-    '<svg width="400" height="80"><textbox x="10" y="10" width="300" height="60" font-size="20" style="baseline-shift:10px;opacity:0.5">Shift</textbox></svg>',
+    '<svg width="400" height="80"><textbox x="10" y="10" width="300" height="60" font-size="20" style="baseline-shift:10px;direction:rtl;unicode-bidi:bidi-override;opacity:0.5">Shift</textbox></svg>',
     undefined,
     mockMeasure,
   );
   assert.doesNotMatch(shifted.svg, /baseline-shift:10px/);
-  assert.match(shifted.svg, /opacity:0\.5;[^"]*baseline-shift:0/);
+  assert.doesNotMatch(shifted.svg, /direction:rtl/);
+  assert.doesNotMatch(shifted.svg, /unicode-bidi:bidi-override/);
+  assert.match(shifted.svg, /opacity:0\.5;[^"]*baseline-shift:0;direction:ltr;unicode-bidi:normal/);
 
   // Measurement-budget error identifies the offending textbox by index, id, and coordinates.
   let calls = 0;
@@ -804,6 +910,13 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       "فاطمة ★",
       "שלום (עולם)",
       "שלום 42 עולם",
+      "محمد 🩷 علي",
+      "שלום 🫶 עולם",
+      "محمد 🫠 2",
+      "محمد، 2024",
+      "مرحبا، 🔥 أهلا",
+      "نعم، ★ لا",
+      "محمد، علي",
     ];
     for (const sample of bidiSamples) {
       const { buffer } = await renderPng(
@@ -842,6 +955,69 @@ test("the renderer Worker draws text, inherits styles, renders italic/symbols/em
       arabicNumStats.rightInk > arabicNumStats.leftInk * 1.2,
       `expected "شسشس 1" to place narrow "1" on the left and wide "شسشس" on the right: ${JSON.stringify(arabicNumStats)}`,
     );
+
+    // Pixel-level RTL check for Arabic Mathematical Alphabetic Symbols (U+1EE00 narrow alef + U+1EE01 wide beh):
+    // logical "𞸀𞸁" must be shaped RTL once by resvg (wide 𞸁 on the LEFT, narrow 𞸀 on the RIGHT), never double-reversed.
+    const glyphSegments = async (pngBuf: Buffer) => {
+      const { data, info } = await sharp(pngBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      const colInk = new Array<number>(info.width).fill(0);
+      for (let y = 0; y < info.height; y++) {
+        for (let x = 0; x < info.width; x++) {
+          if (data[(y * info.width + x) * 4 + 3]! > 20) colInk[x]!++;
+        }
+      }
+      const segs: Array<{ x: number; width: number }> = [];
+      let start = -1;
+      for (let x = 0; x < info.width; x++) {
+        if (colInk[x]! > 0 && start < 0) start = x;
+        else if (colInk[x]! === 0 && start >= 0) {
+          segs.push({ x: start, width: x - start });
+          start = -1;
+        }
+      }
+      if (start >= 0) segs.push({ x: start, width: info.width - start });
+      return segs;
+    };
+    const [{ buffer: mathRtlAB }, { buffer: mathRtlBA }] = await Promise.all([
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">𞸀𞸁</textbox></svg>'),
+      renderPng('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">𞸁𞸀</textbox></svg>'),
+    ]);
+    assert.equal(await countTofuBoxes(mathRtlAB), 0);
+    assert.equal(await countTofuBoxes(mathRtlBA), 0);
+    await assertAllInkInsideBoxes(mathRtlAB, [[10, 10, 300, 60]]);
+    await assertAllInkInsideBoxes(mathRtlBA, [[10, 10, 300, 60]]);
+    const [mathRtlABSegs, mathRtlBASegs] = await Promise.all([glyphSegments(mathRtlAB), glyphSegments(mathRtlBA)]);
+    assert.equal(mathRtlABSegs.length, 2, `expected 2 glyphs for "𞸀𞸁", got ${JSON.stringify(mathRtlABSegs)}`);
+    assert.equal(mathRtlBASegs.length, 2, `expected 2 glyphs for "𞸁𞸀", got ${JSON.stringify(mathRtlBASegs)}`);
+    assert.ok(
+      mathRtlABSegs[0]!.width > mathRtlABSegs[1]!.width * 3,
+      `expected "𞸀𞸁" to draw wide 𞸁 on the left and narrow 𞸀 on the right: ${JSON.stringify(mathRtlABSegs)}`,
+    );
+    assert.ok(
+      mathRtlBASegs[1]!.width > mathRtlBASegs[0]!.width * 3,
+      `expected "𞸁𞸀" to draw narrow 𞸀 on the left and wide 𞸁 on the right: ${JSON.stringify(mathRtlBASegs)}`,
+    );
+
+    // Pixel-level check for Arabic comma at the edge of an odd-level Arabic run ("محمد، 2024"):
+    // `،` must sit between `2024` and `محمد` (not at the far right edge of `محمد`).
+    const { buffer: arabicCommaNum } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80"><textbox x="10" y="10" width="300" height="60" font-size="40">محمد، 2024</textbox></svg>',
+    );
+    const acnSegs = await glyphSegments(arabicCommaNum);
+    // Rightmost glyph segment is the wide Arabic word `محمد` (~88px), NOT the narrow 6px comma `،`.
+    assert.ok(
+      acnSegs.length >= 3 && acnSegs.at(-1)!.width > 40,
+      `expected "محمد، 2024" to place wide محمد at the far right (not trailing comma): ${JSON.stringify(acnSegs)}`,
+    );
+
+    // Wrapped RTL paragraph renders cleanly inside its box with zero tofu boxes.
+    const { buffer: wrappedRtl } = await renderPng(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160">' +
+        '<textbox x="20" y="16" width="160" height="120" font-size="28" min-font-size="24">مرحبا، كيف حالك</textbox>' +
+      "</svg>",
+    );
+    assert.equal(await countTofuBoxes(wrappedRtl), 0);
+    await assertAllInkInsideBoxes(wrappedRtl, [[20, 16, 160, 120]]);
 
     // Emoji spacing regression: spaces and digits next to emoji must use Noto Sans (~0.26em space, ~0.57em digit),
     // NOT NotoEmoji.ttf's 1.27em glyphs.

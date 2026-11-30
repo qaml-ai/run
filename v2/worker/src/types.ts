@@ -63,8 +63,6 @@ export interface Env {
   CAMELFS_URL?: string;
   CAMELFS_SIGNING_KEY?: string;
   CAMELFS_DEV_TOKEN?: string;
-  CAMELFS_SELF_URL?: string;
-  CAMELFS_INTERNAL_SECRET?: string;
   CAMELFS_CONTAINER_URL?: string;
   /** Authentication for the local daemon override only; production uses a per-container DO token. */
   CAMELFS_CONTAINER_TOKEN?: string;
@@ -102,7 +100,7 @@ export interface Env {
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;
 }
 
-export type AuthKind = "admin" | "tenant" | "agent";
+export type AuthKind = "admin" | "tenant" | "oauth" | "agent";
 
 export interface AuthContext {
   kind: AuthKind;
@@ -267,6 +265,7 @@ export interface AgentConfig {
   thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
   instructions: string;
+  language?: string | null;
   definition?: string | null;
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
@@ -292,6 +291,7 @@ export interface AgentUpsertInput {
   thinkingLevel?: AgentChange["thinkingLevel"];
   keyScope?: string | null;
   instructions?: string;
+  language?: string | null;
   definition?: string;
   tools?: CustomToolSpec[];
   mcpServers?: McpServerSpec[];

@@ -5,6 +5,8 @@ import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
+import { languageInput } from "./lib/language.ts";
+import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import {
@@ -1090,7 +1092,11 @@ export class TenantDO extends DurableObject<Env> {
 
     let scopes = ["*"];
     try {
-      scopes = JSON.parse(row.scopes_json) as string[];
+      const parsed: unknown = JSON.parse(row.scopes_json);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const cleaned = parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+        if (cleaned.length > 0) scopes = cleaned;
+      }
     } catch {
       scopes = ["*"];
     }
@@ -1798,6 +1804,9 @@ export class TenantDO extends DurableObject<Env> {
         .exec<{ id: string }>(`SELECT id FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, input.refId)
         .toArray();
       if (existing.length === 0) {
+        const currentProfile = this.readProfileOrNull();
+        if (!currentProfile) return;
+        const currentBalance = currentProfile.balanceUsd;
         // MONEY: Record the infra-credit draw, the usage charge, and any internal reserve grant atomically.
         // A BYOK settlement's costUsd is infra (VM) cost: infra credit covers it first, then the remainder is
         // clamped to the balance so BYOK never drives platform balanceUsd negative.
@@ -1825,9 +1834,9 @@ export class TenantDO extends DurableObject<Env> {
           platformDue = roundUsd(Math.max(0, rawCharge - infraCoveredUsd));
         }
         const charge = isByok
-          ? Number(Math.min(Math.max(0, profile.balanceUsd), platformDue).toFixed(8))
+          ? Math.min(Math.max(0, currentBalance), roundUsd(platformDue))
           : rawCharge;
-        const remaining = profile.balanceUsd - charge;
+        const remaining = currentBalance - charge;
         this.ctx.storage.sql.exec(
           `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
            VALUES (?1, ?2, ?3, 'usage', ?4, ?5)`,
@@ -1873,7 +1882,7 @@ export class TenantDO extends DurableObject<Env> {
             input.agentId,
           );
         }
-        const reserve = platformCreditReserve(this.env, profile.id);
+        const reserve = platformCreditReserve(this.env, currentProfile.id);
         if (reserve && remaining < 15) {
           this.ctx.storage.sql.exec(
             `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
@@ -2052,6 +2061,14 @@ export class TenantDO extends DurableObject<Env> {
   ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
     this.requireProfile();
     const normalizedConfig: AgentUpsertInput = { ...config };
+    if (normalizedConfig.language !== undefined) {
+      const normalizedLanguage = languageInput(normalizedConfig.language);
+      if (normalizedLanguage === null) {
+        delete normalizedConfig.language;
+      } else {
+        normalizedConfig.language = normalizedLanguage;
+      }
+    }
     if (normalizedConfig.compactOnIdle !== undefined) {
       const normalized = normalizeCompactOnIdleConfig(normalizedConfig.compactOnIdle);
       if (normalized === null || normalized === undefined) {
@@ -2425,7 +2442,8 @@ export class TenantDO extends DurableObject<Env> {
     balanceUsd: number;
     created: boolean;
     agentId: string;
-    sealedToken: string;
+    canReceiveAgentToken: boolean;
+    sealedToken?: string;
     model: string;
     keyScope: string | null;
     repoId: string | null;
@@ -2456,11 +2474,23 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     // The HTTP boundary verifies the admin secret before making this RPC.
+    let allowAgentToken = true;
     if (params.credKind !== "admin") {
       const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
       if (!verified) {
         throw new ApiError(401, "unauthorized", "Invalid API key");
       }
+      const callerAuth: AuthContext = {
+        kind: "tenant",
+        tenantId: verified.tenantId,
+        keyId: verified.keyId,
+        scopes: verified.scopes,
+      };
+      assertScope(callerAuth, "agent:admin");
+      if (params.preacquireRunId || typeof params.input.prompt === "string") {
+        assertScope(callerAuth, "agent:run");
+      }
+      allowAgentToken = canReceiveAgentToken(callerAuth);
     }
 
     const txResult = this.ctx.storage.transactionSync(() => {
@@ -2602,7 +2632,8 @@ export class TenantDO extends DurableObject<Env> {
       balanceUsd: profile.balanceUsd,
       created: txResult.created,
       agentId: txResult.agentId,
-      sealedToken: txResult.sealedToken,
+      canReceiveAgentToken: allowAgentToken,
+      ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
       model: txResult.model,
       keyScope: txResult.keyScope,
       repoId: txResult.repoId,
@@ -2660,6 +2691,9 @@ export class TenantDO extends DurableObject<Env> {
         keyId: verified.keyId,
         scopes: verified.scopes,
       };
+      if (params.operation) {
+        assertScope(auth, `agent:${params.operation}`);
+      }
     } else {
       const verified = this.verifyAgentTokenSync(
         profile,
@@ -2675,6 +2709,9 @@ export class TenantDO extends DurableObject<Env> {
       };
       if (params.operation === "admin") {
         throw new ApiError(403, "forbidden", "Agent token cannot perform admin operations");
+      }
+      if (params.keyScopeOverride !== undefined) {
+        throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
       }
     }
 
@@ -3757,7 +3794,8 @@ export class TenantDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_console_accounts_email
+      DROP INDEX IF EXISTS idx_console_accounts_email;
+      CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
       CREATE TABLE IF NOT EXISTS console_identities (
         identity_key TEXT PRIMARY KEY,
@@ -3906,6 +3944,10 @@ export class TenantDO extends DurableObject<Env> {
       // Usernames can be recycled. A new account can authenticate by its stable
       // provider ID without transferring an older account's username alias.
       if (key.startsWith("github_login:")) return;
+      if (key.startsWith("email:")) {
+        console.warn({ code: "oauth_email_identity_conflict", message: "Existing email identity retained" });
+        return;
+      }
       throw new ApiError(409, "identity_conflict", "This sign-in identity changed during account creation. Please sign in again.");
     }
     this.ctx.storage.sql.exec(
@@ -3965,6 +4007,8 @@ export class TenantDO extends DurableObject<Env> {
     identityKeys: string[];
     email?: string | null;
     verifiedEmails?: string[];
+    unclaimedGithubLogin?: string | null;
+    rejectPasswordLink?: boolean;
   }): Promise<{
     id: string;
     tenantId: string;
@@ -3977,7 +4021,9 @@ export class TenantDO extends DurableObject<Env> {
     providerVerifiedEmails?: string[];
   } | null> {
     this.ensureConsoleAccountTables();
-    const byIdent = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
+    const lookupKeys = input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : [...input.identityKeys];
+    if (input.unclaimedGithubLogin && !lookupKeys.some(key => key.startsWith("github_login:"))) lookupKeys.push(`github_login:${input.unclaimedGithubLogin.trim().toLowerCase()}`);
+    const byIdent = this.findConsoleAccountByIdentityKeys(lookupKeys, input.verifiedEmails);
     if (byIdent) {
       const key = this.consoleOAuthKey(input.identityKeys);
       const proof = key ? this.ctx.storage.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
@@ -3985,7 +4031,7 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (input.email) {
       const row = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, input.email)
+        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
         .toArray()[0];
       if (row) {
         const account = this.readConsoleAccountById(row.id);
@@ -4008,6 +4054,8 @@ export class TenantDO extends DurableObject<Env> {
     sealedConsoleKey?: string | null;
     requireNewEmail?: boolean;
     verifiedEmails?: string[];
+    unclaimedGithubLogin?: string | null;
+    rejectPasswordLink?: boolean;
   }): Promise<{
     id: string;
     tenantId: string;
@@ -4022,11 +4070,11 @@ export class TenantDO extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       let existing = input.accountId ? this.readConsoleAccountById(input.accountId) : null;
       if (!existing) {
-        existing = this.findConsoleAccountByIdentityKeys(input.identityKeys, input.verifiedEmails);
+        existing = this.findConsoleAccountByIdentityKeys(input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
       }
       if (!existing && input.email) {
         const row = this.ctx.storage.sql
-          .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 LIMIT 1`, input.email)
+          .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
           .toArray()[0];
         if (row) existing = this.readConsoleAccountById(row.id);
       }
@@ -4047,15 +4095,17 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
 
+      const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
+
       if (existing) {
         const oauthKey = this.consoleOAuthKey(input.identityKeys);
         const stableMatch = oauthKey && this.ctx.storage.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
         const skippedEmails = new Set<string>();
         const identityKeys = input.identityKeys.filter(key => {
-          if (!stableMatch || !key.startsWith("email:")) return true;
+          if (!stableMatch || (!key.startsWith("email:") && !key.startsWith("oauth_email:"))) return true;
           const owner = this.ctx.storage.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
           if (!owner || owner.account_id === existing.id) return true;
-          skippedEmails.add(key.slice(6));
+          skippedEmails.add(key.slice(key.startsWith("oauth_email:") ? "oauth_email:".length : "email:".length));
           console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
           return false;
         });
@@ -4064,7 +4114,9 @@ export class TenantDO extends DurableObject<Env> {
         const nextName = input.name ?? existing.name ?? null;
         const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
         const nextPasswordSalt = input.passwordSalt ?? existing.passwordSalt ?? null;
-        const nextKey = input.sealedConsoleKey ?? existing.sealedConsoleKey ?? null;
+        const nextKey =
+          existing.sealedConsoleKey ??
+          (existing.tenantId === input.tenantId ? (input.sealedConsoleKey ?? null) : null);
         this.ctx.storage.sql.exec(
           `UPDATE console_accounts
            SET email = ?1, login = ?2, name = ?3, password_hash = ?4, password_salt = ?5,
@@ -4084,6 +4136,7 @@ export class TenantDO extends DurableObject<Env> {
           this.saveConsoleIdentity(key, existing.id, now);
         }
         this.saveConsoleIdentityProof(input.identityKeys, existing.id, input.verifiedEmails);
+        if (bindsImmutableGithubId) this.ctx.storage.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", existing.id);
         return {
           id: existing.id,
           tenantId: existing.tenantId,

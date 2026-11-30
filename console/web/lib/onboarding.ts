@@ -33,7 +33,7 @@ export function codeSteps({
   agents?: AgentSummary[];
   usage?: UsageResponse;
 }): Step[] {
-  const ran = (usage?.days ?? []).some(row => row.responses > 0);
+  const ran = (usage?.days ?? []).some(row => (!row.kind || row.kind === "turn") && row.responses > 0);
   return [
     { id: "try", label: "Try an agent right here", done: !!agents?.length && ran },
     { id: "key", label: "Create an API key", done: !!tokens?.length },

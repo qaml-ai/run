@@ -778,12 +778,55 @@ async function issueTokensForGrant(
   };
 }
 
+export type OAuthResourceTarget =
+  | { kind: "unbound" }
+  | { kind: "tenant"; origin: string }
+  | { kind: "agent"; origin: string; agentRef: string }
+  | { kind: "ops"; origin: string }
+  | { kind: "unknown" };
+
+export type OAuthExpectedAudience =
+  | { kind: "tenant"; origin?: string }
+  | {
+      kind: "agent";
+      origin?: string;
+      matchesAgent: (tenantId: string, agentRef: string) => Promise<boolean> | boolean;
+    };
+
 function isOpsMcpResource(resource: string | null | undefined): boolean {
   if (!resource) return false;
   try {
-    return new URL(resource).pathname === "/ops/mcp";
+    return (new URL(resource).pathname.replace(/\/+$/, "") || "/") === "/ops/mcp";
   } catch {
     return false;
+  }
+}
+
+export function normalizeHostedOrigin(originOrUrl: string): string {
+  try {
+    const url = new URL(originOrUrl);
+    const host = url.hostname === "agents.camelai.dev" ? "run.camelai.com" : url.hostname;
+    return `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}`;
+  } catch {
+    return originOrUrl.replace(/\/+$/, "");
+  }
+}
+
+export function parseOAuthResourceTarget(resource: string | null | undefined): OAuthResourceTarget {
+  if (resource == null || resource === "") return { kind: "unbound" };
+  try {
+    const url = new URL(resource);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    const origin = normalizeHostedOrigin(url.origin);
+    if (path === "/ops/mcp") return { kind: "ops", origin };
+    if (path === "/" || path === "/mcp" || path === "/v2/mcp") return { kind: "tenant", origin };
+    const agentMatch = /^\/v2\/agents\/([^/]+)\/mcp$/.exec(path);
+    if (agentMatch?.[1]) {
+      return { kind: "agent", origin, agentRef: decodeURIComponent(agentMatch[1]) };
+    }
+    return { kind: "unknown" };
+  } catch {
+    return { kind: "unknown" };
   }
 }
 
@@ -792,8 +835,7 @@ function normalizeHostedResource(resource: string | null | undefined): string | 
   try {
     const url = new URL(resource);
     const path = url.pathname.replace(/\/+$/, "") || "/";
-    const host = url.hostname === "agents.camelai.dev" ? "run.camelai.com" : url.hostname;
-    return `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}${path}`;
+    return `${normalizeHostedOrigin(url.origin)}${path}`;
   } catch {
     return resource;
   }
@@ -824,7 +866,7 @@ export async function resolveOAuthAccessToken(
   env: Env,
   token: string,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  expectedResource?: string,
+  expectedResource?: string | OAuthExpectedAudience,
 ): Promise<ResolvedOAuthToken | null> {
   if (!token.startsWith(OAUTH_ACCESS_PREFIX)) return null;
   const hash = await sha256Hex(token);
@@ -838,12 +880,29 @@ export async function resolveOAuthAccessToken(
   if (!grant || grant.revokedAt != null) {
     return null;
   }
-  if (expectedResource !== undefined) {
+  if (typeof expectedResource === "string") {
     // Ops requires an explicitly bound token. Legacy unbound tokens cannot authorize it.
     if (record.resource !== expectedResource || grant.resource !== expectedResource) return null;
-  } else if (isOpsMcpResource(record.resource) || isOpsMcpResource(grant.resource)) {
-    // An ops grant must not authorize the hosted tenant or per-agent MCP servers.
-    return null;
+  } else {
+    if ((record.resource ?? null) !== (grant.resource ?? null)) return null;
+    const target = parseOAuthResourceTarget(grant.resource);
+    if (target.kind === "ops" || target.kind === "unknown") {
+      // An ops or unrecognized grant must not authorize hosted MCP or tenant APIs.
+      return null;
+    }
+    const expectedOrigin = expectedResource?.origin ? normalizeHostedOrigin(expectedResource.origin) : null;
+    if (!expectedResource || expectedResource.kind === "tenant") {
+      // Tenant-wide routes (REST API and /mcp, /v2/mcp) reject per-agent OAuth tokens.
+      if (target.kind === "agent") return null;
+      if (target.kind === "tenant" && expectedOrigin && target.origin !== expectedOrigin) return null;
+    } else if (expectedResource.kind === "agent") {
+      if (target.kind === "tenant") {
+        if (expectedOrigin && target.origin !== expectedOrigin) return null;
+      } else if (target.kind === "agent") {
+        if (expectedOrigin && target.origin !== expectedOrigin) return null;
+        if (!(await expectedResource.matchesAgent(grant.tenantId, target.agentRef))) return null;
+      }
+    }
   }
 
   // Throttled usedAt update (at most once per 5 minutes)

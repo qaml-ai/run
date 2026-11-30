@@ -64,7 +64,8 @@ test("OAuth ownership checks remain safe with a pre-upgrade username-trusting di
   assert.equal((await conflictingEmail.json() as { tenantId: string }).tenantId, seeded.tenantId);
   assert.equal((await account("email:password@example.com")).tenantId, passwordBefore.tenantId);
   const passwordLink = await oauth("password-claimant", "password-user", "password@example.com");
-  assert.equal(passwordLink.status, 409, await passwordLink.clone().text());
+  assert.equal(passwordLink.status, 200, await passwordLink.clone().text());
+  assert.notEqual((await passwordLink.json() as { tenantId: string }).tenantId, passwordBefore.tenantId, "old directory cannot merge OAuth into the password preclaim");
   assert.equal((await account("email:password@example.com")).sealedConsoleKey, passwordBefore.sealedConsoleKey);
   const passwordLogin = await post("/v2/admin/console/password-login", { email: "password@example.com", password: "test-password-long" });
   assert.equal(passwordLogin.status, 200, await passwordLogin.clone().text());

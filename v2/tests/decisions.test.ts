@@ -59,6 +59,11 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
         res.end(JSON.stringify({ error: { message: "synthetic upstream boom" } }));
         return;
       }
+      if (inputStr.includes("__INVALID_JSON__")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(sseOpenAIResponses("definitely not json {{{", 180, 35));
+        return;
+      }
 
       if (inputStr.includes("__SLOW_CONCURRENCY__")) {
         await new Promise((r) => setTimeout(r, 40));
@@ -147,6 +152,8 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
         VAULT_SECRET: "fixture-decisions-vault-32bytes!",
         DEFAULT_MODEL: "azure/gpt-6.1-terra",
         OPENAI_API_KEY: "platform-openai-fixture-key",
+        AZURE_OPENAI_LUNA_ENDPOINT: `http://127.0.0.1:${port}`,
+        AZURE_OPENAI_LUNA_API_KEY: "platform-azure-luna-key",
         CAMELFS_URL: "http://127.0.0.1:8790",
       },
       durable_objects: {
@@ -490,14 +497,96 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
     assert.equal(overMaxUsd.json.error?.code, "spend_limit");
   }
 
-  // 9. Verify usage settled on TenantDO
+  // 9. Verify BYOK usage settled on TenantDO at $0 platform charge (never double-charged!)
   {
     const billingRes = await worker.fetch(`${origin}/v2/billing`, {
       headers: { Authorization: `Bearer ${created.apiKey}` },
     });
     assert.equal(billingRes.status, 200);
-    const billing = (await billingRes.json()) as { usage: Array<{ model: string; runsCount: number }> };
+    const billing = (await billingRes.json()) as {
+      balanceUsd: number;
+      usage: Array<{ model: string; runsCount: number; costUsd: number }>;
+    };
     const miniUsage = billing.usage.find((u) => u.model === "openai/gpt-4.1-mini");
     assert.ok(miniUsage && miniUsage.runsCount >= 4, "expected openai/gpt-4.1-mini decision usage recorded");
+    assert.equal(miniUsage.costUsd, 0, "BYOK decisions must be recorded at $0 platform cost");
+    assert.equal(billing.balanceUsd, 10, "BYOK decisions must not debit platform balance");
+  }
+
+  // 10. Platform-key decisions gate $0 balance with 402; BYOK bypasses balance gate at $0
+  {
+    const zeroTenant = await CamelRun.createTenant({
+      baseUrl: origin,
+      adminKey,
+      name: "decisions-zero-tenant",
+      initialCreditsUsd: 0,
+      fetch: fetcher as any,
+    });
+    const postZero = async (payload: unknown) => {
+      const res = await worker.fetch(`${origin}/v2/decisions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${zeroTenant.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      return { status: res.status, json: (await res.json()) as Record<string, any> };
+    };
+
+    captured.length = 0;
+    for (const payload of [
+      { input: "Billing issue", choices: ["billing", "sales"] },
+      { state: "free nitro scam", questions: { spam: { type: "noul", instructions: "Is this spam?" } } },
+      { items: [{ state: "free nitro scam", questions: { spam: { type: "noul", instructions: "Is this spam?" } } }] },
+    ]) {
+      const res = await postZero(payload);
+      assert.equal(res.status, 402);
+      assert.equal(res.json.error?.code, "insufficient_credits");
+    }
+    assert.equal(captured.length, 0, "balance gate must block before any upstream LLM call");
+
+    // Configure BYOK key on the $0 tenant -> decisions succeed and balance stays $0
+    const byokSet = await worker.fetch(`${origin}/v2/providers/openai`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${zeroTenant.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ apiKey: "sk-zero-byok-decision", baseUrl: mockUrl }),
+    });
+    assert.equal(byokSet.status, 200);
+    const byokOk = await postZero({
+      state: "free nitro scam click here",
+      questions: { spam: { type: "noul", instructions: "Is this spam?" } },
+    });
+    assert.equal(byokOk.status, 200);
+    const zeroBilling = (await (
+      await worker.fetch(`${origin}/v2/billing`, { headers: { Authorization: `Bearer ${zeroTenant.apiKey}` } })
+    ).json()) as { balanceUsd: number };
+    assert.equal(zeroBilling.balanceUsd, 0);
+  }
+
+  // 11. Invalid JSON from decision model returns 502 decision_failed AND still settles consumed LLM tokens
+  {
+    const beforeBilling = (await (
+      await worker.fetch(`${origin}/v2/billing`, { headers: { Authorization: `Bearer ${created.apiKey}` } })
+    ).json()) as { balanceUsd: number };
+    const invalidRes = await postDecisions({
+      model: "azure/gpt-6-luna",
+      state: "__INVALID_JSON__ malformed output",
+      questions: { spam: { type: "noul", instructions: "Is this spam?" } },
+    });
+    assert.equal(invalidRes.status, 502);
+    assert.equal(invalidRes.json.error?.code, "decision_failed");
+    const afterBilling = (await (
+      await worker.fetch(`${origin}/v2/billing`, { headers: { Authorization: `Bearer ${created.apiKey}` } })
+    ).json()) as {
+      balanceUsd: number;
+      usage: Array<{ model: string; inputTokens: number; outputTokens: number; costUsd: number }>;
+    };
+    assert.ok(afterBilling.balanceUsd < beforeBilling.balanceUsd, "invalid JSON after LLM completion must still bill platform balance");
+    const lunaUsage = afterBilling.usage.find((u) => u.model === "azure/gpt-6-luna");
+    assert.ok(lunaUsage);
+    assert.equal(lunaUsage.inputTokens, 180);
+    assert.equal(lunaUsage.outputTokens, 35);
+    assert.ok(lunaUsage.costUsd > 0);
   }
 });

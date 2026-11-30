@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -13,11 +14,19 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/store"
+)
+
+const (
+	// MaxReadFileBytes caps one live DirReadFile slice so sparse/huge tenant files cannot OOM the daemon.
+	MaxReadFileBytes int64 = 16 * 1024 * 1024
+	// MaxGrepFileBytes caps individual files scanned by DirGrepFiles; larger files are skipped.
+	MaxGrepFileBytes int64 = 16 * 1024 * 1024
 )
 
 type Engine struct {
@@ -1450,8 +1459,11 @@ func ScanDirFiles(workspaceDir string) (map[string]MaterializedFile, error) {
 		}
 		data, info, err := root.ReadFile(rel)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
 				return nil
+			}
+			if errors.Is(err, safepath.ErrFileTooLarge) {
+				return apperr.InvalidRequestf("file %q exceeds maximum allowed size (%d bytes)", rel, safepath.DefaultMaxFileBytes)
 			}
 			return err
 		}
@@ -1463,6 +1475,9 @@ func ScanDirFiles(workspaceDir string) (map[string]MaterializedFile, error) {
 		return nil
 	})
 	if err != nil {
+		if _, ok := apperr.As(err); ok {
+			return nil, err
+		}
 		return nil, apperr.Internal("walk workspace dir", err)
 	}
 	return files, nil
@@ -1478,10 +1493,24 @@ func DirReadFile(workspaceDir, commitHash, rawPath string, offset, limit int64) 
 	if offset < 0 {
 		return nil, apperr.InvalidRequest("offset must be >= 0")
 	}
-	data, info, err := safepath.ReadFile(workspaceDir, normPath)
+	if limit < 0 {
+		return nil, apperr.InvalidRequest("limit must be >= 0")
+	}
+	root, err := safepath.OpenRoot(workspaceDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, apperr.NotFoundf("path %q not found", normPath)
+		}
+		return nil, apperr.InvalidRequestf("path %q is not a readable regular file", normPath)
+	}
+	defer root.Close()
+	slice, head, info, err := root.ReadFileRange(normPath, offset, limit, MaxReadFileBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, apperr.NotFoundf("path %q not found", normPath)
+		}
+		if errors.Is(err, safepath.ErrFileTooLarge) {
+			return nil, apperr.InvalidRequestf("file %q exceeds maximum read size (%d bytes); specify offset and limit", normPath, MaxReadFileBytes)
 		}
 		return nil, apperr.InvalidRequestf("path %q is not a readable regular file", normPath)
 	}
@@ -1489,7 +1518,22 @@ func DirReadFile(workspaceDir, commitHash, rawPath string, offset, limit int64) 
 	if info.Mode()&0o111 != 0 {
 		mode = ExecFileMode
 	}
-	return BuildReadResponse(commitHash, normPath, data, mode, offset, limit), nil
+	binary := bytes.IndexByte(head, 0) >= 0 || IsBinary(slice)
+	resp := &ReadResponse{
+		Commit: commitHash,
+		Path:   normPath,
+		Size:   info.Size(),
+		Mode:   mode,
+		Binary: binary,
+	}
+	if binary {
+		b64 := base64.StdEncoding.EncodeToString(slice)
+		resp.Base64 = &b64
+	} else {
+		str := string(slice)
+		resp.Content = &str
+	}
+	return resp, nil
 }
 
 // DirListEntries lists metadata without following links in the requested path
@@ -1604,7 +1648,7 @@ func DirGrepFiles(workspaceDir string, req GrepRequest) ([]GrepMatch, error) {
 	}
 	sort.Strings(allPaths)
 	for _, rel := range allPaths {
-		data, _, err := root.ReadFile(rel)
+		data, _, err := root.ReadFileLimit(rel, MaxGrepFileBytes)
 		if err != nil {
 			continue
 		}

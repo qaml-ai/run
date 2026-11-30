@@ -73,7 +73,7 @@ func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
 	var unmountDone, remountDone chan struct{}
 	t.Cleanup(func() {
 		if locked {
-			shell.mu.Unlock()
+			shell.procMu.Unlock()
 		}
 		for _, done := range []chan struct{}{unmountDone, remountDone} {
 			if done != nil {
@@ -86,9 +86,7 @@ func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
 			}
 		}
 		if remaining, ok := d.getSession("race-vm"); ok {
-			remaining.shell.mu.Lock()
-			remaining.shell.killLocked()
-			remaining.shell.mu.Unlock()
+			remaining.shell.Close()
 			_ = remaining.fuse.Close()
 		} else if unmountDone == nil {
 			_ = mount.Close()
@@ -98,7 +96,7 @@ func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("old workspace"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	shell.mu.Lock()
+	shell.procMu.Lock()
 	locked = true
 	unmounted := make(chan int, 1)
 	unmountDone = make(chan struct{})
@@ -138,7 +136,7 @@ func TestSameIDMountWaitsForUnmountDirectoryCleanup(t *testing.T) {
 		t.Fatal("remount completed during old shell cleanup")
 	default:
 	}
-	shell.mu.Unlock()
+	shell.procMu.Unlock()
 	locked = false
 	select {
 	case status := <-unmounted:

@@ -53,13 +53,13 @@ func TestLocalPauseOnlyTargetsItsVMSessionAndResumes(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := newPersistentShell(dir, nil)
-		p.mu.Lock()
+		p.procMu.Lock()
 		err = p.ensureStartedLocked()
-		p.mu.Unlock()
+		p.procMu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { p.mu.Lock(); p.killLocked(); p.mu.Unlock(); _ = os.RemoveAll(dir) })
+		t.Cleanup(func() { p.Close(); _ = os.RemoveAll(dir) })
 		return p
 	}
 	paused, other := newShell(), newShell()
@@ -102,5 +102,61 @@ func TestPauseAndResumeMissingSessionAreGone(t *testing.T) {
 		if response.Code != http.StatusGone {
 			t.Fatalf("missing session returned %d", response.Code)
 		}
+	}
+}
+
+func TestCloseKillsPausedShellAndDetachedChild(t *testing.T) {
+	dir, err := os.MkdirTemp("", "camelfs-close-paused-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	shell := newPersistentShell(dir, nil)
+	t.Cleanup(func() { shell.Close(); _ = os.RemoveAll(dir) })
+	result, err := shell.Exec(context.Background(), "setsid sleep 60 & echo $!", "", nil, 5)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("spawn detached child: %v %+v", err, result)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(result.Stdout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellPID := int(shell.processPID.Load())
+	if err := shell.pauseProcesses(false); err != nil {
+		t.Fatal(err)
+	}
+	waitStopped(t, shellPID, true)
+	waitStopped(t, childPID, true)
+	done := make(chan struct{})
+	go func() { shell.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked while the shell was paused")
+	}
+	for _, pid := range []int{shellPID, childPID} {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			raw, readErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+			if os.IsNotExist(readErr) {
+				break
+			}
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			fields := strings.Fields(string(raw)[strings.LastIndexByte(string(raw), ')')+1:])
+			if len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("paused process %d survived Close", pid)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if _, err := shell.Exec(context.Background(), "echo must-not-run", "", nil, 1); err != errShellClosed {
+		t.Fatalf("closed paused shell accepted another command: %v", err)
 	}
 }

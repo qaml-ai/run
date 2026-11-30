@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -9,14 +9,12 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
-const SECRET = "fixture-blob-signing-key";
-const capability = (lineage: string) => createHmac("sha256", SECRET).update(`camelfs-blob-v2:${lineage}`).digest("hex");
 const blobHash = (content: string) => createHash("sha256").update(`blob ${Buffer.byteLength(content)}\0${content}`).digest("hex");
 
-test("V2-L1: lineage capabilities and durable ownership close cross-tenant blob reads", async (t) => {
+test("V2-L4: container outbound binding enforces durable lineage ownership without blob credentials", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelfs-security-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const mounts: Array<{ lineage: string; blobBaseUrl: string; internalToken: string }> = [];
+  const mounts: Array<Record<string, unknown>> = [];
   const daemon = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += chunk;
@@ -36,8 +34,7 @@ test("V2-L1: lineage capabilities and durable ownership close cross-tenant blob 
     main: fileURLToPath(new URL("./fixtures/camelfs-security-worker.ts", import.meta.url)),
     vars: {
       ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault", DEFAULT_MODEL: "mock/default",
-      CAMELFS_BACKEND: "cloudflare", CAMELFS_INTERNAL_SECRET: SECRET,
-      CAMELFS_SELF_URL: "https://local-worker.test", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`,
+      CAMELFS_BACKEND: "cloudflare", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`,
       CAMELFS_CONTAINER_TOKEN: "fixture-daemon-token",
       CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "0", CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "0",
       CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
@@ -57,36 +54,54 @@ test("V2-L1: lineage capabilities and durable ownership close cross-tenant blob 
     assert.equal(res.status, 200, await res.clone().text());
     return res.json();
   };
-  const get = (lineage: string, hash: string, token = capability(lineage)) => worker.fetch(
-    `https://x.test/v2/internal/camelfs/lineages/${lineage}/objects/${hash}`,
-    { headers: { "X-Camelfs-Internal-Token": token } },
+  const get = (lineage: string, hash: string, options: { url?: string; method?: string; headers?: Record<string, string> } = {}) => worker.fetch(
+    `https://x.test/_security/${lineage}/blob`,
+    { method: "POST", body: JSON.stringify({ url: `http://camelfs.internal/objects/${hash}`, ...options }) },
   );
   for (const lineage of ["alice", "bob"]) {
     await call(lineage, "create");
     await call(lineage, "write", { puts: [{ path: "private.txt", content: `${lineage}-private` }] });
   }
+  for (const lineage of ["alice", "bob"]) await call(lineage, "flush");
   const aliceHash = blobHash("alice-private"), bobHash = blobHash("bob-private");
   const own = await get("alice", aliceHash);
   assert.equal(own.status, 200);
   assert.equal(await own.text(), "alice-private");
   assert.equal(own.headers.get("Cache-Control"), "private, no-store");
-  assert.equal((await get("bob", bobHash, capability("alice"))).status, 401, "capability cannot change lineage");
-  assert.equal((await get("alice", bobHash)).status, 404, "own capability cannot read another lineage's hash");
+  assert.equal((await get("alice", bobHash)).status, 404, "container binding cannot read another lineage's hash");
   const missing = await get("alice", "f".repeat(64));
   const foreign = await get("alice", bobHash);
   assert.equal(missing.status, foreign.status);
   assert.equal(await missing.text(), await foreign.text(), "foreign and missing are indistinguishable");
-  for (const token of [SECRET, capability("alice"), ""]) {
-    assert.equal((await worker.fetch(`https://x.test/v2/internal/camelfs/objects/${bobHash}`, {
-      headers: { "X-Camelfs-Internal-Token": token },
-    })).status, 404, "old route is dead for every token");
+  for (const path of [
+    `/v2/internal/camelfs/objects/${bobHash}`,
+    `/v2/internal/camelfs/lineages/bob/objects/${bobHash}`,
+  ]) {
+    assert.equal((await worker.fetch(`https://x.test${path}`, {
+      headers: { "X-Camelfs-Internal-Token": "previously-exposed-token" },
+    })).status, 404, "all public blob routes are deleted");
   }
-  assert.equal((await get("alice", aliceHash, SECRET)).status, 401, "old global token is not a capability");
+  assert.equal((await get("alice", bobHash, {
+    headers: { "X-Camel-Vm-Id": "bob", "X-Camelfs-Lineage": "bob", "X-Camelfs-Internal-Token": "anything" },
+  })).status, 404, "tenant headers cannot select another container or lineage");
+  for (const options of [
+    { url: `http://camelfs.internal/lineages/bob/objects/${bobHash}` },
+    { url: `http://camelfs.internal/objects/${bobHash}?lineage=bob` },
+    { url: `http://other.internal/objects/${aliceHash}` },
+    { method: "POST" },
+  ]) assert.equal((await get("alice", aliceHash, options)).status, 404);
   await call("alice", "flush");
   await call("alice", "forget");
+  await call("alice", "tree-loads");
   assert.equal((await get("alice", aliceHash)).status, 200, "legacy lineage backfills from its own refs");
+  assert.equal(await call("alice", "tree-loads"), 1, "first lookup backfills the unindexed ref tree once");
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await get("alice", `${i}`.repeat(64))).status, 404);
+  }
+  assert.equal(await call("alice", "tree-loads"), 0, "repeated 404 probes must skip already-indexed trees");
   for (const durability of ["serial_r2", "parallel_r2", "sqlite_async_r2"]) {
     await call("alice", "write", { puts: [{ path: "private.txt", content: durability }], durability });
+    await call("alice", "flush");
     assert.equal((await get("alice", blobHash(durability))).status, 200);
   }
   await call("alice", "flush");
@@ -98,11 +113,10 @@ test("V2-L1: lineage capabilities and durable ownership close cross-tenant blob 
   for (const lineage of ["alice", "bob"]) await call(lineage, "boot");
   assert.equal(mounts.length, 2);
   for (const mount of mounts) {
-    assert.equal(mount.internalToken, capability(mount.lineage));
-    assert.notEqual(mount.internalToken, SECRET);
-    assert.match(mount.blobBaseUrl, new RegExp(`/lineages/${mount.lineage}/objects$`));
+    assert.deepEqual(Object.keys(mount).sort(), ["commit", "env", "lineage", "ref", "tree", "vmId"]);
+    assert.ok(!("internalToken" in mount), "container receives no blob secret");
+    assert.ok(!("blobBaseUrl" in mount), "container cannot select its blob origin");
   }
-  assert.notEqual(mounts[0]!.internalToken, mounts[1]!.internalToken);
   await call("fork", "delete");
   assert.equal((await get("fork", blobHash("sqlite_async_r2"))).status, 404);
 });

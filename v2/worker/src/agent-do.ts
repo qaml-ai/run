@@ -3,11 +3,13 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
+import { resolveStoredLanguage } from "./lib/language.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage, type LifecycleJobContext } from "./pi/agent-engine.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
   ensureRunSettlementColumn,
+  flushAllSettlements,
   hasDueSettlement,
   hasUnreconciledRuns,
   reconcileUnsettledRuns,
@@ -15,7 +17,7 @@ import {
   settlementDueAt,
 } from "./pi/settlement-outbox.ts";
 import { parseRunFiles } from "./run-files.ts";
-import { computeNextScheduleDue, validateScheduleTimeZone } from "./schedules.ts";
+import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import {
   ApiError,
@@ -41,7 +43,11 @@ import {
   type StoredMessage,
   type ToolCallSummary,
 } from "./types.ts";
-import { deliverChannelReplyMessage, deliverWebhookMessage } from "./webhooks.ts";
+import {
+  deliverChannelReplyMessage,
+  deliverWebhookMessage,
+  WebhookRetryableError,
+} from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
@@ -98,6 +104,7 @@ export class AgentDO extends DurableObject<Env> {
   private activeRunId: string | null = null;
   private queueDrain: Promise<void> | null = null;
   private inputResumeWork: Promise<RunRecord> | null = null;
+  private readonly auxiliaryWork = new Set<Promise<unknown>>();
   private destroying = false;
   private storageGeneration = 0;
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
@@ -141,20 +148,28 @@ export class AgentDO extends DurableObject<Env> {
           this.activeRunId = runId;
         },
         getActiveRunId: () => this.activeRunId,
+        onRunTerminalInTx: (runId, replyText) => {
+          this.flushPendingChannelReplyInTx(runId, replyText);
+        },
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
-          const followerIds = this.followerIdsFor(runId);
-          if (followerIds.length > 0) {
-            const rec = this.materializeRunRecordOrNull(runId);
-            if (!rec) return;
-            this.finalizeFollowers(rec, followerIds);
-            for (const fid of followerIds) this.notifyRunWaiters(fid);
+          const rec = this.materializeRunRecordOrNull(runId);
+          if (rec) {
+            this.flushPendingChannelReply(runId, rec.text);
+            const followerIds = this.followerIdsFor(runId);
+            if (followerIds.length > 0) {
+              this.finalizeFollowers(rec, followerIds);
+              for (const fid of followerIds) {
+                this.flushPendingChannelReply(fid, rec.text);
+                this.notifyRunWaiters(fid);
+              }
+            }
           }
           if (!this.destroying && this.sqlReady) {
             this.ctx.waitUntil(this.drainRunQueue());
           }
         },
-        runWorkflow: (body) => this.runWorkflow(body),
+        runWorkflow: (body) => this.executeWorkflowInternal(body, true),
       });
     }
     return this.piEngine;
@@ -215,6 +230,11 @@ export class AgentDO extends DurableObject<Env> {
         required INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS idx_app_webhook_deliveries_due ON app_webhook_deliveries(next_attempt_at);
+      CREATE TABLE IF NOT EXISTS pending_channel_replies (
+        run_id TEXT PRIMARY KEY,
+        message_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS inputs (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -306,13 +326,16 @@ export class AgentDO extends DurableObject<Env> {
       this.lastIdleCompactedSeq = Number(idleCompactRow.v) || 0;
     }
 
-    // Recover queued runs persisted before an isolate restart.
-    if (!this.activeRunId && this.readConfigOrNull()) {
-      const hasQueued = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM runs WHERE status = 'queued' LIMIT 1`)
-        .toArray();
-      if (hasQueued.length > 0) {
-        this.ctx.waitUntil(this.drainRunQueue());
+    // Recover queued runs and any pending channel replies for already-terminal runs persisted before an isolate restart.
+    if (this.readConfigOrNull()) {
+      this.reconcilePendingChannelReplies();
+      if (!this.activeRunId) {
+        const hasQueued = this.ctx.storage.sql
+          .exec<{ id: string }>(`SELECT id FROM runs WHERE status = 'queued' LIMIT 1`)
+          .toArray();
+        if (hasQueued.length > 0) {
+          this.ctx.waitUntil(this.drainRunQueue());
+        }
       }
     }
   }
@@ -435,6 +458,164 @@ export class AgentDO extends DurableObject<Env> {
     );
     this.ctx.waitUntil(this.scheduleNextAlarm());
     return { id };
+  }
+
+  /**
+   * Durably registers an outbound channel reply for an async (`wait: false`) run so that
+   * when the run settles, the reply text is placed on `app_webhook_deliveries` and delivered
+   * with retries. If the run already settled before this RPC arrived, enqueues immediately.
+   */
+  async registerChannelReplyOnRunComplete(
+    runId: string,
+    template: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">,
+  ): Promise<{ queued: boolean }> {
+    this.ensureSql();
+    const existing = this.materializeRunRecordOrNull(runId);
+    if (
+      existing &&
+      (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled")
+    ) {
+      if (!existing.text) return { queued: false };
+      await this.enqueueOutboundDelivery({ ...template, replyText: existing.text });
+      return { queued: true };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO pending_channel_replies (run_id, message_json, created_at)
+       VALUES (?1, ?2, ?3)`,
+      runId,
+      JSON.stringify(template),
+      Date.now(),
+    );
+    return { queued: false };
+  }
+
+  private flushPendingChannelReplyInTx(runId: string, replyText: string): number {
+    if (this.destroying || !this.sqlReady) return 0;
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{ run_id: string; message_json: string }>(
+        `SELECT p.run_id, p.message_json
+         FROM pending_channel_replies p
+         LEFT JOIN runs r ON r.id = p.run_id
+         WHERE p.run_id = ?1 OR r.batched_into = ?1`,
+        runId,
+      )
+      .toArray();
+    if (rows.length === 0) return 0;
+    let enqueued = 0;
+    const now = Date.now();
+    for (const row of rows) {
+      const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
+      if (deleted.rowsWritten === 0) continue;
+      if (!replyText) continue;
+      const template = JSON.parse(row.message_json) as Omit<
+        Extract<QueueMessagePayload, { kind: "channel_reply" }>,
+        "replyText"
+      >;
+      const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
+        ...template,
+        replyText,
+      };
+      sql.exec(
+        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+        randomId("out", 16),
+        JSON.stringify(msg),
+        now,
+      );
+      enqueued++;
+    }
+    return enqueued;
+  }
+
+  private flushPendingChannelReply(runId: string, replyText: string): void {
+    const enqueued = this.flushPendingChannelReplyInTx(runId, replyText);
+    if (enqueued > 0) {
+      this.ctx.waitUntil(this.scheduleNextAlarm());
+    }
+  }
+
+  private hasReconcilablePendingChannelReplies(): boolean {
+    if (this.destroying || !this.sqlReady) return false;
+    return (
+      this.ctx.storage.sql
+        .exec(
+          `SELECT 1
+           FROM pending_channel_replies p
+           LEFT JOIN runs r ON r.id = p.run_id
+           LEFT JOIN runs pr ON pr.id = r.batched_into
+           WHERE r.id IS NULL
+              OR r.status IN ('completed', 'failed', 'cancelled')
+              OR pr.status IN ('completed', 'failed', 'cancelled')
+           LIMIT 1`,
+        )
+        .toArray().length > 0
+    );
+  }
+
+  /**
+   * Moves any `pending_channel_replies` whose run (or `batched_into` primary run) is already
+   * terminal into `app_webhook_deliveries`, so a DO crash between terminal run commit and
+   * `onRunSettled` can never strand a completed channel reply.
+   */
+  private reconcilePendingChannelReplies(scheduleAlarm = true, now = Date.now()): number {
+    if (this.destroying || !this.sqlReady) return 0;
+    const sql = this.ctx.storage.sql;
+    const rows = sql
+      .exec<{
+        run_id: string;
+        message_json: string;
+        status: string | null;
+        text: string | null;
+        primary_status: string | null;
+        primary_text: string | null;
+      }>(
+        `SELECT p.run_id, p.message_json, r.status, r.text,
+                pr.status AS primary_status, pr.text AS primary_text
+         FROM pending_channel_replies p
+         LEFT JOIN runs r ON r.id = p.run_id
+         LEFT JOIN runs pr ON pr.id = r.batched_into
+         WHERE r.id IS NULL
+            OR r.status IN ('completed', 'failed', 'cancelled')
+            OR pr.status IN ('completed', 'failed', 'cancelled')`,
+      )
+      .toArray();
+    if (rows.length === 0) return 0;
+
+    let enqueued = 0;
+    const moveRows = (): void => {
+      for (const row of rows) {
+        const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
+        if (deleted.rowsWritten === 0) continue;
+        const runIsTerminal =
+          row.status === "completed" || row.status === "failed" || row.status === "cancelled";
+        const replyText = runIsTerminal ? (row.text ?? "") : (row.primary_text ?? "");
+        if (!replyText) continue;
+        const template = JSON.parse(row.message_json) as Omit<
+          Extract<QueueMessagePayload, { kind: "channel_reply" }>,
+          "replyText"
+        >;
+        const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
+          ...template,
+          replyText,
+        };
+        sql.exec(
+          "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+          randomId("out", 16),
+          JSON.stringify(msg),
+          now,
+        );
+        enqueued++;
+      }
+    };
+    if (typeof this.ctx.storage.transactionSync === "function") {
+      this.ctx.storage.transactionSync(moveRows);
+    } else {
+      moveRows();
+    }
+    if (enqueued > 0 && scheduleAlarm) {
+      this.ctx.waitUntil(this.scheduleNextAlarm());
+    }
+    return enqueued;
   }
 
   async ensureAgentRepository(): Promise<{
@@ -1464,6 +1645,7 @@ export class AgentDO extends DurableObject<Env> {
       .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries")
       .one();
     if (delivery.due !== null) candidates.push(delivery.due);
+    if (this.hasReconcilablePendingChannelReplies()) candidates.push(now);
 
     const settlementDue = settlementDueAt(this.ctx.storage.sql);
     if (settlementDue !== null) candidates.push(settlementDue);
@@ -1580,6 +1762,7 @@ export class AgentDO extends DurableObject<Env> {
     ) {
       return true;
     }
+    if (this.hasReconcilablePendingChannelReplies()) return true;
     if (hasDueSettlement(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
       return true;
@@ -1719,7 +1902,18 @@ export class AgentDO extends DurableObject<Env> {
     return this.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
   }
 
+  private trackAuxiliaryWork<T>(fn: () => Promise<T>): Promise<T> {
+    const work = fn();
+    const settled = work.catch(() => {});
+    this.auxiliaryWork.add(settled);
+    void settled.finally(() => {
+      this.auxiliaryWork.delete(settled);
+    });
+    return work;
+  }
+
   private async runDreamJob(): Promise<void> {
+    if (this.destroying) return;
     const cfg = this.readConfigOrNull();
     if (!cfg || !cfg.dreaming?.enabled) return;
     if (this.activeRunId || this.hasQueuedRun()) {
@@ -1727,9 +1921,10 @@ export class AgentDO extends DurableObject<Env> {
       return;
     }
     const latest = await this.ensurePiEngine().getLatestMessageMeta();
+    if (this.destroying) return;
     try {
-      await this.ensurePiEngine().consolidateDream();
-      if (latest) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
+      await this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
+      if (latest && !this.destroying) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
     } catch (err) {
       // Marker stays put, so the next periodic tick retries.
       console.warn("Dream consolidation job errored", {
@@ -1740,6 +1935,7 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private async runIdleCompactionJob(payload: unknown): Promise<void> {
+    if (this.destroying) return;
     const cfg = this.readConfigOrNull();
     if (!cfg || !cfg.compactOnIdle?.enabled) return;
     const p = payload as { latestAt?: unknown; latestSeq?: unknown } | undefined;
@@ -1751,8 +1947,8 @@ export class AgentDO extends DurableObject<Env> {
       return;
     }
     try {
-      await this.ensurePiEngine().runIdleCompaction(cfg, latestAt);
-      if (Number.isFinite(latestSeq)) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
+      await this.trackAuxiliaryWork(() => this.ensurePiEngine().runIdleCompaction(cfg, latestAt));
+      if (Number.isFinite(latestSeq) && !this.destroying) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
     } catch (err) {
       console.warn("Idle alarm compaction errored", {
         agentId: cfg.id,
@@ -1770,121 +1966,143 @@ export class AgentDO extends DurableObject<Env> {
     const stopping = () => this.destroying || this.storageGeneration !== generation;
     const now = Date.now();
 
-    // 1. Expire stale pending human inputs
-    const expiredInputs = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        run_id: string;
-        tool_call_id: string;
-        prompt_json: string | null;
-      }>(
-        `SELECT id, run_id, tool_call_id, prompt_json FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
-        now,
-      )
-      .toArray();
-    for (const inp of expiredInputs) {
-      await this.expirePendingInputRow(inp, now);
-      if (stopping()) return;
-    }
-
-    this.reportStalledRuns(now);
-    this.ctx.waitUntil(this.drainRunQueue());
-
-    // 2. Clean up expired VM session leases
-    const expiredVms = this.ctx.storage.sql
-      .exec<{ branch: string; vm_id: string }>(
-        `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
-        now,
-      )
-      .toArray();
-    for (const vm of expiredVms) {
-      this.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
-      if (cfg.lineage) {
-        const cfs = new CamelFsClient(this.env, cfg.tenantId);
-        await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
+    try {
+      // 1. Expire stale pending human inputs
+      const expiredInputs = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          run_id: string;
+          tool_call_id: string;
+          prompt_json: string | null;
+        }>(
+          `SELECT id, run_id, tool_call_id, prompt_json FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
+          now,
+        )
+        .toArray();
+      for (const inp of expiredInputs) {
+        await this.expirePendingInputRow(inp, now);
         if (stopping()) return;
       }
-    }
 
-    // 3. Fire due schedules
-    const dueSchedules = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        interval_seconds: number | null;
-        cron_expr: string | null;
-        time_zone: string | null;
-        prompt: string;
-      }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
-      .toArray();
+      this.reportStalledRuns(now);
+      this.ctx.waitUntil(this.drainRunQueue());
 
-    for (const sch of dueSchedules) {
-      if (!sch.interval_seconds && !sch.cron_expr) {
-        this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
-      } else {
-        const nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
-        this.ctx.storage.sql.exec(
-          `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
-          nextDue,
-          sch.id,
-        );
-      }
-      try {
-        await this.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
-      } catch (error) {
-        if (!stopping()) throw error;
-      }
-      if (stopping()) return;
-    }
-
-    // 4. Idle dreaming consolidation
-    if (cfg.dreaming?.enabled && !this.activeRunId) {
-      const latestMsg = await this.ensurePiEngine().getLatestMessageMeta();
-      if (
-        latestMsg &&
-        latestMsg.seq > this.lastDreamedSeq &&
-        now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000
-      ) {
-        // The marker advances inside the job, only on success.
-        await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
-        if (stopping()) return;
-      }
-    }
-
-    // 5. Warm-cache idle compaction (threshold-gated)
-    if (
-      cfg.compactOnIdle?.enabled &&
-      cfg.compactOnIdle.idleSeconds > 0 &&
-      !this.activeRunId &&
-      this.ctx.storage.sql
-        .exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`)
-        .toArray().length === 0
-    ) {
-      const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
-      if (
-        state &&
-        state.latestSeq > this.lastIdleCompactedSeq &&
-        now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
-      ) {
-        const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-        if (state.activeTokens >= minTokens) {
-          await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
-            latestAt: state.latestAt,
-            latestSeq: state.latestSeq,
-          });
+      // 2. Clean up expired VM session leases
+      const expiredVms = this.ctx.storage.sql
+        .exec<{ branch: string; vm_id: string }>(
+          `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
+          now,
+        )
+        .toArray();
+      for (const vm of expiredVms) {
+        this.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
+        if (cfg.lineage) {
+          const cfs = new CamelFsClient(this.env, cfg.tenantId);
+          await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
           if (stopping()) return;
-        } else {
-          // Below the threshold there is nothing to run; remember we looked at this seq.
-          this.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
         }
       }
-    }
 
-    try {
+      // 3. Fire due schedules
+      const dueSchedules = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          interval_seconds: number | null;
+          cron_expr: string | null;
+          time_zone: string | null;
+          prompt: string;
+        }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
+        .toArray();
+
+      for (const sch of dueSchedules) {
+        if (!sch.interval_seconds && !sch.cron_expr) {
+          this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
+        } else {
+          let nextDue: number;
+          try {
+            nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
+          } catch (error) {
+            this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
+            console.warn(
+              JSON.stringify({
+                event: "schedule_disabled_invalid",
+                scheduleId: sch.id,
+                cronExpr: sch.cron_expr,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+            continue;
+          }
+          this.ctx.storage.sql.exec(
+            `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
+            nextDue,
+            sch.id,
+          );
+        }
+        try {
+          await this.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
+        } catch (error) {
+          if (stopping()) return;
+          console.error({
+            message: "Scheduled run failed to start",
+            agentId: cfg.id,
+            scheduleId: sch.id,
+            code: extractApiError(error)?.code,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (stopping()) return;
+      }
+
+      // 4. Idle dreaming consolidation
+      if (cfg.dreaming?.enabled && !this.activeRunId) {
+        const latestMsg = await this.ensurePiEngine().getLatestMessageMeta();
+        if (
+          latestMsg &&
+          latestMsg.seq > this.lastDreamedSeq &&
+          now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000
+        ) {
+          // The marker advances inside the job, only on success.
+          await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
+          if (stopping()) return;
+        }
+      }
+
+      // 5. Warm-cache idle compaction (threshold-gated)
+      if (
+        cfg.compactOnIdle?.enabled &&
+        cfg.compactOnIdle.idleSeconds > 0 &&
+        !this.activeRunId &&
+        this.ctx.storage.sql
+          .exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`)
+          .toArray().length === 0
+      ) {
+        const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
+        if (
+          state &&
+          state.latestSeq > this.lastIdleCompactedSeq &&
+          now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
+        ) {
+          const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
+          if (state.activeTokens >= minTokens) {
+            await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
+              latestAt: state.latestAt,
+              latestSeq: state.latestSeq,
+            });
+            if (stopping()) return;
+          } else {
+            // Below the threshold there is nothing to run; remember we looked at this seq.
+            this.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
+          }
+        }
+      }
+
       // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
       // retry charge-owed rows whose delivery to TenantDO failed.
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
       if (stopping()) return;
+      this.reconcilePendingChannelReplies(false, now);
       await this.deliverDueAppWebhooks(now, stopping);
     } finally {
       if (!stopping()) await this.scheduleNextAlarm();
@@ -1923,7 +2141,12 @@ export class AgentDO extends DurableObject<Env> {
           } else {
             console.warn({ message: "App turn webhook delivery retry", ...delivery });
           }
-          const delay = 1_000 * 2 ** Math.min(attempts, 8);
+          const backoffDelay = 1_000 * 2 ** Math.min(attempts, 8);
+          const retryAfterMs =
+            error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
+              ? error.retryAfterMs
+              : undefined;
+          const delay = retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay;
           this.ctx.storage.sql.exec(
             "UPDATE app_webhook_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
             Date.now() + delay,
@@ -2017,6 +2240,7 @@ export class AgentDO extends DurableObject<Env> {
           ? (incoming.keyScope?.trim() || null)
           : (existing?.keyScope ?? null),
       instructions: incoming.instructions ?? existing?.instructions ?? "",
+      language: resolveStoredLanguage(incoming.language, existing?.language),
       definition:
         incoming.definition !== undefined
           ? incoming.definition
@@ -2361,6 +2585,7 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.thinkingLevel !== undefined ? { thinkingLevel: cfg.thinkingLevel } : {}),
       keyScope: cfg.keyScope ?? null,
       instructions: cfg.instructions,
+      language: cfg.language ?? null,
       definition: cfg.definition,
       tools: cfg.tools,
       mcpServers: cfg.mcpServers,
@@ -2540,8 +2765,11 @@ export class AgentDO extends DurableObject<Env> {
     summary?: string;
     keepLast?: number;
   }): Promise<{ summary: string; upToSeq: number; compactedCount: number }> {
+    if (this.destroying) {
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    }
     this.ensureSql();
-    return this.ensurePiEngine().compactHistory(body);
+    return this.trackAuxiliaryWork(() => this.ensurePiEngine().compactHistory(body));
   }
 
   async resetContext(body?: {
@@ -2647,6 +2875,7 @@ export class AgentDO extends DurableObject<Env> {
       id: newAgentId,
       key: newKey,
       engine: "pi",
+      language: sourceCfg.language ?? null,
       ...(body?.instructions !== undefined ? { instructions: body.instructions } : {}),
       ...(body?.toolIdentity !== undefined ? { toolIdentity: body.toolIdentity } : {}),
       repoId: forkedRepoId,
@@ -2804,7 +3033,14 @@ export class AgentDO extends DurableObject<Env> {
       typeof body.intervalSeconds === "number" && body.intervalSeconds > 0
         ? Math.floor(body.intervalSeconds)
         : null;
-    const cronExpr = (body.cronExpr ?? body.cron)?.trim() || null;
+    if (
+      (body.cron !== undefined && typeof body.cron !== "string") ||
+      (body.cronExpr !== undefined && typeof body.cronExpr !== "string")
+    ) {
+      throw new ApiError(400, "invalid_request", "`cron`/`cronExpr` must be a string");
+    }
+    const rawCron = (body.cronExpr ?? body.cron)?.trim() || null;
+    const cronExpr = rawCron ? validateCronExpression(rawCron) : null;
     const timeZone = validateScheduleTimeZone(body.timeZone);
     let parsedRunAt: number | null = null;
     if (body.runAt !== undefined && body.runAt !== null && body.runAt !== "") {
@@ -2870,6 +3106,20 @@ export class AgentDO extends DurableObject<Env> {
     idempotencyKey?: string;
     wait?: boolean;
   }): Promise<WorkflowExecutionSummary> {
+    return this.executeWorkflowInternal(body, false);
+  }
+
+  private async executeWorkflowInternal(
+    body: {
+      code: string;
+      idempotencyKey?: string;
+      wait?: boolean;
+    },
+    insideActiveRun: boolean,
+  ): Promise<WorkflowExecutionSummary> {
+    if (this.destroying) {
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    }
     this.ensureSql();
     if (typeof body.code !== "string" || !body.code.trim()) {
       throw new ApiError(400, "invalid_request", "`code` is required");
@@ -2881,7 +3131,7 @@ export class AgentDO extends DurableObject<Env> {
       : `wf:${workflowId}`;
     const engine = this.ensurePiEngine();
 
-    return executeAgentWorkflow(
+    return this.trackAuxiliaryWork(() => executeAgentWorkflow(
       workflowId,
       scope,
       body.code,
@@ -2909,6 +3159,13 @@ export class AgentDO extends DurableObject<Env> {
           );
         },
         runAgentStep: async (prompt, opts) => {
+          if (insideActiveRun) {
+            throw new ApiError(
+              409,
+              "workflow_reentrant_agent",
+              "wf.agent() cannot be called from inside an active run on the same agent (would deadlock waiting for the current run). Run the workflow via POST /v2/agents/:id/workflows or delegate to a child agent instead.",
+            );
+          }
           const run = await this.enqueueOrRunPi({
             prompt,
             wait: true,
@@ -2932,7 +3189,7 @@ export class AgentDO extends DurableObject<Env> {
         env: this.env,
         instanceName: `${cfg.id}:wf:${workflowId}`,
       },
-    );
+    ));
   }
 
   async triggerDream(): Promise<{
@@ -2941,8 +3198,31 @@ export class AgentDO extends DurableObject<Env> {
     commit: string;
     summary: string;
   }> {
+    if (this.destroying) {
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    }
     this.ensureSql();
-    return this.ensurePiEngine().consolidateDream();
+    return this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
+  }
+
+  private async waitForAllBillableWork(): Promise<void> {
+    for (;;) {
+      const pending: Array<Promise<unknown>> = [];
+      if (this.queueDrain) pending.push(this.queueDrain.catch(() => {}));
+      if (this.inputResumeWork) pending.push(this.inputResumeWork.catch(() => {}));
+      for (const work of this.auxiliaryWork) pending.push(work);
+      if (this.piEngine) pending.push(this.piEngine.waitForActiveSettlement().catch(() => {}));
+      if (pending.length === 0) break;
+      await Promise.all(pending);
+      if (
+        !this.queueDrain &&
+        !this.inputResumeWork &&
+        this.auxiliaryWork.size === 0 &&
+        !(this.piEngine?.hasActiveSettlementWork())
+      ) {
+        break;
+      }
+    }
   }
 
   async destroyAgent(): Promise<{ deleted: true }> {
@@ -2950,15 +3230,39 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
     this.destroying = true;
+    let keepAlarmForSettlements = false;
     try {
       await this.abortRuns();
-      await Promise.all([this.queueDrain, this.inputResumeWork]);
+      await this.waitForAllBillableWork();
       const cfg = this.readConfigOrNull();
-      if (cfg) {
-        for (const hint of this.preRunHints.values()) {
-          this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+      const reconcileAndFlush = async () => {
+        if (cfg) {
+          for (const hint of this.preRunHints.values()) {
+            this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+          }
+          // MONEY: reconcile all terminal runs and flush every owed settlement to TenantDO before
+          // deleteAll() wipes SQLite. If any owed charge cannot be delivered, refuse deletion (503).
+          const billing = {
+            tenantId: cfg.tenantId,
+            agentId: cfg.id,
+            agentKey: cfg.key,
+            model: cfg.model,
+          };
+          while (hasUnreconciledRuns(this.ctx.storage.sql)) {
+            reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
+          }
         }
-      }
+        const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
+        if (remaining > 0) {
+          keepAlarmForSettlements = true;
+          throw new ApiError(
+            503,
+            "settlement_pending",
+            "Agent has unsettled usage charges that could not be delivered; retry deletion shortly",
+          );
+        }
+      };
+      await reconcileAndFlush();
       const vms = this.ctx.storage.sql
         .exec<{ vm_id: string }>(`SELECT vm_id FROM vm_session`)
         .toArray();
@@ -2972,6 +3276,9 @@ export class AgentDO extends DurableObject<Env> {
         await this.piEngine.dispose().catch(() => {});
         this.piEngine = null;
       }
+      // Final safety pass in case anything settled during teardown before deleteAll() wipes SQLite.
+      await this.waitForAllBillableWork();
+      await reconcileAndFlush();
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
       this.storageGeneration++;
@@ -2989,6 +3296,9 @@ export class AgentDO extends DurableObject<Env> {
       return { deleted: true };
     } finally {
       this.destroying = false;
+      if (keepAlarmForSettlements) {
+        await this.scheduleNextAlarm().catch(() => {});
+      }
     }
   }
 

@@ -75,7 +75,7 @@ func (d *daemonServer) handler(token string) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "daemon authentication required")
 			return
 		}
-		w.Header().Set("X-Camelfs-Daemon-Protocol", "2")
+		w.Header().Set("X-Camelfs-Daemon-Protocol", "3")
 		mux.ServeHTTP(&countingResponseWriter{ResponseWriter: w, count: &d.controlResponseBytes}, r)
 	})
 }

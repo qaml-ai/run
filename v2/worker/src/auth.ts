@@ -1,11 +1,21 @@
 import {
+  constantTimeEqual,
   parseAgentTokenIds,
   parseTenantApiKeyTenant,
   sha256Hex,
 } from "./crypto.ts";
+import {
+  assertCanMintScopes,
+  assertScope,
+  canReceiveAgentToken,
+  hasScope,
+  scopeGrants,
+} from "./lib/scopes.ts";
 import { OAUTH_ACCESS_PREFIX, resolveOAuthAccessToken } from "./oauth.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
+
+export { assertCanMintScopes, assertScope, canReceiveAgentToken, hasScope, scopeGrants };
 
 function extractRawToken(req: Request, allowQueryToken = false): string | null {
   const authHeader = req.headers.get("authorization") ?? req.headers.get("Authorization");
@@ -26,7 +36,7 @@ function extractRawToken(req: Request, allowQueryToken = false): string | null {
 export function verifyAdminHeader(env: Env, req: Request): boolean {
   const provided = req.headers.get("x-admin-key") ?? req.headers.get("X-Admin-Key");
   if (!provided || !env.ADMIN_SECRET) return false;
-  return provided === env.ADMIN_SECRET;
+  return constantTimeEqual(provided, env.ADMIN_SECRET);
 }
 
 export type ParsedRequestCredentials =
@@ -89,7 +99,7 @@ export async function authenticateRequest(
         throw new ApiError(401, "unauthorized", "Account no longer exists");
       }
       return {
-        kind: "tenant",
+        kind: "oauth",
         tenantId: oauth.tenantId,
         keyId: oauth.grantId,
         scopes: oauth.scopes,
@@ -134,10 +144,18 @@ export async function authenticateRequest(
   };
 }
 
-export function assertTenantScope(auth: AuthContext): void {
+export function assertTenantScope(
+  auth: AuthContext,
+  requiredScope: string | readonly string[] = "*",
+  options?: { disallowOAuth?: boolean },
+): void {
   if (auth.kind === "agent") {
     throw new ApiError(403, "forbidden", "Agent-scoped tokens cannot access tenant management routes");
   }
+  if (options?.disallowOAuth && auth.kind === "oauth") {
+    throw new ApiError(403, "forbidden", "OAuth tokens cannot access this endpoint");
+  }
+  assertScope(auth, requiredScope);
 }
 
 export function assertAgentAccess(
@@ -153,4 +171,5 @@ export function assertAgentAccess(
       throw new ApiError(403, "forbidden", "Agent token cannot modify configuration or delete agents");
     }
   }
+  assertScope(auth, `agent:${operation}`);
 }

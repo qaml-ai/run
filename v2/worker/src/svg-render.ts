@@ -113,15 +113,15 @@ function remainingBudgetMs(options: SvgRenderDeadlineOptions | undefined): numbe
   return remaining;
 }
 
-async function awaitWithRenderDeadline<T>(
+export async function awaitWithRenderDeadline<T>(
   promise: Promise<T>,
   options: SvgRenderDeadlineOptions | undefined,
 ): Promise<T> {
-  const remaining = remainingBudgetMs(options);
-  if (remaining === undefined) return promise;
-  const totalMs = options?.timeoutMs ?? LIMITS.renderTimeoutMs;
-  // Prevent unhandled rejections if the underlying operation fails after the deadline rejects.
+  if (options?.deadlineAt === undefined) return promise;
+  // Prevent unhandled rejections if the deadline already expired or rejects before the underlying operation fails.
   promise.catch(() => {});
+  const remaining = remainingBudgetMs(options)!;
+  const totalMs = options.timeoutMs ?? LIMITS.renderTimeoutMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(renderTimeoutError(totalMs)), remaining);

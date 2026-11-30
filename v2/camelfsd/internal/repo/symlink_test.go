@@ -2,11 +2,13 @@ package repo_test
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/qaml-ai/camelrun-next/camelfsd/internal/apperr"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/repo"
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/store"
 	localstore "github.com/qaml-ai/camelrun-next/camelfsd/internal/store/local"
@@ -90,5 +92,70 @@ func TestCommittedSymlinksReturnTargets(t *testing.T) {
 		if err != nil || got.Content == nil || *got.Content != want {
 			t.Fatalf("committed link %s: %+v, %v", entry.Path, got, err)
 		}
+	}
+}
+
+func TestWorkspaceReadsHandleSparseAndOversizedFiles(t *testing.T) {
+	workspace := t.TempDir()
+	// Create a 50 GiB sparse file with a short marker at offset 4 MiB.
+	const sparseSize int64 = 50 * 1024 * 1024 * 1024
+	f, err := os.Create(filepath.Join(workspace, "huge.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(sparseSize); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("NEEDLE"), 4*1024*1024); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "note.txt"), []byte("hello NEEDLE world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unbounded read of a 50 GiB sparse file must fail with invalid_request without OOM.
+	if _, err := repo.DirReadFile(workspace, "", "huge.bin", 0, 0); !apperr.IsCode(err, apperr.CodeInvalidRequest) {
+		t.Fatalf("unbounded DirReadFile(huge.bin) err = %v, want invalid_request", err)
+	}
+	// Excessive limit must also fail fast without OOM.
+	if _, err := repo.DirReadFile(workspace, "", "huge.bin", 0, repo.MaxReadFileBytes+1); !apperr.IsCode(err, apperr.CodeInvalidRequest) {
+		t.Fatalf("oversized-limit DirReadFile(huge.bin) err = %v, want invalid_request", err)
+	}
+	// Bounded offset+limit read must succeed and read only the requested slice.
+	got, err := repo.DirReadFile(workspace, "", "huge.bin", 4*1024*1024, 6)
+	if err != nil {
+		t.Fatalf("windowed DirReadFile(huge.bin) err = %v", err)
+	}
+	if !got.Binary || got.Size != sparseSize || got.Base64 == nil {
+		t.Fatalf("windowed DirReadFile(huge.bin) = %+v", got)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(*got.Base64)
+	if err != nil || string(decoded) != "NEEDLE" {
+		t.Fatalf("decoded slice = %q, %v", decoded, err)
+	}
+
+	// Text file offset+limit still returns Content cleanly.
+	txt, err := repo.DirReadFile(workspace, "", "note.txt", 6, 6)
+	if err != nil || txt.Binary || txt.Content == nil || *txt.Content != "NEEDLE" || txt.Size != 19 {
+		t.Fatalf("windowed text DirReadFile = %+v, %v", txt, err)
+	}
+
+	// DirGrepFiles must skip huge.bin without OOM and still find matches in note.txt.
+	matches, err := repo.DirGrepFiles(workspace, repo.GrepRequest{Pattern: "NEEDLE"})
+	if err != nil {
+		t.Fatalf("DirGrepFiles err = %v", err)
+	}
+	if len(matches) != 1 || matches[0].Path != "note.txt" {
+		t.Fatalf("DirGrepFiles matches = %+v, want only note.txt", matches)
+	}
+
+	// ScanDirFiles must reject huge.bin with invalid_request without OOM.
+	if _, err := repo.ScanDirFiles(workspace); !apperr.IsCode(err, apperr.CodeInvalidRequest) {
+		t.Fatalf("ScanDirFiles err = %v, want invalid_request", err)
 	}
 }

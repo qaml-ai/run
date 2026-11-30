@@ -1,6 +1,31 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
+import { decodeVmLineage, getObject } from "./objects.ts";
+
+declare global {
+  namespace Cloudflare {
+    interface GlobalProps { mainModule: typeof import("../index.ts"); }
+  }
+}
+
+const BLOB_HOST = "camelfs.internal";
+const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
+const DAEMON_PROTOCOL = 3;
+
+/** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
+export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const match = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (request.method !== "GET" || url.origin !== `http://${BLOB_HOST}` || url.search || !match) {
+      return new Response(null, { status: 404, headers: BLOB_HEADERS });
+    }
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (!ns || !this.ctx.props.containerId) return new Response(null, { status: 404, headers: BLOB_HEADERS });
+    return ns.get(ns.idFromString(this.ctx.props.containerId)).readBlob(match[1]!);
+  }
+}
 
 /**
  * CamelfsContainerDO wraps a single Cloudflare Container (`ctx.container`)
@@ -29,6 +54,46 @@ export const EXEC_CALL_GRACE_MS = 30_000;
 export class CamelfsContainerDO extends DurableObject<Env> {
   private readonly port = 8080;
   private starting?: Promise<Awaited<ReturnType<CamelfsContainerDO["startContainer"]>>>;
+  private blobInterceptorRegistered = false;
+
+  /** Called by the trusted Worker, never by a request originating inside the container. */
+  async initializeLineage(vmId: string): Promise<void> {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    const lineage = decodeVmLineage(vmId);
+    if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(vmId))) {
+      throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
+    }
+    const previous = await this.ctx.storage.get<string>("blob-lineage-v1");
+    if (previous && previous !== lineage) throw new Error("Container lineage cannot change");
+    if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
+  }
+
+  /** A protected hook also lets local tests exercise the real loopback binding without a VM. */
+  protected async interceptBlobRequests(container: Pick<Container, "interceptOutboundHttp">): Promise<void> {
+    await container.interceptOutboundHttp(BLOB_HOST, this.ctx.exports.CamelfsBlobGateway({
+      props: { containerId: this.ctx.id.toString() },
+    }));
+  }
+
+  async readBlob(hash: string): Promise<Response> {
+    const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
+    if (!/^[a-f0-9]{64}$/.test(hash)) return missing();
+    const lineage = await this.ctx.storage.get<string>("blob-lineage-v1");
+    if (!lineage) return missing();
+    const lineages = this.env.CAMELFS_LINEAGE_DO;
+    if (!lineages) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_LINEAGE_DO is not configured");
+    if (!await lineages.get(lineages.idFromName(lineage)).ownsBlob(hash)) return missing();
+    if (!this.env.CAMELFS_BUCKET) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET is not configured");
+    try {
+      const { data } = await getObject(this.env.CAMELFS_BUCKET, hash, "blob");
+      return new Response(data, {
+        headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", ETag: `"${hash}"` },
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return missing();
+      throw err;
+    }
+  }
 
   private ensureStarted(opts?: { enableInternet?: boolean }) {
     if (!this.starting) {
@@ -50,9 +115,18 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     const t0 = Date.now();
     let controlToken = await this.ctx.storage.get<string>("daemon-control-token-v1");
-    // An instance started before daemon authentication must never receive a control request.
-    if (container.running && !controlToken) await container.destroy();
+    const protocol = await this.ctx.storage.get<number>("daemon-protocol");
+    // Old images cannot use the fixed internal host. Replace them, including warm instances
+    // whose old DO already persisted an authentication token.
+    if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await container.destroy();
+    // Destroy clears interception. Install after any stop and again after a DO code update.
+    // Only the platform supplies this DO's identity; VM requests cannot change it.
+    if (!container.running || !this.blobInterceptorRegistered) {
+      await this.interceptBlobRequests(container);
+      this.blobInterceptorRegistered = true;
+    }
     if (!container.running) {
+      await this.ctx.storage.delete("daemon-protocol");
       controlToken = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
       await this.ctx.storage.put("daemon-control-token-v1", controlToken);
       const images = (container as unknown as { images?: Record<string, string> }).images;
@@ -70,6 +144,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
       try {
         const execReadyMs = await this.waitForDaemon(container, t0, controlToken);
+        await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
         return { container, controlToken, coldStarted: true, bootMs: Date.now() - t0, execReadyMs };
       } catch (err) {
         // start() already ran: a container that never answered is still billed until destroyed.
@@ -131,7 +206,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
           headers: { "X-Camelfs-Daemon-Token": controlToken },
           signal: AbortSignal.timeout(2_000),
         });
-        if (res.ok && res.headers.get("X-Camelfs-Daemon-Protocol") === "2") {
+        if (res.ok && res.headers.get("X-Camelfs-Daemon-Protocol") === String(DAEMON_PROTOCOL)) {
           await res.body?.cancel().catch(() => {});
           return execReadyMs;
         }
@@ -214,6 +289,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (this.ctx.container?.running) {
       await this.ctx.container.destroy();
     }
+    this.blobInterceptorRegistered = false;
     // The alarm on a stopped container is a no-op, so a failed delete here is harmless.
     await this.ctx.storage.deleteAlarm().catch(() => {});
   }
@@ -239,6 +315,11 @@ export async function callContainerDaemon<T>(
   let status: number;
   let text: string;
 
+  const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  // Bind before the VM can start fetching. Later exec/collect/ack calls keep the immutable
+  // binding and need no additional inter-DO RPC on their request path.
+  if (containerStub && path === "/mount") await containerStub.initializeLineage(vmId);
+
   if (env.CAMELFS_CONTAINER_URL) {
     if (!env.CAMELFS_CONTAINER_TOKEN) {
       throw new ApiError(503, "container_auth_missing", "CAMELFS_CONTAINER_TOKEN is required for the local daemon override");
@@ -256,9 +337,8 @@ export async function callContainerDaemon<T>(
     });
     status = res.status;
     text = await readDaemonResponseText(res);
-  } else if (env.CAMELFS_CONTAINER_DO) {
-    const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
-    const res = await (stub as unknown as CamelfsContainerDO).proxy(path, method, bodyStr, timeoutMs);
+  } else if (containerStub) {
+    const res = await containerStub.proxy(path, method, bodyStr, timeoutMs);
     status = res.status;
     text = res.text;
   } else {

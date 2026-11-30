@@ -13,17 +13,21 @@ import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
   assertAgentAccess,
+  assertCanMintScopes,
   assertTenantScope,
   authenticateRequest,
+  canReceiveAgentToken,
+  hasScope,
   parseRequestCredentials,
   verifyAdminHeader,
 } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { CamelfsContainerDO } from "./camelfs/container-do.ts";
+import { CamelfsBlobGateway, CamelfsContainerDO } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
-import { verifyCamelfsBlobCapability } from "./camelfs/blob-capability.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
+import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -108,7 +112,7 @@ import {
   processEventsQueueBatch,
 } from "./webhooks.ts";
 
-export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO };
+export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway };
 export { SignupGuardDO } from "./signup-guard-do.ts";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -147,32 +151,7 @@ app.get("/v2", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 
-// ---- Internal Native Cloudflare camelFS Endpoints (Container Lazy FUSE + Migration) ----
-// V2-L1: revoke the old global-token route immediately; no compatibility fallback.
-app.get("/v2/internal/camelfs/objects/:hash", (c) => c.body(null, 404, { "Cache-Control": "private, no-store" }));
-app.get("/v2/internal/camelfs/lineages/:lineage/objects/:hash", async (c) => {
-  c.header("Cache-Control", "private, no-store");
-  const lineage = c.req.param("lineage");
-  const provided = c.req.header("X-Camelfs-Internal-Token") ?? "";
-  if (!await verifyCamelfsBlobCapability(c.env, lineage, provided)) {
-    throw new ApiError(401, "unauthorized", "invalid internal camelfs blob token");
-  }
-  const hash = c.req.param("hash");
-  if (!/^[a-f0-9]{64}$/.test(hash)) {
-    throw new ApiError(400, "invalid_request", "invalid sha256 object hash");
-  }
-  const data = await getCamelfsLineageStub(c.env, lineage).readOwnedBlob(hash);
-  if (data === null) return c.body(null, 404);
-  return new Response(data, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Cache-Control": "private, no-store",
-      ETag: `"${hash}"`,
-    },
-  });
-});
-
+// ---- Internal Native Cloudflare camelFS Admin Endpoints ----
 app.get("/v2/internal/camelfs/lineages/:lineage/outbox", async (c) => {
   if (!verifyAdminHeader(c.env, c.req.raw)) {
     throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
@@ -373,21 +352,32 @@ app.post("/v2/admin/tenants", createTenantHandler);
 
 app.get("/v2/me", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
   const me = await getTenantStub(c.env, auth.tenantId).getMe();
   return c.json(me);
 });
 
 app.post("/v2/tokens", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
   const body = (await c.req.json().catch(() => ({}))) as {
     name?: string;
-    scopes?: string[];
+    scopes?: unknown;
   };
+  let scopes: string[];
+  if (body.scopes === undefined || (Array.isArray(body.scopes) && body.scopes.length === 0)) {
+    scopes = ["*"];
+  } else if (
+    Array.isArray(body.scopes) &&
+    body.scopes.every((s): s is string => typeof s === "string" && s.trim().length > 0)
+  ) {
+    scopes = body.scopes.map((s) => s.trim());
+  } else {
+    throw new ApiError(400, "invalid_request", "`scopes` must be an array of non-empty strings");
+  }
+  assertCanMintScopes(auth, scopes);
   const minted = await mintTenantApiKey(auth.tenantId);
   const name = body.name?.trim() || "api-key";
-  const scopes = Array.isArray(body.scopes) && body.scopes.length > 0 ? body.scopes : ["*"];
   const created = await getTenantStub(c.env, auth.tenantId).createApiKey({
     id: minted.id,
     name,
@@ -411,14 +401,14 @@ app.post("/v2/tokens", async (c) => {
 
 app.get("/v2/tokens", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["tokens:read", "tokens:write", "admin"], { disallowOAuth: true });
   const tokens = await getTenantStub(c.env, auth.tenantId).listApiKeys();
   return c.json({ tokens });
 });
 
 app.delete("/v2/tokens/:id", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
   const id = c.req.param("id");
   const deleted = await getTenantStub(c.env, auth.tenantId).deleteApiKey(id);
   if (!deleted) {
@@ -573,7 +563,7 @@ app.delete("/v2/key-scopes/:scope", async (c) => {
 
 app.get("/v2/models", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, ["models:read", "agent:read"]);
   const filtered = await listV2Models(c.env, auth.tenantId, {
     provider: c.req.query("provider"),
     availableOnly: c.req.query("available") === "true",
@@ -584,7 +574,7 @@ app.get("/v2/models", async (c) => {
 
 app.get("/v2/usage", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   const rawDays = Number(c.req.query("days") ?? 30);
   const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 30;
   const rows = await getTenantStub(c.env, auth.tenantId).getUsageDays(days);
@@ -593,7 +583,7 @@ app.get("/v2/usage", async (c) => {
 
 app.get("/v2/billing", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   const tenant = getTenantStub(c.env, auth.tenantId);
   const [summary, infra] = await Promise.all([tenant.getBillingSummary(), tenant.getInfraCredit()]);
   return c.json({
@@ -647,6 +637,14 @@ app.put("/v2/definitions/:slug", async (c) => {
   if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   const slug = c.req.param("slug");
   const config = (await c.req.json()) as AgentUpsertInput;
+  if (config.language !== undefined) {
+    const normalizedLanguage = languageInput(config.language);
+    if (normalizedLanguage === null) {
+      delete config.language;
+    } else {
+      config.language = normalizedLanguage;
+    }
+  }
   if (config.compactOnIdle !== undefined) {
     const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
     if (normalized === null || normalized === undefined) {
@@ -743,7 +741,7 @@ app.delete("/v2/skills/:slug{.+}", async (c) => {
 
 app.post("/v2/repos", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const body = (await c.req.json().catch(() => ({}))) as { name?: string };
   const created = await getTenantStub(c.env, auth.tenantId).createRepo({ name: body.name });
   return c.json(created, 201);
@@ -751,14 +749,14 @@ app.post("/v2/repos", async (c) => {
 
 app.get("/v2/repos", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repos = await getTenantStub(c.env, auth.tenantId).listRepos();
   return c.json({ repos });
 });
 
 app.get("/v2/repos/:repoId", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repoId = c.req.param("repoId");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(repoId);
   const cfs = new CamelFsClient(c.env, auth.tenantId);
@@ -774,14 +772,14 @@ app.get("/v2/repos/:repoId", async (c) => {
 
 app.delete("/v2/repos/:repoId", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const out = await getTenantStub(c.env, auth.tenantId).deleteRepo(c.req.param("repoId"));
   return c.json(out);
 });
 
 app.get("/v2/repos/:repoId/files", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const path = c.req.query("path") ?? "";
@@ -801,7 +799,7 @@ const READ_ALL_CONCURRENCY = 16;
 
 app.get("/v2/repos/:repoId/read-all", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const at = c.req.query("at") || repo.defaultRef;
@@ -848,7 +846,7 @@ app.get("/v2/repos/:repoId/read-all", async (c) => {
 
 app.post("/v2/repos/:repoId/write", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
@@ -878,7 +876,7 @@ app.post("/v2/repos/:repoId/write", async (c) => {
 
 app.get("/v2/repos/:repoId/ls", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const out = await cfs.ls(repo.lineage, {
@@ -892,7 +890,7 @@ app.get("/v2/repos/:repoId/ls", async (c) => {
 
 app.post("/v2/repos/:repoId/grep", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const body = (await c.req.json()) as {
@@ -912,7 +910,7 @@ app.post("/v2/repos/:repoId/grep", async (c) => {
 
 app.get("/v2/repos/:repoId/history", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const cfs = new CamelFsClient(c.env, auth.tenantId);
   const out = await cfs.history(repo.lineage, {
@@ -924,7 +922,7 @@ app.get("/v2/repos/:repoId/history", async (c) => {
 
 app.post("/v2/repos/:repoId/fork", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -963,7 +961,7 @@ function rethrowConflictAs409(err: unknown): never {
 
 app.post("/v2/repos/:repoId/refs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -1006,7 +1004,7 @@ app.post("/v2/repos/:repoId/refs", async (c) => {
 
 app.post("/v2/repos/:repoId/lease", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const body = (await c.req.json().catch(() => ({}))) as {
     ref?: unknown;
@@ -1045,7 +1043,7 @@ app.post("/v2/repos/:repoId/lease", async (c) => {
 
 app.get("/v2/repos/:repoId/diff", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:read");
   const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
   const from = c.req.query("from")?.trim() ?? "";
   if (!from) {
@@ -1089,7 +1087,7 @@ app.get("/v2/repos/:repoId/diff", async (c) => {
 
 app.post("/v2/repos/:repoId/restore", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "repo:write");
   const tenantStub = getTenantStub(c.env, auth.tenantId);
   const repo = await tenantStub.getRepo(c.req.param("repoId"));
   const body = (await c.req.json()) as {
@@ -1186,6 +1184,11 @@ app.put("/v2/agents/:key", async (c) => {
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }
+  const normalizedInputLanguage =
+    input.language !== undefined ? languageInput(input.language) : undefined;
+  if (normalizedInputLanguage !== undefined) {
+    input.language = normalizedInputLanguage;
+  }
   if (input.skills !== undefined) {
     input.skills = normalizeSkillSelectors(input.skills);
   }
@@ -1233,11 +1236,20 @@ app.put("/v2/agents/:key", async (c) => {
     preacquireRunId,
   });
 
-  const agentToken = prep.created
-    ? minted.token
-    : await openSecret(prep.sealedToken, c.env.VAULT_SECRET);
+  const agentToken = prep.canReceiveAgentToken
+    ? prep.created
+      ? minted.token
+      : prep.sealedToken
+        ? await openSecret(prep.sealedToken, c.env.VAULT_SECRET)
+        : undefined
+    : undefined;
 
   const defCfg = prep.definitionConfig;
+  const resolvedLanguage = resolveUpsertLanguage({
+    inputLanguage: normalizedInputLanguage,
+    definitionLanguage: defCfg?.language,
+    created: prep.created,
+  });
   const queueCfg = input.queue
     ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
     : defCfg?.queue
@@ -1267,6 +1279,7 @@ app.put("/v2/agents/:key", async (c) => {
         keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
         initialModel: prep.model,
         instructions: input.instructions ?? defCfg?.instructions,
+        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
         tools: input.tools ?? defCfg?.tools,
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
@@ -1322,10 +1335,11 @@ app.put("/v2/agents/:key", async (c) => {
     {
       id: prep.agentId,
       key,
-      agentToken,
+      ...(agentToken ? { agentToken } : {}),
       repoId: prep.repoId,
       branch: prep.branch,
       model: initResult.config.model,
+      language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,
       ...(initResult.run ? { run: initResult.run } : {}),
@@ -1336,7 +1350,7 @@ app.put("/v2/agents/:key", async (c) => {
 
 app.get("/v2/agents", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:read");
   const agents = await getTenantStub(c.env, auth.tenantId).listAgents();
   return c.json({ agents });
 });
@@ -1401,6 +1415,9 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
   const body = (await request.json()) as StartRunInput;
   if (body.actor !== undefined && creds.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the run actor");
+  }
+  if (body.keyScope !== undefined && creds.kind !== "tenant") {
+    throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
   }
   const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
   const tenantStub = getTenantStub(env, creds.tenantId);
@@ -1533,7 +1550,7 @@ app.post("/v2/agents/:idOrKey/reset-context", async (c) => {
 });
 
 app.post("/v2/agents/:idOrKey/fork", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const { auth, stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
   const body = (await c.req.json().catch(() => ({}))) as {
     key?: string;
     atSeq?: number;
@@ -1556,7 +1573,12 @@ app.post("/v2/agents/:idOrKey/fork", async (c) => {
   ) {
     throw new ApiError(400, "invalid_tool_identity", "Tool identity needs a subject and optional context object");
   }
-  return c.json(await stub.forkAgent(body));
+  const forked = await stub.forkAgent(body);
+  if (!canReceiveAgentToken(auth)) {
+    const { agentToken: _redacted, ...rest } = forked;
+    return c.json(rest);
+  }
+  return c.json(forked);
 });
 
 app.post("/v2/agents/:idOrKey/inputs/:inputId", async (c) => {
@@ -1623,8 +1645,11 @@ app.post("/v2/agents/:idOrKey/dream", async (c) => {
 
 app.post("/v2/runs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:run");
   const body = (await c.req.json()) as StatelessRunInput;
+  if (body.language !== undefined) {
+    body.language = languageInput(body.language);
+  }
   // Same gate as an agent run: tenant rate limit and a busy slot for the run's duration. Balance and BYOK
   // resolution happen inside executeStatelessRun, before the first model call.
   const tenant = getTenantStub(c.env, auth.tenantId);
@@ -1644,7 +1669,7 @@ app.post("/v2/runs", async (c) => {
 
 app.post("/v2/runs/text", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:run");
   if (auth.tenantId !== c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
     throw new ApiError(404, "not_found", "Text runs are unavailable for this tenant");
   }
@@ -1655,12 +1680,13 @@ app.post("/v2/runs/text", async (c) => {
   const body = await c.req.json().catch(() => null) as {
     input?: string;
     instructions?: string;
+    language?: unknown;
     outputSchema?: Record<string, unknown>;
     timeoutMs?: number;
     model?: string;
     images?: unknown;
   } | null;
-  const { input, instructions, outputSchema, timeoutMs, model, images } = body ?? {};
+  const { input, instructions, language, outputSchema, timeoutMs, model, images } = body ?? {};
   const trimmedModel = model === undefined ? undefined : (typeof model === "string" ? model.trim() : null);
   if (typeof input !== "string" || !input.trim() || (instructions !== undefined && typeof instructions !== "string") ||
       (trimmedModel !== undefined && !trimmedModel) ||
@@ -1669,6 +1695,7 @@ app.post("/v2/runs/text", async (c) => {
         Object.keys(outputSchema).length !== 2))) {
     throw new ApiError(400, "invalid_request", "Text runs need text, a deadline of at most 60000 ms, and optionally JSON object output");
   }
+  const validatedLanguage = language !== undefined ? languageInput(language) : undefined;
   const validatedImages = parseStatelessRunImages(images);
   const deadline = AbortSignal.timeout(timeoutMs);
   const signal = AbortSignal.any([c.req.raw.signal, deadline]);
@@ -1686,6 +1713,7 @@ app.post("/v2/runs/text", async (c) => {
     const reply = await executeStatelessRun(c.env, auth.tenantId, {
       input,
       instructions,
+      ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
       outputSchema,
       model: trimmedModel ?? DEFAULT_MODEL_ID,
       ...(validatedImages
@@ -1705,7 +1733,7 @@ app.post("/v2/runs/text", async (c) => {
 
 app.post("/v2/decisions", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
+  assertTenantScope(auth, "agent:run");
   const body = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
@@ -1771,7 +1799,42 @@ app.delete("/v2/channels/:id", async (c) => {
   return c.json({ deleted: true });
 });
 
+const MAX_CHANNEL_WEBHOOK_BYTES = 1024 * 1024; // 1 MiB
+
+async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) => {
+  const rawBody = await readBoundedRequestText(c.req.raw, MAX_CHANNEL_WEBHOOK_BYTES);
   let authedTenantId: string | undefined;
   if (c.req.header("Authorization")) {
     try {
@@ -1784,7 +1847,6 @@ app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) 
       if (!(await channelUsesAuthorizationSignature(c.env, c.req.param("id")))) throw error;
     }
   }
-  const rawBody = await c.req.text();
   const isLegacyWebhook = c.req.path.startsWith("/channels/webhook/");
   const out = await handleChannelInbound(
     c.env,
@@ -1874,18 +1936,54 @@ app.post("/v2/images/render", async (c) => {
   return c.json(rendered);
 });
 
+const MEDIA_READ_SCOPES = ["media:read", "repo:read", "agent:read", "mcp"] as const;
+
 const getImageHandler = async (c: {
   env: Env;
-  req: { raw: Request; header: (name: string) => string | undefined; param: (name: string) => string; query: (name: string) => string | undefined };
+  req: {
+    raw: Request;
+    header: (name: string) => string | undefined;
+    param: (name: string) => string;
+    query: (name: string) => string | undefined;
+  };
 }) => {
+  const exp = c.req.query("exp");
+  const sig = c.req.query("sig");
+  const hasSignedParams = Boolean(exp && sig);
   let tenantId: string | undefined;
+  let requireSignedUrl = false;
+
   if (c.req.header("Authorization")) {
-    const auth = await authenticateRequest(c.env, c.req.raw);
-    tenantId = auth.tenantId;
+    let auth: Awaited<ReturnType<typeof authenticateRequest>> | null = null;
+    try {
+      auth = await authenticateRequest(c.env, c.req.raw);
+    } catch (err) {
+      if (!hasSignedParams || !(err instanceof ApiError) || err.status !== 401) {
+        throw err;
+      }
+      // A client may attach a default/unrelated Bearer header when fetching a signed URL;
+      // fall through to signed URL verification below.
+    }
+    if (auth) {
+      tenantId = auth.tenantId;
+      if (auth.kind === "agent" || !hasScope(auth, MEDIA_READ_SCOPES)) {
+        if (!hasSignedParams) {
+          throw new ApiError(
+            403,
+            "forbidden",
+            auth.kind === "agent"
+              ? "Agent-scoped tokens require a signed URL to read media"
+              : "Missing required scope: media:read",
+          );
+        }
+        requireSignedUrl = true;
+      }
+    }
   }
   return handleImageGetRequest(c.env, c.req.param("id"), tenantId, {
-    exp: c.req.query("exp"),
-    sig: c.req.query("sig"),
+    exp,
+    sig,
+    requireSignedUrl,
   });
 };
 
@@ -1900,9 +1998,7 @@ app.post("/v2/webhooks", async (c) => {
     events?: string[];
     secret?: string;
   };
-  if (typeof body.url !== "string" || !body.url.startsWith("http")) {
-    throw new ApiError(400, "invalid_request", "`url` must be a valid HTTP(S) URL");
-  }
+  assertSafeWebhookUrl(body.url, c.env);
   const created = await createWebhookRecord(c.env, auth.tenantId, body);
   return c.json(created, 201);
 });
@@ -2036,9 +2132,11 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
 
   const providerIdentity = `${provider}:${externalId}`;
   const identityKeys = [providerIdentity];
+  if (email) identityKeys.push(`oauth_email:${email}`);
   // A legacy alias can be migrated only with matching provider-verified email.
   if (provider === "github" && login) identityKeys.push(`github_login:${login.toLowerCase()}`);
   if (email) identityKeys.push(`email:${email}`);
+  const unclaimedGithubLogin = provider === "github" && login ? login.toLowerCase() : null;
 
   const accountsStub = getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME);
   // Keep the ownership check here as well as in TenantDO: a deferred directory
@@ -2047,14 +2145,17 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   if (!byProvider && body.emailVerificationUnavailable === true) {
     throw new ApiError(503, "provider_verification_unavailable", "GitHub email verification is temporarily unavailable. New and legacy accounts require verified email. Please retry sign-in shortly.");
   }
-  const existing = byProvider ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails });
-  if (existing && !byProvider) {
+  const byOAuthEmail = !byProvider && email
+    ? await accountsStub.lookupConsoleAccount({ identityKeys: [`oauth_email:${email}`] })
+    : null;
+  // A password preclaim cannot block the email owner's OAuth signup. Its account
+  // stays separate; only the verified OAuth namespace joins provider identities.
+  let existing = byProvider ?? byOAuthEmail ?? await accountsStub.lookupConsoleAccount({ identityKeys, email, verifiedEmails, unclaimedGithubLogin, rejectPasswordLink: true });
+  if (existing?.passwordHash && !byProvider) existing = null;
+  if (existing && !byProvider && !byOAuthEmail) {
     const storedEmail = normalizeConsoleEmail(existing.email);
     if (!storedEmail || !verifiedEmails.includes(storedEmail)) {
       throw new ApiError(409, "account_link_required", "This sign-in matches a legacy account. Verify that account's email address with the provider, or contact support to recover and link the account.");
-    }
-    if (existing.passwordHash) {
-      throw new ApiError(409, "account_link_required", "This email already has a password account. Sign in with its password, or contact support to recover the account and link GitHub or Google.");
     }
   }
   if (!existing) {
@@ -2065,9 +2166,9 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
     await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
     assertSignupEmailAllowed(c.env, email);
-    if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
+    if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
   }
-  const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, email!, randomId("tnt", 8));
+  const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, `oauth:${email!}`, randomId("tnt", 8));
   const displayName = name || login || email || `${provider}-${externalId}`;
   // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
   // Every new self-serve tenant receives $5 BYOK infra-only credit, granted atomically with the tenant itself.
@@ -2094,10 +2195,11 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   // Existing aliases are migration metadata. Never write them during OAuth:
   // an older directory's upsert could transfer another account's username.
   let saveEmail = email;
-  if (byProvider && email) {
+  let saveOAuthEmail = email;
+  if (email) {
     try {
       const emailOwner = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });
-      if (emailOwner && emailOwner.id !== byProvider.id) {
+      if (emailOwner && emailOwner.id !== existing?.id) {
         saveEmail = null;
         console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
       }
@@ -2106,7 +2208,13 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
       console.warn({ code: "oauth_email_link_unavailable", message: "Stable provider sign-in retained; email link lookup unavailable" });
     }
   }
-  const saveIdentityKeys = [providerIdentity, ...(saveEmail ? [`email:${saveEmail}`] : [])];
+  if (byProvider && email) {
+    try {
+      const owner = await accountsStub.lookupConsoleAccount({ identityKeys: [`oauth_email:${email}`] });
+      if (owner && owner.id !== byProvider.id) saveOAuthEmail = null;
+    } catch { saveOAuthEmail = null; }
+  }
+  const saveIdentityKeys = [providerIdentity, ...(saveOAuthEmail ? [`oauth_email:${saveOAuthEmail}`] : []), ...(saveEmail ? [`email:${saveEmail}`] : [])];
   if (existing && !byProvider && existing.email) saveIdentityKeys.push(`email:${normalizeConsoleEmail(existing.email)!}`);
   const saved = await accountsStub.saveConsoleAccount({
     accountId: existing?.id,
@@ -2117,21 +2225,43 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     login,
     name,
     sealedConsoleKey,
+    unclaimedGithubLogin,
+    rejectPasswordLink: true,
   });
+  let resolvedApiKey = saved.sealedConsoleKey ? await openSecret(saved.sealedConsoleKey, c.env.VAULT_SECRET) : apiKey;
+  if (saved.tenantId !== tenantId) {
+    if (saved.sealedConsoleKey) {
+      resolvedApiKey = await openSecret(saved.sealedConsoleKey, c.env.VAULT_SECRET);
+    } else {
+      const ensured = await ensureTenantConsoleKey(
+        c.env,
+        saved.tenantId,
+        saved.name ?? displayName,
+        null,
+      );
+      resolvedApiKey = ensured.apiKey;
+      await accountsStub.saveConsoleAccount({
+        accountId: saved.id,
+        tenantId: saved.tenantId,
+        identityKeys: saveIdentityKeys,
+        sealedConsoleKey: ensured.sealedConsoleKey,
+      });
+    }
+  }
   await recordOpsTenantRegistration(c.env, {
     tenantId: saved.tenantId,
     name: saved.name ?? displayName,
     // A sign-in must not reclassify an operator-created account as self-serve.
     ...(!existing ? { kind: "self_serve" as const } : {}),
     signIn: provider,
-    email: saved.email,
+    email: saved.email ?? email,
     login: saved.login,
     ...(saved.created && signupSource ? { signupSource } : {}),
   });
   return c.json({
     tenantId: saved.tenantId,
-    apiKey,
-    email: saved.email,
+    apiKey: resolvedApiKey,
+    email: saved.email ?? email,
     login: saved.login,
     name: saved.name,
     created: saved.created,

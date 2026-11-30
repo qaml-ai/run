@@ -53,8 +53,10 @@ test("signup defaults open while preserving OAuth-only, invite and abuse control
   // registered before the actual email owner arrived.
   const passwordBefore = await (await request("/_test/console-account", { identityKeys: ["email:password@example.com"] })).json() as { id: string; sealedConsoleKey: string };
   const passwordLink = await oauth("password@example.com", { externalId: "actual-email-owner" });
-  assert.equal(passwordLink.status, 409);
-  assert.match((await passwordLink.json() as { error: { message: string } }).error.message, /Sign in with its password, or contact support/);
+  assert.equal(passwordLink.status, 200, await passwordLink.clone().text());
+  const passwordEmailOwner = await passwordLink.json() as { tenantId: string; created: boolean };
+  assert.equal(passwordEmailOwner.created, true);
+  assert.notEqual(passwordEmailOwner.tenantId, passwordTenant.tenantId, "verified OAuth creates a separate account rather than retaining an unverified password");
   assert.equal((await status(passwordTenant.tenantId)).verified, false);
   const directPasswordLink = await request("/_test/console-save", {
     accountId: passwordBefore.id, tenantId: passwordTenant.tenantId,

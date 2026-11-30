@@ -209,7 +209,17 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
       { secret: `whsec_${Buffer.from("binary-key").toString("base64")}`, settings: { signatureType: "hmac-sha256", signatureHeader: "x-hook", signatureEncoding: "base64" }, headers: { "x-hook": createHmac("sha256", "binary-key").update(payload).digest("base64") } },
       { secret: "token-value", settings: { signatureType: "token", signatureHeader: "authorization", signaturePrefix: "Bearer " }, headers: { authorization: "Bearer token-value" } },
       { secret: "fallback-key", settings: { sender: "generic-json" }, headers: { "x-camelrun-signature": `sha256=${createHmac("sha256", "fallback-key").update(payload).digest("hex")}` } },
-      { secret: "fallback-key", settings: { idHeader: "webhook-id" }, headers: { "x-slack-signature": `v0=${createHmac("sha256", "fallback-key").update(payload).digest("hex")}` } },
+      (() => {
+        const ts = String(Math.floor(Date.now() / 1000));
+        return {
+          secret: "fallback-key",
+          settings: { idHeader: "webhook-id" },
+          headers: {
+            "x-slack-request-timestamp": ts,
+            "x-slack-signature": `v0=${createHmac("sha256", "fallback-key").update(`v0:${ts}:${payload}`).digest("hex")}`,
+          },
+        };
+      })(),
     ];
     for (const entry of cases) {
       const channel = await json(await request("/v2/channels", "POST", { kind: "http", secret: entry.secret, webhookSettings: entry.settings }, bearer), 201);
@@ -265,6 +275,16 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
       Authorization: `Bearer ${agent.agentToken}`,
     })).status, 403);
     assert.equal((await request("/v2/agents/unscoped", "PUT", {}, admin)).status, 400);
+  });
+
+  await t.test("oversized public channel webhook payloads are rejected with 413 before lookup or HMAC", async () => {
+    const huge = JSON.stringify({ text: "x".repeat(1024 * 1024 + 64) });
+    for (const path of [`/channels/webhook/${LEGACY_ID}`, `/v2/channels/${LEGACY_ID}/inbound`]) {
+      const res = await request(path, "POST", huge);
+      assert.equal(res.status, 413, path);
+      const body = (await res.json()) as { error: { code: string } };
+      assert.equal(body.error.code, "payload_too_large");
+    }
   });
 
   await t.test("deleting a legacy channel removes its public route", async () => {

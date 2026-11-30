@@ -2,7 +2,6 @@ import { DurableObject } from "cloudflare:workers";
 import { getTenantStub } from "../tenant-do.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { randomId } from "../crypto.ts";
-import { deriveCamelfsBlobCapability } from "./blob-capability.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -229,6 +228,10 @@ function isVmUnavailableError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 410);
 }
 
+function isNonRetryableSyncError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 413;
+}
+
 function toBytes(v: unknown): Uint8Array {
   if (v instanceof Uint8Array) return v;
   if (v instanceof ArrayBuffer) return new Uint8Array(v);
@@ -433,25 +436,24 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   /** Only hashes from this lineage's trusted trees may reach the shared object store. */
-  async readOwnedBlob(hash: string): Promise<Uint8Array | null> {
-    if (!this.getLineageMeta()) return null;
+  async ownsBlob(hash: string): Promise<boolean> {
+    if (!this.getLineageMeta()) return false;
     const owns = () => this.sql.exec(`SELECT 1 FROM blob_index WHERE hash = ?`, hash).toArray().length > 0;
     if (!owns()) {
       // Existing lineages predate blob_index. Backfill their current refs and live VM snapshots,
       // never a tree or hash supplied by the caller. Historical trees are indexed when read/mounted.
-      const trees = this.sql.exec(`SELECT tree_hash AS hash FROM refs UNION
-        SELECT json_extract(json_body, '$.tree') AS hash FROM meta_objects
-        WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')`)
+      const trees = this.sql.exec(`SELECT hash FROM (
+          SELECT tree_hash AS hash FROM refs
+          UNION
+          SELECT json_extract(json_body, '$.tree') AS hash FROM meta_objects
+          WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')
+        )
+        WHERE hash IS NOT NULL AND hash != '' AND hash NOT IN (SELECT hash FROM indexed_blob_trees)`)
         .toArray() as unknown as Array<{ hash: string }>;
       for (const tree of trees) if (tree.hash) await this.getTreeFast(tree.hash);
-      if (!owns()) return null;
+      if (!owns()) return false;
     }
-    try {
-      return await this.getBlobFast(hash);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) return null;
-      throw err;
-    }
+    return true;
   }
 
   private countOutbox(): number {
@@ -1223,6 +1225,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (req.delete) {
       if (!existing) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
       this.sql.exec(`DELETE FROM refs WHERE name = ?`, refName);
+      if (runningVm) {
+        // The ref was deleted under this VM; stop and destroy the container so it is not orphaned.
+        await this.stopVmInternal(runningVm.vm_id, false, { force: true });
+      }
       return { ref: refName, commit: "", tree: "" };
     }
 
@@ -1738,31 +1744,74 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await this.stopVmInternal(runningVm.vm_id, false, { force: true });
     }
 
+    const postStopNow = Date.now();
+    const postStopRef = this.getRefRow(refName);
+    if (!postStopRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
+    if (req.expectedCommit && postStopRef.commit_hash !== req.expectedCommit) {
+      throw new ApiError(
+        409,
+        "cas_conflict",
+        `expected commit "${req.expectedCommit}" on ref "${refName}", got "${postStopRef.commit_hash}"`,
+      );
+    }
+    if (postStopRef.lease_holder && postStopRef.lease_expires_at > postStopNow && postStopRef.lease_holder !== holder) {
+      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${postStopRef.lease_holder}"`);
+    }
+    const vmAfterStop = this.getRunningVmByRef(refName);
+    if (vmAfterStop) {
+      throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${vmAfterStop.holder}"`);
+    }
+
+    const parentCommit = postStopRef.commit_hash;
     const newCommitObj: CommitObject = {
       tree: targetObj.tree,
-      parents: [curRef.commit_hash],
+      parents: [parentCommit],
       author: (req.author ?? "").trim() || "system",
       message: (req.message ?? "").trim() || "restore",
-      createdAt: now,
+      createdAt: postStopNow,
     };
     const newCommitBytes = encodeCommitBytes(newCommitObj);
     const newCommit = await hashObject("commit", newCommitBytes);
     await this.admitObjects([{hash:newCommit,data:newCommitBytes}]);
 
     this.ctx.storage.transactionSync(() => {
+      const txNow = Date.now();
+      const freshRef = this.getRefRow(refName);
+      if (!freshRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
+      if (req.expectedCommit && freshRef.commit_hash !== req.expectedCommit) {
+        throw new ApiError(
+          409,
+          "cas_conflict",
+          `expected commit "${req.expectedCommit}" on ref "${refName}", got "${freshRef.commit_hash}"`,
+        );
+      }
+      if (freshRef.commit_hash !== parentCommit) {
+        throw new ApiError(
+          409,
+          "cas_conflict",
+          `ref "${refName}" moved from "${parentCommit}" to "${freshRef.commit_hash}" during restore`,
+        );
+      }
+      if (freshRef.lease_holder && freshRef.lease_expires_at > txNow && freshRef.lease_holder !== holder) {
+        throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${freshRef.lease_holder}"`);
+      }
+      const freshVm = this.getRunningVmByRef(refName);
+      if (freshVm) {
+        throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${freshVm.holder}"`);
+      }
       this.putMetaRow("commit", newCommit, JSON.stringify(newCommitObj));
       this.indexCommits([newCommit]);
       this.sql.exec(
         `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'commit', ?, ?)`,
         newCommit,
         newCommitBytes,
-        now,
+        txNow,
       );
       this.sql.exec(
         `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
         newCommit,
         targetObj.tree,
-        now,
+        txNow,
         refName,
       );
     });
@@ -1842,22 +1891,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       throw error;
     }
 
-    const selfBase = (this.env.CAMELFS_SELF_URL || "").replace(/\/+$/, "");
-    if (!selfBase) {
-      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
-      await getTenantStub(this.env,meta.tenant_id).finishAbuseVm(vmId);
-      throw new ApiError(
-        503,
-        "camelfs_not_configured",
-        "CAMELFS_SELF_URL must be configured so containers can fetch lazy FUSE blobs",
-      );
-    }
-    const internalToken = await deriveCamelfsBlobCapability(this.env, meta.lineage);
-    const blobPath = `/internal/camelfs/lineages/${encodeURIComponent(meta.lineage)}/objects`;
-    const blobBaseUrl = selfBase.endsWith("/v2")
-      ? `${selfBase}${blobPath}`
-      : `${selfBase}/v2${blobPath}`;
-
     try {
       await callContainerDaemon(this.env, vmId, "/mount", "POST", {
         vmId,
@@ -1866,8 +1899,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         commit: lease.commit,
         tree,
         env: req.env ?? {},
-        blobBaseUrl,
-        internalToken,
       });
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
@@ -2511,7 +2542,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private async stopVmInternal(
     vmId: string,
     commitWorkspace: boolean,
-    opts?: { force?: boolean; abuse?: boolean },
+    opts?: { force?: boolean; reap?: boolean; abuse?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vm = this.getVmRow(vmId);
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
@@ -2540,7 +2571,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await inProgress.catch(() => {});
       return this.stopVmInternal(vmId, commitWorkspace, opts);
     }
-    const run = this.stopVmLocked(vm, abuse || commitWorkspace, abuse);
+    const run = this.stopVmLocked(vm, abuse || commitWorkspace, { ...opts, abuse });
     this.stopping.set(vmId, run);
     try {
       return await run;
@@ -2566,9 +2597,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private async stopVmLocked(
     vm: VmRow,
     commitWorkspace: boolean,
-    abuse=false,
+    opts?: { force?: boolean; reap?: boolean; abuse?: boolean },
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     const vmId = vm.vm_id;
+    let abuse = opts?.abuse === true;
     const refreshAbuse = () => abuse ||= Boolean(this.getVmRow(vmId)?.abuse_stop_requested);
     let headCommit = vm.head_commit;
     if(abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
@@ -2593,6 +2625,21 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           // Never unmount it again or charge the unobserved interval.
           await this.markVmLost(vmId,"final checkpoint reported vm_lost");
           return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
+        } else if (isNonRetryableSyncError(err) && !abuse) {
+          if (opts?.reap || opts?.force) {
+            console.error(
+              "camelfs: final workspace sync failed with non-retryable error; stopping vm without committing oversized workspace delta",
+              {
+                vmId,
+                status: (err as ApiError).status,
+                code: (err as ApiError).code,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+          } else {
+            // Surface non-retryable 413 directly to explicit stopVm callers without deferring reap timers.
+            throw err;
+          }
         } else if ((vm.sync_failures ?? 0) + 1 < STOP_SYNC_MAX_FAILURES || abuse) {
           const retryAt = Date.now() + STOP_SYNC_RETRY_MS;
           this.sql.exec(
@@ -2761,7 +2808,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
       if (vm.abuse_stop_requested || leaseExpired || idleExpired) {
-        await this.stopVmInternal(vm.vm_id, true).catch((err) => {
+        await this.stopVmInternal(vm.vm_id, true, { reap: true }).catch((err) => {
           console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
           // The row still looks reapable, so without a backoff the alarm would retry at 1 Hz
           // (one collect_delta round trip per second). The sync-failure path already deferred

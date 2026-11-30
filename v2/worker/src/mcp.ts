@@ -1,4 +1,7 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
+import { readResponseTextBounded } from "./lib/exec-output.ts";
+import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
+import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
@@ -65,17 +68,14 @@ async function mcpRpcCall(
     Accept: "application/json, text/event-stream",
     ...(server.headers ?? {}),
   });
+  const safeUrl = assertSafeWebhookUrl(server.url, identity.env);
   if (server.auth) {
     if (server.auth.type !== "runtime") throw new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication");
-    const url = new URL(server.url);
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) {
-      throw new ApiError(400, "invalid_tool_url", "Signed runtime tools require HTTPS");
-    }
-    const audience = server.audience ?? `${url.origin}${url.pathname}`;
+    const audience = server.audience ?? `${safeUrl.origin}${safeUrl.pathname}`;
     headers.set("Authorization", `Bearer ${await signToolIdentity(identity.env, identity.agent, audience, identity.call)}`);
   }
 
-  const res = await fetch(server.url, {
+  const res = await fetchWithoutRedirects(fetch, safeUrl.toString(), {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -88,20 +88,16 @@ async function mcpRpcCall(
       method === "tools/call" ? EGRESS_DEADLINES.mcpCallMs : EGRESS_DEADLINES.mcpDiscoveryMs,
       signal,
     ),
-    ...(server.auth ? { redirect: "manual" as const } : {}),
   });
 
-  if (server.auth && res.status >= 300 && res.status < 400) {
-    throw new Error(`Signed MCP server '${server.name}' returned a redirect`);
-  }
   if (!res.ok) {
-    const errText = await res.text();
+    const errText = await readResponseTextBounded(res, EGRESS_DEADLINES.mcpResponseBytes);
     throw new Error(`MCP server '${server.name}' HTTP ${res.status}: ${errText}`);
   }
 
   const ct = res.headers.get("content-type") ?? "";
   let rpc: JsonRpcResponse | null = null;
-  const raw = await res.text();
+  const raw = await readResponseTextBounded(res, EGRESS_DEADLINES.mcpResponseBytes);
 
   if (ct.includes("text/event-stream")) {
     for (const line of raw.split(/\r?\n/)) {
@@ -173,7 +169,9 @@ export async function discoverMcpTools(
           });
         }
       } catch (error) {
-        if (server.auth) throw error;
+        if (server.auth || (error instanceof ApiError && error.code === "invalid_webhook_url")) {
+          throw error;
+        }
         // Non-fatal: unreachable MCP servers should not break the entire turn if unused
       }
     }),

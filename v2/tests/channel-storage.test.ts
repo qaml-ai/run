@@ -158,4 +158,21 @@ test("channel storage migrates old rows, isolates atomic delivery claims and pro
   });
   assert.equal(utc.timeZone, undefined);
   await send("schedule-create", "schedule-agent", { ...schedule, timeZone: "Not/A_Zone" }, 400);
+
+  // Invalid and impossible cron expressions are rejected at creation with HTTP 400.
+  for (const badCron of ["@daily", "*/0 * * * *", "0 9 * * MON-FRI", "0 0 31 2 *"]) {
+    await send("schedule-create", "schedule-agent", { id: "bad", cron: badCron, prompt: "Invalid" }, 400);
+  }
+
+  // Pre-existing invalid/impossible legacy schedule rows are disabled at alarm time instead of firing every minute.
+  await send("schedule-seed-invalid", "schedule-agent", { id: "legacy-invalid", cronExpr: "0 0 31 2 *" });
+  const afterInvalidAlarm = await send<{ fired: string[]; schedules: ScheduleRecord[] }>(
+    "schedule-alarm",
+    "schedule-agent",
+    { id: "legacy-invalid" },
+  );
+  assert.deepEqual(afterInvalidAlarm.fired, ["Chicago morning"], "invalid legacy schedule must not fire a run");
+  const disabledLegacy = afterInvalidAlarm.schedules.find((row) => row.id === "legacy-invalid");
+  assert.ok(disabledLegacy);
+  assert.equal(disabledLegacy.enabled, false, "invalid legacy schedule must be disabled at runtime");
 });

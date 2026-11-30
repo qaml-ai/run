@@ -691,3 +691,115 @@ test("a verified secondary GitHub email authorizes ops and the ops OAuth identit
   assert.equal((await worker.fetch(new Request("https://run.camelai.com/oauth/authorize", { headers: { Cookie: cookie } }), env)).status, 200);
   assert.equal(oauthEmail, "operator@camelai.com");
 });
+
+test("rejects encoded dot-segment, encoded slash/backslash, and malformed percent-encoding traversal on /console/v2/* and assets", async () => {
+  const v2Forwarded: string[] = [];
+  const assetForwarded: string[] = [];
+  const ASSETS = {
+    async fetch(request: Request): Promise<Response> {
+      assetForwarded.push(new URL(request.url).pathname);
+      return new Response("asset", { status: 200 });
+    },
+  };
+  const env = {
+    ASSETS,
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    ADMIN_SECRET,
+    V2: {
+      async fetch(request: Request): Promise<Response> {
+        v2Forwarded.push(new URL(request.url).pathname);
+        return Response.json({ ok: true });
+      },
+    },
+  };
+
+  const sessionToken = await sealConsoleSession(
+    {
+      tenantId: "tnt_user",
+      apiKey: "cr_live_tnt_user.secret",
+      provider: "github",
+      identityVerified: true,
+      exp: Date.now() + 60_000,
+    },
+    SESSION_SECRET,
+  );
+
+  const traversalPaths = [
+    "/console/v2/%2e%2e/admin/ops/tenants",
+    "/console/v2/%2E%2E/admin",
+    "/console/v2/..%2fadmin",
+    "/console/v2/foo%5cbar",
+    "/console/v2/%2e/me",
+    "/console/v2/%252e%252e/admin",
+    "/console/v2/%ZZ",
+  ];
+  const rawPathRequest = (rawUrl: string, init?: RequestInit) => {
+    const req = new Request("https://run.camelai.com/", init);
+    Object.defineProperty(req, "url", { value: rawUrl, configurable: true });
+    return req;
+  };
+
+  for (const path of traversalPaths) {
+    const res = await worker.fetch(
+      rawPathRequest(`https://run.camelai.com${path}`, {
+        headers: { Cookie: `cr_console=${sessionToken}` },
+      }),
+      env,
+    );
+    assert.equal(res.status, 400, `expected 400 for ${path}`);
+    assert.equal(((await res.json()) as { error: { code: string } }).error.code, "invalid_path");
+  }
+  assert.deepEqual(v2Forwarded, [], "no traversal request may reach env.V2");
+
+  // Asset traversal blocked too
+  const assetTraversal = await worker.fetch(
+    rawPathRequest("https://run.camelai.com/console/assets/%2e%2e/admin.html"),
+    env,
+  );
+  assert.equal(assetTraversal.status, 400);
+  assert.deepEqual(assetForwarded, [], "no asset traversal request may reach env.ASSETS");
+
+  // Valid agent key with dot inside segment still proxies cleanly
+  const validRes = await worker.fetch(
+    new Request("https://run.camelai.com/console/v2/agents/agent.v1", {
+      headers: { Cookie: `cr_console=${sessionToken}` },
+    }),
+    env,
+  );
+  assert.equal(validRes.status, 200);
+  assert.deepEqual(v2Forwarded, ["/v2/agents/agent.v1"]);
+});
+
+test("malformed cr_oauth_next cookie (%ZZ) on GitHub and Google callbacks does not throw HTTP 500", async () => {
+  const ASSETS = createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } });
+  const env = {
+    ASSETS,
+    CONSOLE_SESSION_SECRET: SESSION_SECRET,
+    ADMIN_SECRET,
+    GITHUB_CLIENT_ID: "gh_id",
+    GITHUB_CLIENT_SECRET: "gh_sec",
+    GOOGLE_CLIENT_ID: "goog_id",
+    GOOGLE_CLIENT_SECRET: "goog_sec",
+    V2: { fetch: async () => Response.json({ ok: true }) },
+  };
+
+  // GitHub callback with malformed cr_oauth_next=%ZZ -> graceful 302 error redirect (not 500)
+  const ghRes = await worker.fetch(
+    new Request("https://run.camelai.com/console/auth/callback?code=c&state=bad", {
+      headers: { Cookie: "cr_oauth_state=expected; cr_oauth_next=%ZZ" },
+    }),
+    env,
+  );
+  assert.equal(ghRes.status, 302);
+  assert.match(ghRes.headers.get("location") ?? "", /^\/console\/sign-in\?error=/);
+
+  // Google callback with malformed cr_oauth_next=%ZZ -> graceful 302 error redirect (not 500)
+  const googleRes = await worker.fetch(
+    new Request("https://run.camelai.com/console/auth/google/callback?code=c&state=bad", {
+      headers: { Cookie: "cr_google_oauth=expected.nonce.verifier; cr_oauth_next=%ZZ" },
+    }),
+    env,
+  );
+  assert.equal(googleRes.status, 302);
+  assert.match(googleRes.headers.get("location") ?? "", /^\/console\/sign-in\?error=/);
+});

@@ -246,7 +246,12 @@ export function detectExtraScripts(input: string): {
  */
 export type FontBucket = "base" | "math" | "emoji" | ExtraScriptId;
 
-type RawBucket = FontBucket | "space" | "attach";
+type RunBucket = FontBucket | "rtl";
+type RawBucket = RunBucket | "space" | "attach";
+
+function isNativeRtlBucket(bucket: RunBucket | "space" | undefined): bucket is "arabic" | "hebrew" | "rtl" {
+  return bucket === "arabic" || bucket === "hebrew" || bucket === "rtl";
+}
 
 const mathAlphanumerics: RangeList = [[0x1d400, 0x1d7ff]];
 // Exact codepoint ranges (>= 0x2000, excluding format/variation/combining marks) covered by bundled NotoEmoji.ttf.
@@ -288,13 +293,32 @@ const attachRanges: RangeList = [
   [0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfeff, 0xfeff], [0xe0100, 0xe01ef],
 ];
 const markOrFormatRe = /[\p{M}\p{Cf}]/u;
-const keycapBaseRe = /^[0-9#*]$/;
+
+function isRtlCoreBidiType(bidiType: string): boolean {
+  return bidiType === "R" || bidiType === "AL" || bidiType === "NSM" || bidiType === "BN";
+}
+
+function isL1Resettable(bidiType: string): boolean {
+  return (
+    bidiType === "WS" ||
+    bidiType === "FSI" ||
+    bidiType === "LRI" ||
+    bidiType === "RLI" ||
+    bidiType === "PDI" ||
+    bidiType === "BN" ||
+    bidiType === "LRE" ||
+    bidiType === "RLE" ||
+    bidiType === "LRO" ||
+    bidiType === "RLO" ||
+    bidiType === "PDF"
+  );
+}
 
 function rawFontBucket(character: string): RawBucket {
   const point = character.codePointAt(0)!;
   if (inRanges(point, spaceRanges)) return "space";
   if (inRanges(point, attachRanges)) return "attach";
-  if (point < 0x591) return "base";
+  if (point < 0x590) return "base";
   if (inRanges(point, mathAlphanumerics)) return "math";
   for (const [id, ranges] of bundledExtraRanges) {
     if (inRanges(point, ranges)) return id;
@@ -304,61 +328,110 @@ function rawFontBucket(character: string): RawBucket {
   }
   if (point >= 0x2000 && inRanges(point, notoEmojiRanges)) return "emoji";
   // Script-specific marks sit inside their script ranges above; any other mark or format control attaches.
-  return markOrFormatRe.test(character) ? "attach" : "base";
+  if (markOrFormatRe.test(character)) return "attach";
+  // Strong RTL characters covered by base fonts (e.g. Arabic Mathematical Alphabetic Symbols U+1EE00+, bidi AL)
+  // are shaped natively RTL by resvg, so isolate them from neutral/LTR base punctuation and keep logical order.
+  const bidiType = bidi.getBidiCharTypeName(character);
+  return bidiType === "R" || bidiType === "AL" ? "rtl" : "base";
+}
+
+export interface ParagraphBidiContext {
+  readonly chars: readonly string[];
+  readonly rawBuckets: readonly RawBucket[];
+  readonly bidiTypes: readonly string[];
+  readonly levels: Uint8Array;
+  readonly mirrored: Map<number, string>;
+  readonly hasRtl: boolean;
 }
 
 /**
- * Splits one line of text into positioned runs in UAX #9 visual order (LTR paragraph base, matching SVG default
- * `direction: ltr`) so each chunk shapes with a single font bucket and uniform bidi embedding level.
+ * Resolves UAX #9 bidi embedding levels and character classes once for a full paragraph (LTR paragraph base,
+ * matching SVG default `direction: ltr`) so wrapped lines can be reordered per UAX #9 L1–L2 without losing
+ * paragraph context across soft line breaks.
+ */
+export function analyzeParagraphBidi(paragraph: string): ParagraphBidiContext {
+  const chars = Array.from(paragraph);
+  const len = chars.length;
+  const rawBuckets: RawBucket[] = new Array(len);
+  const bidiTypes: string[] = new Array(len);
+  const proxyChars: string[] = new Array(len);
+
+  for (let i = 0; i < len; i++) {
+    const ch = chars[i]!;
+    const bucket = rawFontBucket(ch);
+    rawBuckets[i] = bucket;
+    let bidiType = bidi.getBidiCharTypeName(ch);
+    // bidi-js ships Unicode 13 tables, so newer emoji (>= U+1F300, e.g. 🩷 🫶 🥹 🫠) default to `L` instead of `ON`.
+    if (bucket === "emoji" && ch.codePointAt(0)! >= 0x1f300 && bidiType === "L") {
+      bidiType = "ON";
+    }
+    bidiTypes[i] = bidiType;
+    // 1-to-1 BMP proxy so astral codepoints (emoji, math) get their true bidi class instead of UTF-16 surrogate `L`.
+    proxyChars[i] = ch.length === 1 ? ch : (BIDI_BMP_PROXY[bidiType] ?? "\u2605");
+  }
+
+  const proxy = proxyChars.join("");
+  const levels = len > 0 ? bidi.getEmbeddingLevels(proxy, "ltr").levels : new Uint8Array(0);
+  let hasRtl = false;
+  for (let i = 0; i < levels.length; i++) {
+    if (levels[i]! > 0) {
+      hasRtl = true;
+      break;
+    }
+  }
+  const mirrored = hasRtl ? bidi.getMirroredCharactersMap(proxy, levels) : new Map<number, string>();
+  return { chars, rawBuckets, bidiTypes, levels, mirrored, hasRtl };
+}
+
+/**
+ * Reorders and splits one wrapped line slice `[start, end)` of a pre-analyzed paragraph into positioned chunks in
+ * UAX #9 visual order (applying Rule L1 trailing-whitespace reset and Rule L2 reversal on the line).
  *
- * - ASCII spaces, digits `0-9`, `#`, and `*` stay out of `"emoji"` chunks (except keycap sequences
- *   `[0-9#*]\uFE0F?\u20E3`) so `NotoEmoji.ttf`'s 1.27em spaces and digits are never used for ordinary text.
- * - Adjacent Hebrew/Arabic words separated by space at the same odd level stay in one RTL chunk; spaces at the
- *   boundary of an odd-level RTL chunk stay `"base"` so resvg does not place them on the wrong side of the word.
- * - Non-RTL chunks at odd levels (punctuation/spaces/brackets/emoji between RTL words) have their grapheme
- *   clusters reversed and mirrored (UAX #9 L4) because resvg shapes chunks without RTL characters left-to-right.
+ * - ASCII spaces, digits `0-9`, `#`, and `*` stay out of `"emoji"` chunks so `NotoEmoji.ttf`'s 1.27em spaces and
+ *   digits are never used for ordinary text.
+ * - Adjacent Hebrew/Arabic/strong-RTL words separated by space at the same odd level stay in one RTL chunk; spaces
+ *   at the boundary of an odd-level RTL chunk stay `"base"` so resvg does not place them on the wrong side.
+ * - Leading/trailing neutral or weak punctuation (e.g. Arabic comma `،`) at the edge of an odd-level RTL run is
+ *   split into its own adjacent run (keeping its script font) so resvg's per-chunk LTR base cannot flip it.
+ * - Non-RTL chunks at odd levels (punctuation/spaces/brackets/emoji) have their grapheme clusters reversed and
+ *   mirrored (UAX #9 L4) because resvg shapes chunks without strong RTL characters left-to-right.
  * - Single-bucket LTR lines come back as one run, so Latin-only layouts are unchanged.
  */
-export function splitFontRuns(text: string): string[] {
-  const chars = Array.from(text);
-  if (chars.length === 0) return [];
+export function splitFontRunsSlice(ctx: ParagraphBidiContext, start: number, end: number): string[] {
+  const len = end - start;
+  if (len <= 0) return [];
+  const { chars, rawBuckets, bidiTypes, mirrored } = ctx;
 
-  const rawBuckets: RawBucket[] = new Array(chars.length);
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i]!;
-    if (keycapBaseRe.test(ch)) {
-      if (chars[i + 1] === "\u20e3") {
-        rawBuckets[i] = "emoji";
-        rawBuckets[i + 1] = "emoji";
-        i += 1;
-        continue;
-      }
-      if (chars[i + 1] === "\ufe0f" && chars[i + 2] === "\u20e3") {
-        rawBuckets[i] = "emoji";
-        rawBuckets[i + 1] = "emoji";
-        rawBuckets[i + 2] = "emoji";
-        i += 2;
-        continue;
+  // Apply UAX #9 Rule L1 (with §5.2 retained BN and X9 formatting controls) on this line slice, resetting S/B and
+  // any resettable runs preceding them or at end of line to paragraph embedding level 0 when the paragraph has RTL.
+  let lineLevels: Uint8Array;
+  let maxLevel = 0;
+  if (ctx.hasRtl) {
+    lineLevels = new Uint8Array(ctx.levels.subarray(start, end));
+    let resetting = true;
+    for (let k = len - 1; k >= 0; k--) {
+      const t = bidiTypes[start + k]!;
+      if (t === "S" || t === "B") {
+        lineLevels[k] = 0;
+        resetting = true;
+      } else if (resetting && isL1Resettable(t)) {
+        lineLevels[k] = 0;
+      } else {
+        resetting = false;
       }
     }
-    rawBuckets[i] = rawFontBucket(ch);
+    for (let k = 0; k < len; k++) {
+      if (lineLevels[k]! > maxLevel) maxLevel = lineLevels[k]!;
+    }
+  } else {
+    lineLevels = ctx.levels.subarray(start, end);
   }
 
-  // Compute UAX #9 bidi embedding levels with a 1-to-1 BMP proxy so astral codepoints (emoji, math)
-  // get their true bidi character class instead of surrogate-unit fallback `L`.
-  const proxy = chars.map(ch => ch.length === 1 ? ch : (BIDI_BMP_PROXY[bidi.getBidiCharTypeName(ch)] ?? "\u2605")).join("");
-  const emb = bidi.getEmbeddingLevels(proxy, "ltr");
-  const levels = emb.levels;
-  let maxLevel = 0;
-  for (let i = 0; i < levels.length; i++) {
-    if (levels[i]! > maxLevel) maxLevel = levels[i]!;
-  }
-  const hasRtl = maxLevel > 0;
-
-  // Resolve attaching marks / format controls (VS16, ZWNJ, combining marks) to their base character's bucket.
-  const buckets: Array<FontBucket | "space"> = new Array(chars.length);
-  for (let i = 0; i < chars.length; i++) {
-    const rb = rawBuckets[i]!;
+  // Resolve attaching marks / format controls (VS16, ZWNJ, combining marks) to their base character's bucket in O(N).
+  const buckets: Array<RunBucket | "space"> = new Array(len);
+  let nextConcreteIdx = 0;
+  for (let i = 0; i < len; i++) {
+    const rb = rawBuckets[start + i]!;
     if (rb !== "attach") {
       buckets[i] = rb;
       continue;
@@ -366,52 +439,83 @@ export function splitFontRuns(text: string): string[] {
     if (i > 0 && buckets[i - 1] !== "space") {
       buckets[i] = buckets[i - 1]!;
     } else {
-      let j = i + 1;
-      while (j < chars.length && (rawBuckets[j] === "attach" || rawBuckets[j] === "space")) j++;
-      buckets[i] = j < chars.length ? (rawBuckets[j] as FontBucket) : "base";
+      if (nextConcreteIdx <= i) {
+        nextConcreteIdx = i + 1;
+        while (
+          nextConcreteIdx < len &&
+          (rawBuckets[start + nextConcreteIdx] === "attach" || rawBuckets[start + nextConcreteIdx] === "space")
+        ) {
+          nextConcreteIdx++;
+        }
+      }
+      buckets[i] = nextConcreteIdx < len ? (rawBuckets[start + nextConcreteIdx] as RunBucket) : "base";
     }
   }
 
-  // Resolve spaces: never attach to "emoji"; at odd levels only attach to arabic/hebrew when flanked on both
-  // sides by the same RTL script at the same level; at even levels attach to preceding non-emoji bucket (or base).
-  const finalBuckets: FontBucket[] = new Array(chars.length);
-  for (let i = 0; i < chars.length; i++) {
+  // Resolve spaces: never attach to "emoji"; at odd levels resolve each contiguous same-level whitespace span
+  // once in O(span) and only attach to a native-RTL bucket when flanked on both sides by the same native-RTL bucket
+  // at the same level; at even levels attach to preceding non-emoji bucket (or base).
+  const finalBuckets: RunBucket[] = new Array(len);
+  for (let i = 0; i < len; i++) {
     const b = buckets[i]!;
     if (b !== "space") {
       finalBuckets[i] = b;
       continue;
     }
-    const lvl = levels[i]!;
+    const lvl = lineLevels[i]!;
     if (lvl % 2 === 1) {
-      let p = i - 1;
-      while (p >= 0 && buckets[p] === "space" && levels[p] === lvl) p--;
-      let n = i + 1;
-      while (n < chars.length && buckets[n] === "space" && levels[n] === lvl) n++;
-      const prevB = p >= 0 && levels[p] === lvl ? buckets[p] : undefined;
-      const nextB = n < chars.length && levels[n] === lvl ? buckets[n] : undefined;
-      if (prevB && prevB === nextB && (prevB === "arabic" || prevB === "hebrew")) {
-        finalBuckets[i] = prevB;
-      } else {
-        finalBuckets[i] = "base";
+      const spanStart = i;
+      let spanEnd = i + 1;
+      while (spanEnd < len && buckets[spanEnd] === "space" && lineLevels[spanEnd] === lvl) {
+        spanEnd++;
       }
+      const prevB = spanStart > 0 && lineLevels[spanStart - 1] === lvl ? buckets[spanStart - 1] : undefined;
+      const nextB = spanEnd < len && lineLevels[spanEnd] === lvl ? buckets[spanEnd] : undefined;
+      const resolved: RunBucket = prevB && prevB === nextB && isNativeRtlBucket(prevB) ? prevB : "base";
+      for (let k = spanStart; k < spanEnd; k++) {
+        finalBuckets[k] = resolved;
+      }
+      i = spanEnd - 1;
     } else {
-      const prevB = i > 0 && levels[i - 1] === lvl ? finalBuckets[i - 1] : undefined;
+      const prevB = i > 0 && lineLevels[i - 1] === lvl ? finalBuckets[i - 1] : undefined;
       finalBuckets[i] = prevB && prevB !== "emoji" ? prevB : "base";
     }
   }
 
   // Group into maximal logical runs of equal (level, bucket).
-  const runs: Array<{ start: number; end: number; level: number; bucket: FontBucket }> = [];
-  for (let i = 0; i < chars.length;) {
-    const lvl = levels[i]!;
+  const runs: Array<{ start: number; end: number; level: number; bucket: RunBucket; nativeRtl: boolean }> = [];
+  for (let i = 0; i < len;) {
+    const lvl = lineLevels[i]!;
     const bucket = finalBuckets[i]!;
     let j = i + 1;
-    while (j < chars.length && levels[j] === lvl && finalBuckets[j] === bucket) j++;
-    runs.push({ start: i, end: j, level: lvl, bucket });
+    while (j < len && lineLevels[j] === lvl && finalBuckets[j] === bucket) j++;
+    const runStart = start + i;
+    const runEnd = start + j;
+    if (lvl % 2 === 1 && isNativeRtlBucket(bucket)) {
+      // Split leading/trailing neutral or weak chars (e.g. Arabic comma `،`) off odd-level RTL runs so resvg's
+      // per-chunk LTR base cannot place edge punctuation on the wrong side of the word.
+      let coreStart = runStart;
+      while (coreStart < runEnd && !isRtlCoreBidiType(bidiTypes[coreStart]!)) coreStart++;
+      let coreEnd = runEnd;
+      while (coreEnd > coreStart && !isRtlCoreBidiType(bidiTypes[coreEnd - 1]!)) coreEnd--;
+      if (coreStart === runEnd) {
+        runs.push({ start: runStart, end: runEnd, level: lvl, bucket, nativeRtl: false });
+      } else {
+        if (coreStart > runStart) {
+          runs.push({ start: runStart, end: coreStart, level: lvl, bucket, nativeRtl: false });
+        }
+        runs.push({ start: coreStart, end: coreEnd, level: lvl, bucket, nativeRtl: true });
+        if (coreEnd < runEnd) {
+          runs.push({ start: coreEnd, end: runEnd, level: lvl, bucket, nativeRtl: false });
+        }
+      }
+    } else {
+      runs.push({ start: runStart, end: runEnd, level: lvl, bucket, nativeRtl: false });
+    }
     i = j;
   }
 
-  if (!hasRtl) {
+  if (maxLevel === 0) {
     return runs.map(run => chars.slice(run.start, run.end).join(""));
   }
 
@@ -433,10 +537,8 @@ export function splitFontRuns(text: string): string[] {
     }
   }
 
-  const mirrored = bidi.getMirroredCharactersMap(proxy, levels);
-
   return runs.map(run => {
-    if (run.level % 2 === 0 || run.bucket === "arabic" || run.bucket === "hebrew") {
+    if (run.level % 2 === 0 || run.nativeRtl) {
       return chars.slice(run.start, run.end).join("");
     }
     // Non-RTL chunk at an odd level: reverse grapheme clusters and apply UAX #9 L4 character mirroring so
@@ -453,6 +555,14 @@ export function splitFontRuns(text: string): string[] {
     }
     return clusters.reverse().join("");
   });
+}
+
+/**
+ * Splits one standalone line of text into positioned runs in UAX #9 visual order (LTR paragraph base).
+ */
+export function splitFontRuns(text: string): string[] {
+  const ctx = analyzeParagraphBidi(text);
+  return splitFontRunsSlice(ctx, 0, ctx.chars.length);
 }
 
 function recordOnDemandFallback(point: number, loadedOnDemand: ReadonlySet<OnDemandScriptId> | undefined, fallbackScripts: Set<OnDemandScriptId> | undefined): void {

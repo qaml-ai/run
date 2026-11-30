@@ -918,6 +918,71 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(grepRes.json().matches.length, 1);
   assert.equal(grepRes.json().matches[0].path, "docs/readme.md");
 
+  // ---- C2. R5 Security: Scoped API keys retain and enforce scopes across Tenant MCP tools ----
+  const mintScopedKey = async (name: string, scopes: string[]) => {
+    const res = await worker.fetch(`${origin}/v2/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tenant.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name, scopes }),
+    });
+    assert.equal(res.status, 201, await res.clone().text());
+    return ((await res.json()) as { token: string }).token;
+  };
+
+  const callWithToken = async (token: string, name: string, args: Record<string, unknown>) => {
+    const res = await postMcp(
+      "/v2/mcp",
+      { jsonrpc: "2.0", id: 900 + Math.floor(Math.random() * 10000), method: "tools/call", params: { name, arguments: args } },
+      token,
+    );
+    assert.equal(res.status, 200);
+    const parsed = await readMcpResponse(res);
+    return {
+      isError: Boolean(parsed.resultMsg?.result?.isError),
+      text: parsed.resultMsg?.result?.content?.[0]?.text ?? "",
+    };
+  };
+
+  const agentsOnlyKey = await mintScopedKey("mcp-agents-only", ["agents"]);
+  // Permitted with scopes: ["agents"]
+  assert.equal((await callWithToken(agentsOnlyKey, "whoami", {})).isError, false);
+  assert.equal((await callWithToken(agentsOnlyKey, "list_agents", {})).isError, false);
+  assert.equal((await callWithToken(agentsOnlyKey, "get_agent", { agent: agent1.id })).isError, false);
+  // Forbidden with scopes: ["agents"]
+  for (const [toolName, toolArgs] of [
+    ["get_billing", {}],
+    ["list_repos", {}],
+    ["read_file", { repoId: createdRepo.repoId, path: "docs/readme.md" }],
+    ["write_file", { repoId: createdRepo.repoId, path: "docs/hacked.md", content: "pwned" }],
+    ["upsert_definition", { slug: "blocked-def", model: "openai/gpt-4o-mini" }],
+    ["upsert_skill", { slug: "blocked-skill", markdown: "# no" }],
+  ] as const) {
+    const out = await callWithToken(agentsOnlyKey, toolName, toolArgs as Record<string, unknown>);
+    assert.equal(out.isError, true, `scopes:["agents"] MUST be denied on ${toolName}`);
+    assert.match(out.text, /forbidden|Missing required scope/i, `${toolName}: ${out.text}`);
+  }
+
+  const mcpOnlyKey = await mintScopedKey("mcp-only", ["mcp"]);
+  assert.equal((await callWithToken(mcpOnlyKey, "whoami", {})).isError, false);
+  assert.equal((await callWithToken(mcpOnlyKey, "list_models", {})).isError, false);
+  assert.equal((await callWithToken(mcpOnlyKey, "read_docs", {})).isError, false);
+  for (const [toolName, toolArgs] of [
+    ["list_agents", {}],
+    ["get_billing", {}],
+    ["write_file", { repoId: createdRepo.repoId, path: "docs/hacked2.md", content: "pwned" }],
+  ] as const) {
+    const out = await callWithToken(mcpOnlyKey, toolName, toolArgs as Record<string, unknown>);
+    assert.equal(out.isError, true, `scopes:["mcp"] MUST be denied on ${toolName}`);
+    assert.match(out.text, /forbidden|Missing required scope/i, `${toolName}: ${out.text}`);
+  }
+
+  const billingOnlyKey = await mintScopedKey("billing-only", ["billing:read"]);
+  const billingGate = await postMcp("/v2/mcp", { jsonrpc: "2.0", id: 999, method: "tools/list" }, billingOnlyKey);
+  assert.equal(billingGate.status, 403, "billing:read-only key must be denied at /v2/mcp gate");
+
   // ---- D. Per-Agent Hosted MCP (`/v2/agents/:idOrKey/mcp`) ----
 
   // Create a second agent via REST so we have its scoped `agt_tok_*` token

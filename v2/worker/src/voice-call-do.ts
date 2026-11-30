@@ -4,7 +4,7 @@ import { redactDetail } from "./lib/voice-socket.ts";
 import { NO_USAGE, REALTIME_VOICE_FOR, realtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { logSettlementFailure } from "./settlement.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { enqueueWebhookEvent } from "./webhooks.ts";
 import {
@@ -58,6 +58,8 @@ type Row = {
   providerAgent?: string;
   platform: boolean;
   azure?: boolean;
+  trustedActor?: boolean;
+  createdAt?: number;
   seq: number;
   noteSeq?: number;
   lines: string[];
@@ -65,6 +67,14 @@ type Row = {
   noteFailures?: number;
   budgetExpiresAt?: number;
   ending?: Ending;
+  endingStartedAt?: number;
+  hangupAttempts?: number;
+  elevenPollAt?: number;
+  elevenPollAttempts?: number;
+  elevenSettledDuration?: number;
+  elevenDeadlineSettled?: boolean;
+  speechCostUsd?: number;
+  agentCostUsd?: number;
 };
 
 const DEFAULT_AZURE_REALTIME_MODELS = ["gpt-realtime-2.1"];
@@ -110,6 +120,14 @@ function resolveAzureRealtime(env: Env, model: string): { baseUrl: string; apiKe
 const PENDING_MS = 45_000;
 const LATE_MS = 300_000;
 const GRACE_MS = 900_000;
+export const ELEVENLABS_MAX_DURATION_MS = 1_800_000;
+export const ELEVENLABS_POLL_RETRY_MS = 60_000;
+export const ELEVENLABS_MAX_POLL_WINDOW_MS = 2 * 60 * 60_000;
+export const ELEVENLABS_MAX_POLL_ATTEMPTS = 120;
+const ELEVENLABS_ACTIVE_STATUSES = new Set(["in-progress", "initiated", "processing"]);
+export const OPENAI_WATCHDOG_MS = 30_000;
+export const MAX_HANGUP_ATTEMPTS = 6;
+export const MAX_HANGUP_RETRY_MS = 120_000;
 export const NOTE_MS = 10_000;
 export const NOTE_RETRY_MS = 15_000;
 export const ENDING_RETRY_MS = 10_000;
@@ -173,10 +191,13 @@ export class VoiceCallDO extends DurableObject<Env> {
     this.ctx.waitUntil(this.serial(fn).catch(() => console.error("voice_call_operation_failed")));
   }
 
-  private async readRow(tenant?: string): Promise<Row> {
+  private async readRow(tenant?: string, agentId?: string): Promise<Row> {
     const row = await this.ctx.storage.get<Row>("call");
     if (!row || (tenant !== undefined && row.tenant !== tenant)) {
       throw new ApiError(404, "voice_call_not_found", "Voice call not found");
+    }
+    if (agentId !== undefined && row.v2AgentId !== agentId) {
+      throw new ApiError(403, "forbidden", "Agent token is scoped to a different agent");
     }
     return row;
   }
@@ -249,6 +270,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     const inputTokens = charge.usage.inputText + charge.usage.inputAudio;
     const outputTokens = charge.usage.outputText + charge.usage.outputAudio;
     const tenantStub = getTenantStub(this.env, tenant);
+    const actor = row.trustedActor === false ? undefined : (call.subject ?? undefined);
     // MONEY: throw on failure. The caller keeps the persisted `charge:<id>` / `eleven-charge` key, so the
     // CHARGE_RETRY_MS alarm retries this exact charge (same refId, so TenantDO dedupes) until it is acknowledged.
     try {
@@ -262,7 +284,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         costUsd: row.platform ? cost : 0,
         note: `voice:${call.id}`,
         agentId: row.v2AgentId ?? undefined,
-        actor: call.subject ?? undefined,
+        actor,
       });
     } catch (error) {
       logSettlementFailure({
@@ -278,7 +300,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     }
     await this.emitEvent(row, "usage.recorded", {
       agentId: row.v2AgentId,
-      actor: call.subject,
+      actor: actor ?? null,
       model: `${call.provider}/${call.model}`,
       kind: "speech",
       input: inputTokens,
@@ -296,14 +318,16 @@ export class VoiceCallDO extends DurableObject<Env> {
     v2AgentId: string;
     options: VoiceCallInput;
     origin: string;
+    trustedActor?: boolean;
   }): Promise<{ call: Call; connect: { sdpAnswer: string } | { signedUrl: string; conversationId: string }; onceSecret?: boolean }> {
     return this.serial(async () => {
       if (await this.ctx.storage.get("call")) {
         throw new ApiError(409, "voice_call_exists", "Voice call already exists");
       }
-      const { id, tenant, v2AgentId, origin } = input;
+      const { id, tenant, v2AgentId, origin, trustedActor = true } = input;
       const { sdp, ...options } = input.options;
-      const { agent, provider, subject } = options;
+      const { agent, provider } = options;
+      const subject = options.subject ?? `agent:${v2AgentId}`;
 
       const openai = this.openai();
       const eleven = provider === "elevenlabs" ? this.eleven(origin) : undefined;
@@ -340,7 +364,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         throw new ApiError(402, "insufficient_credits", "Voice call spend limit is exhausted");
       }
 
-      const key = await this.resolveProviderKey(tenant, provider, options.keyScope, model);
+      const key = await this.resolveProviderKey(tenant, provider, eleven ? undefined : options.keyScope, model);
       if (eleven && key && !key.platform) {
         throw new ApiError(
           400,
@@ -356,6 +380,17 @@ export class VoiceCallDO extends DurableObject<Env> {
             ? "No platform ElevenLabs key for voice calls"
             : "No OpenAI key for voice calls: configure an OpenAI provider key",
         );
+      }
+
+      if (key.platform && !platformCreditReserve(this.env, tenant)) {
+        const profile = await getTenantStub(this.env, tenant).getProfile();
+        if ((profile?.balanceUsd ?? 0) <= 0) {
+          throw new ApiError(
+            402,
+            "insufficient_credits",
+            "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
+          );
+        }
       }
 
       const maxMinutes = eleven
@@ -400,6 +435,8 @@ export class VoiceCallDO extends DurableObject<Env> {
         options,
         platform: key.platform,
         ...(key.azure ? { azure: true } : {}),
+        trustedActor,
+        createdAt: now,
         seq: 0,
         lines: [],
         ...(budgetExpiresAt !== undefined ? { budgetExpiresAt } : {}),
@@ -499,13 +536,13 @@ export class VoiceCallDO extends DurableObject<Env> {
     });
   }
 
-  async getCall(tenant: string): Promise<Call> {
-    return this.serial(async () => (await this.readRow(tenant)).call);
+  async getCall(tenant: string, agentId?: string): Promise<Call> {
+    return this.serial(async () => (await this.readRow(tenant, agentId)).call);
   }
 
-  async updateCall(tenant: string, patch: VoiceCallUpdate): Promise<Call> {
+  async updateCall(tenant: string, patch: VoiceCallUpdate, agentId?: string): Promise<Call> {
     return this.serial(async () => {
-      const row = await this.readRow(tenant);
+      const row = await this.readRow(tenant, agentId);
       if (patch.speakers !== undefined) row.call.speakers = patch.speakers;
       if (patch.metadata !== undefined) row.call.metadata = patch.metadata;
       await this.save(row);
@@ -513,16 +550,16 @@ export class VoiceCallDO extends DurableObject<Env> {
     });
   }
 
-  async endCall(tenant: string, reason = "requested"): Promise<Call> {
+  async endCall(tenant: string, reason = "requested", agentId?: string): Promise<Call> {
     return this.serial(async () => {
-      const row = await this.readRow(tenant);
+      const row = await this.readRow(tenant, agentId);
       return this.end(row, { reason });
     });
   }
 
-  async recordTranscript(tenant: string, input: VoiceTranscriptInput): Promise<{ seq: number }> {
+  async recordTranscript(tenant: string, input: VoiceTranscriptInput, agentId?: string): Promise<{ seq: number }> {
     return this.serial(async () => {
-      const row = await this.readRow(tenant);
+      const row = await this.readRow(tenant, agentId);
       if (row.call.provider === "openai") {
         throw new ApiError(409, "voice_transcript_sideband", "This call's transcripts come from the provider");
       }
@@ -599,17 +636,92 @@ export class VoiceCallDO extends DurableObject<Env> {
       warning: () => {},
       closed: (_reason, detail) =>
         this.background(async () => {
+          this.sideband = undefined;
           const row = await this.ctx.storage.get<Row>("call");
-          if (row) await this.end(row, { reason: "error", detail }, true);
+          if (row && (row.call.state === "live" || row.call.state === "connecting")) {
+            await this.end(row, { reason: "error", detail }, false);
+          }
         }),
     };
+  }
+
+  private roundUsd(amount: number): number {
+    return Math.round(amount * 1_000_000) / 1_000_000;
+  }
+
+  private migrateLegacyCostBreakdown(row: Row): void {
+    if (row.speechCostUsd !== undefined || row.agentCostUsd !== undefined) return;
+    if (row.call.costUsd <= 0) return;
+    if (row.call.provider === "elevenlabs") {
+      // Pre-upgrade live ElevenLabs calls only billed speech at settlement, so any non-zero
+      // costUsd before settlement came from prior ask_agent turns.
+      if (row.elevenSettledDuration === undefined) {
+        row.agentCostUsd = row.call.costUsd;
+      } else {
+        row.speechCostUsd = row.call.costUsd;
+      }
+    } else {
+      // Pre-upgrade OpenAI Realtime calls accumulated speech turns directly into call.costUsd.
+      row.speechCostUsd = row.call.costUsd;
+    }
+  }
+
+  private priorSpeechCostUsd(row: Row): number {
+    this.migrateLegacyCostBreakdown(row);
+    if (row.speechCostUsd !== undefined) return row.speechCostUsd;
+    return Math.max(0, row.call.costUsd - (row.agentCostUsd ?? 0));
+  }
+
+  private syncTotalCost(row: Row): void {
+    this.migrateLegacyCostBreakdown(row);
+    const speech = row.speechCostUsd ?? 0;
+    const agent = row.agentCostUsd ?? 0;
+    row.call.costUsd = this.roundUsd(speech + agent);
+  }
+
+  private accruedSpeechCostUsd(row: Row, now = Date.now()): number {
+    this.migrateLegacyCostBreakdown(row);
+    if (row.call.provider !== "elevenlabs" || row.speechCostUsd !== undefined) {
+      return this.priorSpeechCostUsd(row);
+    }
+    if (row.call.startedAt == null) return 0;
+    const rate = voicePrice(this.env, `${row.call.provider}/${row.call.model}`);
+    if (!rate || !("perMinute" in rate) || rate.perMinute <= 0) return 0;
+    const elapsedSec = this.elapsed(row, now);
+    return this.roundUsd((elapsedSec / 60) * (rate.perMinute / 1_000_000));
+  }
+
+  private effectiveCostUsd(row: Row, now = Date.now()): number {
+    this.migrateLegacyCostBreakdown(row);
+    if (row.call.provider === "elevenlabs") {
+      const accrued = this.accruedSpeechCostUsd(row, now) + (row.agentCostUsd ?? 0);
+      return this.roundUsd(Math.max(row.call.costUsd, accrued));
+    }
+    return row.call.costUsd;
+  }
+
+  private tightenElevenBudgetDeadline(row: Row, now = Date.now()): void {
+    this.migrateLegacyCostBreakdown(row);
+    if (row.call.provider !== "elevenlabs" || row.call.spendLimitUsd == null) return;
+    const rate = voicePrice(this.env, `${row.call.provider}/${row.call.model}`);
+    if (!rate || !("perMinute" in rate) || rate.perMinute <= 0) return;
+    const remainingSpeechUsd = Math.max(0, row.call.spendLimitUsd - (row.agentCostUsd ?? 0));
+    const perMinuteUsd = rate.perMinute / 1_000_000;
+    const totalAllowedSpeechMs = Math.floor((remainingSpeechUsd / perMinuteUsd) * 60_000);
+    const baseStart = row.call.startedAt ?? row.createdAt ?? now;
+    const newBudgetExpiresAt = baseStart + totalAllowedSpeechMs;
+    if (row.budgetExpiresAt === undefined || newBudgetExpiresAt < row.budgetExpiresAt) {
+      row.budgetExpiresAt = newBudgetExpiresAt;
+      row.call.expiresAt = Math.min(row.call.expiresAt, newBudgetExpiresAt);
+    }
   }
 
   private async settleResponse(row: Row, id: string, charge: VoiceCharge): Promise<void> {
     if (!(await this.ctx.storage.get(`response:${id}`))) {
       const cost = await this.recordCharge(row, charge);
       row.call.turns++;
-      row.call.costUsd = Math.round((row.call.costUsd + cost) * 1_000_000) / 1_000_000;
+      row.speechCostUsd = this.roundUsd(this.priorSpeechCostUsd(row) + cost);
+      this.syncTotalCost(row);
       await this.ctx.storage.put({ call: row, [`response:${id}`]: true });
     }
     await this.ctx.storage.delete([`charge:${id}`, `response-start:${id}`]);
@@ -648,7 +760,23 @@ export class VoiceCallDO extends DurableObject<Env> {
       const row = await this.ctx.storage.get<Row>("call");
       if (!row) return;
       const { data } = event;
-      if (row.call.state === "ended" || row.providerAgent !== data.agent_id || row.providerCall !== data.conversation_id) {
+      if (row.providerAgent !== data.agent_id || row.providerCall !== data.conversation_id) {
+        return;
+      }
+      if (row.call.state === "ended") {
+        if (event.type !== "post_call_transcription" || !row.elevenDeadlineSettled) {
+          return;
+        }
+        const reported = data.metadata?.call_duration_secs;
+        const duration = typeof reported === "number" && Number.isFinite(reported) ? Math.max(0, reported) : undefined;
+        if (duration === undefined) return;
+        const settledDuration = row.elevenSettledDuration ?? row.call.audioSeconds;
+        const delta = duration - settledDuration;
+        if (delta > 0) {
+          await this.reconcileEleven(row, delta, duration);
+        } else if (delta < 0) {
+          await this.refundEleven(row, duration);
+        }
         return;
       }
       if (event.type === "call_initiation_failure") {
@@ -681,14 +809,29 @@ export class VoiceCallDO extends DurableObject<Env> {
     });
   }
 
-  private elapsed(row: Row, end: number): number {
-    return Math.max(0, ((row.call.endedAt ?? end) - (row.call.startedAt ?? row.call.expiresAt)) / 1000);
+  private elevenBaseDeadlineAt(row: Row): number {
+    const start = row.call.startedAt ?? row.createdAt ?? (row.call.expiresAt - row.call.maxMinutes * 60_000);
+    const ended =
+      row.call.endedAt !== null
+        ? Math.min(row.call.endedAt, start + ELEVENLABS_MAX_DURATION_MS)
+        : start + ELEVENLABS_MAX_DURATION_MS;
+    return ended + GRACE_MS;
+  }
+
+  private elevenDeadlineAt(row: Row): number {
+    return Math.max(this.elevenBaseDeadlineAt(row), row.elevenPollAt ?? 0);
+  }
+
+  private elapsed(row: Row, now: number): number {
+    const start = row.call.startedAt ?? now;
+    const end = Math.min(row.call.endedAt ?? now, now, start + ELEVENLABS_MAX_DURATION_MS);
+    return Math.max(0, (end - start) / 1000);
   }
 
   private async conversation(row: Row) {
     if (!row.providerCall) return undefined;
     try {
-      const key = await this.resolveProviderKey(row.tenant, "elevenlabs", row.options.keyScope);
+      const key = await this.resolveProviderKey(row.tenant, "elevenlabs", undefined);
       if (key?.platform) return await this.eleven().conversation(key.apiKey, row.providerCall);
     } catch {
       // Fallback to elapsed duration
@@ -717,14 +860,123 @@ export class VoiceCallDO extends DurableObject<Env> {
       await this.arm(row);
     }
     await this.commitEleven(row, settlement);
+    if (!deadline && settlement.charge.deadline) {
+      const settledDuration = settlement.charge.duration ?? settlement.charge.audioSeconds;
+      const delta = seconds - settledDuration;
+      if (delta > 0) {
+        await this.reconcileEleven(row, delta, seconds);
+      } else if (delta < 0) {
+        await this.refundEleven(row, seconds);
+      }
+    }
   }
 
   private async commitEleven(row: Row, settlement: { charge: VoiceCharge; by: Ending }): Promise<void> {
+    this.migrateLegacyCostBreakdown(row);
     const cost = await this.recordCharge(row, settlement.charge);
     row.call.audioSeconds = settlement.charge.audioSeconds;
-    row.call.costUsd = Math.round(cost * 1_000_000) / 1_000_000;
+    row.speechCostUsd = this.roundUsd(cost);
+    this.syncTotalCost(row);
+    row.elevenSettledDuration = settlement.charge.duration ?? settlement.charge.audioSeconds;
+    row.elevenDeadlineSettled = settlement.charge.deadline === true;
     await this.finish(row, settlement.by);
     await this.ctx.storage.delete("eleven-charge");
+    await this.arm(row);
+  }
+
+  private async reconcileEleven(row: Row, deltaSeconds: number, authoritativeDuration: number): Promise<void> {
+    if (await this.ctx.storage.get("eleven-reconciled")) return;
+    const at = Date.now();
+    const chargeKey = "eleven-reconcile-charge";
+    let reconcile = await this.ctx.storage.get<{ charge: VoiceCharge; totalDuration: number }>(chargeKey);
+    if (!reconcile) {
+      reconcile = {
+        totalDuration: authoritativeDuration,
+        charge: {
+          key: `voice_elevenlabs:${row.call.id}:reconcile`,
+          startedAt: row.call.startedAt ?? at,
+          at,
+          usage: { ...NO_USAGE },
+          audioSeconds: Math.ceil(deltaSeconds),
+          duration: deltaSeconds,
+        },
+      };
+      await this.ctx.storage.put(chargeKey, reconcile);
+      await this.arm(row);
+    }
+    await this.commitElevenReconcile(row, reconcile);
+  }
+
+  private async commitElevenReconcile(
+    row: Row,
+    reconcile: { charge: VoiceCharge; totalDuration: number },
+  ): Promise<void> {
+    const cost = await this.recordCharge(row, reconcile.charge);
+    row.call.audioSeconds = Math.ceil(reconcile.totalDuration);
+    row.speechCostUsd = this.roundUsd(this.priorSpeechCostUsd(row) + cost);
+    this.syncTotalCost(row);
+    row.elevenSettledDuration = reconcile.totalDuration;
+    row.elevenDeadlineSettled = false;
+    await this.ctx.storage.put({ call: row, "eleven-reconciled": true });
+    await this.ctx.storage.delete("eleven-reconcile-charge");
+    await this.arm(row);
+  }
+
+  private async refundEleven(row: Row, authoritativeDuration: number): Promise<void> {
+    if (await this.ctx.storage.get("eleven-reconciled")) return;
+    const at = Date.now();
+    const refundKey = "eleven-reconcile-refund";
+    let refund = await this.ctx.storage.get<{
+      refId: string;
+      refundUsd: number;
+      authoritativeCostUsd: number;
+      totalDuration: number;
+    }>(refundKey);
+    if (!refund) {
+      const authoritativeCostUsd =
+        Math.round(
+          computeVoiceCost(this.env, row.call.provider, row.call.model, {
+            key: `voice_elevenlabs:${row.call.id}:authoritative`,
+            startedAt: row.call.startedAt ?? at,
+            at,
+            usage: { ...NO_USAGE },
+            audioSeconds: Math.ceil(authoritativeDuration),
+            duration: authoritativeDuration,
+          }) * 1_000_000,
+        ) / 1_000_000;
+      const refundUsd = this.roundUsd(Math.max(0, this.priorSpeechCostUsd(row) - authoritativeCostUsd));
+      refund = {
+        refId: `voice_elevenlabs:${row.call.id}:refund`,
+        refundUsd,
+        authoritativeCostUsd,
+        totalDuration: authoritativeDuration,
+      };
+      await this.ctx.storage.put(refundKey, refund);
+      await this.arm(row);
+    }
+    await this.commitElevenRefund(row, refund);
+  }
+
+  private async commitElevenRefund(
+    row: Row,
+    refund: { refId: string; refundUsd: number; authoritativeCostUsd: number; totalDuration: number },
+  ): Promise<void> {
+    if (row.platform && refund.refundUsd > 0) {
+      await getTenantStub(this.env, row.tenant).addCredits({
+        amountUsd: refund.refundUsd,
+        refId: refund.refId,
+        note: `voice:${row.call.id}:reconcile_refund`,
+        kind: "grant",
+      });
+    }
+    this.migrateLegacyCostBreakdown(row);
+    row.call.audioSeconds = Math.ceil(refund.totalDuration);
+    row.speechCostUsd = refund.authoritativeCostUsd;
+    this.syncTotalCost(row);
+    row.elevenSettledDuration = refund.totalDuration;
+    row.elevenDeadlineSettled = false;
+    await this.ctx.storage.put({ call: row, "eleven-reconciled": true });
+    await this.ctx.storage.delete("eleven-reconcile-refund");
     await this.arm(row);
   }
 
@@ -733,6 +985,8 @@ export class VoiceCallDO extends DurableObject<Env> {
     if (row.call.state !== "ending") {
       row.call.state = "ending";
       row.ending = by;
+      row.endingStartedAt = Date.now();
+      row.hangupAttempts = 0;
       if (row.call.provider === "elevenlabs") {
         row.call.reason = by.reason;
         row.call.endedAt = by.reason === "max_duration" ? row.call.expiresAt : Date.now();
@@ -758,6 +1012,8 @@ export class VoiceCallDO extends DurableObject<Env> {
         }
       } catch (error) {
         if (!providerClosed) {
+          row.hangupAttempts = (row.hangupAttempts ?? 0) + 1;
+          await this.save(row);
           throw new ApiError(
             502,
             "realtime_failed",
@@ -860,8 +1116,9 @@ export class VoiceCallDO extends DurableObject<Env> {
       await this.reply(row, n, "empty", "");
       return;
     }
+    const spentSoFar = this.effectiveCostUsd(row, started);
     const remainingBudget =
-      row.call.spendLimitUsd != null ? Math.max(0, row.call.spendLimitUsd - row.call.costUsd) : undefined;
+      row.call.spendLimitUsd != null ? Math.max(0, this.roundUsd(row.call.spendLimitUsd - spentSoFar)) : undefined;
     if (remainingBudget !== undefined && remainingBudget <= 0) {
       await this.reply(row, n, "error", "");
       if (row.call.state === "live") {
@@ -874,13 +1131,13 @@ export class VoiceCallDO extends DurableObject<Env> {
     const recent = row.lines.length ? `[Recent voice transcript]\n${row.lines.join("\n")}\n\n` : "";
     const prompt = recent + askPrompt(cleaned);
     const v2AgentId = row.v2AgentId;
-    const subject = row.call.subject;
+    const actor = row.trustedActor === false ? undefined : row.call.subject;
     const callId = row.call.id;
     const keyScope = row.options.keyScope;
 
     this.ctx.waitUntil(
       this.runAgentAsk(
-        { v2AgentId, callId, n, prompt, actor: subject, keyScope, spendLimitUsd: remainingBudget },
+        { v2AgentId, callId, n, prompt, actor, keyScope, spendLimitUsd: remainingBudget },
         controller.signal,
       )
         .then((result) =>
@@ -888,14 +1145,21 @@ export class VoiceCallDO extends DurableObject<Env> {
             const current = await this.ctx.storage.get<Row>("call");
             if (!current) return;
             if (result.costUsd > 0) {
-              current.call.costUsd = Math.round((current.call.costUsd + result.costUsd) * 1_000_000) / 1_000_000;
+              this.migrateLegacyCostBreakdown(current);
+              if (current.call.provider !== "elevenlabs" && current.speechCostUsd === undefined) {
+                current.speechCostUsd = this.priorSpeechCostUsd(current);
+              }
+              current.agentCostUsd = this.roundUsd((current.agentCostUsd ?? 0) + result.costUsd);
+              this.syncTotalCost(current);
+              this.tightenElevenBudgetDeadline(current);
               await this.ctx.storage.put("call", current);
+              await this.arm(current);
             }
             await this.reply(current, n, result.outcome, result.reply);
             if (
               current.call.state === "live" &&
               current.call.spendLimitUsd != null &&
-              current.call.costUsd >= current.call.spendLimitUsd
+              this.effectiveCostUsd(current) >= current.call.spendLimitUsd
             ) {
               await this.end(current, { reason: "budget", detail: "Voice call reached its spend limit" }, false).catch(
                 () => {},
@@ -913,7 +1177,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       callId: string;
       n: number;
       prompt: string;
-      actor: string;
+      actor?: string;
       keyScope?: string;
       spendLimitUsd?: number;
     },
@@ -923,7 +1187,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       const stub = getAgentStub(this.env, input.v2AgentId);
       const started = await stub.startRun({
         prompt: input.prompt,
-        actor: input.actor,
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
         idempotencyKey: `voice-ask:${input.callId}:${input.n}`,
         whileRunning: "queue",
         wait: false,
@@ -996,23 +1260,34 @@ export class VoiceCallDO extends DurableObject<Env> {
   }
 
   private async arm(row: Row): Promise<void> {
-    const { state, expiresAt, endedAt } = row.call;
+    const { state, expiresAt } = row.call;
+    const now = Date.now();
+    const current = await this.ctx.storage.getAlarm();
     const next = [row.noteAt ?? Infinity];
     if (state === "live" || state === "connecting") next.push(expiresAt);
+    if (state === "live" && row.call.provider === "openai") {
+      // Periodic watchdog so a DO eviction/restart (losing this.sideband) hangs up promptly.
+      const watchdogAt =
+        current !== null && current > now && current <= now + OPENAI_WATCHDOG_MS
+          ? current
+          : now + OPENAI_WATCHDOG_MS;
+      next.push(watchdogAt);
+    }
     if (state === "ending") {
-      next.push(row.call.provider === "elevenlabs" ? (endedAt ?? expiresAt) + GRACE_MS : Date.now() + ENDING_RETRY_MS);
+      next.push(row.call.provider === "elevenlabs" ? this.elevenDeadlineAt(row) : now + ENDING_RETRY_MS);
     }
     for (const ask of (await this.ctx.storage.list<Ask>({ prefix: "ask:" })).values()) {
       next.push(ask.started + (ask.pending ? LATE_MS : PENDING_MS));
     }
     if (
       (await this.ctx.storage.list({ prefix: "charge:", limit: 1 })).size ||
-      (await this.ctx.storage.get("eleven-charge"))
+      (await this.ctx.storage.get("eleven-charge")) ||
+      (await this.ctx.storage.get("eleven-reconcile-charge")) ||
+      (await this.ctx.storage.get("eleven-reconcile-refund"))
     ) {
-      next.push(Date.now() + CHARGE_RETRY_MS);
+      next.push(now + CHARGE_RETRY_MS);
     }
     const at = Math.min(...next);
-    const current = await this.ctx.storage.getAlarm();
     if (Number.isFinite(at)) {
       if (current !== at) await this.ctx.storage.setAlarm(at);
     } else if (current !== null) {
@@ -1035,6 +1310,8 @@ export class VoiceCallDO extends DurableObject<Env> {
     const row = await this.ctx.storage.get<Row>("call");
     if (!row) return;
     const now = Date.now();
+    const wasEnding = row.call.state === "ending";
+    let hangupAttempted = false;
     if (row.noteAt !== undefined && row.noteAt <= now) {
       await this.flushNotes(row);
       await this.ctx.storage.put("call", row);
@@ -1059,15 +1336,25 @@ export class VoiceCallDO extends DurableObject<Env> {
       }
     }
     if (row.call.state === "live" && row.call.provider === "openai" && !this.sideband && row.call.expiresAt > now) {
-      await this.end(row, { reason: "error", detail: "The realtime connection closed" }, true);
+      hangupAttempted = true;
+      try {
+        await this.end(row, { reason: "error", detail: "The realtime connection closed" }, false);
+      } catch {
+        // Leave state = "ending" so ENDING_RETRY_MS retries hangup.
+      }
     }
     if (row.call.state === "live" && row.call.expiresAt <= now) {
       const budgetHit = row.budgetExpiresAt !== undefined && now >= row.budgetExpiresAt;
-      await this.end(
-        row,
-        budgetHit ? { reason: "budget", detail: "Voice call reached its spend limit" } : { reason: "max_duration" },
-        true,
-      );
+      if (row.call.provider === "openai") hangupAttempted = true;
+      try {
+        await this.end(
+          row,
+          budgetHit ? { reason: "budget", detail: "Voice call reached its spend limit" } : { reason: "max_duration" },
+          false,
+        );
+      } catch {
+        // Leave state = "ending" so ENDING_RETRY_MS retries hangup.
+      }
     }
     if (row.call.state === "connecting" && row.call.expiresAt <= now) {
       await this.finish(row, { reason: "error", detail: "The call did not connect" });
@@ -1086,22 +1373,75 @@ export class VoiceCallDO extends DurableObject<Env> {
     } else if (
       row.call.state === "ending" &&
       row.call.provider === "elevenlabs" &&
-      (row.call.endedAt ?? row.call.expiresAt) + GRACE_MS <= now
+      this.elevenDeadlineAt(row) <= now
     ) {
       const details = await this.conversation(row);
-      try {
-        await this.settleEleven(
-          row,
-          details?.durationSeconds ?? this.elapsed(row, row.call.expiresAt),
-          { ...(row.ending ?? { reason: "max_duration" }), detail: "settled at the deadline: no post-call report" },
-          true,
-        );
-      } catch {
-        // Logged in recordCharge; `eleven-charge` is persisted and arm() below schedules the next CHARGE_RETRY_MS attempt.
+      const status = details?.status?.toLowerCase();
+      const pollAttempts = row.elevenPollAttempts ?? 0;
+      const pollDeadline = this.elevenBaseDeadlineAt(row) + ELEVENLABS_MAX_POLL_WINDOW_MS;
+      if (
+        status &&
+        ELEVENLABS_ACTIVE_STATUSES.has(status) &&
+        pollAttempts < ELEVENLABS_MAX_POLL_ATTEMPTS &&
+        now < pollDeadline
+      ) {
+        row.elevenPollAttempts = pollAttempts + 1;
+        row.elevenPollAt = now + ELEVENLABS_POLL_RETRY_MS;
+        await this.ctx.storage.put("call", row);
+      } else {
+        row.elevenPollAt = undefined;
+        try {
+          await this.settleEleven(
+            row,
+            details?.durationSeconds ?? this.elapsed(row, now),
+            { ...(row.ending ?? { reason: "max_duration" }), detail: "settled at the deadline: no post-call report" },
+            true,
+          );
+        } catch {
+          // Logged in recordCharge; `eleven-charge` is persisted and arm() below schedules the next CHARGE_RETRY_MS attempt.
+        }
       }
     }
-    if (row.call.state === "ending" && row.call.provider === "openai") {
-      await this.end(row, row.ending ?? { reason: "error" }, true);
+    const reconcile = await this.ctx.storage.get<{ charge: VoiceCharge; totalDuration: number }>(
+      "eleven-reconcile-charge",
+    );
+    if (reconcile) {
+      if (!(await this.ctx.storage.get("eleven-reconciled"))) {
+        try {
+          await this.commitElevenReconcile(row, reconcile);
+        } catch {
+          // Logged in recordCharge; `eleven-reconcile-charge` stays and arm() below schedules the next CHARGE_RETRY_MS attempt.
+        }
+      } else {
+        await this.ctx.storage.delete("eleven-reconcile-charge");
+      }
+    }
+    const reconcileRefund = await this.ctx.storage.get<{
+      refId: string;
+      refundUsd: number;
+      authoritativeCostUsd: number;
+      totalDuration: number;
+    }>("eleven-reconcile-refund");
+    if (reconcileRefund) {
+      if (!(await this.ctx.storage.get("eleven-reconciled"))) {
+        try {
+          await this.commitElevenRefund(row, reconcileRefund);
+        } catch {
+          // Keep `eleven-reconcile-refund` so arm() below schedules the next CHARGE_RETRY_MS attempt.
+        }
+      } else {
+        await this.ctx.storage.delete("eleven-reconcile-refund");
+      }
+    }
+    if (wasEnding && !hangupAttempted && row.call.state === "ending" && row.call.provider === "openai") {
+      const attempts = row.hangupAttempts ?? 0;
+      const started = row.endingStartedAt ?? row.call.endedAt ?? now;
+      const forceFinish = attempts >= MAX_HANGUP_ATTEMPTS || now >= started + MAX_HANGUP_RETRY_MS;
+      try {
+        await this.end(row, row.ending ?? { reason: "error" }, forceFinish);
+      } catch {
+        // Still within retry budget; arm() below schedules the next ENDING_RETRY_MS attempt.
+      }
     }
     await this.arm(row);
   }

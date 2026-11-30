@@ -3,15 +3,17 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { getAgentStub, type AgentDO } from "./agent-do.ts";
-import { parseRequestCredentials } from "./auth.ts";
+import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex } from "./crypto.ts";
+import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { listV2Models } from "./models.ts";
 import {
   OAUTH_ACCESS_PREFIX,
   oauthIssuerFor,
   oauthProtectedResourceDocument,
   oauthResourceOriginFor,
+  parseOAuthResourceTarget,
   resolveOAuthAccessToken,
 } from "./oauth.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
@@ -23,6 +25,7 @@ import {
   normalizeCompactOnIdleConfig,
   type AgentEventRecord,
   type AgentUpsertInput,
+  type AuthContext,
   type BuiltinSuite,
   type Env,
   type PendingInputView,
@@ -257,7 +260,8 @@ interface McpExtra {
 
 interface WaitingElicitation {
   agentId: string;
-  reply: (message: Record<string, unknown>) => void;
+  requireTrusted: boolean;
+  reply: (message: Record<string, unknown>, trustedResponder: boolean) => void;
 }
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
@@ -541,7 +545,7 @@ function createProgressReporter(extra: McpExtra) {
 
 type FollowItem =
   | { kind: "event"; runId: string | null; event: { type: string; data: Record<string, unknown> } }
-  | { kind: "reply"; input: PendingInputView; message: Record<string, unknown> }
+  | { kind: "reply"; input: PendingInputView; message: Record<string, unknown>; trustedResponder: boolean }
   | { kind: "poll" }
   | { kind: "aborted" };
 
@@ -920,8 +924,21 @@ function formatInputRequiredResult(
 // ============================================================================
 
 type TenantMcpSession =
-  | { kind: "tenant"; tenantId: string; tokenHash: string; publicOrigin: string }
-  | { kind: "oauth"; tenantId: string; grantId: string; publicOrigin: string };
+  | {
+      kind: "tenant";
+      tenantId: string;
+      keyId: string;
+      tokenHash: string;
+      scopes: string[];
+      publicOrigin: string;
+    }
+  | {
+      kind: "oauth";
+      tenantId: string;
+      grantId: string;
+      scopes: string[];
+      publicOrigin: string;
+    };
 
 export async function serveHostedTenantMcp(
   request: Request,
@@ -935,7 +952,10 @@ export async function serveHostedTenantMcp(
   let session: TenantMcpSession;
 
   if (rawBearer?.startsWith(OAUTH_ACCESS_PREFIX)) {
-    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx);
+    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx, {
+      kind: "tenant",
+      origin: publicOrigin,
+    });
     if (!oauth) {
       return mcpUnauthorized(request, publicOrigin);
     }
@@ -943,10 +963,25 @@ export async function serveHostedTenantMcp(
     if (!profile) {
       return mcpUnauthorized(request, publicOrigin);
     }
+    if (
+      !hasScope(
+        { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes },
+        ["mcp", "agents"],
+      )
+    ) {
+      return Response.json(
+        {
+          error: "forbidden",
+          error_description: "OAuth token lacks required scope for tenant MCP access",
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
+    }
     session = {
       kind: "oauth",
       tenantId: oauth.tenantId,
       grantId: oauth.grantId,
+      scopes: oauth.scopes,
       publicOrigin,
     };
   } else {
@@ -980,11 +1015,27 @@ export async function serveHostedTenantMcp(
     if (!verified) {
       return mcpUnauthorized(request, publicOrigin);
     }
+    if (
+      !hasScope(
+        { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes },
+        ["mcp", "agents"],
+      )
+    ) {
+      return Response.json(
+        {
+          error: "forbidden",
+          error_description: "API key lacks required scope for tenant MCP access",
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
+    }
 
     session = {
       kind: "tenant",
       tenantId: verified.tenantId,
+      keyId: verified.keyId,
       tokenHash: creds.tokenHash,
+      scopes: verified.scopes,
       publicOrigin,
     };
   }
@@ -1010,6 +1061,20 @@ function createTenantMcpServer(
   session: TenantMcpSession,
 ): McpServer {
   const { tenantId, publicOrigin } = session;
+  const auth: AuthContext =
+    session.kind === "oauth"
+      ? {
+          kind: "oauth",
+          tenantId: session.tenantId,
+          keyId: session.grantId,
+          scopes: session.scopes,
+        }
+      : {
+          kind: "tenant",
+          tenantId: session.tenantId,
+          keyId: session.keyId,
+          scopes: session.scopes,
+        };
   const tenantStub = getTenantStub(env, tenantId);
   const cfs = new CamelFsClient(env, tenantId);
 
@@ -1042,19 +1107,24 @@ function createTenantMcpServer(
       idempotentHint?: boolean;
     },
     handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => Promise<unknown>,
-    options?: { skipCap?: boolean },
+    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
   ) {
     server.registerTool(
       name,
       { title, description, inputSchema, annotations: { title, ...annotations } },
       (async (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => {
         try {
+          assertTenantScope(
+            auth,
+            options.scope,
+            options.disallowOAuth ? { disallowOAuth: true } : undefined,
+          );
           const result = await handler(args, extra);
           return {
             content: [
               {
                 type: "text" as const,
-                text: options?.skipCap ? JSON.stringify(result) : cappedResultText(result),
+                text: options.skipCap ? JSON.stringify(result) : cappedResultText(result),
               },
             ],
           };
@@ -1084,6 +1154,7 @@ function createTenantMcpServer(
         url: publicOrigin,
       };
     },
+    { scope: ["tenant:read", "mcp", "agent:read"] },
   );
 
   register(
@@ -1093,6 +1164,7 @@ function createTenantMcpServer(
     {},
     readAnn,
     async () => tenantStub.getBillingSummary(),
+    { scope: "billing:read", disallowOAuth: true },
   );
 
   register(
@@ -1114,7 +1186,7 @@ function createTenantMcpServer(
         availableOnly: available !== false,
         keyScope: keyScope ?? null,
       }),
-    { skipCap: true },
+    { scope: ["models:read", "agent:read", "mcp"], skipCap: true },
   );
 
   register(
@@ -1159,6 +1231,7 @@ function createTenantMcpServer(
       }
       return `Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`;
     },
+    { scope: ["mcp", "agent:read", "docs:read"] },
   );
 
   // ---- Definitions ----
@@ -1182,6 +1255,7 @@ function createTenantMcpServer(
         ),
       };
     },
+    { scope: "definitions:read" },
   );
 
   register(
@@ -1208,6 +1282,7 @@ function createTenantMcpServer(
         config: (def.config ?? {}) as unknown as Record<string, unknown>,
       });
     },
+    { scope: "definitions:read" },
   );
 
   register(
@@ -1218,6 +1293,7 @@ function createTenantMcpServer(
       slug: z.string().min(1).max(80).describe("Definition slug identifier"),
       model: z.string().optional().describe("Model ID from list_models"),
       instructions: z.string().optional().describe("System prompt / instructions"),
+      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
       skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
       tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
@@ -1248,6 +1324,7 @@ function createTenantMcpServer(
         config: (saved.config ?? {}) as unknown as Record<string, unknown>,
       });
     },
+    { scope: "definitions:write" },
   );
 
   register(
@@ -1271,6 +1348,7 @@ function createTenantMcpServer(
       }
       return { deleted: true, slug: target };
     },
+    { scope: "definitions:write" },
   );
 
   // ---- Skills ----
@@ -1292,6 +1370,7 @@ function createTenantMcpServer(
         tag: tag?.trim() || undefined,
       }),
     }),
+    { scope: "skills:read" },
   );
 
   register(
@@ -1309,6 +1388,7 @@ function createTenantMcpServer(
       }
       return skill;
     },
+    { scope: "skills:read" },
   );
 
   register(
@@ -1332,6 +1412,7 @@ function createTenantMcpServer(
         ...(tags !== undefined ? { tags } : {}),
         ...(files !== undefined ? { files } : {}),
       }),
+    { scope: "skills:write" },
   );
 
   register(
@@ -1347,6 +1428,7 @@ function createTenantMcpServer(
       const res = await skillStore.deleteSkill(tenantId, clean);
       return { ok: true, slug: clean, deleted: res.deleted };
     },
+    { scope: "skills:write" },
   );
 
   // ---- Agents & Messaging ----
@@ -1424,6 +1506,7 @@ function createTenantMcpServer(
       const page = await listAgentsPaginated({ definitionId: target, limit, cursor });
       return { definitionId: target, ...page };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1439,6 +1522,7 @@ function createTenantMcpServer(
     readAnn,
     async ({ limit, cursor, prefix, definitionId }) =>
       listAgentsPaginated({ limit, cursor, prefix, definitionId }),
+    { scope: "agent:read" },
   );
 
   register(
@@ -1452,6 +1536,7 @@ function createTenantMcpServer(
       const state = await stub.getState();
       return redactAgentConfigFields(state as unknown as Record<string, unknown>);
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1463,6 +1548,7 @@ function createTenantMcpServer(
       definition: z.string().optional().describe("Definition slug to inherit configuration from"),
       model: z.string().optional().describe("Model ID from list_models"),
       instructions: z.string().optional().describe("System prompt / instructions"),
+      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
       skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
       tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
@@ -1490,6 +1576,11 @@ function createTenantMcpServer(
       ) as AgentUpsertInput;
       if (input.skills !== undefined) {
         input.skills = normalizeSkillSelectors(input.skills);
+      }
+      const normalizedInputLanguage =
+        input.language !== undefined ? languageInput(input.language) : undefined;
+      if (normalizedInputLanguage !== undefined) {
+        input.language = normalizedInputLanguage;
       }
       const candidateAgentId = randomId("agt", 8);
       const minted = await mintAgentToken(tenantId, candidateAgentId);
@@ -1568,6 +1659,11 @@ function createTenantMcpServer(
       }
 
       const defCfg = prep.definitionConfig;
+      const resolvedLanguage = resolveUpsertLanguage({
+        inputLanguage: normalizedInputLanguage,
+        definitionLanguage: defCfg?.language,
+        created: prep.created,
+      });
       const queueCfg = input.queue
         ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
         : defCfg?.queue
@@ -1594,6 +1690,7 @@ function createTenantMcpServer(
           input.keyScope !== undefined ? input.keyScope?.trim() || null : defCfg?.keyScope,
         initialModel: prep.model,
         instructions: input.instructions ?? defCfg?.instructions,
+        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
         tools: input.tools ?? defCfg?.tools,
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
@@ -1624,9 +1721,11 @@ function createTenantMcpServer(
         repoId: prep.repoId,
         branch: prep.branch,
         model: initResult.config.model,
+        language: initResult.config.language ?? null,
         created: prep.created,
       };
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1637,6 +1736,7 @@ function createTenantMcpServer(
       agent: agentParam,
       model: z.string().min(1).optional().describe("Model ID from list_models"),
       instructions: z.string().optional().describe("Replace system prompt / instructions"),
+      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       spendLimitUsd: z.number().min(0).optional().describe("Spend limit in USD"),
       compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
       compactOnIdle: compactOnIdleConfigSchema
@@ -1687,6 +1787,7 @@ function createTenantMcpServer(
         ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
         ...(patch.keyScope !== undefined ? { keyScope: patch.keyScope?.trim() || null } : {}),
         ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
+        ...(patch.language !== undefined ? { language: languageInput(patch.language) } : {}),
         ...(patch.spendLimitUsd !== undefined ? { spendLimitUsd: patch.spendLimitUsd } : {}),
         ...(patch.compactThresholdTokens !== undefined
           ? { compactThresholdTokens: Math.floor(patch.compactThresholdTokens) }
@@ -1724,6 +1825,7 @@ function createTenantMcpServer(
 
       return redactAgentConfigFields(initResult.config as unknown as Record<string, unknown>);
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1753,6 +1855,7 @@ function createTenantMcpServer(
       const { agentToken: _redactedToken, ...safeFork } = forked;
       return safeFork;
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1767,6 +1870,7 @@ function createTenantMcpServer(
       await tenantStub.deleteAgentIndex(entry.id);
       return { deleted: true, id: entry.id, key: entry.key };
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -1843,6 +1947,7 @@ function createTenantMcpServer(
         }
       }
     },
+    { scope: "agent:run" },
   );
 
   register(
@@ -1900,6 +2005,7 @@ function createTenantMcpServer(
         }
       }
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1924,6 +2030,7 @@ function createTenantMcpServer(
         messages: page.messages.map(flattenHistoryMessage),
       };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1947,6 +2054,7 @@ function createTenantMcpServer(
         runs: runs.map((r) => summarizeRun({ id: entry.id, key: entry.key }, r)),
       };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -1993,6 +2101,7 @@ function createTenantMcpServer(
       );
       return summarizeRun({ id: entry.id, key: entry.key }, run);
     },
+    { scope: "agent:input" },
   );
 
   register(
@@ -2009,6 +2118,7 @@ function createTenantMcpServer(
       const res = await stub.abortRuns({ keepQueued });
       return { agentId: entry.id, agentKey: entry.key, ...res };
     },
+    { scope: "agent:run" },
   );
 
   // ---- Schedules ----
@@ -2024,6 +2134,7 @@ function createTenantMcpServer(
       const res = await stub.listSchedules();
       return { agentId: entry.id, agentKey: entry.key, schedules: res.schedules };
     },
+    { scope: "agent:read" },
   );
 
   register(
@@ -2082,6 +2193,7 @@ function createTenantMcpServer(
       });
       return { agentId: entry.id, agentKey: entry.key, ...schedule };
     },
+    { scope: "agent:admin" },
   );
 
   register(
@@ -2098,6 +2210,7 @@ function createTenantMcpServer(
       await stub.deleteSchedule(scheduleId.trim());
       return { agentId: entry.id, agentKey: entry.key, scheduleId: scheduleId.trim(), deleted: true };
     },
+    { scope: "agent:admin" },
   );
 
   // ---- CamelFS Repositories ----
@@ -2149,6 +2262,7 @@ function createTenantMcpServer(
         ...(typeof page.total === "number" ? { total: page.total } : {}),
       };
     },
+    { scope: "repo:read" },
   );
 
   register(
@@ -2172,6 +2286,7 @@ function createTenantMcpServer(
         glob,
       });
     },
+    { scope: "repo:read" },
   );
 
   register(
@@ -2195,6 +2310,7 @@ function createTenantMcpServer(
         limit,
       });
     },
+    { scope: "repo:read" },
   );
 
   register(
@@ -2226,6 +2342,7 @@ function createTenantMcpServer(
       await tenantStub.updateRepoCommit(repo.repoId, out.commit);
       return out;
     },
+    { scope: "repo:write" },
   );
 
   register(
@@ -2249,6 +2366,7 @@ function createTenantMcpServer(
         maxMatches,
       });
     },
+    { scope: "repo:read" },
   );
 
   return server;
@@ -2269,11 +2387,25 @@ export async function servePerAgentMcp(
   const publicOrigin = publicOriginFor(request, env);
   const rawBearer = extractBearerToken(request);
   let runCreds: McpRunCreds;
+  let auth: AuthContext;
   let agentId: string;
   let trustedResponder: boolean;
 
   if (rawBearer?.startsWith(OAUTH_ACCESS_PREFIX)) {
-    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx);
+    let resolvedFromAudience: Awaited<ReturnType<ReturnType<typeof getTenantStub>["resolveAgent"]>> | undefined;
+    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx, {
+      kind: "agent",
+      origin: publicOrigin,
+      matchesAgent: async (tenantId, agentRef) => {
+        const resolved = await getTenantStub(env, tenantId).resolveAgent(idOrKey);
+        resolvedFromAudience = resolved;
+        if (!resolved) {
+          // Do not leak whether a different agent exists (401 instead of 404).
+          return agentRef === idOrKey;
+        }
+        return agentRef === resolved.id || agentRef === resolved.key;
+      },
+    });
     if (!oauth) {
       return mcpUnauthorized(request, publicOrigin, idOrKey);
     }
@@ -2282,7 +2414,22 @@ export async function servePerAgentMcp(
     if (!profile) {
       return mcpUnauthorized(request, publicOrigin, idOrKey);
     }
-    const resolved = await tenantStub.resolveAgent(idOrKey);
+    const oauthAuth: AuthContext = {
+      kind: "oauth",
+      tenantId: oauth.tenantId,
+      keyId: oauth.grantId,
+      scopes: oauth.scopes,
+    };
+    if (!hasScope(oauthAuth, "agent:run")) {
+      return Response.json(
+        {
+          error: "forbidden",
+          error_description: "OAuth token lacks required scope for agent MCP access",
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
+    }
+    const resolved = resolvedFromAudience !== undefined ? resolvedFromAudience : await tenantStub.resolveAgent(idOrKey);
     if (!resolved) {
       return Response.json(
         { error: { code: "agent_not_found", message: `Agent '${idOrKey}' not found` } },
@@ -2290,8 +2437,9 @@ export async function servePerAgentMcp(
       );
     }
     runCreds = { kind: "oauth", tenantId: oauth.tenantId, grantId: oauth.grantId };
+    auth = oauthAuth;
     agentId = resolved.id;
-    trustedResponder = true;
+    trustedResponder = parseOAuthResourceTarget(oauth.resource).kind !== "agent";
   } else {
     let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
     try {
@@ -2339,6 +2487,7 @@ export async function servePerAgentMcp(
       tokenHash: creds.tokenHash,
       agentId: creds.kind === "agent" ? creds.agentId : undefined,
     };
+    auth = prep.auth;
     agentId = prep.agentId;
     trustedResponder = creds.kind === "tenant";
   }
@@ -2356,10 +2505,32 @@ export async function servePerAgentMcp(
     (m) => typeof m?.id === "string" && m.id.startsWith(ELICIT_PREFIX) && m.method === undefined,
   );
   if (elicitationReplies.length > 0) {
+    if (!hasScope(auth, "agent:input")) {
+      return Response.json(
+        {
+          error: {
+            code: "forbidden",
+            message: "Missing required scope: agent:input",
+          },
+        },
+        { status: 403, headers: AGENT_MCP_CORS },
+      );
+    }
     for (const reply of elicitationReplies) {
       const pending = waitingElicitations.get(reply.id);
       if (pending?.agentId === agentId) {
-        pending.reply(reply);
+        if (pending.requireTrusted && !trustedResponder) {
+          return Response.json(
+            {
+              error: {
+                code: "forbidden",
+                message: "A tenant credential must respond to signed tool inputs",
+              },
+            },
+            { status: 403, headers: AGENT_MCP_CORS },
+          );
+        }
+        pending.reply(reply, trustedResponder);
         continue;
       }
       const inputId = (reply.id as string).slice(ELICIT_PREFIX.length);
@@ -2444,7 +2615,6 @@ export async function servePerAgentMcp(
         stub,
         publicOrigin,
         can,
-        trustedResponder,
         elicit: (id, params, ex) =>
           server.server.transport!.send(
             { jsonrpc: "2.0", id, method: "elicitation/create", params } as any,
@@ -2474,7 +2644,6 @@ async function conversePerAgent(opts: {
   stub: RpcStub<AgentDO>;
   publicOrigin: string;
   can: { form: boolean; url: boolean };
-  trustedResponder: boolean;
   elicit: (id: string, params: Record<string, unknown>, extra: McpExtra) => Promise<void>;
   text: string;
   requestId: string;
@@ -2488,7 +2657,6 @@ async function conversePerAgent(opts: {
     stub,
     publicOrigin,
     can,
-    trustedResponder,
     elicit,
     text,
     requestId,
@@ -2577,7 +2745,14 @@ async function conversePerAgent(opts: {
           askedIds.add(nextUnasked.id);
           waitingElicitations.set(elicitId, {
             agentId,
-            reply: (message) => inbox.push({ kind: "reply", input: nextUnasked, message }),
+            requireTrusted: Boolean(nextUnasked.prompt?.elicitation),
+            reply: (message, replyTrusted) =>
+              inbox.push({
+                kind: "reply",
+                input: nextUnasked,
+                message,
+                trustedResponder: replyTrusted,
+              }),
           });
           const label = String(
             nextUnasked.prompt?.question ??
@@ -2602,7 +2777,7 @@ async function conversePerAgent(opts: {
           stub,
           item.input,
           item.message,
-          trustedResponder,
+          item.trustedResponder,
         );
         current = await stub.getRun(targetRunId);
         if (!settled) {

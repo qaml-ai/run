@@ -9,6 +9,7 @@ const KEYS = ["responses", "input", "output", "cost"] as const;
 const add = (into: UsageTotals, row: UsageTotals) => {
   for (const key of KEYS) into[key] += row[key];
 };
+const isTurnRow = (row: UsageDay) => !row.kind || row.kind === "turn";
 
 /**
  * The last `range` UTC days of a usage read that covers at least twice as many, against the `range` days before:
@@ -27,7 +28,7 @@ export function summarizeUsage(usage: UsageResponse, range: number, now = Date.n
   let responsesToday = 0;
 
   const rows: UsageDay[] = (usage.days ?? []).filter(row => {
-    if (row.day === today) responsesToday += row.responses;
+    if (row.day === today && isTurnRow(row)) responsesToday += row.responses;
     if (row.day < first) {
       if (row.day >= priorFirst) prior += row.cost;
       return false;
@@ -36,9 +37,12 @@ export function summarizeUsage(usage: UsageResponse, range: number, now = Date.n
   });
 
   for (const row of rows) {
-    add(totals, row);
+    if (isTurnRow(row)) totals.responses += row.responses;
+    totals.input += row.input;
+    totals.output += row.output;
+    totals.cost += row.cost;
     daily[index.get(row.day) ?? daily.length - 1] += row.cost;
-    const label = row.kind === "turn" || !row.kind ? row.model : `${row.kind} · ${row.model}`;
+    const label = isTurnRow(row) ? row.model : `${row.kind} · ${row.model}`;
     const model = models.get(label) ?? { model: label, ...zero() };
     add(model, row);
     models.set(label, model);

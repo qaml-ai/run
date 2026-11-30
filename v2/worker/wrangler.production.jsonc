@@ -17,7 +17,6 @@
     "STRIPE_MODE": "live",
     "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
     "CAMELFS_BACKEND": "cloudflare",
-    "CAMELFS_SELF_URL": "https://run.camelai.com/v2",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
     "DEFAULT_MODEL": "azure/gpt-6.1-terra",
     "TOOL_IDENTITY_ISSUER": "https://run.camelai.com/v2",

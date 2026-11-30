@@ -250,3 +250,45 @@ func TestDeltaTrackerSyncOpsPreservesUncommittedGuestEdits(t *testing.T) {
 		t.Fatalf("expected only guest_uncommitted.txt in delta, got puts=%+v deletes=%v", d.Puts, d.Deletes)
 	}
 }
+
+func TestCollectUpperDeltaOpaqueDirExcludesRecreatedPathsFromDeletes(t *testing.T) {
+	upper := t.TempDir()
+	basePaths := []string{
+		"dir/recreated.txt",
+		"dir/recreated_link",
+		"dir/gone.txt",
+		"dir/sub/gone_deep.txt",
+	}
+	if err := os.MkdirAll(filepath.Join(upper, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "dir", "recreated.txt"), []byte("new-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("recreated.txt", filepath.Join(upper, "dir", "recreated_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "dir", "fresh.txt"), []byte("fresh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	delta, err := CollectUpperDelta(upper, basePaths, &UpperInspect{
+		IsOpaque: func(fp string) bool { return filepath.Base(fp) == "dir" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotPuts := make([]string, 0, len(delta.Puts))
+	for _, p := range delta.Puts {
+		gotPuts = append(gotPuts, p.Path)
+	}
+	wantPuts := []string{"dir/fresh.txt", "dir/recreated.txt", "dir/recreated_link"}
+	wantDeletes := []string{"dir/gone.txt", "dir/sub/gone_deep.txt"}
+	if fmt.Sprint(gotPuts) != fmt.Sprint(wantPuts) {
+		t.Fatalf("puts = %v, want %v", gotPuts, wantPuts)
+	}
+	if fmt.Sprint(delta.Deletes) != fmt.Sprint(wantDeletes) {
+		t.Fatalf("deletes = %v, want %v (recreated paths must not also be deleted)", delta.Deletes, wantDeletes)
+	}
+}

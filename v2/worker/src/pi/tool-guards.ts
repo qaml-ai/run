@@ -1,0 +1,193 @@
+import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
+import { assertSafeBrowserUrl } from "../browser.ts";
+import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
+import { EGRESS_DEADLINES, withDeadline } from "../lib/egress.ts";
+import { readResponseTextBounded } from "../lib/exec-output.ts";
+import {
+  fetchWithoutRedirects,
+  fetchWithValidatedRedirects,
+  type Fetcher,
+} from "../lib/no-redirect.ts";
+import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
+import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
+
+const MAX_WEB_FETCH_REDIRECTS = 5;
+
+/**
+ * Reads at most `maxBytes` from a response body without throwing `ResponseTooLargeError`,
+ * cancelling the upstream stream immediately once the byte cap is reached so memory stays
+ * strictly O(maxBytes) bounded while normal web pages truncate cleanly.
+ */
+async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body || maxBytes <= 0) {
+    await res.body?.cancel().catch(() => {});
+    return "";
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
+        total = maxBytes;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(joined);
+}
+
+export async function executeWebFetch(
+  args: { url: string; maxChars?: number },
+  opts?: { signal?: AbortSignal; fetcher?: Fetcher },
+): Promise<{ url: string; status: number; contentType: string; body: string }> {
+  const maxChars =
+    typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
+      ? Math.min(Math.floor(args.maxChars), 512_000)
+      : 16_000;
+  const maxBytes = Math.min(maxChars * 4, EGRESS_DEADLINES.webFetchMaxBytes);
+  const fetcher: Fetcher = opts?.fetcher ?? fetch;
+  const signal = withDeadline(EGRESS_DEADLINES.webFetchMs, opts?.signal);
+  const { response, finalUrl } = await fetchWithValidatedRedirects(
+    fetcher,
+    args.url,
+    assertSafeBrowserUrl,
+    {
+      headers: { "User-Agent": "CamelRun-Worker/2.0" },
+      signal,
+    },
+    MAX_WEB_FETCH_REDIRECTS,
+  );
+  const text = await readResponseTextPrefix(response, maxBytes);
+  return {
+    url: finalUrl,
+    status: response.status,
+    contentType: response.headers.get("content-type") ?? "text/plain",
+    body: text.slice(0, maxChars),
+  };
+}
+
+export async function executeWebhookTool(
+  spec: CustomToolSpec,
+  payload: {
+    callId: string;
+    agentId: string;
+    runId: string;
+    name: string;
+    args: unknown;
+  },
+  opts: {
+    env: WebhookUrlEnv;
+    agentId: string;
+    runId: string;
+    signal?: AbortSignal;
+    fetcher?: Fetcher;
+  },
+): Promise<unknown> {
+  const safeUrl = assertSafeWebhookUrl(spec.url, opts.env).toString();
+  const fetcher: Fetcher = opts.fetcher ?? fetch;
+  const res = await fetchWithoutRedirects(fetcher, safeUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CamelRun-Agent": opts.agentId,
+      "X-CamelRun-Run": opts.runId,
+      ...(spec.headers ?? {}),
+    },
+    body: JSON.stringify(payload),
+    signal: withDeadline(EGRESS_DEADLINES.webhookMs, opts.signal),
+  });
+  const text = await readResponseTextBounded(res, EGRESS_DEADLINES.toolWebhookBytes);
+  if (!res.ok) {
+    throw new Error(`Webhook tool '${spec.name}' returned HTTP ${res.status}: ${text}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+export interface CodemodeFsGlobalsOptions {
+  env: Env;
+  getConfig: () => AgentConfig;
+  ensureAgentRepository: () => Promise<{ repoId: string; lineage: string; branch: string }>;
+  onFilesChanged: (files: string[]) => void;
+  onRepoCommit: (tenantId: string, repoId: string, commit: string) => Promise<void>;
+}
+
+export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): CodemodeGlobal[] {
+  const assertFilesEnabled = (): AgentConfig => {
+    const cfg = opts.getConfig();
+    if (!(cfg.builtins ?? []).includes("files")) {
+      throw new ApiError(403, "tool_not_enabled", "File access requires the 'files' builtin");
+    }
+    return cfg;
+  };
+  return [
+    {
+      name: "fs.readFile",
+      spread: true,
+      async execute(rawArgs) {
+        const cfg = assertFilesEnabled();
+        const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+        const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
+        const { lineage, branch } = await opts.ensureAgentRepository();
+        const cfs = new CamelFsClient(opts.env, cfg.tenantId);
+        const res = await cfs.read(lineage, { at: branch, path: filePath });
+        return res.content ?? res.base64 ?? "";
+      },
+    },
+    {
+      name: "fs.writeFile",
+      spread: true,
+      async execute(rawArgs) {
+        const cfg = assertFilesEnabled();
+        const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+        const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
+        const content = String(tuple[1] ?? "");
+        const { repoId, lineage, branch } = await opts.ensureAgentRepository();
+        const cfs = new CamelFsClient(opts.env, cfg.tenantId);
+        const out = await cfs.write(lineage, {
+          ref: branch,
+          holder: cfg.id,
+          author: `agent:${cfg.id}`,
+          message: `codemode write ${filePath}`,
+          puts: [{ path: filePath, content, mode: 0o644 }],
+        });
+        opts.onFilesChanged(out.changed);
+        await opts.onRepoCommit(cfg.tenantId, repoId, out.commit);
+        return JSON.parse(JSON.stringify(out));
+      },
+    },
+    {
+      name: "fs.readdir",
+      spread: true,
+      async execute(rawArgs) {
+        const cfg = assertFilesEnabled();
+        const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+        const dirPath = String(tuple[0] ?? "");
+        const { lineage, branch } = await opts.ensureAgentRepository();
+        const cfs = new CamelFsClient(opts.env, cfg.tenantId);
+        const out = await cfs.ls(lineage, { at: branch, path: dirPath, recursive: false });
+        return JSON.parse(JSON.stringify(out.entries));
+      },
+    },
+  ];
+}

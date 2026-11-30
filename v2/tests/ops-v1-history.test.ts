@@ -612,3 +612,31 @@ test("ops revenue, buyers and product signals exclude manual and migration topup
   assert.equal(report.summary.payments, 1);
   assert.equal(report.summary.amount_minor, 1000);
 });
+
+test("image:resvg renders do not inflate ops health, revenue, provider responses, or out-of-credit alerts", async (t) => {
+  t.mock.method(Date, "now", () => NOW);
+  const renderOnly = tenant("svg-render-only", 5);
+  renderOnly.snapshot.profile.balanceUsd = 0;
+  renderOnly.snapshot.usageDaily.push(
+    { day: day(1), model: "image:resvg", runsCount: 15, ownKeyRuns: 0, inputTokens: 0, outputTokens: 0, vmMs: 420, costUsd: 0 },
+    { day: day(0), model: "image:resvg:failed:invalid_svg", runsCount: 3, ownKeyRuns: 0, inputTokens: 0, outputTokens: 0, vmMs: 50, costUsd: 0 },
+  );
+
+  const { env } = environment([renderOnly]);
+  const collected = await ops.collectTenants(env, 98, opts);
+  const health = await ops.buildHealth(env, collected.tenants, collected.registeredCount, collected.failedCount, "30", NOW);
+  assert.equal(health.spend.platform_responses, 0);
+  assert.equal(health.spend.own_key_responses, 0);
+  assert.deepEqual(health.spend.by_provider, []);
+  assert.deepEqual(health.spend.top_accounts, []);
+  const balanceCheck = health.checks.find((c) => c.key === "balance_health");
+  assert.equal(balanceCheck?.status, "ok");
+  assert.equal(balanceCheck?.value, "0");
+
+  const revenue = ops.buildRevenue(collected.tenants, "30", NOW);
+  const freeRow = revenue.free_credit.rows.find((r) => r.tenant === renderOnly.reg.tenantId);
+  assert.ok(freeRow, "render-only account with starter grant appears in free_credit rows");
+  assert.equal(freeRow.responses, 0);
+  assert.equal(freeRow.active_days, 0);
+  assert.equal(freeRow.last_active, null);
+});
