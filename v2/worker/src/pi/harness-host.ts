@@ -170,6 +170,9 @@ export class PiHarnessHost {
   private onWake(pi: Harness | undefined, wake: Wake): void {
     if (this.isDestroying()) return;
     if (pi && this.opened && this.opened.pi !== pi) return; // a closed pi
+    // A sleep that came due while this isolate is up: pi arms no timer with onWake, so run it now
+    // rather than at the next recovery tick. (onWake may call resume().)
+    if (pi && wake.at !== undefined && wake.at <= this.now()) pi.resume();
     if (this.syncWake(wake)) {
       void this.jobs.rearm().catch((error: unknown) => {
         console.error("pi wake: re-arming the alarm failed", error);
