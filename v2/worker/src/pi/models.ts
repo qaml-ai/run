@@ -163,6 +163,31 @@ export function calculatePiCostUsd(
   return Number((tokenCost + vmCost).toFixed(8));
 }
 
+/**
+ * True when the model has a real price: pi-ai's bundled metadata or `V2_MODEL_CATALOG`. `mock` is free by design.
+ * `calculatePiCostUsd` still falls back to $0.50/$2 per Mtok for anything else, which is fine for BYOK (billed $0)
+ * but a billing hole on the platform key, so platform-billed admission uses `assertPlatformModelPriced`.
+ */
+export function hasKnownModelPrice(rawModel: string): boolean {
+  const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
+  if (resolved === "mock" || resolved.startsWith("mock/")) return true;
+  return Boolean(lookupPiAiModel(resolved) ?? lookupCatalogModel(resolved));
+}
+
+/**
+ * Fail closed before a platform-billed (non-BYOK) model call when the model has no known price, so a model that
+ * pi-ai renamed or dropped is never silently billed at the default rate. BYOK runs are billed $0 and skip this.
+ */
+export function assertPlatformModelPriced(rawModel: string, isByok: boolean): void {
+  if (isByok || hasKnownModelPrice(rawModel)) return;
+  throw new ApiError(
+    400,
+    "model_price_unknown",
+    `Model '${rawModel}' has no known price, so it cannot be billed to platform credits. ` +
+      "Choose a model from GET /v1/models, or add your own provider key (BYOK) to use it.",
+  );
+}
+
 export const PLATFORM_AZURE_MODELS = new Set(["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]);
 export const DEFAULT_MODEL_ID = "azure/gpt-6.1-terra";
 export const calculateCostUsd = calculatePiCostUsd;

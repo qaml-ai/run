@@ -95,7 +95,9 @@ import {
   type MappedHistoryResult,
 } from "./migrate.ts";
 import {
+  assertPlatformModelPriced,
   buildPiModels,
+  hasKnownModelPrice,
   calculatePiCostUsd,
   completePiModel,
   createProviderRequestExtension,
@@ -1391,6 +1393,7 @@ export class PiAgentEngine {
       undefined,
       cfg.keyScope ?? null,
     );
+    assertPlatformModelPriced(cfg.model, resolved.isByok);
     if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
       if ((profile?.balanceUsd ?? 0) <= 0) {
@@ -2573,6 +2576,13 @@ export class PiAgentEngine {
       hints?.prefetchedProvider,
       effectiveScope,
     );
+
+    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model)) {
+      return failImmediately(
+        "model_price_unknown",
+        `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v1/models, or add your own provider key (BYOK) to use it.`,
+      );
+    }
 
     if (!cfg.model.startsWith("mock") && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =

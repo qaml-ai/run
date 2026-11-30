@@ -4,6 +4,7 @@ import {
   calculateCostUsd,
   isReasoningModel,
   parsePiModelRef,
+  assertPlatformModelPriced,
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
@@ -865,6 +866,7 @@ async function resolveProviderContext(
     return { isByok: false };
   }
   const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
+  assertPlatformModelPriced(model, resolved.isByok);
   if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
     const profile = await getTenantStub(env, tenantId).getProfile();
     if ((profile?.balanceUsd ?? 0) <= 0) {
