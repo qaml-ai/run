@@ -1577,7 +1577,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.deepEqual(lastProviderOptions, { data_collection: "deny" });
 
     const assets = await camel.repos.create({ name: "attachments" });
-    const originalImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmfQAAAAASUVORK5CYII=";
+    const originalImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="; // a valid 1x1 PNG (chunk CRCs checked): damaged images are now left out
     const attachedVersion = await camel.repos.write(assets.repoId, {
       puts: [
         { path: "notes.txt", content: "Original notes" },
