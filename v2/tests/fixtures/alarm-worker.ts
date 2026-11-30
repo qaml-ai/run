@@ -11,6 +11,9 @@ const chiridionTestTenant = "tnt_0000000000000002";
 // Input expiry belongs to pi, which reads `Date.now` through its clock. `expireInputIn` moves it past a
 // parked input's 14-day deadline just long enough for the next alarm to wake that call, then puts it back.
 let clockOffset = 0;
+// The offset is shared by every object in this isolate; only the object whose input it expires resets it, so an
+// alarm of an agent from an earlier test cannot put the clock back before this agent's expiry alarm runs.
+let clockOwner: string | null = null;
 const realNow = Date.now.bind(Date);
 Date.now = () => realNow() + clockOffset;
 
@@ -62,9 +65,10 @@ export class AgentDO extends RuntimeAgentDO {
     try {
       await super.alarm();
     } finally {
-      if (clockOffset !== 0) {
+      if (clockOffset !== 0 && clockOwner === this.ctx.id.toString()) {
         setTimeout(() => {
           clockOffset = 0;
+          clockOwner = null;
           // The alarms armed while the clock was ahead are in the future in real time: arm them again.
           void (this as unknown as { alarmJobs: { rearm(): Promise<void> } }).alarmJobs.rearm().catch(() => {});
         }, 500);
@@ -74,6 +78,7 @@ export class AgentDO extends RuntimeAgentDO {
 
   async expireInputIn(seconds: number): Promise<void> {
     clockOffset = 15 * 24 * 3_600_000;
+    clockOwner = this.ctx.id.toString();
     const expiresAt = Date.now() + seconds * 1000;
     this.ctx.storage.sql.exec("UPDATE inputs SET expires_at = ? WHERE status = 'pending'", expiresAt);
     await this.ctx.storage.setAlarm(realNow() + seconds * 1000);
@@ -81,6 +86,7 @@ export class AgentDO extends RuntimeAgentDO {
 
   async accelerateWakeup(runId: string): Promise<void> {
     clockOffset = 0; // an earlier test's expiry may still hold the clock ahead
+    clockOwner = null;
     if ((await this.ctx.storage.getAlarm()) === null) throw new Error("The accepted turn did not arm a wake-up");
     const old = Date.now() - 360_000;
     this.ctx.storage.sql.exec("UPDATE runs SET started_at = ? WHERE id = ?", old, runId);
