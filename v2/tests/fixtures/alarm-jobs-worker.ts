@@ -12,11 +12,15 @@ export class JobsDO extends DurableObject<Env> {
   private offset = 0;
   private readonly jobs: AlarmJobs;
   private readonly ran: Array<{ id: string; fn: string; at: number }> = [];
+  private readonly reported: Array<{ kind: "drop" | "failing"; id: string; failures: number }> = [];
   private readonly behaviour = new Map<string, "throw" | "repush" | "keep">();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.jobs = new AlarmJobs(ctx.storage, { now: () => Date.now() + this.offset, onError: () => {} });
+    this.jobs = new AlarmJobs(ctx.storage, { now: () => Date.now() + this.offset, onError: () => {},
+      onDrop: (job, failures) => { this.reported.push({ kind: "drop", id: job.id, failures }); },
+      onRepeatedFailure: (job, failures) => { this.reported.push({ kind: "failing", id: job.id, failures }); },
+    });
     // A fresh isolate re-arms from the table, as AgentDO does on its first SQL use.
     ctx.blockConcurrencyWhile(() => this.jobs.start());
   }
@@ -44,13 +48,15 @@ export class JobsDO extends DurableObject<Env> {
   advance(ms: number): void { this.offset += ms; }
   async runDue(): Promise<string[]> { return this.jobs.runDue(this.dispatch); }
   ranJobs() { return this.ran; }
+  reports() { return this.reported; }
+
   async state() {
     return {
       alarm: await this.ctx.storage.getAlarm(),
       now: Date.now() + this.offset,
       rows: this.ctx.storage.sql
-        .exec<{ id: string; fn: string; time: number; interval_ms: number | null; errors: number }>(
-          "SELECT id, fn, time, interval_ms, errors FROM camelrun_alarm_jobs ORDER BY time, id",
+        .exec<{ id: string; fn: string; time: number; interval_ms: number | null; errors: number; retry: string | null }>(
+          "SELECT id, fn, time, interval_ms, errors, retry FROM camelrun_alarm_jobs ORDER BY time, id",
         )
         .toArray(),
       dueAt: Object.fromEntries(this.jobs.list().map((job) => [job.id, this.jobs.dueAt(job.id)])),

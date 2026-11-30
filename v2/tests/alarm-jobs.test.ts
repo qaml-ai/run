@@ -17,7 +17,7 @@ import { CamelRun } from "../sdk/src/index.ts";
 const ADMIN_SECRET = "test-admin-secret-alarm-jobs";
 const MINUTE = 60_000;
 
-interface JobRow { id: string; fn: string; time: number; interval_ms: number | null; errors: number }
+interface JobRow { id: string; fn: string; time: number; interval_ms: number | null; errors: number; retry: string | null }
 interface JobsState { alarm: number | null; now: number; rows: JobRow[]; dueAt: Record<string, number> }
 interface WakeState {
   alarms: number;
@@ -158,6 +158,33 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     assert.equal(state.alarm, Math.min(...Object.values(state.dueAt)), "re-armed at the earliest");
     // Nothing is due again until the clock moves.
     assert.deepEqual(await call("runDue"), []);
+  });
+
+  await t.test("a failing job follows its explicit policy: best-effort is dropped after 5, retry stays and is reported", async () => {
+    const call = jobs("policy");
+    const now = Date.now();
+    await call("push", { id: "dream", fn: "f", time: now + 1_000, retry: "best-effort" });
+    await call("push", { id: "periodic", fn: "f", time: now + 1_000, retry: "retry" });
+    await call("setBehaviour", "dream", "throw");
+    await call("setBehaviour", "periodic", "throw");
+    for (let failures = 1; failures <= 6; failures++) {
+      await call("advance", 11 * MINUTE); // past any backoff
+      await call("runDue");
+      const state = await call<JobsState>("state");
+      const byId = Object.fromEntries(state.rows.map((r) => [r.id, r]));
+      if (failures < 5) assert.equal(byId.dream?.errors, failures, `dream is kept after failure ${failures}`);
+      else assert.equal(byId.dream, undefined, "dream is dropped on its 5th consecutive failure");
+      assert.equal(byId.periodic?.errors, failures, "a retry job is kept");
+      assert.equal(byId.periodic?.retry, "retry");
+    }
+    const state = await call<JobsState>("state");
+    const periodic = state.rows.find((r) => r.id === "periodic")!;
+    assert.ok(periodic.time - state.now <= 10 * MINUTE, "the backoff is capped at 10 minutes");
+    const reports = await call<Array<{ kind: string; id: string; failures: number }>>("reports");
+    assert.deepEqual(reports, [
+      { kind: "drop", id: "dream", failures: 5 },
+      { kind: "failing", id: "periodic", failures: 5 },
+    ]);
   });
 
   await t.test("a fresh isolate re-arms from the table after a crash", async () => {

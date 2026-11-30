@@ -31,7 +31,7 @@ export const PI_WAKE_FN = "pi_wake";
 
 /**
  * While pi has work running, an alarm fires at each multiple of this interval: if the isolate died, the
- * alarm starts the object again and pi resumes from its tables. It divides camelRun's run-watch interval (a minute), so
+ * alarm starts the object again and pi resumes from its tables. It is a divisor of camelRun's run-watch interval (a minute), so
  * the recovery alarm and the run watch (stall reports, queued runs) are one alarm, every 30 s (the agents
  * package's recovery interval; the tick keeps its next time in memory and writes no rows). An alarm
  * also counts as activity, so a long model call is not mistaken for an idle object.
@@ -292,7 +292,7 @@ export class PiHarnessHost {
     if (wake.at !== undefined && wake.at > now) {
       const existing = this.jobs.get(PI_SLEEP_JOB);
       if (existing?.time !== wake.at) {
-        changed = this.jobs.pushSync({ id: PI_SLEEP_JOB, fn: PI_WAKE_FN, time: wake.at }) || changed;
+        changed = this.jobs.pushSync({ id: PI_SLEEP_JOB, fn: PI_WAKE_FN, time: wake.at, retry: "retry" }) || changed;
       }
     } else {
       changed = this.jobs.cancelSync(PI_SLEEP_JOB) || changed;
@@ -307,6 +307,7 @@ export class PiHarnessHost {
       fn: PI_WAKE_FN,
       time: nextBoundary(this.now(), PI_ACTIVE_INTERVAL_MS),
       intervalMs: PI_ACTIVE_INTERVAL_MS,
+      retry: "retry", // pi's recovery wake is never given up on
     });
   }
 

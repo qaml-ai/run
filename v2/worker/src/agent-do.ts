@@ -122,7 +122,28 @@ export class AgentDO extends DurableObject<Env> {
   private piEngine: PiAgentEngine | null = null;
   private periodicRanInAlarm = false;
   /** The object's one alarm, shared by pi's wake and camelRun's periodic and maintenance jobs. */
-  private readonly alarmJobs = new AlarmJobs(this.ctx.storage);
+  private readonly alarmJobs = new AlarmJobs(this.ctx.storage, {
+    onDrop: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_dropped", job, failures, error),
+    onRepeatedFailure: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_failing", job, failures, error),
+  });
+
+  private reportAlarmJobFailure(
+    event: "alarm_job_dropped" | "alarm_job_failing",
+    job: AlarmJob,
+    failures: number,
+    error: unknown,
+  ): void {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error({ message: event === "alarm_job_dropped" ? "Alarm job dropped" : "Alarm job failing", event, jobId: job.id, fn: job.fn, failures, error: message });
+    const cfg = this.readConfigOrNull();
+    recordCamelRunAnalytics(this.env.ANALYTICS, {
+      event,
+      tenantId: cfg?.tenantId ?? "",
+      agentId: cfg?.id ?? "",
+      errorCode: job.fn,
+      errorSummary: `${job.id} failed ${failures} times in a row: ${message}`,
+    });
+  }
 
   private ensurePiEngine(): PiAgentEngine {
     if (!this.piEngine) {
@@ -1697,6 +1718,7 @@ export class AgentDO extends DurableObject<Env> {
         id: "camelrun:periodic",
         fn: "camelrun_periodic",
         time: earliest,
+        retry: "retry", // settlement delivery, input and run watch: never given up on
       });
     } else if (existing) {
       await this.alarmJobs.cancel("camelrun:periodic");
@@ -1804,7 +1826,9 @@ export class AgentDO extends DurableObject<Env> {
         const legacy = takeLegacyAgentsJobs(sql);
         for (const job of legacy?.host ?? []) {
           const existing = this.alarmJobs.get(job.id);
-          if (!existing || existing.time > job.time) this.alarmJobs.pushSync(job);
+          // The old rows carry no policy: state it by function here, where the jobs are known.
+          const retry = job.fn === "camelrun_dream" || job.fn === "camelrun_idle_compact" ? "best-effort" : "retry";
+          if (!existing || existing.time > job.time) this.alarmJobs.pushSync({ ...job, retry });
         }
         // A pending pi wake means pi may have work, perhaps a run cut off by the deploy. Wake it now:
         // the job reopens pi, which recovers and resumes, and then follows pi's own wake.
@@ -1814,6 +1838,7 @@ export class AgentDO extends DurableObject<Env> {
             fn: PI_WAKE_FN,
             time: Math.min(legacy.piWakeAt, Date.now()),
             intervalMs: PI_ACTIVE_INTERVAL_MS,
+            retry: "retry",
           });
         }
         sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)`, LEGACY_JOBS_MIGRATED_KEY, String(Date.now()));
@@ -1959,6 +1984,7 @@ export class AgentDO extends DurableObject<Env> {
       fn,
       time,
       ...(payload !== undefined ? { payload } : {}),
+      retry: "best-effort", // dream and idle compaction: a model call that can wait for the next tick
     });
   }
 
@@ -3345,7 +3371,7 @@ export class AgentDO extends DurableObject<Env> {
       // Final safety pass in case anything settled during teardown before deleteAll() wipes SQLite.
       await this.waitForAllBillableWork();
       await reconcileAndFlush();
-      await this.ctx.storage.deleteAlarm();
+      await this.alarmJobs.clearAlarm();
       await this.ctx.storage.deleteAll();
       this.alarmJobs.forget();
       this.storageGeneration++;
