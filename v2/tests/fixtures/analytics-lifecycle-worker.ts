@@ -18,7 +18,6 @@ type Terminal = { status: "completed"; text: string; output: unknown } |
 
 interface EngineInternals {
   finishTrackedRun(tracker: FinishTracker, terminal: Terminal): void;
-  abortExpiredInput(input: ExpiredInput): Promise<void>;
   host: { recordAndBroadcastEvent: (...args: unknown[]) => unknown };
 }
 
@@ -31,7 +30,7 @@ interface ExpiredInput {
 
 interface AgentInternals {
   ensurePiEngine(): EngineInternals;
-  expirePendingInputRow(input: ExpiredInput, now: number): Promise<boolean>;
+  expirePendingInputRow(input: ExpiredInput): boolean;
   recordTerminalRunAnalytics(runId: string): void;
 }
 
@@ -129,11 +128,9 @@ export class AnalyticsLifecycleAgent extends AgentDO {
         "INSERT INTO inputs (id, run_id, tool_call_id, kind, prompt_json, status, expires_at) VALUES ('input', 'run', 'call1', 'question', '{}', 'pending', ?1)",
         Date.now() - 1,
       );
-      engine.abortExpiredInput = async () => {};
-      const now = Date.now();
       expired = [
-        await internals.expirePendingInputRow(input, now),
-        await internals.expirePendingInputRow(input, now),
+        internals.expirePendingInputRow(input),
+        internals.expirePendingInputRow(input),
       ];
       inputStatus = this.ctx.storage.sql.exec<{ status: string }>(
         "SELECT status FROM inputs WHERE id = 'input'",

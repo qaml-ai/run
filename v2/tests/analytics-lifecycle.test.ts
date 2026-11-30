@@ -90,27 +90,21 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
     assert.deepEqual(result.points, []);
   });
 
-  await t.test("input expiry records its terminal failure once with saved usage", async () => {
+  await t.test("input expiry marks the input expired once and leaves the run to pi", async () => {
+    // pi owns expiry: the parked tool wakes with an expired answer and the run goes on, so the safety net
+    // that catches an overdue row only resolves the input; it never fails the run or records a terminal point.
     const result = await exercise("expiry");
     assert.deepEqual(result.expired, [true, false]);
     assert.equal(result.inputStatus, "expired");
-    assert.equal(result.row.status, "failed");
-    assert.equal(result.points.length, 1);
-    assert.equal(result.calls, 1);
-    const point = result.points[0]!;
-    assert.deepEqual(point.blobs.slice(0, 7), [
-      "run_failed", "tenant", "agent", "run", "failed", "azure/gpt-6-luna", "input_expired",
-    ]);
-    assert.deepEqual(point.doubles, [
-      result.row.ended_at! - result.row.started_at, 101, 52, 23, 17, 0.123, 3_000, 2, 2, 0,
-    ]);
+    assert.equal(result.row.status, "input_required");
+    assert.equal(result.points.length, 0);
   });
 
   await t.test("expiring a leftover input does not recount an already cancelled run", async () => {
     const result = await exercise("expiry-after-cancellation");
     assert.deepEqual(result.expired, [true, false]);
     assert.equal(result.inputStatus, "expired");
-    assert.equal(result.row.status, "failed");
+    assert.equal(result.row.status, "cancelled");
     assert.equal(result.points.length, 1);
     assert.equal(result.calls, 1);
     assert.equal(result.points[0]!.blobs[0], "run_cancelled");
