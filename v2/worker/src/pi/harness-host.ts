@@ -51,6 +51,9 @@ export const PI_CRASH_STRIKE_WINDOW_MS = 15 * 60_000;
 export const PI_CRASH_STRIKES_KEY = "pi_crash_strikes";
 export const PI_CRASH_SEALED_KEY = "pi_crash_sealed";
 
+/** An open that takes longer fails clearly instead of tripping the platform's 30 s `blockConcurrencyWhile` limit. */
+export const PI_OPEN_TIMEOUT_MS = 20_000;
+
 export class PiCrashLoopError extends Error {
   readonly code = "recovery_crash_loop";
   readonly strikes: number;
@@ -83,6 +86,8 @@ export interface PiHarnessHostOptions {
   /** pi went idle (`pi:active` was cancelled). Called after the current call; may be async. */
   readonly onIdle?: () => unknown;
   readonly now?: () => number;
+  /** How long an open may take before it fails with a clear error (default 20 s, under the platform's 30 s). */
+  readonly openTimeoutMs?: number;
   /** Where the crash-loop breaker keeps its strikes. Without it the breaker is off. */
   readonly kv?: PiKv;
   /** pi's wake was stopped after repeated crashes during recovery. Fail the active run here. */
@@ -126,6 +131,8 @@ export class PiHarnessHost {
   private readonly isDestroying: () => boolean;
   private readonly onIdle: (() => unknown) | undefined;
   private readonly now: () => number;
+  private readonly openTimeoutMs: number;
+  private everOpened = false;
   private readonly kv: PiKv | undefined;
   private readonly onCrashLoop: ((strikes: number) => unknown) | undefined;
   private opening: Promise<Opened> | undefined;
@@ -139,6 +146,7 @@ export class PiHarnessHost {
     this.isDestroying = options.isDestroying ?? (() => false);
     this.onIdle = options.onIdle;
     this.now = options.now ?? Date.now;
+    this.openTimeoutMs = options.openTimeoutMs ?? PI_OPEN_TIMEOUT_MS;
     this.kv = options.kv;
     this.onCrashLoop = options.onCrashLoop;
   }
@@ -200,10 +208,13 @@ export class PiHarnessHost {
   }
 
   /**
-   * pi, opened once per isolate. The open runs with the input gate held (`blockConcurrencyWhile`), as it
-   * did under the agents package, so no request sees pi half-recovered. If pi closes on its own (a storage
-   * error fails pi's Session for good), the next call opens it again once the failed one has closed; pi
-   * recovers from what it had committed. A failed open is not kept, so the next call tries again.
+   * pi, opened once per isolate. The first open runs with the input gate held (`blockConcurrencyWhile`), as
+   * pi's Durable Object recipe does and as the agents package did, so no request sees pi half-recovered. A
+   * reopen after pi closed on its own (a storage error fails pi's Session for good) needs no gate: the isolate
+   * is already serving requests and pi's docs ask for exclusive access only while opening a storage, which
+   * `lastClose` already guarantees. Either way the open is bounded by `openTimeoutMs`: a hanging harness
+   * factory fails with a clear error and clears the cached handle, so the next call tries again, instead of
+   * the platform resetting the object at 30 s. pi recovers from what it had committed.
    */
   pi(): Promise<Harness> {
     return this.open().then((o) => o.pi);
@@ -216,8 +227,22 @@ export class PiHarnessHost {
   private open(): Promise<Opened> {
     if (!this.opening) {
       this.checkCrashLoop();
-      const opening: Promise<Opened> = this.ctx
-        .blockConcurrencyWhile(() => this.doOpen(() => opening))
+      const attempt = { abandoned: false };
+      const run = () => this.withTimeout(this.doOpen(() => opening, attempt), attempt);
+      // A callback that throws inside `blockConcurrencyWhile` resets the object, which is what the timeout is
+      // there to avoid: the gate gets the outcome as a value and the error is thrown outside it.
+      const gated = () =>
+        this.ctx
+          .blockConcurrencyWhile(() => run().then((value) => ({ value }), (error: unknown) => ({ error })))
+          .then((outcome) => {
+            if ("error" in outcome) throw outcome.error;
+            return outcome.value;
+          });
+      const opening: Promise<Opened> = (this.everOpened ? run() : gated())
+        .then((opened) => {
+          this.everOpened = true;
+          return opened;
+        })
         .catch((error: unknown) => {
           if (this.opening === opening) this.opening = undefined;
           throw error;
@@ -227,7 +252,20 @@ export class PiHarnessHost {
     return this.opening;
   }
 
-  private async doOpen(self: () => Promise<Opened>): Promise<Opened> {
+  private withTimeout<T>(work: Promise<T>, attempt: { abandoned: boolean }): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        attempt.abandoned = true;
+        reject(new Error(`pi did not open within ${this.openTimeoutMs} ms`));
+      }, this.openTimeoutMs);
+    });
+    // The abandoned open may still finish: doOpen closes what it opened then.
+    work.catch(() => {});
+    return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  private async doOpen(self: () => Promise<Opened>, attempt: { abandoned: boolean }): Promise<Opened> {
     await this.lastClose.catch(() => {});
     // The same storage and prefix the agents package opened, so existing objects open unchanged.
     const storage = await openDurableObjectSqliteStorage(this.ctx.storage, { prefix: PI_STORAGE_PREFIX });
@@ -235,6 +273,10 @@ export class PiHarnessHost {
     let current: Harness | undefined;
     const pi = await this.openPi(storage, (wake) => this.onWake(current, wake));
     current = pi;
+    if (attempt.abandoned) {
+      pi.close(BG).catch(() => {});
+      throw new Error("pi opened after its open timed out");
+    }
     try {
       const closed = pi.closed;
       pi.subscribeClose(() => {

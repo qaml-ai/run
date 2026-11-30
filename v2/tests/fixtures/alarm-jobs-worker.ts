@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import app, { AgentDO as RuntimeAgentDO } from "../../worker/src/index.ts";
 export { TenantDO, VoiceCallDO } from "../../worker/src/index.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "../../worker/src/lib/alarm-jobs.ts";
+import { PiHarnessHost } from "../../worker/src/pi/harness-host.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 /**
@@ -50,6 +51,22 @@ export class JobsDO extends DurableObject<Env> {
   ranJobs() { return this.ran; }
   reports() { return this.reported; }
 
+  /** A pi open whose harness factory hangs: it must fail with a clear error, and the next call must retry. */
+  async openProbe() {
+    let calls = 0;
+    const host = new PiHarnessHost({
+      ctx: this.ctx,
+      jobs: this.jobs,
+      openTimeoutMs: 300,
+      open: () => {
+        calls += 1;
+        return new Promise(() => {}); // never resolves
+      },
+    });
+    const first = await host.pi().then(() => "opened", (error: Error) => error.message);
+    const second = await host.pi().then(() => "opened", (error: Error) => error.message);
+    return { first, second, calls };
+  }
   async state() {
     return {
       alarm: await this.ctx.storage.getAlarm(),

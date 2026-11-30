@@ -187,6 +187,13 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     ]);
   });
 
+  await t.test("an open that hangs fails with a clear error, and the next call retries", async () => {
+    const result = await jobs("open-timeout")<{ first: string; second: string; calls: number }>("openProbe");
+    assert.match(result.first, /did not open within 300 ms/);
+    assert.match(result.second, /did not open within 300 ms/);
+    assert.equal(result.calls, 2, "the cached handle was cleared, so the second call opened again");
+  });
+
   await t.test("a fresh isolate re-arms from the table after a crash", async () => {
     const call = jobs("restart");
     const now = Date.now();
