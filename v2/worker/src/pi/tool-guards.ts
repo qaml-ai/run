@@ -50,7 +50,7 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
     joined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: false }).decode(joined);
+  return new TextDecoder("utf-8").decode(joined);
 }
 
 export async function executeWebFetch(
