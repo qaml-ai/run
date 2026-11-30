@@ -199,12 +199,11 @@ export interface CamelRunOutputGraderOptions {
 /**
  * The one place that depends on the shape of `onYield` hook results.
  *
- * pi-durable 1.6.0: `{ continue }`.
- * pi-durable 1.6.1+: results are tagged, so this becomes `({ kind: "continue", continue: input })`
- * (and requesting tasks would be `{ kind: "tasks", tasks }`).
+ * pi-durable 1.6.1+ tags hook results: `{ kind: "continue", continue }` (requesting tasks would be
+ * `{ kind: "tasks", tasks }`).
  */
-function yieldContinue(input: UserInput): { readonly continue: UserInput } {
-  return { continue: input };
+function yieldContinue(input: UserInput): { readonly kind: "continue"; readonly continue: UserInput } {
+  return { kind: "continue", continue: input };
 }
 
 export function createCamelRunOutputGraderExtension(options: CamelRunOutputGraderOptions): Extension {
