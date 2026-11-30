@@ -913,18 +913,17 @@ export function createCamelRunHumanExtension(
         });
 
         return {
-          sleep: {
-            checkpoint: { inputId, question: args.question },
-            signals: [HumanInputSignal.key(inputId)],
-            until: expiresAt,
-          },
+          kind: "sleep",
+          checkpoint: { inputId, question: args.question },
+          signals: [HumanInputSignal.key(inputId)],
+          until: expiresAt,
         };
       }
 
       const inputId = api.checkpoint?.inputId ?? (await api.memo("ask_human.inputId", context)) ?? "";
       const sig = inputId ? await api.readSignal(HumanInputSignal, inputId, context) : undefined;
 
-      if (!sig || "expired" in sig || api.wake.reason === "expired") {
+      if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
         return {
           isError: true,
           output: [{ type: "text", text: "Human input request expired before a response arrived." }],
@@ -977,7 +976,7 @@ export function createCamelRunHumanExtension(
       const sig = await api.readSignal(HumanInputSignal, inputId, context);
 
       if (sig) {
-        if ("expired" in sig) {
+        if (sig.kind === "expired") {
           return { block: `Approval for tool '${call.name}' expired` };
         }
         const approved = sig.value.approved === true || sig.value.action === "accept";
@@ -1271,7 +1270,7 @@ export function createCamelRunBillingExtension(
         async beforeCompact(compaction, api, context) {
           const check = await checkSpendExceeded(api, context);
           if (check.exceeded) {
-            return { decline: true };
+            return { kind: "decline" };
           }
 
           // Overflow means the full live prefix already exceeded the model's context window.
@@ -1442,7 +1441,7 @@ export function createCamelRunBillingExtension(
             return undefined;
           }
 
-          return { summary };
+          return { kind: "summary", summary };
         },
       }),
     ],
@@ -1691,7 +1690,7 @@ function buildSignedRuntimeMcpTool(
 
       if (api.wake && api.checkpoint) {
         const sig = await api.readSignal(HumanInputSignal, api.checkpoint.inputId, context);
-        if (!sig || "expired" in sig || api.wake.reason === "expired") {
+        if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
           return {
             isError: true,
             output: [
@@ -1786,11 +1785,10 @@ function buildSignedRuntimeMcpTool(
             mcpInput: { mode: "approval", url: discovered.server.url },
           });
           return {
-            sleep: {
-              checkpoint: { inputId, mode: "approval" },
-              signals: [HumanInputSignal.key(inputId)],
-              until: expiresAt,
-            },
+            kind: "sleep",
+            checkpoint: { inputId, mode: "approval" },
+            signals: [HumanInputSignal.key(inputId)],
+            until: expiresAt,
           };
         }
 
@@ -1819,16 +1817,15 @@ function buildSignedRuntimeMcpTool(
           },
         });
         return {
-          sleep: {
-            checkpoint: {
-              inputId,
-              mode: elicitation.mode,
-              key: error.key,
-              ...(sealedState !== undefined ? { sealedState } : {}),
-            },
-            signals: [HumanInputSignal.key(inputId)],
-            until: expiresAt,
+          kind: "sleep",
+          checkpoint: {
+            inputId,
+            mode: elicitation.mode,
+            key: error.key,
+            ...(sealedState !== undefined ? { sealedState } : {}),
           },
+          signals: [HumanInputSignal.key(inputId)],
+          until: expiresAt,
         };
       }
     },

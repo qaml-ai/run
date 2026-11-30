@@ -3870,7 +3870,7 @@ export class PiAgentEngine {
     };
     try {
       const out = await entry.tool.execute(args as never, fakeApi as never, BG);
-      if (out && typeof out === "object" && "sleep" in out) {
+      if (out && typeof out === "object" && "kind" in out && (out.kind === "sleep" || out.kind === "wait")) {
         throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
       }
       const result = out as ToolExecutionResult;
