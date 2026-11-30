@@ -160,6 +160,20 @@ func (r *Root) IsOpaqueDir(name string) bool {
 	return false
 }
 
+// OverlayRedirect returns OverlayFS's redirect xattr value on the directory at name, if present.
+func (r *Root) OverlayRedirect(name string) (string, bool) {
+	for _, attr := range []string{"trusted.overlay.redirect", "user.overlay.redirect"} {
+		val, err := r.GetDirXattr(name, attr)
+		if err == nil {
+			s := strings.TrimRight(string(val), "\x00")
+			if s != "" {
+				return s, true
+			}
+		}
+	}
+	return "", false
+}
+
 func (r *Root) ReadFile(name string) ([]byte, fs.FileInfo, error) {
 	return r.ReadFileLimit(name, DefaultMaxFileBytes)
 }

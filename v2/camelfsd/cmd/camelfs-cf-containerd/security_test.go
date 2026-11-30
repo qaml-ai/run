@@ -145,7 +145,7 @@ printf 'protected\n' > "$HOME/startup-nnp"
 			t.Fatal(err)
 		}
 		shell := newPersistentShell(mountDir, map[string]string{"BASH_ENV": startup})
-		defer func() { shell.mu.Lock(); defer shell.mu.Unlock(); shell.killLocked() }()
+		defer shell.Close()
 		res, err := shell.Exec(context.Background(), "(\n"+probe+"\n)\n", "", nil, 5)
 		if err != nil || res.ExitCode != 0 {
 			t.Fatalf("real persistent shell isolation probe failed: %v (%+v)", err, res)

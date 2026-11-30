@@ -100,6 +100,7 @@ export class AgentDO extends DurableObject<Env> {
   private activeRunId: string | null = null;
   private queueDrain: Promise<void> | null = null;
   private inputResumeWork: Promise<RunRecord> | null = null;
+  private readonly auxiliaryWork = new Set<Promise<unknown>>();
   private destroying = false;
   private storageGeneration = 0;
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
@@ -1718,7 +1719,18 @@ export class AgentDO extends DurableObject<Env> {
     return this.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
   }
 
+  private trackAuxiliaryWork<T>(fn: () => Promise<T>): Promise<T> {
+    const work = fn();
+    const settled = work.catch(() => {});
+    this.auxiliaryWork.add(settled);
+    void settled.finally(() => {
+      this.auxiliaryWork.delete(settled);
+    });
+    return work;
+  }
+
   private async runDreamJob(): Promise<void> {
+    if (this.destroying) return;
     const cfg = this.readConfigOrNull();
     if (!cfg || !cfg.dreaming?.enabled) return;
     if (this.activeRunId || this.hasQueuedRun()) {
@@ -1726,9 +1738,10 @@ export class AgentDO extends DurableObject<Env> {
       return;
     }
     const latest = await this.ensurePiEngine().getLatestMessageMeta();
+    if (this.destroying) return;
     try {
-      await this.ensurePiEngine().consolidateDream();
-      if (latest) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
+      await this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
+      if (latest && !this.destroying) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
     } catch (err) {
       // Marker stays put, so the next periodic tick retries.
       console.warn("Dream consolidation job errored", {
@@ -1739,6 +1752,7 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private async runIdleCompactionJob(payload: unknown): Promise<void> {
+    if (this.destroying) return;
     const cfg = this.readConfigOrNull();
     if (!cfg || !cfg.compactOnIdle?.enabled) return;
     const p = payload as { latestAt?: unknown; latestSeq?: unknown } | undefined;
@@ -1750,8 +1764,8 @@ export class AgentDO extends DurableObject<Env> {
       return;
     }
     try {
-      await this.ensurePiEngine().runIdleCompaction(cfg, latestAt);
-      if (Number.isFinite(latestSeq)) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
+      await this.trackAuxiliaryWork(() => this.ensurePiEngine().runIdleCompaction(cfg, latestAt));
+      if (Number.isFinite(latestSeq) && !this.destroying) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
     } catch (err) {
       console.warn("Idle alarm compaction errored", {
         agentId: cfg.id,
@@ -2562,8 +2576,11 @@ export class AgentDO extends DurableObject<Env> {
     summary?: string;
     keepLast?: number;
   }): Promise<{ summary: string; upToSeq: number; compactedCount: number }> {
+    if (this.destroying) {
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    }
     this.ensureSql();
-    return this.ensurePiEngine().compactHistory(body);
+    return this.trackAuxiliaryWork(() => this.ensurePiEngine().compactHistory(body));
   }
 
   async resetContext(body?: {
@@ -2900,6 +2917,9 @@ export class AgentDO extends DurableObject<Env> {
     idempotencyKey?: string;
     wait?: boolean;
   }): Promise<WorkflowExecutionSummary> {
+    if (this.destroying) {
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    }
     this.ensureSql();
     if (typeof body.code !== "string" || !body.code.trim()) {
       throw new ApiError(400, "invalid_request", "`code` is required");
@@ -2911,7 +2931,7 @@ export class AgentDO extends DurableObject<Env> {
       : `wf:${workflowId}`;
     const engine = this.ensurePiEngine();
 
-    return executeAgentWorkflow(
+    return this.trackAuxiliaryWork(() => executeAgentWorkflow(
       workflowId,
       scope,
       body.code,
@@ -2962,7 +2982,7 @@ export class AgentDO extends DurableObject<Env> {
         env: this.env,
         instanceName: `${cfg.id}:wf:${workflowId}`,
       },
-    );
+    ));
   }
 
   async triggerDream(): Promise<{
@@ -2971,8 +2991,31 @@ export class AgentDO extends DurableObject<Env> {
     commit: string;
     summary: string;
   }> {
+    if (this.destroying) {
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    }
     this.ensureSql();
-    return this.ensurePiEngine().consolidateDream();
+    return this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
+  }
+
+  private async waitForAllBillableWork(): Promise<void> {
+    for (;;) {
+      const pending: Array<Promise<unknown>> = [];
+      if (this.queueDrain) pending.push(this.queueDrain.catch(() => {}));
+      if (this.inputResumeWork) pending.push(this.inputResumeWork.catch(() => {}));
+      for (const work of this.auxiliaryWork) pending.push(work);
+      if (this.piEngine) pending.push(this.piEngine.waitForActiveSettlement().catch(() => {}));
+      if (pending.length === 0) break;
+      await Promise.all(pending);
+      if (
+        !this.queueDrain &&
+        !this.inputResumeWork &&
+        this.auxiliaryWork.size === 0 &&
+        !(this.piEngine?.hasActiveSettlementWork())
+      ) {
+        break;
+      }
+    }
   }
 
   async destroyAgent(): Promise<{ deleted: true }> {
@@ -2983,37 +3026,36 @@ export class AgentDO extends DurableObject<Env> {
     let keepAlarmForSettlements = false;
     try {
       await this.abortRuns();
-      await Promise.all([
-        this.queueDrain,
-        this.inputResumeWork,
-        this.piEngine?.waitForActiveSettlement(),
-      ]);
+      await this.waitForAllBillableWork();
       const cfg = this.readConfigOrNull();
-      if (cfg) {
-        for (const hint of this.preRunHints.values()) {
-          this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+      const reconcileAndFlush = async () => {
+        if (cfg) {
+          for (const hint of this.preRunHints.values()) {
+            this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+          }
+          // MONEY: reconcile all terminal runs and flush every owed settlement to TenantDO before
+          // deleteAll() wipes SQLite. If any owed charge cannot be delivered, refuse deletion (503).
+          const billing = {
+            tenantId: cfg.tenantId,
+            agentId: cfg.id,
+            agentKey: cfg.key,
+            model: cfg.model,
+          };
+          while (hasUnreconciledRuns(this.ctx.storage.sql)) {
+            reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
+          }
         }
-        // MONEY: reconcile all terminal runs and flush every owed settlement to TenantDO before
-        // deleteAll() wipes SQLite. If any owed charge cannot be delivered, refuse deletion (503).
-        const billing = {
-          tenantId: cfg.tenantId,
-          agentId: cfg.id,
-          agentKey: cfg.key,
-          model: cfg.model,
-        };
-        while (hasUnreconciledRuns(this.ctx.storage.sql)) {
-          reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
+        const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
+        if (remaining > 0) {
+          keepAlarmForSettlements = true;
+          throw new ApiError(
+            503,
+            "settlement_pending",
+            "Agent has unsettled usage charges that could not be delivered; retry deletion shortly",
+          );
         }
-      }
-      const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
-      if (remaining > 0) {
-        keepAlarmForSettlements = true;
-        throw new ApiError(
-          503,
-          "settlement_pending",
-          "Agent has unsettled usage charges that could not be delivered; retry deletion shortly",
-        );
-      }
+      };
+      await reconcileAndFlush();
       const vms = this.ctx.storage.sql
         .exec<{ vm_id: string }>(`SELECT vm_id FROM vm_session`)
         .toArray();
@@ -3027,6 +3069,9 @@ export class AgentDO extends DurableObject<Env> {
         await this.piEngine.dispose().catch(() => {});
         this.piEngine = null;
       }
+      // Final safety pass in case anything settled during teardown before deleteAll() wipes SQLite.
+      await this.waitForAllBillableWork();
+      await reconcileAndFlush();
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
       this.storageGeneration++;

@@ -94,6 +94,17 @@ test("cron fields support range steps, min-anchored */n, Sunday 7->0, and DOM/DO
   assert.equal(next("0 0 15 * 1", "2026-01-12T00:00:00Z"), "2026-01-15T00:00:00.000Z");
   // Feb 31 OR Mondays in Feb -> matches first Monday in Feb 2026 (Feb 2)
   assert.equal(next("0 0 31 2 1", "2026-02-01T00:00:00Z"), "2026-02-02T00:00:00.000Z");
+
+  // Wildcard steps (*/1, */n) keep DOM_STAR/DOW_STAR AND semantics instead of triggering OR matching.
+  // 2026-01-05 is Monday; next Monday is 2026-01-12 (NOT 2026-01-06).
+  assert.equal(next("0 0 */1 * 1", "2026-01-05T00:00:00Z"), "2026-01-12T00:00:00.000Z");
+  // */2 (odd DOM) AND Monday: Jan 5 is Mon(5), Jan 12 is Mon(12, even -> skipped), Jan 19 is Mon(19, odd).
+  assert.equal(next("0 0 */2 * 1", "2026-01-05T00:00:00Z"), "2026-01-19T00:00:00.000Z");
+  // Specific DOM AND wildcard-step DOW (*/2 = Sun/Tue/Thu/Sat): 2026-01-15 is Thu (dow=4 -> matches),
+  // 2026-02-15 is Sun (dow=0 -> matches), 2026-03-15 is Sun (dow=0 -> matches),
+  // 2026-04-15 is Wed (dow=3 -> skipped), 2026-05-15 is Fri (dow=5 -> skipped), 2026-06-15 is Mon (dow=1 -> skipped),
+  // 2026-07-15 is Wed (skipped), 2026-08-15 is Sat (dow=6 -> matches).
+  assert.equal(next("0 0 15 * */2", "2026-03-15T00:00:00Z"), "2026-08-15T00:00:00.000Z");
 });
 
 test("annual schedules on DST transition days preserve skipped/repeated semantics", () => {

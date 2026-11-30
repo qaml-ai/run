@@ -95,8 +95,12 @@ func Mount(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, cfg S
 		s.serveDone <- srv.ServeConcurrent(sCtx, dev)
 	}()
 
-	ovOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
-	if err := unix.Mount("overlay", mountDir, "overlay", 0, ovOpts); err != nil {
+	baseOvOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
+	err = unix.Mount("overlay", mountDir, "overlay", 0, baseOvOpts+",redirect_dir=off,metacopy=off")
+	if errors.Is(err, unix.EINVAL) {
+		err = unix.Mount("overlay", mountDir, "overlay", 0, baseOvOpts+",redirect_dir=off")
+	}
+	if err != nil {
 		_ = unix.Unmount(lowerDir, unix.MNT_DETACH)
 		cancel()
 		_ = dev.Close()
@@ -195,15 +199,13 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 
 	delta := &UpperDelta{}
 	delSet := make(map[string]struct{})
+	putPaths := make(map[string]struct{})
 	addDelete := func(p string) {
 		p = strings.Trim(path.Clean(p), "/")
 		if p == "" || p == "." {
 			return
 		}
-		if _, ok := delSet[p]; !ok {
-			delSet[p] = struct{}{}
-			delta.Deletes = append(delta.Deletes, p)
-		}
+		delSet[p] = struct{}{}
 	}
 
 	root, err := safepath.OpenRoot(upperDir)
@@ -276,6 +278,7 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 				}
 				return err
 			}
+			putPaths[rel] = struct{}{}
 			delta.Puts = append(delta.Puts, DeltaPut{
 				Path:       rel,
 				Mode:       S_IFLNK | 0o777,
@@ -292,6 +295,7 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 				}
 				return err
 			}
+			putPaths[rel] = struct{}{}
 			delta.Puts = append(delta.Puts, DeltaPut{
 				Path: rel,
 				Mode: S_IFREG | uint32(info.Mode().Perm()),
@@ -302,6 +306,15 @@ func CollectUpperDelta(upperDir string, basePaths []string, inspect *UpperInspec
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// Exclude any path recreated as a file/symlink inside an opaque directory from Deletes so
+	// CollectUpperDelta never emits a conflicting put+delete for the same path.
+	for p := range delSet {
+		if _, recreated := putPaths[p]; recreated {
+			continue
+		}
+		delta.Deletes = append(delta.Deletes, p)
 	}
 
 	sort.Strings(delta.Deletes)

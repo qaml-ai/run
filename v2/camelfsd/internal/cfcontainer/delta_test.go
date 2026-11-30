@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -13,8 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-
-	"github.com/qaml-ai/camelrun-next/camelfsd/internal/safepath"
 )
 
 // overlayDirSession builds an overlay-mode session over a plain directory: the kernel
@@ -584,7 +581,7 @@ func TestOverlayRejectsOversizedSparseFileAndDoesNotFollowSymlinkDirs(t *testing
 		t.Fatalf("unexpected puts for symlink dir: %+v", r1.Delta.Puts)
 	}
 
-	// A 50 GiB sparse file must fail with ErrFileTooLarge instead of OOMing.
+	// A 50 GiB sparse file must be skipped without OOMing or wedging sibling files in the delta.
 	f, err := os.Create(filepath.Join(dir, "sparse.bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -596,44 +593,243 @@ func TestOverlayRejectsOversizedSparseFileAndDoesNotFollowSymlinkDirs(t *testing
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sess.CollectDeltaChunk(CollectOptions{}); !errors.Is(err, safepath.ErrFileTooLarge) {
-		t.Fatalf("sparse file collect err = %v, want ErrFileTooLarge", err)
+	if err := os.WriteFile(filepath.Join(dir, "normal.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := sess.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatalf("sparse file collect err = %v, want graceful skip", err)
+	}
+	if !equalStrings(putPaths(r2.Delta), []string{"linkdir", "normal.txt"}) {
+		t.Fatalf("puts with oversized sparse file = %v, want [linkdir normal.txt]", putPaths(r2.Delta))
+	}
+}
+
+func TestOverlayRedirectDirPreservesRenamedLowerContents(t *testing.T) {
+	sess, upperDir := overlayDirSession(t)
+	lowerDir := t.TempDir()
+	sess.lowerDir = lowerDir
+
+	seedLowerFile := func(rel, content string) {
+		full := filepath.Join(lowerDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sess.ovLowerPaths[rel] = struct{}{}
+		sess.ovBaseline[rel] = commitSig{hash: sha256.Sum256([]byte(content)), mode: S_IFREG | 0o644}
+	}
+	seedLowerFile("keep.txt", "keep")
+	seedLowerFile("old/a.txt", "from-old-a")
+	seedLowerFile("old/edited.txt", "orig-edited")
+	seedLowerFile("old/deleted.txt", "to-delete")
+	seedLowerFile("old/sub/deep.txt", "deep-val")
+	seedLowerFile("nested/src/x.txt", "cross-dir")
+	seedLowerFile("target/old_target.txt", "old-target")
+	seedLowerFile("target/a.txt", "target-a")
+
+	// Symlink in lower under old/ must also be preserved as a symlink put.
+	if err := os.Symlink("a.txt", filepath.Join(lowerDir, "old", "link")); err != nil {
+		t.Fatal(err)
+	}
+	sess.ovLowerPaths["old/link"] = struct{}{}
+	sess.ovBaseline["old/link"] = commitSig{mode: S_IFLNK | 0o777, linkTarget: "a.txt", isSymlink: true}
+
+	// Simulate:
+	// 1. `mv old new` (relative redirect "old"), editing new/edited.txt and deleting new/deleted.txt
+	// 2. `mv nested/src moved/dst` (absolute redirect "/nested/src")
+	// 3. `rm -rf target && mv old target` (opaque + absolute redirect "/old" on target, while old is whited out)
+	if err := os.WriteFile(filepath.Join(upperDir, "old"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(upperDir, "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upperDir, "new", "edited.txt"), []byte("upper-edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upperDir, "new", "deleted.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(upperDir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upperDir, "nested", "src"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(upperDir, "moved", "dst"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(upperDir, "target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess.ovInspect = &overlayInspect{
+		isWhiteout: func(rel string, _ fs.FileInfo) bool {
+			return rel == "old" || rel == "new/deleted.txt" || rel == "nested/src"
+		},
+		isOpaque: func(rel string) bool {
+			return rel == "target"
+		},
+		redirectDir: func(rel string) (string, bool) {
+			switch rel {
+			case "new":
+				return "old", true
+			case "moved/dst":
+				return "/nested/src", true
+			case "target":
+				return "/old", true
+			default:
+				return "", false
+			}
+		},
+	}
+
+	// Collect in chunks to verify pagination, puts, deletes, and contents.
+	gotPuts := make(map[string]DeltaPut)
+	var gotDeletes []string
+	var ids []string
+	after := ""
+	for rounds := 0; ; rounds++ {
+		if rounds > 30 {
+			t.Fatal("chunk loop did not terminate")
+		}
+		r, err := sess.CollectDeltaChunk(CollectOptions{AfterPath: after, MaxPuts: 3})
+		if err != nil {
+			t.Fatalf("collect round %d: %v", rounds, err)
+		}
+		for _, p := range r.Delta.Puts {
+			gotPuts[p.Path] = p
+		}
+		gotDeletes = append(gotDeletes, r.Delta.Deletes...)
+		ids = append(ids, r.DeltaID)
+		if !r.HasMore {
+			break
+		}
+		if r.NextAfterPath <= after {
+			t.Fatalf("cursor did not advance: %q -> %q", after, r.NextAfterPath)
+		}
+		after = r.NextAfterPath
+	}
+
+	sort.Strings(gotDeletes)
+	wantDeletes := []string{
+		"nested/src/x.txt",
+		"old/a.txt",
+		"old/deleted.txt",
+		"old/edited.txt",
+		"old/link",
+		"old/sub/deep.txt",
+		"target/old_target.txt",
+	}
+	if !equalStrings(gotDeletes, wantDeletes) {
+		t.Fatalf("deletes = %v, want %v", gotDeletes, wantDeletes)
+	}
+
+	wantPutContents := map[string]string{
+		"moved/dst/x.txt":    "cross-dir",
+		"new/a.txt":          "from-old-a",
+		"new/edited.txt":     "upper-edited",
+		"new/sub/deep.txt":   "deep-val",
+		"target/a.txt":       "from-old-a",
+		"target/deleted.txt": "to-delete",
+		"target/edited.txt":  "orig-edited",
+		"target/sub/deep.txt": "deep-val",
+	}
+	if len(gotPuts) != len(wantPutContents)+2 { // + new/link and target/link
+		t.Fatalf("got %d puts (%v), want %d", len(gotPuts), gotPuts, len(wantPutContents)+2)
+	}
+	for p, want := range wantPutContents {
+		got, ok := gotPuts[p]
+		if !ok {
+			t.Fatalf("missing put %q", p)
+		}
+		if string(got.Data) != want {
+			t.Fatalf("put %q = %q, want %q", p, string(got.Data), want)
+		}
+	}
+	for _, lp := range []string{"new/link", "target/link"} {
+		got, ok := gotPuts[lp]
+		if !ok || got.LinkTarget != "a.txt" {
+			t.Fatalf("symlink put %q = %+v, want link to a.txt", lp, got)
+		}
+	}
+
+	// Acking all chunks settles baseline cleanly (no spurious deletes or re-emitted puts).
+	for _, id := range ids {
+		if err := sess.AckDelta(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settled, err := sess.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(settled.Delta.Puts) != 0 || len(settled.Delta.Deletes) != 0 {
+		t.Fatalf("baseline did not settle after redirect ack: puts=%v deletes=%v", putPaths(settled.Delta), settled.Delta.Deletes)
+	}
+
+	// Subsequent `rm -rf new` must emit deletes for all previously redirected files under new/.
+	if err := os.RemoveAll(filepath.Join(upperDir, "new")); err != nil {
+		t.Fatal(err)
+	}
+	rDel, err := sess.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(rDel.Delta.Deletes)
+	wantNewDels := []string{"new/a.txt", "new/edited.txt", "new/link", "new/sub/deep.txt"}
+	if len(rDel.Delta.Puts) != 0 || !equalStrings(rDel.Delta.Deletes, wantNewDels) {
+		t.Fatalf("after rm -rf new: puts=%v deletes=%v, want deletes=%v", putPaths(rDel.Delta), rDel.Delta.Deletes, wantNewDels)
 	}
 }
 
 func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 	store := newFakeBlobStore()
 	seed := []byte("hello")
-	manifest := []TreeEntry{{Path: "f.txt", Type: "file", Mode: 0o644, Size: uint64(len(seed)), BlobHash: store.put(seed)}}
+	manifest := []TreeEntry{
+		{Path: "f.txt", Type: "file", Mode: 0o644, Size: uint64(len(seed)), BlobHash: store.put(seed)},
+		{Path: "ok.txt", Type: "file", Mode: 0o644, Size: uint64(len(seed)), BlobHash: store.put(seed)},
+	}
 	srv, err := NewCowFuseServer(manifest, store, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if MaxCowFuseFileSize != uint64(MaxDeltaFileBytes) {
+		t.Fatalf("MaxCowFuseFileSize = %d, want MaxDeltaFileBytes (%d)", MaxCowFuseFileSize, MaxDeltaFileBytes)
 	}
 	n := srv.lookupPathLocked("f.txt")
 	if n == nil {
 		t.Fatal("f.txt node missing")
 	}
-
-	// Setattr truncate to 50 GiB must return -EFBIG without touching disk.
-	body := make([]byte, 88)
-	binary.LittleEndian.PutUint32(body[0:4], fattrSize)
-	binary.LittleEndian.PutUint64(body[16:24], 50*1024*1024*1024)
-	rep := srv.handleSetattr(context.Background(), 1, n.ino, body)
-	if gotErr := int32(binary.LittleEndian.Uint32(rep[4:8])); gotErr != -int32(syscall.EFBIG) {
-		t.Fatalf("setattr 50G errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
+	okNode := srv.lookupPathLocked("ok.txt")
+	if okNode == nil {
+		t.Fatal("ok.txt node missing")
 	}
 
-	// Write at offset 50 GiB must also return -EFBIG.
+	// Setattr truncate above MaxCowFuseFileSize (64 MiB + 1) must return -EFBIG without touching disk.
+	body := make([]byte, 88)
+	binary.LittleEndian.PutUint32(body[0:4], fattrSize)
+	binary.LittleEndian.PutUint64(body[16:24], MaxCowFuseFileSize+1)
+	rep := srv.handleSetattr(context.Background(), 1, n.ino, body)
+	if gotErr := int32(binary.LittleEndian.Uint32(rep[4:8])); gotErr != -int32(syscall.EFBIG) {
+		t.Fatalf("setattr >64MiB errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
+	}
+
+	// Write above MaxCowFuseFileSize must also return -EFBIG.
 	wBody := make([]byte, 44)
-	binary.LittleEndian.PutUint64(wBody[8:16], 50*1024*1024*1024)
+	binary.LittleEndian.PutUint64(wBody[8:16], MaxCowFuseFileSize)
 	binary.LittleEndian.PutUint32(wBody[16:20], 4)
 	copy(wBody[40:], "boom")
 	wRep := srv.handleWrite(context.Background(), 2, n.ino, wBody)
 	if gotErr := int32(binary.LittleEndian.Uint32(wRep[4:8])); gotErr != -int32(syscall.EFBIG) {
-		t.Fatalf("write at 50G errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
+		t.Fatalf("write >64MiB errno = %d, want %d (-EFBIG)", gotErr, -int32(syscall.EFBIG))
 	}
 
-	// Even if an upper file somehow exceeds MaxDeltaFileBytes (e.g. > 64 MiB), CollectDeltaChunk must not OOM.
+	// Even if an upper file somehow exceeds MaxDeltaFileBytes (e.g. > 64 MiB), CollectDeltaChunk must
+	// skip it without OOMing and still collect sibling dirty files.
 	up := filepath.Join(srv.upperDir, "oversized.blob")
 	f, err := os.Create(up)
 	if err != nil {
@@ -644,12 +840,23 @@ func TestCowFuseRejectsOversizedTruncateWriteAndDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
+	okUp := filepath.Join(srv.upperDir, "ok.blob")
+	if err := os.WriteFile(okUp, []byte("updated-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	srv.mu.Lock()
 	n.upperPath = up
 	n.dirty = true
 	srv.dirtyPaths["f.txt"] = struct{}{}
+	okNode.upperPath = okUp
+	okNode.dirty = true
+	srv.dirtyPaths["ok.txt"] = struct{}{}
 	srv.mu.Unlock()
-	if _, err := srv.CollectDeltaChunk(CollectOptions{}); !errors.Is(err, safepath.ErrFileTooLarge) {
-		t.Fatalf("CollectDeltaChunk oversized err = %v, want ErrFileTooLarge", err)
+	res, err := srv.CollectDeltaChunk(CollectOptions{})
+	if err != nil {
+		t.Fatalf("CollectDeltaChunk oversized err = %v, want graceful skip", err)
+	}
+	if !equalStrings(putPaths(res.Delta), []string{"ok.txt"}) {
+		t.Fatalf("CollectDeltaChunk puts = %v, want [ok.txt]", putPaths(res.Delta))
 	}
 }

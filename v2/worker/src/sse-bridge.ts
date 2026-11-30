@@ -93,7 +93,8 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
     while (!ended && cursor < head) {
       const { events } = await stub.getEvents({ after: cursor, runId });
       if (events.length === 0 || events[0]!.seq > head) {
-        cursor = Math.max(cursor, head);
+        // Keep cursor at the last actually emitted seq (do not jump to `head`) so any
+        // events with seq <= head already buffered in `duringReplay` are still emitted.
         break;
       }
       const previous = cursor;
@@ -107,7 +108,6 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
         cursor = event.seq;
       }
       if (passedHead) {
-        cursor = Math.max(cursor, head);
         break;
       }
       if (cursor === previous) throw new Error("Agent event replay did not advance");

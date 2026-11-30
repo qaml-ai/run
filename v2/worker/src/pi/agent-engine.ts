@@ -377,6 +377,7 @@ export class PiAgentEngine {
   private installedMcpFingerprint = "";
   private lastAppliedAgentConfigFp = "";
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
+  private readonly activeBillingWork = new Set<Promise<unknown>>();
   private resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null = null;
   private blockedImagesCache: Set<string> | null = null;
 
@@ -644,8 +645,32 @@ export class PiAgentEngine {
     };
   }
 
+  private trackBillingWork<T>(work: Promise<T>): Promise<T> {
+    const settled = work.catch(() => {});
+    this.activeBillingWork.add(settled);
+    void settled.finally(() => {
+      this.activeBillingWork.delete(settled);
+    });
+    return work;
+  }
+
+  hasActiveSettlementWork(): boolean {
+    return Boolean(this.activeTracker?.watchPromise) || this.activeBillingWork.size > 0;
+  }
+
   async waitForActiveSettlement(): Promise<void> {
-    await this.activeTracker?.watchPromise?.catch(() => {});
+    for (;;) {
+      const pending: Array<Promise<unknown>> = [];
+      if (this.activeTracker?.watchPromise) {
+        pending.push(this.activeTracker.watchPromise.catch(() => {}));
+      }
+      for (const work of this.activeBillingWork) {
+        pending.push(work);
+      }
+      if (pending.length === 0) break;
+      await Promise.all(pending);
+      if (!this.hasActiveSettlementWork()) break;
+    }
   }
 
   async dispose(): Promise<void> {
@@ -1097,7 +1122,7 @@ export class PiAgentEngine {
             const pi = await this.harness.pi();
             await pi.abortTask(taskId as TaskId, BG).catch(() => {});
           },
-          onUsageRecorded: (ev) => this.handleBillingUsage(ev),
+          onUsageRecorded: (ev) => this.trackBillingWork(this.handleBillingUsage(ev)),
         }),
       );
     }
@@ -2161,12 +2186,16 @@ export class PiAgentEngine {
    * Record a charge owed outside a run (compaction, dream): the row is the durable fact, then one delivery is
    * attempted right away. The row survives a failed delivery for the periodic retry.
    */
-  private async owe(owed: OwedSettlement): Promise<void> {
-    enqueueSettlement(this.host.ctx.storage.sql, owed);
-    await this.flushSettlement(owed.refId);
-    if (!this.host.isDestroying()) {
-      await this.host.scheduleNextAlarm().catch(() => {});
-    }
+  private owe(owed: OwedSettlement): Promise<void> {
+    return this.trackBillingWork(
+      (async () => {
+        enqueueSettlement(this.host.ctx.storage.sql, owed);
+        await this.flushSettlement(owed.refId);
+        if (!this.host.isDestroying()) {
+          await this.host.scheduleNextAlarm().catch(() => {});
+        }
+      })(),
+    );
   }
 
   /** Deliver one charge-owed row now. Never throws: a failure is logged and the row waits for the periodic retry. */

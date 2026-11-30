@@ -170,8 +170,8 @@ func TestQueuedExecDoesNotSpawnShellAfterUnmount(t *testing.T) {
 		shell:    sh,
 	}
 
-	// Hold sh.mu to deterministically queue a handleExec that has already looked up sess.
-	sh.mu.Lock()
+	// Hold sh.execMu to deterministically queue a handleExec that has already looked up sess.
+	sh.execMu.Lock()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	var execRec *httptest.ResponseRecorder
@@ -183,25 +183,24 @@ func TestQueuedExecDoesNotSpawnShellAfterUnmount(t *testing.T) {
 		execRec = rec
 	}()
 
-	// Give the goroutine a moment to pass getSession and block on sh.mu.Lock().
+	// Give the goroutine a moment to pass getSession and block on sh.execMu.Lock().
 	time.Sleep(30 * time.Millisecond)
 
-	// Mark closed and remove session (simulating unmount taking the lock right before queued exec).
+	// Mark closed and remove session (simulating unmount closing the shell while execMu is held).
 	d.mu.Lock()
 	delete(d.sessions, "vm_queued_1")
 	d.mu.Unlock()
-	sh.closed = true
-	sh.killLocked()
-	sh.mu.Unlock()
+	sh.Close()
+	sh.execMu.Unlock()
 
 	wg.Wait()
 
 	if execRec.Code != http.StatusGone {
 		t.Fatalf("queued exec after close returned %d (%s), want 410", execRec.Code, execRec.Body.String())
 	}
-	sh.mu.Lock()
+	sh.procMu.Lock()
 	spawned := sh.cmd != nil
-	sh.mu.Unlock()
+	sh.procMu.Unlock()
 	if spawned {
 		t.Fatal("queued exec spawned a bash process after shell was closed")
 	}
@@ -229,6 +228,36 @@ func TestQueuedExecDoesNotSpawnShellAfterUnmount(t *testing.T) {
 	}
 	if _, err := sh2.Exec(context.Background(), "echo nope", "", nil, 5); !errors.Is(err, errShellClosed) {
 		t.Fatalf("exec after handleUnmount err = %v, want errShellClosed", err)
+	}
+}
+
+func TestPersistentShellCloseInterruptsInFlightExecImmediately(t *testing.T) {
+	dir := t.TempDir()
+	sh := newPersistentShell(dir, nil)
+
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := sh.Exec(context.Background(), "sleep 30", "", nil, 30)
+		execDone <- err
+	}()
+
+	// Wait briefly so sleep 30 is actively running inside Exec.
+	time.Sleep(150 * time.Millisecond)
+
+	start := time.Now()
+	sh.Close()
+	closeDur := time.Since(start)
+	if closeDur > 2*time.Second {
+		t.Fatalf("Close() blocked for %v while Exec was running, want immediate interrupt", closeDur)
+	}
+
+	select {
+	case err := <-execDone:
+		if !errors.Is(err, errShellClosed) {
+			t.Fatalf("in-flight Exec err = %v, want errShellClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Exec did not exit promptly after Close()")
 	}
 }
 

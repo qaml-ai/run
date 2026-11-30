@@ -60,7 +60,8 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 var errShellClosed = errors.New("shell closed")
 
 type persistentShell struct {
-	mu         sync.Mutex
+	execMu     sync.Mutex // serializes Exec() calls; Close() never acquires execMu
+	procMu     sync.Mutex // protects closed, cmd, and pipe handles
 	closed     bool
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
@@ -128,35 +129,61 @@ func (p *persistentShell) ensureStartedLocked() error {
 	return nil
 }
 
-func (p *persistentShell) killLocked() {
-	if p.stdin != nil {
-		_ = p.stdin.Close()
-		p.stdin = nil
+func (p *persistentShell) detachProcLocked(only *exec.Cmd) (cmd *exec.Cmd, stdin io.WriteCloser, stdoutPipe, stderrPipe *os.File) {
+	if only != nil && p.cmd != only {
+		return nil, nil, nil, nil
 	}
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-	}
-	if p.stdoutPipe != nil {
-		_ = p.stdoutPipe.Close()
-		p.stdoutPipe = nil
-	}
-	if p.stderrPipe != nil {
-		_ = p.stderrPipe.Close()
-		p.stderrPipe = nil
-	}
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Wait()
-	}
+	cmd = p.cmd
+	stdin = p.stdin
+	stdoutPipe = p.stdoutPipe
+	stderrPipe = p.stderrPipe
 	p.cmd = nil
+	p.stdin = nil
+	p.stdoutPipe = nil
+	p.stderrPipe = nil
 	p.stdout = nil
 	p.stderr = nil
+	return cmd, stdin, stdoutPipe, stderrPipe
+}
+
+func killDetachedProc(cmd *exec.Cmd, stdin io.WriteCloser, stdoutPipe, stderrPipe *os.File) {
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if stdoutPipe != nil {
+		_ = stdoutPipe.Close()
+	}
+	if stderrPipe != nil {
+		_ = stderrPipe.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Wait()
+	}
+}
+
+func (p *persistentShell) killProc(only *exec.Cmd) {
+	p.procMu.Lock()
+	cmd, stdin, stdoutPipe, stderrPipe := p.detachProcLocked(only)
+	p.procMu.Unlock()
+	killDetachedProc(cmd, stdin, stdoutPipe, stderrPipe)
+}
+
+func (p *persistentShell) isClosed() bool {
+	p.procMu.Lock()
+	closed := p.closed
+	p.procMu.Unlock()
+	return closed
 }
 
 func (p *persistentShell) Close() {
-	p.mu.Lock()
+	p.procMu.Lock()
 	p.closed = true
-	p.killLocked()
-	p.mu.Unlock()
+	cmd, stdin, stdoutPipe, stderrPipe := p.detachProcLocked(nil)
+	p.procMu.Unlock()
+	killDetachedProc(cmd, stdin, stdoutPipe, stderrPipe)
 }
 
 func randHex(n int) string {
@@ -180,11 +207,19 @@ type execResp struct {
 }
 
 func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEnv map[string]string, timeoutS int) (*execResp, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.execMu.Lock()
+	defer p.execMu.Unlock()
+
+	p.procMu.Lock()
 	if err := p.ensureStartedLocked(); err != nil {
+		p.procMu.Unlock()
 		return nil, err
 	}
+	// Capture local references under procMu so Close() can tear down the running process
+	// concurrently without blocking on execMu or nil-dereferencing reader handles.
+	cmd, stdin, stdout, stderr, baseDir := p.cmd, p.stdin, p.stdout, p.stderr, p.baseDir
+	p.procMu.Unlock()
+
 	if timeoutS <= 0 {
 		timeoutS = 60
 	}
@@ -193,9 +228,9 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	if cwd != "" {
 		targetDir := cwd
 		if cwd == "/workspace" {
-			targetDir = p.baseDir
+			targetDir = baseDir
 		} else if strings.HasPrefix(cwd, "/workspace/") {
-			targetDir = filepath.Join(p.baseDir, strings.TrimPrefix(cwd, "/workspace/"))
+			targetDir = filepath.Join(baseDir, strings.TrimPrefix(cwd, "/workspace/"))
 		}
 		fmt.Fprintf(&script, "cd %q\n", targetDir)
 	}
@@ -208,14 +243,14 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	}
 	fmt.Fprintf(&script, "__cf_rc=$?\nprintf '\\n%s:%%s:%%s\\n' \"$__cf_rc\" \"$PWD\"\nprintf '\\n%s\\n' >&2\n", sentinel, sentinel)
 
-	if _, err := io.WriteString(p.stdin, script.String()); err != nil {
-		p.killLocked()
+	if _, err := io.WriteString(stdin, script.String()); err != nil {
+		p.killProc(cmd)
+		if p.isClosed() {
+			return nil, errShellClosed
+		}
 		return nil, fmt.Errorf("write shell stdin: %w", err)
 	}
 
-	// Capture local reader references so killLocked() nil-ing p.stdout/p.stderr can never panic
-	// a reader goroutine or let a stale goroutine steal output from a future shell process.
-	stdout, stderr, baseDir := p.stdout, p.stderr, p.baseDir
 	outCh := make(chan streamReadResult, 1)
 	errCh := make(chan streamReadResult, 1)
 
@@ -233,7 +268,7 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 	var so, se streamReadResult
 	gotOut, gotErr := false, false
 	drainAfterKill := func() {
-		// Pipes are closed by killLocked(), so both reader goroutines exit promptly.
+		// Pipes are closed by killProc(), so both reader goroutines exit promptly.
 		// Drain them with a short safety bound to avoid goroutine leaks and preserve partial output.
 		drainTimer := time.NewTimer(time.Second)
 		defer drainTimer.Stop()
@@ -256,28 +291,34 @@ func (p *persistentShell) Exec(ctx context.Context, command, cwd string, extraEn
 		case se = <-errCh:
 			gotErr = true
 		case <-timer.C:
-			p.killLocked()
+			p.killProc(cmd)
 			drainAfterKill()
 			return &execResp{
 				ExitCode: 124, Stdout: so.text, Stderr: se.text, Cwd: "/workspace", TimedOut: true,
 				StdoutTruncated: so.truncated, StderrTruncated: se.truncated, StdoutBytes: so.bytes, StderrBytes: se.bytes,
 			}, nil
 		case <-ctx.Done():
-			p.killLocked()
+			p.killProc(cmd)
 			drainAfterKill()
 			return nil, ctx.Err()
 		}
 	}
 	if so.err != nil {
-		p.killLocked()
+		p.killProc(cmd)
+		if p.isClosed() {
+			return nil, errShellClosed
+		}
 		return nil, so.err
 	}
 	if se.err != nil {
-		p.killLocked()
+		p.killProc(cmd)
+		if p.isClosed() {
+			return nil, errShellClosed
+		}
 	}
 
 	reportedCwd := "/workspace"
-	if rel, err := filepath.Rel(p.baseDir, so.cwd); err == nil && !strings.HasPrefix(rel, "..") {
+	if rel, err := filepath.Rel(baseDir, so.cwd); err == nil && !strings.HasPrefix(rel, "..") {
 		if rel == "." || rel == "" {
 			reportedCwd = "/workspace"
 		} else {

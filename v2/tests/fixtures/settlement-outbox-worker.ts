@@ -153,6 +153,79 @@ export class AgentDO extends RuntimeAgentDO {
     this.ctx.storage.sql.exec("UPDATE settlements SET next_attempt_at = 0 WHERE ref_id = ?1", refId);
     await (this as unknown as { runPeriodicTasks(): Promise<void> }).runPeriodicTasks();
   }
+
+  /**
+   * Race an in-flight triggerDream() that enqueues a billable settlement against destroyAgent(),
+   * while verifying concurrent auxiliary calls (triggerDream, compactHistory) are rejected with 409.
+   */
+  async destroyDuringInFlightDream(refId: string, tenantId: string, costUsd: number): Promise<{
+    deleted: boolean;
+    deletedEarly: boolean;
+    dreamRejectedStatus: number | null;
+    dreamRejectedCode: string | null;
+    compactRejectedStatus: number | null;
+    compactRejectedCode: string | null;
+  }> {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((r) => { resolveStarted = r; });
+    let resolveProceed!: () => void;
+    const proceed = new Promise<void>((r) => { resolveProceed = r; });
+
+    const engine = (this as unknown as {
+      ensurePiEngine(): { consolidateDream: () => Promise<{ ok: boolean; path: string; commit: string; summary: string }> };
+    }).ensurePiEngine();
+    engine.consolidateDream = async () => {
+      resolveStarted();
+      await proceed;
+      enqueueSettlement(this.ctx.storage.sql, {
+        refId,
+        tenantId,
+        kind: "dream",
+        input: { model: "azure/gpt-6.2-sol", inputTokens: 500, outputTokens: 50, vmMs: 0, costUsd },
+      }, Date.now());
+      return { ok: true, path: "MEMORY.md", commit: "c_dream", summary: "ok" };
+    };
+
+    const inFlightDream = this.triggerDream();
+    await started;
+
+    const deletion = this.destroyAgent();
+    const deletedEarly = await Promise.race([
+      deletion.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 50)),
+    ]);
+
+    let dreamRejectedStatus: number | null = null;
+    let dreamRejectedCode: string | null = null;
+    try {
+      await this.triggerDream();
+    } catch (err) {
+      const e = err as { status?: number; code?: string };
+      dreamRejectedStatus = e.status ?? null;
+      dreamRejectedCode = e.code ?? null;
+    }
+
+    let compactRejectedStatus: number | null = null;
+    let compactRejectedCode: string | null = null;
+    try {
+      await this.compactHistory();
+    } catch (err) {
+      const e = err as { status?: number; code?: string };
+      compactRejectedStatus = e.status ?? null;
+      compactRejectedCode = e.code ?? null;
+    }
+
+    resolveProceed();
+    const [, deletionRes] = await Promise.all([inFlightDream, deletion]);
+    return {
+      deleted: deletionRes.deleted,
+      deletedEarly,
+      dreamRejectedStatus,
+      dreamRejectedCode,
+      compactRejectedStatus,
+      compactRejectedCode,
+    };
+  }
 }
 
 export default {
@@ -206,6 +279,10 @@ export default {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number; nextAttemptAt?: number }>();
             await stub.seedOutboxRow(body.refId, body.tenantId, body.costUsd, body.nextAttemptAt);
             return new Response(null, { status: 204 });
+          }
+          case "destroy-during-dream": {
+            const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();
+            return Response.json(await stub.destroyDuringInFlightDream(body.refId, body.tenantId, body.costUsd));
           }
         }
       }

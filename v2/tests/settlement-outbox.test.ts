@@ -318,4 +318,33 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     assert.equal(rows.filter((r) => r.refId === "run:destroy_backed_off").length, 1);
     assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.017);
   });
+
+  await t.test("destroyAgent waits for in-flight triggerDream, rejects concurrent auxiliary work with 409, and flushes the dream charge before deleteAll", async () => {
+    const dreamAgent = await camel.agents.upsert("destroy-dream-agent", { model: "azure/gpt-6.2-sol", builtins: [] });
+    const before = (await camel.billing.get()).balanceUsd;
+    const refId = `dream:${dreamAgent.id}:c_dream`;
+
+    const result = await fixture<{
+      deleted: boolean;
+      deletedEarly: boolean;
+      dreamRejectedStatus: number | null;
+      dreamRejectedCode: string | null;
+      compactRejectedStatus: number | null;
+      compactRejectedCode: string | null;
+    }>(`agent/${dreamAgent.id}/destroy-during-dream`, {
+      method: "POST",
+      body: JSON.stringify({ refId, tenantId: tenant, costUsd: 0.011 }),
+    });
+
+    assert.equal(result.deleted, true);
+    assert.equal(result.deletedEarly, false, "destroyAgent must wait for in-flight triggerDream before flushing/deleting");
+    assert.equal(result.dreamRejectedStatus, 409);
+    assert.equal(result.dreamRejectedCode, "agent_deleting");
+    assert.equal(result.compactRejectedStatus, 409);
+    assert.equal(result.compactRejectedCode, "agent_deleting");
+
+    const rows = await ledger();
+    assert.equal(rows.filter((r) => r.refId === refId).length, 1, "dream settlement enqueued during destroy must be delivered to TenantDO");
+    assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.011);
+  });
 });

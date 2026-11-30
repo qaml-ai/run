@@ -60,6 +60,7 @@ function parseCronField(
   }
   const parseMax = options?.mapSevenToZero ? 7 : max;
   const values = new Set<number>();
+  let isWildcard = false;
 
   for (const rawPart of field.split(",")) {
     if (!rawPart) {
@@ -82,6 +83,7 @@ function parseCronField(
     let start: number;
     let end: number;
     if (rangePart === "*") {
+      isWildcard = true;
       start = min;
       end = max;
     } else if (rangePart.includes("-")) {
@@ -117,7 +119,7 @@ function parseCronField(
   return {
     values,
     sorted,
-    isWildcard: field === "*",
+    isWildcard,
   };
 }
 
@@ -168,14 +170,13 @@ export function validateCronExpression(cronExpr: unknown): string {
 }
 
 function matchesDay(cron: ParsedCron, day: number, weekday: number): boolean {
-  const domRestricted = !cron.doms.isWildcard;
-  const dowRestricted = !cron.dows.isWildcard;
-  if (domRestricted && dowRestricted) {
-    return cron.doms.values.has(day) || cron.dows.values.has(weekday);
+  // Standard Vixie/cronie DOM_STAR / DOW_STAR semantics:
+  // when either DOM or DOW contains a wildcard (`*` or `*/n`), BOTH fields must match (AND);
+  // when BOTH DOM and DOW are non-wildcard restricted fields, EITHER matches (OR).
+  if (cron.doms.isWildcard || cron.dows.isWildcard) {
+    return cron.doms.values.has(day) && cron.dows.values.has(weekday);
   }
-  if (domRestricted) return cron.doms.values.has(day);
-  if (dowRestricted) return cron.dows.values.has(weekday);
-  return true;
+  return cron.doms.values.has(day) || cron.dows.values.has(weekday);
 }
 
 function matchesCron(

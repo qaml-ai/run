@@ -24,11 +24,11 @@ import (
 )
 
 const (
-	// MaxCowFuseFileSize caps regular file sizes created via truncate/write in cowfuse mode,
-	// preventing sparse file bombs (e.g. `truncate -s 50G`) from causing later OOMs.
-	MaxCowFuseFileSize uint64 = 256 * 1024 * 1024
 	// MaxDeltaFileBytes caps individual file reads during CollectDeltaChunk in both cowfuse and overlay modes.
 	MaxDeltaFileBytes int64 = safepath.DefaultMaxFileBytes
+	// MaxCowFuseFileSize caps regular file sizes created via truncate/write in cowfuse mode,
+	// matching MaxDeltaFileBytes so cowfuse writes never create files larger than checkpointing can collect.
+	MaxCowFuseFileSize uint64 = uint64(MaxDeltaFileBytes)
 )
 
 // Linux POSIX S_IFMT constants.
@@ -818,6 +818,10 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 			data, err = readFileBounded(n.upperPath, MaxDeltaFileBytes)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if errors.Is(err, safepath.ErrFileTooLarge) {
+					log.Printf("cowfuse collect: skipping oversized file %s (> %d bytes)", p, MaxDeltaFileBytes)
 					continue
 				}
 				return nil, fmt.Errorf("read dirty upper file %s: %w", p, err)

@@ -150,7 +150,7 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 		t.Fatalf("GetDirXattr on symlink err = %v, want ELOOP or ENOTDIR", err)
 	}
 
-	// Exercise user.overlay.opaque when the filesystem supports user xattrs.
+	// Exercise user.overlay.opaque and user.overlay.redirect when the filesystem supports user xattrs.
 	subPath := filepath.Join(workspace, "sub")
 	if err := unix.Setxattr(subPath, "user.overlay.opaque", []byte("y"), 0); err == nil {
 		if !root.IsOpaqueDir("sub") {
@@ -158,6 +158,15 @@ func TestReadlinkAndDirXattrRefuseSymlinkAncestors(t *testing.T) {
 		}
 		if root.IsOpaqueDir("escape") {
 			t.Fatal("IsOpaqueDir(escape) must be false for symlink")
+		}
+	}
+	if err := unix.Setxattr(subPath, "user.overlay.redirect", []byte("/old/sub"), 0); err == nil {
+		redir, ok := root.OverlayRedirect("sub")
+		if !ok || redir != "/old/sub" {
+			t.Fatalf("OverlayRedirect(sub) = (%q, %v), want (%q, true)", redir, ok, "/old/sub")
+		}
+		if _, ok := root.OverlayRedirect("escape"); ok {
+			t.Fatal("OverlayRedirect(escape) must be false for symlink")
 		}
 	}
 }

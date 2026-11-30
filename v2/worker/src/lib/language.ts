@@ -32,13 +32,28 @@ export function languageInput(value: unknown): string | null {
   } catch {
     throw refuse();
   }
-  if (!tag || !english.of(new Intl.Locale(tag).language)) throw refuse();
+  if (!tag) throw refuse();
+  try {
+    // Intl.DisplayNames({ type: "language" }).of(tag) rejects extension/private-use tags
+    // (such as "en-x-foo" or "en-u-nu-thai") with RangeError and returns undefined for unknown languages.
+    if (!english.of(new Intl.Locale(tag).language) || !english.of(tag)) {
+      throw refuse();
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw refuse();
+  }
   return tag;
 }
 
 /** A language's name in English and in itself: "Spanish (español)", or once where they are the same ("English"). */
 export function languageName(tag: string): string {
-  const inEnglish = new Intl.DisplayNames(["en"], { type: "language" }).of(tag) ?? tag;
+  let inEnglish: string;
+  try {
+    inEnglish = new Intl.DisplayNames(["en"], { type: "language" }).of(tag) ?? tag;
+  } catch {
+    inEnglish = tag;
+  }
   let own: string | undefined;
   try {
     own = new Intl.DisplayNames([tag], { type: "language" }).of(tag);

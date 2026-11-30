@@ -50,6 +50,9 @@ describe("languageInput, languageName, and languageInstructions", () => {
       "en_US",
       "en--US",
       "x-private",
+      "en-x-foo",
+      "en-u-nu-thai",
+      "en-t-fr",
       "i-klingon",
       "es-ES-",
       " en",
@@ -85,6 +88,9 @@ describe("languageInput, languageName, and languageInstructions", () => {
     assert.equal(languageName("pt-BR"), "Brazilian Portuguese (português (Brasil))");
     assert.equal(languageInstructions("es"), SPANISH);
     assert.equal(languageInstructions("es"), languageInstructions("es"));
+    // Even if an extension/private-use tag reaches languageName (e.g. legacy stored value), it never throws.
+    assert.equal(languageName("en-x-foo"), "en-x-foo");
+    assert.equal(languageName("en-u-nu-thai"), "en-u-nu-thai");
   });
 
   it("preserves existing voice language helpers", () => {
