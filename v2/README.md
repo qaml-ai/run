@@ -4,9 +4,9 @@ A clean-sheet rewrite of camelRun built on **100% Cloudflare Workers + SQLite Du
 
 ## Architecture
 
-- **`worker/`** — Cloudflare Worker (`Hono` v2 API, R2 media bucket, Cloudflare Queue webhooks/channels) with **only 2 Durable Object classes** communicating via **native Workers DO RPC**:
+- **`worker/`** — Cloudflare Worker (`Hono` v2 API, R2 media bucket, Cloudflare Queue webhooks/channels) with **6 SQLite Durable Object classes** (`TenantDO`, `AgentDO`, `VoiceCallDO`, `CamelfsLineageDO`, `CamelfsContainerDO`, `SignupGuardDO`) plus the cross-script `CodemodeSandbox` DO in `codemode-sandbox/`, communicating via **native Workers DO RPC**. The two at the core:
   - `TenantDO` — horizontally sharded per-tenant SQLite database + coordinator (`tenant_profile`, `api_keys`, `provider_keys`, `credit_ledger`, `usage_daily`, `definitions`, `agents_index`, `repos`, `webhooks`, `channels`, `active_leases`, `rate_buckets`). Tenant-routed bearer tokens (`cr_live_<tenantId>.<secret>` and `agt_tok_<tenantId>.<agentId>.<secret>`) hit `TenantDO` directly with zero single-region D1 bottleneck.
-  - `AgentDO` — per-agent SQLite state (`config`, `messages`, `compactions`, `runs`, `steers`, `events`, `inputs`, `schedules`, `children`, `step_cache`, `vm_session`, `voice_sessions`), streaming turn loop (defaulting to `openrouter/meta/muse-ember`), batch & steer queues, compaction, instant fork, human inputs/approvals, hibernatable WebSockets, QuickJS `codemode`, sub-agent delegation, replay-based workflows, realtime voice broker, and dreaming.
+  - `AgentDO` — per-agent SQLite state (`config`, `messages`, `compactions`, `runs`, `steers`, `events`, `inputs`, `schedules`, `children`, `step_cache`, `vm_session`, `voice_sessions`), streaming turn loop (the default model is the Worker's `DEFAULT_MODEL`: `azure/gpt-6.1-terra` in `worker/wrangler.production.jsonc`), batch & steer queues, compaction, instant fork, human inputs/approvals, hibernatable WebSockets, QuickJS `codemode`, sub-agent delegation, replay-based workflows, realtime voice broker, and dreaming.
 - **`camelfsd/`** — Standalone Go service for content-addressed Git-like repos (`lineages`, `refs`, `leases`, `write`, `read`, `ls`, `grep`, `history`, `diff`, `restore`, `merge`, `fork`) and session VMs (`1 VM per (lineage, ref)` with persistent bash shells, atomic post-command commits, `billableMs` metering, and outbound compute host multiplexing). Supports SQLite+FS (`--backend=local`); the `--backend=aws` store and the Firecracker VM driver remain in the tree but nothing deployed uses them (`CAMELFS_BACKEND=cloudflare` everywhere).
 - **`sdk/`** — Zero-dependency TypeScript v2 client (`CamelRun`) with SSE streaming and bidirectional WebSocket local-tool serving (`defineTool`).
 - **`tests/`** — End-to-end integration tests running real `workerd` (Miniflare) against a live compiled `camelfsd` server.
@@ -20,9 +20,11 @@ npm run test:ts
 ```
 
 See [docs/API_V2.md](docs/API_V2.md) and [docs/CAMELFS_CONTRACT.md](docs/CAMELFS_CONTRACT.md) for wire protocols.
-See [Moving Camel Bots to v2](docs/V1_MIGRATION.md) for the volume importer and cutover sequence.
+See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for known gaps. The v1 cutover is done (the v1 bridge and importer were deleted in 9ba3cf398).
 
-## Persistent Firecracker workspaces (Lazy FUSE + OverlayFS)
+## Legacy: persistent Firecracker workspaces (Lazy FUSE + OverlayFS)
+
+> **Legacy, not deployed.** Production and the pilot run workspaces in Cloudflare Containers (`CAMELFS_BACKEND=cloudflare`, see below). The Firecracker driver remains in the tree but nothing deployed uses it.
 
 The Worker uses the existing camelFS API (`KindTree` + `KindBlob` in local or S3 storage). For `--vm-driver=firecracker`, there is no host ext4 image, no `libext2fs` editor, and no host NBD block device:
 
