@@ -896,7 +896,8 @@ export function createCamelRunHumanExtension(
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<AskHumanCheckpoint>> {
       if (!api.wake) {
         const inputId = await api.memo("ask_human.inputId", `inp_${randomId("h", 8)}`, context);
-        const expiresAt = api.now() + timeoutMs;
+        // Memoized: a rerun of this fresh-call branch (crash before the park committed) keeps the first deadline.
+        const expiresAt = await api.memo("ask_human.until", api.now() + timeoutMs, context);
         await options?.onInputRequired?.({
           inputId,
           taskId: api.taskId,
@@ -986,7 +987,9 @@ export function createCamelRunHumanExtension(
         return { block: `Tool '${call.name}' was denied by human` };
       }
 
-      const expiresAt = api.now() + timeoutMs;
+      // pi re-runs every gate on each wake, registry change and open: memoize the deadline so it is fixed at the
+      // first gate and matches the `inputs` row (INSERT OR IGNORE keeps the first expires_at).
+      const expiresAt = await api.memo(`approval.until:${call.id}`, api.now() + timeoutMs, context);
       await options.onInputRequired?.({
         inputId,
         taskId: api.taskId,
@@ -1764,8 +1767,11 @@ function buildSignedRuntimeMcpTool(
       } catch (error) {
         if (!(error instanceof McpInputRequired)) throw error;
 
-        const inputId = `inp_${randomId("mcp", 8)}`;
-        const expiresAt = api.now() + timeoutMs;
+        // Memoized per park round (keyed by the checkpoint we woke from) so a replayed execute() keeps the same
+        // inputId and deadline instead of minting a second input row.
+        const round = api.checkpoint?.inputId ?? "first";
+        const inputId = await api.memo(`mcp.inputId:${round}`, `inp_${randomId("mcp", 8)}`, context);
+        const expiresAt = await api.memo(`mcp.until:${round}`, api.now() + timeoutMs, context);
 
         if (error.input.method === "agent-runtime/approval") {
           if (approval) {
