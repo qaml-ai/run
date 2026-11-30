@@ -4,7 +4,7 @@ import { redactDetail } from "./lib/voice-socket.ts";
 import { NO_USAGE, REALTIME_VOICE_FOR, realtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { logSettlementFailure } from "./settlement.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import { enqueueWebhookEvent } from "./webhooks.ts";
 import {
@@ -173,10 +173,13 @@ export class VoiceCallDO extends DurableObject<Env> {
     this.ctx.waitUntil(this.serial(fn).catch(() => console.error("voice_call_operation_failed")));
   }
 
-  private async readRow(tenant?: string): Promise<Row> {
+  private async readRow(tenant?: string, agentId?: string): Promise<Row> {
     const row = await this.ctx.storage.get<Row>("call");
     if (!row || (tenant !== undefined && row.tenant !== tenant)) {
       throw new ApiError(404, "voice_call_not_found", "Voice call not found");
+    }
+    if (agentId !== undefined && row.v2AgentId !== agentId) {
+      throw new ApiError(403, "forbidden", "Agent token is scoped to a different agent");
     }
     return row;
   }
@@ -358,6 +361,17 @@ export class VoiceCallDO extends DurableObject<Env> {
         );
       }
 
+      if (key.platform && !platformCreditReserve(this.env, tenant)) {
+        const profile = await getTenantStub(this.env, tenant).getProfile();
+        if ((profile?.balanceUsd ?? 0) <= 0) {
+          throw new ApiError(
+            402,
+            "insufficient_credits",
+            "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
+          );
+        }
+      }
+
       const maxMinutes = eleven
         ? Math.min(options.maxMinutes ?? 30, 30)
         : options.maxMinutes ?? VOICE_LIMITS.maxMinutes.default;
@@ -499,13 +513,13 @@ export class VoiceCallDO extends DurableObject<Env> {
     });
   }
 
-  async getCall(tenant: string): Promise<Call> {
-    return this.serial(async () => (await this.readRow(tenant)).call);
+  async getCall(tenant: string, agentId?: string): Promise<Call> {
+    return this.serial(async () => (await this.readRow(tenant, agentId)).call);
   }
 
-  async updateCall(tenant: string, patch: VoiceCallUpdate): Promise<Call> {
+  async updateCall(tenant: string, patch: VoiceCallUpdate, agentId?: string): Promise<Call> {
     return this.serial(async () => {
-      const row = await this.readRow(tenant);
+      const row = await this.readRow(tenant, agentId);
       if (patch.speakers !== undefined) row.call.speakers = patch.speakers;
       if (patch.metadata !== undefined) row.call.metadata = patch.metadata;
       await this.save(row);
@@ -513,16 +527,16 @@ export class VoiceCallDO extends DurableObject<Env> {
     });
   }
 
-  async endCall(tenant: string, reason = "requested"): Promise<Call> {
+  async endCall(tenant: string, reason = "requested", agentId?: string): Promise<Call> {
     return this.serial(async () => {
-      const row = await this.readRow(tenant);
+      const row = await this.readRow(tenant, agentId);
       return this.end(row, { reason });
     });
   }
 
-  async recordTranscript(tenant: string, input: VoiceTranscriptInput): Promise<{ seq: number }> {
+  async recordTranscript(tenant: string, input: VoiceTranscriptInput, agentId?: string): Promise<{ seq: number }> {
     return this.serial(async () => {
-      const row = await this.readRow(tenant);
+      const row = await this.readRow(tenant, agentId);
       if (row.call.provider === "openai") {
         throw new ApiError(409, "voice_transcript_sideband", "This call's transcripts come from the provider");
       }

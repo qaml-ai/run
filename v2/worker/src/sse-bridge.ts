@@ -92,11 +92,23 @@ export async function bridgeEvents(stub: RpcStub<AgentDO>, { after, runId, follo
     const { nextAfter: head } = await stub.getEvents({ after: "latest", runId });
     while (!ended && cursor < head) {
       const { events } = await stub.getEvents({ after: cursor, runId });
+      if (events.length === 0 || events[0]!.seq > head) {
+        cursor = Math.max(cursor, head);
+        break;
+      }
       const previous = cursor;
+      let passedHead = false;
       for (const event of events) {
-        if (event.seq > head) break;
+        if (event.seq > head) {
+          passedHead = true;
+          break;
+        }
         await writer.write(encode(event));
         cursor = event.seq;
+      }
+      if (passedHead) {
+        cursor = Math.max(cursor, head);
+        break;
       }
       if (cursor === previous) throw new Error("Agent event replay did not advance");
     }

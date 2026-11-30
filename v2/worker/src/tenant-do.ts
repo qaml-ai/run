@@ -1499,6 +1499,9 @@ export class TenantDO extends DurableObject<Env> {
         .exec<{ id: string }>(`SELECT id FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, input.refId)
         .toArray();
       if (existing.length === 0) {
+        const currentProfile = this.readProfileOrNull();
+        if (!currentProfile) return;
+        const currentBalance = currentProfile.balanceUsd;
         // MONEY: Record the infra-credit draw, the usage charge, and any internal reserve grant atomically.
         // A BYOK settlement's costUsd is infra (VM) cost: infra credit covers it first, then the remainder is
         // clamped to the balance so BYOK never drives platform balanceUsd negative.
@@ -1526,9 +1529,9 @@ export class TenantDO extends DurableObject<Env> {
           platformDue = roundUsd(Math.max(0, rawCharge - infraCoveredUsd));
         }
         const charge = isByok
-          ? Number(Math.min(Math.max(0, profile.balanceUsd), platformDue).toFixed(8))
+          ? Math.min(Math.max(0, currentBalance), roundUsd(platformDue))
           : rawCharge;
-        const remaining = profile.balanceUsd - charge;
+        const remaining = currentBalance - charge;
         this.ctx.storage.sql.exec(
           `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
            VALUES (?1, ?2, ?3, 'usage', ?4, ?5)`,
@@ -1574,7 +1577,7 @@ export class TenantDO extends DurableObject<Env> {
             input.agentId,
           );
         }
-        const reserve = platformCreditReserve(this.env, profile.id);
+        const reserve = platformCreditReserve(this.env, currentProfile.id);
         if (reserve && remaining < 15) {
           this.ctx.storage.sql.exec(
             `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)

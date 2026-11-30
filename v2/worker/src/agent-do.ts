@@ -9,6 +9,7 @@ import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
   ensureRunSettlementColumn,
+  flushAllSettlements,
   hasDueSettlement,
   hasUnreconciledRuns,
   reconcileUnsettledRuns,
@@ -1768,130 +1769,137 @@ export class AgentDO extends DurableObject<Env> {
     const stopping = () => this.destroying || this.storageGeneration !== generation;
     const now = Date.now();
 
-    // 1. Expire stale pending human inputs
-    const expiredInputs = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        run_id: string;
-        tool_call_id: string;
-        prompt_json: string | null;
-      }>(
-        `SELECT id, run_id, tool_call_id, prompt_json FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
-        now,
-      )
-      .toArray();
-    for (const inp of expiredInputs) {
-      await this.expirePendingInputRow(inp, now);
-      if (stopping()) return;
-    }
-
-    this.reportStalledRuns(now);
-    this.ctx.waitUntil(this.drainRunQueue());
-
-    // 2. Clean up expired VM session leases
-    const expiredVms = this.ctx.storage.sql
-      .exec<{ branch: string; vm_id: string }>(
-        `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
-        now,
-      )
-      .toArray();
-    for (const vm of expiredVms) {
-      this.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
-      if (cfg.lineage) {
-        const cfs = new CamelFsClient(this.env, cfg.tenantId);
-        await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
-        if (stopping()) return;
-      }
-    }
-
-    // 3. Fire due schedules
-    const dueSchedules = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        interval_seconds: number | null;
-        cron_expr: string | null;
-        time_zone: string | null;
-        prompt: string;
-      }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
-      .toArray();
-
-    for (const sch of dueSchedules) {
-      if (!sch.interval_seconds && !sch.cron_expr) {
-        this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
-      } else {
-        let nextDue: number;
-        try {
-          nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
-        } catch (error) {
-          this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
-          console.warn(
-            JSON.stringify({
-              event: "schedule_disabled_invalid",
-              scheduleId: sch.id,
-              cronExpr: sch.cron_expr,
-              error: error instanceof Error ? error.message : String(error),
-            }),
-          );
-          continue;
-        }
-        this.ctx.storage.sql.exec(
-          `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
-          nextDue,
-          sch.id,
-        );
-      }
-      try {
-        await this.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
-      } catch (error) {
-        if (!stopping()) throw error;
-      }
-      if (stopping()) return;
-    }
-
-    // 4. Idle dreaming consolidation
-    if (cfg.dreaming?.enabled && !this.activeRunId) {
-      const latestMsg = await this.ensurePiEngine().getLatestMessageMeta();
-      if (
-        latestMsg &&
-        latestMsg.seq > this.lastDreamedSeq &&
-        now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000
-      ) {
-        // The marker advances inside the job, only on success.
-        await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
-        if (stopping()) return;
-      }
-    }
-
-    // 5. Warm-cache idle compaction (threshold-gated)
-    if (
-      cfg.compactOnIdle?.enabled &&
-      cfg.compactOnIdle.idleSeconds > 0 &&
-      !this.activeRunId &&
-      this.ctx.storage.sql
-        .exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`)
-        .toArray().length === 0
-    ) {
-      const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
-      if (
-        state &&
-        state.latestSeq > this.lastIdleCompactedSeq &&
-        now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
-      ) {
-        const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-        if (state.activeTokens >= minTokens) {
-          await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
-            latestAt: state.latestAt,
-            latestSeq: state.latestSeq,
-          });
-          if (stopping()) return;
-        } else {
-          // Below the threshold there is nothing to run; remember we looked at this seq.
-          this.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
-        }
-      }
-    }
-
     try {
+      // 1. Expire stale pending human inputs
+      const expiredInputs = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          run_id: string;
+          tool_call_id: string;
+          prompt_json: string | null;
+        }>(
+          `SELECT id, run_id, tool_call_id, prompt_json FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
+          now,
+        )
+        .toArray();
+      for (const inp of expiredInputs) {
+        await this.expirePendingInputRow(inp, now);
+        if (stopping()) return;
+      }
+
+      this.reportStalledRuns(now);
+      this.ctx.waitUntil(this.drainRunQueue());
+
+      // 2. Clean up expired VM session leases
+      const expiredVms = this.ctx.storage.sql
+        .exec<{ branch: string; vm_id: string }>(
+          `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
+          now,
+        )
+        .toArray();
+      for (const vm of expiredVms) {
+        this.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
+        if (cfg.lineage) {
+          const cfs = new CamelFsClient(this.env, cfg.tenantId);
+          await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
+          if (stopping()) return;
+        }
+      }
+
+      // 3. Fire due schedules
+      const dueSchedules = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          interval_seconds: number | null;
+          cron_expr: string | null;
+          time_zone: string | null;
+          prompt: string;
+        }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
+        .toArray();
+
+      for (const sch of dueSchedules) {
+        if (!sch.interval_seconds && !sch.cron_expr) {
+          this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
+        } else {
+          let nextDue: number;
+          try {
+            nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
+          } catch (error) {
+            this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
+            console.warn(
+              JSON.stringify({
+                event: "schedule_disabled_invalid",
+                scheduleId: sch.id,
+                cronExpr: sch.cron_expr,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+            continue;
+          }
+          this.ctx.storage.sql.exec(
+            `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
+            nextDue,
+            sch.id,
+          );
+        }
+        try {
+          await this.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
+        } catch (error) {
+          if (stopping()) return;
+          console.error({
+            message: "Scheduled run failed to start",
+            agentId: cfg.id,
+            scheduleId: sch.id,
+            code: extractApiError(error)?.code,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (stopping()) return;
+      }
+
+      // 4. Idle dreaming consolidation
+      if (cfg.dreaming?.enabled && !this.activeRunId) {
+        const latestMsg = await this.ensurePiEngine().getLatestMessageMeta();
+        if (
+          latestMsg &&
+          latestMsg.seq > this.lastDreamedSeq &&
+          now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000
+        ) {
+          // The marker advances inside the job, only on success.
+          await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
+          if (stopping()) return;
+        }
+      }
+
+      // 5. Warm-cache idle compaction (threshold-gated)
+      if (
+        cfg.compactOnIdle?.enabled &&
+        cfg.compactOnIdle.idleSeconds > 0 &&
+        !this.activeRunId &&
+        this.ctx.storage.sql
+          .exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`)
+          .toArray().length === 0
+      ) {
+        const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
+        if (
+          state &&
+          state.latestSeq > this.lastIdleCompactedSeq &&
+          now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
+        ) {
+          const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
+          if (state.activeTokens >= minTokens) {
+            await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
+              latestAt: state.latestAt,
+              latestSeq: state.latestSeq,
+            });
+            if (stopping()) return;
+          } else {
+            // Below the threshold there is nothing to run; remember we looked at this seq.
+            this.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
+          }
+        }
+      }
+
       // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
       // retry charge-owed rows whose delivery to TenantDO failed.
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
@@ -2972,14 +2980,39 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
     this.destroying = true;
+    let keepAlarmForSettlements = false;
     try {
       await this.abortRuns();
-      await Promise.all([this.queueDrain, this.inputResumeWork]);
+      await Promise.all([
+        this.queueDrain,
+        this.inputResumeWork,
+        this.piEngine?.waitForActiveSettlement(),
+      ]);
       const cfg = this.readConfigOrNull();
       if (cfg) {
         for (const hint of this.preRunHints.values()) {
           this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
         }
+        // MONEY: reconcile all terminal runs and flush every owed settlement to TenantDO before
+        // deleteAll() wipes SQLite. If any owed charge cannot be delivered, refuse deletion (503).
+        const billing = {
+          tenantId: cfg.tenantId,
+          agentId: cfg.id,
+          agentKey: cfg.key,
+          model: cfg.model,
+        };
+        while (hasUnreconciledRuns(this.ctx.storage.sql)) {
+          reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
+        }
+      }
+      const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
+      if (remaining > 0) {
+        keepAlarmForSettlements = true;
+        throw new ApiError(
+          503,
+          "settlement_pending",
+          "Agent has unsettled usage charges that could not be delivered; retry deletion shortly",
+        );
       }
       const vms = this.ctx.storage.sql
         .exec<{ vm_id: string }>(`SELECT vm_id FROM vm_session`)
@@ -3011,6 +3044,9 @@ export class AgentDO extends DurableObject<Env> {
       return { deleted: true };
     } finally {
       this.destroying = false;
+      if (keepAlarmForSettlements) {
+        await this.scheduleNextAlarm().catch(() => {});
+      }
     }
   }
 

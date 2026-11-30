@@ -33,6 +33,31 @@ export class TenantDO extends RuntimeTenantDO {
 }
 
 export class AgentDO extends RuntimeAgentDO {
+  private failNextStartRuns = 0;
+
+  failStartRuns(count: number): void {
+    this.failNextStartRuns = count;
+  }
+
+  override async startRun(...args: Parameters<RuntimeAgentDO["startRun"]>) {
+    if (this.failNextStartRuns > 0) {
+      this.failNextStartRuns--;
+      throw new Error("Synthetic scheduled startRun failure");
+    }
+    return super.startRun(...args);
+  }
+
+  /** Insert a due schedule directly so runPeriodicTasks fires it immediately. */
+  seedDueSchedule(id: string, prompt: string, intervalSeconds = 60): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled)
+       VALUES (?1, ?2, NULL, NULL, ?3, 0, 1)`,
+      id,
+      intervalSeconds,
+      prompt,
+    );
+  }
+
   outbox(): Array<{ refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }> {
     return this.ctx.storage.sql
       .exec<{ ref_id: string; kind: string; attempts: number; next_attempt_at: number; input_json: string }>(
@@ -107,6 +132,16 @@ export class AgentDO extends RuntimeAgentDO {
     await (this as unknown as { runPeriodicTasks(): Promise<void> }).runPeriodicTasks();
   }
 
+  /** Seed a settlement outbox row with an explicit next_attempt_at (e.g., backed off in the future). */
+  seedOutboxRow(refId: string, tenantId: string, costUsd: number, nextAttemptAt = Date.now()): void {
+    enqueueSettlement(this.ctx.storage.sql, {
+      refId,
+      tenantId,
+      kind: "run",
+      input: { model: "azure/gpt-6.2-sol", inputTokens: 1, outputTokens: 1, vmMs: 0, costUsd },
+    }, nextAttemptAt);
+  }
+
   /** Re-deliver a charge now: re-insert its row if it was settled, make it due, drain through the periodic job. */
   async redeliver(refId: string, tenantId: string, costUsd: number): Promise<void> {
     enqueueSettlement(this.ctx.storage.sql, {
@@ -156,6 +191,20 @@ export default {
           case "redeliver": {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();
             await stub.redeliver(body.refId, body.tenantId, body.costUsd);
+            return new Response(null, { status: 204 });
+          }
+          case "fail-start-runs": {
+            await stub.failStartRuns(Number(url.searchParams.get("count") ?? "1"));
+            return new Response(null, { status: 204 });
+          }
+          case "seed-due-schedule": {
+            const body = await request.json<{ id: string; prompt: string; intervalSeconds?: number }>();
+            await stub.seedDueSchedule(body.id, body.prompt, body.intervalSeconds);
+            return new Response(null, { status: 204 });
+          }
+          case "seed-outbox": {
+            const body = await request.json<{ refId: string; tenantId: string; costUsd: number; nextAttemptAt?: number }>();
+            await stub.seedOutboxRow(body.refId, body.tenantId, body.costUsd, body.nextAttemptAt);
             return new Response(null, { status: 204 });
           }
         }

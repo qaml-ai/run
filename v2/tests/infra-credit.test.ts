@@ -192,4 +192,26 @@ test("infra credit lives in TenantDO SQLite: atomic with the ledger, idempotent 
     t.after(() => camel.close());
     assert.equal((await camel.billing.get()).balanceUsd, 0, "the $1 balance paid the uncovered remainder of that re-settlement, clamped at zero");
   });
+
+  await t.test("concurrent BYOK settlements across R2 infra-credit import re-read fresh balance and never go negative", async () => {
+    const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey: ADMIN_KEY, name: "infra-race", initialCreditsUsd: 1 });
+    const tenant = owner.tenantId;
+    // Clear the import marker so both concurrent BYOK settlements await ensureInfraCreditImported() (R2 get).
+    await fixture(`tenant/${tenant}/forget-infra`, { method: "POST" });
+
+    const [r1, r2] = await Promise.all([
+      settle(tenant, byok("run:race_1", 0.8)),
+      settle(tenant, byok("run:race_2", 0.8)),
+    ]);
+    assert.equal(r1.status, 200, await r1.clone().text());
+    assert.equal(r2.status, 200, await r2.clone().text());
+
+    const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });
+    t.after(() => camel.close());
+    assert.equal((await camel.billing.get()).balanceUsd, 0, "concurrent BYOK settlements must clamp to $0 and never drive balance negative");
+    const rows = (await ledger(tenant)).filter((r) => r.refId.startsWith("run:race_"));
+    assert.equal(rows.length, 2);
+    const totalDebited = usd(rows.reduce((sum, r) => sum - r.amountUsd, 0));
+    assert.equal(totalDebited, 1, "total debited across both racing BYOK settlements must not exceed the $1 balance");
+  });
 });

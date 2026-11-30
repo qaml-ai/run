@@ -425,9 +425,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!owns()) {
       // Existing lineages predate blob_index. Backfill their current refs and live VM snapshots,
       // never a tree or hash supplied by the caller. Historical trees are indexed when read/mounted.
-      const trees = this.sql.exec(`SELECT tree_hash AS hash FROM refs UNION
-        SELECT json_extract(json_body, '$.tree') AS hash FROM meta_objects
-        WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')`)
+      const trees = this.sql.exec(`SELECT hash FROM (
+          SELECT tree_hash AS hash FROM refs
+          UNION
+          SELECT json_extract(json_body, '$.tree') AS hash FROM meta_objects
+          WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')
+        )
+        WHERE hash IS NOT NULL AND hash != '' AND hash NOT IN (SELECT hash FROM indexed_blob_trees)`)
         .toArray() as unknown as Array<{ hash: string }>;
       for (const tree of trees) if (tree.hash) await this.getTreeFast(tree.hash);
       if (!owns()) return false;

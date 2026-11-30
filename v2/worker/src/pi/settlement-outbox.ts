@@ -224,34 +224,13 @@ function parseRow(row: SettlementRow): OwedSettlement {
   };
 }
 
-/**
- * Drain due rows (or one specific `refId`). Each row is claimed first (its `next_attempt_at` moves out by
- * `SETTLEMENT_CLAIM_MS`), delivered, then deleted on success or rescheduled with exponential backoff on failure.
- * `stopping()` guards every write after an await against a destroyed or reset object.
- */
-export async function deliverDueSettlements(
+async function deliverSettlementRows(
   env: Env,
   sql: SqlStorage,
+  rows: SettlementRow[],
   now: number,
   stopping: () => boolean,
-  options: { refId?: string; limit?: number } = {},
 ): Promise<void> {
-  const limit = options.limit ?? 10;
-  const rows = options.refId
-    ? sql
-        .exec<SettlementRow>(
-          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE ref_id = ?1 AND next_attempt_at <= ?2",
-          options.refId,
-          now,
-        )
-        .toArray()
-    : sql
-        .exec<SettlementRow>(
-          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT ?2",
-          now,
-          limit,
-        )
-        .toArray();
   if (rows.length === 0) return;
   for (const row of rows) {
     sql.exec(
@@ -285,4 +264,58 @@ export async function deliverDueSettlements(
       }
     }),
   );
+}
+
+/**
+ * Drain due rows (or one specific `refId`). Each row is claimed first (its `next_attempt_at` moves out by
+ * `SETTLEMENT_CLAIM_MS`), delivered, then deleted on success or rescheduled with exponential backoff on failure.
+ * `stopping()` guards every write after an await against a destroyed or reset object.
+ */
+export async function deliverDueSettlements(
+  env: Env,
+  sql: SqlStorage,
+  now: number,
+  stopping: () => boolean,
+  options: { refId?: string; limit?: number } = {},
+): Promise<void> {
+  const limit = options.limit ?? 10;
+  const rows = options.refId
+    ? sql
+        .exec<SettlementRow>(
+          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE ref_id = ?1 AND next_attempt_at <= ?2",
+          options.refId,
+          now,
+        )
+        .toArray()
+    : sql
+        .exec<SettlementRow>(
+          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT ?2",
+          now,
+          limit,
+        )
+        .toArray();
+  await deliverSettlementRows(env, sql, rows, now, stopping);
+}
+
+/**
+ * Attempt to deliver every row currently in the settlement outbox, ignoring `next_attempt_at` backoff/claim times.
+ * Intended for teardown (`destroyAgent`) before `deleteAll()`: each row is tried once in bounded batches, deleted
+ * on success, or rescheduled with backoff on failure. Returns how many rows still remain undelivered.
+ */
+export async function flushAllSettlements(
+  env: Env,
+  sql: SqlStorage,
+  now = Date.now(),
+  batchSize = 10,
+): Promise<{ remaining: number }> {
+  const rows = sql
+    .exec<SettlementRow>(
+      "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements ORDER BY created_at",
+    )
+    .toArray();
+  for (let i = 0; i < rows.length; i += batchSize) {
+    await deliverSettlementRows(env, sql, rows.slice(i, i + batchSize), now, () => false);
+  }
+  const remaining = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM settlements").one().n;
+  return { remaining };
 }

@@ -249,4 +249,73 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     await eventually(outbox, (rows) => !rows.some((r) => r.refId === refId), "third attempt delivered", 20_000);
     assert.equal((await ledger()).filter((r) => r.refId === refId).length, 1);
   });
+
+  await t.test("runPeriodicTasks isolates schedule startRun failures so due settlements still deliver and the alarm stays armed", async () => {
+    const isoAgent = await camel.agents.upsert("periodic-iso-agent", { model: "azure/gpt-6.2-sol", builtins: [] });
+    const before = (await camel.billing.get()).balanceUsd;
+    const refId = "run:periodic_after_sched_fail";
+    await fixture(`agent/${isoAgent.id}/seed-outbox`, {
+      method: "POST",
+      body: JSON.stringify({ refId, tenantId: tenant, costUsd: 0.006, nextAttemptAt: 0 }),
+    });
+    await fixture(`agent/${isoAgent.id}/seed-due-schedule`, {
+      method: "POST",
+      body: JSON.stringify({ id: "sch_boom", prompt: "explode", intervalSeconds: 300 }),
+    });
+    await fixture(`agent/${isoAgent.id}/fail-start-runs?count=1`, { method: "POST" });
+
+    // Must not throw even though the scheduled startRun threw; settlement must land and periodic job stays armed.
+    await fixture(`agent/${isoAgent.id}/periodic`, { method: "POST" });
+    assert.equal((await fixture<OutboxRow[]>(`agent/${isoAgent.id}/outbox`)).length, 0, "due settlement was delivered despite schedule error");
+    const rows = await ledger();
+    assert.equal(rows.filter((r) => r.refId === refId).length, 1);
+    assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.006);
+    const nextJob = await fixture<number | null>(`agent/${isoAgent.id}/periodic-job`);
+    assert.ok(nextJob !== null && nextJob > Date.now(), "scheduleNextAlarm still armed the next periodic job");
+  });
+
+  await t.test("destroyAgent reconciles unsettled runs and flushes backed-off settlements, refusing 503 if TenantDO fails", async () => {
+    const delAgent = await camel.agents.upsert("destroy-settle-agent", { model: "azure/gpt-6.2-sol", builtins: [] });
+    const before = (await camel.billing.get()).balanceUsd;
+    // Seed a paused run with billable usage (aborted during destroy) AND a future backed-off outbox row.
+    await fixture(`agent/${delAgent.id}/seed-run`, {
+      method: "POST",
+      body: JSON.stringify({ id: "run_destroy_paused", status: "input_required", costUsd: 0.008, endedAt: null }),
+    });
+    await fixture(`agent/${delAgent.id}/seed-outbox`, {
+      method: "POST",
+      body: JSON.stringify({
+        refId: "run:destroy_backed_off",
+        tenantId: tenant,
+        costUsd: 0.009,
+        nextAttemptAt: Date.now() + 3_600_000,
+      }),
+    });
+
+    // While TenantDO fails settlement, DELETE must refuse with 503 instead of wiping unpaid charges.
+    await fixture(`tenant/${tenant}/fail?count=2`, { method: "POST" });
+    const denied = await worker.fetch(`${origin}/v2/agents/${delAgent.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${owner.apiKey}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(denied.status, 503, await denied.clone().text());
+    assert.equal(((await denied.json()) as { error: { code: string } }).error.code, "settlement_pending");
+    const remainingOutbox = await fixture<OutboxRow[]>(`agent/${delAgent.id}/outbox`);
+    assert.equal(remainingOutbox.length, 2, "unpaid settlements survived the refused deletion");
+    const armed = await fixture<number | null>(`agent/${delAgent.id}/periodic-job`);
+    assert.ok(armed !== null, "periodic alarm was re-armed after refused deletion");
+
+    // Once TenantDO recovers, retrying DELETE flushes BOTH settlements (even backed-off ones) and deletes cleanly.
+    const deleted = await worker.fetch(`${origin}/v2/agents/${delAgent.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${owner.apiKey}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(deleted.status, 200, await deleted.clone().text());
+    const rows = await ledger();
+    assert.equal(rows.filter((r) => r.refId === "run:run_destroy_paused").length, 1);
+    assert.equal(rows.filter((r) => r.refId === "run:destroy_backed_off").length, 1);
+    assert.equal(Number((before - (await camel.billing.get()).balanceUsd).toFixed(8)), 0.017);
+  });
 });

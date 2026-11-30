@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import type { Context } from "hono";
 import { assertAgentAccess, assertTenantScope, authenticateRequest, verifyAdminHeader } from "./auth.ts";
 import { getTenantStub } from "./tenant-do.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, type AuthContext, type Env } from "./types.ts";
 import { equalVoiceSecret, getVoiceCallStub } from "./voice-call-do.ts";
 import {
   elevenlabsCalls,
@@ -92,11 +92,15 @@ export async function handleListVoiceCalls(c: Context<{ Bindings: Env }>): Promi
   return c.json({ calls, next: null }, 200, NO_STORE);
 }
 
+function scopedAgentId(auth: AuthContext): string | undefined {
+  return auth.kind === "agent" ? (auth.agentId ?? "") : undefined;
+}
+
 export async function handleGetVoiceCall(c: Context<{ Bindings: Env }>): Promise<Response> {
   const auth = await authenticateRequest(c.env, c.req.raw);
   const id = c.req.param("id") ?? "";
   if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
-  const call = await getVoiceCallStub(c.env, id).getCall(auth.tenantId);
+  const call = await getVoiceCallStub(c.env, id).getCall(auth.tenantId, scopedAgentId(auth));
   return c.json(call, 200, NO_STORE);
 }
 
@@ -105,7 +109,7 @@ export async function handleUpdateVoiceCall(c: Context<{ Bindings: Env }>): Prom
   const id = c.req.param("id") ?? "";
   if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
   const patch = parseSchema(VoiceCallUpdate, await readJsonBody(c.req.raw));
-  const call = await getVoiceCallStub(c.env, id).updateCall(auth.tenantId, patch);
+  const call = await getVoiceCallStub(c.env, id).updateCall(auth.tenantId, patch, scopedAgentId(auth));
   return c.json(call, 200, NO_STORE);
 }
 
@@ -114,7 +118,7 @@ export async function handleEndVoiceCall(c: Context<{ Bindings: Env }>, withBody
   const id = c.req.param("id") ?? "";
   if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
   const input = withBody ? parseSchema(VoiceCallEndInput, await readJsonBody(c.req.raw)) : {};
-  const call = await getVoiceCallStub(c.env, id).endCall(auth.tenantId, input.reason ?? "requested");
+  const call = await getVoiceCallStub(c.env, id).endCall(auth.tenantId, input.reason ?? "requested", scopedAgentId(auth));
   return c.json(call, 200, NO_STORE);
 }
 
@@ -123,7 +127,7 @@ export async function handleVoiceCallTranscript(c: Context<{ Bindings: Env }>): 
   const id = c.req.param("id") ?? "";
   if (!id.startsWith("vc_")) throw new ApiError(404, "voice_call_not_found", "Voice call not found");
   const input = parseSchema(VoiceTranscriptInput, await readJsonBody(c.req.raw, 64 * 1024, false));
-  const out = await getVoiceCallStub(c.env, id).recordTranscript(auth.tenantId, input);
+  const out = await getVoiceCallStub(c.env, id).recordTranscript(auth.tenantId, input, scopedAgentId(auth));
   return c.json(out, 202, NO_STORE);
 }
 

@@ -644,6 +644,10 @@ export class PiAgentEngine {
     };
   }
 
+  async waitForActiveSettlement(): Promise<void> {
+    await this.activeTracker?.watchPromise?.catch(() => {});
+  }
+
   async dispose(): Promise<void> {
     if (this.activeTracker?.watchHandle) {
       await this.activeTracker.watchHandle.stop().catch(() => {});

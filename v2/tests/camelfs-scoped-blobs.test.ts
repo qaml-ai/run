@@ -92,7 +92,13 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
   ]) assert.equal((await get("alice", aliceHash, options)).status, 404);
   await call("alice", "flush");
   await call("alice", "forget");
+  await call("alice", "tree-loads");
   assert.equal((await get("alice", aliceHash)).status, 200, "legacy lineage backfills from its own refs");
+  assert.equal(await call("alice", "tree-loads"), 1, "first lookup backfills the unindexed ref tree once");
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await get("alice", `${i}`.repeat(64))).status, 404);
+  }
+  assert.equal(await call("alice", "tree-loads"), 0, "repeated 404 probes must skip already-indexed trees");
   for (const durability of ["serial_r2", "parallel_r2", "sqlite_async_r2"]) {
     await call("alice", "write", { puts: [{ path: "private.txt", content: durability }], durability });
     await call("alice", "flush");

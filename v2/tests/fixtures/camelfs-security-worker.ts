@@ -18,8 +18,26 @@ export class CamelfsContainerDO extends RuntimeContainerDO {
 
 /** Local-only fixture for upgrading a lineage whose blob index did not exist. */
 export class CamelfsLineageDO extends RuntimeLineageDO {
+  private treeLoadCount = 0;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const self = this as unknown as { getTreeFast(hash: string): Promise<unknown> };
+    const orig = self.getTreeFast.bind(this);
+    self.getTreeFast = async (hash: string) => {
+      this.treeLoadCount++;
+      return orig(hash);
+    };
+  }
+
   async forgetBlobIndex(): Promise<void> {
     this.ctx.storage.sql.exec(`DELETE FROM blob_index; DELETE FROM indexed_blob_trees`);
+  }
+
+  async takeTreeLoadCount(): Promise<number> {
+    const n = this.treeLoadCount;
+    this.treeLoadCount = 0;
+    return n;
   }
 }
 
@@ -39,6 +57,7 @@ export default {
       case "write": result = await stub.write(body); break;
       case "boot": result = await stub.bootOrReuseVm({ lineage: match[1]!, holder: "fixture" }); break;
       case "forget": result = await stub.forgetBlobIndex(); break;
+      case "tree-loads": result = await stub.takeTreeLoadCount(); break;
       case "flush": result = await stub.outboxStatus({ flush: true }); break;
       case "prune": result = await stub.runStorageMaintenance({ force: true }); break;
       case "delete": result = await stub.deleteLineage(); break;
