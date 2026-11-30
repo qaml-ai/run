@@ -1114,7 +1114,7 @@ type CompactionHookRuntime = HookApi & {
   ) => Promise<void>;
 };
 
-function buildBillingUsageEvent(
+export function buildBillingUsageEvent(
   message: AssistantMessage,
   api: Pick<HookApi, "conversationId" | "taskId">,
   kind: "response" | "compaction",
@@ -1128,17 +1128,19 @@ function buildBillingUsageEvent(
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const reportedCost = message.usage?.cost?.total ?? 0;
   const qualifiedModel = `${message.provider}/${message.model}`;
-  const costUsd =
-    lookupCatalogModel(qualifiedModel) || reportedCost <= 0
-      ? calculatePiCostUsd(
-          qualifiedModel,
-          inputTokens,
-          outputTokens,
-          0,
-          cacheReadTokens,
-          cacheWriteTokens,
-        )
-      : reportedCost;
+  // Uncatalogued OpenRouter models: OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is
+  // authoritative; otherwise tokens x the fetched price table (calculatePiCostUsd). Other uncatalogued providers keep
+  // using the pi-ai computed total as before.
+  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
+  const calculated = () =>
+    calculatePiCostUsd(qualifiedModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
+  const costUsd = lookupCatalogModel(qualifiedModel)
+    ? calculated()
+    : providerBilled
+      ? reportedCost
+      : message.provider === "openrouter" || reportedCost <= 0
+        ? calculated()
+        : reportedCost;
 
   return {
     conversationId: api.conversationId,

@@ -64,6 +64,7 @@ import {
   type RpcStub,
   type RunUsage,
 } from "../types.ts";
+import { ensureOpenRouterPrices, getDynamicOpenRouterPrice, type DynamicOpenRouterPrice } from "./openrouter-prices.ts";
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
 import { readStoredPiImage } from "./image-storage.ts";
@@ -88,6 +89,15 @@ function lookupPiAiModel(resolved: string): Model<Api> | undefined {
     default:
       return undefined;
   }
+}
+
+/**
+ * Fetched OpenRouter price for an `openrouter/<id>` model that is NOT in pi-ai or the static catalog (static always
+ * wins). Needs `ensureOpenRouterPrices()` to have run in this isolate; `resolveTenantByokProvider` does that.
+ */
+function lookupDynamicOpenRouter(resolved: string): DynamicOpenRouterPrice | undefined {
+  if (!resolved.startsWith("openrouter/") || lookupCatalogModel(resolved)) return undefined;
+  return getDynamicOpenRouterPrice(resolved.slice("openrouter/".length));
 }
 
 export function isReasoningModel(rawModel: string): boolean {
@@ -146,12 +156,15 @@ export function calculatePiCostUsd(
     }
     return cost;
   };
+  const dynamicEntry = catalogEntry ? undefined : lookupDynamicOpenRouter(resolved);
   const pricing =
     resolved === "azure/gpt-6.2-sol" && inputTokens > 272_000
       ? { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }
       : catalogEntry
         ? pickTier(catalogEntry.cost)
-        : { input: 0.5, output: 2.0 };
+        : dynamicEntry
+          ? pickTier(dynamicEntry)
+          : { input: 0.5, output: 2.0 };
   const cacheReadRate = pricing.cacheRead ?? pricing.input * 0.1;
   const cacheWriteRate = pricing.cacheWrite ?? pricing.input;
   const tokenCost =
@@ -171,7 +184,7 @@ export function calculatePiCostUsd(
 export function hasKnownModelPrice(rawModel: string): boolean {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   if (resolved === "mock" || resolved.startsWith("mock/")) return true;
-  return Boolean(lookupPiAiModel(resolved) ?? lookupCatalogModel(resolved));
+  return Boolean(lookupPiAiModel(resolved) ?? lookupCatalogModel(resolved) ?? lookupDynamicOpenRouter(resolved));
 }
 
 /**
@@ -217,6 +230,8 @@ export function getModelContextWindow(rawModel: string): number {
   if (piModel && piModel.contextWindow > 0) return piModel.contextWindow;
   const catalogEntry = lookupCatalogModel(resolved);
   if (catalogEntry) return catalogEntry.contextWindow;
+  const dynamicEntry = lookupDynamicOpenRouter(resolved);
+  if (dynamicEntry) return dynamicEntry.contextWindow;
   const m = resolved.toLowerCase();
   if (m === "azure/gpt-6.2-sol") return 1_050_000;
   if (
@@ -312,7 +327,32 @@ export function hasByokCredentials(
   return Boolean(creds && (creds.apiKey || hasCustomAuthHeaders(creds.headers)));
 }
 
+/**
+ * Resolves BYOK and, for platform-billed `openrouter/<id>` models outside the static catalog, warms the OpenRouter
+ * price table so the sync price helpers (`hasKnownModelPrice`, `calculatePiCostUsd`, `getModelContextWindow`) work.
+ */
 export async function resolveTenantByokProvider(
+  env: Env,
+  tenantId: string,
+  rawModel: string,
+  prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null },
+  keyScope?: string | null,
+): Promise<{
+  isByok: boolean;
+  prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+}> {
+  const resolved = await resolveTenantByokProviderInner(env, tenantId, rawModel, prefetchedProvider, keyScope);
+  if (!resolved.isByok) await warmOpenRouterPrice(rawModel);
+  return resolved;
+}
+
+/** Warm the OpenRouter price table when `rawModel` is an uncatalogued `openrouter/<id>`. Never throws. */
+export async function warmOpenRouterPrice(rawModel: string): Promise<void> {
+  const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
+  if (resolved.startsWith("openrouter/") && !lookupCatalogModel(resolved)) await ensureOpenRouterPrices();
+}
+
+async function resolveTenantByokProviderInner(
   env: Env,
   tenantId: string,
   rawModel: string,
@@ -547,6 +587,27 @@ function buildFallbackModel(
   baseUrl: string,
 ): Model<Api> {
   const cat = lookupCatalogModel(`${provider}/${modelId}`) ?? lookupCatalogModel(modelId);
+  const dyn = cat || provider !== "openrouter" ? undefined : getDynamicOpenRouterPrice(modelId);
+  if (dyn) {
+    return {
+      id: modelId,
+      name: modelId,
+      api,
+      provider,
+      baseUrl,
+      reasoning: dyn.reasoning,
+      input: dyn.inputModalities,
+      cost: {
+        input: dyn.input,
+        output: dyn.output,
+        cacheRead: dyn.cacheRead,
+        cacheWrite: dyn.cacheWrite,
+        ...(dyn.tiers ? { tiers: dyn.tiers } : {}),
+      },
+      contextWindow: dyn.contextWindow,
+      maxTokens: Math.min(dyn.maxTokens, dyn.contextWindow),
+    };
+  }
   const inputModalities: ("text" | "image")[] = cat?.input
     ? cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image")
     : ["text", "image"];
@@ -1856,6 +1917,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   // 6. OpenRouter (uses lean V2_MODEL_CATALOG + dynamic requested model ID, avoiding 301 KiB openrouter.json bloat)
   {
     const initialByok = await eagerSecret("openrouter");
+    if (requestedRef?.provider === "openrouter") await warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`);
     const defaultBaseUrl = (initialByok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
     const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-completions";
     const list: Model<Api>[] = V2_MODEL_CATALOG.filter((m) => m.provider === "openrouter").map(

@@ -1,0 +1,183 @@
+/**
+ * OpenRouter price table for `openrouter/<id>` models that are not in the static catalog.
+ *
+ * Source: GET https://openrouter.ai/api/v1/models (public; https://openrouter.ai/docs/api-reference/list-available-models).
+ * `pricing.*` are USD per token; we store USD per 1M tokens like the static catalog.
+ *
+ * Cache layers: an in-isolate memo, then the colo's Workers Cache API (survives isolate restarts, 7 day max-age).
+ * The table is refreshed at most every 6h; if a refresh fails the stale table is served (and retried after 5 min).
+ * With nothing cached and the fetch failing, the lookup is empty and platform-billed admission fails closed.
+ *
+ * Billing precedence for these models: OpenRouter's own reported `usage.cost` (pi-ai sets `cost.totalFromProvider`)
+ * when present, else tokens x this table. See `buildBillingUsageEvent` in extensions.ts.
+ */
+
+export interface DynamicOpenRouterPrice {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  tiers?: Array<{ inputTokensAbove: number; input: number; output: number; cacheRead: number; cacheWrite: number }>;
+  contextWindow: number;
+  maxTokens: number;
+  reasoning: boolean;
+  inputModalities: Array<"text" | "image">;
+}
+
+const MODELS_URL = "https://openrouter.ai/api/v1/models";
+const CACHE_KEY = "https://camelrun-cache.internal/openrouter-models-v1";
+const REFRESH_MS = 6 * 60 * 60 * 1000;
+const RETRY_AFTER_FAILURE_MS = 5 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 8000;
+const CACHE_MAX_AGE_S = 7 * 24 * 60 * 60;
+
+interface Snapshot {
+  fetchedAt: number;
+  models: Record<string, DynamicOpenRouterPrice>;
+}
+
+let memo: Snapshot | null = null;
+let nextAttemptAt = 0;
+let inflight: Promise<void> | null = null;
+
+/** Test hook: forget every cached layer that lives in this isolate. */
+export function resetOpenRouterPriceCache(): void {
+  memo = null;
+  nextAttemptAt = 0;
+  inflight = null;
+}
+
+function perMillion(value: unknown): number | null {
+  const n = typeof value === "string" ? Number.parseFloat(value) : typeof value === "number" ? value : Number.NaN;
+  // Negative (-1 on router models such as openrouter/auto) and missing prices are unknown, never free.
+  return Number.isFinite(n) && n >= 0 ? Number((n * 1_000_000).toFixed(6)) : null;
+}
+
+/** Parse one /models row; null when the row has no trustworthy base price. */
+function parseRow(row: any): [string, DynamicOpenRouterPrice] | null {
+  if (!row || typeof row.id !== "string") return null;
+  const p = row.pricing ?? {};
+  const input = perMillion(p.prompt);
+  const output = perMillion(p.completion);
+  if (input === null || output === null) return null;
+  // A missing cache rate bills at the plain input rate: never cheaper than reality.
+  const cacheRead = perMillion(p.input_cache_read) ?? input;
+  const cacheWrite = perMillion(p.input_cache_write) ?? input;
+  const tiers = Array.isArray(p.overrides)
+    ? p.overrides.flatMap((o: any) =>
+        typeof o?.min_prompt_tokens === "number" && o.utc_start === undefined && o.utc_end === undefined && o.utc_days === undefined
+          ? [{
+              inputTokensAbove: o.min_prompt_tokens as number,
+              input: perMillion(o.prompt) ?? input,
+              output: perMillion(o.completion) ?? output,
+              cacheRead: perMillion(o.input_cache_read) ?? cacheRead,
+              cacheWrite: perMillion(o.input_cache_write) ?? cacheWrite,
+            }]
+          : [],
+      )
+    : [];
+  const ctx = Number(row.context_length ?? row.top_provider?.context_length);
+  const maxOut = Number(row.top_provider?.max_completion_tokens);
+  const modalities: unknown = row.architecture?.input_modalities;
+  const hasImage = Array.isArray(modalities) && modalities.includes("image");
+  const params: unknown = row.supported_parameters;
+  return [
+    row.id,
+    {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      ...(tiers.length > 0 ? { tiers } : {}),
+      contextWindow: Number.isFinite(ctx) && ctx > 0 ? ctx : 128_000,
+      maxTokens: Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 32_768,
+      reasoning: Array.isArray(params) && params.includes("reasoning"),
+      inputModalities: hasImage ? ["text", "image"] : ["text"],
+    },
+  ];
+}
+
+function parseTable(json: any): Record<string, DynamicOpenRouterPrice> {
+  const out: Record<string, DynamicOpenRouterPrice> = {};
+  for (const row of Array.isArray(json?.data) ? json.data : []) {
+    const parsed = parseRow(row);
+    if (parsed) out[parsed[0]] = parsed[1];
+  }
+  return out;
+}
+
+function workersCache(): Cache | null {
+  const c = (globalThis as { caches?: { default?: Cache } }).caches;
+  return c?.default ?? null;
+}
+
+async function readEdgeCache(): Promise<Snapshot | null> {
+  try {
+    const res = await workersCache()?.match(CACHE_KEY);
+    if (!res) return null;
+    const snap = (await res.json()) as Snapshot;
+    return snap && typeof snap.fetchedAt === "number" && snap.models ? snap : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeEdgeCache(snap: Snapshot): Promise<void> {
+  try {
+    await workersCache()?.put(
+      CACHE_KEY,
+      new Response(JSON.stringify(snap), {
+        headers: { "content-type": "application/json", "cache-control": `max-age=${CACHE_MAX_AGE_S}` },
+      }),
+    );
+  } catch {
+    // Cache API is best-effort.
+  }
+}
+
+async function refresh(): Promise<void> {
+  if (!memo) {
+    const edge = await readEdgeCache();
+    if (edge) memo = edge;
+  }
+  if (memo && Date.now() - memo.fetchedAt < REFRESH_MS) return;
+  if (Date.now() < nextAttemptAt) return;
+  try {
+    const res = await fetch(MODELS_URL, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`openrouter models ${res.status}`);
+    const models = parseTable(await res.json());
+    if (Object.keys(models).length === 0) throw new Error("openrouter models: empty table");
+    memo = { fetchedAt: Date.now(), models };
+    nextAttemptAt = 0;
+    await writeEdgeCache(memo);
+  } catch (err) {
+    nextAttemptAt = Date.now() + RETRY_AFTER_FAILURE_MS;
+    console.warn("openrouter price refresh failed; serving stale table if any", err instanceof Error ? err.message : err);
+  }
+}
+
+/**
+ * Warm the price table (a no-op when fresh). Never throws: failures leave the previous table in place, and with no
+ * table `getDynamicOpenRouterPrice` returns undefined so admission fails closed.
+ */
+export async function ensureOpenRouterPrices(): Promise<void> {
+  if (memo && Date.now() - memo.fetchedAt < REFRESH_MS) return;
+  inflight ??= refresh().finally(() => {
+    inflight = null;
+  });
+  await inflight;
+}
+
+/** Sync lookup against the warmed table; `openRouterModelId` is the id after `openrouter/` (e.g. `acme/foo-1`). */
+export function getDynamicOpenRouterPrice(openRouterModelId: string): DynamicOpenRouterPrice | undefined {
+  return memo?.models[openRouterModelId];
+}
+
+/** Test hook: seed the table directly. */
+export function seedOpenRouterPrices(models: Record<string, DynamicOpenRouterPrice>, fetchedAt = Date.now()): void {
+  memo = { fetchedAt, models };
+}
+
