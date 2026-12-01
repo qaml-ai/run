@@ -124,7 +124,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     is blocked (the container's internet is off and an outbound gateway forwards allowed hosts). `web_fetch`
     fetches only `allowedHosts` (each redirect too) and `web_search` returns only results on them. A VM booted
     under another policy is replaced; delegated children inherit it. A camelfs backend without egress control
-    refuses to boot a limited VM (`501 network_policy_unsupported`). `null` clears it (unrestricted).
+    refuses to boot a limited VM (`501 network_policy_unsupported`). With the `browser` builtin it is refused
+    (`400`): a browser's pages load from any host, so its egress cannot be limited yet. `null` clears it
+    (unrestricted).
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with

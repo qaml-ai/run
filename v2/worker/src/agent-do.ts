@@ -2970,6 +2970,15 @@ export class AgentDO extends DurableObject<Env> {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
+    if (merged.network && merged.builtins.includes("browser") && (!merged.builtinTools || merged.builtinTools.some((t) => t.startsWith("browser")))) {
+      // A browser loads pages, scripts and subresources from any host and can be the account's own (cdp); checking
+      // the navigation URL would not keep it to the allowed hosts. Refused rather than enforced in part.
+      throw new ApiError(
+        400,
+        "invalid_request",
+        "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
+      );
+    }
     this.writeConfig(merged);
     if (!existing) {
       recordCamelRunAnalytics(this.env.ANALYTICS, {
