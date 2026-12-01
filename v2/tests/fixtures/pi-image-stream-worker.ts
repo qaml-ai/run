@@ -125,6 +125,7 @@ async function probeModels(request: Request, env: Env): Promise<ModelImageProbe>
     env: { ...env, MEDIA_BUCKET: disableBucket ? undefined : mediaBucket },
     tenantId,
     rawModel,
+    ...(adapter === "azure" ? { keyScope: "fixture-azure" } : {}),
     prefetchedCredentials: { [provider]: { provider, ...credentials } },
   });
   const model = registry.getModel(provider, modelId)!;

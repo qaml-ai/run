@@ -638,6 +638,14 @@ export class PiAgentEngine {
 
   private getOrRehydrateActiveTracker(): ActiveRunTracker | null {
     if (this.activeTracker && !this.activeTracker.settled) {
+      if (
+        this.activeTracker.recovered &&
+        !this.activeTracker.pausedForInput &&
+        !this.activeTracker.watchPromise &&
+        this.harness.isOpen()
+      ) {
+        this.trackSubmissionSettlement(this.activeTracker, this.host.hasEventSubscribers());
+      }
       return this.activeTracker;
     }
     if (!this.host.readConfigOrNull()) return null;
@@ -3542,7 +3550,12 @@ export class PiAgentEngine {
     key: string,
     value: T,
   ): Promise<import("@earendil-works/pi-durable").SignalResult> {
-    return this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
+    const result = await this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
+    // Opening the harness inside signal() may have rehydrated activeTracker before isOpen() became true.
+    if (this.harness.isOpen()) {
+      this.getOrRehydrateActiveTracker();
+    }
+    return result;
   }
 
   async supersedePendingInputRuns(actor?: string): Promise<string[]> {

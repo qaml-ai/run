@@ -1514,7 +1514,12 @@ export class AgentDO extends DurableObject<Env> {
 
     const engine = this.ensurePiEngine();
     const keyScope = (body.keyScope !== undefined ? body.keyScope : cfg.keyScope)?.trim() || null;
-    await engine.assertRunAdmission(cfg, keyScope, hints);
+    try {
+      await engine.assertRunAdmission(cfg, keyScope, hints);
+    } catch (error) {
+      this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+      throw error;
+    }
 
     // Mid-turn steer into an active running Pi turn
     if (

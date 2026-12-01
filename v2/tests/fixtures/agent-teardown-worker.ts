@@ -51,7 +51,7 @@ export class TeardownTestAgent extends AgentDO {
 
   async deleteWhileAdmissionIsPaused() {
     const tenant=this.env.TENANT_DO.getByName("tenant");
-    await tenant.initTenant({tenantId:"tenant",name:"Teardown fixture",keyId:"fixture",keyHash:"fixture",keyPrefix:"test"});
+    await tenant.initTenant({tenantId:"tenant",name:"Teardown fixture",keyId:"fixture",keyHash:"fixture",keyPrefix:"test",initialCreditsUsd:5});
     await tenant.configureAbuseIdentity({kind:"self_serve",email:"teardown@example.com",verified:true,provider:"github"});
     await this.initAgent({ id: "agent", tenantId: "tenant", key: "agent", model: "fixture/model" });
     const gate = this.pauseNextAlarmSchedule();
