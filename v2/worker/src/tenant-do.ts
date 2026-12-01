@@ -5010,6 +5010,126 @@ export class TenantDO extends DurableObject<Env> {
     );
     return this.requireProfile();
   }
+
+  // ---- OpenAI Agents API compatibility documents (`/openai/v1/*`, worker/src/compat/openai/) ----
+  //
+  // Facade objects (agents, sessions, environments, automations) of one tenant, in that tenant's own TenantDO, so one
+  // tenant can never name another's. MCP credentials (authorization and headers) are sealed by the facade with
+  // VAULT_SECRET (AES-GCM) before they are written; nothing else secret is stored. A document is at most 256 KiB and
+  // a kind holds at most 50,000 of them.
+
+  private openaiCompatReady = false;
+
+  private ensureOpenAICompatDocs(): void {
+    if (this.openaiCompatReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS openai_compat_docs (
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL,
+        parent TEXT,
+        doc_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (kind, id)
+      );
+      CREATE INDEX IF NOT EXISTS openai_compat_docs_by_created ON openai_compat_docs (kind, created_at, id);
+    `);
+    this.openaiCompatReady = true;
+  }
+
+  /** Writes a document. `ifAbsent` keeps an existing one and answers `written: false`. */
+  async openaiDocPut(
+    kind: string,
+    id: string,
+    doc: Record<string, unknown>,
+    opts?: { parent?: string | null; ifAbsent?: boolean; createdAt?: number },
+  ): Promise<{ written: boolean; createdAt: number }> {
+    this.requireProfile();
+    this.ensureOpenAICompatDocs();
+    const json = JSON.stringify(doc);
+    if (json.length > 256 * 1024) {
+      throw new ApiError(413, "compat_doc_too_large", "The object is larger than 256 KiB");
+    }
+    const sql = this.ctx.storage.sql;
+    const existing = sql
+      .exec<{ created_at: number }>(`SELECT created_at FROM openai_compat_docs WHERE kind = ?1 AND id = ?2`, kind, id)
+      .toArray()[0];
+    if (existing && opts?.ifAbsent) return { written: false, createdAt: existing.created_at };
+    if (!existing) {
+      const n = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM openai_compat_docs WHERE kind = ?1`, kind).one().n;
+      if (n >= 50_000) throw new ApiError(429, "compat_doc_limit", `This account has reached 50000 ${kind} objects`);
+    }
+    const now = Date.now();
+    const createdAt = existing?.created_at ?? opts?.createdAt ?? now;
+    sql.exec(
+      `INSERT INTO openai_compat_docs (kind, id, parent, doc_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(kind, id) DO UPDATE SET doc_json = excluded.doc_json, parent = excluded.parent, updated_at = excluded.updated_at`,
+      kind,
+      id,
+      opts?.parent ?? null,
+      json,
+      createdAt,
+      now,
+    );
+    return { written: true, createdAt };
+  }
+
+  async openaiDocGet(kind: string, id: string): Promise<Record<string, unknown> | null> {
+    if (!this.readProfileOrNull()) return null;
+    this.ensureOpenAICompatDocs();
+    const row = this.ctx.storage.sql
+      .exec<{ doc_json: string }>(`SELECT doc_json FROM openai_compat_docs WHERE kind = ?1 AND id = ?2`, kind, id)
+      .toArray()[0];
+    return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+  }
+
+  /** One page in creation order. `after` is the id of the last object of the previous page (OpenAI cursor pages). */
+  async openaiDocList(
+    kind: string,
+    opts?: { parent?: string | null; after?: string | null; limit?: number; order?: "asc" | "desc" },
+  ): Promise<{ docs: Array<Record<string, unknown>>; hasMore: boolean }> {
+    if (!this.readProfileOrNull()) return { docs: [], hasMore: false };
+    this.ensureOpenAICompatDocs();
+    const sql = this.ctx.storage.sql;
+    const limit = Math.min(Math.max(Math.floor(opts?.limit ?? 20), 1), 100);
+    const desc = opts?.order !== "asc";
+    let cursor: { created_at: number; id: string } | undefined;
+    if (opts?.after) {
+      cursor = sql
+        .exec<{ created_at: number; id: string }>(
+          `SELECT created_at, id FROM openai_compat_docs WHERE kind = ?1 AND id = ?2`,
+          kind,
+          opts.after,
+        )
+        .toArray()[0];
+      if (!cursor) return { docs: [], hasMore: false };
+    }
+    const cmp = desc ? "<" : ">";
+    const dir = desc ? "DESC" : "ASC";
+    const rows = sql
+      .exec<{ doc_json: string }>(
+        `SELECT doc_json FROM openai_compat_docs
+         WHERE kind = ?1 AND (?2 IS NULL OR parent = ?2) AND (?3 = 0 OR (created_at, id) ${cmp} (?4, ?5))
+         ORDER BY created_at ${dir}, id ${dir} LIMIT ?6`,
+        kind,
+        opts?.parent ?? null,
+        cursor ? 1 : 0,
+        cursor?.created_at ?? 0,
+        cursor?.id ?? "",
+        limit + 1,
+      )
+      .toArray();
+    return {
+      docs: rows.slice(0, limit).map((r) => JSON.parse(r.doc_json) as Record<string, unknown>),
+      hasMore: rows.length > limit,
+    };
+  }
+
+  async openaiDocDelete(kind: string, id: string): Promise<boolean> {
+    if (!this.readProfileOrNull()) return false;
+    this.ensureOpenAICompatDocs();
+    return this.ctx.storage.sql.exec(`DELETE FROM openai_compat_docs WHERE kind = ?1 AND id = ?2`, kind, id).rowsWritten > 0;
+  }
 }
 
 function parsePaginationCursor(cursor?: string): number {

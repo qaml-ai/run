@@ -74,6 +74,7 @@ import {
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { executeAsyncWebhookTool, executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import { executeClientTool } from "./client-tool-park.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
@@ -1025,6 +1026,10 @@ export class PiAgentEngine {
         }),
       clear: (taskId, answered) => host.clearParked?.(taskId, answered),
     };
+    // Bound here: inside a tool's `execute` method, `this` is the tool, not the engine.
+    const cancelClientInput = (inputId: string) => this.handleInputCancelled(inputId);
+    const clientInputRequired = (ev: HumanInputRequiredEvent) => this.handleInputRequired(ev);
+    const clientInputExpired = (inputId: string) => this.handleInputExpired(inputId);
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
       tools.push(
@@ -1088,6 +1093,17 @@ export class PiAgentEngine {
                 dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
                 format: formatCustomToolOutput,
               });
+            } else if (spec.client) {
+              return executeClientTool({
+                name: spec.name,
+                args: (args ?? {}) as Record<string, unknown>,
+                api,
+                context,
+                newInputId: () => `inp_${randomId("c", 8)}`,
+                onInputRequired: clientInputRequired,
+                onInputExpired: clientInputExpired,
+                format: formatCustomToolOutput,
+              });
             } else {
               throw new Error(
                 `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
@@ -1095,6 +1111,11 @@ export class PiAgentEngine {
             }
 
             return formatCustomToolOutput(result);
+          },
+          async cancel(_args, api) {
+            // A client-executed call parked on its input: the input goes with it.
+            const inputId = (api.checkpoint as { inputId?: unknown } | undefined)?.inputId;
+            if (typeof inputId === "string" && inputId) cancelClientInput(inputId);
           },
         }) as unknown as ToolRegistration,
       );

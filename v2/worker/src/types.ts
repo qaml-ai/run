@@ -156,6 +156,12 @@ export interface CustomToolSpec {
   async?: boolean;
   /** How long the call waits for the callback, in milliseconds (default one hour, from 1 second to 24 hours). */
   callbackTimeoutMs?: number;
+  /**
+   * The caller runs the tool. With no `url` and no connected WebSocket client that registered it, the call parks on a
+   * pending `question` input whose prompt is `{ clientTool: true, tool, args }`; the answer becomes the tool result
+   * (`POST /v2/agents/:idOrKey/inputs/:inputId`; an answer `{ is_error: true, error }` fails the call).
+   */
+  client?: boolean;
 }
 
 export interface McpServerSpec {
