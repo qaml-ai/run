@@ -26,6 +26,8 @@ export interface Env {
   SIGNIN_WINDOW_SECONDS?: string;
   DISPOSABLE_EMAIL_BLOCK_ENABLED?: string;
   DISPOSABLE_DOMAINS_EXTRA?: string;
+  /** `claim` turns on v1 account claims at console sign-in (worker/src/v1-migration.ts); anything else leaves them off. */
+  V1_MIGRATION?: string;
   NEW_TENANT_QUOTAS_ENABLED?: string;
   NEW_TENANT_DAYS?: string;
   NEW_TENANT_VM_MINUTES_PER_DAY?: string;
@@ -358,6 +360,11 @@ export interface AgentUpsertInput {
   outputSchemaRetries?: number | null;
   maxSteps?: number;
   supersedeInputs?: boolean;
+  /**
+   * Set on a definition migrated from v1 whose model has no v2 equivalent (the v1 `provider/id`). An agent made from
+   * it must name its own model; it never falls back to the default. Saving the definition again clears it.
+   */
+  modelNeedsChoosing?: string;
 }
 
 export type RunStatus =

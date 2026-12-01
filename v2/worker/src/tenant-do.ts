@@ -117,6 +117,47 @@ export interface ChannelCreateInput {
   webhookSettings?: ChannelWebhookSettings;
 }
 
+export interface V1MigrationClaim {
+  v1Tenant: string;
+  /** The owning v2 tenant; null for an excluded v1 account. */
+  v2Tenant: string | null;
+  /** `claiming` until applied, `done` after, `manual` when migrated by hand before this flow, `excluded` for abuse. */
+  state: "claiming" | "done" | "manual" | "excluded";
+  at: number;
+  /** True only for the caller that holds the claim's lease and must apply it now. */
+  apply: boolean;
+}
+
+type V1MigrationRow = {
+  v1_tenant: string;
+  v2_tenant: string | null;
+  state: string;
+  at: number;
+  matched_by: string | null;
+  lease_until: number | null;
+  summary_json: string | null;
+};
+
+export interface V1MigrationNoticeEntry {
+  v1Tenant: string;
+  at: number;
+  creditUsd: number;
+  definitions: number;
+  agents: number;
+  schedules: number;
+  channels: number;
+  /** Definitions kept without a model because their v1 model has no v2 equivalent. */
+  modelsToChoose: string[];
+  /** What to set up again because its secrets did not move: MCP servers with tokens, channels, webhooks. */
+  secretsToReenter: string[];
+  providerKeys: string[];
+}
+
+export interface V1MigrationNotice {
+  entries: V1MigrationNoticeEntry[];
+  dismissedAt: number | null;
+}
+
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
 export interface OpsRegisteredTenant {
@@ -1665,6 +1706,94 @@ export class TenantDO extends DurableObject<Env> {
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
 
+  /**
+   * v1 migration credit, once per v1 tenant (refIds `v1-migrate:<v1>:paid` and `:grant`), in one transaction so
+   * concurrent claims into this tenant cannot exceed the cap. Unused paid credit moves in full. The unused free grant
+   * moves only when this tenant never received the v2 starter credit (`initial_grant`), and all v1 grants into this
+   * tenant together stay within `grantCapUsd`. A retry returns what the first call recorded.
+   */
+  async applyV1MigrationCredits(input: { v1Tenant: string; paidUsd: number; grantUsd: number; grantCapUsd: number }): Promise<{
+    paidUsd: number;
+    grantUsd: number;
+    grantSkipped: "v2_starter_credit" | "cap_reached" | null;
+    balanceUsd: number;
+  }> {
+    this.requireProfile();
+    const paidRef = `v1-migrate:${input.v1Tenant}:paid`;
+    const grantRef = `v1-migrate:${input.v1Tenant}:grant`;
+    const money = (value: number) => (Number.isFinite(value) && value > 0 ? Math.floor(value * 1_000_000) / 1_000_000 : 0);
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const find = (refId: string) =>
+        sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId).toArray()[0];
+      const insert = (refId: string, amountUsd: number, kind: "topup" | "grant", note: string) => {
+        sql.exec(
+          `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+          randomId("led", 8), refId, amountUsd, kind, note, Date.now(),
+        );
+        sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`, amountUsd);
+      };
+      const decision = (refId: string) =>
+        sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = ?1`, `decision:${refId}`).toArray()[0]?.v ?? null;
+
+      let paidUsd = Number(find(paidRef)?.amount_usd ?? 0);
+      if (!find(paidRef) && money(input.paidUsd) > 0) {
+        paidUsd = money(input.paidUsd);
+        insert(paidRef, paidUsd, "topup", "Unused paid credit from your previous camelRun account");
+      }
+
+      const priorGrant = find(grantRef);
+      let grantUsd = Number(priorGrant?.amount_usd ?? 0);
+      let grantSkipped = (decision(grantRef) as "v2_starter_credit" | "cap_reached" | null) ?? null;
+      if (!priorGrant && !grantSkipped && money(input.grantUsd) > 0) {
+        const starter = sql.exec(`SELECT 1 FROM credit_ledger WHERE ref_id = 'initial_grant' AND amount_usd > 0 LIMIT 1`).toArray().length > 0;
+        const granted = Number(sql.exec<{ total: number | null }>(
+          `SELECT SUM(amount_usd) AS total FROM credit_ledger WHERE ref_id LIKE 'v1-migrate:%:grant'`,
+        ).toArray()[0]?.total ?? 0);
+        const room = money(Math.max(0, input.grantCapUsd - granted));
+        grantUsd = starter ? 0 : Math.min(money(input.grantUsd), room);
+        grantSkipped = starter ? "v2_starter_credit" : grantUsd <= 0 ? "cap_reached" : null;
+        if (grantUsd > 0) insert(grantRef, grantUsd, "grant", "Unused free credit from your previous camelRun account");
+        else sql.exec(`INSERT OR REPLACE INTO tenant_kv (k, v) VALUES (?1, ?2)`, `decision:${grantRef}`, grantSkipped);
+      }
+      return { paidUsd, grantUsd, grantSkipped };
+    });
+    return { ...result, balanceUsd: this.requireProfile().balanceUsd };
+  }
+
+  /** The one-time console notice of what moved from v1 accounts (merged per v1 tenant), until dismissed. */
+  async recordV1MigrationNotice(entry: V1MigrationNoticeEntry): Promise<void> {
+    this.requireProfile();
+    this.ctx.storage.transactionSync(() => {
+      const raw = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
+      const notice = (raw ? JSON.parse(raw) : { entries: [], dismissedAt: null }) as V1MigrationNotice;
+      const entries = notice.entries.filter(existing => existing.v1Tenant !== entry.v1Tenant);
+      entries.push(entry);
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO tenant_kv (k, v) VALUES ('v1_migration_notice', ?1)`,
+        JSON.stringify({ entries, dismissedAt: null } satisfies V1MigrationNotice),
+      );
+    });
+  }
+
+  async getV1MigrationNotice(): Promise<V1MigrationNotice | null> {
+    this.requireProfile();
+    const raw = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
+    return raw ? (JSON.parse(raw) as V1MigrationNotice) : null;
+  }
+
+  async dismissV1MigrationNotice(): Promise<boolean> {
+    this.requireProfile();
+    const raw = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
+    if (!raw) return false;
+    const notice = JSON.parse(raw) as V1MigrationNotice;
+    this.ctx.storage.sql.exec(
+      `UPDATE tenant_kv SET v = ?1 WHERE k = 'v1_migration_notice'`,
+      JSON.stringify({ ...notice, dismissedAt: notice.dismissedAt ?? Date.now() }),
+    );
+    return true;
+  }
+
   // ---- Infra credit (BYOK VM time) ----
   //
   // MONEY: infra credit lives here, in the tenant's own SQLite, so a BYOK settlement consumes it in the SAME
@@ -2727,6 +2856,13 @@ export class TenantDO extends DurableObject<Env> {
 
       const existing = this.resolveAgentSync(profile, params.key);
       const created = !existing;
+      if (created && !params.input.model && defCfg?.modelNeedsChoosing) {
+        throw new ApiError(
+          409,
+          "model_required",
+          `Definition '${params.input.definition}' came from camelRun v1 with model '${defCfg.modelNeedsChoosing}', which v2 does not offer. Choose a model for the definition or pass \`model\`.`,
+        );
+      }
       const agentId = existing?.id ?? params.candidateAgentId;
       const tokenHash = existing?.tokenHash ?? params.candidateTokenHash;
       const sealedToken = existing?.sealedToken ?? params.candidateSealedToken;
@@ -4180,12 +4316,94 @@ export class TenantDO extends DurableObject<Env> {
         tenant_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS v1_migrations (
+        v1_tenant TEXT PRIMARY KEY,
+        v2_tenant TEXT,
+        state TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        matched_by TEXT,
+        lease_until INTEGER,
+        summary_json TEXT
+      );
     `);
     const opsCols = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(ops_tenants)").toArray();
     if (!opsCols.some(({ name }) => name === "signup_source_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE ops_tenants ADD COLUMN signup_source_json TEXT");
     }
     this.consoleAccountsSchemaReady = true;
+  }
+
+  // ---- v1 account migration claims (singleton "__console_accounts__") ----
+  // One row per v1 tenant, written compare-and-set: the first v2 tenant to claim it owns it for good. `claiming`
+  // carries a lease so a concurrent claim for the same v2 tenant waits instead of applying twice; an expired lease
+  // (a crashed attempt) is taken over by the same v2 tenant's next sign-in. See worker/src/v1-migration.ts.
+
+  async claimV1Migration(input: {
+    v1Tenant: string;
+    v2Tenant: string;
+    matchedBy: string;
+    disposition: "migrate" | "excluded" | "premigrated";
+    premigratedTo?: string | null;
+    leaseMs?: number;
+  }): Promise<V1MigrationClaim> {
+    this.ensureConsoleAccountTables();
+    if (!input.v1Tenant || !input.v2Tenant) throw new ApiError(400, "invalid_request", "v1Tenant and v2Tenant are required");
+    const now = Date.now();
+    const leaseUntil = now + Math.max(1_000, input.leaseMs ?? 5 * 60_000);
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const row = sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations WHERE v1_tenant = ?1`, input.v1Tenant).toArray()[0];
+      if (!row) {
+        const state = input.disposition === "excluded" ? "excluded" : input.disposition === "premigrated" ? "manual" : "claiming";
+        const owner = input.disposition === "excluded" ? null : input.disposition === "premigrated" ? (input.premigratedTo ?? null) : input.v2Tenant;
+        sql.exec(
+          `INSERT INTO v1_migrations (v1_tenant, v2_tenant, state, at, matched_by, lease_until) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+          input.v1Tenant, owner, state, now, input.matchedBy, state === "claiming" ? leaseUntil : null,
+        );
+        return { v1Tenant: input.v1Tenant, v2Tenant: owner, state, at: now, apply: state === "claiming" };
+      }
+      const view = { v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at) };
+      if (row.state === "claiming" && row.v2_tenant === input.v2Tenant && Number(row.lease_until ?? 0) <= now) {
+        sql.exec(`UPDATE v1_migrations SET lease_until = ?2 WHERE v1_tenant = ?1`, input.v1Tenant, leaseUntil);
+        return { ...view, apply: true };
+      }
+      return { ...view, apply: false };
+    });
+  }
+
+  async completeV1Migration(input: { v1Tenant: string; v2Tenant: string; summary: unknown }): Promise<boolean> {
+    this.ensureConsoleAccountTables();
+    const cursor = this.ctx.storage.sql.exec(
+      `UPDATE v1_migrations SET state = 'done', at = ?3, lease_until = NULL, summary_json = ?4
+       WHERE v1_tenant = ?1 AND v2_tenant = ?2 AND state = 'claiming'`,
+      input.v1Tenant, input.v2Tenant, Date.now(), JSON.stringify(input.summary ?? null),
+    );
+    return cursor.rowsWritten > 0;
+  }
+
+  async releaseV1MigrationLease(input: { v1Tenant: string; v2Tenant: string }): Promise<void> {
+    this.ensureConsoleAccountTables();
+    this.ctx.storage.sql.exec(
+      `UPDATE v1_migrations SET lease_until = 0 WHERE v1_tenant = ?1 AND v2_tenant = ?2 AND state = 'claiming'`,
+      input.v1Tenant, input.v2Tenant,
+    );
+  }
+
+  async getV1Migration(v1Tenant: string): Promise<(V1MigrationClaim & { matchedBy: string | null; summary: unknown }) | null> {
+    this.ensureConsoleAccountTables();
+    const row = this.ctx.storage.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations WHERE v1_tenant = ?1`, v1Tenant).toArray()[0];
+    if (!row) return null;
+    return {
+      v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), apply: false,
+      matchedBy: row.matched_by, summary: row.summary_json ? JSON.parse(row.summary_json) : null,
+    };
+  }
+
+  async listV1Migrations(): Promise<Array<Omit<V1MigrationClaim, "apply"> & { matchedBy: string | null }>> {
+    this.ensureConsoleAccountTables();
+    return this.ctx.storage.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations ORDER BY at`).toArray().map(row => ({
+      v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), matchedBy: row.matched_by,
+    }));
   }
 
   async registerChannelRoute(channelId: string, tenantId: string): Promise<{ created: boolean }> {

@@ -262,7 +262,9 @@ export function DefinitionsPage() {
                 <TableRow key={definition.slug}>
                   <TableCell className="font-mono text-xs font-medium">{definition.slug}</TableCell>
                   <TableCell className="font-mono text-xs">
-                    {definition.config.model ?? <span className="text-muted-foreground">default</span>}
+                    {definition.config.modelNeedsChoosing && !definition.config.model
+                      ? <span className="text-destructive" title={`camelRun v1 model ${definition.config.modelNeedsChoosing} is not available in v2`}>Model needs choosing</span>
+                      : definition.config.model ?? <span className="text-muted-foreground">default</span>}
                   </TableCell>
                   <TableCell className="hidden md:table-cell">
                     <div className="flex flex-wrap gap-1">

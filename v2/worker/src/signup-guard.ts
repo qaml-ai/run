@@ -1,5 +1,6 @@
 import { randomId, sha256Hex } from "./crypto.ts";
 import { disposableEmailDomains } from "./data/disposable-email-domains.ts";
+import { localDisposableEmailDomains } from "./data/disposable-email-domains.local.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export type SignupMode = "open" | "oauth_only" | "invite";
@@ -14,7 +15,7 @@ function positive(value: string | undefined, fallback: number): number {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-const disposable = new Set(disposableEmailDomains);
+const disposable = new Set([...disposableEmailDomains, ...localDisposableEmailDomains]);
 export function assertSignupEmailAllowed(env: Pick<Env, "DISPOSABLE_DOMAINS_EXTRA" | "DISPOSABLE_EMAIL_BLOCK_ENABLED">, email: string): void {
   if (env.DISPOSABLE_EMAIL_BLOCK_ENABLED === "false") return;
   const extra = new Set((env.DISPOSABLE_DOMAINS_EXTRA ?? "").toLowerCase().split(/[\s,]+/).filter(Boolean));

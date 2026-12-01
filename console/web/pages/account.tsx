@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
 import { api, formatUsd, type Me } from "@/lib/api";
+import { LinkPreviousAccount } from "@/components/v1-migration";
 
 export function AccountPage({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
@@ -45,6 +46,8 @@ export function AccountPage({ me }: { me: Me }) {
           </dd>
         </dl>
       </section>
+
+      <LinkPreviousAccount />
 
       <section className="bg-card border p-5">
         <h2 className="text-base font-semibold">Console session</h2>

@@ -75,6 +75,8 @@ import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signu
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
 const DEFAULT_STAFF_DOMAINS = ["camelai.com", "qaml.ai"];
+/** camelAI people who sign in with a non-staff email (lowercased GitHub logins). Staff are not counted as customers. */
+const STAFF_LOGINS = new Set(["illianaa", "vercantez"]);
 const FANOUT_CONCURRENCY = 20;
 
 export interface HydratedTenant extends OpsHistoryTenant {
@@ -256,7 +258,7 @@ async function mapWithConcurrency<T, R>(
 
 function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getStaffDomains(env)): HydratedTenant {
   const { reg, snapshot } = tenant;
-  const staff = isStaffEmail(reg.email, staffDomains);
+  const staff = isStaffEmail(reg.email, staffDomains) || STAFF_LOGINS.has((reg.login ?? "").trim().toLowerCase());
   const kind: AdminAccountKind =
     reg.kind === "operator" || (reg.kind !== "self_serve" && isOperatorReserveTenant(env, reg.tenantId))
       ? "operator"

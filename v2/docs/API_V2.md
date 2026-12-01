@@ -180,3 +180,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (plus optional repo-local `.agents/skills/*/SKILL.md` when `files` is enabled), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue).
+
+## v1 account migration
+
+- `GET /v2/me/v1-migration`: the one-time notice of what moved from a previous (v1) camelRun account, or
+  `{ "notice": null }`. `POST /v2/me/v1-migration/dismiss` hides it.
+- Operators: `GET` (dry run) and `POST` (claim) `/v2/admin/ops/v1-migration/:v1tenant`. See `docs/V1_MIGRATION.md`.

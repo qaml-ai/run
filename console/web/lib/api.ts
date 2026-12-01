@@ -282,6 +282,8 @@ export interface ScheduleRecord {
 
 export interface DefinitionConfig {
   model?: string;
+  /** Migrated from camelRun v1 with a model v2 doesn't offer (the v1 id); saving with a model clears it. */
+  modelNeedsChoosing?: string;
   keyScope?: string | null;
   instructions?: string;
   builtins?: BuiltinSuite[];
