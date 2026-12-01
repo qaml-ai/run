@@ -30,7 +30,7 @@ const client = new Anthropic({
 
 const agent = await client.beta.agents.create({
   name: "researcher",
-  model: "gemini/gemini-3.8-flash", // or claude-…, openai/…, openrouter/…, your own endpoint
+  model: "gemini/gemini-4-neon", // or claude-…, openai/…, openrouter/…, your own endpoint
 });
 ```
 
@@ -48,7 +48,6 @@ Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migr
 | **A real computer** | Every agent gets a shell, a versioned workspace and a fast code sandbox. |
 | **Your tools stay yours** | Tools defined in your code run in your process. The agent calls them; your data never leaves your server. |
 | **Open source, run it anywhere** | Read every line. Use our hosted service, deploy to your own Cloudflare account, or self-host on your own machines with [celld](https://github.com/denoland/celld) (experimental). |
-| **No silent fallbacks** | You get the model and provider you asked for, or a clear error. Never a quiet substitute. |
 | **Pay for what runs** | Model usage plus $0.05 per running hour. Idle agents are free. Bring your own keys any time. |
 
 ## More than chat
