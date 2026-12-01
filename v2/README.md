@@ -115,7 +115,7 @@ platform's `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` and `PARALLEL_API_KEY`, or a
 tenant's own key. There is no automatic chain: an agent's `search.fallback`
 opts into one. Each answered search is billed at its provider's price
 (`docs/pricing.md`). Interactive browser sessions on Kitesurf need `BROWSER_RUN_ACCOUNT_ID` and the secret
-`BROWSER_RUN_API_TOKEN` (a Cloudflare API token with Browser Rendering - Edit; `npm run check:config` reports them);
+`BROWSER_RUN_API_TOKEN` (a Cloudflare API token with only the Browser Run Write permission; `npm run check:config` reports them);
 Chromium sessions use the `BROWSER` binding. Set `ANTHROPIC_API_KEY` to send Managed Agents `claude-*`
 models straight to Anthropic; without it they go through OpenRouter.
 

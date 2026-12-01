@@ -8,7 +8,7 @@
  * - `cloudflare` + `kitesurf`: Browser Run's CDP endpoint with `browser=kitesurf`. Kitesurf is stateless: the session
  *   lives as long as the WebSocket and cannot be acquired with a keep-alive (Browser Run refuses `keep_alive` with
  *   `browser=kitesurf`), and the binding has no Kitesurf sessions. It needs `BROWSER_RUN_ACCOUNT_ID` and
- *   `BROWSER_RUN_API_TOKEN` (a token with Browser Rendering - Edit). After a lost connection the session is rebuilt
+ *   `BROWSER_RUN_API_TOKEN` (a token with only the Browser Run Write permission). After a lost connection the session is rebuilt
  *   (cookies, localStorage, URL) and the result says so.
  * - `cdp`: the tenant's own browser over its DevTools WebSocket (Browserbase, Steel, Browserless...). Its network,
  *   lifetime and bill are the tenant's; a reconnect that no longer finds the session's tab rebuilds it, as for Kitesurf.
@@ -19,7 +19,7 @@ import { adaptWebSocket, openWorkersCdpSocket, type CdpEndpoint, type CdpSocket,
 import { ApiError } from "../types.ts";
 
 export interface BrowserSessionEnv extends BrowserEnv {
-  /** Kitesurf sessions: the Cloudflare account and an API token with Browser Rendering - Edit. */
+  /** Kitesurf sessions: the Cloudflare account and an API token with only the Browser Run Write permission. */
   BROWSER_RUN_ACCOUNT_ID?: string;
   BROWSER_RUN_API_TOKEN?: string;
   /** Tests only (never in production): the base of the Browser Run CDP endpoint instead of api.cloudflare.com. */

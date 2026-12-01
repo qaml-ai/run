@@ -121,6 +121,11 @@ config turns on and fails on one that cannot work.
   the connection. An engine with no endpoint fails with
   `browser_not_configured`; the other engine is not used in its place.
   Kitesurf is the default engine here as in production.
+  The shim has no session methods: interactive sessions (`browser_open` and the
+  rest) on the Cloudflare provider fail with `browser_sessions_unsupported`.
+  For sessions, give agents `browser: { provider: "cdp" }` and a `cdp` provider
+  record pointing at your Chrome or Kitesurf DevTools endpoint
+  (`docs/guides/browser.md`).
 
 Kitesurf is open source (Apache-2.0, `github.com/cloudflare/kitesurf`). It is
 not published as an npm package: it builds with Bazel and Rust and isolates

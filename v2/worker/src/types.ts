@@ -105,7 +105,7 @@ export interface Env {
   TOOL_IDENTITY_PRIVATE_JWK?: string;
   DEFAULT_MODEL?: string;
   BROWSER_DEFAULT_ENGINE?: string;
-  /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (Browser Rendering - Edit). */
+  /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (only the Browser Run Write permission). */
   BROWSER_RUN_ACCOUNT_ID?: string;
   BROWSER_RUN_API_TOKEN?: string;
   OPENAI_API_KEY?: string;

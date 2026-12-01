@@ -117,7 +117,7 @@ Measured against production Browser Run on 2026-12-01 (the smoke test, `v2/scrip
 | price | $0 (beta) | $0.09 per browser-hour |
 
 Interactive Kitesurf sessions need the deployment's `BROWSER_RUN_ACCOUNT_ID` and the secret `BROWSER_RUN_API_TOKEN`
-(a token with Browser Rendering - Edit); `npm run check:config` lists both. Without them `browser_open` on Kitesurf is
+(an account API token with only the Browser Run Write permission); `npm run check:config` lists both. Without them `browser_open` on Kitesurf is
 `browser_engine_unsupported`, naming what is missing and telling the agent to use Chromium. Chromium sessions use the Worker's `BROWSER` binding.
 
 ## Logins
@@ -198,6 +198,40 @@ agent calls joins that run's usage (`browserCalls`, `browserMs`, `browserUsd`); 
 reaper, an ephemeral session at run end, agent delete) is the agent's own settlement on the account, never added to
 another run that happens to be active. If Browser Run has not reported the end after a few minutes,
 the measured wall time is billed and logged as `browser_session_ms_measured`.
+
+## Deploying into your own Cloudflare account
+
+New settings and what they are for:
+
+| Name | Kind | Required | How to set it |
+| --- | --- | --- | --- |
+| `BROWSER` | binding (Browser Run) | Required for any browser tool, and for Chromium sessions | Already in every camelRun Worker config: `"browser": { "binding": "BROWSER" }`. Chromium sessions use its `acquire`, `connectSession`, `closeSession`, `getSession` and `history` methods; nothing new to configure. |
+| `BROWSER_RUN_ACCOUNT_ID` | var (or secret) | Required for Kitesurf sessions; optional otherwise | The Cloudflare account id the Worker deploys to (the config's `account_id`). Add `"BROWSER_RUN_ACCOUNT_ID": "<account id>"` to the Worker config's `vars`, or `npx wrangler secret put BROWSER_RUN_ACCOUNT_ID -c worker/wrangler.production.jsonc`. `check:config` fails when it differs from `account_id`. |
+| `BROWSER_RUN_API_TOKEN` | secret | Required for Kitesurf sessions; optional otherwise | An account API token with only the **Browser Run Write** permission (below). `npx wrangler secret put BROWSER_RUN_API_TOKEN -c worker/wrangler.production.jsonc`. Never in `vars`: `check:config` fails if it is. |
+| `BROWSER_DEFAULT_ENGINE` | var (existing) | Optional | `kitesurf` (default) or `chromium`: the engine a session or one-shot call gets when neither the call nor the agent picks one. Leaving it `kitesurf` without the two Kitesurf settings makes `browser_open` fail with `browser_engine_unsupported` unless the call asks for Chromium. |
+| `BROWSER_RUN_API_BASE` | var | Tests only | Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`). Do not set. |
+| `BROWSER_ALLOW_LOOPBACK` | var | Tests only | `1` lets tests use `http://127.0.0.1` pages and credential origins; ignored in production. Do not set. |
+
+Creating `BROWSER_RUN_API_TOKEN`: in the Cloudflare dashboard, go to **Manage Account > Account API Tokens** (an
+account-owned token, not one tied to a person) and choose **Create Token > Create Custom Token**. Give it one
+permission, **Account > Browser Run > Write** (shown as "Browser Rendering - Edit" in older dashboards), limited to the
+account the Worker deploys to, with no other permissions or zones, and create it. Copy the value straight into
+`wrangler secret put`; it is shown once. Check it with
+`curl -H "Authorization: Bearer $TOKEN" https://api.cloudflare.com/client/v4/accounts/<account id>/browser-run/devtools/session`
+(a JSON list, possibly empty). Rotate it by creating a new token, putting it, then deleting the old one.
+
+What each engine needs:
+
+- **Chromium sessions**: the `BROWSER` binding only. Billed at $0.09 per browser-hour.
+- **Kitesurf sessions**: `BROWSER_RUN_ACCOUNT_ID` and `BROWSER_RUN_API_TOKEN` (Kitesurf sessions exist only on Browser
+  Run's CDP endpoint, which takes an API token; the binding has none). Free in beta. Without the two settings,
+  `browser_open` on Kitesurf fails with `browser_engine_unsupported`, naming what is missing, and the Worker logs
+  `browser_kitesurf_sessions_not_configured`. One-shot Kitesurf calls (`browser_markdown` and the `url` forms) need only
+  the binding.
+- **The account's own CDP browser** (`browser: { provider: "cdp" }`): no deployment settings; a tenant `cdp` provider
+  record.
+- **Self-host (`v2/self-host/`)**: the `BrowserShim` has no session methods, so `browser_open` on the Cloudflare
+  provider fails with `browser_sessions_unsupported`; agents there use a `cdp` provider record for sessions.
 
 ## Errors
 
