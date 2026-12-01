@@ -1,0 +1,73 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { DefinitionsPage } from "../web/pages/definitions";
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+const listed = {
+  slug: "support",
+  config: { model: "openai/gpt-5", instructions: "Original", builtins: ["files"], spendLimitUsd: 10 },
+  createdAt: 1,
+  updatedAt: 2,
+};
+const unshown = {
+  skills: ["triage"],
+  tools: [{ name: "lookup", url: "https://example.com/lookup", headers: { "X-Workspace": "support" } }],
+  dreaming: { enabled: true, idleSeconds: 600 },
+};
+const fresh = { ...listed, config: { ...listed.config, ...unshown, model: undefined, modelNeedsChoosing: "legacy-model" } };
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+async function editDefinition(detail = json(fresh)) {
+  const requests: RequestInit[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (path === "/console/v2/definitions") return json({ definitions: [listed] });
+    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v2/definitions/support") {
+      requests.push(init);
+      if (init.method === "GET") return detail;
+      if (init.method === "PUT") return json({});
+    }
+    throw new Error(`Unexpected ${init.method} ${path}`);
+  }));
+  render(<DefinitionsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  return requests;
+}
+
+it("saves edited instructions alongside the unshown fields from the fresh definition", async () => {
+  const requests = await editDefinition();
+  fireEvent.change(screen.getByLabelText("Instructions"), { target: { value: "Updated" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests.map(request => request.method)).toEqual(["GET", "PUT"]);
+  expect(JSON.parse(String(requests[1].body))).toEqual({ ...listed.config, ...unshown, instructions: "Updated" });
+});
+
+it("omits cleared fields and keeps the migration marker when saving without a model", async () => {
+  const requests = await editDefinition();
+  fireEvent.change(screen.getByLabelText("Spend limit (USD)"), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests.map(request => request.method)).toEqual(["GET", "PUT"]);
+  expect(JSON.parse(String(requests[1].body))).toEqual({
+    instructions: "Original", builtins: ["files"], modelNeedsChoosing: "legacy-model", ...unshown,
+  });
+});
+
+it("shows the lookup error and skips the PUT if the definition was deleted", async () => {
+  const message = "Definition 'support' not found";
+  const requests = await editDefinition(json({ error: { code: "definition_not_found", message } }, 404));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(requests.map(request => request.method)).toEqual(["GET"]);
+});
