@@ -271,9 +271,9 @@
       ],
       "required": "required",
       "feature": "core",
-      "default": "a fixed development value (always set it)",
+      "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Seals provider keys and other stored secrets; changing it makes them unreadable"
+      "note": "Seals provider keys and other stored secrets; missing on a production runtime: vault_secret_missing. Changing it makes them unreadable"
     },
     {
       "name": "CONSOLE_SESSION_SECRET",
@@ -335,6 +335,20 @@
       "default": "the request origin",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
       "note": "Public origin: OAuth issuer, Stripe return URLs, voice callbacks"
+    },
+    {
+      "name": "PUBLIC_HOSTNAMES",
+      "kind": "var",
+      "workers": [
+        "api",
+        "ingress",
+        "scan-login-edge"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Public hostnames, comma-separated, primary first. The ingress answers 503 without it; the Worker uses it for OAuth resource aliases and scan login"
     },
     {
       "name": "DEFAULT_MODEL",
@@ -717,9 +731,8 @@
       "required": "feature",
       "feature": "browser-sessions",
       "default": null,
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Account id for interactive Kitesurf sessions (Browser Run CDP endpoint)",
-      "status": "coming:claude/browser-sessions"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Account id for interactive Kitesurf sessions (Browser Run CDP endpoint)"
     },
     {
       "name": "BROWSER_RUN_API_TOKEN",
@@ -730,9 +743,8 @@
       "required": "feature",
       "feature": "browser-sessions",
       "default": null,
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Account API token with only Browser Run Write, for interactive Kitesurf sessions",
-      "status": "coming:claude/browser-sessions"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Account API token with only Browser Run Write, for interactive Kitesurf sessions"
     },
     {
       "name": "BROWSER_RUN_API_BASE",
@@ -743,9 +755,8 @@
       "required": "test-only",
       "feature": "browser-sessions",
       "default": null,
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Tests only; ignored in production",
-      "status": "coming:claude/browser-sessions"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Tests only; ignored in production"
     },
     {
       "name": "BROWSER_ALLOW_LOOPBACK",
@@ -756,9 +767,8 @@
       "required": "test-only",
       "feature": "browser-sessions",
       "default": null,
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Tests only; ignored in production",
-      "status": "coming:claude/browser-sessions"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Tests only; ignored in production"
     },
     {
       "name": "WARM_POOL_SIZE",
@@ -1074,9 +1084,9 @@
       ],
       "required": "optional",
       "feature": "signup",
-      "default": "camelai.com,qaml.ai",
+      "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
-      "note": "Staff email domains (exempt from quotas, counted as staff in ops)"
+      "note": "Staff email domains (exempt from new-tenant quotas, staff in ops). No default; camelAI production sets camelai.com,qaml.ai"
     },
     {
       "name": "GITHUB_CLIENT_ID",
@@ -1161,6 +1171,18 @@
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
       "note": "GitHub logins allowed into /ops"
+    },
+    {
+      "name": "OPS_ALLOWED_EMAIL_DOMAINS",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Domains whose verified Google/GitHub emails may use /ops. No default"
     },
     {
       "name": "AGENT_ADMIN_ACCESS_TEAM",
@@ -1331,6 +1353,18 @@
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
       "note": "1 serves mock/* models on a production-like runtime"
+    },
+    {
+      "name": "ALLOW_DEV_VAULT_SECRET",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "1 lets tests and local development run without VAULT_SECRET on a fixed value; ignored on production runtimes"
     },
     {
       "name": "PENDING_COST_RETRY_BASE_MS",

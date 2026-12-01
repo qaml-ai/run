@@ -1,5 +1,5 @@
 import { getAgentStub } from "../agent-do.ts";
-import { mintAgentToken, randomId, sealSecret, sha256Hex } from "../crypto.ts";
+import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
 import { DEFAULT_MODEL_ID } from "../pi/models.ts";
 import { getTenantStub } from "../tenant-do.ts";
@@ -67,7 +67,7 @@ export async function ensureChannelAgent(
 
   if (!existing) {
     const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
-    const sealedToken = await sealSecret(token, env.VAULT_SECRET);
+    const sealedToken = await sealSecret(token, vaultSecret(env));
     await tenantStub.upsertAgentIndex({
       id: agentId, key: agentKey, tokenHash, sealedToken, model: mergedModel, repoId, branch, definitionSlug: channel.definition,
     });

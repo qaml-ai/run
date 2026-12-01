@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { type Env } from "../ingress/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const origin = "https://run.camelai.com";
 const admin = "test-scan-admin-bearer";
@@ -16,7 +17,7 @@ function environment() {
   const env: Env = {
     SCAN_LOGIN_ADMIN_TOKEN: admin,
     ADMIN_SECRET: opsKey,
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request) {
         calls.push(request.clone());
         const payload = await request.json() as { action: string };

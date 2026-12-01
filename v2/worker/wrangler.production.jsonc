@@ -10,6 +10,10 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // The public hostnames, primary first (OAuth resource aliases, scan login, hosted MCP docs).
+    "PUBLIC_HOSTNAMES": "run.camelai.com,agents.camelai.dev",
+    // Staff email domains: exempt from new-tenant quotas, staff in ops.
+    "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
     // v1 account claims at console sign-in (docs/V1_MIGRATION.md). "claim" turns them on; the export is in MEDIA_BUCKET.
     "V1_MIGRATION": "claim",

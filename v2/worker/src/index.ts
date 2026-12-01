@@ -60,6 +60,7 @@ import {
   sealSecret,
   sha256Hex,
   verifyPassword,
+  vaultSecret,
 } from "./crypto.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "./decisions.ts";
 import {
@@ -1364,7 +1365,7 @@ export async function upsertKeyedAgent(
   }
   const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
   const minted = await mintAgentToken(creds.tenantId, candidateAgentId);
-  const candidateSealedToken = await sealSecret(minted.token, env.VAULT_SECRET);
+  const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
 
   const hasInitialPrompt = typeof input.prompt === "string";
   const preacquireRunId =
@@ -1390,7 +1391,7 @@ export async function upsertKeyedAgent(
     ? prep.created
       ? minted.token
       : prep.sealedToken
-        ? await openSecret(prep.sealedToken, env.VAULT_SECRET)
+        ? await openSecret(prep.sealedToken, vaultSecret(env))
         : undefined
     : undefined;
 
@@ -2312,14 +2313,14 @@ async function ensureTenantConsoleKey(
 ): Promise<{ apiKey: string; sealedConsoleKey: string; rotated: boolean }> {
   const tenantStub = getTenantStub(env, tenantId);
   if (existingSealedKey) {
-    const apiKey = await openSecret(existingSealedKey, env.VAULT_SECRET);
+    const apiKey = await openSecret(existingSealedKey, vaultSecret(env));
     if (await tenantStub.verifyApiKey(await sha256Hex(apiKey))) {
       return { apiKey, sealedConsoleKey: existingSealedKey, rotated: false };
     }
   }
   const owner = getTenantStub(env, `__console_session_key__:${tenantId}`);
   const sealedConsoleKey = await owner.ensureConsoleSessionKey(tenantId, displayName, credits);
-  return { apiKey: await openSecret(sealedConsoleKey, env.VAULT_SECRET), sealedConsoleKey, rotated: existingSealedKey !== null };
+  return { apiKey: await openSecret(sealedConsoleKey, vaultSecret(env)), sealedConsoleKey, rotated: existingSealedKey !== null };
 }
 
 async function committedConsoleKey(
@@ -2332,7 +2333,7 @@ async function committedConsoleKey(
   // An older directory may return the revoked key. The replacement already authenticates.
   if (!savedKey || savedKey === key.sealedConsoleKey || (key.rotated && savedKey === previousKey)) return key.apiKey;
   // Another login committed first. Only its key is handed out.
-  const winner = await openSecret(savedKey, env.VAULT_SECRET);
+  const winner = await openSecret(savedKey, vaultSecret(env));
   return await getTenantStub(env, tenantId).verifyApiKey(await sha256Hex(winner)) ? winner : key.apiKey;
 }
 

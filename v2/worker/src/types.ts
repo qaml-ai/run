@@ -83,6 +83,8 @@ export interface Env {
   CODEMODE_SANDBOX?: DurableObjectNamespace;
   ADMIN_SECRET: string;
   VAULT_SECRET: string;
+  /** "1": tests and local development may run without VAULT_SECRET on a fixed value (`vaultSecret` in crypto.ts); ignored on production runtimes. */
+  ALLOW_DEV_VAULT_SECRET?: string;
   CONSOLE_SESSION_SECRET?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;
   SCAN_LOGIN_SECRET?: string;
@@ -95,7 +97,10 @@ export interface Env {
   STRIPE_BILLING_URL?: string;
   BUILDER_CUTOVER_CREDIT_TENANT_ID?: string;
   APP_RUNTIME_CREDIT_TENANT_IDS?: string;
+  /** Staff email domains, comma-separated (exempt from new-tenant quotas, staff in ops). No default. */
   OPS_INTERNAL_DOMAINS?: string;
+  /** The deployment's public hostnames, comma-separated, the first primary (`shared/public-hosts.ts`). No default. */
+  PUBLIC_HOSTNAMES?: string;
   CAMELFS_BACKEND?: "http" | "cloudflare";
   /** `off` stops booting a bash agent's workspace VM at run start (`PiAgentEngine.prewarmVm`). */
   CAMELFS_VM_PREWARM?: string;

@@ -36,6 +36,8 @@ or first-party reserve tenant is ineligible.
 
 Deploy `v2/scan-login-edge/wrangler.jsonc` on the more-specific
 `run.camelai.com/__scan/login*` Workers Route with its `V2` service binding.
+Scan login answers only on the primary of `PUBLIC_HOSTNAMES`, which the edge
+Worker, the API Worker and the ingress each set (`run.camelai.com` first).
 Keep edge invocation logging, traces, issues, Tail Workers and Worker Logpush
 off. Before providing a token to the scanner, verify that zone and external
 request logging exclude this path or omit its query string. For zone HTTP

@@ -108,6 +108,18 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
     }
   }
 
+  // The vault secret: a Worker secret, never a var, and no development value on a production runtime.
+  const production = str("CAMELFS_BACKEND") === "cloudflare" || str("STRIPE_MODE") === "live";
+  if (production && "VAULT_SECRET" in vars) report.errors.push("VAULT_SECRET is in vars: it must be a Worker secret (wrangler secret put VAULT_SECRET)");
+  if (production && "ALLOW_DEV_VAULT_SECRET" in vars) report.errors.push("ALLOW_DEV_VAULT_SECRET is set on a production runtime (CAMELFS_BACKEND=cloudflare or STRIPE_MODE=live), where it is ignored: remove it");
+  report.notes.push(
+    "VAULT_SECRET" in vars
+      ? "Vault: VAULT_SECRET is a var (development config)"
+      : str("ALLOW_DEV_VAULT_SECRET") === "1" && !production
+      ? "Vault: needs secret VAULT_SECRET, else the development value (ALLOW_DEV_VAULT_SECRET=1)"
+      : "Vault: needs secret VAULT_SECRET, which this check cannot see; without it sealing fails with vault_secret_missing",
+  );
+
   const browserShim = serviceBinding(config, "BROWSER");
   const browser = binding(config, "browser") ?? (browserShim ? "BROWSER" : undefined);
   if (browser && browser !== "BROWSER") report.errors.push(`the browser binding must be named "BROWSER" (it is "${browser}")`);

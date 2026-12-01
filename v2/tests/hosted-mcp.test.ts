@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import ingressWorker from "../ingress/index.ts";
 import { CamelRun } from "../sdk/src/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const MCP_ACCEPT = "application/json, text/event-stream";
 
@@ -299,6 +300,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       vars: {
         ADMIN_SECRET: admin,
         VAULT_SECRET: "fixture-mcp-vault-32-bytes-minimum",
+        PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",
         CAMELFS_URL: `http://127.0.0.1:${camelfsPort}`,
         CAMELFS_DEV_TOKEN: "dev-camelfs-token",
         DEFAULT_MODEL: "openai/gpt-4o-mini",
@@ -1277,7 +1279,7 @@ test("v2 ingress routes /mcp, /v2/mcp, /v2/agents/:id/mcp, and protected-resourc
     v2Seen.push(`${request.method} ${new URL(request.url).pathname}`);
     return Response.json({ routedTo: new URL(request.url).pathname });
   });
-  const env = { V2: { fetch: v2 } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: v2 } };
 
   // 1. Bearer cr_live_... on /mcp routes directly to V2 preserving /mcp path (for RFC 9728 metadata alignment)
   const r1 = await ingressWorker.fetch(

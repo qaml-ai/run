@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { getAgentStub } from "../agent-do.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { openSecret, randomId } from "../crypto.ts";
+import { openSecret, randomId, vaultSecret } from "../crypto.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, extractApiError, type Env, type QueueMessagePayload, type RunFile, type RunRecord } from "../types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
@@ -230,9 +230,9 @@ export class ChannelDO extends DurableObject<Env> {
     const key = `${cfg.sealedCredentials ?? ""}|${cfg.sealedWebhookSecret ?? ""}`;
     if (this.secretsCache?.key === key) return this.secretsCache;
     const credentials = cfg.sealedCredentials
-      ? (JSON.parse(await openSecret(cfg.sealedCredentials, this.env.VAULT_SECRET)) as Record<string, string>)
+      ? (JSON.parse(await openSecret(cfg.sealedCredentials, vaultSecret(this.env))) as Record<string, string>)
       : {};
-    const webhookSecret = cfg.sealedWebhookSecret ? await openSecret(cfg.sealedWebhookSecret, this.env.VAULT_SECRET) : "";
+    const webhookSecret = cfg.sealedWebhookSecret ? await openSecret(cfg.sealedWebhookSecret, vaultSecret(this.env)) : "";
     this.secretsCache = { key, credentials, webhookSecret };
     return this.secretsCache;
   }

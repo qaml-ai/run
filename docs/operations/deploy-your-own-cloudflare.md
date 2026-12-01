@@ -94,8 +94,13 @@ Then, in each `wrangler.mine.jsonc`:
   `"account_id": "<your account id>"` (dashboard: **Workers & Pages**, right-hand column).
 - **Routes.** Replace `run.example.com` and `example.com` in `worker/` and `ingress/`. The API Worker takes
   `<host>/v2` and `<host>/v2/*`; the ingress takes `<host>/*` on the same host (the more specific route wins).
+- **Hostnames.** Set `PUBLIC_HOSTNAMES` to your host in `worker/` and `ingress/` (comma-separated if you have
+  aliases; the first is the primary). The ingress answers only on these and refuses every request without them.
 - **Public URLs.** In `worker/wrangler.mine.jsonc`, set `TOOL_IDENTITY_ISSUER` to `https://<host>/v2` and
   `VOICE_PUBLIC_URL` to `https://<host>`.
+- **Staff.** `OPS_ALLOWED_EMAIL_DOMAINS` (ingress) and `OPS_INTERNAL_DOMAINS` (API Worker) are empty in the
+  examples: nobody is admitted to `/ops` or treated as staff by email domain. Set them to your own domains, or list
+  people in `OPS_ALLOWED_EMAILS` / `OPS_ALLOWED_GITHUB` (see [Console and ops](#console-and-ops)).
 - **Names.** If you rename a Worker, update whoever binds it: `CODEMODE_SANDBOX`'s `script_name` and
   `SVG_RENDERER`'s `service` in the API Worker, and `V2`'s `service` in the ingress. The container's `name` is the
   API Worker's name. If you rename a bucket, queue or dataset, change `bucket_name` (also `FONT_BUCKET` in the SVG
@@ -116,28 +121,11 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/ch
 
 `npm run check:config` runs the same check on every checked-in config.
 
-### The ingress and your hostname
+### Without the ingress
 
-The ingress answers only the hostnames written in its code: `run.camelai.com` and `agents.camelai.dev`
-(`isApiHost` and the `/v2`, `/anthropic`, `/openai` and `/agentcore` checks in `v2/ingress/index.ts`, and
-`SCAN_LOGIN_HOST` in `v2/shared/scan-login.ts`). On any other host it passes every request to the zone's origin, so
-the console, `/ops` and `/healthz` do not answer. Until the hosts become a setting, edit them in your checkout:
-
-```sh
-sed -i 's/run\.camelai\.com/run.example.com/g; s/agents\.camelai\.dev/run.example.com/g' ingress/index.ts shared/scan-login.ts
-```
-
-Also remove camelAI's staff domains from `/ops`. `DEFAULT_ALLOWED_EMAIL_DOMAINS` in `v2/ingress/ops.ts` admits any
-verified Google or GitHub account at `camelai.com` or `qaml.ai`:
-
-```sh
-sed -i 's/^const DEFAULT_ALLOWED_EMAIL_DOMAINS = \["camelai.com", "qaml.ai"\];/const DEFAULT_ALLOWED_EMAIL_DOMAINS: string[] = [];/' ingress/ops.ts
-```
-
-and list your operators in `OPS_ALLOWED_EMAILS` or `OPS_ALLOWED_GITHUB` instead (see
-[Console and ops](#console-and-ops)). Set `OPS_INTERNAL_DOMAINS` on the API Worker to your own staff domain, for the
-same reason. The ingress still sends `/` and `/docs` to camelai.com; change those redirects in
-`v2/ingress/index.ts` if you want. Without the ingress you call the API Worker directly at `https://<host>/v2`.
+The ingress is optional. Without it you call the API Worker directly at `https://<host>/v2`; the console, `/ops`,
+OAuth, `/mcp` and the compatibility APIs are not served. The ingress sends `/` and `/docs` to camelai.com; change
+those redirects in `v2/ingress/index.ts` if you want.
 
 ## Secrets
 
@@ -169,7 +157,7 @@ Put each secret on every Worker the table names, with the same value.
 | Secret | Workers | Need | What it is for | How to get it |
 | --- | --- | --- | --- | --- |
 | `ADMIN_SECRET` | Worker, ingress | Required | The admin key (`X-Admin-Key`): creating tenants, `/v2/admin/*`, and the ingress's calls to the Worker | `openssl rand -base64 32` |
-| `VAULT_SECRET` | Worker | Required | Seals provider keys and other stored secrets. Unset, the code uses a fixed development value, so always set it. Changing it later makes every sealed key unreadable | `openssl rand -base64 32` |
+| `VAULT_SECRET` | Worker | Required | Seals provider keys and other stored secrets. Unset, sealing and unsealing fail with `vault_secret_missing` (`check:config` reminds you). Changing it later makes every sealed key unreadable | `openssl rand -base64 32` |
 | `CONSOLE_SESSION_SECRET` | Worker, ingress | Console | Seals console session cookies. Without it on the ingress, sign-in answers `console_auth_unconfigured` | `openssl rand -base64 32` |
 | `TOOL_IDENTITY_PRIVATE_JWK` | Worker | Webhook tools, MCP runtime auth | Ed25519 private JWK with a `kid`; signs the identity token sent with custom tool and MCP calls. Its public key is served at `/v2/.well-known/jwks.json`. Missing or malformed: `tool_identity_unavailable` | The `node` command above |
 | `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |
@@ -180,7 +168,7 @@ Put each secret on every Worker the table names, with the same value.
 | `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`, `PARALLEL_API_KEY` | Worker | Only for those search providers | Platform keys of the direct `web_search` providers | exa.ai, brave.com/search/api, parallel.ai |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Worker | Selling credit | See [Billing](#billing-stripe) | The Stripe dashboard |
 | `GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_SECRET` | ingress | OAuth sign-in | See [Console and ops](#console-and-ops) | The OAuth app |
-| `BROWSER_RUN_API_TOKEN` | Worker | Coming | Interactive Kitesurf sessions. See [Coming](#coming) | An account API token |
+| `BROWSER_RUN_API_TOKEN` | Worker | Kitesurf sessions | Interactive Kitesurf sessions. See [Browser](#browser) | An account API token with only Browser Run Write |
 
 The secrets file is a flat JSON object of name to value, for example
 `{"ADMIN_SECRET": "…", "VAULT_SECRET": "…", "TOOL_IDENTITY_PRIVATE_JWK": "{\"kty\":\"OKP\",…}"}`. A deploy only adds
@@ -236,7 +224,7 @@ curl -sS -X POST "$CR/v2/admin/ops/invites" -H "X-Admin-Key: $ADMIN_SECRET" -H "
 
 ```sh
 curl -sS "$CR/v2/health"                     # {"ok":true,"service":"camelrun-worker-v2"}
-curl -sS "$CR/healthz"                       # the same, through the ingress (after the hostname edit)
+curl -sS "$CR/healthz"                       # the same, through the ingress
 curl -sS "$CR/v2/models" -H "Authorization: Bearer $CR_KEY" | jq 'length'   # usable models; 0 means no key serves any
 ```
 
@@ -291,6 +279,7 @@ All in the example configs; you only change resource names.
 
 | Var | Default | What it does |
 | --- | --- | --- |
+| `PUBLIC_HOSTNAMES` | none | Your public hostnames, comma separated, the first primary. Required on the ingress (which answers only on them, and 503 `public_hostnames_not_configured` without them); on the API Worker, OAuth accepts them as resource aliases and scan login answers on the primary |
 | `TOOL_IDENTITY_ISSUER` | none | `https://<host>/v2`, the `iss` of tool identity tokens. With `TOOL_IDENTITY_PRIVATE_JWK`, needed for webhook tools and MCP runtime auth |
 | `VOICE_PUBLIC_URL` | the request's origin | The public origin: OAuth issuer and resource, Stripe return URLs, voice callbacks |
 | `DEFAULT_MODEL` | `azure/gpt-6.1-terra` | The model of agents that name none. Set one your keys serve |
@@ -354,9 +343,18 @@ snapshot, extract) for one-shot calls, and Chromium sessions. A tenant can use i
 
 | Name | Kind | Default | What it does |
 | --- | --- | --- | --- |
-| `BROWSER_DEFAULT_ENGINE` | var | `kitesurf` | `kitesurf` or `chromium`: the engine of a call when neither it nor the agent picks one. Kitesurf is free while in beta; Chromium is billed per browser-hour |
+| `BROWSER_DEFAULT_ENGINE` | var | `kitesurf` | `kitesurf` or `chromium`: the engine of a call or session when neither it nor the agent picks one. Kitesurf is free while in beta; Chromium is billed per browser-hour |
+| `BROWSER_RUN_ACCOUNT_ID` | var | none | Your account id (the config's `account_id`). Interactive Kitesurf sessions (`browser_open` and the rest) run on Browser Run's CDP endpoint, which the binding does not expose. `check:config` fails when it differs from `account_id` |
+| `BROWSER_RUN_API_TOKEN` | secret | none | An account API token with only the **Browser Run Write** permission, for those sessions. Never a var |
+| `BROWSER_RUN_API_BASE`, `BROWSER_ALLOW_LOOPBACK` | var | none | Tests only; ignored in production |
 
-Interactive Kitesurf sessions need two more settings; see [Coming](#coming).
+Chromium sessions need only `BROWSER`. Without the two Kitesurf settings, `browser_open` on Kitesurf fails with
+`browser_engine_unsupported`, naming what is missing; one-shot Kitesurf calls need only the binding.
+
+Creating `BROWSER_RUN_API_TOKEN`: dashboard **Manage Account > Account API Tokens > Create Token > Create Custom
+Token**, with one permission, **Account > Browser Run > Write** ("Browser Rendering - Edit" in older dashboards), for
+this account only. Copy it straight into `npx wrangler secret put BROWSER_RUN_API_TOKEN -c worker/wrangler.mine.jsonc`;
+it is shown once. `docs/guides/browser.md` has the details.
 
 ### Sign-up and abuse controls
 
@@ -377,7 +375,7 @@ Interactive Kitesurf sessions need two more settings; see [Coming](#coming).
 | `AUTO_SUSPEND_MODE` | `log` | `log` records and alerts; `enforce` also suspends and stops VMs |
 | `ABUSE_VM_QUOTA_MULTIPLIER`, `ABUSE_EGRESS_BYTES_PER_MINUTE`, `ABUSE_EGRESS_SUSTAINED_MINUTES` | `4`, `1073741824`, `5` | Anomaly thresholds |
 | `OPS_ABUSE_ALERT_TENANT_ID` | none | An operator tenant whose webhooks get abuse alerts |
-| `OPS_INTERNAL_DOMAINS` | `camelai.com,qaml.ai` | Staff email domains: exempt from quotas and counted as staff in ops. Set it to yours |
+| `OPS_INTERNAL_DOMAINS` | none | Staff email domains, comma separated: exempt from quotas and counted as staff in ops. camelAI's production sets its own |
 
 Creating the Turnstile widget: in the dashboard, **Turnstile > Add widget**, with your console hostname and mode
 **Managed**. Or with the API (the token needs **Turnstile: Edit**):
@@ -400,12 +398,12 @@ Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSIO
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | var, secret | GitHub sign-in. Create an OAuth app (GitHub **Settings > Developer settings > OAuth Apps**) with callback `https://<host>/console/auth/callback` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | var, secret | Google sign-in. A Google Cloud OAuth client (Web application) with redirect URI `https://<host>/console/auth/google/callback` |
 | `OPS_ALLOWED_EMAILS`, `AGENT_ADMIN_EMAILS` | var | Verified emails allowed into `/ops`, comma separated (both are read) |
+| `OPS_ALLOWED_EMAIL_DOMAINS` | var | Domains whose verified Google or GitHub emails may use `/ops`, comma separated. No default: unset, nobody is admitted by domain |
 | `OPS_ALLOWED_GITHUB` | var | GitHub logins allowed into `/ops` |
 | `AGENT_ADMIN_ACCESS_TEAM`, `AGENT_ADMIN_ACCESS_AUD` | var | Cloudflare Access in front of `/ops`: `https://<team>.cloudflareaccess.com` and the Access application's AUD tag |
 | `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
 
-`/ops` also accepts `X-Admin-Key`. See [The ingress and your hostname](#the-ingress-and-your-hostname) for the staff
-domains it admits by default.
+`/ops` also accepts `X-Admin-Key`.
 
 ### Billing (Stripe)
 
@@ -432,7 +430,7 @@ tenants whose credit is replenished), `V1_MIGRATION` (above), and the security-s
 ### Tests only
 
 Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`) or meant for the test suite; do not set:
-`ALLOW_MOCK_MODELS` (serves `mock/*` models), `PENDING_COST_RETRY_BASE_MS`, `COMPAT_ANTHROPIC_API_ORIGIN`,
+`ALLOW_DEV_VAULT_SECRET` (`1` runs without `VAULT_SECRET` on a fixed development value), `ALLOW_MOCK_MODELS` (serves `mock/*` models), `PENDING_COST_RETRY_BASE_MS`, `COMPAT_ANTHROPIC_API_ORIGIN`,
 `OPENAI_IMPORT_BASE_URL`, `WEB_SEARCH_EXA_URL`, `WEB_SEARCH_BRAVE_URL`, `WEB_SEARCH_PARALLEL_URL`,
 `VOICE_OPENAI_BASE_URL`, `VOICE_ELEVENLABS_BASE_URL`, `MEDIA_OPENAI_BASE_URL`,
 `CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES`, `CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES`,
@@ -445,9 +443,6 @@ On branches not yet merged; listed so a deploy can plan for them. None breaks a 
 
 | Name | Kind | Branch | What it does |
 | --- | --- | --- | --- |
-| `BROWSER_RUN_ACCOUNT_ID` | var | `claude/browser-sessions` | Your account id. Interactive Kitesurf sessions (`browser_open` and the rest) run on Browser Run's CDP endpoint, which the binding does not expose. Chromium sessions need only `BROWSER` |
-| `BROWSER_RUN_API_TOKEN` | secret | `claude/browser-sessions` | An account API token with only **Account > Browser Run > Write** ("Browser Rendering - Edit" in older dashboards): **Manage Account > Account API Tokens > Create Token > Create Custom Token**. Without both settings, Kitesurf sessions fail with `browser_engine_unsupported` |
-| `BROWSER_RUN_API_BASE`, `BROWSER_ALLOW_LOOPBACK` | var | `claude/browser-sessions` | Tests only |
 | `WARM_POOL_SIZE` | var | `claude/warm-sandboxes` | Started workspace containers kept ready (default `2`, `0` off, at most 20). They run, and bill, while idle |
 | `CAMELFS_VM_KEEPWARM_S` | var | `claude/warm-sandboxes` | Seconds an idle workspace stays paused before it stops (default `0`, at most 540) |
 | `CAMELFS_WARM_POOL_LOCATION` | var | `claude/warm-sandboxes` | A Durable Object location hint for the warm pool (e.g. `wnam`) |
@@ -516,7 +511,10 @@ Errors name what is missing. In a run they are in `error.code`; from the API, in
 | `console_auth_unconfigured` | The ingress lacks `ADMIN_SECRET` or `CONSOLE_SESSION_SECRET` | Put both on the ingress, with the Worker's values |
 | `invite_required` | `SIGNUP_MODE=invite` and no valid invite | Mint one (`POST /v2/admin/ops/invites`) |
 | `unauthorized` on `/v2/tenants` | Wrong or missing `X-Admin-Key` | Use the Worker's `ADMIN_SECRET` |
-| The console or `/healthz` returns your origin's page | The ingress does not know your hostname | [The ingress and your hostname](#the-ingress-and-your-hostname) |
+| `public_hostnames_not_configured` (every ingress request) | The ingress has no `PUBLIC_HOSTNAMES` | Set it to your host(s) |
+| The console or `/healthz` returns your origin's page | The host is not in the ingress's `PUBLIC_HOSTNAMES` | Add it |
+| `vault_secret_missing` | `VAULT_SECRET` is not set on the API Worker | `npx wrangler secret put VAULT_SECRET` (the value sealed keys were made with) |
+| `browser_engine_unsupported` on `browser_open` | Kitesurf sessions without `BROWSER_RUN_ACCOUNT_ID` and `BROWSER_RUN_API_TOKEN` | See [Browser](#browser), or use `engine: "chromium"` |
 | `Cannot connect to the Docker daemon` on deploy | The container image is built locally | Start Docker, or deploy with `--containers-rollout=none` when the image has not changed |
 
 Logs: `npx wrangler tail -c worker/wrangler.mine.jsonc` streams the API Worker's logs; `turnstile_unconfigured`,

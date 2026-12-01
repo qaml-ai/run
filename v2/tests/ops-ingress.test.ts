@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../ingress/index.ts";
 import { sealConsoleSession } from "../ingress/console.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const SESSION_SECRET = "test-ops-session-secret-0123456789abcdef";
 const ADMIN_SECRET = "test-ops-admin-secret-0123456789abcdef";
@@ -29,7 +30,7 @@ test("unauthenticated browser requests to /ops redirect to /console/?next=/ops/ 
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
     LEGACY_ECS_FALLBACK: "0",
-    V2: { fetch: async () => new Response("unexpected", { status: 500 }) },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("unexpected", { status: 500 }) },
   };
 
   const bare = await worker.fetch(new Request("https://run.camelai.com/ops"), env);
@@ -64,7 +65,7 @@ test("unauthenticated browser requests to /ops redirect to /console/?next=/ops/ 
 test("transient operator identity lookup failure returns retryable 503 without clearing credentials", async () => {
   const env = {
     CONSOLE_SESSION_SECRET: SESSION_SECRET, ADMIN_SECRET,
-    V2: { fetch: async () => new Response("temporarily unavailable", { status: 503 }) },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("temporarily unavailable", { status: 503 }) },
   };
   const response = await worker.fetch(new Request("https://run.camelai.com/ops/mcp", {
     method: "POST", headers: { Authorization: "Bearer aro_transient_fixture" },
@@ -83,7 +84,7 @@ test("legacy console identities require sign-in again across every ops route", a
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
     OPS_ALLOWED_GITHUB: "legacy-operator",
-    V2: { fetch: async () => { backendCalls++; return Response.json({ ok: true }); } },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => { backendCalls++; return Response.json({ ok: true }); } },
   };
   const paths = [
     "/ops", "/ops?tab=health&days=7", "/ops/", "/ops/?tab=health&days=7",
@@ -134,7 +135,7 @@ test("non-operator signed-in users and unverified password signups get 403 Forbi
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
     LEGACY_ECS_FALLBACK: "0",
-    V2: { fetch: async () => new Response("unexpected", { status: 500 }) },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("unexpected", { status: 500 }) },
   };
 
   // External Gmail user -> 403 HTML on /ops/, 403 JSON on /ops/api/*
@@ -194,7 +195,7 @@ test("allows @camelai.com / @qaml.ai OAuth, OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITH
     OPS_ALLOWED_EMAILS: "contractor@partner.org",
     OPS_ALLOWED_GITHUB: "MikeyS",
     LEGACY_ECS_FALLBACK: "0",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         const u = new URL(request.url);
         captured.push({
@@ -345,7 +346,7 @@ test("verifies Cloudflare Access RS256 JWT when AGENT_ADMIN_ACCESS_TEAM and AUD 
     AGENT_ADMIN_ACCESS_TEAM: team,
     AGENT_ADMIN_ACCESS_AUD: aud,
     LEGACY_ECS_FALLBACK: "0",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         return Response.json({ viewer: request.headers.get("x-ops-viewer") });
       },
@@ -424,7 +425,7 @@ test("normalizes bare Cloudflare Access team slug and accepts CF_Authorization c
       ADMIN_SECRET,
       AGENT_ADMIN_ACCESS_TEAM: configuredTeam,
       AGENT_ADMIN_ACCESS_AUD: aud,
-      V2: {
+      ...CAMELAI_INGRESS, V2: {
         async fetch(request: Request): Promise<Response> {
           return Response.json({ viewer: request.headers.get("x-ops-viewer") });
         },
@@ -466,7 +467,7 @@ test("console OAuth next parameter accepts /ops/ and rejects external redirects"
     GITHUB_CLIENT_ID: "gh_id",
     GITHUB_CLIENT_SECRET: "gh_sec",
     LEGACY_ECS_FALLBACK: "0",
-    V2: { fetch: async () => new Response("ok") },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("ok") },
   };
 
   const startOps = await worker.fetch(
@@ -492,7 +493,7 @@ test("rejects encoded dot-segment, encoded slash/backslash, and malformed percen
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
     LEGACY_ECS_FALLBACK: "0",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         forwarded.push(new URL(request.url).pathname);
         return Response.json({ ok: true });

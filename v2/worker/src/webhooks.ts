@@ -1,7 +1,7 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { openSecret, randomId, signWebhookPayload } from "./crypto.ts";
+import { openSecret, randomId, signWebhookPayload, vaultSecret } from "./crypto.ts";
 import { getTenantStub, type WebhookView } from "./tenant-do.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
 
@@ -144,7 +144,7 @@ export async function deliverWebhookMessage(
     hooks.map(async (hook) => {
       if (!webhookSubscribes(hook.events, item.eventType)) return;
       const safeUrl = assertSafeWebhookUrl(hook.url, env).toString();
-      const secret = await openSecret(hook.sealedSecret, env.VAULT_SECRET);
+      const secret = await openSecret(hook.sealedSecret, vaultSecret(env));
       const { signature, timestamp } = await signWebhookPayload(envelope, secret);
 
       const res = await fetchWithoutRedirects(fetch, safeUrl, {
@@ -206,7 +206,7 @@ export async function deliverChannelReplyMessage(
   };
 
   if (item.sealedSecret) {
-    const secret = await openSecret(item.sealedSecret, env.VAULT_SECRET);
+    const secret = await openSecret(item.sealedSecret, vaultSecret(env));
     const { signature } = await signWebhookPayload(payload, secret);
     headers["X-CamelRun-Signature"] = signature;
   }

@@ -1,6 +1,5 @@
 import {
   SCAN_LOGIN_HASH_HEADER,
-  SCAN_LOGIN_HOST,
   SCAN_LOGIN_IP_HEADER,
   SCAN_LOGIN_PATH,
   SCAN_LOGIN_PROOF_HEADER,
@@ -10,8 +9,9 @@ import {
   scanLoginTokenHash,
   scanLoginUnavailable,
 } from "../shared/scan-login.ts";
+import { primaryHostname, type PublicHostsEnv } from "../shared/public-hosts.ts";
 
-export interface ScanLoginEdgeEnv {
+export interface ScanLoginEdgeEnv extends PublicHostsEnv {
   SCAN_LOGIN_SECRET?: string;
   V2: { fetch(request: Request): Promise<Response> };
 }
@@ -19,7 +19,8 @@ export interface ScanLoginEdgeEnv {
 export async function handleScanLoginEdge(request: Request, env: ScanLoginEdgeEnv): Promise<Response> {
   const url = new URL(request.url);
   const secret = env.SCAN_LOGIN_SECRET?.trim();
-  if (!secret || url.origin !== `https://${SCAN_LOGIN_HOST}` || url.pathname !== SCAN_LOGIN_PATH || request.method !== "GET") {
+  const host = primaryHostname(env);
+  if (!secret || !host || url.origin !== `https://${host}` || url.pathname !== SCAN_LOGIN_PATH || request.method !== "GET") {
     return scanLoginNotFound();
   }
 

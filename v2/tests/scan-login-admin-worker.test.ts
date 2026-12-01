@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
+import { CAMELAI_HOSTS } from "./helpers/public-hosts.ts";
+import { parseJsonc } from "../scripts/check-worker-config.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const origin = "https://run.camelai.com";
@@ -46,7 +48,7 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
     "--loader:.md=text", "--loader:.txt=text",
     "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${ingressBundle}`,
   ], { cwd: root, stdio: "pipe" });
-  const ingressConfig = JSON.parse(readFileSync(join(root, "ingress/wrangler.jsonc"), "utf8")) as {
+  const ingressConfig = parseJsonc(readFileSync(join(root, "ingress/wrangler.jsonc"), "utf8")) as {
     compatibility_date: string;
     compatibility_flags?: string[];
   };
@@ -82,6 +84,7 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
         env: {
           ADMIN_SECRET: textBinding(adminSecret),
           SCAN_LOGIN_ADMIN_TOKEN: textBinding(adminToken),
+          PUBLIC_HOSTNAMES: textBinding(CAMELAI_HOSTS),
           V2: { type: "worker", worker: runtimeName },
         },
       } },
@@ -98,6 +101,7 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
           CONSOLE_SESSION_SECRET: textBinding("fixture-scan-session-key"),
           SCAN_LOGIN_ADMIN_TOKEN: textBinding(adminToken),
           SCAN_LOGIN_USER: textBinding(tenantId),
+          PUBLIC_HOSTNAMES: textBinding(CAMELAI_HOSTS),
           SCAN_LOGIN_SECRET: textBinding("fixture-scan-hmac-key"),
           SCAN_LOGIN_IPS: textBinding("192.0.2.1"),
         },

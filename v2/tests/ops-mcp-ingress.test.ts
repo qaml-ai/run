@@ -6,6 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import worker, { type Env } from "../ingress/index.ts";
 import { sealConsoleSession, type SessionPayload } from "../ingress/console.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const ENDPOINT = "https://run.camelai.com/ops/mcp";
 const ADMIN_SECRET = "test-mcp-admin-secret-0123456789abcdef";
@@ -39,7 +40,7 @@ function environment(body: unknown = { ok: true }, status = 200) {
   const env: Env = {
     ADMIN_SECRET,
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         calls.push(request);
         return Response.json(body, { status });
@@ -55,7 +56,7 @@ function oauthEnvironment(identity: unknown, identityStatus = 200) {
   const env: Env = {
     ADMIN_SECRET,
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         if (new URL(request.url).pathname === OAUTH_IDENTITY_PATH) {
           identityCalls.push(request);
@@ -280,7 +281,7 @@ test("ops authorization clears both session cookie paths whenever the issuer req
       const env: Env = {
         ADMIN_SECRET,
         CONSOLE_SESSION_SECRET: SESSION_SECRET,
-        V2: {
+        ...CAMELAI_INGRESS, V2: {
           async fetch(request: Request): Promise<Response> {
             calls.push(request);
             return new Response(null, {
@@ -557,7 +558,7 @@ test("the SDK HTTP client discovers ops OAuth and requests the ops resource", as
   const discoveryPaths: string[] = [];
   const env: Env = {
     ADMIN_SECRET,
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         const path = new URL(request.url).pathname;
         discoveryPaths.push(path);

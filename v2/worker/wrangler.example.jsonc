@@ -13,6 +13,10 @@
   ],
   // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
   "vars": {
+    // Your public hostname(s), comma-separated, primary first. Required by the ingress; the Worker uses it for OAuth.
+    "PUBLIC_HOSTNAMES": "run.example.com",
+    // Your staff email domains (exempt from new-tenant quotas, staff in ops). Empty: none.
+    "OPS_INTERNAL_DOMAINS": "",
     // Sign-up: invite-only until you open it (open | oauth_only | invite).
     "SIGNUP_MODE": "invite",
     // camelAI's own v1 account migration. Leave it off.

@@ -3,12 +3,13 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import worker from "../ingress/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 test("dispatches native, compatibility, and Hosted MCP requests directly to V2 on both API hosts", async t => {
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const nativeResponse = new Response(JSON.stringify({ ok: true }), { status: 200 });
   const native = t.mock.fn(async (_request: Request) => nativeResponse);
-  const env = { V2: { fetch: native } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
 
   const cases: Array<[string, RequestInit?]> = [
     ["/v2"],
@@ -45,7 +46,7 @@ test("dispatches native, compatibility, and Hosted MCP requests directly to V2 o
 test("legacy webhook routing is POST-only and restricted to API hosts", async t => {
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const native = t.mock.fn(async (_request: Request) => new Response(null, { status: 202 }));
-  const env = { V2: { fetch: native } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
   const path = "/channels/webhook/ch_8e5cb819d504259d334e";
   const response = await worker.fetch(new Request(`https://agents.camelai.dev${path}`, { method: "POST", body: "{}" }), env);
   assert.equal(response.status, 202);
@@ -58,7 +59,7 @@ test("legacy webhook routing is POST-only and restricted to API hosts", async t 
 test("returns HTTP 410 V1_OPERATION_RETIRED for retired legacy API paths on API hosts", async t => {
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const native = t.mock.fn(async (_request: Request) => new Response(null));
-  const env = { V2: { fetch: native } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
 
   for (const host of ["run.camelai.com", "agents.camelai.dev"]) {
     for (const path of ["/v1", "/v1/agents", "/v1/models", "/%76%31/agents", "/clients/old"]) {
@@ -101,7 +102,7 @@ test("serves the bundled v2 onboarding documents on both API hosts", async (t) =
 
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const native = t.mock.fn(async (_request: Request) => new Response(null));
-  const env = { V2: { fetch: native } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
   for (const host of ["run.camelai.com", "agents.camelai.dev"]) {
     for (const { path, type } of docs) {
       for (const method of ["GET", "HEAD"]) {
@@ -122,7 +123,7 @@ test("serves the bundled v2 onboarding documents on both API hosts", async (t) =
 test("handles API-host root/docs redirects, health, and 404 without hitting dead origin", async t => {
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const native = t.mock.fn(async (_request: Request) => new Response(JSON.stringify({ ok: true }), { status: 200 }));
-  const env = { V2: { fetch: native } };
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: native } };
 
   const root = await worker.fetch(new Request("https://run.camelai.com/"), env);
   assert.equal(root.status, 302);
