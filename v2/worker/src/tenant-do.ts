@@ -283,6 +283,10 @@ export function isScanLoginTenantId(tenantId: string): boolean {
 const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
 const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 
+/** One facade document (an agent version, an environment, a session) and how many one namespace may hold. */
+const COMPAT_DOC_MAX_BYTES = 512 * 1024;
+const COMPAT_DOCS_PER_NAMESPACE = 100_000;
+
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
   private abuseState?: TenantAbuseControls;
@@ -372,6 +376,17 @@ export class TenantDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS compat_docs (
+        namespace TEXT NOT NULL,
+        id TEXT NOT NULL,
+        parent TEXT,
+        doc_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (namespace, id)
+      );
+      CREATE INDEX IF NOT EXISTS compat_docs_by_created ON compat_docs (namespace, created_at, id);
+      CREATE INDEX IF NOT EXISTS compat_docs_by_parent ON compat_docs (namespace, parent, created_at, id);
       CREATE TABLE IF NOT EXISTS skills (
         slug TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -2164,6 +2179,103 @@ export class TenantDO extends DurableObject<Env> {
     if (existing.length === 0) return false;
     this.ctx.storage.sql.exec(`DELETE FROM definitions WHERE slug = ?1`, slug);
     return true;
+  }
+
+  // ---- 4a. Compatibility-layer documents (the `/anthropic/v1/*` facade's agents, environments, sessions) ----
+  //
+  // Each tenant's documents live in its own TenantDO, so one tenant can never name another's. Nothing secret is
+  // stored here: the facade drops credentials before it writes (see worker/src/compat/anthropic/).
+
+  async compatPut(
+    namespace: string,
+    id: string,
+    doc: Record<string, unknown>,
+    parent?: string | null,
+    opts?: { ifAbsent?: boolean },
+  ): Promise<{ createdAt: number; updatedAt: number; written: boolean }> {
+    this.requireProfile();
+    const json = JSON.stringify(doc);
+    if (json.length > COMPAT_DOC_MAX_BYTES) {
+      throw new ApiError(413, "compat_doc_too_large", `Compatibility object exceeds ${COMPAT_DOC_MAX_BYTES} bytes`);
+    }
+    const sql = this.ctx.storage.sql;
+    const existing = sql
+      .exec<{ created_at: number }>(`SELECT created_at FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id)
+      .toArray()[0];
+    if (existing && opts?.ifAbsent) return { createdAt: existing.created_at, updatedAt: existing.created_at, written: false };
+    if (!existing) {
+      const count = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM compat_docs WHERE namespace = ?1`, namespace).one().n;
+      if (count >= COMPAT_DOCS_PER_NAMESPACE) {
+        throw new ApiError(429, "compat_doc_limit", `This account has reached ${COMPAT_DOCS_PER_NAMESPACE} ${namespace} objects`);
+      }
+    }
+    const now = Date.now();
+    sql.exec(
+      `INSERT INTO compat_docs (namespace, id, parent, doc_json, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+       ON CONFLICT(namespace, id) DO UPDATE SET doc_json = excluded.doc_json, parent = excluded.parent,
+         updated_at = excluded.updated_at`,
+      namespace,
+      id,
+      parent ?? null,
+      json,
+      now,
+    );
+    return { createdAt: existing?.created_at ?? now, updatedAt: now, written: true };
+  }
+
+  async compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> {
+    if (!this.readProfileOrNull()) return null;
+    const row = this.ctx.storage.sql
+      .exec<{ doc_json: string }>(
+        `SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`,
+        namespace,
+        id,
+      )
+      .toArray()[0];
+    return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+  }
+
+  /** Lists by creation order; `after` is an opaque `${createdAt}:${id}` cursor from a previous page. */
+  async compatList(
+    namespace: string,
+    opts?: { parent?: string; limit?: number; after?: string; order?: "asc" | "desc" },
+  ): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> {
+    this.requireProfile();
+    const limit = Math.min(Math.max(Math.floor(opts?.limit ?? 20), 1), 1000);
+    const desc = opts?.order === "desc";
+    const sep = opts?.after ? opts.after.indexOf(":") : -1;
+    const afterTs = sep > 0 ? Number(opts!.after!.slice(0, sep)) : NaN;
+    const afterId = sep > 0 ? opts!.after!.slice(sep + 1) : "";
+    const hasAfter = Number.isFinite(afterTs);
+    const cmp = desc ? "<" : ">";
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; doc_json: string; created_at: number }>(
+        `SELECT id, doc_json, created_at FROM compat_docs
+         WHERE namespace = ?1
+           AND (?2 IS NULL OR parent = ?2)
+           AND (?3 = 0 OR (created_at, id) ${cmp} (?4, ?5))
+         ORDER BY created_at ${desc ? "DESC" : "ASC"}, id ${desc ? "DESC" : "ASC"}
+         LIMIT ?6`,
+        namespace,
+        opts?.parent ?? null,
+        hasAfter ? 1 : 0,
+        hasAfter ? afterTs : 0,
+        afterId,
+        limit + 1,
+      )
+      .toArray();
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      docs: page.map((r) => JSON.parse(r.doc_json) as Record<string, unknown>),
+      next: rows.length > limit && last ? `${last.created_at}:${last.id}` : null,
+    };
+  }
+
+  async compatDelete(namespace: string, id: string): Promise<boolean> {
+    this.requireProfile();
+    return this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
   }
 
   // ---- 4b. Tenant-Scoped Skills ----

@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { ToolExecutionApi, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import type { SignalKey, ToolExecutionApi, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import { ClientToolResult, WebhookToolCallback } from "./park-signals.ts";
 
 /** How long a WebSocket client tool call, or an async webhook tool, may stay parked (as the old in-memory timer did). */
@@ -176,4 +176,99 @@ export async function executeAsyncWebhookTool(opts: {
     // plain text is a result too
   }
   return opts.format(value);
+}
+
+/** A client-executed tool may wait as long as a person would (the `ask_human` default). */
+export const CLIENT_TOOL_TIMEOUT_MS = 14 * 24 * 60 * 60_000;
+
+export type ClientToolCheckpoint = { inputId: string };
+
+/** What a client-executed tool needs from the human-input machinery (`createCamelRunHumanExtension` uses the same). */
+export interface ClientToolInputs {
+  /** Records the pending `question` input and pauses the run (`input_required`, slot released). */
+  onInputRequired(event: {
+    inputId: string;
+    taskId: number;
+    conversationId: number;
+    toolCallId: string;
+    toolName: string;
+    kind: "question";
+    prompt: Record<string, unknown>;
+    expiresAt: number;
+  }): Promise<void>;
+  /** The park woke expired: mark the row and let the run go on (pi owns the expiry). */
+  onInputExpired(inputId: string): Promise<void>;
+  /** Reads `HumanInputSignal.key(inputId)` (kept out of this module to avoid an import cycle with extensions.ts). */
+  readAnswer(
+    inputId: string,
+  ): Promise<{ kind: "value"; value: { approved?: boolean; answer?: unknown } } | { kind: "expired" } | undefined>;
+  /** `HumanInputSignal.key(inputId)`. */
+  signalKey(inputId: string): SignalKey<unknown>;
+}
+
+/**
+ * A custom tool with `client: true` that no connected WebSocket client registered: the caller runs it.
+ *
+ * The call parks on a pi signal, as the WebSocket and async-webhook tools do, but on the human-input signal and its
+ * `inputs` row rather than on `ClientToolResult`. A client result can take as long as a person (Managed Agents
+ * sessions idle on `requires_action` until the client answers), so it needs what an input has and a bare park does
+ * not: the run reads `input_required`, its concurrency slot is released, `wait: true` callers return, the answer
+ * goes through `POST /v2/agents/:idOrKey/inputs/:inputId` with its actor check, and pi owns the expiry.
+ *
+ * The input id and the deadline are memoized, so a rerun of the fresh-call branch (a crash before the park
+ * committed, or a registry change) keeps the first ones, and `INSERT OR IGNORE` keeps the row it wrote.
+ */
+export async function executeClientTool(opts: {
+  name: string;
+  args: Record<string, unknown>;
+  api: Api;
+  context: Context;
+  inputs: ClientToolInputs;
+  newInputId: () => string;
+  format: (result: unknown) => ToolExecutionResult;
+  timeoutMs?: number;
+}): Promise<ToolExecutionResult | ToolPark<ClientToolCheckpoint>> {
+  const { api, context, name, inputs } = opts;
+  if (!api.wake) {
+    const inputId = await api.memo(`client_tool.inputId:${api.callId}`, opts.newInputId(), context);
+    const expiresAt = await api.memo(
+      `client_tool.until:${api.callId}`,
+      api.now() + (opts.timeoutMs ?? CLIENT_TOOL_TIMEOUT_MS),
+      context,
+    );
+    await inputs.onInputRequired({
+      inputId,
+      taskId: api.taskId,
+      conversationId: api.conversationId,
+      toolCallId: api.callId,
+      toolName: name,
+      kind: "question",
+      prompt: { clientTool: true, tool: name, args: opts.args },
+      expiresAt,
+    });
+    return {
+      kind: "sleep",
+      checkpoint: { inputId },
+      signals: [inputs.signalKey(inputId)],
+      until: expiresAt,
+    };
+  }
+  const checkpoint = api.checkpoint as ClientToolCheckpoint | undefined;
+  const inputId =
+    checkpoint?.inputId ?? ((await api.memo(`client_tool.inputId:${api.callId}`, context)) as string | undefined) ?? "";
+  const sig = inputId ? await inputs.readAnswer(inputId) : undefined;
+  if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
+    if (inputId) await inputs.onInputExpired(inputId);
+    return {
+      isError: true,
+      output: [{ type: "text", text: `Client tool '${name}' expired before the client returned a result.` }],
+    };
+  }
+  if (sig.value.approved === false) {
+    return { isError: true, output: [{ type: "text", text: `Client tool '${name}' was declined by the client.` }] };
+  }
+  const answer = sig.value.answer;
+  const formatted = opts.format(answer ?? null);
+  const isError = Boolean(answer && typeof answer === "object" && (answer as { is_error?: unknown }).is_error === true);
+  return isError ? { ...formatted, isError: true } : formatted;
 }

@@ -2545,6 +2545,9 @@ export class AgentDO extends DurableObject<Env> {
         ? incoming.toolIdentity ?? undefined
         : existing?.toolIdentity,
       builtins: incoming.builtins ?? existing?.builtins ?? [],
+      ...((incoming.approvalRequired ?? existing?.approvalRequired)?.length
+        ? { approvalRequired: [...(incoming.approvalRequired ?? existing?.approvalRequired ?? [])] }
+        : {}),
       skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
       queue: {
         mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
@@ -2885,6 +2888,7 @@ export class AgentDO extends DurableObject<Env> {
       mcpServers: cfg.mcpServers,
       toolIdentity: cfg.toolIdentity,
       builtins: cfg.builtins,
+      approvalRequired: cfg.approvalRequired ?? [],
       skills: cfg.skills ?? [],
       queue: cfg.queue,
       repoId: cfg.repoId,
@@ -3372,7 +3376,7 @@ export class AgentDO extends DurableObject<Env> {
 
   async respondToInput(
     inputId: string,
-    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string },
+    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string },
     trustedResponder = false,
   ): Promise<RunRecord> {
     if (this.destroying) {

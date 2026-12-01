@@ -24,6 +24,7 @@ import {
   type Registry,
   type SubmissionId,
   type TaskId,
+  type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolRegistration,
   type UserInput,
@@ -73,7 +74,14 @@ import {
 } from "./output-grader.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
-import { executeAsyncWebhookTool, executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import {
+  executeAsyncWebhookTool,
+  executeClientTool,
+  executeWebSocketTool,
+  MAX_PARKED_RESULT_BYTES,
+  type ClientToolInputs,
+  type ParkMarker,
+} from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
@@ -324,6 +332,12 @@ function commonPrefixLength(left: string, right: string): number {
 function tryParseStructuredOutput(text: string): unknown {
   const parsed = parseStructuredAnswer(text);
   return parsed.ok ? parsed.value : null;
+}
+
+/** `approvalRequired` entries are exact tool names, or a prefix ending in `*` (`docs__*` covers an MCP server). */
+export function approvalListMatches(list: readonly string[] | undefined, toolName: string): boolean {
+  if (!list?.length) return false;
+  return list.some((entry) => (entry.endsWith("*") ? toolName.startsWith(entry.slice(0, -1)) : entry === toolName));
 }
 
 function formatCustomToolOutput(result: unknown): ToolExecutionResult {
@@ -1025,6 +1039,16 @@ export class PiAgentEngine {
         }),
       clear: (taskId, answered) => host.clearParked?.(taskId, answered),
     };
+    const clientInputs = (
+      api: ToolExecutionApi<import("@earendil-works/chord/json").JsonValue, import("@earendil-works/chord/json").JsonValue>,
+      context: import("@earendil-works/chord/context").Context,
+    ): ClientToolInputs => ({
+      onInputRequired: (ev) => this.handleInputRequired(ev),
+      onInputExpired: (inputId) => this.handleInputExpired(inputId),
+      readAnswer: (inputId) => api.readSignal(HumanInputSignal, inputId, context),
+      signalKey: (inputId) => HumanInputSignal.key(inputId),
+    });
+    const cancelClientInput = (inputId: string) => this.handleInputCancelled(inputId);
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
       tools.push(
@@ -1088,6 +1112,16 @@ export class PiAgentEngine {
                 dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
                 format: formatCustomToolOutput,
               });
+            } else if (spec.client) {
+              return executeClientTool({
+                name: spec.name,
+                args: (args ?? {}) as Record<string, unknown>,
+                api,
+                context,
+                inputs: clientInputs(api, context),
+                newInputId: () => `inp_${randomId("c", 8)}`,
+                format: formatCustomToolOutput,
+              });
             } else {
               throw new Error(
                 `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
@@ -1095,6 +1129,11 @@ export class PiAgentEngine {
             }
 
             return formatCustomToolOutput(result);
+          },
+          async cancel(_args, api) {
+            // A client-executed call parked on its input: the input goes with it.
+            const inputId = (api.checkpoint as { inputId?: unknown } | undefined)?.inputId;
+            if (typeof inputId === "string" && inputId) cancelClientInput(inputId);
           },
         }) as unknown as ToolRegistration,
       );
@@ -1209,7 +1248,9 @@ export class PiAgentEngine {
           requiresApproval: (toolName) => {
             const curCfg = this.host.readConfigOrNull();
             const custom = curCfg?.tools?.find((t) => t.name === toolName);
-            return Boolean(custom?.requiresApproval);
+            // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
+            if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
+            return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
           },
           onInputRequired: (ev) => this.handleInputRequired(ev),
           onInputCancelled: (inputId) => this.handleInputCancelled(inputId),
@@ -3065,7 +3106,7 @@ export class PiAgentEngine {
       pending_turn_json: string | null;
       expires_at: number;
     },
-    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string },
+    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string },
     trustedResponder = false,
   ): Promise<RunRecord> {
     const parsedMeta = inputRow.pending_turn_json ? JSON.parse(inputRow.pending_turn_json) : null;
@@ -3080,6 +3121,18 @@ export class PiAgentEngine {
       throw new ApiError(400, "invalid_approval", "Approve or decline the tool explicitly");
     }
     const approved = body?.approved ?? true;
+    if (body?.message !== undefined && (typeof body.message !== "string" || body.message.length > 4_000)) {
+      throw new ApiError(400, "invalid_request", "`message` must be a string of at most 4000 characters");
+    }
+    // The answer lives in the parked task's record (a SQLite cell holds 2 MB): bound it like a parked tool result.
+    const answerBytes = body?.answer === undefined ? 0 : (JSON.stringify(body.answer)?.length ?? 0);
+    if (answerBytes > MAX_PARKED_RESULT_BYTES) {
+      throw new ApiError(
+        413,
+        "input_answer_too_large",
+        `The answer is too large (${answerBytes} bytes; the limit is ${MAX_PARKED_RESULT_BYTES})`,
+      );
+    }
     if (parsedMeta.mcpInput && !trustedResponder) {
       throw new ApiError(403, "forbidden", "A tenant credential must respond to signed tool inputs");
     }
@@ -3124,6 +3177,7 @@ export class PiAgentEngine {
         ...(body?.answer !== undefined ? { answer: body.answer as import("@earendil-works/chord/json").JsonValue } : {}),
         action: approved ? "accept" : "decline",
         ...(body?.actor ? { actor: body.actor } : {}),
+        ...(body?.message ? { message: body.message } : {}),
         at: answeredAt,
       },
     );
@@ -4006,8 +4060,12 @@ export class PiAgentEngine {
       }
       throw new ApiError(404, "unknown_tool", `Tool '${toolName}' is not registered on this agent`);
     }
-    if (cfg.tools?.find((t) => t.name === toolName)?.requiresApproval) {
+    const customSpec = cfg.tools?.find((t) => t.name === toolName);
+    if (customSpec?.requiresApproval || approvalListMatches(cfg.approvalRequired, toolName)) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive approval`);
+    }
+    if (customSpec?.client && !customSpec.url) {
+      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
     }
     let standaloneByok: boolean | undefined;
     if (toolName === "bash") {

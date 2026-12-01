@@ -1147,6 +1147,21 @@ app.post("/v2/repos/:repoId/restore", async (c) => {
 
 // ---- 3. Durable Keyed Agents (`/v2/agents`, Native AgentDO RPC) ----
 
+/** `approvalRequired`: up to 256 tool names (or `prefix*`), each 1-128 characters of `[A-Za-z0-9_.:*-]`. */
+function normalizeApprovalRequired(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > 256) {
+    throw new ApiError(400, "invalid_request", "`approvalRequired` must be an array of at most 256 tool names");
+  }
+  const out = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$/.test(entry)) {
+      throw new ApiError(400, "invalid_request", "`approvalRequired` entries are tool names, optionally ending in `*`");
+    }
+    out.add(entry);
+  }
+  return [...out];
+}
+
 async function getAgentTarget(
   env: Env,
   req: Request,
@@ -1194,6 +1209,9 @@ app.put("/v2/agents/:key", async (c) => {
   }
   if (input.skills !== undefined) {
     input.skills = normalizeSkillSelectors(input.skills);
+  }
+  if (input.approvalRequired !== undefined) {
+    input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
   }
   if (input.compactThresholdTokens !== undefined) {
     if (
@@ -1288,6 +1306,7 @@ app.put("/v2/agents/:key", async (c) => {
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
         toolIdentity: identity,
         builtins: input.builtins ?? defCfg?.builtins,
+        approvalRequired: input.approvalRequired ?? defCfg?.approvalRequired,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
         queue: queueCfg,
         repoId: prep.repoId,
@@ -1592,6 +1611,7 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", async (c) => {
     answer?: unknown;
     wait?: boolean;
     actor?: string;
+    message?: string;
   };
   if (body.actor !== undefined && auth.kind !== "tenant") {
     throw new ApiError(403, "forbidden", "A tenant credential is required to set the input actor");
