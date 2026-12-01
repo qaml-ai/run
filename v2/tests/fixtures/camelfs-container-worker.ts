@@ -1,6 +1,6 @@
 import app, { type CamelfsLineageDO, type CamelfsContainerDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
-import { ApiError } from "../../worker/src/types.ts";
+import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
 
 export * from "../../worker/src/index.ts";
@@ -62,7 +62,8 @@ async function asJson(fn: () => Promise<unknown>): Promise<Response> {
   try {
     return Response.json(await fn());
   } catch (err) {
-    const e = err instanceof ApiError ? err : null;
+    // An ApiError thrown in a DO arrives here through RPC; extractApiError recovers its status and code.
+    const e = extractApiError(err);
     return Response.json({ error: { code: e?.code ?? "error", message: String(err) } }, { status: e?.status ?? 500 });
   }
 }
