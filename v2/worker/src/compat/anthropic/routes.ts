@@ -79,6 +79,7 @@ import {
   type ModelRoute,
   type PendingInput,
 } from "./mapping.ts";
+import { environmentWorkspace, sessionWorkspace } from "./workspace.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
@@ -1579,6 +1580,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       type: "environment",
       updated_at: now,
     };
+    environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
     await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
     return envResponse(c, environment);
   }));
@@ -1599,6 +1601,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (body.description !== undefined) next.description = typeof body.description === "string" ? body.description : null;
     if (body.config !== undefined && body.config !== null) next.config = normalizeEnvConfig(body.config);
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, env.metadata as Record<string, string>);
+    environmentWorkspace(next.metadata);
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     return envResponse(c, next);
   }));
@@ -1695,9 +1698,15 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;
-    // The environment's networking is read once, here: the session keeps it, as its agent config is kept.
+    // The environment's networking and workspace policy are read once, here: the session keeps them, as its agent
+    // config is kept.
     const network = sessionNetwork(env, snapshot);
-    const config = { ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) }), ...(network ? { network } : {}) };
+    const workspace = sessionWorkspace(env);
+    const config = {
+      ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) }),
+      ...(network ? { network } : {}),
+      ...(workspace ? { workspace } : {}),
+    };
     const now = new Date().toISOString();
     const doc: SessionDoc = {
       session: {

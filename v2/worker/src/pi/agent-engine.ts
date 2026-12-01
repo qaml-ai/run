@@ -54,6 +54,7 @@ import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath, vmPrewarmEnabled } from "../camelfs.ts";
+import { isRestricted } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
@@ -96,6 +97,7 @@ import {
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import {
   executeAsyncWebhookTool,
   executeClientTool,
@@ -859,26 +861,30 @@ export class PiAgentEngine {
       tmpEntries: this.tmpEntries,
       ensureRepo: () => this.host.ensureAgentRepository(),
       getNetwork: () => this.host.getConfig().network,
+      // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
+      getWorkspaceAccess: () => this.host.getConfig().workspace,
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
-      getVmSession: (branch) => {
+      getVmSession: (branch, policyKey) => {
         const row = sql
           .exec<{ vm_id: string; lease_expires_at: number }>(
-            `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 LIMIT 1`,
+            `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
             branch,
+            policyKey,
           )
           .toArray()[0];
         return row ? { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at } : null;
       },
-      saveVmSession: (branch, vmId, leaseExpiresAt) => {
+      saveVmSession: (branch, vmId, leaseExpiresAt, policyKey) => {
         sql.exec(
-          `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
-           VALUES (?1, ?2, ?3)
-           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at`,
+          `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
+           VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
           branch,
           vmId,
           leaseExpiresAt,
+          policyKey,
         );
         void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
       },
@@ -948,14 +954,18 @@ export class PiAgentEngine {
         holder: cfg.id,
         leaseS: 600,
         ...(cfg.network ? { network: cfg.network } : {}),
+        ...(isRestricted(cfg.workspace) ? { access: cfg.workspace } : {}),
       });
+      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined);
+      assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
       this.host.ctx.storage.sql.exec(
-        `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at`,
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
         branch,
         booted.vmId,
         booted.leaseExpiresAt,
+        sandboxPolicyKey(policy),
       );
       void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
       this.vmWarmAt = Date.now();
@@ -1868,6 +1878,7 @@ export class PiAgentEngine {
           tenantId: cfg.tenantId,
           agentId: cfg.id,
           ensureRepo: () => this.host.ensureAgentRepository(),
+          getWorkspaceAccess: () => this.host.getConfig().workspace,
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
         }),
@@ -1891,6 +1902,7 @@ export class PiAgentEngine {
           tenantId: cfg.tenantId,
           agentId: cfg.id,
           ensureRepo: () => this.host.ensureAgentRepository(),
+          getWorkspaceAccess: () => this.host.getConfig().workspace,
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
           onBrowserUsage: (usage, callId, response) => this.recordBrowserUsage(usage, callId, response),

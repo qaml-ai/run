@@ -30,7 +30,8 @@ import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
+import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed, SANDBOX_POLICY_VERSION, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -81,6 +82,7 @@ import { runScheduledMonitoring } from "./canary.ts";
 import { deepHealth } from "./health-deep.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
+import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -1386,6 +1388,9 @@ export async function upsertKeyedAgent(
   if (input.network !== undefined) {
     input.network = normalizeNetworkPolicy(input.network);
   }
+  if (input.workspace !== undefined && input.workspace !== null) {
+    input.workspace = normalizeWorkspaceAccess(input.workspace);
+  }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
@@ -1469,9 +1474,35 @@ export async function upsertKeyedAgent(
         }
       : undefined;
 
+  // Sandbox policies are confirmed before anything runs (lib/sandbox-policy.ts). An unconfirmed one leaves nothing
+  // runnable: the agent's object is asked first, before any config is written, and anything this upsert created is
+  // removed again if the stored config does not confirm the policy.
+  const wantNetwork = input.network !== undefined ? input.network : defCfg?.network !== undefined ? normalizeNetworkPolicy(defCfg.network) : undefined;
+  const wantWorkspace = input.workspace !== undefined && input.workspace !== null && isRestricted(input.workspace) ? input.workspace : undefined;
+  const agentStub = getAgentStub(env, prep.agentId);
+  const undoUnconfirmed = async () => {
+    if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
+    if (prep.created) {
+      await agentStub.destroyAgent().catch(() => {});
+      await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
+    }
+  };
+  if (wantNetwork || wantWorkspace) {
+    const support = await agentStub.sandboxPolicySupport().catch(() => null);
+    if (!support || !(support.version >= SANDBOX_POLICY_VERSION)) {
+      await undoUnconfirmed();
+      throw new ApiError(
+        503,
+        "sandbox_policy_unconfirmed",
+        `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${wantNetwork ? "network" : "workspace"} ` +
+          "policy cannot be applied; nothing was changed. Retry shortly",
+      );
+    }
+  }
+
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
   try {
-    initResult = await getAgentStub(env, prep.agentId).initAgent(
+    initResult = await agentStub.initAgent(
       {
         id: prep.agentId,
         tenantId: prep.tenantId,
@@ -1530,6 +1561,7 @@ export async function upsertKeyedAgent(
             : defCfg?.search !== undefined && defCfg.search !== null
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
+        ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1559,6 +1591,24 @@ export async function upsertKeyedAgent(
     throw err;
   }
   opts.mark?.("init");
+  // The agent's object must have stored the sandbox policy it was given. An AgentDO still on code from before
+  // network or workspace policies drops the field and would run unrestricted (lib/sandbox-policy.ts).
+  {
+    const stored = initResult.config;
+    try {
+      assertSandboxPolicyConfirmed(
+        "the agent",
+        sandboxPolicyKeys(wantNetwork ?? null, wantWorkspace),
+        {
+          networkKey: wantNetwork ? (stored.network ? sandboxNetworkKey(stored.network) : undefined) : "",
+          accessKey: wantWorkspace ? (stored.workspace ? workspaceAccessKey(stored.workspace) : undefined) : "",
+        },
+      );
+    } catch (err) {
+      await undoUnconfirmed();
+      throw err;
+    }
+  }
 
   return {
     body: {

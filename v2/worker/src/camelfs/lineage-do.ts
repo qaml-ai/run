@@ -26,7 +26,17 @@ import {
   PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
+import {
+  accessFromKey,
+  deniedWritePath,
+  isRestricted,
+  normalizeWorkspaceAccess,
+  workspaceAccessKey,
+  workspaceReadOnlyError,
+  type WorkspaceAccess,
+} from "../lib/workspace-access.ts";
 import {
   base64ToBytes,
   buildReadResponse,
@@ -95,6 +105,8 @@ interface VmRow {
   paused_at: number;
   /** `sandboxNetworkKey` of the policy the VM was booted under ("" unrestricted). */
   network_key: string;
+  /** `workspaceAccessKey` of the read-only policy the VM was mounted under ("" writable). */
+  access_key: string;
 }
 
 interface ContainerDeltaResponse {
@@ -164,6 +176,8 @@ export interface BootVmInput {
   env?: Record<string, string>;
   /** Egress limits for the VM's container (absent: unrestricted). A running VM under another policy is replaced. */
   network?: NetworkPolicy;
+  /** Read-only workspace or paths, enforced by the container's mounts. A running VM under another policy is replaced. */
+  access?: WorkspaceAccess;
 }
 
 const encoder = new TextEncoder();
@@ -460,6 +474,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("network_key")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN network_key TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!vmColumns.has("access_key")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN access_key TEXT NOT NULL DEFAULT ''`);
     }
   }
 
@@ -1443,6 +1460,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const runningVm = this.getRunningVmByRef(refName);
+    if (runningVm && runningVm.holder === holder) {
+      // The holder's sandbox is read-only (in whole or in part): its file tools cannot write there either.
+      const denied = deniedWritePath(accessFromKey(runningVm.access_key), req);
+      if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
+    }
     if (runningVm && runningVm.holder !== holder) {
       if (runningVm.lease_expires_at <= now) {
         await this.stopVmInternal(runningVm.vm_id, true, { force: true });
@@ -1850,6 +1872,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const runningVm = this.getRunningVmByRef(refName);
+    if (runningVm?.holder === holder && isRestricted(accessFromKey(runningVm.access_key))) {
+      // A restore rewrites the whole tree, read-only paths included.
+      throw workspaceReadOnlyError();
+    }
     if (runningVm) {
       if (runningVm.holder !== holder && runningVm.lease_expires_at > now) {
         throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${runningVm.holder}"`);
@@ -1976,12 +2002,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
     const network = req.network ? normalizeNetworkPolicy(req.network) : null;
     const networkKey = sandboxNetworkKey(network);
+    const access = normalizeWorkspaceAccess(req.access);
+    const accessKey = workspaceAccessKey(access);
 
     await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
     lap("admissionMs");
     let existing = this.getRunningVmByRef(refName);
-    if (existing && existing.holder === holder && (existing.network_key ?? "") !== networkKey) {
-      // Booted under another network policy: commit its workspace and replace it, never reuse it.
+    if (
+      existing && existing.holder === holder &&
+      ((existing.network_key ?? "") !== networkKey || (existing.access_key ?? "") !== accessKey)
+    ) {
+      // Booted under another network or workspace policy (running or paused for keep-warm): sync its workspace (a
+      // read-only one has nothing to sync) and replace it. A VM's policy never changes in place.
       await this.stopVmInternal(existing.vm_id, true, { force: true });
       existing = this.getRunningVmByRef(refName);
     }
@@ -2017,6 +2049,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             headCommit: existing.head_commit,
             reused: true,
             leaseExpiresAt: lease.expiresAt,
+            networkKey: existing.network_key ?? "",
+            accessKey: existing.access_key ?? "",
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2058,7 +2092,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     try {
-      await callContainerDaemon(this.env, vmId, "/mount", "POST", {
+      const mounted = await callContainerDaemon<{ access?: WorkspaceAccess }>(this.env, vmId, "/mount", "POST", {
         vmId,
         lineage: meta.lineage,
         ref: refName,
@@ -2066,7 +2100,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         tree,
         // Under limited egress every HTTPS connection is re-signed by the platform CA; point the CA bundles at it.
         env: network ? { ...(req.env ?? {}), ...LIMITED_EGRESS_SHELL_ENV } : (req.env ?? {}),
+        ...(access.readOnly ? { readOnly: true } : {}),
+        ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
       }, { network });
+      // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
+      // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
+      assertSandboxPolicyConfirmed("the workspace container", { networkKey, accessKey }, {
+        networkKey,
+        accessKey: mounted && typeof mounted === "object" && mounted.access ? workspaceAccessKey(normalizeWorkspaceAccess(mounted.access)) : accessKey === "" ? "" : undefined,
+      });
       // Includes the container cold start (camelfs_container_start has its own split) and the daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
@@ -2088,8 +2130,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
-         idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key
-       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+         idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key, access_key
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
       vmId,
       refName,
       holder,
@@ -2102,6 +2144,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       now,
       lease.expiresAt,
       networkKey,
+      accessKey,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
@@ -2115,6 +2158,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       headCommit: lease.commit,
       reused: false,
       leaseExpiresAt: lease.expiresAt,
+      networkKey,
+      accessKey,
     };
   }
 
@@ -2210,6 +2255,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (req.networkKey !== undefined && (vm.network_key ?? "") !== req.networkKey) {
       // The caller's network policy changed since this VM booted: it boots one under the new policy (ensureVm).
       throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another network policy`);
+    }
+    if (req.accessKey !== undefined && (vm.access_key ?? "") !== req.accessKey) {
+      // The caller's read-only policy changed since this VM booted: it boots one under the new policy (ensureVm).
+      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another workspace policy`);
     }
     if (!req.command?.trim()) throw new ApiError(400, "invalid_request", "command is required");
 
@@ -2369,6 +2418,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    */
   private async collectWorkspaceDelta(vmId: string, preserve=false): Promise<StagedWorkspaceDelta> {
     const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
+    // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
+    // (Its daemon would refuse the collect with 409 workspace_read_only.)
+    if (accessFromKey(this.getVmRow(vmId)?.access_key).readOnly) return staged;
     const seen = new Set<string>();
     let directR2Puts = 0;
     let afterPath = "";

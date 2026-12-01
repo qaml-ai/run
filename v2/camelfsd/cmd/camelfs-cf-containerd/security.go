@@ -75,7 +75,7 @@ func (d *daemonServer) handler(token string) http.Handler {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "daemon authentication required")
 			return
 		}
-		w.Header().Set("X-Camelfs-Daemon-Protocol", "3")
+		w.Header().Set("X-Camelfs-Daemon-Protocol", "4")
 		mux.ServeHTTP(&countingResponseWriter{ResponseWriter: w, count: &d.controlResponseBytes}, r)
 	})
 }
@@ -103,4 +103,17 @@ func prepareSessionDirs(baseDir string) (stateDir, mountDir string, err error) {
 		return "", "", err
 	}
 	return stateDir, mountDir, nil
+}
+
+// prepareScratchHome makes a tenant-owned HOME next to a read-only workspace.
+func prepareScratchHome(baseDir string) (string, error) {
+	home := filepath.Join(baseDir, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return "", err
+	}
+	owner := tenantFileOwner()
+	if err := os.Chown(home, int(owner.UID), int(owner.GID)); err != nil {
+		return "", err
+	}
+	return home, nil
 }

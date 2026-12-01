@@ -37,7 +37,9 @@ import {
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
+import { deniesRemove, deniesWrite, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
 
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
@@ -152,6 +154,7 @@ export interface CamelFsClientLike {
     leaseS?: number;
     env?: Record<string, string>;
     network?: NetworkPolicy;
+    access?: WorkspaceAccess;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -173,6 +176,11 @@ export interface CamelFsExecutionEnvOptions {
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   /** The agent's current network policy; bash runs only in a VM booted under it. */
   getNetwork?: () => NetworkPolicy | undefined;
+  /**
+   * The agent's read-only workspace policy. bash runs only in a VM mounted under it (the container enforces it for
+   * everything the command runs); the file tools here refuse writes to read-only paths with `workspace_read_only`.
+   */
+  getWorkspaceAccess?: () => WorkspaceAccess | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -180,8 +188,9 @@ export interface CamelFsExecutionEnvOptions {
   tmpEntries?: Map<string, TmpScratchEntry>;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
-  getVmSession?: (branch: string) => { vmId: string; leaseExpiresAt: number } | null;
-  saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number) => void;
+  /** The cached VM for `branch`, only when it was booted under `policyKey` (`sandboxPolicyKey`). */
+  getVmSession?: (branch: string, policyKey: string) => { vmId: string; leaseExpiresAt: number } | null;
+  saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number, policyKey: string) => void;
   clearVmSession?: (branch: string, vmId: string) => void;
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
@@ -376,6 +385,22 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
   const getRepoInfo = () => {
     repoInfoPromise ??= opts.ensureRepo();
     return repoInfoPromise;
+  };
+
+  /** A `workspace_read_only` FileError when the policy refuses changing (or removing) this workspace path. */
+  const readOnlyDenial = (canonicalPath: string, removal = false): FileError | null => {
+    if (isTempScratchPath(canonicalPath) || isVirtualSkillsPath(canonicalPath)) return null;
+    const access = opts.getWorkspaceAccess?.();
+    if (!isRestricted(access)) return null;
+    const rel = toRepoRelativePath(canonicalPath);
+    if (!(removal ? deniesRemove(access, rel) : deniesWrite(access, rel))) return null;
+    return new FileError(
+      "permission_denied",
+      access?.readOnly
+        ? `workspace_read_only: the workspace is read-only; write to /tmp instead`
+        : `workspace_read_only: '${canonicalPath}' is in a read-only part of the workspace`,
+      canonicalPath,
+    );
   };
 
   const ensureTmpParentDirs = (canonicalPath: string) => {
@@ -593,6 +618,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     if (!repoPath) {
       return err(new FileError("is_directory", "Cannot write directly to workspace root", canonicalPath));
     }
+    const denial = readOnlyDenial(canonicalPath);
+    if (denial) return err(denial);
 
     try {
       const { repoId, lineage, branch } = await getRepoInfo();
@@ -926,6 +953,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         tmpEntries.delete(from);
         return ok(undefined);
       }
+      const denial = readOnlyDenial(from, true) ?? readOnlyDenial(to);
+      if (denial) return err(denial);
       try {
         const { repoId, lineage, branch } = await getRepoInfo();
         const fromRel = toRepoRelativePath(from);
@@ -1095,6 +1124,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       if (!repoPath) {
         return err(new FileError("permission_denied", "Cannot remove workspace root", canonical));
       }
+      const denial = readOnlyDenial(canonical, true);
+      if (denial) return err(denial);
       try {
         const { repoId, lineage, branch } = await getRepoInfo();
         const out = await cfs.write(lineage, {
@@ -1161,7 +1192,13 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), opts.awaitVmPrewarm?.()]);
         const prewarmWaitMs = Date.now() - waitStartedAt;
 
-        let session = opts.getVmSession?.(branch) ?? null;
+        const access = opts.getWorkspaceAccess?.();
+        const vmAccess = isRestricted(access) ? { access } : {};
+        // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
+        // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
+        const policy = sandboxPolicyKeys(network, access);
+        const policyKey = sandboxPolicyKey(policy);
+        let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
         if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
           const bootStartedAt = Date.now();
@@ -1171,10 +1208,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             holder: opts.agentId,
             leaseS: 600,
             ...(network ? { network } : {}),
+            ...vmAccess,
           });
           bootMs = Date.now() - bootStartedAt;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
-          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt);
+          assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
+          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
         }
         // How long this command waited for a VM before it could run: a prewarm still in flight, or its own boot.
         if (prewarmWaitMs + bootMs >= 100) {
@@ -1194,6 +1233,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
           timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
           networkKey: sandboxNetworkKey(network),
+          accessKey: workspaceAccessKey(access),
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,
@@ -1228,8 +1268,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
               holder: opts.agentId,
               leaseS: 600,
               ...(network ? { network } : {}),
+              ...vmAccess,
             });
-            opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt);
+            assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
+            opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
             execRes = await cfs.execVm(booted.vmId, lineage, execRequest);
           } else {
             return err(

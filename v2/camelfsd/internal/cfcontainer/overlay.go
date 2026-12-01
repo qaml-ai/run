@@ -57,19 +57,39 @@ func isTransientUpperErr(err error) bool {
 //   - On unprivileged hosts (e.g. local Linux dev UID 1000 without CAP_SYS_ADMIN):
 //     falls back to single-layer unprivileged CowFuse via fusermount3.
 func MountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, nil)
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, nil, WorkspaceAccess{})
 }
 
 // MountBestOwned gives workspace files to the tenant without granting daemon privileges.
 func MountBestOwned(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner) (*MountSession, error) {
-	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner)
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, WorkspaceAccess{})
 }
 
-func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner) (*MountSession, error) {
+// MountBestOwnedAccess is MountBestOwned with a read-only workspace or read-only subtrees.
+//
+// In the kernel overlay mode a read-only workspace is an overlay mounted MS_RDONLY, and each
+// read-only path is a bind mount of that path remounted MS_RDONLY: the kernel refuses every write
+// with EROFS whatever process makes it, and the tenant (no CAP_SYS_ADMIN, no_new_privs) cannot
+// remount or unmount them. In the CowFuse fallback the FUSE server refuses the writes itself.
+// There is no silent downgrade: a policy a mode cannot enforce fails the mount.
+func MountBestOwnedAccess(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner FileOwner, access WorkspaceAccess) (*MountSession, error) {
+	access, err := NormalizeAccess(access)
+	if err != nil {
+		return nil, err
+	}
+	return mountBest(ctx, manifest, fetcher, stateDir, mountDir, &owner, access)
+}
+
+func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, access WorkspaceAccess) (*MountSession, error) {
 	if os.Geteuid() == 0 {
-		sess, err := mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, owner)
+		sess, err := mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, owner, access)
 		if err == nil {
 			return sess, nil
+		}
+		if errors.Is(err, ErrReadOnly) {
+			// The overlay mounted but its read-only mounts did not: never fall back to a mode
+			// that could leave the workspace writable.
+			return nil, err
 		}
 	}
 	// Unprivileged fallback (local dev without CAP_SYS_ADMIN): use direct I/O (CacheTTLSec=0)
@@ -78,16 +98,17 @@ func mountBest(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, s
 		WritebackCache: false,
 		CacheTTLSec:    0,
 		Owner:          owner,
+		Access:         access,
 	})
 }
 
 // MountOverlay mounts Read-Only Lazy FUSE at stateDir/lower, a RAM tmpfs at stateDir/ovstate
 // (holding upper/ and work/), and native kernel overlayfs at mountDir.
 func MountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
-	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil)
+	return mountOverlay(ctx, manifest, fetcher, stateDir, mountDir, nil, WorkspaceAccess{})
 }
 
-func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner) (*MountSession, error) {
+func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string, owner *FileOwner, access WorkspaceAccess) (*MountSession, error) {
 	lowerDir := filepath.Join(stateDir, "lower")
 	ovState := filepath.Join(stateDir, "ovstate")
 	for _, p := range []string{lowerDir, ovState, mountDir} {
@@ -136,9 +157,15 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 	// Disable redirect_dir and metacopy so directory renames copy up files into upperdir instead of
 	// creating metadata-only redirects, and metadata-only chmod/chown copies up full file contents.
 	baseOvOpts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
-	err = unix.Mount("overlay", mountDir, "overlay", 0, baseOvOpts+",redirect_dir=off,metacopy=off")
+	// A read-only workspace is a read-only overlay (superblock and mount): writes fail with EROFS
+	// in the VFS and the tmpfs upper stays empty, so there is never anything to checkpoint.
+	var ovFlags uintptr
+	if access.ReadOnly {
+		ovFlags = unix.MS_RDONLY
+	}
+	err = unix.Mount("overlay", mountDir, "overlay", ovFlags, baseOvOpts+",redirect_dir=off,metacopy=off")
 	if errors.Is(err, unix.EINVAL) {
-		err = unix.Mount("overlay", mountDir, "overlay", 0, baseOvOpts+",redirect_dir=off")
+		err = unix.Mount("overlay", mountDir, "overlay", ovFlags, baseOvOpts+",redirect_dir=off")
 	}
 	if err != nil {
 		_ = roSess.Close()
@@ -159,6 +186,11 @@ func mountOverlay(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher
 	roSess.ovLowerPaths = make(map[string]struct{})
 	roSess.ovBaseline = make(map[string]commitSig)
 	roSess.ovSeq = make(map[string]uint64)
+	roSess.access = access
+	if err := roSess.bindReadOnlyPaths(owner); err != nil {
+		_ = roSess.Close()
+		return nil, fmt.Errorf("%w: %v", ErrReadOnly, err)
+	}
 	for _, e := range manifest {
 		clean := strings.Trim(path.Clean(e.Path), "/")
 		if clean == "" || clean == "." || e.Type == "dir" {
@@ -191,6 +223,20 @@ func (s *MountSession) CollectDelta() (*WorkspaceDelta, error) {
 // CollectDeltaChunk returns one bounded, path-ordered chunk of the puts and deletes since the
 // committed baseline WITHOUT advancing it. The baseline moves only on AckDelta(res.DeltaID).
 func (s *MountSession) CollectDeltaChunk(opts CollectOptions) (*CollectResult, error) {
+	if s.access.ReadOnly {
+		return nil, fmt.Errorf("%w: a read-only workspace has nothing to checkpoint", ErrReadOnly)
+	}
+	res, err := s.collectDeltaChunk(opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDeltaAccess(s.access, res.Delta); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, error) {
 	if !s.overlayMode {
 		return s.Server.CollectDeltaChunk(opts)
 	}
@@ -565,6 +611,9 @@ func (s *MountSession) ovTouchLocked(rel string) {
 // ApplyOps applies Worker API writes/deletes/moves directly into the live mounted workspace
 // and updates the baseline so CollectDelta does not double-commit them.
 func (s *MountSession) ApplyOps(ops []LiveOp) error {
+	if err := checkOpsAccess(s.access, ops); err != nil {
+		return err
+	}
 	if !s.overlayMode {
 		return s.Server.ApplyOps(ops)
 	}
@@ -632,6 +681,9 @@ func (s *MountSession) ApplyOps(ops []LiveOp) error {
 	}
 	return nil
 }
+
+// Access returns the read-only policy the session enforces.
+func (s *MountSession) Access() WorkspaceAccess { return s.access }
 
 // ModeName returns the active mount mode ("rofuse_kernel_overlay_tmpfs", "rofuse_kernel_overlay_disk", or "cowfuse").
 func (s *MountSession) ModeName() string {

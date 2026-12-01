@@ -1,0 +1,138 @@
+/**
+ * Read-only workspaces: what an agent's sandbox may change in `/workspace`.
+ *
+ * Enforced in the container (camelfsd mounts the overlay, or bind mounts each read-only path,
+ * MS_RDONLY), so it holds for `bash` and everything it runs, not only for the file tools. The
+ * Worker-side file tools and the lineage DO check the same policy so they fail fast with a clear
+ * `workspace_read_only` error and never commit read-only content.
+ *
+ * Mirrors `NormalizeAccess` in v2/camelfsd/internal/cfcontainer/access.go.
+ */
+import { ApiError } from "../types.ts";
+
+export interface WorkspaceAccess {
+  /** Nothing the agent runs can change `/workspace`, and nothing is checkpointed. */
+  readOnly?: boolean;
+  /** Workspace-relative subtrees that are read-only; the rest of the workspace stays writable. */
+  readOnlyPaths?: string[];
+}
+
+export const MAX_READ_ONLY_PATHS = 16;
+
+/** Cleans, dedupes and sorts; a path nested under another listed path is dropped. Throws 400 on a bad path. */
+export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths? }");
+  }
+  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown };
+  if (input.readOnly !== undefined && typeof input.readOnly !== "boolean") {
+    throw new ApiError(400, "invalid_request", "workspace.readOnly: expected a boolean");
+  }
+  if (input.readOnly) return { readOnly: true };
+  if (input.readOnlyPaths === undefined || input.readOnlyPaths === null) return {};
+  if (!Array.isArray(input.readOnlyPaths) || input.readOnlyPaths.some((p) => typeof p !== "string")) {
+    throw new ApiError(400, "invalid_request", "workspace.readOnlyPaths: expected an array of strings");
+  }
+  if (input.readOnlyPaths.length > MAX_READ_ONLY_PATHS) {
+    throw new ApiError(400, "invalid_request", `workspace.readOnlyPaths: at most ${MAX_READ_ONLY_PATHS} paths`);
+  }
+  const cleaned: string[] = [];
+  for (const raw of input.readOnlyPaths as string[]) {
+    let p = raw.trim().replace(/\\/g, "/");
+    if (p === "/workspace" || p.startsWith("/workspace/")) p = p.slice("/workspace".length);
+    const parts = p.split("/").filter((s) => s && s !== ".");
+    if (parts.length === 0) return { readOnly: true };
+    if (parts.includes("..") || p.includes("\0")) {
+      throw new ApiError(400, "invalid_request", `workspace.readOnlyPaths: invalid path '${raw}'`);
+    }
+    cleaned.push(parts.join("/"));
+  }
+  cleaned.sort();
+  const out: string[] = [];
+  for (const p of cleaned) {
+    const last = out[out.length - 1];
+    if (last !== undefined && (p === last || p.startsWith(`${last}/`))) continue;
+    out.push(p);
+  }
+  return out.length ? { readOnlyPaths: out } : {};
+}
+
+export function isRestricted(access: WorkspaceAccess | undefined): boolean {
+  return Boolean(access?.readOnly || access?.readOnlyPaths?.length);
+}
+
+/** Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable. */
+export function workspaceAccessKey(access: WorkspaceAccess | undefined): string {
+  if (access?.readOnly) return "ro";
+  if (access?.readOnlyPaths?.length) return `rop:${access.readOnlyPaths.join("\n")}`;
+  return "";
+}
+
+export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
+  if (key === "ro") return { readOnly: true };
+  if (key?.startsWith("rop:")) return { readOnlyPaths: key.slice(4).split("\n").filter(Boolean) };
+  return {};
+}
+
+/** Same canonical form as normalizeRelPath (camelfs/objects.ts), so a check cannot be dodged by spelling. */
+function cleanRel(path: string): string {
+  return path
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\/workspace(?=\/|$)/, "")
+    .split("/")
+    .filter((s) => s && s !== ".")
+    .join("/");
+}
+
+/** Whether changing the repo-relative `path` is refused. */
+export function deniesWrite(access: WorkspaceAccess | undefined, path: string): boolean {
+  if (access?.readOnly) return true;
+  const rel = cleanRel(path);
+  return (access?.readOnlyPaths ?? []).some((p) => rel === p || rel.startsWith(`${p}/`));
+}
+
+/** deniesWrite plus ancestors of a read-only path (removing or renaming one takes the subtree with it). */
+export function deniesRemove(access: WorkspaceAccess | undefined, path: string): boolean {
+  if (deniesWrite(access, path)) return true;
+  const rel = cleanRel(path);
+  return (access?.readOnlyPaths ?? []).some((p) => rel === "" || p.startsWith(`${rel}/`));
+}
+
+export function workspaceReadOnlyError(path?: string): ApiError {
+  return new ApiError(
+    403,
+    "workspace_read_only",
+    path
+      ? `workspace_read_only: '${path}' is in a read-only part of the workspace`
+      : "workspace_read_only: the workspace is read-only; write to /tmp instead",
+  );
+}
+
+/** Throws `workspace_read_only` (403) when an agent tool's write would change read-only content. */
+export function assertWorkspaceWritable(
+  access: WorkspaceAccess | undefined,
+  req: { puts?: Array<{ path: string }>; deletes?: string[]; moves?: Array<{ from: string; to: string }>; wholeTree?: boolean },
+): void {
+  if (!isRestricted(access)) return;
+  // A restore or checkpoint acts on the whole tree, read-only paths included.
+  if (req.wholeTree) throw workspaceReadOnlyError();
+  const denied = deniedWritePath(access, req);
+  if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
+}
+
+/** First path of a write request that the policy refuses, or null. */
+export function deniedWritePath(
+  access: WorkspaceAccess | undefined,
+  req: { puts?: Array<{ path: string }>; deletes?: string[]; moves?: Array<{ from: string; to: string }> },
+): string | null {
+  if (!isRestricted(access)) return null;
+  for (const p of req.puts ?? []) if (deniesWrite(access, p.path)) return p.path;
+  for (const p of req.deletes ?? []) if (deniesRemove(access, p)) return p;
+  for (const m of req.moves ?? []) {
+    if (deniesRemove(access, m.from)) return m.from;
+    if (deniesWrite(access, m.to)) return m.to;
+  }
+  return null;
+}

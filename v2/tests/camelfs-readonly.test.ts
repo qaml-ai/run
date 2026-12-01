@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const ADMIN_SECRET = "test-cf-camelfs-admin";
+const VAULT_SECRET = "test-cf-camelfs-vault-secret-32b!!";
+const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
+      if (res.ok) return;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
+}
+
+
+describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO <-> live FUSE containerd)", () => {
+  let tempDir: string;
+  let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
+  let containerUrl: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let workerUrl: string;
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-readonly-"));
+    chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
+
+    // 1. Build and start the Cloudflare Container FUSE daemon locally
+    const binPath = join(tempDir, "camelfs-cf-containerd");
+    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
+      cwd: join(ROOT, "camelfsd"),
+      stdio: "pipe",
+    });
+
+    containers = await startLocalCamelfsHarness({
+      binaryPath: binPath,
+      dataDir: tempDir,
+      controlToken: DAEMON_TOKEN,
+      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
+    });
+    containerUrl = containers.controlUrl;
+
+    // 2. Start real Cloudflare workerd with CAMELFS_BACKEND=cloudflare (NO external camelfsd!)
+    const workerPort = await getFreePort();
+    workerUrl = `http://127.0.0.1:${workerPort}`;
+    const baseConfig = JSON.parse(
+      readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
+    );
+    const testConfigPath = join(tempDir, "wrangler.readonly-test.json");
+    writeFileSync(
+      testConfigPath,
+      JSON.stringify(
+        {
+          ...baseConfig,
+          name: "camelrun-v2-readonly-test",
+          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
+          vars: {
+            ADMIN_SECRET,
+            VAULT_SECRET,
+            CAMELFS_BACKEND: "cloudflare",
+            CAMELFS_URL: "",
+            // Tiny storage budgets so the maintenance pass actually prunes in test 1.
+            CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",
+            CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "1",
+            CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
+            CAMELFS_CONTAINER_URL: containerUrl,
+            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+            DEFAULT_MODEL: "mock/default",
+          },
+          r2_buckets: [
+            ...(baseConfig.r2_buckets ?? []),
+            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-test" },
+          ],
+          durable_objects: {
+            bindings: [
+              ...(baseConfig.durable_objects?.bindings ?? []).filter(
+                (b: { name?: string }) => b.name !== "CODEMODE_SANDBOX",
+              ),
+              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
+            ],
+          },
+          migrations: [
+            {
+              tag: "v1",
+              new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    worker = await unstable_startWorker({
+      config: testConfigPath,
+      dev: {
+        persist: join(tempDir, "wrangler-state"),
+        server: { hostname: "127.0.0.1", port: workerPort },
+        logLevel: "none",
+      },
+    });
+    await waitForHealth(`${workerUrl}/healthz`);
+  });
+
+  after(async () => {
+    await worker?.dispose().catch(() => {});
+    await containers?.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+
+  async function setup(name: string) {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 25 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: `${name}-repo` });
+    await camel.repos.write(repo.repoId, {
+      message: "seed",
+      puts: [
+        { path: "README.md", content: "seed readme\n" },
+        { path: "ref/a.txt", content: "reference\n" },
+        { path: "scratch/s.txt", content: "scratch\n" },
+      ],
+    });
+    const commits = async () => (await camel.repos.history(repo.repoId, { limit: 50 })).commits.length;
+    const read = async (path: string) => (await camel.repos.read(repo.repoId, { path })).content;
+    return { camel, repo, commits, read };
+  }
+
+  it("a read-only workspace: bash, git and the file tools cannot change it, /tmp works, and nothing is committed", async () => {
+    const { camel, repo, commits, read } = await setup("ro-whole");
+    let agent = await camel.agents.upsert("ro-reader", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+      workspace: { readOnly: true },
+    });
+    agent = await camel.agents.get("ro-reader");
+    assert.deepEqual(agent.summary.workspace, { readOnly: true });
+    const before = await commits();
+
+    const r1 = await agent.run(`Try [CALL:bash ${JSON.stringify({
+      command: "cat README.md; echo x > README.md; echo rc1=$?; echo y > new.txt; echo rc2=$?; rm README.md; echo rc3=$?; " +
+        "mount -o remount,rw . ; echo rc4=$?; echo t > /tmp/t && cat /tmp/t; echo h > \"$HOME/h\" && echo home-ok",
+    })}]`);
+    assert.equal(r1.status, "completed");
+    assert.match(r1.text, /seed readme/);
+    for (const rc of ["rc1", "rc2", "rc3", "rc4"]) assert.doesNotMatch(r1.text, new RegExp(`${rc}=0\\b`), rc);
+    assert.match(r1.text, /Read-only file system/);
+    assert.match(r1.text, /\bt\b/);
+    assert.match(r1.text, /home-ok/);
+
+    for (const call of [
+      `[CALL:write {"path":"README.md","content":"pwned"}]`,
+      `[CALL:write {"path":"new.txt","content":"pwned"}]`,
+      `[CALL:edit {"path":"README.md","oldText":"seed","newText":"pwned"}]`,
+      `[CALL:delete_file {"path":"README.md"}]`,
+      `[CALL:repo_checkpoint {"name":"x"}]`,
+    ]) {
+      const r = await agent.run(`Try ${call}`);
+      assert.match(r.text, /workspace_read_only/, call);
+    }
+    const r2 = await agent.run(`Write scratch [CALL:write {"path":"/tmp/notes.txt","content":"scratch ok"}]`);
+    assert.doesNotMatch(r2.text, /workspace_read_only/);
+
+    assert.equal(await commits(), before, "a read-only workspace produced a commit");
+    assert.equal(await read("README.md"), "seed readme\n");
+
+    // Writable again: the next command runs in a freshly mounted writable VM, never the read-only one.
+    await camel.agents.upsert("ro-reader", { workspace: null });
+    agent = await camel.agents.get("ro-reader");
+    assert.equal(agent.summary.workspace, undefined);
+    const r3 = await agent.run(`Write [CALL:bash {"command":"echo z > README.md && cat README.md"}]`);
+    assert.match(r3.text, /\bz\b/);
+    assert.equal(await read("README.md"), "z\n");
+    assert.equal(await commits(), before + 1);
+  });
+
+  it("a read-only path next to a writable scratch dir: only the writable part is committed", async () => {
+    const { camel, repo, commits, read } = await setup("ro-paths");
+    let agent = await camel.agents.upsert("ro-paths", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+      workspace: { readOnlyPaths: ["/workspace/ref"] },
+    });
+    agent = await camel.agents.get("ro-paths");
+    assert.deepEqual(agent.summary.workspace, { readOnlyPaths: ["ref"] });
+    const before = await commits();
+    const r1 = await agent.run(`Try [CALL:bash ${JSON.stringify({
+      command: "echo out > scratch/out.txt; echo rc1=$?; echo x > ref/a.txt; echo rc2=$?; mv ref elsewhere; echo rc3=$?; rm -rf ref; echo rc4=$?",
+    })}]`);
+    assert.match(r1.text, /rc1=0\b/);
+    for (const rc of ["rc2", "rc3", "rc4"]) assert.doesNotMatch(r1.text, new RegExp(`${rc}=0\\b`), rc);
+    assert.equal(await read("scratch/out.txt"), "out\n");
+    assert.equal(await read("ref/a.txt"), "reference\n");
+    assert.equal(await commits(), before + 1);
+
+    const r2 = await agent.run(`Try [CALL:write {"path":"ref/a.txt","content":"pwned"}]`);
+    assert.match(r2.text, /workspace_read_only/);
+    const r3 = await agent.run(`Try [CALL:write {"path":"scratch/w.txt","content":"ok"}]`);
+    assert.doesNotMatch(r3.text, /workspace_read_only/);
+    assert.equal(await read("scratch/w.txt"), "ok");
+    assert.equal(await read("ref/a.txt"), "reference\n");
+  });
+
+  it("rejects an invalid workspace policy", async () => {
+    const { camel, repo } = await setup("ro-invalid");
+    await assert.rejects(
+      camel.agents.upsert("ro-bad", { model: "mock/default", repoId: repo.repoId, workspace: { readOnlyPaths: ["../etc"] } }),
+      /invalid path/,
+    );
+  });
+});

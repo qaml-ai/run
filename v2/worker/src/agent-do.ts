@@ -72,6 +72,8 @@ import {
   webhookSubscribes,
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
+import { isRestricted, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
@@ -408,6 +410,11 @@ export class AgentDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
     this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
     this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
+    const vmSessionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
+    if (!vmSessionColumns.some((column) => column.name === "policy_key")) {
+      // `sandboxPolicyKey` of the policy the cached VM was booted under ("": unrestricted and writable).
+      this.ctx.storage.sql.exec("ALTER TABLE vm_session ADD COLUMN policy_key TEXT NOT NULL DEFAULT ''");
+    }
     const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
     if (!scheduleColumns.some((column) => column.name === "time_zone")) {
       this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
@@ -2883,11 +2890,13 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace">> & {
       builtinTools?: string[] | null;
       network?: AgentConfig["network"] | null;
       browser?: AgentConfig["browser"] | null;
       search?: AgentConfig["search"] | null;
+      /** `null` makes the workspace writable again. */
+      workspace?: AgentConfig["workspace"] | null;
       id: string;
       tenantId: string;
       key: string;
@@ -2978,6 +2987,12 @@ export class AgentDO extends DurableObject<Env> {
       ...((incoming.search !== undefined ? incoming.search : existing?.search)
         ? { search: (incoming.search !== undefined ? incoming.search : existing?.search)! }
         : {}),
+      ...(() => {
+        const workspace = incoming.workspace !== undefined
+          ? normalizeWorkspaceAccess(incoming.workspace)
+          : existing?.workspace;
+        return isRestricted(workspace) ? { workspace } : {};
+      })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -3318,6 +3333,7 @@ export class AgentDO extends DurableObject<Env> {
       dreaming: cfg.dreaming,
       ...(cfg.browser ? { browser: cfg.browser } : {}),
       ...(cfg.search ? { search: cfg.search } : {}),
+      ...(isRestricted(cfg.workspace) ? { workspace: cfg.workspace } : {}),
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,
@@ -4149,6 +4165,11 @@ export class AgentDO extends DurableObject<Env> {
         break;
       }
     }
+  }
+
+  /** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
+  async sandboxPolicySupport(): Promise<{ version: number }> {
+    return { version: SANDBOX_POLICY_VERSION };
   }
 
   async destroyAgent(): Promise<{ deleted: true }> {

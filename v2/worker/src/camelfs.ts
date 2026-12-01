@@ -3,6 +3,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
+import { isRestricted, type WorkspaceAccess } from "./lib/workspace-access.ts";
 
 export interface CamelFsLineageInfo {
   lineage: string;
@@ -101,6 +102,9 @@ export interface CamelFsVmInfo {
   headCommit: string;
   reused?: boolean;
   leaseExpiresAt: number;
+  /** The sandbox policy the VM runs under, as the lineage DO applied it (absent from code before policies). */
+  networkKey?: string;
+  accessKey?: string;
 }
 
 export interface CamelFsVmExecRequest {
@@ -114,6 +118,11 @@ export interface CamelFsVmExecRequest {
    * another policy answers 410 `vm_stopped`, so the caller boots one under its own policy instead of reusing it.
    */
   networkKey?: string;
+  /**
+   * `workspaceAccessKey` of the policy the caller runs under ("" or absent: writable). A VM booted under
+   * another policy answers 410 `vm_stopped`, so the caller boots one under its own policy instead of reusing it.
+   */
+  accessKey?: string;
   commit?: {
     author?: string;
     message?: string;
@@ -560,8 +569,17 @@ export class CamelFsClient {
     env?: Record<string, string>;
     /** Egress limits for this VM's container; absent: unrestricted. Only the native Cloudflare backend enforces them. */
     network?: NetworkPolicy;
+    /** Read-only workspace or read-only paths, enforced by the container's mounts; absent: writable. */
+    access?: WorkspaceAccess;
   }): Promise<CamelFsVmInfo> {
     if (req.network) this.assertCanLimitNetwork();
+    if (isRestricted(req.access) && !this.nativeCloudflare) {
+      throw new ApiError(
+        501,
+        "workspace_read_only_unsupported",
+        "This camelfs backend cannot mount a read-only workspace; read-only workspaces need the Cloudflare Containers backend",
+      );
+    }
     if (this.nativeCloudflare) {
       return this.lineageStub(req.lineage).bootOrReuseVm({
         vcpus: 2,

@@ -105,6 +105,25 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 600). A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
     the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
+  - `workspace: { readOnly?: boolean, readOnlyPaths?: string[] }` (or `null` to make it writable again) makes the
+    agent's `/workspace` read-only, enforced by the sandbox's mounts rather than by tool selection, so it holds for
+    `bash` and everything a command runs (`git`, compilers, `python`, a remount attempt). `readOnly: true`: nothing
+    can change the workspace, it is never checkpointed and no command produces a commit. `readOnlyPaths` (at most
+    16, workspace-relative, e.g. `["ref", "vendor/lib"]`): only those subtrees are read-only, the rest is
+    writable and committed as usual; a missing path is an empty read-only directory. Writes fail in `bash` with
+    `EROFS` (`Read-only file system`) and from the file tools (`write`, `edit`, `delete_file`, `render_image`,
+    screenshots; `repo_restore` and `repo_checkpoint` under any read-only policy) with `workspace_read_only`.
+    `/tmp` stays writable and container-local, and with `readOnly` `$HOME` is a scratch directory beside the
+    workspace; neither is ever persisted. A changed policy takes effect at the next command: the VM is replaced, never
+    reused. Only the Cloudflare Containers backend mounts read-only workspaces; an external `CAMELFS_URL` backend fails
+    the command with `501 workspace_read_only_unsupported`. The owner's own repo API (`/v2/repos/:id/write`) is
+    unaffected. Read-only is a mount option, so a read-only VM may boot on a warm-pool container; a VM is never
+    reused or resumed (keep-warm) under another workspace or network policy. Delegated children inherit the parent's
+    workspace policy, as they do its network policy.
+  - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
+    echo the `network` and `workspace` policy they applied; a missing or different echo (code from before the policy,
+    during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
+    writable agent needs no echo.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
     default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).

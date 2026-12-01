@@ -119,7 +119,7 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
   const aliceHash = blobHash("alice-private"), bobHash = blobHash("bob-private");
   assert.equal(await curl("alice", aliceHash), "alice-private\n200");
   const upgraded = await call<{ tokenChanged: boolean; protocol: number }>("alice", "upgrade");
-  assert.deepEqual(upgraded, { tokenChanged: true, protocol: 3 }, "warm legacy containers are replaced and authenticated");
+  assert.deepEqual(upgraded, { tokenChanged: true, protocol: 4 }, "warm legacy containers are replaced and authenticated");
   assert.equal(await curl("alice", aliceHash), "alice-private\n200", "warm upgrade reinstalls the outbound interceptor");
   assert.equal(await curl("bob", bobHash), "bob-private\n200");
   assert.equal(await curl("alice", bobHash), "\n404");
