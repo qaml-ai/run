@@ -100,6 +100,11 @@ export interface Env {
   OPENROUTER_API_KEY?: string;
   ELEVENLABS_API_KEY?: string;
   VOICE_OPENAI_BASE_URL?: string;
+  /**
+   * Tests only: the Anthropic origin the Managed Agents importer calls. Honoured only for `http://127.0.0.1:<port>` and
+   * outside production (see `anthropicApiOrigin`); everywhere else the importer calls `https://api.anthropic.com`.
+   */
+  COMPAT_ANTHROPIC_API_ORIGIN?: string;
   MEDIA_OPENAI_BASE_URL?: string;
   VOICE_ELEVENLABS_BASE_URL?: string;
   VOICE_PUBLIC_URL?: string;
@@ -156,6 +161,12 @@ export interface CustomToolSpec {
   async?: boolean;
   /** How long the call waits for the callback, in milliseconds (default one hour, from 1 second to 24 hours). */
   callbackTimeoutMs?: number;
+  /**
+   * The caller runs the tool. With no `url` and no connected WebSocket client that registered it, the call parks
+   * on a pending `question` input whose prompt is `{ clientTool: true, tool, args }`; the answer becomes the tool
+   * result (`POST /v2/agents/:idOrKey/inputs/:inputId`).
+   */
+  client?: boolean;
 }
 
 export interface McpServerSpec {
@@ -284,6 +295,8 @@ export interface AgentConfig {
   mcpServers: McpServerSpec[];
   toolIdentity?: ToolIdentity;
   builtins: BuiltinSuite[];
+  /** Tool names (builtin, custom, or MCP `server__tool`; a trailing `*` matches a prefix) that wait for approval. */
+  approvalRequired?: string[];
   skills?: string[];
   queue: QueueModeConfig;
   repoId: string | null;
@@ -310,6 +323,7 @@ export interface AgentUpsertInput {
   mcpServers?: McpServerSpec[];
   toolIdentity?: ToolIdentity;
   builtins?: BuiltinSuite[];
+  approvalRequired?: string[];
   skills?: string[];
   queue?: Partial<QueueModeConfig>;
   repoId?: string | null;

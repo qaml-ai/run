@@ -182,6 +182,90 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     await assert.rejects(() => agent.answerInput(input.id, { approved: true }), /already expired|resolved|409/i, "a late answer is refused");
   });
 
+  const v2 = async <T>(method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    return { status: res.status, body: (text ? JSON.parse(text) : null) as T };
+  };
+  type Run = { id: string; status: string; text: string; inputs: Array<{ id: string; kind: string; prompt: Record<string, unknown>; expiresAt: number }> };
+  const clientTool = { name: "lookup", description: "Look up an order", parameters: { type: "object", properties: { id: { type: "string" } } }, client: true };
+
+  await t.test("a client tool parks on an input whose deadline is fixed at the first park, across a reopen", async () => {
+    const created = await v2<{ id: string }>("PUT", "/v2/agents/client-deadline", { model: "mock/default", builtins: [], tools: [clientTool] });
+    assert.ok(created.status < 300, JSON.stringify(created.body));
+    const agentId = created.body.id;
+    const paused = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Check [CALL:lookup {"id":"42"}]', wait: true });
+    assert.equal(paused.body.status, "input_required", JSON.stringify(paused.body));
+    const input = paused.body.inputs[0]!;
+    assert.equal(input.kind, "question");
+    assert.deepEqual(input.prompt, { clientTool: true, tool: "lookup", args: { id: "42" } });
+    const first = (await gate<GateState>(agentId, "gateState", paused.body.id)).inputs[0]!;
+    await eventually(async () => (await wakeAt(agentId)) !== undefined, "pi never parked on the client tool");
+    assert.equal(await wakeAt(agentId), first.expires_at, "pi sleeps until the inputs row's deadline");
+    await gate(agentId, "advanceClock", HOUR);
+    await control(agentId, "crash");
+    await control(agentId, "fire");
+    await control(agentId, "touch");
+    assert.equal(await wakeAt(agentId), first.expires_at, "the deadline did not move on reopen");
+    assert.equal((await gate<GateState>(agentId, "gateState", paused.body.id)).inputs.length, 1);
+    await gate(agentId, "advanceClock", -HOUR);
+
+    // An oversized answer is refused before it reaches pi (it would live in the parked task record).
+    const big = await v2("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { answer: { content: [{ type: "text", text: "x".repeat(1_100_000) }] }, wait: false });
+    assert.equal(big.status, 413);
+    const answered = await v2<Run>("POST", `/v2/agents/${agentId}/inputs/${input.id}`, {
+      answer: { content: [{ type: "text", text: "order 42 shipped" }] },
+      wait: true,
+    });
+    assert.equal(answered.body.status, "completed", JSON.stringify(answered.body));
+    assert.match(answered.body.text, /order 42 shipped/);
+  });
+
+  await t.test("an expired client tool call continues the run with an error result", async () => {
+    const created = await v2<{ id: string }>("PUT", "/v2/agents/client-expiry", { model: "mock/default", builtins: [], tools: [clientTool] });
+    const agentId = created.body.id;
+    const paused = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Check [CALL:lookup {"id":"7"}]', wait: true });
+    assert.equal(paused.body.status, "input_required");
+    await gate(agentId, "advanceClock", 15 * 24 * HOUR);
+    await control(agentId, "fire");
+    await eventually(async () => (await gate<GateState>(agentId, "gateState", paused.body.id)).run?.status === "completed",
+      "the run did not go on after the client tool expired");
+    await gate(agentId, "advanceClock", -15 * 24 * HOUR);
+    const state = await gate<GateState>(agentId, "gateState", paused.body.id);
+    assert.equal(state.inputs[0]!.status, "expired");
+    assert.equal(state.events.filter((e) => e === "input_resolved").length, 1, "resolved exactly once");
+    const run = await v2<Run>("GET", `/v2/agents/${agentId}/runs/${paused.body.id}`);
+    assert.match(run.body.text, /expired before the client returned a result/);
+  });
+
+  await t.test("approvalRequired gates a builtin; a denial's message reaches the model", async () => {
+    const bad = await v2("PUT", "/v2/agents/approval-bad", { model: "mock/default", approvalRequired: ["not a tool name!"] });
+    assert.equal(bad.status, 400);
+    const created = await v2<{ id: string }>("PUT", "/v2/agents/approval-list", {
+      model: "mock/default",
+      builtins: ["web_fetch", "web_search"],
+      approvalRequired: ["web_*"],
+    });
+    const agentId = created.body.id;
+    const state = await v2<{ approvalRequired: string[] }>("GET", `/v2/agents/${agentId}`);
+    assert.deepEqual(state.body.approvalRequired, ["web_*"]);
+    const paused = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Fetch [CALL:web_fetch {"url":"https://example.com"}]', wait: true });
+    assert.equal(paused.body.status, "input_required", JSON.stringify(paused.body));
+    const input = paused.body.inputs[0]!;
+    assert.equal(input.kind, "approval");
+    assert.equal(input.prompt.tool, "web_fetch");
+    const first = (await gate<GateState>(agentId, "gateState", paused.body.id)).inputs[0]!;
+    await eventually(async () => (await wakeAt(agentId)) !== undefined, "pi never parked on the gate");
+    assert.equal(await wakeAt(agentId), first.expires_at);
+    const denied = await v2<Run>("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { approved: false, message: "not on a Friday", wait: true });
+    assert.equal(denied.body.status, "completed", JSON.stringify(denied.body));
+    assert.match(denied.body.text, /denied by human: not on a Friday/);
+  });
+
   await t.test("the crash-loop breaker trips after 3 strikes, fails the run, and resets on success", async () => {
     const strikes = async (agentId: string, runId: string) => {
       const kv = (await gate<GateState>(agentId, "gateState", runId)).kv;

@@ -1,0 +1,71 @@
+/** Anthropic API error envelope: `{ type: "error", error: { type, message }, request_id }`. */
+
+export type AnthropicErrorType =
+  | "invalid_request_error"
+  | "authentication_error"
+  | "billing_error"
+  | "permission_error"
+  | "not_found_error"
+  | "request_too_large"
+  | "rate_limit_error"
+  | "api_error"
+  | "overloaded_error";
+
+export class CompatError extends Error {
+  readonly status: number;
+  readonly type: AnthropicErrorType;
+
+  constructor(status: number, type: AnthropicErrorType, message: string) {
+    super(message);
+    this.name = "CompatError";
+    this.status = status;
+    this.type = type;
+  }
+}
+
+export function invalid(message: string): CompatError {
+  return new CompatError(400, "invalid_request_error", message);
+}
+
+export function notSupported(what: string): CompatError {
+  return new CompatError(400, "invalid_request_error", `Not supported by the camelRun Managed Agents compatibility API: ${what}`);
+}
+
+export function notFound(kind: string, id: string): CompatError {
+  return new CompatError(404, "not_found_error", `${kind} '${id.slice(0, 128)}' not found`);
+}
+
+export function typeForStatus(status: number): AnthropicErrorType {
+  if (status === 400 || status === 409 || status === 410 || status === 422) return "invalid_request_error";
+  if (status === 401) return "authentication_error";
+  if (status === 402) return "billing_error";
+  if (status === 403) return "permission_error";
+  if (status === 404) return "not_found_error";
+  if (status === 413) return "request_too_large";
+  if (status === 429) return "rate_limit_error";
+  if (status === 503 || status === 529) return "overloaded_error";
+  return "api_error";
+}
+
+export function errorResponse(status: number, type: AnthropicErrorType, message: string): Response {
+  const requestId = `req_cr_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  return Response.json(
+    { type: "error", error: { type, message }, request_id: requestId },
+    { status, headers: { "request-id": requestId } },
+  );
+}
+
+/**
+ * Any thrown value (CompatError, camelRun ApiError, or unknown) to an Anthropic-shaped error response. Unknown errors
+ * are logged by name only and answered with a generic message: their text may carry request data.
+ */
+export function toErrorResponse(err: unknown): Response {
+  if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message);
+  const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
+  if (e && typeof e.status === "number" && e.status >= 400 && e.status < 600) {
+    const code = typeof e.code === "string" ? `${e.code}: ` : "";
+    return errorResponse(e.status, typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`);
+  }
+  console.error({ message: "anthropic compat: unhandled error", error: err instanceof Error ? err.name : typeof err });
+  return errorResponse(500, "api_error", "Internal error");
+}

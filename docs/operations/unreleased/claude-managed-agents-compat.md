@@ -1,0 +1,9 @@
+# Claude Managed Agents compatibility API
+
+Code written for Claude Managed Agents runs against camelRun with the official Anthropic SDK by changing its base URL to `https://run.camelai.com/anthropic` and its key to a camelRun API key. Agents (with versions), environments, sessions, events (send, list and a live stream), custom tools, tool confirmations, interrupts and budgets are supported; unsupported features answer with Anthropic-style errors. `POST /anthropic/v1/_camelrun/import` copies agents, environments and sessions from Anthropic with their original ids; the customer's Anthropic key is used for that request only.
+
+`networking: limited` is stored but not enforced, and environment responses say so in an `x-camelrun-warning` header.
+
+Two `/v2` agent features come with it: custom tools with `client: true`, which pause the run until the caller returns the result through the inputs API, and `approvalRequired`, which asks for approval before builtin, custom or MCP tools run. A denial's `message` reaches the model.
+
+The user guide is `docs/guides/migrate-from-claude-managed-agents.md`; the coverage table is `v2/docs/compat/anthropic-managed-agents.md`.

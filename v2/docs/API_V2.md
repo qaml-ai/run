@@ -78,6 +78,18 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
+  - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
+    (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
+    (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
+    its deadline memoized at the first gate. `GET /v2/agents/:idOrKey` returns it.
+  - A custom tool with `client: true` and no `url` is run by the caller. When no WebSocket client registered it, the
+    call parks on a pending `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The run reads
+    `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`
+    `{ answer }`, where `answer` is `{ content: [{ type: "text", text } | { type: "image", data, mimeType }], is_error? }`
+    or any JSON value; it becomes the tool result. `{ approved: false }` declines the call. The input expires after
+    14 days (pi owns the expiry: the model gets an error result and the run goes on).
+  - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
+    [compat/anthropic-managed-agents.md](compat/anthropic-managed-agents.md).
 - `GET /v2/agents` / `GET /v2/agents/:idOrKey` / `DELETE /v2/agents/:idOrKey`
 - `POST /v2/agents/:idOrKey/runs` (start or await a run):
   ```json
@@ -137,7 +149,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - `GET /v2/agents/:idOrKey/history?after=0&limit=50`
 - `POST /v2/agents/:idOrKey/compact` & `POST /v2/agents/:idOrKey/reset-context`: `{ summary?: string, keepLast?: number }`
 - `POST /v2/agents/:idOrKey/fork`: `{ key?: string, atSeq?: number }` -> creates forked agent + forked `camelfs` repo/lineage!
-- `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown }` -> resumes paused `input_required` run!
+- `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown, message?: string }` -> resumes paused `input_required` run!
+  An answer larger than 1,000,000 bytes (as JSON) is refused with `413 input_answer_too_large`. `message` (up to 4,000
+  characters) goes to the model with a denied approval: "Tool 'x' was denied by human: <message>".
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!

@@ -95,6 +95,10 @@ export default {
     if (hostname === "run.camelai.com" && (pathname === "/v2" || pathname.startsWith("/v2/"))) {
       return env.V2.fetch(request);
     }
+    // Claude Managed Agents compatibility API (the Anthropic SDK with baseURL "https://run.camelai.com/anthropic").
+    if (hostname === "run.camelai.com" && pathname.startsWith("/anthropic/v1/")) {
+      return env.V2.fetch(request);
+    }
     // V2-L1: keep existing external webhook URLs usable after migration.
     if (isApiHost(hostname) && request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname)) {
       return env.V2.fetch(request);

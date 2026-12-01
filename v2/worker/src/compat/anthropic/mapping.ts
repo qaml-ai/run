@@ -1,0 +1,723 @@
+/**
+ * Pure translation between Claude Managed Agents wire objects (as typed by `@anthropic-ai/sdk`
+ * `resources/beta/{agents,environments,sessions}`) and camelRun v2 agents, history and runs.
+ * No I/O here: `routes.ts` reads camelRun state and passes it in.
+ */
+import type { AgentUpsertInput, BuiltinSuite, CustomToolSpec, McpServerSpec, RunRecord } from "../../types.ts";
+import { invalid, notSupported } from "./errors.ts";
+
+export type Json = Record<string, unknown>;
+
+// ---- Ids and time ----
+
+const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** Managed Agents style id: `<prefix>_01<22 base58-ish chars>`. */
+export function newId(prefix: "agent" | "env" | "sesn"): string {
+  const bytes = new Uint8Array(22);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += ALPHABET[b % ALPHABET.length];
+  return `${prefix}_01${out}`;
+}
+
+export function iso(ms: number | null | undefined): string {
+  return new Date(typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : Date.now()).toISOString();
+}
+
+/** Reversible, id-safe encoding of a camelRun tool call id inside an event id. */
+export function encodeCallId(callId: string): string {
+  return btoa(unescape(encodeURIComponent(callId))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function decodeCallId(encoded: string): string | null {
+  try {
+    const b64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+    return decodeURIComponent(escape(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4))));
+  } catch {
+    return null;
+  }
+}
+
+/** `sevt_t<call>` (tool use) / `sevt_r<call>` (tool result) → camelRun tool call id. */
+export function callIdFromEventId(eventId: string): string | null {
+  const m = /^sevt_[tr]([A-Za-z0-9_-]+)$/.exec(eventId);
+  return m ? decodeCallId(m[1]!) : null;
+}
+
+// ---- Tools ----
+
+export const TOOLSET_TYPE = "agent_toolset_20260401";
+export const TOOLSET_TOOLS = ["bash", "edit", "read", "write", "glob", "grep", "web_fetch", "web_search"] as const;
+type ToolsetTool = (typeof TOOLSET_TOOLS)[number];
+
+/** Managed Agents toolset tool → camelRun builtin suite and the tool name the camelRun model sees. */
+const TOOLSET_MAP: Record<ToolsetTool, { suite: BuiltinSuite; camelName: string }> = {
+  bash: { suite: "bash", camelName: "bash" },
+  read: { suite: "files", camelName: "read" },
+  write: { suite: "files", camelName: "write" },
+  edit: { suite: "files", camelName: "edit" },
+  glob: { suite: "files", camelName: "list_files" },
+  grep: { suite: "files", camelName: "grep_files" },
+  web_fetch: { suite: "web_fetch", camelName: "web_fetch" },
+  web_search: { suite: "web_search", camelName: "web_search" },
+};
+const CAMEL_TO_TOOLSET: Record<string, string> = Object.fromEntries(
+  Object.entries(TOOLSET_MAP).map(([ma, { camelName }]) => [camelName, ma]),
+);
+
+type Policy = { type: "always_allow" | "always_ask" | "auto" };
+
+/** Tools the camelRun `files` suite adds that write, with no Managed Agents counterpart to configure them. */
+const FILES_WRITE_EXTRAS = ["delete_file", "repo_restore", "repo_checkpoint"];
+
+function policy(input: unknown, fallback: Policy): Policy {
+  if (input === null || input === undefined) return fallback;
+  const t = (input as { type?: unknown }).type;
+  if (t === "always_allow" || t === "always_ask" || t === "auto") return { type: t };
+  throw invalid(`Unknown permission_policy type '${String(t)}'`);
+}
+
+function str(v: unknown, field: string, opts?: { optional?: boolean; nullable?: boolean }): string | null | undefined {
+  if (v === undefined && opts?.optional) return undefined;
+  if (v === null && opts?.nullable) return null;
+  if (typeof v !== "string") throw invalid(`${field}: expected a string`);
+  return v;
+}
+
+function isObj(v: unknown): v is Json {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+/** Fills defaults so stored tools have the response shape (`configs` and `default_config` always present). */
+export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw invalid("tools: expected an array");
+  const out: Json[] = [];
+  const customNames = new Set<string>();
+  for (const [i, t] of raw.entries()) {
+    if (!isObj(t)) throw invalid(`tools[${i}]: expected an object`);
+    if (t.type === TOOLSET_TYPE) {
+      const def = isObj(t.default_config) ? t.default_config : {};
+      const defaultConfig = {
+        enabled: def.enabled === undefined || def.enabled === null ? true : Boolean(def.enabled),
+        permission_policy: policy(def.permission_policy, { type: "always_allow" }),
+      };
+      const overrides = new Map<string, Json>();
+      for (const c of Array.isArray(t.configs) ? t.configs : []) {
+        if (!isObj(c) || !TOOLSET_TOOLS.includes(c.name as ToolsetTool)) {
+          throw invalid(`tools[${i}].configs: unknown tool '${String((c as Json)?.name)}'`);
+        }
+        overrides.set(c.name as string, c);
+      }
+      const configs = TOOLSET_TOOLS.map((name) => {
+        const c = overrides.get(name) ?? {};
+        const cfg: Json = {
+          enabled: c.enabled === undefined || c.enabled === null ? defaultConfig.enabled : Boolean(c.enabled),
+          name,
+          permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
+          type: name,
+        };
+        if (name === "web_search") {
+          for (const k of ["allowed_domains", "blocked_domains", "user_location"]) if (c[k] !== undefined) cfg[k] = c[k];
+        }
+        return cfg;
+      });
+      out.push({ configs, default_config: defaultConfig, type: TOOLSET_TYPE });
+    } else if (t.type === "mcp_toolset") {
+      const server = str(t.mcp_server_name, `tools[${i}].mcp_server_name`)!;
+      if (!mcpServerNames.has(server)) {
+        throw invalid(`tools[${i}]: mcp_server_name '${server}' is not in mcp_servers`);
+      }
+      const def = isObj(t.default_config) ? t.default_config : {};
+      const defaultConfig = {
+        enabled: def.enabled === undefined || def.enabled === null ? true : Boolean(def.enabled),
+        permission_policy: policy(def.permission_policy, { type: "always_ask" }),
+      };
+      const configs = (Array.isArray(t.configs) ? t.configs : []).map((c, j) => {
+        if (!isObj(c)) throw invalid(`tools[${i}].configs[${j}]: expected an object`);
+        return {
+          enabled: c.enabled === undefined || c.enabled === null ? defaultConfig.enabled : Boolean(c.enabled),
+          name: str(c.name, `tools[${i}].configs[${j}].name`)!,
+          permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
+        };
+      });
+      out.push({ configs, default_config: defaultConfig, mcp_server_name: server, type: "mcp_toolset" });
+    } else if (t.type === "custom") {
+      const name = str(t.name, `tools[${i}].name`)!;
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+        throw invalid(`tools[${i}].name must match ^[A-Za-z0-9_-]{1,64}$`);
+      }
+      if (customNames.has(name)) throw invalid(`Duplicate custom tool '${name}'`);
+      customNames.add(name);
+      if (!isObj(t.input_schema) || t.input_schema.type !== "object") {
+        throw invalid(`tools[${i}].input_schema must be an object schema`);
+      }
+      out.push({ description: str(t.description, `tools[${i}].description`)!, input_schema: t.input_schema, name, type: "custom" });
+    } else {
+      throw invalid(`tools[${i}]: unknown tool type '${String(t.type)}'`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Managed Agents MCP servers carry only `name`, `type: "url"` and `url` (credentials live in vaults, which this API
+ * does not take), so anything else a request sends is dropped before it is stored. `assertUrl` is the SSRF guard the
+ * runtime applies again when it connects (`assertSafeWebhookUrl`): https, no credentials, no private or internal hosts.
+ */
+export function normalizeMcpServers(raw: unknown, assertUrl?: (url: string) => void): Json[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw invalid("mcp_servers: expected an array");
+  if (raw.length > 20) throw invalid("mcp_servers: at most 20 servers");
+  const seen = new Set<string>();
+  return raw.map((s, i) => {
+    if (!isObj(s) || s.type !== "url") throw invalid(`mcp_servers[${i}]: only type 'url' is supported`);
+    const name = str(s.name, `mcp_servers[${i}].name`)!;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name) || name.includes("__")) {
+      throw invalid(`mcp_servers[${i}].name must match ^[A-Za-z0-9_-]{1,64}$ without '__'`);
+    }
+    if (seen.has(name)) throw invalid(`Duplicate MCP server '${name}'`);
+    seen.add(name);
+    const url = str(s.url, `mcp_servers[${i}].url`)!.trim();
+    if (url.length > 2048) throw invalid(`mcp_servers[${i}].url is longer than 2048 characters`);
+    if (assertUrl) {
+      try {
+        assertUrl(url);
+      } catch (err) {
+        throw invalid(`mcp_servers[${i}].url: ${err instanceof Error ? err.message : "not allowed"}`);
+      }
+    } else if (!/^https:\/\//i.test(url)) {
+      throw invalid(`mcp_servers[${i}].url must be https`);
+    }
+    return { name, type: "url", url };
+  });
+}
+
+// ---- Redaction (every read) ----
+
+/** Query parameters whose values are credentials in MCP URLs people paste (`?api_key=…`, `?token=…`). */
+const SECRET_PARAM_RE = /(^|[_.-])(key|apikey|token|secret|password|passwd|pwd|auth|authorization|signature|sig|credential|credentials|code|session)s?$/i;
+export const REDACTED = "***";
+
+/** An MCP URL as reads return it: credential-looking query values and any userinfo masked. */
+export function redactUrl(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return REDACTED;
+  }
+  let changed = false;
+  if (u.username || u.password) {
+    u.username = REDACTED;
+    u.password = "";
+    changed = true;
+  }
+  for (const k of [...new Set(u.searchParams.keys())]) {
+    if (SECRET_PARAM_RE.test(k) || /^(apikey|api_key|access_token|key|token)$/i.test(k)) {
+      u.searchParams.set(k, REDACTED);
+      changed = true;
+    }
+  }
+  return changed ? u.toString().replace(/%2A%2A%2A/g, REDACTED) : raw;
+}
+
+/** An agent (or a session's agent snapshot) as a read returns it. Writes never store more than these fields. */
+export function redactAgentForRead(agent: Json): Json {
+  const servers = Array.isArray(agent.mcp_servers) ? (agent.mcp_servers as Json[]) : [];
+  return {
+    ...agent,
+    mcp_servers: servers.map((s) => ({ name: s.name, type: "url", url: redactUrl(s.url) })),
+  };
+}
+
+/**
+ * A client that reads an agent and sends its `mcp_servers` back gets the masked URL: keep the stored URL for a
+ * server of the same name whose incoming URL is exactly the masked form of it.
+ */
+export function restoreRedactedMcpUrls(incoming: unknown, stored: unknown): unknown {
+  if (!Array.isArray(incoming) || !Array.isArray(stored)) return incoming;
+  const byName = new Map((stored as Json[]).map((s) => [s.name, s.url]));
+  return incoming.map((s) => {
+    if (!isObj(s) || typeof s.url !== "string" || !s.url.includes(REDACTED)) return s;
+    const prev = byName.get(s.name);
+    return typeof prev === "string" && redactUrl(prev) === s.url ? { ...s, url: prev } : s;
+  });
+}
+
+export function normalizeSkills(raw: unknown): Json[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw invalid("skills: expected an array");
+  return raw.map((s, i) => {
+    if (!isObj(s)) throw invalid(`skills[${i}]: expected an object`);
+    if (s.type === "anthropic") {
+      throw notSupported(`Anthropic prebuilt skills ('${String(s.skill_id)}'); upload it as a camelRun skill and reference it as type 'custom'`);
+    }
+    if (s.type !== "custom") throw invalid(`skills[${i}]: unknown type '${String(s.type)}'`);
+    return { skill_id: str(s.skill_id, `skills[${i}].skill_id`)!, type: "custom", version: typeof s.version === "string" ? s.version : "latest" };
+  });
+}
+
+export function normalizeModel(raw: unknown): Json {
+  if (typeof raw === "string" && raw.trim()) return { id: raw.trim() };
+  if (isObj(raw) && typeof raw.id === "string" && raw.id.trim()) {
+    const out: Json = { id: raw.id.trim() };
+    if (raw.speed === "standard" || raw.speed === "fast") out.speed = raw.speed;
+    if (typeof raw.effort === "string") out.effort = { type: raw.effort };
+    else if (isObj(raw.effort) && typeof raw.effort.type === "string") out.effort = { type: raw.effort.type };
+    if (typeof raw.inference_geo === "string") out.inference_geo = raw.inference_geo;
+    return out;
+  }
+  throw invalid("model: expected a model id or { id }");
+}
+
+export function normalizeMetadata(raw: unknown, base: Record<string, string> = {}): Record<string, string> {
+  if (raw === undefined) return { ...base };
+  if (raw === null) return {};
+  if (!isObj(raw)) throw invalid("metadata: expected an object");
+  const out = { ...base };
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === null) delete out[k];
+    else if (typeof v === "string") out[k] = v;
+    else throw invalid(`metadata.${k}: values must be strings`);
+  }
+  if (Object.keys(out).length > 16) throw invalid("metadata: at most 16 keys");
+  return out;
+}
+
+/**
+ * Managed Agents model id → camelRun model ref. Ids containing `/` are camelRun-native and pass through
+ * (`mock/echo`, `azure/gpt-6.1-terra`, `openrouter/...`), which is how a migrated agent switches provider.
+ * `claude-*` uses the tenant's Anthropic key when one is configured, else the platform OpenRouter route.
+ */
+export function camelModelFor(modelId: string, hasAnthropicKey: boolean): string {
+  if (modelId.includes("/")) return modelId;
+  if (hasAnthropicKey) return `anthropic/${modelId}`;
+  // claude-opus-5-5 → anthropic/claude-opus-5.5; dated ids (claude-sonnet-4-5-20250929) drop the date.
+  const undated = modelId.replace(/-\d{8}$/, "");
+  return `openrouter/anthropic/${undated.replace(/-(\d+)-(\d+)$/, "-$1.$2")}`;
+}
+
+const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "high",
+  max: "high",
+};
+
+/** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
+export function camelConfigFor(agent: Json, opts: { hasAnthropicKey: boolean }): AgentUpsertInput {
+  const builtins = new Set<BuiltinSuite>();
+  const approvalRequired: string[] = [];
+  const tools: CustomToolSpec[] = [];
+  const mcpServers: McpServerSpec[] = [];
+  const toolsets = (agent.tools as Json[]) ?? [];
+  const mcpToolsets = new Map<string, Json>();
+  for (const t of toolsets) {
+    if (t.type === TOOLSET_TYPE) {
+      for (const c of t.configs as Json[]) {
+        if (!c.enabled) continue;
+        const m = TOOLSET_MAP[c.name as ToolsetTool];
+        builtins.add(m.suite);
+        if ((c.permission_policy as Policy).type === "always_ask") {
+          approvalRequired.push(m.camelName);
+          // camelRun's files suite also writes through these; an asked write or edit asks for them too.
+          if (c.name === "write" || c.name === "edit") approvalRequired.push(...FILES_WRITE_EXTRAS);
+        }
+      }
+    } else if (t.type === "mcp_toolset") {
+      mcpToolsets.set(t.mcp_server_name as string, t);
+    } else if (t.type === "custom") {
+      tools.push({
+        name: t.name as string,
+        description: t.description as string,
+        parameters: t.input_schema as Record<string, unknown>,
+        client: true,
+      });
+    }
+  }
+  for (const s of (agent.mcp_servers as Json[]) ?? []) {
+    const toolset = mcpToolsets.get(s.name as string);
+    // An MCP server with no mcp_toolset is declared but exposes no tools, as in Managed Agents.
+    if (!toolset) continue;
+    const def = toolset.default_config as { enabled: boolean; permission_policy: Policy };
+    const configs = (toolset.configs as Array<{ enabled: boolean; name: string; permission_policy: Policy }>) ?? [];
+    const spec: McpServerSpec = { name: s.name as string, url: s.url as string };
+    if (!def.enabled) spec.allowTools = configs.filter((c) => c.enabled).map((c) => c.name);
+    mcpServers.push(spec);
+    if (def.permission_policy.type === "always_ask") {
+      const allowed = configs.filter((c) => c.permission_policy.type !== "always_ask").map((c) => c.name);
+      // Per-tool always_allow exceptions under an always_ask default are not expressible as a prefix rule.
+      if (allowed.length === 0) approvalRequired.push(`${s.name as string}__*`);
+      else for (const c of configs) if (c.permission_policy.type === "always_ask") approvalRequired.push(`${s.name as string}__${c.name}`);
+    } else {
+      for (const c of configs) if (c.permission_policy.type === "always_ask") approvalRequired.push(`${s.name as string}__${c.name}`);
+    }
+  }
+  const model = agent.model as Json;
+  const effort = (model.effort as { type?: string } | undefined)?.type;
+  const out: AgentUpsertInput = {
+    model: camelModelFor(model.id as string, opts.hasAnthropicKey),
+    instructions: (agent.system as string | null) ?? "",
+    builtins: [...builtins],
+    approvalRequired: [...new Set(approvalRequired)],
+    tools,
+    mcpServers,
+    skills: ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),
+    queue: { mode: "each", windowMs: 0 },
+  };
+  if (effort && EFFORT_TO_THINKING[effort]) out.thinkingLevel = EFFORT_TO_THINKING[effort];
+  return out;
+}
+
+/** The `BetaManagedAgentsSessionAgent` snapshot embedded in a session. */
+export function sessionAgentSnapshot(agent: Json): Json {
+  return {
+    id: agent.id,
+    description: agent.description ?? null,
+    execution_identity: agent.execution_identity ?? { type: "service_account" },
+    mcp_servers: agent.mcp_servers ?? [],
+    model: agent.model,
+    multiagent: null,
+    name: agent.name,
+    skills: agent.skills ?? [],
+    system: agent.system ?? null,
+    tools: agent.tools ?? [],
+    type: "agent",
+    version: agent.version,
+  };
+}
+
+// ---- Events ----
+
+export interface HistoryMessage {
+  seq: number;
+  runId: string | null;
+  role: "system" | "user" | "assistant" | "tool";
+  content: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface PendingInput {
+  id: string;
+  runId: string;
+  toolCallId: string;
+  kind: "approval" | "question";
+  prompt: Record<string, unknown>;
+}
+
+/** Events the facade itself records because camelRun history has no trace of them. */
+export interface LoggedEvent {
+  id: string;
+  type: "user.interrupt" | "user.tool_confirmation";
+  processed_at: string;
+  tool_use_id?: string;
+  result?: "allow" | "deny";
+  deny_message?: string | null;
+}
+
+interface ToolClassifier {
+  customTools: Set<string>;
+  mcpServers: Set<string>;
+  askTools: (camelName: string) => boolean;
+}
+
+export function toolClassifier(agent: Json): ToolClassifier {
+  const cfg = camelConfigFor(agent, { hasAnthropicKey: false });
+  const customTools = new Set((cfg.tools ?? []).map((t) => t.name));
+  const mcpServers = new Set(((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string));
+  const approvals = cfg.approvalRequired ?? [];
+  return {
+    customTools,
+    mcpServers,
+    askTools: (name) => approvals.some((e) => (e.endsWith("*") ? name.startsWith(e.slice(0, -1)) : e === name)),
+  };
+}
+
+function textBlocks(text: unknown): Json[] {
+  return typeof text === "string" && text.length > 0 ? [{ text, type: "text" }] : [];
+}
+
+/**
+ * Rebuilds the Managed Agents event log of one session from camelRun history, runs and pending inputs.
+ * Ids are derived from camelRun identifiers so a listing and a live stream agree on every id.
+ * `sinceMs` limits run-closure events for runs with no messages in `history` (used by the stream window).
+ */
+export function buildSessionEvents(input: {
+  history: HistoryMessage[];
+  runs: RunRecord[];
+  pending: PendingInput[];
+  logged: LoggedEvent[];
+  agent: Json;
+  sinceMs?: number;
+}): Json[] {
+  const cls = toolClassifier(input.agent);
+  const runsById = new Map(input.runs.map((r) => [r.id, r]));
+  const pendingByCall = new Map(input.pending.map((p) => [p.toolCallId, p]));
+  const confirmations = new Map(
+    input.logged.filter((e) => e.type === "user.tool_confirmation" && e.tool_use_id).map((e) => [e.tool_use_id!, e]),
+  );
+  const interrupts = input.logged.filter((e) => e.type === "user.interrupt");
+  const usedInterrupts = new Set<string>();
+  const events: Json[] = [];
+  const toolKinds = new Map<string, "custom" | "mcp" | "builtin">();
+  let currentRun: string | null = null;
+  const seenRuns = new Set<string>();
+  const userMessageRuns = new Set<string>();
+
+  const closeRun = (runId: string) => {
+    const run = runsById.get(runId);
+    // Runs older than camelRun's recent-run window are finished by construction.
+    const status = run?.status ?? "completed";
+    const endedAt = run?.endedAt ?? run?.startedAt;
+    if (status === "running" || status === "queued") return;
+    for (const intr of interrupts) {
+      if (usedInterrupts.has(intr.id) || !run) continue;
+      const t = Date.parse(intr.processed_at);
+      if (t >= (run.startedAt ?? 0) - 1000 && t <= (run.endedAt ?? Date.now()) + 1000) {
+        usedInterrupts.add(intr.id);
+        events.push({ ...intr });
+      }
+    }
+    if (status === "input_required") {
+      const waiting = input.pending.filter((p) => p.runId === runId);
+      if (waiting.length > 0) {
+        events.push({
+          id: `sevt_sa${encodeCallId(waiting[0]!.toolCallId)}`,
+          processed_at: iso(endedAt),
+          stop_details: null,
+          stop_reason: { event_ids: waiting.map((p) => `sevt_t${encodeCallId(p.toolCallId)}`), type: "requires_action" },
+          type: "session.status_idle",
+        });
+      }
+      return;
+    }
+    const code = run?.error?.code ?? "unknown";
+    const overBudget = status === "failed" && code.includes("spend_limit");
+    if (status === "failed") {
+      events.push({
+        id: `sevt_se_${runId}`,
+        error: {
+          message: run?.error?.message ?? "The run failed",
+          retry_status: { type: "terminal" },
+          type: overBudget || code === "insufficient_credits" ? "billing_error" : "unknown_error",
+        },
+        processed_at: iso(endedAt),
+        type: "session.error",
+      });
+    }
+    events.push({
+      id: `sevt_si_${runId}`,
+      processed_at: iso(endedAt),
+      stop_details: null,
+      stop_reason: { type: overBudget ? "budget_reached" : status === "failed" ? "retries_exhausted" : "end_turn" },
+      type: "session.status_idle",
+    });
+  };
+
+  const enterRun = (runId: string | null, at: number) => {
+    if (runId === currentRun) return;
+    if (currentRun) closeRun(currentRun);
+    currentRun = runId;
+    if (runId && !seenRuns.has(runId)) {
+      seenRuns.add(runId);
+      events.push({ id: `sevt_sr_${runId}`, processed_at: iso(runsById.get(runId)?.startedAt ?? at), type: "session.status_running" });
+    }
+  };
+
+  for (const msg of input.history) {
+    const at = msg.createdAt;
+    if (msg.role === "system") continue;
+    if (msg.role === "user") {
+      const firstOfRun = msg.runId !== null && !userMessageRuns.has(msg.runId);
+      if (msg.runId) userMessageRuns.add(msg.runId);
+      if (currentRun && currentRun !== msg.runId) {
+        closeRun(currentRun);
+        currentRun = null;
+      }
+      events.push({
+        id: firstOfRun ? `sevt_u_${msg.runId}` : `sevt_u${msg.seq}`,
+        content: textBlocks(msg.content.text),
+        processed_at: iso(at),
+        type: "user.message",
+      });
+      enterRun(msg.runId, at);
+      continue;
+    }
+    enterRun(msg.runId, at);
+    if (msg.role === "assistant") {
+      const text = msg.content.text;
+      if (typeof text === "string" && text) {
+        events.push({ id: `sevt_m${msg.seq}`, content: textBlocks(text), processed_at: iso(at), type: "agent.message" });
+      }
+      for (const call of (msg.content.toolCalls as Array<{ id: string; name: string; args?: Json }> | undefined) ?? []) {
+        const id = `sevt_t${encodeCallId(call.id)}`;
+        const input = isObj(call.args) ? call.args : {};
+        const sep = call.name.indexOf("__");
+        if (cls.customTools.has(call.name)) {
+          toolKinds.set(call.id, "custom");
+          events.push({ id, input, name: call.name, processed_at: iso(at), type: "agent.custom_tool_use" });
+          continue;
+        }
+        const ask = cls.askTools(call.name);
+        const permission = ask ? { evaluated_permission: "ask", evaluation: { type: "always_ask" } } : { evaluated_permission: "allow", evaluation: { type: "always_allow" } };
+        if (sep > 0 && cls.mcpServers.has(call.name.slice(0, sep))) {
+          toolKinds.set(call.id, "mcp");
+          events.push({
+            id,
+            input,
+            mcp_server_name: call.name.slice(0, sep),
+            name: call.name.slice(sep + 2),
+            processed_at: iso(at),
+            type: "agent.mcp_tool_use",
+            ...permission,
+          });
+        } else {
+          toolKinds.set(call.id, "builtin");
+          events.push({ id, input, name: CAMEL_TO_TOOLSET[call.name] ?? call.name, processed_at: iso(at), type: "agent.tool_use", ...permission });
+        }
+        const confirmation = confirmations.get(id);
+        if (ask && confirmation) {
+          events.push({
+            id: `sevt_sa${encodeCallId(call.id)}`,
+            processed_at: iso(at),
+            stop_details: null,
+            stop_reason: { event_ids: [id], type: "requires_action" },
+            type: "session.status_idle",
+          });
+          events.push({ ...confirmation });
+          events.push({ id: `sevt_sc${encodeCallId(call.id)}`, processed_at: confirmation.processed_at, type: "session.status_running" });
+        }
+      }
+      continue;
+    }
+    // role === "tool"
+    const callId = String(msg.content.toolCallId ?? "");
+    const toolName = String(msg.content.toolName ?? "");
+    const sepAt = toolName.indexOf("__");
+    const kind =
+      toolKinds.get(callId) ??
+      (cls.customTools.has(toolName)
+        ? "custom"
+        : sepAt > 0 && cls.mcpServers.has(toolName.slice(0, sepAt))
+          ? "mcp"
+          : "builtin");
+    const content = textBlocks(msg.content.text);
+    const isError = msg.content.isError === true;
+    if (kind === "custom") {
+      events.push({
+        id: `sevt_sa${encodeCallId(callId)}`,
+        processed_at: iso(at),
+        stop_details: null,
+        stop_reason: { event_ids: [`sevt_t${encodeCallId(callId)}`], type: "requires_action" },
+        type: "session.status_idle",
+      });
+      events.push({
+        id: `sevt_r${encodeCallId(callId)}`,
+        content,
+        custom_tool_use_id: `sevt_t${encodeCallId(callId)}`,
+        is_error: isError,
+        processed_at: iso(at),
+        type: "user.custom_tool_result",
+      });
+      events.push({ id: `sevt_sc${encodeCallId(callId)}`, processed_at: iso(at), type: "session.status_running" });
+    } else if (kind === "mcp") {
+      events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, mcp_tool_use_id: `sevt_t${encodeCallId(callId)}`, processed_at: iso(at), type: "agent.mcp_tool_result" });
+    } else {
+      events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, processed_at: iso(at), tool_use_id: `sevt_t${encodeCallId(callId)}`, type: "agent.tool_result" });
+    }
+  }
+  if (currentRun) closeRun(currentRun);
+
+  // Runs that produced no messages in this window (failed before the model answered, or finished
+  // right after the window began) still close the turn.
+  for (const run of input.runs) {
+    if (seenRuns.has(run.id) || run.batchedInto) continue;
+    // A run that paused on a custom tool or a confirmation after its last message was read (the stream's cursor
+    // is past the tool use) still idles with requires_action.
+    if (run.status === "input_required") {
+      if (input.pending.some((p) => p.runId === run.id)) {
+        seenRuns.add(run.id);
+        closeRun(run.id);
+      }
+      continue;
+    }
+    if (run.status !== "completed" && run.status !== "failed" && run.status !== "cancelled") continue;
+    if (input.sinceMs !== undefined ? (run.endedAt ?? run.startedAt) < input.sinceMs : run.status !== "failed") continue;
+    seenRuns.add(run.id);
+    events.push({ id: `sevt_sr_${run.id}`, processed_at: iso(run.startedAt), type: "session.status_running" });
+    closeRun(run.id);
+  }
+  for (const intr of interrupts) if (!usedInterrupts.has(intr.id)) events.push({ ...intr });
+  // Confirmations whose tool use is outside this history window (the stream's window) still appear once.
+  const emitted = new Set(events.map((e) => e.id as string));
+  const late: Json[] = [];
+  for (const conf of confirmations.values()) {
+    if (emitted.has(conf.id)) continue;
+    late.push({ ...conf });
+    const call = conf.tool_use_id?.startsWith("sevt_t") ? conf.tool_use_id.slice("sevt_t".length) : null;
+    if (call) late.push({ id: `sevt_sc${call}`, processed_at: conf.processed_at, type: "session.status_running" });
+  }
+  // In the stream a confirmation is older than the history read with it (the tool result it allowed or denied).
+  return input.sinceMs !== undefined ? [...late, ...events] : [...events, ...late];
+}
+
+export function sumUsage(runs: RunRecord[]): Json {
+  let input = 0;
+  let output = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let cost = 0;
+  for (const r of runs) {
+    input += r.usage?.inputTokens ?? 0;
+    output += r.usage?.outputTokens ?? 0;
+    cacheRead += r.usage?.cacheReadTokens ?? 0;
+    cacheWrite += r.usage?.cacheWriteTokens ?? 0;
+    cost += r.usage?.costUsd ?? 0;
+  }
+  return {
+    cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: cacheWrite },
+    cache_read_input_tokens: cacheRead,
+    input_tokens: input,
+    list_cost: { amount: String(Math.round(cost * 100)), currency: "USD" },
+    output_tokens: output,
+  };
+}
+
+/** `user.message` content → camelRun prompt text. Only text blocks are accepted for now. */
+export function promptFromContent(content: unknown): string {
+  if (!Array.isArray(content) || content.length === 0) {
+    throw invalid("user.message content must be a non-empty array of blocks");
+  }
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!isObj(block)) throw invalid("content blocks must be objects");
+    if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
+    else throw notSupported(`'${String(block.type)}' content blocks in user.message (send text blocks)`);
+  }
+  return parts.join("\n\n");
+}
+
+/** The largest result content a client may send (it lives in the parked task's record). */
+export const MAX_TOOL_RESULT_CHARS = 1_000_000;
+
+/**
+ * Tool result content blocks to the answer stored on camelRun's pending input. Text stays text; a base64 image
+ * becomes an image the model sees (camelRun's `{ type: "image", data, mimeType }`); other blocks reach the model as
+ * JSON text.
+ */
+export function toolResultAnswer(content: unknown, isError: unknown): { content: Json[]; is_error: boolean } {
+  const blocks = Array.isArray(content) ? content.filter(isObj) : [];
+  const out: Json[] = blocks.map((b) => {
+    if (b.type === "text" && typeof b.text === "string") return { type: "text", text: b.text };
+    const src = isObj(b.source) ? b.source : null;
+    if (b.type === "image" && src?.type === "base64" && typeof src.data === "string" && typeof src.media_type === "string") {
+      return { type: "image", data: src.data, mimeType: src.media_type };
+    }
+    return { type: "text", text: JSON.stringify(b) };
+  });
+  return { content: out, is_error: isError === true };
+}
