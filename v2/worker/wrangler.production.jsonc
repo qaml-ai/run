@@ -68,6 +68,7 @@
     },
     "bindings": [
       { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
       {
         "name": "TENANT_DO",
         "class_name": "TenantDO"
@@ -128,7 +129,8 @@
         "CamelfsContainerDO"
       ]
     },
-    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] }
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
   ],
   "account_id": "85bbd288051330fb51ee1c86031a299b",
   "keep_vars": true,

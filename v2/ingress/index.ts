@@ -103,6 +103,10 @@ export default {
     if (hostname === "run.camelai.com" && pathname.startsWith("/openai/v1/")) {
       return env.V2.fetch(request);
     }
+    // AWS Bedrock AgentCore compatibility (SigV4-signed: forward the request unchanged, host and path included).
+    if (hostname === "run.camelai.com" && (pathname === "/agentcore" || pathname.startsWith("/agentcore/"))) {
+      return env.V2.fetch(request);
+    }
     // V2-L1: keep existing external webhook URLs usable after migration.
     if (isApiHost(hostname) && request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname)) {
       return env.V2.fetch(request);

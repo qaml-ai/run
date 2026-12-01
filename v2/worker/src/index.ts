@@ -86,6 +86,7 @@ import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import { handleLanggraphImport } from "./compat/langgraph/import.ts";
+import { handleAgentCore, isAgentCorePath } from "./compat/agentcore/routes.ts";
 import {
   handleAdminElevenLabsDiagnostics,
   handleAdminElevenLabsReset,
@@ -120,6 +121,7 @@ import {
 
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway };
 export { SignupGuardDO } from "./signup-guard-do.ts";
+export { AgentCoreDO } from "./compat/agentcore/store.ts";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -2564,6 +2566,11 @@ export default {
     const pathname = new URL(request.url).pathname;
     if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
     if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
+    // AWS Bedrock AgentCore compatibility; AGENTCORE_COMPAT_ENABLED=false turns every route into a 404.
+    if (isAgentCorePath(pathname)) {
+      const agentCore = handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c));
+      if (agentCore) return agentCore;
+    }
     return app.fetch(request, env, ctx);
   },
   async queue(
