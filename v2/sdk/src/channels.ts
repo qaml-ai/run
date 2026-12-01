@@ -45,6 +45,8 @@ export interface ChannelCreateInput {
   outboundUrl?: string;
   secret?: string;
   webhookSettings?: Record<string, unknown>;
+  /** 2.0.0's ChannelConfig took any field: kept so existing callers still compile. */
+  [key: string]: unknown;
 }
 
 export interface Channel {
