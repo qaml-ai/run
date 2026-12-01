@@ -667,6 +667,28 @@ function apiForStyle(style: ProviderApiStyle): Api {
   }
 }
 
+/**
+ * Whether a run on `rawModel` can show the model an image, from what the run's model list is built from
+ * (`buildFallbackModel`): the catalog entry for exactly `provider/modelId`, OpenRouter's fetched table, or the
+ * tenant's declared spec for the id (its `input`, text only when left out). Null when none of them knows the model:
+ * its inputs are not guessed (a run on it fails with model_context_unknown). The mock provider takes images.
+ */
+export function modelImageInput(
+  rawModel: string | undefined,
+  env?: Pick<Env, "DEFAULT_MODEL">,
+  declared?: Record<string, Record<string, DeclaredModelSpec> | undefined>,
+): boolean | null {
+  const ref = parsePiModelRef(rawModel, env);
+  if (ref.provider === "mock") return true;
+  const cat = lookupCatalogModel(`${ref.provider}/${ref.modelId}`);
+  if (cat) return cat.input.includes("image");
+  const dyn = ref.provider === "openrouter" ? getDynamicOpenRouterPrice(ref.modelId) : undefined;
+  if (dyn) return dyn.inputModalities.includes("image");
+  const spec = declared?.[ref.provider]?.[ref.modelId];
+  if (spec) return (spec.input ?? ["text"]).includes("image");
+  return null;
+}
+
 export function parsePiModelRef(
   rawModel: string | undefined,
   env?: Pick<Env, "DEFAULT_MODEL">,

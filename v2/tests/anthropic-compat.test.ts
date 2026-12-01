@@ -521,6 +521,141 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     );
   });
 
+  it("streams agent.message previews (event_start, event_delta) only when asked, and leaves the buffered message and history unchanged", async () => {
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    // Two connections on the same session: one opts in, one does not.
+    const withDeltas = await client.beta.sessions.events.stream(session.id, { event_deltas: ["agent.message"] });
+    const plain = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "count to five, slowly" }] }] });
+    const [a, b] = await Promise.all([readUntilIdle(withDeltas as never), readUntilIdle(plain as never)]);
+
+    const message = a.find((e) => e.type === "agent.message") as StreamEvent & { content: Array<{ text: string }> };
+    assert.ok(message, JSON.stringify(a.map((e) => e.type)));
+    const starts = a.filter((e) => e.type === "event_start") as Array<StreamEvent & { event: { id: string; type: string } }>;
+    const deltas = a.filter((e) => e.type === "event_delta") as Array<StreamEvent & { event_id: string; delta: { type: string; index: number; content: { type: string; text: string } } }>;
+    assert.equal(starts.length, 1, "one event_start per previewed message");
+    assert.deepEqual(starts[0]!.event, { id: message.id, type: "agent.message" });
+    assert.ok(deltas.length >= 1, "at least one delta");
+    for (const d of deltas) {
+      assert.equal(d.event_id, message.id);
+      assert.equal(d.delta.type, "content_delta");
+      assert.equal(d.delta.index, 0);
+      assert.equal(d.delta.content.type, "text");
+      assert.equal("id" in d || "processed_at" in d, false, "previews carry no id or processed_at of their own");
+    }
+    const order = a.map((e) => e.type);
+    assert.ok(order.indexOf("span.model_request_start") < order.indexOf("event_start"));
+    assert.ok(order.indexOf("event_start") < order.indexOf("event_delta"));
+    assert.ok(order.lastIndexOf("event_delta") < order.indexOf("agent.message"), "the buffered message is the last thing sent for its id");
+    assert.ok(message.content[0]!.text.startsWith(deltas.map((d) => d.delta.content.text).join("")), "the deltas are a prefix of the message");
+
+    // Without the opt-in: Anthropic's plain sequence, and the identical buffered message.
+    assert.deepEqual(b.map((e) => e.type), TEXT_TURN);
+    assert.deepEqual(b.find((e) => e.type === "agent.message"), message);
+    // Previews are never stored; the listed message is the streamed one.
+    const listed: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id)) listed.push(ev as StreamEvent);
+    assert.ok(!listed.some((e) => e.type === "event_start" || e.type === "event_delta"));
+    assert.deepEqual(listed.map((e) => e.id), b.map((e) => e.id));
+    assert.deepEqual(listed.find((e) => e.type === "agent.message"), message);
+
+    // The thread stream takes the same parameter; only agent.message and agent.thinking are accepted.
+    await assert.rejects(
+      client.beta.sessions.events.stream(session.id, { event_deltas: ["agent.tool_use" as never] }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /event_deltas/.test(err.message),
+    );
+    const thinkingOnly = await client.beta.sessions.events.stream(session.id, { event_deltas: ["agent.thinking"] });
+    thinkingOnly.controller.abort();
+  });
+
+  it("sends a request-id on every response, success and error, and names the camelRun agent and run", async () => {
+    const listed = await client.beta.agents.list().withResponse();
+    assert.match(listed.request_id ?? "", /^req_cr_[0-9a-f]{24}$/);
+    const created = await client.beta.environments.create({ name: "rid" }).withResponse();
+    assert.match(created.request_id ?? "", /^req_cr_/);
+    assert.notEqual(created.request_id, listed.request_id);
+    // An error's header and body name the same id.
+    const res = await fetch(`${workerUrl}/anthropic/v1/agents/agent_missing`, { headers: { "x-api-key": tenantKey } });
+    assert.equal(res.status, 404);
+    const body = (await res.json()) as { request_id: string };
+    assert.equal(res.headers.get("request-id"), body.request_id);
+    await assert.rejects(client.beta.agents.retrieve("agent_missing"), (err: unknown) => {
+      assert.ok(err instanceof Anthropic.NotFoundError);
+      assert.match(err.requestID ?? "", /^req_cr_/);
+      return true;
+    });
+
+    // Tracing: the session names its camelRun agent; a send names the run it started.
+    const session = (await client.beta.sessions.create({ agent: agentId, environment_id: envId })) as Anthropic.Beta.Sessions.BetaManagedAgentsSession & {
+      camelrun_agent_id: string;
+      camelrun_agent_key: string;
+    };
+    assert.match(session.camelrun_agent_id, /^agt_/);
+    assert.equal(session.camelrun_agent_key, `cma_${session.id}`);
+    const stream = await client.beta.sessions.events.stream(session.id);
+    const sent = await client.beta.sessions.events
+      .send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "trace me" }] }] })
+      .withResponse();
+    assert.match(sent.request_id ?? "", /^req_cr_/);
+    assert.equal(sent.response.headers.get("x-camelrun-agent-id"), session.camelrun_agent_id);
+    const runId = sent.response.headers.get("x-camelrun-run-id");
+    assert.match(runId ?? "", /^run_/);
+    assert.equal(sent.data.data?.[0]?.id, `sevt_u_${runId}`);
+    await readUntilIdle(stream as never);
+    const run = await fetch(`${workerUrl}/v2/agents/${session.camelrun_agent_key}/runs/${runId}`, { headers: { authorization: `Bearer ${tenantKey}` } });
+    assert.equal(run.status, 200);
+  });
+
+  it("lists the session's primary thread and serves its events and stream", async () => {
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    const stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "thread" }] }] });
+    await readUntilIdle(stream as never);
+    const threads: Anthropic.Beta.Sessions.BetaManagedAgentsSessionThread[] = [];
+    for await (const t of client.beta.sessions.threads.list(session.id)) threads.push(t);
+    assert.equal(threads.length, 1);
+    const thread = threads[0]!;
+    assert.equal(thread.id, `sthr_${session.id.slice("sesn_".length)}`);
+    assert.equal(thread.type, "session_thread");
+    assert.equal(thread.parent_thread_id, null);
+    assert.equal(thread.session_id, session.id);
+    assert.equal(thread.status, "idle");
+    assert.equal((thread.agent as { name?: string }).name, "Order helper");
+    assert.deepEqual(await client.beta.sessions.threads.retrieve(thread.id, { session_id: session.id }), thread);
+    const none: unknown[] = [];
+    for await (const t of client.beta.sessions.threads.list(session.id, { statuses: ["running"] })) none.push(t);
+    assert.equal(none.length, 0);
+    const sessionEvents: string[] = [];
+    for await (const e of client.beta.sessions.events.list(session.id)) sessionEvents.push(e.id);
+    const threadEvents: string[] = [];
+    for await (const e of client.beta.sessions.threads.events.list(thread.id, { session_id: session.id })) threadEvents.push((e as { id: string }).id);
+    assert.deepEqual(threadEvents, sessionEvents);
+    const threadStream = await client.beta.sessions.threads.events.stream(thread.id, { session_id: session.id, event_deltas: ["agent.message"] });
+    await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "again" }] }] });
+    const turn = await readUntilIdle(threadStream as never);
+    assert.ok(turn.some((e) => e.type === "event_delta"));
+    await assert.rejects(client.beta.sessions.threads.retrieve("sthr_other", { session_id: session.id }), (err: unknown) => err instanceof Anthropic.NotFoundError);
+    await assert.rejects(client.beta.sessions.threads.archive(thread.id, { session_id: session.id }), (err: unknown) => err instanceof Anthropic.BadRequestError);
+  });
+
+  it("answers a 400 when the session's model takes no images", async () => {
+    const textOnly = await client.beta.agents.create({ name: "Text only", model: "openai/o3-mini" });
+    const session = await client.beta.sessions.create({ agent: textOnly.id, environment_id: envId });
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    await assert.rejects(
+      client.beta.sessions.events.send(session.id, {
+        events: [{ type: "user.message", content: [{ type: "text", text: "what colour?" }, { type: "image", source: { type: "base64", media_type: "image/png", data: png } }] }],
+      }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /does not accept image input/.test(err.message),
+    );
+    await assert.rejects(
+      client.beta.sessions.events.send(session.id, {
+        events: [{ type: "user.message", content: [{ type: "document", source: { type: "text", media_type: "text/plain", data: "x" } } as never] }],
+      }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /'document' content blocks/.test(err.message),
+    );
+  });
+
   it("imports exactly what its dry run reports, and with session_ids only those sessions and what they use", async () => {
     const importAs = async (key: string, body: Record<string, unknown>) => {
       const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {

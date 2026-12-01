@@ -47,8 +47,12 @@ export function typeForStatus(status: number): AnthropicErrorType {
   return "api_error";
 }
 
-export function errorResponse(status: number, type: AnthropicErrorType, message: string): Response {
-  const requestId = `req_cr_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+/** A request id in the form the SDK reads from the `request-id` header (`req_…`). */
+export function newRequestId(): string {
+  return `req_cr_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+}
+
+export function errorResponse(status: number, type: AnthropicErrorType, message: string, requestId = newRequestId()): Response {
   return Response.json(
     { type: "error", error: { type, message }, request_id: requestId },
     { status, headers: { "request-id": requestId } },
@@ -59,13 +63,13 @@ export function errorResponse(status: number, type: AnthropicErrorType, message:
  * Any thrown value (CompatError, camelRun ApiError, or unknown) to an Anthropic-shaped error response. Unknown errors
  * are logged by name only and answered with a generic message: their text may carry request data.
  */
-export function toErrorResponse(err: unknown): Response {
-  if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message);
+export function toErrorResponse(err: unknown, requestId?: string): Response {
+  if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message, requestId);
   const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
   if (e && typeof e.status === "number" && e.status >= 400 && e.status < 600) {
     const code = typeof e.code === "string" ? `${e.code}: ` : "";
-    return errorResponse(e.status, typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`);
+    return errorResponse(e.status, typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`, requestId);
   }
   console.error({ message: "anthropic compat: unhandled error", error: err instanceof Error ? err.name : typeof err });
-  return errorResponse(500, "api_error", "Internal error");
+  return errorResponse(500, "api_error", "Internal error", requestId);
 }
