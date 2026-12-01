@@ -122,6 +122,8 @@ const SRC_SESSION = {
   updated_at: "2026-10-03T00:05:00.000Z",
   archived_at: null,
 };
+/** A file the source session's agent wrote to /mnt/session/outputs/: listed by the Files API, not in the transcript. */
+const SRC_OUTPUT_FILE = { id: "file_011SRCOUTPUT", type: "file", filename: "summary.md", mime_type: "text/markdown", size_bytes: 120, downloadable: true };
 /** Not referenced by SRC_SESSION: a session_ids import leaves these alone. */
 const OTHER_AGENT = { ...SRC_AGENT_V1, id: "agent_011OTHER", name: "Unrelated agent", version: 1 };
 const OTHER_ENV = { ...SRC_ENV, id: "env_011OTHER", name: "staging" };
@@ -193,6 +195,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
         case `/v1/sessions/${SRC_SESSION.id}`: return send(SRC_SESSION);
         case `/v1/sessions/${SRC_SESSION.id}/events`: return page(SRC_EVENTS);
         case `/v1/sessions/${OTHER_SESSION.id}/events`: return page([]);
+        // The source session wrote one file to its outputs; the other session has none.
+        case "/v1/files": return page(url.searchParams.get("scope_id") === SRC_SESSION.id ? [SRC_OUTPUT_FILE] : []);
         default: return send({ type: "error", error: { type: "not_found_error", message: url.pathname } }, 404);
       }
     });
@@ -755,7 +759,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       assert.equal(res.status, 200, await res.clone().text());
       return (await res.json()) as Record<string, unknown> & { dry_run: boolean };
     };
-    const withoutFlag = ({ dry_run: _, ...rest }: Record<string, unknown>) => rest;
+    // The summary's first line says whether it was a dry run; everything else must match.
+    const withoutFlag = ({ dry_run: _, summary: _s, ...rest }: Record<string, unknown>) => rest;
+    type Item = { kind: string; id: string; status: string; reason: string; session_id?: string; path?: string; next_step?: string };
+    const outputItem = (r: Record<string, unknown>) => (r.items as Item[]).find((i) => i.kind === "file" && i.id === SRC_OUTPUT_FILE.id);
 
     // session_ids: the session, its agent (all versions) and its environment. Not the other agent, environment,
     // session or the archived agent, and no account-wide vault listing.
@@ -766,11 +773,23 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.deepEqual(dry.environments, { imported: [SRC_ENV.id], skipped: [] });
     assert.deepEqual(dry.sessions, { imported: [{ id: SRC_SESSION.id, messages: 4 }], skipped: [], failed: [{ id: "sesn_011GONE", error: "not found at Anthropic" }] });
     assert.deepEqual((dry.needs_reentry as Array<{ kind: string }>).map((r) => r.kind), ["session_vaults"]);
+    // The workspace file the transcript does not carry is named, with what to do, and the session is not ready.
+    const output = outputItem(dry);
+    assert.equal(output?.status, "needs_action");
+    assert.equal(output?.session_id, SRC_SESSION.id);
+    assert.equal(output?.path, "/mnt/session/outputs/summary.md");
+    assert.match(output?.next_step ?? "", /POST \/v2\/repos\/<repoId>\/write/);
+    assert.match(outputItem(dry)!.reason, /copy_files was not set/);
+    const readiness = dry.sessions_ready as Array<{ id: string; ready_to_use: boolean; blockers: string[] }>;
+    assert.equal(readiness.find((s) => s.id === SRC_SESSION.id)?.ready_to_use, false);
+    assert.ok((dry.warnings as string[]).some((w) => w.includes("/mnt/session/outputs/summary.md")), "the file is a warning too");
+    assert.match(dry.summary as string, /Needs action/);
     const scopedClient = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: scoped.apiKey, maxRetries: 0 });
     await assert.rejects(scopedClient.beta.agents.retrieve(SRC_AGENT_V1.id), (err: unknown) => err instanceof Anthropic.NotFoundError, "a dry run writes nothing");
     const real = await importAs(scoped.apiKey, { session_ids: [SRC_SESSION.id, "sesn_011GONE"] });
     assert.equal(real.dry_run, false);
     assert.deepEqual(withoutFlag(real), withoutFlag(dry), "the real run did what the dry run said");
+    assert.equal(outputItem(real)?.status, "needs_action", "the real run reports the file it did not copy");
     const versions: number[] = [];
     for await (const v of scopedClient.beta.agents.versions.list(SRC_AGENT_V1.id)) versions.push(v.version);
     assert.deepEqual(versions, [2, 1]);

@@ -74,23 +74,160 @@ workspace.
 ## Importing what you have
 
 `POST https://run.camelai.com/anthropic/v1/_camelrun/import` copies your Managed Agents account into camelRun with the
-original ids, so stored agent, environment and session ids keep working:
+original ids, so stored agent, environment and session ids keep working. Start with a dry run:
 
 ```sh
 curl https://run.camelai.com/anthropic/v1/_camelrun/import \
   -H "x-api-key: $CAMELRUN_API_KEY" -H "content-type: application/json" \
-  -d '{"anthropic_api_key": "'"$ANTHROPIC_API_KEY"'", "dry_run": true}'
+  -d '{"anthropic_api_key": "'"$ANTHROPIC_API_KEY"'", "dry_run": true}' | jq -r .summary
 ```
 
 - It copies every agent and its versions, every environment, and every session with its transcript (messages, tool
   uses and their results). An imported session continues with its context on its next message.
-- Options: `dry_run` (reports exactly what a real run would copy, and copies nothing), `include_archived`, and
-  `session_ids`: only these sessions and the agents and environments they use. Running it again skips what exists.
+- Options: `dry_run` (reports exactly what a real run would do, and writes nothing), `include_archived`,
+  `session_ids` (only these sessions and the agents and environments they use) and `copy_files` (below). Running it
+  again skips what exists.
 - Your Anthropic key is used for this one request, sent only to `https://api.anthropic.com`, and never stored,
   logged or returned.
-- The report lists what it imported, skipped and failed, what you must set up again (`needs_reentry`: vaults and
-  the sessions that used them, mounted resources) and warnings (for example an Anthropic prebuilt skill that was
-  dropped).
+
+**The importer copies transcripts, not the files in a session's container.** Workspace files, environment packages,
+vault secrets, MCP credentials, memory stores, uploaded files, deployments and scheduled runs stay at Anthropic. The
+report names each one it can see and the step that moves it.
+
+### The report
+
+The response has a readable `summary` and these fields, the same for a dry run and a real run:
+
+| Field | What it holds |
+| --- | --- |
+| `items` | One entry per agent, agent version, environment, session, vault, vault reference, file, mounted repository and memory store, with `status` (`imported`, `imported_with_changes`, `skipped` or `needs_action`), `reason`, and for changes or actions `changes`, `next_step` and `docs` |
+| `sessions_ready` | Per session, `ready_to_use` and the `blockers` that keep it from being ready |
+| `models` | Each Managed Agents model id, the camelRun model it runs as (`camelrun_model`), and who uses it. A model that cannot run is `needs_action` with `camelrun_model: null`; it is never swapped for another |
+| `tools` | Per agent version and environment: toolset flags and `always_ask` honoured, what changed, what is not enforced and what was dropped |
+| `not_moved` | Always present: what the importer never moves, with the next step and a link |
+| `counts` | Items per kind and status |
+| `checklist` | The "after importing" steps, with this account's numbers |
+| `warnings` | Every change and needed action as one line, plus the not-moved notice; never empty |
+
+`agents`, `environments`, `sessions` and `needs_reentry` keep their earlier shape.
+
+A shortened example (synthetic data):
+
+```json
+{
+  "dry_run": true,
+  "summary": "Claude Managed Agents import: dry run (nothing was written).\nAgents: 1 imported (1 with changes), 0 skipped, 0 need action. …\nReady to use: 0 of 1 session(s).\n- sesn_011Q3: 4 blocker(s): file /workspace/report.md: the transcript shows the agent writing it …",
+  "items": [
+    { "kind": "session", "id": "sesn_011Q3", "status": "imported_with_changes", "reason": "transcript copied (4 message(s)); …", "changes": ["vault_ids cleared: camelRun sessions have no vaults"] },
+    { "kind": "file", "id": "file_011CHART", "session_id": "sesn_011Q3", "source": "session_outputs", "path": "/mnt/session/outputs/chart.png", "size_bytes": 48211, "status": "needs_action", "reason": "listed in the session's files and not copied: copy_files was not set", "next_step": "Download /mnt/session/outputs/chart.png from the Anthropic session, then write it to the camelRun workspace: …" },
+    { "kind": "file", "id": "/workspace/report.md", "session_id": "sesn_011Q3", "source": "transcript", "path": "/workspace/report.md", "status": "needs_action", "reason": "the transcript shows the agent writing it in the Anthropic container; Anthropic's API cannot read files outside /mnt/session/outputs/, so it was not copied" },
+    { "kind": "vault_reference", "id": "vlt_011CRM", "session_id": "sesn_011Q3", "status": "needs_action", "reason": "the session used vault vlt_011CRM; …" }
+  ],
+  "sessions_ready": [{ "id": "sesn_011Q3", "ready_to_use": false, "blockers": ["file /workspace/report.md: …", "…"] }],
+  "models": [{ "anthropic_model": "claude-sonnet-5-5", "camelrun_model": "anthropic/claude-sonnet-5-5", "status": "imported", "reason": "the same model, sent straight to Anthropic", "used_by": ["agent_011REPORT@1", "sesn_011Q3"] }],
+  "tools": [{ "subject": "env_011PROD", "kind": "networking", "status": "not_enforced", "detail": "networking.limited is recorded but not enforced: camelRun containers have unrestricted egress" }],
+  "not_moved": [{ "what": "workspace_files", "detail": "Transcripts are copied; the files in each session's container are not. …", "next_step": "…", "docs": "https://run.camelai.com/docs/guides/migrate-from-claude-managed-agents.md#workspace-files" }]
+}
+```
+
+### Copying session files
+
+Anthropic's API exposes one part of a session's container: the files the agent wrote to `/mnt/session/outputs/`
+(`GET /v1/files?scope_id=<session id>`). With `"copy_files": true` the importer copies those into the imported
+session's workspace at `/workspace/outputs/<name>`, and reports each file as `imported` with its `camelrun_path`, or
+as `needs_action` with the reason:
+
+- at most 8 MiB per file, 100 files per session and 32 MiB per import request (import large sessions one at a time
+  with `session_ids`);
+- files Anthropic marks not downloadable (uploads, including mounted files) cannot be copied;
+- files elsewhere in the container cannot be read through the API at all. The report lists those the transcript shows
+  the agent writing (`source: "transcript"`); files made another way (by a bash command, say) are not visible.
+- it copies into new sessions only. To copy files for a session imported earlier, delete it
+  (`DELETE /anthropic/v1/sessions/<id>`) and import it again with `copy_files: true`.
+
+## After importing
+
+1. **Files.** Move every `file` item with status `needs_action` into the camelRun workspace, and check each Anthropic
+   session for files the importer could not see.
+2. **Secrets.** Re-enter vault secrets and MCP credentials.
+3. **Models.** Fix any model listed as `needs_action`; check the ones `imported_with_changes`.
+4. **Tools.** Read `tools` for permission and networking differences.
+5. **Packages.** Install environment packages in the session or from the system prompt.
+6. **Schedules.** Recreate deployments and scheduled runs as camelRun schedules.
+7. **Memory and skills.** Write memories to `/workspace/MEMORY.md`; upload skills.
+8. **Try each session.** `sessions_ready` says which are ready now.
+
+Each step in detail:
+
+### Workspace files
+
+Each imported session is a camelRun agent with the key `cma_<session id>`, and its files live in a workspace repo
+mounted at `/workspace`. Download the file from Anthropic (files in `/mnt/session/outputs/` with
+`GET https://api.anthropic.com/v1/files/<file id>/content`; for others, ask the Anthropic agent to copy them to
+`/mnt/session/outputs/` first), then write it:
+
+```sh
+REPO=$(curl -s https://run.camelai.com/v2/agents/cma_$SESSION_ID -H "authorization: Bearer $CAMELRUN_API_KEY" | jq -r .repoId)
+curl https://run.camelai.com/v2/repos/$REPO/write -H "authorization: Bearer $CAMELRUN_API_KEY" -H "content-type: application/json" \
+  -d '{"message": "Files from Anthropic", "puts": [{"path": "report.md", "base64": "'"$(base64 -w0 report.md)"'"}]}'
+```
+
+`path` is relative to `/workspace`. If `repoId` is null the agent has no workspace yet: create one with
+`POST /v2/repos`, then `PUT /v2/agents/cma_<session id>` with that `repoId`. See the
+[Repos API](https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md#repos-v2repos).
+
+### Environment packages
+
+`packages` are recorded and not installed. Install them from the session (`pip install …` with the bash tool), or
+add the install command to the agent's system prompt so each session installs what it needs.
+
+### Vault secrets and MCP credentials
+
+Vault credentials are write-only at Anthropic, so nothing is copied, and imported sessions have no `vault_ids`. MCP
+server URLs are copied without the credentials a vault supplied. Put each token on the server it belongs to:
+
+```sh
+curl -X PUT https://run.camelai.com/v2/agents/cma_$SESSION_ID -H "authorization: Bearer $CAMELRUN_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"mcpServers": [{"name": "crm", "url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer …"}}]}'
+```
+
+`mcpServers` replaces the agent's list, so send every server it uses (`GET /v2/agents/cma_<session id>` shows them).
+Model keys go in with `PUT /v2/providers/:provider` ([Models and keys](models-and-keys.md)).
+
+### Memory stores
+
+Memory stores are not copied. Write what the agent must remember to `/workspace/MEMORY.md` (as in
+[Workspace files](#workspace-files)); camelRun's dreaming keeps that file up to date.
+
+### Files and mounted resources
+
+Files API uploads and mounted file or GitHub repository resources are not copied, and Anthropic does not let uploaded
+files be downloaded. Upload the originals from your own copy (as in [Workspace files](#workspace-files)). For a
+repository, create a camelRun repo with `POST /v2/repos`, write its files, and give it to the agent with
+`PUT /v2/agents/cma_<session id>` and `repoId`.
+
+### Deployments and scheduled runs
+
+Nothing runs on a schedule after the import. Recreate each one with
+`POST /v2/agents/cma_<session id>/schedules` (cron, optional IANA `timeZone`); see [Schedules](schedules.md).
+
+### Skills
+
+Anthropic prebuilt skills are dropped, and custom skills keep only their id. Upload each with
+`PUT /v2/skills/<slug>` (its `SKILL.md` as `markdown`, plus its files) and reference the slug from the agent.
+
+### Networking
+
+`networking: limited` is recorded and not enforced: camelRun containers have unrestricted network access. The
+report lists each limited environment under `tools` as `not_enforced`.
+
+### Tools and permissions
+
+The report's `tools` lists, per agent version, what is honoured (enabled toolset tools, `always_ask`, custom tools)
+and what differs: camelRun's file tools are one suite, so enabling any of read, write, edit, glob or grep enables all
+five; under an MCP toolset whose default is `always_ask` with per-tool exceptions, only the tools listed as
+`always_ask` ask; `web_search` domain limits are not applied.
 
 ## Gaps
 
