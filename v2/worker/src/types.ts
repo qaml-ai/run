@@ -398,6 +398,13 @@ export interface RunUsage {
   /** web_search calls a provider answered on the platform's keys, and what they cost (included in `costUsd`). */
   webSearches?: number;
   webSearchUsd?: number;
+  /**
+   * Browser tool calls (Browser Run responses), the browser time Cloudflare reported for them, and what it cost at
+   * the engine's per-hour price (included in `costUsd`; Kitesurf is $0 while in beta).
+   */
+  browserCalls?: number;
+  browserMs?: number;
+  browserUsd?: number;
   byok?: boolean;
 }
 

@@ -272,6 +272,10 @@ export interface RunUsage {
   /** web_search calls a provider answered, and their cost (included in `costUsd`). */
   webSearches?: number;
   webSearchUsd?: number;
+  /** Browser tool calls, the browser time they used, and its cost (Chromium $0.09 per browser-hour, Kitesurf $0 in beta; included in `costUsd`). */
+  browserCalls?: number;
+  browserMs?: number;
+  browserUsd?: number;
   byok?: boolean;
 }
 

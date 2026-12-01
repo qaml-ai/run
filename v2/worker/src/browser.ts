@@ -385,9 +385,36 @@ export interface BrowserExtractResult {
   browserMsUsed?: number;
 }
 
+/**
+ * MONEY: what Browser Run costs us per browser-hour, by engine, billed on each call's `X-Browser-Ms-Used`
+ * (docs/pricing.md). Cloudflare includes 10 browser-hours a month, then charges $0.09 per browser-hour for Chromium.
+ */
+export const BROWSER_PRICE_USD_PER_HOUR: Record<BrowserEngine, number> = {
+  chromium: 0.09,
+  // Kitesurf is in beta and free (behind per-account limits); its price is TBD. Set it here when Cloudflare announces it.
+  kitesurf: 0,
+};
+
+/** The price of `ms` browser milliseconds on `engine`, in USD (8 decimals). */
+export function browserCostUsd(engine: BrowserEngine, ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Number(((BROWSER_PRICE_USD_PER_HOUR[engine] * ms) / 3_600_000).toFixed(8));
+}
+
+/** One browser call as billed: the engine it ran on and the browser time it reported (undefined: not reported). */
+export interface BrowserUsage {
+  engine: BrowserEngine;
+  browserMsUsed?: number;
+}
+
 export interface BrowserCallOptions {
   signal?: AbortSignal;
   fetchFn?: RedirectSafeFetcher;
+  /**
+   * Called once per Browser Run response, failed ones included, with the engine and its `X-Browser-Ms-Used`.
+   * The caller bills it; a missing header is reported as `browserMsUsed: undefined`, never guessed.
+   */
+  onUsage?: (usage: BrowserUsage) => void;
 }
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
@@ -537,6 +564,18 @@ function decodeValidatedImage(
  * are configured.
  */
 async function invokeQuickAction(
+  env: BrowserEnv,
+  action: "markdown" | "screenshot" | "snapshot" | "scrape" | "links" | "content" | "accessibilityTree",
+  payload: Record<string, unknown>,
+  engine: BrowserEngine,
+  opts?: BrowserCallOptions,
+): Promise<Response> {
+  const response = await dispatchQuickAction(env, action, payload, engine, opts);
+  opts?.onUsage?.({ engine, browserMsUsed: parseBrowserMsUsed(response) });
+  return response;
+}
+
+async function dispatchQuickAction(
   env: BrowserEnv,
   action: "markdown" | "screenshot" | "snapshot" | "scrape" | "links" | "content" | "accessibilityTree",
   payload: Record<string, unknown>,

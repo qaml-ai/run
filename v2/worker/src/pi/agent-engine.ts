@@ -35,6 +35,7 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { browserCostUsd, type BrowserUsage } from "../browser.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -988,6 +989,58 @@ export class PiAgentEngine {
     this.persistTrackerProgress(tracker);
   }
 
+  /**
+   * MONEY: one Browser Run response of a browser tool call, billed by its engine's per-hour price on the browser time
+   * Cloudflare reported (`X-Browser-Ms-Used`). It is a platform cost whatever the run's model billing is, settled the way
+   * a web search is: in a platform-billed run it joins `costUsd`; a BYOK run (or no run) owes it as its own settlement.
+   * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
+   * guessed.
+   */
+  private recordBrowserUsage(usage: BrowserUsage, callId: string): void {
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return;
+    const tracker = this.getOrRehydrateActiveTracker();
+    const ms = usage.browserMsUsed;
+    if (ms === undefined) {
+      console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
+      recordCamelRunAnalytics(this.host.env.ANALYTICS, {
+        event: "browser_ms_unreported",
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        model: `browser:${usage.engine}`,
+      });
+    }
+    const priceUsd = ms === undefined ? 0 : browserCostUsd(usage.engine, ms);
+    if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
+      const owed: OwedSettlement = {
+        refId: `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`,
+        tenantId: cfg.tenantId,
+        kind: "browser",
+        input: {
+          responseCount: 0,
+          model: `browser:${usage.engine}`,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: 0,
+          costUsd: priceUsd,
+          note: `Browser (${usage.engine}, ${ms} ms) ${cfg.key} (${cfg.id})`,
+          agentId: cfg.id,
+          ...(tracker?.actor ? { actor: tracker.actor } : {}),
+        },
+      };
+      this.host.ctx.waitUntil(this.owe(owed));
+    }
+    if (!tracker) return;
+    tracker.usage.browserCalls = (tracker.usage.browserCalls ?? 0) + 1;
+    if (ms !== undefined) tracker.usage.browserMs = (tracker.usage.browserMs ?? 0) + ms;
+    if (priceUsd > 0) {
+      tracker.usage.browserUsd = Number(((tracker.usage.browserUsd ?? 0) + priceUsd).toFixed(8));
+      tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+    }
+    this.renewConcurrencySlotIfDue(tracker);
+    this.persistTrackerProgress(tracker);
+  }
+
   private reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
     let total = 0;
     for (const amount of Object.values(tracker.reservedDelegatedCosts)) {
@@ -1433,6 +1486,7 @@ export class PiAgentEngine {
           ensureRepo: () => this.host.ensureAgentRepository(),
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
+          onBrowserUsage: (usage, callId) => this.recordBrowserUsage(usage, callId),
         }),
       );
     }

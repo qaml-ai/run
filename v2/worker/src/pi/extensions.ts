@@ -44,6 +44,7 @@ import {
   assertScreenshotPathExtension,
   BROWSER_TOOL_SCHEMAS,
   executeBrowserTool,
+  type BrowserUsage,
 } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret } from "../crypto.ts";
@@ -1903,6 +1904,8 @@ export interface CamelRunBrowserExtensionOptions {
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
+  /** MONEY: each Browser Run response of a tool call (its engine and reported browser time), for billing. */
+  onBrowserUsage?: (usage: BrowserUsage, callId: string) => void;
 }
 
 export function createCamelRunBrowserExtension(
@@ -1913,13 +1916,14 @@ export function createCamelRunBrowserExtension(
       name: schema.name,
       description: schema.description,
       parameters: schema.parameters,
-      async execute(args, _api, context) {
+      async execute(args, api, context) {
         const result = await executeBrowserTool(
           options.env,
           schema.name as Parameters<typeof executeBrowserTool>[1],
           (args ?? {}) as Record<string, unknown>,
           {
             signal: context.abortSignal,
+            onUsage: (usage) => options.onBrowserUsage?.(usage, api.callId),
             saveScreenshot: async ({ path: rawPath, contentType, base64, url }) => {
               const path = normalizeRepoPath(rawPath);
               assertScreenshotPathExtension(path, contentType);

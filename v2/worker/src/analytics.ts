@@ -7,7 +7,8 @@ export type CamelRunAnalyticsEventName =
   | "agent_created"
   | "pi_recovery_crash_loop"
   | "alarm_job_failing"
-  | "alarm_job_dropped";
+  | "alarm_job_dropped"
+  | "browser_ms_unreported";
 
 export type CamelRunAnalyticsStatus = "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created";
 
@@ -45,6 +46,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   pi_recovery_crash_loop: "error",
   alarm_job_failing: "error",
   alarm_job_dropped: "error",
+  browser_ms_unreported: "error",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */

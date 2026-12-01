@@ -24,7 +24,7 @@ export const SETTLEMENT_OUTBOX_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_settlements_due ON settlements(next_attempt_at);
 `;
 
-export type SettlementKind = "run" | "compaction" | "dream" | "vm" | "search";
+export type SettlementKind = "run" | "compaction" | "dream" | "vm" | "search" | "browser";
 
 export interface OwedSettlement {
   refId: string;
