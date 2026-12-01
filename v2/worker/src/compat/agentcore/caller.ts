@@ -19,7 +19,7 @@
  * `UnrecognizedClientException`.
  */
 import { authenticateRequest } from "../../auth.ts";
-import { openSecret, openSecretBound, sealSecretBound, vaultMacHex } from "../../crypto.ts";
+import { openSecretBound, sealSecretBound, vaultMacHex } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
 import { AwsError } from "./errors.ts";
 import { assertFacadeCaller } from "./policy.ts";
@@ -94,20 +94,16 @@ export async function sealAccessKey(env: Env, tenantId: string, accessKeyId: str
 }
 
 /**
- * Open a sealed access-key record for exactly this tenant and id. Records sealed before the binding (`v1.`, plain
- * `sealSecret`) still open; their wrapped API key is checked against the tenant after authentication like any other.
+ * Open a sealed access-key record for exactly this tenant and id. Only `b1.` (AAD-bound) records open: this code
+ * never shipped another format, so anything else, including plain `sealSecret` output, is refused.
  */
 export async function openAccessKey(env: Env, tenantId: string, accessKeyId: string, sealed: string): Promise<{ secret: string; apiKey: string }> {
-  if (sealed.startsWith("b1.")) {
-    const v = JSON.parse(await openSecretBound(sealed, env.VAULT_SECRET, sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
-    if (v.v !== SEAL_VERSION || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId || typeof v.secret !== "string" || typeof v.apiKey !== "string") {
-      throw new Error("sealed record identity mismatch");
-    }
-    return { secret: v.secret, apiKey: v.apiKey };
+  if (!sealed.startsWith("b1.")) throw new Error("unsupported sealed record format");
+  const v = JSON.parse(await openSecretBound(sealed, env.VAULT_SECRET, sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
+  if (v.v !== SEAL_VERSION || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId || typeof v.secret !== "string" || typeof v.apiKey !== "string") {
+    throw new Error("sealed record identity mismatch");
   }
-  const legacy = JSON.parse(await openSecret(sealed, env.VAULT_SECRET)) as Record<string, unknown>;
-  if (typeof legacy.secret !== "string" || typeof legacy.apiKey !== "string") throw new Error("malformed sealed record");
-  return { secret: legacy.secret, apiKey: legacy.apiKey };
+  return { secret: v.secret, apiKey: v.apiKey };
 }
 
 /** Authenticate a facade request whose body has already been read into `body`. */
