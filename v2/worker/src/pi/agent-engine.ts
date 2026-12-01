@@ -94,6 +94,7 @@ import {
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import {
   executeAsyncWebhookTool,
   executeClientTool,
@@ -860,23 +861,25 @@ export class PiAgentEngine {
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
-      getVmSession: (branch) => {
+      getVmSession: (branch, policyKey) => {
         const row = sql
           .exec<{ vm_id: string; lease_expires_at: number }>(
-            `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 LIMIT 1`,
+            `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
             branch,
+            policyKey,
           )
           .toArray()[0];
         return row ? { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at } : null;
       },
-      saveVmSession: (branch, vmId, leaseExpiresAt) => {
+      saveVmSession: (branch, vmId, leaseExpiresAt, policyKey) => {
         sql.exec(
-          `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
-           VALUES (?1, ?2, ?3)
-           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at`,
+          `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
+           VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
           branch,
           vmId,
           leaseExpiresAt,
+          policyKey,
         );
         void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
       },
@@ -948,13 +951,16 @@ export class PiAgentEngine {
         ...(cfg.network ? { network: cfg.network } : {}),
         ...(isRestricted(cfg.workspace) ? { access: cfg.workspace } : {}),
       });
+      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined);
+      assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
       this.host.ctx.storage.sql.exec(
-        `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
-         VALUES (?1, ?2, ?3)
-         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at`,
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
         branch,
         booted.vmId,
         booted.leaseExpiresAt,
+        sandboxPolicyKey(policy),
       );
       void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
       this.vmWarmAt = Date.now();

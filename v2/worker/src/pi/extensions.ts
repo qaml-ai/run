@@ -2127,6 +2127,7 @@ async function upsertChildAgent(
     builtins: BuiltinSuite[];
     builtinTools?: string[];
     network?: AgentConfig["network"];
+    workspace?: AgentConfig["workspace"];
     skills?: string[];
     compactThresholdTokens?: number;
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
@@ -2177,6 +2178,8 @@ async function upsertChildAgent(
     ...(opts.builtinTools ? { builtinTools: opts.builtinTools } : {}),
     // A child never has more egress than its parent: it takes the parent's network policy (null clears a stale one).
     network: opts.network ?? null,
+    // Nor more write access: on the parent's repo a writable child could change what the parent may not.
+    workspace: isRestricted(opts.workspace) ? opts.workspace : null,
     skills: opts.skills,
     compactThresholdTokens: opts.compactThresholdTokens,
     compactOnIdle: opts.compactOnIdle,
@@ -2372,6 +2375,7 @@ export function createCamelRunDelegateExtension(
         builtins: childBuiltins,
         ...(defCfg?.builtins ? {} : config.builtinTools ? { builtinTools: config.builtinTools } : {}),
         ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
+        ...(isRestricted(config.workspace) ? { workspace: config.workspace } : isRestricted(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
         skills: defCfg?.skills ?? config.skills,
         compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
         compactOnIdle:

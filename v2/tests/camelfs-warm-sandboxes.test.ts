@@ -294,6 +294,44 @@ describe("camelRun v2 warm sandboxes (warm container pool, keep-warm pause and r
     assert.ok(!after.some((v) => v.state === "running"), "nothing runs under the wrong policy");
   });
 
+  it("a read-only VM boots on the pool (the mount applies it) and keep-warm never swaps read-only and writable", { timeout: 90_000 }, async () => {
+    const t = await bashAgent("warm-readonly");
+    const lineage = encodeURIComponent(t.repo.lineage);
+    assert.match((await t.agent.run(`[CALL:bash {"command":"echo writable > w.txt && echo w-ok"}]`)).text, /w-ok/);
+    const [writable] = await vmsOf(t.repo.lineage);
+    await waitFor("the writable VM paused", async () => ((await vmsOf(t.repo.lineage))[0]?.pausedAt ?? 0) > 0, 30_000);
+
+    // A command under a read-only policy is refused before the resume: the writable VM stays paused, untouched.
+    const exec = await postJson(`/_test/exec-vm/${lineage}/${encodeURIComponent(writable!.vmId)}`, { command: "echo nope", networkKey: "", accessKey: "ro" });
+    assert.equal(exec.status, 410, JSON.stringify(exec.body));
+    assert.match(exec.body.error?.message ?? "", /another workspace policy/);
+    assert.ok(((await vmsOf(t.repo.lineage)).find((v) => v.vmId === writable!.vmId)?.pausedAt ?? 0) > 0);
+
+    // A read-only boot stops it and boots its own: on a pooled container when one is ready (read-only is a mount
+    // option, applied by the daemon there), and the lineage confirms the policy it applied.
+    await waitFor("a ready slot", async () => (await poolStats()).ready > 0);
+    const ro = await postJson(`/_test/boot-vm/${lineage}`, { holder: t.agent.id, ref: "refs/heads/main", access: { readOnly: true } });
+    assert.equal(ro.status, 200, JSON.stringify(ro.body));
+    assert.equal(ro.body.accessKey, "ro");
+    assert.equal(ro.body.networkKey, "");
+    const roVm = ro.body.vmId as string;
+    assert.ok(slotOf(roVm), `read-only boots may use the pool: ${roVm}`);
+    assert.equal((await vmsOf(t.repo.lineage)).find((v) => v.vmId === writable!.vmId)?.state, "stopped");
+    const write = await postJson(`/_test/exec-vm/${lineage}/${encodeURIComponent(roVm)}`, { command: "cat w.txt; touch x 2>&1; echo rc=$?", networkKey: "", accessKey: "ro" });
+    assert.equal(write.status, 200, JSON.stringify(write.body));
+    assert.match(String(write.body.stdout), /writable/, "the committed workspace is there");
+    assert.match(String(write.body.stdout), /Read-only file system/);
+    assert.doesNotMatch(String(write.body.stdout), /rc=0/);
+
+    // And the reverse: once the read-only VM is paused, a writable boot stops it rather than resuming it.
+    await waitFor("the read-only VM paused", async () => ((await vmsOf(t.repo.lineage)).find((v) => v.vmId === roVm)?.pausedAt ?? 0) > 0, 30_000);
+    const rw = await postJson(`/_test/boot-vm/${lineage}`, { holder: t.agent.id, ref: "refs/heads/main" });
+    assert.equal(rw.status, 200, JSON.stringify(rw.body));
+    assert.equal(rw.body.accessKey, "");
+    assert.notEqual(rw.body.vmId, roVm);
+    assert.equal((await vmsOf(t.repo.lineage)).find((v) => v.vmId === roVm)?.state, "stopped");
+  });
+
   it("pauses an idle VM instead of stopping it, and resumes the same shell after a two-minute gap", { timeout: 240_000 }, async () => {
     const t = await bashAgent("warm-keep");
     const r1 = await t.agent.run(`[CALL:bash {"command":"export KEEP=same-shell && echo first-ok"}]`);

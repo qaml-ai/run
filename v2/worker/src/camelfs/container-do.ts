@@ -2,7 +2,8 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
-import { hostMatches, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
+import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 
 declare global {
   namespace Cloudflare {
@@ -16,7 +17,8 @@ const NETWORK_KEY = "egress-allowed-hosts-v1";
 /** The egress the running container was started with ("" unrestricted, `limited:<hosts>`). */
 const STARTED_EGRESS_KEY = "egress-started-v1";
 const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
-const DAEMON_PROTOCOL = 3;
+/** 4: the daemon mounts read-only workspaces (readOnly / readOnlyPaths). The Worker replaces a container on an older daemon. */
+const DAEMON_PROTOCOL = 4;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
@@ -190,7 +192,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * container's whole life (every start reads it); a pooled container was started with open egress, so it never takes
    * a limited VM.
    */
-  async initializeLineage(vmId: string, network?: NetworkPolicy | null): Promise<void> {
+  async initializeLineage(vmId: string, network?: NetworkPolicy | null): Promise<{ egressKey: string }> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
     if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
@@ -215,6 +217,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
     if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts });
+    // The egress this container will start with, echoed so the caller can confirm it (lib/sandbox-policy.ts).
+    return { egressKey: keyOf(await this.allowedHosts()) };
   }
 
   /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
@@ -711,7 +715,14 @@ export async function callContainerDaemon<T>(
     // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
-  if (containerStub && path === "/mount") await containerStub.initializeLineage(vmId, mount?.network ?? null);
+  if (containerStub && path === "/mount") {
+    const bound = await containerStub.initializeLineage(vmId, mount?.network ?? null);
+    // A container DO still on code from before network policies ignores the policy and returns nothing.
+    assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(mount?.network), accessKey: "" }, {
+      networkKey: (bound as { egressKey?: string } | undefined)?.egressKey,
+      accessKey: "",
+    });
+  }
 
   if (env.CAMELFS_CONTAINER_URL) {
     if (!env.CAMELFS_CONTAINER_TOKEN) {

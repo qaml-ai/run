@@ -409,6 +409,11 @@ export class AgentDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
     this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
     this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
+    const vmSessionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
+    if (!vmSessionColumns.some((column) => column.name === "policy_key")) {
+      // `sandboxPolicyKey` of the policy the cached VM was booted under ("": unrestricted and writable).
+      this.ctx.storage.sql.exec("ALTER TABLE vm_session ADD COLUMN policy_key TEXT NOT NULL DEFAULT ''");
+    }
     const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
     if (!scheduleColumns.some((column) => column.name === "time_zone")) {
       this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");

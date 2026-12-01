@@ -30,7 +30,8 @@ import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
+import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -81,7 +82,7 @@ import { runScheduledMonitoring } from "./canary.ts";
 import { deepHealth } from "./health-deep.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
-import { normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -1562,6 +1563,21 @@ export async function upsertKeyedAgent(
     throw err;
   }
   opts.mark?.("init");
+  // The agent's object must have stored the sandbox policy it was given. An AgentDO still on code from before
+  // network or workspace policies drops the field and would run unrestricted (lib/sandbox-policy.ts).
+  {
+    const wantNetwork = input.network !== undefined ? input.network : defCfg?.network !== undefined ? normalizeNetworkPolicy(defCfg.network) : undefined;
+    const wantWorkspace = input.workspace !== undefined && input.workspace !== null && isRestricted(input.workspace) ? input.workspace : undefined;
+    const stored = initResult.config;
+    assertSandboxPolicyConfirmed(
+      "the agent",
+      sandboxPolicyKeys(wantNetwork ?? null, wantWorkspace),
+      {
+        networkKey: wantNetwork ? (stored.network ? sandboxNetworkKey(stored.network) : undefined) : "",
+        accessKey: wantWorkspace ? (stored.workspace ? workspaceAccessKey(stored.workspace) : undefined) : "",
+      },
+    );
+  }
 
   return {
     body: {

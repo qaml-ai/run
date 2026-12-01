@@ -102,6 +102,9 @@ export interface CamelFsVmInfo {
   headCommit: string;
   reused?: boolean;
   leaseExpiresAt: number;
+  /** The sandbox policy the VM runs under, as the lineage DO applied it (absent from code before policies). */
+  networkKey?: string;
+  accessKey?: string;
 }
 
 export interface CamelFsVmExecRequest {

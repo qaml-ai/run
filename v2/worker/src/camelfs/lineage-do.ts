@@ -26,6 +26,7 @@ import {
   PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
 import {
   accessFromKey,
@@ -2048,6 +2049,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             headCommit: existing.head_commit,
             reused: true,
             leaseExpiresAt: lease.expiresAt,
+            networkKey: existing.network_key ?? "",
+            accessKey: existing.access_key ?? "",
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2089,7 +2092,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     try {
-      await callContainerDaemon(this.env, vmId, "/mount", "POST", {
+      const mounted = await callContainerDaemon<{ access?: WorkspaceAccess }>(this.env, vmId, "/mount", "POST", {
         vmId,
         lineage: meta.lineage,
         ref: refName,
@@ -2100,6 +2103,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ...(access.readOnly ? { readOnly: true } : {}),
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
       }, { network });
+      // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
+      // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
+      assertSandboxPolicyConfirmed("the workspace container", { networkKey, accessKey }, {
+        networkKey,
+        accessKey: mounted && typeof mounted === "object" && mounted.access ? workspaceAccessKey(normalizeWorkspaceAccess(mounted.access)) : accessKey === "" ? "" : undefined,
+      });
       // Includes the container cold start (camelfs_container_start has its own split) and the daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
@@ -2149,6 +2158,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       headCommit: lease.commit,
       reused: false,
       leaseExpiresAt: lease.expiresAt,
+      networkKey,
+      accessKey,
     };
   }
 

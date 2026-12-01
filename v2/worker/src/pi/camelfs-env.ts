@@ -37,6 +37,7 @@ import {
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
@@ -187,8 +188,9 @@ export interface CamelFsExecutionEnvOptions {
   tmpEntries?: Map<string, TmpScratchEntry>;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
-  getVmSession?: (branch: string) => { vmId: string; leaseExpiresAt: number } | null;
-  saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number) => void;
+  /** The cached VM for `branch`, only when it was booted under `policyKey` (`sandboxPolicyKey`). */
+  getVmSession?: (branch: string, policyKey: string) => { vmId: string; leaseExpiresAt: number } | null;
+  saveVmSession?: (branch: string, vmId: string, leaseExpiresAt: number, policyKey: string) => void;
   clearVmSession?: (branch: string, vmId: string) => void;
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
@@ -1192,7 +1194,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         const access = opts.getWorkspaceAccess?.();
         const vmAccess = isRestricted(access) ? { access } : {};
-        let session = opts.getVmSession?.(branch) ?? null;
+        // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
+        // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
+        const policy = sandboxPolicyKeys(network, access);
+        const policyKey = sandboxPolicyKey(policy);
+        let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
         if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
           const bootStartedAt = Date.now();
@@ -1206,7 +1212,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           });
           bootMs = Date.now() - bootStartedAt;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
-          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt);
+          assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
+          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
         }
         // How long this command waited for a VM before it could run: a prewarm still in flight, or its own boot.
         if (prewarmWaitMs + bootMs >= 100) {
@@ -1263,7 +1270,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
               ...(network ? { network } : {}),
               ...vmAccess,
             });
-            opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt);
+            assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
+            opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
             execRes = await cfs.execVm(booted.vmId, lineage, execRequest);
           } else {
             return err(
