@@ -26,10 +26,15 @@
     "AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD": "0.08",
     "AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD": "0.001",
     "AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD": "0.012",
-    "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD": "0.003"
+    "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD": "0.003",
+    // The AI Gateway that Cloudflare Web Search (`env.AI.websearch`) runs through. Create it in the account
+    // (AI > AI Gateway) before deploying; every account also has one named "default".
+    "CF_AI_GATEWAY_ID": "camelrun-v2"
   },
   "images": { "binding": "IMAGES" },
   "browser": { "binding": "BROWSER" },
+  // Workers AI: Cloudflare Web Search for `web_search`. Optional everywhere else (see docs/operations/self-host.md).
+  "ai": { "binding": "AI" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
   "analytics_engine_datasets": [
     {

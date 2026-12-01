@@ -172,11 +172,11 @@ test("blocks redirect to private metadata IP reported in meta.finalUrl", async (
 
 test("REST API fallback uses ?browser=kitesurf, Bearer auth, omits browser in body, and refuses redirects", async () => {
   const requests: Array<{ url: string; method?: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
-  const env: BrowserEnv = {
+  const env = {
     CLOUDFLARE_ACCOUNT_ID: "acct_123",
     CLOUDFLARE_BROWSER_RUN_TOKEN: "cf_token_test",
     CLOUDFLARE_BROWSER_RUN_BASE_URL: "https://api.cloudflare.test/client/v4",
-  };
+  } as unknown as BrowserEnv;
 
   const res = await browserMarkdown(
     env,
@@ -239,7 +239,7 @@ test("REST API fallback uses ?browser=kitesurf, Bearer auth, omits browser in bo
 
   // Missing both binding and REST credentials returns 503 ApiError
   await assert.rejects(
-    browserMarkdown({}, { url: "https://example.com" }),
+    browserMarkdown({} as BrowserEnv, { url: "https://example.com" }),
     /Cloudflare Browser Run is not configured/,
   );
 });

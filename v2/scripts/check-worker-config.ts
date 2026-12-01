@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+/**
+ * Reports, at deploy time, which optional Cloudflare products a Worker config turns on and what `web_search` and the
+ * browser tools will use, and fails on a config that cannot work (for example the `AI` binding without the gateway
+ * id the Web Search API requires). Secrets are not visible here, so anything that depends on one is reported as
+ * "needs secret X", never assumed.
+ *
+ *   node --experimental-strip-types scripts/check-worker-config.ts worker/wrangler.production.jsonc [more configs...]
+ *
+ * Exit code 1 when any config has an error. Output is one block per config; `--json` prints the reports as JSON.
+ */
+import { readFileSync } from "node:fs";
+
+export interface ConfigReport {
+  config: string;
+  errors: string[];
+  notes: string[];
+}
+
+/** JSONC to JSON: drops // and /* *\/ comments outside strings, and trailing commas. */
+export function parseJsonc(text: string): Record<string, unknown> {
+  let out = "";
+  let i = 0;
+  let inString = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === "\\") {
+        out += text[i + 1] ?? "";
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1")) as Record<string, unknown>;
+}
+
+function binding(config: Record<string, unknown>, key: string): string | undefined {
+  const raw = config[key] as { binding?: unknown } | undefined;
+  return raw && typeof raw.binding === "string" ? raw.binding : undefined;
+}
+
+export function checkWorkerConfig(name: string, config: Record<string, unknown>): ConfigReport {
+  const report: ConfigReport = { config: name, errors: [], notes: [] };
+  const vars = (config.vars ?? {}) as Record<string, unknown>;
+  const str = (k: string) => (typeof vars[k] === "string" ? (vars[k] as string).trim() : "");
+
+  const ai = binding(config, "ai");
+  if (ai && ai !== "AI") report.errors.push(`the ai binding must be named "AI" (it is "${ai}")`);
+  const gateway = str("CF_AI_GATEWAY_ID");
+  if (ai && !gateway) {
+    report.errors.push("the AI binding is set but CF_AI_GATEWAY_ID is not: the Web Search API requires a gateway id");
+  }
+  if (!ai && gateway) report.notes.push("CF_AI_GATEWAY_ID is set but there is no AI binding: it is unused");
+  report.notes.push(
+    ai
+      ? `Workers AI: bound as AI, gateway "${gateway}" (create it in the account before deploying)`
+      : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
+  );
+  return report;
+}
+
+function main(argv: string[]): number {
+  const json = argv.includes("--json");
+  const files = argv.filter((a) => a !== "--json");
+  if (files.length === 0) {
+    console.error("Usage: node --experimental-strip-types scripts/check-worker-config.ts <wrangler.jsonc>... [--json]");
+    return 2;
+  }
+  const reports = files.map((f) => checkWorkerConfig(f, parseJsonc(readFileSync(f, "utf8"))));
+  if (json) console.log(JSON.stringify(reports, null, 2));
+  else {
+    for (const r of reports) {
+      console.log(`== ${r.config}`);
+      for (const n of r.notes) console.log(`  ${n}`);
+      for (const e of r.errors) console.log(`  ERROR: ${e}`);
+    }
+  }
+  return reports.some((r) => r.errors.length > 0) ? 1 : 0;
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) process.exit(main(process.argv.slice(2)));

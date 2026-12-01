@@ -47,7 +47,18 @@ export interface Env {
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;
-  BROWSER?: BrowserRun;
+  /**
+   * Cloudflare Browser Run. The code assumes it is bound and uses only `quickAction`, all of it in
+   * `worker/src/bindings/browser.ts`; self-hosters bind the CDP shim in `v2/self-host/` in its place.
+   */
+  BROWSER: BrowserRun;
+  /**
+   * Workers AI. The code assumes it is bound and uses only `websearch` (Cloudflare Web Search), all of it in
+   * `worker/src/bindings/ai-search.ts`; self-hosters bind the search shim in `v2/self-host/` in its place.
+   */
+  AI: Pick<Ai, "websearch">;
+  /** The AI Gateway `env.AI.websearch` runs through; the API requires one, so search on Cloudflare needs it set. */
+  CF_AI_GATEWAY_ID?: string;
   SVG_RENDERER?: Fetcher;
   EVENTS_QUEUE?: Queue<QueueMessagePayload>;
   TENANT_DO: DurableObjectNamespace<TenantDO>;

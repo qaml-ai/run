@@ -214,6 +214,11 @@ jobs:
         working-directory: v2
         run: npx wrangler deploy -c codemode-sandbox/wrangler.jsonc
 
+      - name: Check production Worker config
+        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
+        working-directory: v2
+        run: node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.production.jsonc
+
       - name: Deploy production Worker
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
         working-directory: v2
