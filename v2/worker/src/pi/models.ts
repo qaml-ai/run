@@ -772,9 +772,8 @@ export function resolveAzurePlatformConfig(
     return null;
   }
 
-  const useLuna =
-    modelId === "gpt-6-luna" &&
-    Boolean(env.AZURE_OPENAI_LUNA_ENDPOINT && env.AZURE_OPENAI_LUNA_API_KEY);
+  // Luna has its own deployment: without AZURE_OPENAI_LUNA_* it is not served (never sent to Sol's endpoint).
+  const useLuna = modelId === "gpt-6-luna";
 
   const endpoint = useLuna ? env.AZURE_OPENAI_LUNA_ENDPOINT : env.AZURE_OPENAI_SOL_ENDPOINT;
   const apiKey = useLuna ? env.AZURE_OPENAI_LUNA_API_KEY : env.AZURE_OPENAI_SOL_API_KEY;
@@ -2038,7 +2037,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       if (!cfg) {
         throw new ApiError(
           503,
-          "missing_provider_key",
+          PLATFORM_AZURE_MODELS.has(model.id) ? "model_key_missing" : "missing_provider_key",
           `Azure deployment for '${model.id}' is not configured`,
         );
       }

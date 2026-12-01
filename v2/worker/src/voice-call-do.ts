@@ -98,26 +98,20 @@ function azureRealtimeBaseUrl(rawEndpoint: string): string {
   return `${trimmed}/openai/v1`;
 }
 
-function azureRealtimeEndpoint(env: Env, allowWithBaseOverride = false): { baseUrl: string; apiKey: string } | null {
+function azureRealtimeEndpoint(env: Env): { baseUrl: string; apiKey: string } | null {
   const dedicatedEndpoint = env.AZURE_OPENAI_REALTIME_ENDPOINT?.trim();
   const dedicatedKey = env.AZURE_OPENAI_REALTIME_API_KEY?.trim();
+  // Realtime has its own deployment: AZURE_OPENAI_REALTIME_ENDPOINT and _API_KEY. The Luna chat endpoint is never
+  // used in its place.
   if (dedicatedEndpoint && dedicatedKey) {
     return { baseUrl: azureRealtimeBaseUrl(dedicatedEndpoint), apiKey: dedicatedKey };
-  }
-  if (!allowWithBaseOverride && env.VOICE_OPENAI_BASE_URL?.trim()) {
-    return null;
-  }
-  const lunaEndpoint = env.AZURE_OPENAI_LUNA_ENDPOINT?.trim();
-  const lunaKey = env.AZURE_OPENAI_LUNA_API_KEY?.trim();
-  if (lunaEndpoint && lunaKey) {
-    return { baseUrl: azureRealtimeBaseUrl(lunaEndpoint), apiKey: lunaKey };
   }
   return null;
 }
 
 function resolveAzureRealtime(env: Env, model: string): { baseUrl: string; apiKey: string } | null {
   if (!azureRealtimeModels(env).includes(model)) return null;
-  return azureRealtimeEndpoint(env, false);
+  return azureRealtimeEndpoint(env);
 }
 
 const PENDING_MS = 45_000;
@@ -261,7 +255,8 @@ export class VoiceCallDO extends DurableObject<Env> {
   ): Promise<{ apiKey: string; platform: boolean; azure?: boolean; baseUrl?: string } | null> {
     const tenantStub = getTenantStub(this.env, tenant);
     const cred = await tenantStub.getProviderSecret(provider, keyScope);
-    if (cred?.apiKey) return { apiKey: cred.apiKey, platform: false };
+    // A tenant record is used alone: one without an API key never borrows the platform's.
+    if (cred) return cred.apiKey ? { apiKey: cred.apiKey, platform: false } : null;
     if (keyScope) return null;
     if (provider === "openai" && model) {
       const azure = resolveAzureRealtime(this.env, model);
@@ -1012,7 +1007,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       let hangupKey = "";
       try {
         if (row.azure) {
-          const azure = azureRealtimeEndpoint(this.env, true);
+          const azure = azureRealtimeEndpoint(this.env);
           if (!azure) throw new Error("No Azure OpenAI key for hanging up the voice call");
           hangupKey = azure.apiKey;
           await this.openai({ azure: true, baseUrl: azure.baseUrl }).hangup(row.providerCall, azure.apiKey);

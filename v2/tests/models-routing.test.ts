@@ -182,9 +182,15 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
       const missing = await resolveEndpoint({ model, credentials: null });
       assert.equal(missing.status, 400, `${model} must require its own key`);
 
+      // Most of these ids are not in the catalog: a tenant's own model runs on what it declares, never a guessed window.
+      const modelId = model.slice(provider.length + 1);
+      const undeclared = await resolveEndpoint({ model, credentials: { provider, apiKey: `key-${provider}` } });
+      if (undeclared.status !== 200) {
+        assert.equal((undeclared.json.error as { code?: string } | undefined)?.code, "model_context_unknown", `${model}: ${JSON.stringify(undeclared.json)}`);
+      }
       const resolved = await resolveEndpoint({
         model,
-        credentials: { provider, apiKey: `key-${provider}` },
+        credentials: { provider, apiKey: `key-${provider}`, models: { [modelId]: { contextWindow: 131_072, maxTokens: 8_192 } } },
       });
       assert.equal(resolved.status, 200, `${model}: ${JSON.stringify(resolved.json)}`);
       assert.equal(resolved.json.protocol, expectedProtocol, model);
@@ -476,9 +482,11 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     assert.equal(googleModels.find((m) => m.id === "gemini/gemini-3.5-flash")?.unavailableReason, "platform_key_missing");
     assert.equal((await list("?provider=google")).length, 0);
 
-    // Azure: platform-deployed azure/gpt-6-luna, azure/gpt-6.1-terra, and azure/gpt-6.2-sol are available without BYOK azure key
+    // Azure: Terra and Sol run on the Sol endpoint; Luna needs its own (this runtime has none), never Sol's.
     const availAzure = (await list("?provider=azure")).map((m) => m.id).sort();
-    assert.deepEqual(availAzure, ["azure/gpt-6-luna", "azure/gpt-6.1-terra", "azure/gpt-6.2-sol"]);
+    assert.deepEqual(availAzure, ["azure/gpt-6.1-terra", "azure/gpt-6.2-sol"]);
+    const luna = (await list("?provider=azure&include=unavailable")).find((m) => m.id === "azure/gpt-6-luna");
+    assert.equal(luna?.unavailableReason, "platform_key_missing");
     const otherAzure = (await list("?provider=azure&include=unavailable")).find((m) => m.id === "azure/gpt-5");
     if (otherAzure) assert.equal(otherAzure.unavailableReason, "no_tenant_key");
 
