@@ -44,7 +44,7 @@ covers the security properties below.
 | Agent (versioned) | Facade documents in TenantDO `compat_docs`: `cma.agent` holds the latest, `cma.agent_version` one row per version (no cap) |
 | Environment | A facade document (`cma.env`). `networking` and `packages` are stored but **not enforced** (see below) |
 | Session | A keyed agent `cma_<session id>` plus a `cma.session` document. The agent version is copied into the session when it is created, as in Managed Agents |
-| `model: "claude-…"` | `anthropic/<id>` when the tenant has an Anthropic key (BYOK), else `openrouter/anthropic/<id with dots>`, priced from OpenRouter. Any id containing `/` (`azure/gpt-6.1-terra`, `mock/echo`) is a camelRun model and passes through, so one field moves an agent to another provider. A platform-billed model with no price fails the run with `model_price_unknown` (a `session.error`) |
+| `model: "claude-…"` | `anthropic/<id>`, straight to Anthropic with prompt caching (`cache_control`), when the tenant has an Anthropic key (BYOK) or the platform has `ANTHROPIC_API_KEY` (billed at the catalog's Anthropic price; an id the catalog cannot price uses its undated form, else OpenRouter). Otherwise `openrouter/anthropic/<id with dots>`, priced from OpenRouter. The route is chosen when the session is created. Any id containing `/` (`azure/gpt-6.1-terra`, `mock/echo`) is a camelRun model and passes through, so one field moves an agent to another provider. A platform-billed model with no price fails the run with `model_price_unknown` (a `session.error`) |
 | `model.effort` | `thinkingLevel` (`xhigh` and `max` map to `high`) |
 | `agent_toolset_20260401` | builtins `bash`, `files` (read, write, edit, glob → `list_files`, grep → `grep_files`), `web_fetch`, `web_search` |
 | `permission_policy: always_ask` | agent config `approvalRequired` (tool names, or `server__*` for a whole MCP server). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model |
@@ -74,17 +74,49 @@ Both are ordinary `/v2` agent config, usable without the facade (`v2/docs/API_V2
   Asking for `write` or `edit` also asks for camelRun's other writing file tools (`delete_file`, `repo_restore`,
   `repo_checkpoint`). A direct tool call of a gated or client tool is refused (`409 tool_requires_input`).
 
-### Event ids
+### Events and their ids
+
+Each turn has Anthropic's sequence: `session.status_running`, `session.thread_status_running`, the `user.message`
+echo, then per model request `span.model_request_start`, `agent.message` (when the model wrote text),
+`span.model_request_end` and the request's tool uses and results, and at the end `session.thread_status_idle`,
+`session.usage` and `session.status_idle`. A pause for a custom tool result or a confirmation ends the same way with
+`stop_reason: requires_action`, and the answer is followed by `session.status_running` and
+`session.thread_status_running`. A session has one thread, `sthr_<session id suffix>`, named after the agent.
+
+`span.model_request_end.model_usage` is that request's usage as the model reported it (`input_tokens` uncached). It
+is `is_error: true` when the request failed or was interrupted; a run that ends while the model is working closes
+its span with an error and zero usage. `session.usage` is the session's cumulative usage at the end of the turn
+(see Usage below). Imported turns have no camelRun run, so they have no running and idle status of their own, no
+spans and no `session.usage`.
 
 Ids come from camelRun identifiers, so the stream, the list and the `send` response always agree:
 
 - `sevt_u_<runId>` for user.message
 - `sevt_m<seq>` for agent.message
 - `sevt_t<call>` for tool uses and `sevt_r<call>` for tool results
-- `sevt_sr_<runId>`, `sevt_si_<runId>` and `sevt_se_<runId>` for running, idle and error
-- `sevt_sa<call>` and `sevt_sc<call>` for the idle (`requires_action`) / running pair around each custom tool or confirmation
+- `sevt_ps<seq>` for span.model_request_start, keyed by the message the request answers (the prompt or the last
+  tool result), so the stream can send it while the model is still working; `sevt_pe<seq>` (the assistant message)
+  or `sevt_pf<seq>` (a request the run ended) for span.model_request_end
+- `sevt_sr_<runId>` / `sevt_hr_<runId>` for session / thread running, and `sevt_hi_<runId>`, `sevt_ui_<runId>`,
+  `sevt_si_<runId>` for thread idle, session.usage and session idle; `sevt_se_<runId>` for session.error
+- `sevt_ha<call>`, `sevt_ua<call>`, `sevt_sa<call>` and `sevt_sc<call>`, `sevt_hc<call>` for the idle
+  (`requires_action`) / running pairs around each custom tool or confirmation
 
 The SDK's `stop_reason.event_ids` then point at the right `agent.custom_tool_use` or `agent.tool_use`.
+
+### Usage
+
+A session's `usage` follows Anthropic's definitions, summed over camelRun's recent runs:
+
+- `input_tokens` is the uncached input only. camelRun's run usage counts all input (`inputTokens` includes cache
+  reads and writes), so the facade takes `cacheReadTokens` and `cacheWriteTokens` out of it.
+- `cache_read_input_tokens` and `cache_creation.ephemeral_5m_input_tokens` are camelRun's cache reads and writes
+  (camelRun does not ask for 1-hour cache entries, so `ephemeral_1h_input_tokens` is 0).
+- `active_seconds` is camelRun's agent time (`usage.agentMs`): the time a run spends in `running`, not counting time
+  queued, waiting for a custom tool result or a confirmation, or parked on a signal. It is what agent time is billed
+  on. Runs from before agent time was metered count their wall-clock span. `stats.active_seconds` is the same figure.
+- `server_tool_use` counts web searches a provider answered (`web_search_requests`) and `web_fetch` calls.
+- `list_cost` is camelRun's cost in cents (model tokens, agent time, VM time and searches).
 
 ### Live stream
 
@@ -100,6 +132,8 @@ frame: every 30 s while the session is idle, every 5 s while a run is active or 
 at the same pace). An idle open stream therefore costs two pings and one read a minute.
 
 Deltas (`event_deltas`) are not sent: `agent.message` arrives whole once the model's message is persisted.
+`span.model_request_start` is sent as soon as a rebuild sees the request in flight (the run is running and its
+newest message is the prompt or the last tool result), so a client sees it before the model answers.
 
 ## Importing from Anthropic
 
@@ -116,6 +150,14 @@ so existing code and stored ids keep working:
 - environments
 - sessions, with their transcript: `user.message`, `agent.message`, tool uses and their results go through
   `/v2/agents/:key/import-history`
+
+With `session_ids` it copies only those sessions (each read by id, archived or not; an id Anthropic does not know is
+listed under `sessions.failed`), plus the agents they run (all versions) and the environments they name, archived or
+not. It does not list the account's other agents, environments or vaults. Without `session_ids`, archived agents,
+environments and sessions are copied only with `include_archived: true`, whatever Anthropic's listing returns.
+
+`dry_run: true` makes the same reads and the same decisions and writes nothing, so its report is what the real run
+will report (unless the account changes in between).
 
 A session continues with full context on its next `user.message`. Tool uses still waiting at export time are
 dropped, so the transcript ends on a complete turn. Objects that already exist are skipped, so it is safe to
@@ -177,7 +219,7 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
-| `GET /v1/sessions/:id/events/stream` | Partial | No deltas; no `span.*`, `session.usage` or `agent.thinking` events |
+| `GET /v1/sessions/:id/events/stream` | Partial | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*` and `session.usage`. No deltas and no `agent.thinking` events |
 | `/v1/sessions/:id/resources`, `/threads` | Not supported | |
 | `/v1/vaults`, `/v1/memory_stores`, `/v1/files`, `/v1/skills` | Not supported | Clear 400. Use camelRun repos, skills, MCP headers and provider keys |
 | Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | Clear 400. camelRun has its own `delegate`, workflows, schedules and webhooks |
@@ -196,7 +238,7 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
   base64 images reach the model; URL images and documents reach it as JSON text.
 - **Listing re-reads history.** `GET …/events` rebuilds the whole session (500 messages per read, at most 100,000
   messages) on every page. The stream reads only what is new.
-- **Usage is incomplete.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).
+- **Usage covers recent runs.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).
 - **Old runs lose status detail.** Status events for runs older than that window, and for imported history, are
   reconstructed (imported turns have no `session.status_*` events).
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.

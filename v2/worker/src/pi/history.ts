@@ -50,6 +50,11 @@ interface PiHistoryOptions {
   after?: number;
   before?: number;
   limit?: number;
+  /**
+   * Adds each assistant message's model usage (`content.usage`: pi-ai's uncached `input`, `output`, `cacheRead`,
+   * `cacheWrite`) and `content.stopReason`. Opt-in: the Managed Agents facade builds `span.model_request_end` from it.
+   */
+  usage?: boolean;
 }
 
 export function readPiHistoryPage(
@@ -107,12 +112,23 @@ export function readPiHistoryPage(
         JSON.stringify(ids.map(({ id }) => id)),
       );
     for (const { record, run_id, meta_json, inherited_run_id } of rows) {
+      const entry = JSON.parse(record) as EntryRecord;
       const message = mapPiHistoryMessage(
-        JSON.parse(record) as EntryRecord,
+        entry,
         { runId: run_id, ...(meta_json ? { meta: JSON.parse(meta_json) as Record<string, unknown> } : {}) },
         inherited_run_id,
       );
-      if (message) messages.push(message);
+      if (!message) continue;
+      if (opts?.usage && message.role === "assistant") {
+        const model = (entry as { model?: Array<{ usage?: Record<string, unknown>; stopReason?: unknown }> }).model?.[0];
+        const u = model?.usage;
+        const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
+        if (u) {
+          message.content.usage = { input: n(u.input), output: n(u.output), cacheRead: n(u.cacheRead), cacheWrite: n(u.cacheWrite) };
+        }
+        if (typeof model?.stopReason === "string") message.content.stopReason = model.stopReason;
+      }
+      messages.push(message);
     }
   }
 

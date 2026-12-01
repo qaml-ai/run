@@ -264,7 +264,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   private readonly resuming = new Set<string>();
-  /** tree hash -> parsed entries (LRU by insertion order; arrays are shared, callers never mutate). */
+  /**
+   * A VM boot leases the ref at its head and mounts that commit. A write (or restore) that committed while the mount
+   * was in flight saw no running VM to sync into, so the new VM lacked its file (a file tool racing the run-start
+   * prewarm). So a boot is exclusive on its ref: it waits for the writes already in flight and for an earlier boot,
+   * and writes that arrive meanwhile wait for it, then sync into the running VM. Writes among themselves still run
+   * concurrently (their compare-and-swap decides between them).
+   */
+  private readonly refBoots = new Map<string, Promise<unknown>>();
+  private readonly refWrites = new Map<string, Set<Promise<unknown>>>();
   private readonly treeCache = new Map<string, CachedTree>();
   private treeCacheBytes = 0;
 
@@ -1319,8 +1327,46 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     };
   }
 
+  /** Runs a write or restore of `ref` once no VM boot of it is in flight. */
+  private async asRefWrite<T>(ref: string, fn: () => Promise<T>): Promise<T> {
+    for (let boot = this.refBoots.get(ref); boot; boot = this.refBoots.get(ref)) await boot.catch(() => {});
+    const work = fn();
+    let set = this.refWrites.get(ref);
+    if (!set) {
+      set = new Set();
+      this.refWrites.set(ref, set);
+    }
+    set.add(work);
+    try {
+      return await work;
+    } finally {
+      set.delete(work);
+      if (set.size === 0 && this.refWrites.get(ref) === set) this.refWrites.delete(ref);
+    }
+  }
+
+  /** Runs a VM boot of `ref` alone: after an earlier boot and the writes in flight, holding off new writes. */
+  private async asRefBoot<T>(ref: string, fn: () => Promise<T>): Promise<T> {
+    for (let boot = this.refBoots.get(ref); boot; boot = this.refBoots.get(ref)) await boot.catch(() => {});
+    const writes = [...(this.refWrites.get(ref) ?? [])];
+    const work = (async () => {
+      if (writes.length > 0) await Promise.allSettled(writes);
+      return fn();
+    })();
+    this.refBoots.set(ref, work);
+    try {
+      return await work;
+    } finally {
+      if (this.refBoots.get(ref) === work) this.refBoots.delete(ref);
+    }
+  }
+
   async write(req: CamelFsWriteRequest & { durability?: WriteDurabilityMode }): Promise<CamelFsWriteResponse> {
     this.requireLineage();
+    return this.asRefWrite((req.ref ?? "").trim() || DEFAULT_REF, () => this.writeOnRef(req));
+  }
+
+  private async writeOnRef(req: CamelFsWriteRequest & { durability?: WriteDurabilityMode }): Promise<CamelFsWriteResponse> {
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim();
     const author = (req.author ?? "").trim() || (holder ? `agent:${holder}` : "system");
@@ -1716,6 +1762,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     message?: string;
   }): Promise<{ commit: string; tree: string }> {
     this.requireLineage();
+    return this.asRefWrite((req.ref ?? "").trim() || DEFAULT_REF, () => this.restoreOnRef(req));
+  }
+
+  private async restoreOnRef(req: {
+    ref?: string;
+    targetCommit: string;
+    expectedCommit?: string;
+    holder?: string;
+    author?: string;
+    message?: string;
+  }): Promise<{ commit: string; tree: string }> {
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     if (!req.targetCommit?.trim()) {
       throw new ApiError(400, "invalid_request", "targetCommit is required");
@@ -1839,6 +1896,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   // ---- Session VM Endpoints (Cloudflare Container + RO Lazy FUSE + Kernel OverlayFS) ----
 
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
+    this.requireLineage();
+    return this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req));
+  }
+
+  private async bootOrReuseVmOnRef(req: BootVmInput): Promise<CamelFsVmInfo> {
     const meta = this.requireLineage();
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim() || "default";

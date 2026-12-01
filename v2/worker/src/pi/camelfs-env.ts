@@ -180,6 +180,11 @@ export interface CamelFsExecutionEnvOptions {
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
   onVmBillableMs?: (billableMs: number) => void;
+  /**
+   * Awaited before a command looks for its VM: a prewarm boot in flight (`PiAgentEngine.prewarmVm`) finishes first
+   * and saves its VM session, so the command uses that VM instead of booting a second one. Never rejects.
+   */
+  awaitVmPrewarm?: () => Promise<void>;
 }
 
 const WORKSPACE_ROOT = "/workspace";
@@ -1143,7 +1148,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         : String(command);
 
       try {
-        const { repoId, lineage, branch } = await getRepoInfo();
+        const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), opts.awaitVmPrewarm?.()]);
 
         let session = opts.getVmSession?.(branch) ?? null;
         if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {

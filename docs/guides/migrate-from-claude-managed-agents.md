@@ -36,8 +36,9 @@ key.
 
 ## Models
 
-- `claude-…` model ids use your own Anthropic key when the account has one ([Models and keys](models-and-keys.md)), and otherwise
-  camelRun's platform route to the same Claude model, billed from your camelRun credit.
+- `claude-…` model ids go straight to Anthropic, with prompt caching: on your own Anthropic key when the account has
+  one ([Models and keys](models-and-keys.md)), else on camelRun's Anthropic key, billed from your camelRun credit at
+  Anthropic's prices. Where camelRun has no Anthropic key they go to the same Claude model through OpenRouter.
 - Any camelRun model id works too (`azure/gpt-6.1-terra`, `openrouter/…`): change the agent's `model` and its
   sessions move to that provider.
 - `effort` maps to camelRun's thinking level (`xhigh` and `max` map to `high`).
@@ -72,7 +73,8 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
 
 - It copies every agent and its versions, every environment, and every session with its transcript (messages, tool
   uses and their results). An imported session continues with its context on its next message.
-- Options: `dry_run`, `include_archived`, `session_ids` (only these sessions). Running it again skips what exists.
+- Options: `dry_run` (reports exactly what a real run would copy, and copies nothing), `include_archived`, and
+  `session_ids`: only these sessions and the agents and environments they use. Running it again skips what exists.
 - Your Anthropic key is used for this one request, sent only to `https://api.anthropic.com`, and never stored,
   logged or returned.
 - The report lists what it imported, skipped and failed, what you must set up again (`needs_reentry`: vaults and
@@ -88,8 +90,9 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
 - **No session resources** (mounted files or repositories) and no `user.tool_result` or `system.message` events.
 - **Text messages.** Image and document blocks in `user.message` are refused.
-- **The stream has no deltas.** `agent.message` arrives whole; there are no `span.*`, `session.usage` or
-  `agent.thinking` events.
+- **The stream has no deltas.** `agent.message` arrives whole, and there are no `agent.thinking` events. The rest of
+  Anthropic's sequence is there: session and thread status, `span.model_request_start` and `span.model_request_end`
+  around each model call, and `session.usage` at the end of each turn.
 - **Coarse file tool permissions.** Enabling any of read, write, edit, glob or grep enables all five. Asking for
   write or edit also asks before camelRun's other file-writing tools.
 - **Usage** on a session covers its last 64 turns.

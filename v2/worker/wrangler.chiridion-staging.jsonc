@@ -31,6 +31,7 @@
     "code_update_strategy": { "mode": "deferred", "max_delay": 86400 },
     "bindings": [
       { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
       { "name": "TENANT_DO", "class_name": "TenantDO" },
       { "name": "AGENT_DO", "class_name": "AgentDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
@@ -52,6 +53,7 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["TenantDO", "AgentDO"] },
     { "tag": "v2", "new_sqlite_classes": ["CamelfsLineageDO", "CamelfsContainerDO"] },
-    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] }
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
   ]
 }

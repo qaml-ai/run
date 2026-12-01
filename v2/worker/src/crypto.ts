@@ -207,6 +207,38 @@ export async function openSecret(sealed: string, vaultSecret: string): Promise<s
   return decoder.decode(plainBuf);
 }
 
+/**
+ * Like `sealSecret`, with `aad` authenticated as AES-GCM additional data: the ciphertext opens only with the same
+ * `aad`, so a sealed value moved to another record (whose identity is the aad) fails to decrypt. Format `b1.<iv>.<ct>`.
+ */
+export async function sealSecretBound(plaintext: string, vaultSecret: string, aad: string): Promise<string> {
+  const key = await deriveVaultKey(vaultSecret);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode(aad) }, key, encoder.encode(plaintext));
+  return `b1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+}
+
+export async function openSecretBound(sealed: string, vaultSecret: string, aad: string): Promise<string> {
+  const parts = sealed.split(".");
+  if (parts.length !== 3 || parts[0] !== "b1") throw new Error("Malformed sealed secret");
+  const key = await deriveVaultKey(vaultSecret);
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: fromBase64Url(parts[1]!) as BufferSource, additionalData: encoder.encode(aad) },
+    key,
+    fromBase64Url(parts[2]!) as BufferSource,
+  );
+  return decoder.decode(plainBuf);
+}
+
+/** HMAC-SHA256(key derived from the vault secret and `purpose`, message), hex. For self-authenticating ids. */
+export async function vaultMacHex(vaultSecret: string, purpose: string, message: string): Promise<string> {
+  const effective = vaultSecret || "default-dev-vault-secret";
+  const raw = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-mac:${purpose}:${effective}`));
+  const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message))));
+}
+
 export async function signWebhookPayload(
   payloadText: string,
   secret: string,
