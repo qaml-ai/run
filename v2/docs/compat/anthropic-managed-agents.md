@@ -131,12 +131,12 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | Managed Agents | camelRun |
 |---|---|
 | Agent (versioned) | Facade documents in TenantDO `compat_docs`: `cma.agent` holds the latest, `cma.agent_version` one row per version (no cap) |
-| Environment | A facade document (`cma.env`). `networking` and `packages` are stored but **not enforced** (see below) |
+| Environment | A facade document (`cma.env`). `networking: limited` becomes the session agent's `network` policy and **is enforced** (see Networking below). Non-empty `packages` are refused |
 | Session | A keyed agent `cma_<session id>` plus a `cma.session` document. The agent version is copied into the session when it is created, as in Managed Agents |
 | `model: "claude-…"` | `anthropic/<id>`, straight to Anthropic with prompt caching (`cache_control`), when the tenant has an Anthropic key (BYOK) or the platform has `ANTHROPIC_API_KEY` (billed at the catalog's Anthropic price; an id the catalog cannot price uses its undated form, else OpenRouter). Otherwise `openrouter/anthropic/<id with dots>`, priced from OpenRouter. The route is chosen when the session is created. Any id containing `/` (`azure/gpt-6.1-terra`, `mock/echo`) is a camelRun model and passes through, so one field moves an agent to another provider. A platform-billed model with no price fails the run with `model_price_unknown` (a `session.error`) |
 | `model.effort` | `thinkingLevel` (`xhigh` and `max` map to `high`) |
-| `agent_toolset_20260401` | builtins `bash`, `files` (read, write, edit, glob → `list_files`, grep → `grep_files`), `web_fetch`, `web_search` |
-| `permission_policy: always_ask` | agent config `approvalRequired` (tool names, or `server__*` for a whole MCP server). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model |
+| `agent_toolset_20260401` | builtins `bash`, `files`, `web_fetch`, `web_search`, narrowed by `builtinTools` to exactly the enabled tools (see Tool selection below) |
+| `permission_policy: always_ask` | agent config `approvalRequired` (tool names, or `server__*` for a whole MCP server). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model. `auto` is refused (camelRun has no server-side evaluator) |
 | `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
 | `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`. MCP tools default to `always_ask`, as in Managed Agents |
 | `skills: [{ type: "custom", skill_id }]` | `skills: [skill_id]`, a camelRun tenant skill slug (`PUT /v2/skills/:slug`) |
@@ -165,6 +165,38 @@ Both are ordinary `/v2` agent config, usable without the facade (`v2/docs/API_V2
   gate (`approval.until:<call id>`), so pi re-running the gate on wake, registry change or open never slides it.
   Asking for `write` or `edit` also asks for camelRun's other writing file tools (`delete_file`, `repo_restore`,
   `repo_checkpoint`). A direct tool call of a gated or client tool is refused (`409 tool_requires_input`).
+
+### Tool selection
+
+Each toolset tool's `enabled` flag (the `default_config` baseline, then each `configs` entry) decides whether the
+tool exists for the model. The session agent gets `builtinTools`, the camelRun tool names of the enabled entries, and
+a builtin tool that is not listed is never registered: the model does not see it, and a direct or workflow call
+cannot reach it. Nothing is checked at run time; the tool list is the whole mechanism.
+
+| Managed Agents tool | camelRun builtin and tools |
+|---|---|
+| `bash` | `bash`: `bash` |
+| `read` | `files`: `read`, plus `view_image`, `repo_history`, `repo_diff` (read-only, no Managed Agents counterpart) |
+| `write` | `files`: `write`, plus `delete_file`, `repo_checkpoint`, `repo_restore` (writing, no Managed Agents counterpart) |
+| `edit` | `files`: `edit` |
+| `glob` | `files`: `list_files` |
+| `grep` | `files`: `grep_files` |
+| `web_fetch` | `web_fetch` |
+| `web_search` | `web_search` |
+
+So `default_config: { enabled: false }` with only `read` enabled gives an agent with `read` (and its read-only
+extras) and no `write`, `edit`, `delete_file` or `bash`.
+
+**The tool list is not a sandbox.** Turning off `write` or `edit` does not make the workspace read-only while `bash` is
+enabled: bash can write any file (`echo > file`, `sed -i`, `git checkout`). The same holds on Anthropic. The security
+boundary is the sandbox itself, its network (Networking below) and its storage, not the list of tools. To keep an
+agent from changing files, leave `bash` disabled as well.
+
+Per-tool options camelRun cannot honour yet are refused with `400 invalid_request_error` rather than accepted and
+ignored: `web_search.allowed_domains`, `web_search.blocked_domains`, `web_search.user_location`,
+`web_fetch.allowed_domains`, `web_fetch.blocked_domains`, `web_fetch.max_content_tokens`, and
+`permission_policy: auto` (on toolset and MCP tools). An agent stored before this check that carries one of them
+refuses new sessions with the same error. Restrict hosts with the environment's `networking.allowed_hosts`.
 
 ### Events and their ids
 
@@ -416,12 +448,50 @@ part of the report, `copy_files` and its limits.
   importer), 50 events per send, a custom tool result at
   most 1 MB, a facade document at most 512 KB, 100,000 documents per kind per account, `system` 200,000 characters.
 
-## Networking is not enforced
+## Networking
 
-`networking: { type: "limited", allowed_hosts, … }` is accepted and stored so Managed Agents code runs unchanged,
-but **it is not enforced**: v2 containers have unrestricted egress. Every environment response whose networking is
-`limited` carries the header `x-camelrun-warning: networking.limited is recorded but not enforced: camelRun
-containers have unrestricted egress`. Do not rely on it for isolation. `packages` is stored and not installed.
+`networking: { type: "unrestricted" }` (the default) changes nothing. `networking: { type: "limited", allowed_hosts,
+allow_package_managers, allow_mcp_servers }` is enforced for every session created on the environment: the session
+agent gets `network: { allowedHosts, packageManagers }` (`/v2` agent config, `v2/worker/src/lib/network-policy.ts`).
+As on Anthropic it covers the sandbox and the web tools:
+
+- **The sandbox (bash).** The VM's container starts with its internet off (`enableInternet: false`). Every HTTP
+  (port 80) and HTTPS (port 443) request goes to `CamelfsEgressGateway` (`interceptAllOutboundHttp` and
+  `interceptOutboundHttps("*")`), which forwards a request only when the host of its URL is allowed, and answers
+  `403` naming the host otherwise. Nothing else leaves: no other port or protocol (ssh, raw TCP, UDP), no raw IP
+  address, and DNS never reaches a public resolver (Cloudflare Containers answers only intercepted names, with a
+  placeholder). The gateway checks the URL it forwards to (from the Host header), not the TLS server name, and
+  returns redirects to the container, whose next request is checked again. HTTPS works because the platform
+  re-signs it with an interception CA that the container trusts: it is added to the system store before the first
+  command, and `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `GIT_SSL_CAINFO`,
+  `CARGO_HTTP_CAINFO`, `npm_config_cafile` and `NODE_EXTRA_CA_CERTS` point the usual tools at it. A container that
+  cannot install the CA fails to start rather than run.
+- **`allow_package_managers: true`** adds the package registries and code hosts Anthropic documents (npm, PyPI,
+  crates.io, Go proxy, Maven and Gradle, RubyGems, Packagist, Ubuntu apt, Docker and GitHub registries, GitHub,
+  GitLab, Bitbucket) to the sandbox, plus `deb.debian.org` and `security.debian.org` (camelRun's image is Debian).
+  The list is `PACKAGE_MANAGER_HOSTS`. Hosts are allowed for every operation, so `git push` to github.com works too.
+- **`web_fetch`** fetches only allowed hosts and checks each redirect hop; another host is an error result. **`web_search`**
+  leaves out results on other hosts, and with no allowed host runs no search. The package-manager hosts do not
+  apply to them, as on Anthropic.
+- **MCP servers.** With `allow_mcp_servers: false`, creating a session whose agent has an MCP server off the allowed
+  hosts fails with `400`, as on Anthropic.
+- **Browser.** The Managed Agents toolset has no browser, so a session never has one. On `/v2`, `network` together
+  with the `browser` builtin is refused with `400`: a browser loads pages, scripts and subresources from any host
+  (and with `cdp` it is the account's own), so checking the navigation URL would not keep it to the allowed hosts.
+- **Hosts.** `example.com` matches only itself; `*.example.com` matches its subdomains. A scheme, port, path or IP
+  address is refused with `400`.
+- **When it applies.** The environment is read when a session is created; the session keeps that policy. A VM booted
+  under one policy is never reused under another (its workspace is committed and a new VM boots). A delegated child
+  agent takes its parent's policy. A camelfs backend that cannot limit egress (a local daemon override, or a
+  non-Cloudflare camelfs) refuses to boot a limited VM, so bash fails with `network_policy_unsupported` instead of
+  running unrestricted.
+- **Imports.** An imported environment keeps its networking (one that does not parse is stored as `limited` with no
+  hosts, never as unrestricted). An imported session runs under its environment's networking, or with no network
+  access when its environment is unknown, and the report says so.
+
+`packages` are not installed, so an environment with any is refused with `400` (an imported one is stored and
+reported, and refuses new sessions until they are removed). Install packages from bash in the session; with
+`limited` networking that needs `allow_package_managers: true`.
 
 ## Coverage
 
@@ -433,7 +503,7 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
 | `POST /v1/agents/:id/archive` | Supported | |
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
-| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only; networking and packages stored, not enforced |
+| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only; `limited` networking enforced; non-empty `packages` refused |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
@@ -454,13 +524,13 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
 
 ### Known gaps
 
-- **Egress is not limited** (above).
+- **No environment packages.** `packages` are refused, not installed (above).
 - **No vaults.** MCP servers that need credentials cannot get them from a vault. Today the route is camelRun's
   native MCP headers or `auth: runtime`, which this API does not expose; a URL with a key in its query string works
   and is masked on read.
-- **Tool permissions are coarse.** You cannot disable a single file tool on its own; enabling any of
-  read/write/edit/glob/grep enables the whole `files` suite. A per-tool `always_allow` exception under an MCP
-  `always_ask` default is expanded only for tools listed in `configs`.
+- **Per-tool web options.** `allowed_domains`, `blocked_domains`, `user_location` and `max_content_tokens` on the web
+  tools, and `permission_policy: auto`, are refused (Tool selection above). A per-tool `always_allow` exception
+  under an MCP `always_ask` default is expanded only for tools listed in `configs`.
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's
   base64 images reach the model; URL images and documents in a tool result reach it as JSON text.
 - **Files are uploads only.** Files the agent writes are not listed or downloadable through `/v1/files`; mounted files

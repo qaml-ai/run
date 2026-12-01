@@ -21,7 +21,7 @@ import { readResponseBytesBounded, withDeadline } from "../../lib/egress.ts";
 import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
-import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
+import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, UNSUPPORTED_TOOL_OPTIONS, type Json } from "./mapping.ts";
 
 export type { ImportReport } from "./import-report.ts";
 
@@ -134,7 +134,7 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
   );
   let tools: Json[] = [];
   try {
-    tools = normalizeTools(rawTools, names);
+    tools = normalizeTools(failSafeTools(rawTools, drops), names);
   } catch (err) {
     drops.push({ kind: "toolset", detail: `tools not imported (${(err as Error).message})` });
   }
@@ -174,11 +174,48 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
   };
 }
 
-const FILE_TOOLS = ["read", "write", "edit", "glob", "grep"];
+/**
+ * Settings camelRun refuses on a new agent, made safe on an imported one instead of dropping its whole toolset: a tool
+ * with a restriction camelRun cannot enforce (web domain lists, user_location, max_content_tokens) is imported
+ * disabled, and `permission_policy: auto` becomes `always_ask`. Each change is reported.
+ */
+function failSafeTools(raw: Json[], drops: Drop[]): Json[] {
+  const safePolicy = (cfg: Json | undefined, where: string): Json | undefined => {
+    if (!cfg || (cfg.permission_policy as Json | undefined)?.type !== "auto") return cfg;
+    drops.push({ kind: "permission", detail: `${where}: permission_policy auto imported as always_ask (camelRun has no server-side evaluator)` });
+    return { ...cfg, permission_policy: { type: "always_ask" } };
+  };
+  return raw.map((t) => {
+    if (!t || typeof t !== "object") return t;
+    if (t.type === TOOLSET_TYPE) {
+      const configs = (Array.isArray(t.configs) ? (t.configs as Json[]) : []).map((c) => {
+        if (!c || typeof c !== "object") return c;
+        const name = String(c.name);
+        let out: Json = safePolicy(c, name)!;
+        const unsupported = (UNSUPPORTED_TOOL_OPTIONS[name as keyof typeof UNSUPPORTED_TOOL_OPTIONS] ?? []).filter((k) => out[k] !== undefined && out[k] !== null);
+        if (unsupported.length > 0) {
+          out = Object.fromEntries(Object.entries(out).filter(([k]) => !unsupported.includes(k)));
+          if (out.enabled !== false) {
+            drops.push({ kind: name, detail: `${name} imported disabled: its ${unsupported.join(", ")} cannot be enforced by camelRun yet` });
+          }
+          out.enabled = false;
+        }
+        return out;
+      });
+      return { ...t, default_config: safePolicy(t.default_config as Json | undefined, "agent toolset default"), configs };
+    }
+    if (t.type === "mcp_toolset") {
+      const server = String(t.mcp_server_name);
+      const configs = (Array.isArray(t.configs) ? (t.configs as Json[]) : []).map((c) => safePolicy(c, `MCP server ${server} tool ${String(c?.name)}`));
+      return { ...t, default_config: safePolicy(t.default_config as Json | undefined, `MCP server ${server} default`), configs };
+    }
+    return t;
+  });
+}
 
 /**
  * How an imported (sanitized) agent's tools behave in camelRun compared with Managed Agents: what is honoured as
- * configured, what changes (camelRun's file tools are one suite; MCP per-tool exceptions), what is not applied, and
+ * configured, what changes (MCP per-tool exceptions), what is not applied, and
  * what was dropped.
  */
 export function toolDifferences(subject: string, agent: Json, drops: Drop[]): ToolDifference[] {
@@ -197,20 +234,6 @@ export function toolDifferences(subject: string, agent: Json, drops: Drop[]): To
             ? `agent toolset: ${enabled.join(", ")} enabled${enabled.some((n) => n === "glob" || n === "grep") ? " (glob runs as list_files, grep as grep_files)" : ""}`
             : "agent toolset: every tool disabled",
       });
-      const on = FILE_TOOLS.filter((n) => enabled.includes(n));
-      const off = FILE_TOOLS.filter((n) => !enabled.includes(n));
-      if (on.length > 0 && off.length > 0) {
-        out.push({
-          subject,
-          kind: "toolset",
-          status: "changed",
-          detail:
-            `${off.join(", ")} disabled at Anthropic but available in camelRun: its file tools are one suite, so enabling ` +
-            `${on.join(", ")} enables read, write, edit, glob and grep (and delete_file, repo_checkpoint, repo_restore)`,
-          next_step: "Set permission_policy always_ask on write and edit to have camelRun ask before every file write, or disable all five",
-          docs: DOCS.tools,
-        });
-      }
       const asked = configs.filter((c) => c.enabled && policyOf(c) === "always_ask").map((c) => c.name as string);
       if (asked.length > 0) {
         const writes = asked.includes("write") || asked.includes("edit");
@@ -219,22 +242,6 @@ export function toolDifferences(subject: string, agent: Json, drops: Drop[]): To
           kind: "permission",
           status: "honoured",
           detail: `always_ask honoured for ${asked.join(", ")}${writes ? "; camelRun also asks before delete_file, repo_checkpoint and repo_restore" : ""}`,
-        });
-      }
-      const auto = configs.filter((c) => c.enabled && policyOf(c) === "auto").map((c) => c.name as string);
-      if (auto.length > 0) {
-        out.push({ subject, kind: "permission", status: "changed", detail: `permission_policy auto on ${auto.join(", ")} runs without asking in camelRun`, docs: DOCS.tools });
-      }
-      const search = configs.find((c) => c.name === "web_search" && c.enabled);
-      const limits = search ? ["allowed_domains", "blocked_domains", "user_location"].filter((k) => search[k] !== undefined) : [];
-      if (limits.length > 0) {
-        out.push({
-          subject,
-          kind: "web_search",
-          status: "not_enforced",
-          detail: `web_search ${limits.join(", ")} recorded but not applied: searches are not limited`,
-          next_step: "State the domains in the system prompt, or disable web_search",
-          docs: DOCS.tools,
         });
       }
     } else if (t.type === "mcp_toolset") {
@@ -722,9 +729,9 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         kind: "environment",
         id,
         status: "needs_action",
-        reason: `imported, but its packages are not installed in camelRun containers: ${list}`,
+        reason: `imported, but its packages are not installed in camelRun containers: ${list}; new sessions on it are refused until they are removed`,
         changes,
-        next_step: "Install them from the session (bash: the same install commands), or add the install command to the agent's system prompt",
+        next_step: "Remove packages from the environment (POST /v1/environments/:id), then install them from the session (bash: the same install commands) or add the install command to the agent's system prompt",
         docs: DOCS.packages,
       });
     } else {
@@ -975,6 +982,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           }
         }
       }
+      if (!envId || !knownEnvs.has(envId)) changes.push("its environment is unknown, so it is imported with no network access");
       const now = new Date().toISOString();
       const imported: Json = {
         id,
