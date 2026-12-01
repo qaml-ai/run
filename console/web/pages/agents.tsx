@@ -11,6 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { EmptyState, ErrorAlert, PageHeader } from "@/components/common";
 import {
   api,
+  ApiError,
   formatAgo,
   useApi,
   type AgentSummary,
@@ -33,8 +34,18 @@ type Filter = keyof typeof FILTERS;
 
 const BUILTINS: BuiltinSuite[] = ["files", "bash", "codemode", "web_search", "web_fetch", "images", "delegate", "workflows", "human"];
 
-function CreateAgentDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
+function CreateAgentDialog({
+  agents,
+  onClose,
+  onCreated,
+}: {
+  agents?: AgentSummary[];
+  onClose: () => void;
+  onCreated: (id: string) => void;
+}) {
   const [key, setKey] = useState("");
+  // An agent with this key that the list didn't show, found by the check right before creating.
+  const [taken, setTaken] = useState<{ name: string; id: string }>();
   const [model, setModel] = useState("");
   const [definition, setDefinition] = useState("none");
   const [repoId, setRepoId] = useState("none");
@@ -47,13 +58,25 @@ function CreateAgentDialog({ onClose, onCreated }: { onClose: () => void; onCrea
   const definitions = useApi<{ definitions: Definition[] }>("/v2/definitions");
   const repos = useApi<{ repos: RepoRecord[] }>("/v2/repos");
 
+  // PUT /v2/agents/:key replaces an existing agent's config (it matches an id or a key), so a taken name never creates.
+  const name = key.trim();
+  const listed = name ? agents?.find(agent => agent.key === name || agent.id === name) : undefined;
+  const conflict = listed ? { name, id: listed.id } : taken?.name === name ? taken : undefined;
+
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const trimmedKey = key.trim();
-    if (!trimmedKey) return;
+    if (!name || conflict) return;
     setBusy(true);
     setError(undefined);
     try {
+      const path = `/v2/agents/${encodeURIComponent(name)}`;
+      try {
+        const existing = await api<{ id: string }>(path);
+        setTaken({ name, id: existing.id });
+        return;
+      } catch (caught) {
+        if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
+      }
       const body: Record<string, unknown> = {
         ...(model.trim() ? { model: model.trim() } : {}),
         ...(definition !== "none" ? { definition } : {}),
@@ -61,7 +84,7 @@ function CreateAgentDialog({ onClose, onCreated }: { onClose: () => void; onCrea
         ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
         builtins,
       };
-      const created = await api<{ id: string }>(`/v2/agents/${encodeURIComponent(trimmedKey)}`, {
+      const created = await api<{ id: string }>(path, {
         method: "PUT",
         body,
       });
@@ -92,8 +115,16 @@ function CreateAgentDialog({ onClose, onCreated }: { onClose: () => void; onCrea
               placeholder="e.g. support-bot or ticket-123"
               className="font-mono text-xs"
               value={key}
+              aria-invalid={conflict ? true : undefined}
+              aria-describedby={conflict ? "agent-key-taken" : undefined}
               onChange={event => setKey(event.target.value)}
             />
+            {conflict && (
+              <p id="agent-key-taken" role="alert" className="text-destructive text-xs">
+                An agent named {conflict.name} already exists.{" "}
+                <Link to={`agents/${conflict.id}`} className="underline underline-offset-4">Open it</Link>
+              </p>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="flex flex-col gap-2">
@@ -172,7 +203,7 @@ function CreateAgentDialog({ onClose, onCreated }: { onClose: () => void; onCrea
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!key.trim() || busy}>
+            <Button type="submit" disabled={!name || busy || !!conflict}>
               {busy && <Loader2 className="animate-spin" />}Create agent
             </Button>
           </DialogFooter>
@@ -293,6 +324,7 @@ export function AgentsPage() {
       )}
       {creating && (
         <CreateAgentDialog
+          agents={all}
           onClose={() => setCreating(false)}
           onCreated={id => {
             setCreating(false);

@@ -23,6 +23,8 @@ const BUILTINS: { id: BuiltinSuite; help: string }[] = [
   { id: "human", help: "pause for human questions and tool approvals" },
 ];
 
+const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd", "idleTtlSeconds"] as const;
+
 const pretty = (value: unknown) => (value === undefined || (Array.isArray(value) && value.length === 0) ? "" : JSON.stringify(value, null, 2));
 
 function parseList(label: string, text: string): { value?: unknown[]; error?: string } {
@@ -79,7 +81,17 @@ export function DefinitionDialog({
     setBusy(true);
     setError(undefined);
     try {
-      await api(`/v2/definitions/${encodeURIComponent(cleanSlug)}`, { method: "PUT", body });
+      const path = `/v2/definitions/${encodeURIComponent(cleanSlug)}`;
+      let config = body;
+      if (definition) {
+        // PUT replaces the whole config, so preserve the latest fields outside this dialog.
+        const fresh = await api<Definition>(path);
+        const preserved = { ...fresh.config };
+        for (const field of EDITED_FIELDS) delete preserved[field];
+        if ("model" in body) delete preserved.modelNeedsChoosing;
+        config = { ...preserved, ...body };
+      }
+      await api(path, { method: "PUT", body: config });
       onSaved();
       onClose();
     } catch (caught) {
