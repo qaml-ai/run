@@ -148,7 +148,7 @@ async function run(body: Record<string, unknown>, extra: { sessions?: unknown[];
     origin: ORIGIN,
     fetchImpl: anthropic.fetchImpl,
     mapModel,
-    networkingEnforced: false,
+    networkingEnforced: true,
   });
   return { report, mem, calls: anthropic.calls };
 }
@@ -253,10 +253,12 @@ describe("Claude Managed Agents import report", () => {
     const t = report.tools.filter((d) => d.subject === `${AGENT.id}@1`);
     const has = (kind: string, status: string, re: RegExp) =>
       assert.ok(t.some((d) => d.kind === kind && d.status === status && re.test(d.detail)), `${kind}/${status} ${re}: ${JSON.stringify(t)}`);
-    has("toolset", "honoured", /bash, read, write, web_search enabled/);
-    has("toolset", "changed", /edit, glob, grep disabled at Anthropic but available/);
+    has("toolset", "honoured", /bash, read, write enabled/);
+    // Each tool's enabled flag is honoured exactly: no "disabled at Anthropic but available" difference.
+    assert.ok(!t.some((d) => d.kind === "toolset" && d.status === "changed"), JSON.stringify(t));
     has("permission", "honoured", /always_ask honoured for write/);
-    has("web_search", "not_enforced", /allowed_domains/);
+    // A restriction camelRun cannot enforce disables the tool rather than dropping the restriction.
+    has("toolset", "dropped", /web_search imported disabled: its allowed_domains cannot be enforced/);
     has("permission", "changed", /MCP server crm: always_ask by default with exceptions \(search\)/);
     has("mcp_server", "changed", /credential/);
     has("skill", "dropped", /xlsx/);
@@ -264,11 +266,12 @@ describe("Claude Managed Agents import report", () => {
     has("multiagent", "dropped", /multiagent/);
     const net = report.tools.find((d) => d.subject === ENV.id);
     assert.equal(net?.kind, "networking");
-    assert.equal(net?.status, "not_enforced");
+    assert.equal(net?.status, "enforced");
     const env = find(report, (i) => i.kind === "environment");
     assert.equal(env.status, "needs_action");
     assert.match(env.reason, /pip \(pandas\)/);
-    assert.ok(env.changes?.some((c) => /not enforced/.test(c)));
+    assert.ok(!env.changes?.some((c) => /not enforced/.test(c)));
+    assert.match(env.reason, /new sessions on it are refused until they are removed/);
   });
 
   it("leaves no category the importer skips without a warning and a note", async () => {

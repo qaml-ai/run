@@ -446,7 +446,8 @@ describe("Managed Agents facade security", () => {
     // The session's environment is gone at Anthropic: a warning, not a failure, and the key is still not echoed.
     assert.ok(reportB.warnings.some((w) => w.includes("env_011MISSING")), JSON.stringify(reportB.warnings));
     // Its environment is unknown, so the imported session gets no egress rather than unrestricted egress.
-    assert.ok(reportB.warnings.some((w) => w.includes("imported with no network access")), JSON.stringify(reportB.warnings));
+    const goodItem = (reportB as unknown as { items: Array<{ kind: string; id: string; changes?: string[] }> }).items.find((i) => i.kind === "session" && i.id === "sesn_011GOOD");
+    assert.ok(goodItem?.changes?.some((c) => c.includes("imported with no network access")), JSON.stringify(goodItem));
 
     // Nothing the worker printed, and nothing it wrote to SQLite, holds either key.
     await delay(500);

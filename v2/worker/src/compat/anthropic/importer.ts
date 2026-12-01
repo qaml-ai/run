@@ -196,7 +196,7 @@ function failSafeTools(raw: Json[], drops: Drop[]): Json[] {
         if (unsupported.length > 0) {
           out = Object.fromEntries(Object.entries(out).filter(([k]) => !unsupported.includes(k)));
           if (out.enabled !== false) {
-            drops.push({ kind: name, detail: `${name} imported disabled: its ${unsupported.join(", ")} cannot be enforced by camelRun yet` });
+            drops.push({ kind: "toolset", detail: `${name} imported disabled: its ${unsupported.join(", ")} cannot be enforced by camelRun yet` });
           }
           out.enabled = false;
         }

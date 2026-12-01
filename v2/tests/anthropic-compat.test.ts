@@ -1027,7 +1027,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     // and refuse new sessions (camelRun does not install them).
     const importedState = (await (await fetch(`${workerUrl}/v2/agents/cma_${SRC_SESSION.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { network?: unknown };
     assert.deepEqual(importedState.network, { allowedHosts: ["api.example.com"] });
-    assert.ok(report.warnings.some((w) => w.includes(SRC_ENV.id) && w.includes("packages (pip)")), JSON.stringify(report.warnings));
+    assert.ok(report.warnings.some((w) => w.includes(SRC_ENV.id) && /pip \(requests\)/.test(w) && /refused/.test(w)), JSON.stringify(report.warnings));
     await assert.rejects(
       client.beta.sessions.create({ agent: SRC_AGENT_V1.id, environment_id: SRC_ENV.id }),
       (err: unknown) => err instanceof Anthropic.BadRequestError && /does not install environment packages/.test(err.message),
