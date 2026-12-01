@@ -134,6 +134,20 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           }
 
+          # A CI-triggered deploy for a commit main has already moved past is superseded: the newer commit's own
+          # CI and Deploy ship everything since the last deployment. Deploying the older commit would also run this
+          # (newest) workflow file against a checkout that may lack the scripts it calls.
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            git fetch --quiet origin main
+            main_head=$(git rev-parse origin/main)
+            if [[ "$SHA" != "$main_head" ]] && git merge-base --is-ancestor "$SHA" "$main_head"; then
+              echo "::notice::main has moved on to $main_head; skipping superseded deploy of $SHA"
+              skip=true
+              write_outputs
+              exit 0
+            fi
+          fi
+
           has_base=false
           if [[ -n "$LAST_DEPLOYED_SHA" ]] && git cat-file -e "$LAST_DEPLOYED_SHA^{commit}" 2>/dev/null; then
             has_base=true
