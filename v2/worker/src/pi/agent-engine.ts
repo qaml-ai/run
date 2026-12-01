@@ -1,5 +1,6 @@
 import { assertPlatformFunds, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
+import { createChannelToolExtension } from "../channels/agent-tool.ts";
 import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
@@ -212,6 +213,8 @@ export interface PiAgentHost {
   readonly ctx: DurableObjectState;
   getConfig(): AgentConfig;
   readConfigOrNull(): AgentConfig | null;
+  /** A channel turn's origin, stored with the run (absent for every other run). */
+  runOrigin?(runId: string): Record<string, unknown> | undefined;
   isDestroying(): boolean;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
   hasWebSocketTool(name: string): boolean;
@@ -1468,8 +1471,9 @@ export class PiAgentEngine {
             const curCfg = host.getConfig();
             const runId = getActiveRunId() ?? `run_${api.conversationId}`;
             let result: unknown;
+            const origin = host.runOrigin?.(runId);
             if (spec.url && spec.async) {
-              const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {} };
+              const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {}, ...(origin ? { origin } : {}) };
               return executeAsyncWebhookTool({
                 name: spec.name,
                 api,
@@ -1498,6 +1502,7 @@ export class PiAgentEngine {
                   runId,
                   name: spec.name,
                   args: args ?? {},
+                  ...(origin ? { origin } : {}),
                 },
                 {
                   env: host.env,
@@ -1727,6 +1732,17 @@ export class PiAgentEngine {
       );
     }
 
+    if (!snap.extension("camelrun-channel")) {
+      this.registry.install(
+        createChannelToolExtension({
+          env: this.host.env,
+          getConfig: () => this.host.getConfig(),
+          getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
+          ensureRepo: () => this.host.ensureAgentRepository(),
+        }),
+      );
+    }
+
     if (!snap.extension("camelrun-delegate")) {
       const sql = this.host.ctx.storage.sql;
       this.registry.install(
@@ -1913,6 +1929,10 @@ export class PiAgentEngine {
         agent: cfg,
         getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
         getActor: () => this.getOrRehydrateActiveTracker()?.actor,
+        getOrigin: () => {
+          const runId = this.getOrRehydrateActiveTracker()?.runId;
+          return runId ? this.host.runOrigin?.(runId) : undefined;
+        },
         onInputRequired: (ev) => this.handleInputRequired(ev),
         onInputExpired: (inputId) => this.handleInputExpired(inputId),
         onDiscoveryError: (name, error) => {

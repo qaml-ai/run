@@ -40,6 +40,9 @@ export class TenantDO extends runtime.TenantDO {
 export class AgentDO extends runtime.AgentDO {
   constructor(ctx: DurableObjectState, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+export class ChannelDO extends runtime.ChannelDO {
+  constructor(ctx: DurableObjectState, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export class VoiceCallDO extends runtime.VoiceCallDO {
   constructor(ctx: DurableObjectState, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
@@ -67,5 +70,8 @@ export default {
   },
   queue(batch: MessageBatch<QueueMessagePayload>, env: Env, ctx: ExecutionContext) {
     return app.queue(batch, withSelfHostShims(env), ctx);
+  },
+  email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext) {
+    return app.email(message, withSelfHostShims(env), ctx);
   },
 } satisfies ExportedHandler<Env, QueueMessagePayload>;

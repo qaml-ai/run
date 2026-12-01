@@ -18,8 +18,12 @@
     "AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD": "0.08",
     "AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD": "0.001",
     "AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD": "0.012",
-    "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD": "0.003"
+    "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD": "0.003",
+    // Email channels: the domain Email Routing hands to this Worker (wrangler dev simulates send_email).
+    "CHANNEL_EMAIL_DOMAIN": "agents.localhost"
   },
+  // Email channel replies through Cloudflare Email Service.
+  "send_email": [{ "name": "CHANNEL_EMAIL" }],
   "images": { "binding": "IMAGES" },
   "r2_buckets": [
     {
@@ -59,6 +63,7 @@
         "name": "AGENT_DO",
         "class_name": "AgentDO"
       },
+      { "name": "CHANNEL_DO", "class_name": "ChannelDO" },
       {
         "name": "VOICE_CALL_DO",
         "class_name": "VoiceCallDO"
@@ -80,6 +85,7 @@
       "new_sqlite_classes": ["VoiceCallDO"]
     },
     { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
-    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] },
+    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
   ]
 }

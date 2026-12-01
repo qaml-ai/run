@@ -38,6 +38,8 @@ import {
 import { parseRunFiles } from "./run-files.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
+import { getChannelStub } from "./channels/stub.ts";
+import type { ChannelRunEvent } from "./channels/types.ts";
 import {
   ApiError,
   DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS,
@@ -127,6 +129,9 @@ const RUN_LIFECYCLE_EVENTS = new Set([
 const isParentWaitSettled = (status: string): boolean =>
   status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+const CHANNEL_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+/** How often a channel turn's streaming text is pushed to its ChannelDO. */
+const CHANNEL_PROGRESS_INTERVAL_MS = 900;
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
@@ -202,7 +207,7 @@ export class AgentDO extends DurableObject<Env> {
           this.recordAndBroadcastEvent(runId, type, data),
         broadcastEphemeralEvent: (runId, type, data) =>
           this.broadcastEphemeralEvent(runId, type, data),
-        hasEventSubscribers: () => this.ctx.getWebSockets().length > 0,
+        hasEventSubscribers: () => this.ctx.getWebSockets().length > 0 || this.activeRunStreamsToChannel(),
         enqueueAppWebhook: (tenantId, eventType, payload) =>
           this.enqueueAppWebhook(tenantId, eventType, payload),
         scheduleNextAlarm: () => this.scheduleNextAlarm(),
@@ -345,6 +350,13 @@ export class AgentDO extends DurableObject<Env> {
         message_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS channel_run_watches (
+        run_id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        stream INTEGER NOT NULL DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS inputs (
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
@@ -408,6 +420,9 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (!runColumns.some((column) => column.name === "actor")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN actor TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "origin_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN origin_json TEXT");
     }
     if (!runColumns.some((column) => column.name === "baseline_entry_id")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN baseline_entry_id INTEGER");
@@ -778,6 +793,129 @@ export class AgentDO extends DurableObject<Env> {
     return enqueued;
   }
 
+  // ---- Channel turns: the ChannelDO watches its runs ----
+
+  private mayHaveChannelWatches = true;
+  private channelProgress = new Map<string, { text: string; status?: string; lastPush: number; timer: boolean }>();
+
+  /**
+   * A ChannelDO watches a run it started: input_required and the run's end reach it through the durable outbox
+   * (`channel_event`), and its streaming text at most about once a second (best effort). A run that already
+   * settled or paused is delivered at once.
+   */
+  async watchRunForChannel(runId: string, watcher: { channelId: string; tenantId: string }): Promise<{ status: string }> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (watcher.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
+    this.mayHaveChannelWatches = true;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at) VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(run_id) DO NOTHING`,
+      runId, watcher.channelId, watcher.tenantId, Date.now(),
+    );
+    const record = this.materializeRunRecordOrNull(runId);
+    if (!record) return { status: "unknown" };
+    if (record.status === "completed" || record.status === "failed" || record.status === "cancelled") {
+      this.queueChannelRunEvent(runId, `run_${record.status}`, { text: record.text, error: record.error });
+    } else if (record.status === "input_required") {
+      const input = record.inputs.find(entry => entry.status === "pending");
+      if (input) {
+        this.queueChannelRunEvent(runId, "input_required", { inputId: input.id, kind: input.kind, prompt: input.prompt as Record<string, unknown> });
+      }
+    }
+    return { status: record.status };
+  }
+
+  /** A run a streaming channel watches needs its text as it is written, like a connected event subscriber. */
+  private activeRunStreamsToChannel(): boolean {
+    if (!this.mayHaveChannelWatches || !this.activeRunId || !this.sqlReady) return false;
+    return this.ctx.storage.sql
+      .exec("SELECT 1 FROM channel_run_watches WHERE run_id = ?1 AND stream = 1 LIMIT 1", this.activeRunId)
+      .toArray().length > 0;
+  }
+
+  private channelWatchesFor(runId: string): Array<{ run_id: string; channel_id: string; tenant_id: string }> {
+    if (!this.mayHaveChannelWatches || !this.sqlReady) return [];
+    const rows = this.ctx.storage.sql
+      .exec<{ run_id: string; channel_id: string; tenant_id: string }>(
+        `SELECT w.run_id, w.channel_id, w.tenant_id FROM channel_run_watches w
+         LEFT JOIN runs r ON r.id = w.run_id
+         WHERE w.run_id = ?1 OR r.batched_into = ?1`,
+        runId,
+      ).toArray();
+    if (rows.length === 0) {
+      this.mayHaveChannelWatches = this.ctx.storage.sql.exec("SELECT 1 FROM channel_run_watches LIMIT 1").toArray().length > 0;
+    }
+    return rows;
+  }
+
+  /** A watched run paused or ended: one durable `channel_event` per watcher. */
+  private queueChannelRunEvent(runId: string, type: string, data: Record<string, unknown>): void {
+    if (this.destroying) return;
+    const watches = this.channelWatchesFor(runId);
+    if (watches.length === 0) return;
+    const cfg = this.readConfigOrNull();
+    if (!cfg) return;
+    const terminal = type !== "input_required";
+    const now = Date.now();
+    for (const watch of watches) {
+      const event: ChannelRunEvent = {
+        channelId: watch.channel_id,
+        tenantId: watch.tenant_id,
+        agentId: cfg.id,
+        runId: watch.run_id,
+        type: type === "input_required" ? "input_required" : (type.slice(4) as "completed" | "failed" | "cancelled"),
+        ...(typeof data.text === "string" ? { text: data.text } : {}),
+        ...(data.error ? { error: data.error as { code?: string; message?: string } } : {}),
+        ...(type === "input_required" ? {
+          input: {
+            id: String(data.inputId ?? (data.input as { id?: string } | undefined)?.id ?? ""),
+            kind: (data.kind === "approval" ? "approval" : "question") as "approval" | "question",
+            prompt: (data.prompt ?? {}) as Record<string, unknown>,
+          },
+        } : {}),
+      };
+      this.ctx.storage.sql.exec(
+        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
+        randomId("out", 16), JSON.stringify({ kind: "channel_event", tenantId: watch.tenant_id, event } satisfies QueueMessagePayload), now,
+      );
+      if (terminal) this.ctx.storage.sql.exec("DELETE FROM channel_run_watches WHERE run_id = ?1", watch.run_id);
+    }
+    if (terminal) this.channelProgress.delete(runId);
+    this.ctx.waitUntil(this.scheduleNextAlarm());
+  }
+
+  /** Streaming text and tool status for watched runs: coalesced in memory, pushed at most about once a second. */
+  private noteChannelProgress(runId: string, type: string, data: Record<string, unknown>): void {
+    if (type !== "text_delta" && type !== "tool_call_start") return;
+    if (!this.mayHaveChannelWatches) return;
+    let state = this.channelProgress.get(runId);
+    if (!state) {
+      if (this.channelWatchesFor(runId).length === 0) return;
+      state = { text: "", lastPush: 0, timer: false };
+      this.channelProgress.set(runId, state);
+    }
+    if (type === "text_delta" && typeof data.delta === "string") state.text += data.delta;
+    if (type === "tool_call_start" && typeof data.name === "string") state.status = `is using ${data.name}…`;
+    if (state.timer) return;
+    const wait = Math.max(0, state.lastPush + CHANNEL_PROGRESS_INTERVAL_MS - Date.now());
+    state.timer = true;
+    const push = async () => {
+      const current = this.channelProgress.get(runId);
+      if (!current) return;
+      current.timer = false;
+      current.lastPush = Date.now();
+      const status = current.status;
+      current.status = undefined;
+      for (const watch of this.channelWatchesFor(runId)) {
+        await getChannelStub(this.env, watch.channel_id)
+          .onRunProgress({ runId: watch.run_id, text: current.text, ...(status && !current.text ? { status } : {}) })
+          .catch(() => {});
+      }
+    };
+    this.ctx.waitUntil(new Promise<void>(resolve => setTimeout(() => { void push().finally(resolve); }, wait)));
+  }
+
   async ensureAgentRepository(): Promise<{
     repoId: string;
     lineage: string;
@@ -891,6 +1029,7 @@ export class AgentDO extends DurableObject<Env> {
       }
     }
     this.dispatchLiveEvent(record);
+    if (runId) this.noteChannelProgress(runId, type, data);
     return record;
   }
 
@@ -933,6 +1072,7 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     this.dispatchLiveEvent(record);
+    if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) this.queueChannelRunEvent(runId, type, data);
 
     if (runId && PARENT_NOTIFY_EVENTS.has(type) && this.parentNotificationsExist()) {
       // A parent may be parked on this run. The status row is written around this event, so look a tick later.
@@ -1387,6 +1527,15 @@ export class AgentDO extends DurableObject<Env> {
       .toArray()[0]?.output_schema_retries ?? null;
   }
 
+  /** A channel turn's origin (who wrote, from which channel, verified or not), for the run's tool calls. */
+  runOrigin(runId: string): Record<string, unknown> | undefined {
+    if (!runId) return undefined;
+    const raw = this.ctx.storage.sql
+      .exec<{ origin_json: string | null }>("SELECT origin_json FROM runs WHERE id = ?1", runId)
+      .toArray()[0]?.origin_json;
+    return raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+  }
+
   private runActor(runId: string): string | undefined {
     return this.ctx.storage.sql
       .exec<{ actor: string | null }>("SELECT actor FROM runs WHERE id = ?1", runId)
@@ -1599,8 +1748,8 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
         runId,
         idempotencyKey,
         whileRunning,
@@ -1613,7 +1762,17 @@ export class AgentDO extends DurableObject<Env> {
         actor ?? null,
         outputSchemaRetries,
         keyScope,
+        body.origin ? JSON.stringify(body.origin) : null,
       );
+      if (body.channelWatch) {
+        if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
+        this.mayHaveChannelWatches = true;
+        this.ctx.storage.sql.exec(
+          `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(run_id) DO NOTHING`,
+          runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
+        );
+      }
       if (files.length > 0) {
         this.ctx.storage.sql.exec(
           `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
@@ -2619,6 +2778,8 @@ export class AgentDO extends DurableObject<Env> {
           const message = JSON.parse(message_json) as QueueMessagePayload;
           if (message.kind === "channel_reply") {
             await deliverChannelReplyMessage(this.env, message);
+          } else if (message.kind === "channel_event") {
+            await getChannelStub(this.env, message.event.channelId).onRunEvent(message.event);
           } else {
             await deliverWebhookMessage(this.env, message, required === 1);
           }
@@ -2763,6 +2924,7 @@ export class AgentDO extends DurableObject<Env> {
       lineage:
         incoming.lineage !== undefined ? incoming.lineage : (existing?.lineage ?? null),
       branch: incoming.branch ?? existing?.branch ?? "refs/heads/main",
+      ...((incoming.channel !== undefined ? incoming.channel : existing?.channel) ? { channel: (incoming.channel ?? existing?.channel)! } : {}),
       spendLimitUsd: incoming.spendLimitUsd ?? existing?.spendLimitUsd ?? 10,
       idleTtlSeconds: incoming.idleTtlSeconds ?? existing?.idleTtlSeconds ?? 86400,
       ...(incoming.compactThresholdTokens !== undefined

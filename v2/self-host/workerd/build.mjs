@@ -104,6 +104,7 @@ const api :Workerd.Worker = (
       `(name = "R2_SHIM", durableObjectNamespace = "R2ShimDO")`,
       `(name = "TENANT_DO", durableObjectNamespace = "TenantDO")`,
       `(name = "AGENT_DO", durableObjectNamespace = "AgentDO")`,
+      `(name = "CHANNEL_DO", durableObjectNamespace = "ChannelDO")`,
       `(name = "VOICE_CALL_DO", durableObjectNamespace = "VoiceCallDO")`,
       `(name = "SIGNUP_GUARD_DO", durableObjectNamespace = "SignupGuardDO")`,
       `(name = "AGENTCORE_DO", durableObjectNamespace = "AgentCoreDO")`,
@@ -114,7 +115,7 @@ const api :Workerd.Worker = (
   ],
   durableObjectNamespaces = [
     ${[
-      ...["TenantDO", "AgentDO", "VoiceCallDO", "SignupGuardDO", "AgentCoreDO", "CamelfsLineageDO", "R2ShimDO"].map(sqlite),
+      ...["TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO", "SignupGuardDO", "AgentCoreDO", "CamelfsLineageDO", "R2ShimDO"].map(sqlite),
       `(className = "CamelfsContainerDO", uniqueKey = "camelrun-v2-CamelfsContainerDO", enableSql = true,
       container = (
         imageName = "${IMAGE}",

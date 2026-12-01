@@ -359,14 +359,109 @@ export interface RepoCommit {
   createdAt: number;
 }
 
+export type ChannelAdapter = "telegram" | "slack" | "email" | "http";
+export type ChannelScope = "thread" | "chat" | "user" | "shared" | "key";
+export type ChannelAccessMode = "owner" | "allowlist" | "workspace" | "anyone";
+export type ChannelStatus = "active" | "pending_credentials" | "disabled";
+
+export interface ChannelLimits {
+  perSenderPerMinute: number;
+  perSenderPerDay: number;
+  perChannelPerDay: number;
+  proactivePerDay: number;
+}
+
 export interface Channel {
   id: string;
-  kind: "slack" | "email" | "http";
+  /** The stored kind: telegram, slack, email or http (legacy rows: slack, email or http with no `adapter`). */
+  kind: string;
   name: string;
   definition: string | null;
   outboundUrl: string | null;
+  webhookSettings?: Record<string, unknown>;
+  createdAt: number;
+  adapter?: ChannelAdapter;
+  scope?: ChannelScope;
+  keyTemplate?: string;
+  access?: { mode: ChannelAccessMode; allow: string[]; approvers: string[]; owner?: string };
+  limits?: ChannelLimits;
+  settings?: Record<string, unknown>;
+  account?: Record<string, string>;
+  status?: ChannelStatus;
+  statusReason?: string;
+  /** Masked: the last characters only, never the values. */
+  credentials?: Record<string, string>;
+  webhookUrl: string;
+  installUrl?: string;
+  pairUrl?: string | null;
+  pairingCode?: string;
+  pairingExpiresAt?: number;
+  address?: string;
+  legacy?: true;
+  deprecation?: string;
+}
+
+export interface ChannelSummary {
+  owner: string | null;
+  paired: boolean;
+  pairing: { expiresAt: number } | null;
+  conversations: number;
+  uncertain: number;
+  failed: number;
+  pending: number;
+}
+
+export interface ChannelPairing {
+  code: string;
+  expiresAt: number;
+  pairUrl: string | null;
+}
+
+export interface ChannelEvent {
+  id: number;
+  at: number;
+  type: string;
+  eventId: string | null;
+  conversation: string | null;
+  outcome: string | null;
+  detail: string | null;
+}
+
+export interface ChannelUndeliveredPart {
+  id: number;
+  conversation: string | null;
+  runId: string | null;
+  state: "uncertain" | "failed";
+  attempts: number;
+  error: string | null;
   createdAt: number;
 }
+
+export interface ChannelTestResult {
+  reply: string;
+  status: RunStatus;
+  ms: number;
+  runId: string;
+}
+
+/** A legacy row (slack-webhook, email-webhook, or an http channel made without adapter fields). */
+export const isLegacyChannel = (channel: Channel) => channel.legacy === true || !channel.adapter;
+
+/** The scopes each kind offers, its default first. */
+export const CHANNEL_SCOPES: Record<ChannelAdapter, ChannelScope[]> = {
+  telegram: ["thread", "chat", "user", "shared"],
+  slack: ["thread", "chat", "user", "shared"],
+  email: ["thread", "user", "shared"],
+  http: ["thread", "user", "shared"],
+};
+
+/** Who may write to each kind; http has no access settings (the tenant's own server is its only sender). */
+export const CHANNEL_ACCESS: Record<ChannelAdapter, ChannelAccessMode[]> = {
+  telegram: ["owner", "allowlist", "anyone"],
+  slack: ["owner", "allowlist", "workspace", "anyone"],
+  email: ["owner", "allowlist", "workspace", "anyone"],
+  http: [],
+};
 
 export interface Webhook {
   id: string;

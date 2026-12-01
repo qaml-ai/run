@@ -34,6 +34,17 @@ describe("check-worker-config", () => {
     assert.ok(checkWorkerConfig("x", { vars: { WEB_SEARCH_DEFAULT_PROVIDER: "brave" } }).notes.some((n) => /needs secret BRAVE_SEARCH_API_KEY/.test(n)));
   });
 
+  it("reports channels: production has CHANNEL_DO and no email yet, and half an email config is an error", () => {
+    const prod = checkWorkerConfig("prod", read("wrangler.production.jsonc"));
+    assert.ok(prod.notes.some((n) => /^Channels: CHANNEL_DO bound/.test(n)), prod.notes.join("\n"));
+    assert.ok(prod.notes.some((n) => /Email channels: not configured .* 503 channel_email_not_configured/.test(n)), prod.notes.join("\n"));
+    const dev = checkWorkerConfig("dev", read("wrangler.jsonc"));
+    assert.ok(dev.notes.some((n) => /Email channels: receive on agents\.localhost/.test(n)), dev.notes.join("\n"));
+    assert.match(checkWorkerConfig("x", { send_email: [{ name: "CHANNEL_EMAIL" }], vars: {} }).errors.join(";"), /only the binding/);
+    assert.match(checkWorkerConfig("x", { vars: { CHANNEL_EMAIL_DOMAIN: "a.example" } }).errors.join(";"), /only the domain/);
+    assert.match(checkWorkerConfig("x", { vars: { CHANNEL_TELEGRAM_API_URL: "http://127.0.0.1:1" } }).errors.join(";"), /test-only/);
+  });
+
   it("uses CF_AI_GATEWAY_ID when it is set, else the default gateway", () => {
     assert.deepEqual(checkWorkerConfig("x", { ai: { binding: "AI" }, vars: {} }).errors, []);
     assert.ok(checkWorkerConfig("x", { ai: { binding: "AI" }, vars: { CF_AI_GATEWAY_ID: "mine" } }).notes.some((n) => /gateway "mine" \(CF_AI_GATEWAY_ID/.test(n)));

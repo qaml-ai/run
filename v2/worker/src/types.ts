@@ -66,6 +66,17 @@ export interface Env {
   EVENTS_QUEUE?: Queue<QueueMessagePayload>;
   TENANT_DO: DurableObjectNamespace<TenantDO>;
   AGENT_DO: DurableObjectNamespace<AgentDO>;
+  /** One per channel (worker/src/channels/channel-do.ts). Absent: channel routes answer 503 channels_unavailable. */
+  CHANNEL_DO?: DurableObjectNamespace<import("./channels/channel-do.ts").ChannelDO>;
+  /** Cloudflare Email Service `send_email` binding for email channel replies. */
+  CHANNEL_EMAIL?: { send(message: unknown): Promise<{ messageId: string }> };
+  /** Domains email channels receive on, comma separated; the first is where new addresses are made. */
+  CHANNEL_EMAIL_DOMAIN?: string;
+  /** Public origin for channel webhook URLs (default: VOICE_PUBLIC_URL, else the request's origin). */
+  CHANNEL_PUBLIC_URL?: string;
+  /** Test stubs only: where the Telegram and Slack adapters send API calls. Never set in production. */
+  CHANNEL_TELEGRAM_API_URL?: string;
+  CHANNEL_SLACK_API_URL?: string;
   VOICE_CALL_DO?: DurableObjectNamespace<VoiceCallDO>;
   CAMELFS_LINEAGE_DO?: DurableObjectNamespace<CamelfsLineageDO>;
   CAMELFS_CONTAINER_DO?: DurableObjectNamespace<CamelfsContainerDO>;
@@ -347,6 +358,8 @@ export interface AgentConfig {
   browser?: BrowserConfig;
   /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
   search?: SearchConfig;
+  /** Set on an adapter channel's agents: the channel they answer on (gives them send_channel_message). */
+  channel?: { id: string; kind: string };
   createdAt: number;
   updatedAt: number;
 }
@@ -503,6 +516,13 @@ export interface StartRunInput {
   supersedeInputs?: boolean;
   /** Short-lived browser tokens for this run, each for one exact origin (`browser-session/credentials.ts`); never logged. */
   browserCredentials?: unknown;
+  /** A channel turn's origin: the channel, the conversation and who wrote (with `verified`). Tools receive it. */
+  origin?: import("./channels/types.ts").ChannelOrigin;
+  /**
+   * The ChannelDO that started the run watches it: registered with the run itself, so no event is missed. `stream`
+   * asks for the run's text as it is written (a channel that streams counts as an event subscriber).
+   */
+  channelWatch?: { channelId: string; tenantId: string; stream: boolean };
 }
 
 export interface StartRunHints {
@@ -618,6 +638,11 @@ export type QueueMessagePayload =
       eventId: string;
       createdAt: number;
       payload: Record<string, unknown>;
+    }
+  | {
+      kind: "channel_event";
+      tenantId: string;
+      event: import("./channels/types.ts").ChannelRunEvent;
     }
   | {
       kind: "channel_reply";

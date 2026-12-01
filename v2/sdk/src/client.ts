@@ -1,9 +1,9 @@
 import { AgentHandle, type AgentTransport } from "./agent.ts";
 import { isLocalTool, toWireToolDefinition } from "./tools.ts";
+import { createChannelsApi } from "./channels.ts";
 import {
   CamelRunError, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentSummary,
-  type ApiToken, type BillingInfo, type CamelRunAdminOptions, type CamelRunOptions, type ChannelConfig,
-  type ChannelInfo, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
+  type ApiToken, type BillingInfo, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
   type GenerateImageInput, type ImageRecord, type ListSkillsOptions, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
@@ -215,12 +215,10 @@ export class CamelRun {
       this.requestJson("POST", "/v2/decisions", request),
   };
 
-  readonly channels = {
-    create: (cfg: ChannelConfig): Promise<ChannelInfo> =>
-      this.requestJson("POST", "/v2/channels", { ...cfg, kind: cfg.kind ?? cfg.type, type: cfg.type ?? cfg.kind }),
-    sendInbound: (channelId: string, payload: Record<string, unknown>, headers?: Record<string, string>): Promise<Record<string, unknown>> =>
-      this.requestJson("POST", `/v2/channels/${encodeURIComponent(channelId)}/inbound`, payload, headers ? { headers } : undefined),
-  };
+  readonly channels = createChannelsApi({
+    requestJson: (method, path, body, init) => this.requestJson(method, path, body, init),
+    requestRaw: (method, path, init) => this.requestRaw(method, path, init),
+  });
 
   readonly webhooks = {
     create: (input: { url: string; events?: string[]; secret?: string }): Promise<WebhookEndpoint> => this.requestJson("POST", "/v2/webhooks", input),

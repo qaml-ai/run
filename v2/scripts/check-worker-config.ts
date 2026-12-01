@@ -138,6 +138,26 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   } else if (browserShim) {
     report.notes.push("Browser sessions: not available through the self-host BrowserShim (browser_open answers browser_sessions_unsupported); use a cdp provider record");
   }
+
+  // Channels (worker/src/channels): CHANNEL_DO for every adapter channel; email needs both halves of Email Service.
+  const doBindings = ((config.durable_objects as { bindings?: Array<{ name?: unknown }> } | undefined)?.bindings ?? []);
+  if (doBindings.some((b) => b.name === "CHANNEL_DO")) {
+    report.notes.push("Channels: CHANNEL_DO bound: Telegram, Slack and http channels work");
+  } else {
+    report.notes.push("Channels: no CHANNEL_DO binding: Telegram, Slack and email channels answer 503 channels_unavailable (http channels keep the TenantDO path)");
+  }
+  const sendEmail = Array.isArray(config.send_email) && (config.send_email as Array<{ name?: unknown }>).some((b) => b.name === "CHANNEL_EMAIL");
+  const emailDomain = str("CHANNEL_EMAIL_DOMAIN");
+  if (sendEmail && emailDomain) {
+    report.notes.push(`Email channels: receive on ${emailDomain} (route it to this Worker with Email Routing), reply through CHANNEL_EMAIL`);
+  } else if (sendEmail || emailDomain) {
+    report.errors.push(`Email channels need both the CHANNEL_EMAIL send_email binding and the CHANNEL_EMAIL_DOMAIN var; this config has only ${sendEmail ? "the binding" : "the domain"}`);
+  } else {
+    report.notes.push("Email channels: not configured (no CHANNEL_EMAIL binding or CHANNEL_EMAIL_DOMAIN): creating one answers 503 channel_email_not_configured");
+  }
+  for (const name of ["CHANNEL_TELEGRAM_API_URL", "CHANNEL_SLACK_API_URL"]) {
+    if (str(name)) report.errors.push(`${name} is a test-only stub URL; remove it from deployable configs`);
+  }
   return report;
 }
 

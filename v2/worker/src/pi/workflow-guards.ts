@@ -24,7 +24,7 @@ export function filterEnabledToolEntries<
   T extends { extension: { name: string }; tool: { name: string; deferred?: boolean } },
 >(
   registeredTools: readonly T[],
-  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers">,
+  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers"> & Partial<Pick<AgentConfig, "channel">>,
   opts: { hasCodemodeSandbox: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
@@ -46,7 +46,9 @@ export function filterEnabledToolEntries<
       (extension.name === "camelrun-delegate" && builtins.has("delegate")) ||
       (name === "web_fetch" && builtins.has("web_fetch")) ||
       (name === "web_search" && builtins.has("web_search")) ||
-      (name === "run_workflow" && builtins.has("workflows")),
+      (name === "run_workflow" && builtins.has("workflows")) ||
+      // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
+      (extension.name === "camelrun-channel" && Boolean(cfg.channel)),
   );
   const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);
   const enableToolSearch = builtins.has("tool_search") || hasDeferredTools;
