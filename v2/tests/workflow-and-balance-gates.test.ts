@@ -175,6 +175,12 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     assert.equal(approvalJson.error.code, "tool_requires_input");
     assert.equal(customWebhookCalls, 0, "approval-gated webhook must not be called");
 
+    // A parking tool (ask_human returns a tagged `{ kind: "sleep" }` park) must be rejected, not treated as a result
+    const humanAgent = await fundedCamel.agents.upsert("wf-tool-park", { model: "mock/default", builtins: ["workflows", "human"] });
+    const parkRes = await rawFixture(`agent/${humanAgent.id}/tool`, { toolName: "ask_human", args: { question: "Proceed?" } });
+    assert.equal(parkRes.status, 409);
+    assert.equal(((await parkRes.json()) as { error: { code: string } }).error.code, "tool_requires_input");
+
     // Unknown tool -> 404 unknown_tool
     const unknownRes = await rawFixture(`agent/${agent.id}/tool`, { toolName: "nonexistent_tool", args: {} });
     assert.equal(unknownRes.status, 404);

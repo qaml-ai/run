@@ -1,5 +1,7 @@
 # Channels
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 A channel lets people talk to agents from a messaging service (Telegram, Slack
 or email), or has agents answer activity on GitHub. A `webhook` channel lets any service that sends webhooks (Sentry,
 Linear, Stripe, your own) start agents; see [Generic webhooks](#generic-webhooks). Tenants manage channels with `/v1/channels` or the console's Channels page:

@@ -1,5 +1,7 @@
 # Backups and restore
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 What the hosted runtime keeps, how to bring it back, and the drill that proves it. The runtime's state is in two
 places, restored differently:
 

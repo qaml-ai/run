@@ -741,7 +741,7 @@ export class AgentDO extends RuntimeAgentDO {
     const key = kind === "idle-compact" ? "last_idle_compacted_seq" : "last_dreamed_seq";
     const row = this.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?", key).toArray()[0];
     const job = this.ctx.storage.sql
-      .exec<{ time: number }>("SELECT time FROM cf_agents_jobs WHERE id = ?", "camelrun:" + kind)
+      .exec<{ time: number }>("SELECT time FROM camelrun_alarm_jobs WHERE id = ?", "camelrun:" + kind)
       .toArray()[0];
     return { marker: row?.v ?? null, job: job ?? null, calls: 0 };
   }

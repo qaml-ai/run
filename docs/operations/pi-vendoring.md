@@ -1,5 +1,7 @@
 # Vendored Pi
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 camelRun runs on [Pi](https://github.com/earendil-works/pi) (MIT) built from a commit of its main branch, not from an
 npm release, so a fix or change on Pi's main reaches us without waiting for a release. The built packages live in
 `vendor/pi/` and `package.json` installs them from there:

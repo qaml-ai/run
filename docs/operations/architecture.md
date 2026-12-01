@@ -1,318 +1,104 @@
 # Architecture
 
+camelRun v2 runs on Cloudflare only: Workers, SQLite Durable Objects, R2,
+Queues and Containers. There is no Postgres and no D1. The Node/Postgres/ECS v1
+runtime was deleted on 2026-11-21. Its history is in git and in
+`v2/docs/OPS_V1_HISTORY.md`.
+
 ```text
-app (TypeScript / Python SDK, HTTP + SSE)
-  -> any runtime node --forwarded to--> the node that owns the agent
-      -> agent host (Pi loop, working-set transcript, compaction, retries)
-          -> v8-exec sandbox (a bare V8 isolate, a fresh process for every execution, confined by agent-launcher)
-              -> JSON tool calls -> back to the app's SDK callbacks
-  control plane: Postgres (ownership, headers, accounts, schedules, channels, volume metadata)
-  data plane: Storage (append logs and blobs, S3 in production)
+client (curl, v2 SDK, console, MCP client)
+  -> ingress Worker (v2/ingress)               run.camelai.com/*, agents.camelai.dev/*
+       /console, /ops   served by ingress (console SPA via static assets)
+       /v1, /clients    410 V1_OPERATION_RETIRED
+       /v2/*, /mcp      -> API Worker camelrun-v2-prod (v2/worker, Hono)
+            TenantDO(tenantId)       keys, credit ledger, definitions, skills, agent index, repos, channels, webhooks
+            AgentDO(agentId)         pi-durable agent loop and the agent's own SQLite state
+              -> CodemodeSandbox     cross-script DO (v2/codemode-sandbox): QuickJS, 32 MiB, 30 s
+              -> CamelfsLineageDO    repo storage: SQLite + R2 (camelFS)
+                   -> CamelfsContainerDO(vmId) -> Cloudflare Container running camelfs-cf-containerd
+            VoiceCallDO              realtime voice calls
+            SignupGuardDO            signup abuse controls
+            R2  media bucket, camelFS bucket
+            Queue  camelrun-v2-prod-events (webhooks, channels)
+            Analytics Engine  camelrun_runs_prod
+       SVG_RENDERER service -> svg-renderer Worker (v2/svg-renderer)
 ```
 
-Postgres is the control plane: every piece of small mutable state and all
-coordination. Storage is the data plane: bulk data that is appended or written
-once. The runtime does not start without a database.
+## Workers
 
-| Postgres (`migrations/`) | Storage (`AGENT_STORAGE`) |
-| --- | --- |
-| node heartbeats and actor ownership | agent transcripts and request journals (append logs) |
-| the recent records of each append log (`log_records`) | |
-| agent headers: identity, configuration, mounts; the tenant index | volume trees (append logs) |
-| console tenants, sealed provider keys and key scopes, API tokens, usage | volume chunks and snapshot file maps (blobs, written once) |
-| agent definitions (tool credentials sealed) | |
-| schedules and their claims | |
-| channels, conversations, the outbox, dedupe markers, rate counters | |
-| volume headers, snapshots, watchers | |
-| agent spend limits, usage webhooks, webhook endpoints and their outboxes | |
-
-Migrations are plain SQL files, applied at startup in one transaction under an
-advisory lock and recorded in `schema_migrations`, so nodes may start together.
-A file whose first line is `-- migrate: concurrently` holds only
-`CREATE INDEX CONCURRENTLY IF NOT EXISTS` statements, for a table too large or busy
-to hold its writes while an index builds: it runs outside the transaction, under the
-same lock held by its connection, between the files before and after it. A build cut
-short leaves an invalid index, which the next start drops and builds again. The node
-that runs it starts once the build is done (the build has 10 minutes); others wait for
-the lock, and nodes already running keep serving.
-Application times (`createdAt`, `dueAt`, `expiresAt`) are bigint milliseconds;
-heartbeats and claims use `timestamptz` on the database clock.
-
-**Ownership.** An agent or volume is an actor, served by one node at a time.
-Each node keeps one heartbeat row (`runtime_nodes`: node, session, expiry) and
-renews it with `now()` every sixth of `AGENT_LEASE_TTL_MS`, at most 3 s (every
-thirtieth of the TTL while renewal fails): one write per node,
-however many actors it serves. Each actor has one `actor_owners` row naming a
-node's session and an epoch. A node takes an actor in one statement that
-succeeds only when the row is released, already names this session, or names a
-session whose heartbeat has expired; every acquire advances the epoch. Header
-and log writes are conditional on the writer's session and epoch, so a node
-that lost an actor cannot write for it. A node
-that cannot renew fences itself before its published expiry: it stops every
-agent and volume it owns and rejoins under a new session. An expired heartbeat
-is never renewed. Requests for an actor
-are forwarded to the node that `actor_owners` joined to live heartbeats names.
-
-**Dead nodes.** The lease is long so that a node rides out a database
-failover, but a node that died is found sooner. After each renewal a node looks
-for peers whose last renewal is three of its own renewals old (9 s in
-production) and opens a TCP connection to each one's address. If the connection
-is refused, the host is unreachable, or nothing answers within 2 s, the process
-is gone, and the node deletes that heartbeat (only if it has still not been
-renewed). Its actors are free at once, and every node sweeps for its unfinished
-work (`node_reaped` in the log). A live process accepts connections even while
-its event loop is stalled, so a pause or a database outage never ends a
-heartbeat this way: peers then wait for the expiry, as before. A node whose
-heartbeat a peer ended fences at its next renewal. Writes stay fenced by epoch
-whatever the timing.
-
-**Fresh leases.** A node cut off from its peers and the database at once looks
-dead to them, yet may still reach model providers and tools. So model requests,
-tool calls, codemode and channel sends go ahead only while the node's last
-successful renewal began less than two renewals ago (6 s in production), a
-renewal before any peer could suspect it. Past that, new effects wait, and model
-requests in flight are cut (`lease_interrupt` in the log) half a renewal later and
-made again once a renewal lands (`lease_fresh`), so a database failover pauses
-work without failing turns. Only at the lease's deadline does the node fence.
-
-**Logs.** Journals, transcripts and volume trees are append logs: immutable
-segment objects in Storage (`<key>.log/<seq>`, and `snapshot-<seq>` after a
-fold) plus a hot tail of rows in `log_records`, since an object write per
-durable flush would be most of what the runtime costs. A durable flush is one
-multi-row insert, fenced in the statement: it locks the actor's `actor_owners`
-row (`FOR SHARE`) and inserts only while that row names the writer's session and
-epoch, so a takeover waits for an insert in flight and a stale owner inserts
-nothing and fences itself. A record over 64 KiB is stored as a content-addressed
-blob beside the segments and the row points to it. Compaction moves the tail into
-one segment, or one snapshot if a fold is among the rows: when the actor unloads
-(idle, drain, retirement, a stopped agent) and when the tail passes 512 records
-or 4 MiB. It holds the ownership lock and a per-log advisory lock throughout,
-writes the object, then deletes the rows it covers in the same transaction.
-Readers take the tail first, then Storage, then only rows above the highest
-sequence Storage covers, so a crash between the object write and the delete
-repeats nothing, and a compaction between the two reads loses nothing. A turn
-writes nothing to Storage; unloading writes one object per log with new records.
-A compaction that would leave more than 8 segments after the latest snapshot, or
-segments larger in all than the snapshot (and 4 MiB), writes a snapshot of the
-whole log instead and deletes what it replaces, so an agent that wakes often
-keeps at most a snapshot and 8 segments per log; reads fetch them 8 at a time.
-Tail rows of revoked agents and deleted volumes are dropped with them, and an
-hourly sweep drops any a dead node left.
-
-**Work no one is watching.** An agent's row is marked when its first run of a
-busy spell opens (`pending_runs`) and cleared when it unloads with none open. An
-agent so marked with no live owner (its node died mid-turn, or a drain left runs
-queued for the next owner) resumes when a node loads it: for a request that acts
-on it (a prompt, an application connecting), or in a sweep every node runs
-for as many such agents as it has room for, its tenant's quota included. Nodes
-sweep as they start, when a peer gives up an agent with runs open (a drain, a
-retirement) or finds a dead node (both notify `agent_runtime_orphans`), and
-every `AGENT_ORPHAN_SWEEP_MS` (default 10 s, 0 for none) in case a notification
-was missed. Reads never load it: they answer
-from storage. A node without room for the work answers an acting request 503
-with `Retry-After`, to reach one with room; one that loaded the agent but lost
-its room before a run began gives it back, still marked, for an interval. A
-failed load puts the next off by the sweep's interval, doubling, at most an
-hour, never for good; the agent's listing and state show it (`resume: {failures,
-after}`).
-
-**Deleting agents.** `DELETE /v1/agents/:id` (or `/clients/:id`) revokes the
-agent, stops it and unloads it at once. A sweep every node runs
-(`AGENT_PURGE_INTERVAL_MS`, default a minute; started at once after a delete)
-then purges every revoked or expired agent no live node holds: its journal and
-transcript objects (segments, snapshots, blobs), tail rows, local directory,
-schedules, channel bindings, email threads (addresses, subjects, Message-IDs)
-and volume watches. Nodes claim agents with
-`FOR UPDATE SKIP LOCKED` and a five-minute lease, and every step is idempotent,
-so a purge that fails or whose node dies is retried. The row stays as a tombstone
-holding only the agent's id (no tenant, token hash, name or model): the id is
-derived from the tenant and idempotency key, so neither is ever reused,
-`/v1/agents/:id` answers 404 and `/clients/:id` 410. Deleting a channel deletes
-its queued items and its email threads' metadata too. Logs written before the tail existed are
-read unchanged: their segments are ordinary segments.
-
-**Database outages.** The default 90-second lease outlasts most of an RDS
-Multi-AZ failover (60–120 s direct; shorter through RDS Proxy, which holds
-client connections and queues statements while the writer moves). A node
-survives an outage of up to about 0.9 × TTL less the time since its last renewal
-(between 78 and 81 s at the default). Running turns pause at their next
-durable write, whose tail insert is repeated (it is idempotent and fenced) for
-up to a lease, and carry on once the database is back. Requests that need the
-database answer 503 with `Retry-After`, and the pool replaces broken
-connections by itself. A longer outage fences the node, and it takes its actors
-back under a higher epoch once the database returns. A longer lease survives longer outages but delays
-takeover after a crash; planned stops release explicitly and are unaffected.
-
-Nodes cache an actor's owner for up to 5 seconds, never past the owner's
-heartbeat as last read, so forwarding costs no query per request. The cache is
-only a hint: a node that no longer owns an actor cannot serve it, and an entry
-is dropped when its node answers 503 or cannot be reached.
-
-<a id="draining"></a>**Draining.** On SIGTERM (or SIGINT) a node:
-
-1. fails `GET /healthz` with 503 `{ok:false, draining:true}` (it is 200 `{ok:true}`
-   otherwise), and marks its heartbeat row draining so peers stop picking it;
-2. takes no new agents or volumes: requests for ones it does not hold are
-   forwarded to a live peer that is not draining, or, with none, answered 503
-   with `Retry-After: 1`; ones it holds it keeps serving;
-3. with a live peer, hands each running turn off at once (see
-   [Hand-off](#step-handoff)) and gives up idle agents (one waiting
-   on human input, say) at once; alone, it lets turns finish instead, as nobody
-   could go on with them now. Either way it waits, up to `AGENT_DRAIN_TIMEOUT_MS`,
-   for turns and runs that began (and other open requests); runs that never began
-   stay queued for the next owner, which starts them when it loads the agent;
-4. stops its agents and hands off what is still running mid-step (its next owner
-   resumes those turns; see [Turn handoff](#turn-handoff)), releases every agent and
-   volume, then closes event streams so clients reconnect to the next owner,
-   deletes its heartbeat, closes idle connections and gives requests still under way
-   (a long poll, a forwarded call) up to 10 s to be answered before cutting them, and
-   exits 0. From the signal on, every response says `Connection: close`, so a client
-   or load balancer opens its next request on a fresh connection, to another node.
-
-Idle keep-alive connections stay open 365 s, past the load balancer's idle timeout
-(360 s), so the load balancer, not the node, closes an idle one: a node closing it
-first could do so as a request was sent down it, which the load balancer answers 502.
-
-An uncaught exception or unhandled rejection is logged (`process_fatal`, with its stack) and starts the same drain,
-waiting at most 15 s for running turns; the process then exits 1, and after 45 s exits whatever the drain is doing.
-
-A second signal stops the wait. Every 503 carries `Retry-After`. Give the
-container a stop timeout longer than the drain (ECS `stopTimeout` 120 with the
-default 100 s).
-
-<a id="deploys"></a>**Deploys and scale-in on ECS.** Fargate stops a task at most 120 s after
-SIGTERM, and turns can run far longer, so tasks avoid being stopped mid-turn:
-
-- *Protection.* While any turn runs (a run that began, including its tool calls),
-  the task sets ECS task scale-in protection through the agent endpoint
-  (`PUT $ECS_AGENT_URI/task-protection/v1/state`, 60 minutes, renewed every 15),
-  and clears it after `AGENT_PROTECTION_IDLE_MS` (default 30 s) without work.
-  Scale-in and deployments leave protected tasks alone, so scale-in picks idle
-  tasks and needs nothing more.
-- *Retirement.* Every `AGENT_ECS_POLL_MS` (default 30 s) a task compares itself
-  with its service's primary deployment (task metadata and `ecs:DescribeServices`
-  on `AGENT_ECS_SERVICE` in `AGENT_ECS_CLUSTER`, else the task's own cluster).
-  When that deployment runs another task definition, or was created after the task
-  started, the task is superseded. It retires once that deployment runs all its
-  tasks (or after `AGENT_RETIRE_WAIT_MS`, default 10 min, so a stuck deployment
-  cannot keep it) and a peer that is not retiring has joined; until then it serves
-  as before, so a deploy never leaves work with nowhere to go. Retiring, it takes no
-  new agents or volumes (requests for them go to a live peer, as when draining; a
-  request a peer forwarded to it by a stale cache goes on once more), hands each
-  running turn off at once (see [Hand-off](#step-handoff)),
-  gives up each agent and volume as soon as nothing runs on it (closing its event
-  stream so the client reconnects to the new owner), and clears protection once
-  idle. ECS then stops it and the drain finds nothing to do. A code execution
-  (`execute`) has no steps: it finishes, up to `AGENT_RETIRE_MAX_MS`. `/healthz` stays 200 while retiring: ECS replaces tasks that fail
-  their health check, protected or not, so the task keeps the load balancer's
-  traffic and hands it on. A retiring task that finds no such peer any more serves
-  again (`retire_paused`), and retires once one joins.
-
-<a id="step-handoff"></a>**Hand-off.** A node leaving the cluster (retiring, or
-draining with a live peer) does not keep turns. It closes each running agent's Pi
-harness at once, mid-step and without an abort, records the hand-off on the run
-(`handoffs`: reason `retire`, `drain` or `memory`, and when) with what the run
-gathered for its outcome (usage, tool calls, files), releases the agent, and tells
-its peers; one loads it at once, and its Pi goes on with the run where it was: a
-model request the close cut is made again, a tool call in flight is answered as
-interrupted (or made again when it is safe to repeat: `delegate` and the other
-multi-agent tools). A prompt steered into the turn that it has not taken yet is
-lost with the node, as after a crash. Watchers
-and the application's connection reconnect to the new owner and read on from their
-last event id: the stream goes on without a gap or a repeat (`turn_resumed` with
-`handoff`, then `turn_opened`), and the run's outcome is published once, by the node
-that finishes it. Such a hand-off is not a resume: it does not count against the two
-resumes a run has. The next owner logs `turn_handed_off` (`Reason`, `Step`: `model`
-or `tool`, what was in flight when the node left; `HandoffLatencyMs`, from the
-hand-off to the continuation).
-
-<a id="turn-handoff"></a>**Turn handoff.** When a node loads an agent whose last
-run began and never finished (its node crashed, was killed, or drained out of
-time), the turn resumes there under the same request ID instead of failing: an
-answer the model had already finished is taken as the outcome; otherwise any
-tool call whose outcome was lost gets an "outcome unknown" result (a call is
-never sent again) and the model is called once more to continue. A run is
-resumed at most two times by default (`AGENT_MAX_RESUMES`), counted durably in
-the journal and mirrored in `agents.turn_resumes`. Backoff grows across resumes;
-after the limit, the request fails with `resume_limit` and the agent remains usable.
-Code executions fail as uncertain. A code execution counts as begun
-once it has called a tool: until then it has no effect outside its sandbox, so
-one whose node is lost before its first tool call is simply run again (its
-start becomes durable before its first tool call is sent anywhere).
-
-**Load.** Every minute each node logs a `node_load` line in CloudWatch Embedded
-Metric Format: namespace `AgentRuntime`, metrics `hostedAgents` (agents started
-on the node, what `AGENT_MAX_AGENTS` caps), `sessions` (agents loaded on the node,
-hosted or not), `volumes` (volumes it serves), `runningTurns` and `rssBytes`, with no dimension
-or `ServiceName` from `AGENT_SERVICE_NAME`, plus `watchers` (event stream subscribers)
-and the database pool's `dbConnections`, `dbIdle` and `dbWaiting`. CloudWatch Logs extracts them
-without API calls, so they can drive target-tracking scaling.
-
-Other lines in the same format (`src/metrics.ts`), each metric under `ServiceName` and the
-dimension sets listed:
-
-| line (`type`) | when | metrics | dimensions |
+| Worker | Source | Config | Role |
 | --- | --- | --- | --- |
-| `turn_metrics` | a turn (prompt, continue, resume) ends | `Turns`, `TurnDurationMs`, `TimeToFirstTokenMs`, `TimeToFirstRequestMs` (the runtime's part: until the first model request starts), `ModelResponses`, `ModelRetries`, `ToolCalls`, `ToolErrors` | `Outcome` (completed, failed, input_required, spend_limit, turn_limit, handed_off: its part on a node that handed it off at a step boundary), `ErrorClass`, `Provider`+`Model` |
-| `model_response` | a model response ends | `ResponseMs` and `ResponseFirstTokenMs` (from its stream's headers, which some hosts send only with the first token), `RequestFirstTokenMs` (from its request's start: the model's time to first token as the runtime waits for it) | `Provider`+`Model`+`Host` |
-| `turn_handed_off` | a node continues a turn another node handed off as it left | `Handoffs`, `HandoffLatencyMs` | `Reason` (retire, drain), `Step` (model, tool) |
-| `model_error` | a model response fails (retried or not) | `ModelErrors` | `Provider`+`Model`, `ErrorClass` |
-| `run_events` | run events are written to the outbox | `RunsStarted`, `RunsResumed`, `RunsCompleted`, `RunsInputRequired`, `RunsSpendLimited`, `RunsTurnLimited`, `RunsFailed`, `RunsUncertain` | `Tenant` |
-| `run_failed` | the same, per failed run | `RunsFailedByClass` | `ErrorClass`, `Tenant`+`ErrorClass` |
-| `model_cost` | usage events are written, a line per tenant, model and serving host; properties `host` (OpenRouter's, else unknown), `inputTokens` (uncached), `cacheReadTokens`, `cacheWriteTokens`, `outputTokens` | `ModelCostUsd`, `ModelUsageEvents` | `Tenant`, `Provider`+`Model` |
-| `context_request` | each Pi model request | `held_tokens`, `sent_tokens`, `held_sent_ratio` | |
-| `context_range` | host load and the first model request of each run, from the existing size guard | `context_range_bytes`, `context_range_entries` | |
-| `tool_result_size` | each committed tool result | `tool_result_details_bytes`, `tool_result_inline_image_bytes` | |
-| `webhook_delivered` / `webhook_failed` | a delivery succeeds / fails | `WebhooksDelivered`, `WebhookDeliveryLagMs`, `WebhookAttempts` / `WebhooksFailed` | `Kind` (endpoint, usage) |
-| `webhook_backlog` | every minute, from each node (read with Maximum) | `WebhookBacklog`, `WebhookOldestPendingMs` | |
-| `code_execution` | a codemode execution (or `execute`) ends; properties `tenant` and `timeoutMs` (the runtime deadline) | `CodeExecutions`, `CodeDurationMs`, `CodeCpuMs` (guest CPU, when it finished) | `ErrorClass` (none, cpu_limit, guest_limit, timeout_tool, timeout_waiting_worker, timeout, aborted, worker_exited, memory, tool_limit, syntax, guest_error) |
-| `watch_refused` | an event stream subscriber is refused (429) at a limit | `WatchersRefused` | `Scope` (agent, tenant, node), `Tenant` |
-| `tool_credential_exchange` | a tool server's credential is fetched from a tenant's exchange (auth `exchange`), or the server refuses one (`rejected`); never the credential | `CredentialExchanges`, `CredentialExchangeMs` | `Outcome` (fetched, unreachable, blocked, timeout, unavailable, refused, invalid_response, expired, rejected), `Tenant` |
+| ingress | `v2/ingress` | `v2/ingress/wrangler.jsonc` | Routes `run.camelai.com/*` and `agents.camelai.dev/*`; serves the console and `/ops`; forwards `/v2` and `/mcp` through the `V2` service binding; retires `/v1` |
+| `camelrun-v2-prod` | `v2/worker` | `v2/worker/wrangler.production.jsonc` | The `/v2` API (one Hono app, `v2/worker/src/index.ts`) and every Durable Object except codemode. Also bound directly on `run.camelai.com/v2*` |
+| `camelrun-v2-codemode-sandbox` | `v2/codemode-sandbox` | `v2/codemode-sandbox/wrangler.jsonc` | `CodemodeSandbox`, a subclass of `pi-codemode`'s Cloudflare sandbox DO |
+| `camelrun-v2-svg-renderer` | `v2/svg-renderer` | `v2/svg-renderer/wrangler.jsonc` | SVG to PNG rendering for `/v2/images/render` and the `render_image` tool |
+| scan-login edge | `v2/scan-login-edge` | `v2/scan-login-edge/wrangler.jsonc` | Disabled-by-default login door for authorized scanners (`docs/operations/scan-login.md`) |
 
-Context metrics have only the `ServiceName` dimension; agent ids are plain log fields. Both token
-counts use Pi's `estimateMessageTokens`: held counts Pi's messages before the host's view and
-conversion, sent counts the final request. Held estimates are cached by message identity: each
-request walks the message list, but unchanged messages reuse their estimates. This adds no SQL
-or serialization of the whole context. New tool arguments and system tool schemas may be serialized
-by the estimator. `held_sent_ratio` is held / sent, omitted when sent is zero. `context_divergence`
-logs `agent`, `held` and `sent` at most once per host run when held > 4 × sent and held > 50,000.
-It resets for each prompt, continue or resume, including a run resumed on another node.
-Range bytes count serialized journal entries, including hidden entries. Tool result sizes count
-UTF-8 bytes of JSON `details` (zero when absent) and inline base64 image payloads, not decoded
-images or file references. Contents are never logged. Details are serialized once per committed
-result for this measurement; image payload sizes need no serialization.
+`v2/worker/wrangler.pilot.jsonc` deploys a separate pilot copy at
+`run-v2-pilot.camelai.dev`.
 
-`ErrorClass` is one of rate_limit, overloaded, context_overflow, auth, billing, refusal, timeout,
-stream_stalled, provider_5xx, network, runtime_restart, startup_reset (Workers resetting an agent whose startup
-ran past 30 s), image_limit (a provider refusing a request's image
-content, e.g. OpenRouter's 413 past 30 MB), exception, other (none for a success). A run's
-`error.errorClass` is the same classification in the API's fewer classes (`src/model-errors.ts`). A failed
-tool call also logs `tool_failed` with the tool's name, the tenant and the error's class
-(codemode's as for `code_execution`), never its text (not a metric). Run events exist
-only for tenants with an endpoint for them. An agent in its own process
-(`AGENT_HOSTING=process`) writes its lines to stderr. Alarms and the launch dashboard
-on them are in `infra/terraform/observability.tf`.
+## Durable Objects
 
-**What logs hold.** Log lines carry ids (tenant, agent, request, channel, item),
-counts, sizes and durations, never what a user wrote: no prompt, transcript, tool
-arguments or results, file names or contents, or email addresses, subjects or bodies. The ops dashboard's
-lines (`admin_*_viewed`) do name the staff member who viewed it (`viewer`, their Access email).
-An error from a model provider, a channel, a tool server or a request can echo such
-text, so those lines carry `safeError(error)` (`src/metrics.ts`): the error's class,
-its name, status and code, and its message's length, not the message. Only background
-work over the runtime's own tables and services (database, ECS, sweeps) logs an error's
-message. `tests/log-privacy.test.ts` scans every log call in `src/` and `shared/`
-and fails on a content field, or on a raw error message outside that list. An agent process's stderr is
-piped through `childStderr` (`src/child-stderr.ts`): its own JSON lines pass, and anything else (a crash's
-stack trace, a library warning) becomes one `agent_stderr` line with the error's name and class, the first
-frame's file and line, and the text's size.
+All of these are SQLite-backed DOs (see the `migrations` in
+`wrangler.production.jsonc`):
 
-Schedules and channel work items are claimed with `FOR UPDATE SKIP LOCKED` and a
-claim deadline, so one node delivers each; a crashed node's claims lapse.
+- **`TenantDO`**, one per tenant. Tenant API keys (`cr_live_<tenantId>.…`)
+  and agent tokens (`agt_tok_<tenantId>.<agentId>.…`) carry their tenant id.
+  The Worker routes each request straight to that tenant's DO, which checks the
+  token hash. It holds the profile, API keys, sealed provider keys, the credit
+  ledger, daily usage, definitions, skills, the agent index, repos, webhooks,
+  channels, leases and rate buckets.
+- **`AgentDO`**, one per agent, addressed by `idFromName(agentId)`. It holds
+  the configuration, messages, compactions, runs, steers, events, human inputs,
+  schedules, children, step cache, VM session and voice sessions. It runs the
+  pi-durable loop (`@earendil-works/pi-durable` from npm), plus batch and steer
+  queues, compaction, fork, hibernatable WebSockets, sub-agent delegation,
+  replay-based workflows and dreaming.
+- **`CamelfsLineageDO`**, one per repo lineage. It stores content-addressed
+  trees and commits in SQLite, with blobs written through to R2 via an outbox.
+  It bounds its own file size below the 10 GiB DO cap (see `v2/README.md`).
+- **`CamelfsContainerDO`**, one per workspace VM. It owns one Cloudflare
+  Container (`scheduling_policy: "durable_object"`) built from
+  `v2/camelfsd/Dockerfile.cf-container`, with instance type `standard-1` in
+  production.
+- **`VoiceCallDO`**: realtime voice calls.
+- **`SignupGuardDO`**: invite and signup reservation state for abuse controls
+  (`v2/docs/SIGNUP_ABUSE.md`).
+- **`CodemodeSandbox`**: lives in the codemode Worker and is reached through a
+  cross-script binding. Each agent uses an instance named `${agentId}:root`.
 
-A node is built by `createNode(config, deps)` in `src/node.ts`. The server entry point reads the environment, creates
-the production dependencies, handles signals and starts listening. Tests can supply their own database, network,
-clock, random source and code-mode sandbox. Several nodes can run in one process with separate configurations
-and dependencies.
+There is no shared database: a tenant's state is in its `TenantDO`, and an
+agent's state is in its `AgentDO`. A few names are singletons, such as the
+console account index in `TenantDO` and the `SignupGuardDO` instances.
 
-Runtime assertions in `src/assert.ts` log the first failure of each assertion per process.
+## A run
+
+1. `POST /v2/agents/:key/runs` authenticates the caller in its `TenantDO`,
+   which resolves the agent and returns its balance (`authorizeAndPrepareRun`). The
+   request then goes to the agent's `AgentDO`.
+2. `AgentDO` queues the prompt, or steers the active run (`whileRunning`), and
+   runs the model loop. Every step is persisted in the DO's SQLite, so an evicted
+   DO resumes where it left off.
+3. Tools run where they are defined:
+   - **SDK-attached tools** are called over the agent's hibernatable WebSocket
+     (`/v2/agents/:key/ws`).
+   - **Webhook tools** are called by HTTPS, signed with the tool-identity JWT
+     (`/v2/.well-known/jwks.json`).
+   - **MCP servers** are reached over HTTP.
+   - **Builtins** run in the platform: `files`, `bash`, `codemode`, `browser`,
+     `web_search`, `web_fetch`, `images`, `delegate`, `workflows`, `human`,
+     `skills`, `tool_search`.
+4. `bash` and file tools act on the agent's repo. A command runs in a container
+   VM; afterwards the lineage DO collects the workspace delta and commits it
+   atomically.
+5. Events stream over SSE (`/v2/agents/:key/events`) or the WebSocket.
+   Webhooks and channel replies go out through the events queue.
+6. Usage is settled into the tenant's credit ledger through a settlement outbox
+   (`v2/worker/src/pi/settlement-outbox.ts`).
+
+## Deploys
+
+When CI passes on `main`, `.github/workflows/deploy.yml` deploys, among the Workers that changed, the SVG
+renderer, the codemode sandbox, the production Worker (with its container image
+when that changed), then the console and ingress, and runs a smoke check. `main` is production. See
+[AGENTS.md](../../AGENTS.md).

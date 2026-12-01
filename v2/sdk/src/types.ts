@@ -102,6 +102,10 @@ export interface ToolDefinition {
   headers?: Record<string, string>;
   requiresApproval?: boolean;
   deferred?: boolean;
+  /** The webhook may answer `202 Accepted` and POST its result later to the callback in the request. */
+  async?: boolean;
+  /** How long to wait for the callback, in milliseconds (default one hour, 1 second to 24 hours). */
+  callbackTimeoutMs?: number;
 }
 export interface LocalTool<TArgs = Record<string, unknown>, TResult = unknown> extends Omit<ToolDefinition, "url"> {
   execute: (args: TArgs) => TResult | Promise<TResult>;
@@ -225,6 +229,8 @@ export interface RunOptions {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown>;
+  /** Corrective retries when the answer does not match `outputSchema`: default 0 (opt-in), max 5. */
+  outputSchemaRetries?: number;
   maxSteps?: number;
   spendLimitUsd?: number;
   supersedeInputs?: boolean;
@@ -256,6 +262,16 @@ export interface HumanInput {
 export interface RunToolCall { id: string; name: string; ok: boolean; }
 export interface RunUsage { inputTokens: number; outputTokens: number; cacheReadTokens?: number; costUsd: number; vmMs: number; }
 
+export interface OutputGrade {
+  /** `valid`, `invalid` (still not matching after all retries), or `unchecked` (the schema could not be compiled). */
+  status: "valid" | "invalid" | "unchecked";
+  /** Answers graded, including the final one (retries + 1). */
+  attempts: number;
+  retries: number;
+  maxRetries: number;
+  errors: string[];
+}
+
 export interface RunRecord<TOutput = unknown> {
   actor?: string;
   id: string;
@@ -265,6 +281,8 @@ export interface RunRecord<TOutput = unknown> {
   status: RunStatus;
   text: string;
   output: TOutput | null;
+  /** Present when the run had an `outputSchema`: how the final answer fared against it. */
+  outputGrade?: OutputGrade;
   batchedInto: string | null;
   inputs: HumanInput[];
   toolCalls: RunToolCall[];

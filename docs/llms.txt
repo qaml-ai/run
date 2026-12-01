@@ -1,5 +1,7 @@
 # camelRun
 
+> camelRun v2 note: the /v1 API documented below was retired on 2026-11-21 (production answers 410 V1_OPERATION_RETIRED). The v2 API is at https://run.camelai.com/v2; see https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md, docs/quickstart.md and docs/concepts.md.
+
 > A hosted runtime for durable agents. You define tools in your code (TypeScript or Python SDK, or an HTTP server of
 > yours); the runtime runs the model loop, keeps each agent's history and files, runs model-written code in a sandbox,
 > and wakes agents when there is work. REST API at https://run.camelai.com/v1 (OpenAPI: https://run.camelai.com/v1/openapi.json).

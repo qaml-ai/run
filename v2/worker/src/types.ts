@@ -1,5 +1,6 @@
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
+import type { OutputGrade } from "./pi/output-grader.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import type { ToolImageRef } from "./tool-images.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -148,6 +149,13 @@ export interface CustomToolSpec {
   headers?: Record<string, string>;
   requiresApproval?: boolean;
   deferred?: boolean;
+  /**
+   * The webhook may answer `202 Accepted` and POST its result later to the callback URL in the request (see
+   * `docs/guides/tools.md`). Without it a `202` is an ordinary result, as before.
+   */
+  async?: boolean;
+  /** How long the call waits for the callback, in milliseconds (default one hour, from 1 second to 24 hours). */
+  callbackTimeoutMs?: number;
 }
 
 export interface McpServerSpec {
@@ -317,6 +325,8 @@ export interface AgentUpsertInput {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
+  /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
+  outputSchemaRetries?: number | null;
   maxSteps?: number;
   supersedeInputs?: boolean;
 }
@@ -370,6 +380,8 @@ export interface RunRecord {
   status: RunStatus;
   text: string;
   output: unknown;
+  /** Present for runs with an `outputSchema`: how the final answer fared against it (see docs/API_V2.md). */
+  outputGrade?: OutputGrade;
   batchedInto: string | null;
   inputs: PendingInputView[];
   toolCalls: ToolCallSummary[];
@@ -399,6 +411,8 @@ export interface StartRunInput {
   whileRunning?: "queue" | "steer";
   wait?: boolean;
   outputSchema?: Record<string, unknown> | null;
+  /** Corrective retries when the answer does not match `outputSchema` (default 0 = never retry, opt-in up to 5). */
+  outputSchemaRetries?: number | null;
   maxSteps?: number;
   spendLimitUsd?: number;
   supersedeInputs?: boolean;

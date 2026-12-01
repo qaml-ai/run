@@ -112,10 +112,10 @@ export class AgentDO extends RuntimeAgentDO {
     return Array.from({ length: 16 }, (_, attempts) => settlementBackoffMs(attempts));
   }
 
-  /** The lifecycle job that runs the periodic drain, as scheduled right now. */
+  /** The alarm job that runs the periodic drain, as scheduled right now. */
   periodicJobTime(): number | null {
     const rows = this.ctx.storage.sql
-      .exec<{ time: number }>("SELECT time FROM cf_agents_jobs WHERE id = 'camelrun:periodic'")
+      .exec<{ time: number }>("SELECT time FROM camelrun_alarm_jobs WHERE id = 'camelrun:periodic'")
       .toArray();
     return rows[0]?.time ?? null;
   }

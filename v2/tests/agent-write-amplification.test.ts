@@ -147,7 +147,7 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   // 32 inserts rather than on each; the periodic job row is not rewritten when its time is unchanged.
   assert.ok((counters.byTable.runs ?? 0) <= 16, `runs row writes: ${counters.byTable.runs}`);
   assert.ok((counters.byTable.events ?? 0) <= 6, `events rows: ${counters.byTable.events}`);
-  assert.ok((counters.byTable.cf_agents_jobs ?? 0) <= 12, `job row writes: ${counters.byTable.cf_agents_jobs}`);
+  assert.ok((counters.byTable.camelrun_alarm_jobs ?? 0) <= 12, `job row writes: ${counters.byTable.camelrun_alarm_jobs}`);
   // Whole run including pi-durable's own tables (pi_tasks alone is ~84 of these: one status change
   // per step across five indexes). A regression that writes per chunk would add ~100 here.
   // No webhook configured: a run enqueues no outbox rows at all (and arms no alarm for them).

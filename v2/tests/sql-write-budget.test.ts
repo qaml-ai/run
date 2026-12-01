@@ -1,0 +1,240 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+
+/**
+ * Durable Object SQLite billing budget. Cloudflare bills $1.00 per million rows written (index updates
+ * count) and $0.001 per million rows read beyond the free tier. This test runs two scenarios against a
+ * mock model, counts `rowsRead` / `rowsWritten` per statement in AgentDO and TenantDO, and fails when a
+ * change pushes rows written or read per run above the budget. Set SQL_BUDGET_VERBOSE=1 to print every statement.
+ */
+
+const ADMIN_SECRET = "test-admin-secret-sql-budget";
+const TOOL_NAME = "budget_tool";
+
+interface Stat { sql: string; calls: number; rowsRead: number; rowsWritten: number }
+interface Totals { read: number; written: number; stats: Stat[] }
+
+function sendChunk(res: ServerResponse, model: string, delta: object, finishReason: string | null) {
+  res.write(
+    `data: ${JSON.stringify({
+      id: "chatcmpl-test",
+      object: "chat.completion.chunk",
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      ...(finishReason ? { usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 } } : {}),
+    })}\n\n`,
+  );
+  if (finishReason) {
+    res.write("data: [DONE]\n\n");
+    res.end();
+  }
+}
+
+function sum(stats: Stat[]): Totals {
+  return { read: stats.reduce((n, s) => n + s.rowsRead, 0), written: stats.reduce((n, s) => n + s.rowsWritten, 0), stats };
+}
+
+function merge(into: Map<string, Stat>, stats: Stat[]) {
+  for (const s of stats) {
+    const row = into.get(s.sql) ?? { sql: s.sql, calls: 0, rowsRead: 0, rowsWritten: 0 };
+    row.calls += s.calls;
+    row.rowsRead += s.rowsRead;
+    row.rowsWritten += s.rowsWritten;
+    into.set(s.sql, row);
+  }
+}
+
+test("DO SQLite rows written and read per run stay within budget", { timeout: 180_000 }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "camelrun-sql-budget-"));
+  const config = join(directory, "wrangler.json");
+  const provider = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    if (req.url === "/tool") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const messages = body.messages as Array<{ role: string; content?: unknown }>;
+    let lastUser = -1;
+    messages.forEach((m, i) => { if (m.role === "user") lastUser = i; });
+    const userText = JSON.stringify(messages[lastUser]?.content ?? "");
+    if (/delegate-run/.test(userText)) {
+      if (messages.slice(lastUser + 1).some((m) => m.role === "tool")) {
+        sendChunk(res, body.model, { role: "assistant", content: "" }, null);
+        sendChunk(res, body.model, { content: "parent done" }, "stop");
+      } else {
+        sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+          index: 0, id: "call_delegate", type: "function",
+          function: { name: "delegate", arguments: JSON.stringify({ prompt: "child task: report", key: "budget-child" }) },
+        }] }, "tool_calls");
+      }
+      return;
+    }
+    if (/child task/.test(userText)) {
+      sendChunk(res, body.model, { role: "assistant", content: "" }, null);
+      for (let i = 0; i < 3; i++) sendChunk(res, body.model, { content: "child " }, null);
+      // The child answers a moment late, so a parent that holds its call (or parks) is visible in the totals.
+      await new Promise((r) => setTimeout(r, 300));
+      sendChunk(res, body.model, {}, "stop");
+      return;
+    }
+    const wanted = /tools:(\d+)/.exec(userText);
+    const done = messages.slice(lastUser + 1).filter((m) => m.role === "tool").length;
+    if (wanted && done < Number(wanted[1])) {
+      sendChunk(res, body.model, { role: "assistant", tool_calls: [{
+        index: 0, id: `call_${done}`, type: "function", function: { name: TOOL_NAME, arguments: JSON.stringify({ n: done }) },
+      }] }, "tool_calls");
+      return;
+    }
+    sendChunk(res, body.model, { role: "assistant", content: "" }, null);
+    for (let i = 0; i < 4; i++) sendChunk(res, body.model, { content: "word " }, null);
+    sendChunk(res, body.model, {}, "stop");
+  });
+  await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  const address = provider.address();
+  assert.ok(address && typeof address === "object");
+  const providerUrl = `http://127.0.0.1:${address.port}`;
+  t.after(() => {
+    provider.closeAllConnections();
+    provider.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  writeFileSync(config, JSON.stringify({
+    name: "camelrun-sql-budget-test",
+    main: fileURLToPath(new URL("./fixtures/sql-write-budget-worker.ts", import.meta.url)),
+    compatibility_date: "2026-03-24",
+    compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "mock/default" },
+    durable_objects: {
+      bindings: [
+        { name: "TENANT_DO", class_name: "TenantDO" },
+        { name: "AGENT_DO", class_name: "AgentDO" },
+        { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+      ],
+    },
+    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
+  }));
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  t.after(() => worker.dispose());
+  const baseUrl = (await worker.url).origin;
+  const { apiKey, tenantId } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "SQL budget" });
+  const camel = new CamelRun({ baseUrl, apiKey });
+  t.after(() => camel.close());
+  await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });
+
+  const agent = await camel.agents.upsert("sql-budget", {
+    model: "openrouter/openai/gpt-4o-mini",
+    builtins: [],
+    tools: [{
+      name: TOOL_NAME,
+      description: "A tool",
+      parameters: { type: "object", properties: { n: { type: "number" } } },
+      url: `${providerUrl}/tool`,
+    }],
+  });
+  const call = async <T>(kind: "agent" | "tenant", id: string, action: string, params = ""): Promise<T> => {
+    const res = await fetch(`${baseUrl}/test-sql/${kind}/${id}/${action}${params}`);
+    assert.ok(res.ok, `${action}: ${res.status}`);
+    return res.status === 204 ? (undefined as T) : (res.json() as Promise<T>);
+  };
+  const resetMeters = async () => {
+    await call("agent", agent.id, "reset");
+    await call("tenant", tenantId, "reset");
+  };
+  const measure = async (prompt: string) => {
+    await resetMeters();
+    const run = await agent.run(prompt);
+    assert.equal(run.status, "completed");
+    await new Promise((r) => setTimeout(r, 1_500)); // end-of-run alarm work (settlement) lands first
+    return {
+      agent: sum(await call<Stat[]>("agent", agent.id, "snapshot")),
+      tenant: sum(await call<Stat[]>("tenant", tenantId, "snapshot")),
+    };
+  };
+  const verbose = process.env.SQL_BUDGET_VERBOSE === "1";
+  const top = (label: string, stats: Stat[], n = 14) => {
+    const rows = [...stats].sort((a, b) => b.rowsWritten - a.rowsWritten).slice(0, n)
+      .map((s) => `  w=${String(s.rowsWritten).padStart(4)} r=${String(s.rowsRead).padStart(5)} calls=${String(s.calls).padStart(3)}  ${s.sql.slice(0, 110)}`);
+    console.log(`${label}\n${rows.join("\n")}`);
+  };
+  const report = (label: string, turns: number, m: { agent: Totals; tenant: Totals }) => {
+    console.log(`SQL_BUDGET ${label}: turns=${turns} agentWritten=${m.agent.written} agentRead=${m.agent.read} tenantWritten=${m.tenant.written} tenantRead=${m.tenant.read} agentWrittenPerTurn=${(m.agent.written / turns).toFixed(1)}`);
+    if (verbose) { top(`${label} AgentDO top writers`, m.agent.stats); top(`${label} TenantDO top writers`, m.tenant.stats, 6); }
+  };
+
+  // Warm: schema creation, pi root conversation, extension install, first-run indexes.
+  assert.equal((await agent.run("warm up")).status, "completed");
+  await agent.history({ limit: 5 }); // builds camelRun's partial pi_entries history indexes, as any console or API read does
+  await new Promise((r) => setTimeout(r, 1_500));
+
+  const text = await measure("one plain text turn");
+  report("text-1turn", 1, text);
+
+  const tools = await measure("use tools:5 please");
+  report("tools-5", 6, tools); // 5 tool calls + the final answer = 6 model turns
+  assert.ok(tools.agent.stats.some((s) => s.sql.includes("pi_")), "pi tables were exercised");
+
+  // Rows by table, so a change in the scheduler's or pi's share shows up directly.
+  const byTable = (stats: Stat[]) => {
+    const out: Record<string, { w: number; r: number }> = {};
+    for (const s of stats) {
+      const m = /\b(?:INTO|UPDATE|FROM|TABLE(?: IF NOT EXISTS)?)\s+([a-z_][a-z0-9_]*)/i.exec(s.sql);
+      const key = m?.[1] ?? "other";
+      const cur = out[key] ?? { w: 0, r: 0 };
+      cur.w += s.rowsWritten;
+      cur.r += s.rowsRead;
+      out[key] = cur;
+    }
+    return Object.entries(out).filter(([, v]) => v.w + v.r > 0).sort((a, b) => b[1].w - a[1].w || b[1].r - a[1].r)
+      .map(([k, v]) => `${k}=w${v.w}/r${v.r}`).join(" ");
+  };
+  console.log(`SQL_BUDGET text-1turn by table: ${byTable(text.agent.stats)}`);
+  console.log(`SQL_BUDGET tools-5 by table: ${byTable(tools.agent.stats)}`);
+  // A delegation: the parent's `delegate` call runs a child agent and returns its answer. Both objects are metered
+  // (the parent, and the child, which a first run created and warmed). Reported, not budgeted: the point is the
+  // before/after of how the parent waits.
+  const deleg = await camel.agents.upsert("sql-budget-deleg", {
+    model: "openrouter/openai/gpt-4o-mini",
+    builtins: ["delegate"],
+  });
+  assert.equal((await deleg.run("delegate-run warm up")).status, "completed");
+  await new Promise((r) => setTimeout(r, 1_500));
+  const childId = (await camel.agents.list()).find((a) => a.key === "budget-child")?.id;
+  assert.ok(childId, "the delegation created its child agent");
+  await call("agent", deleg.id, "reset");
+  await call("agent", childId, "reset");
+  const delegRun = await deleg.run("delegate-run measured");
+  assert.equal(delegRun.status, "completed");
+  assert.match(delegRun.text, /parent done/);
+  await new Promise((r) => setTimeout(r, 1_500));
+  const parentStats = sum(await call<Stat[]>("agent", deleg.id, "snapshot"));
+  const childStats = sum(await call<Stat[]>("agent", childId, "snapshot"));
+  console.log(`SQL_BUDGET delegate-1: parentWritten=${parentStats.written} parentRead=${parentStats.read} childWritten=${childStats.written} childRead=${childStats.read} totalWritten=${parentStats.written + childStats.written}`);
+  console.log(`SQL_BUDGET delegate-1 parent by table: ${byTable(parentStats.stats)}`);
+  console.log(`SQL_BUDGET delegate-1 child by table: ${byTable(childStats.stats)}`);
+
+  // camelRun's scheduler table, never the agents package's job queue.
+  assert.ok(!text.agent.stats.some((s) => s.sql.includes("cf_agents_jobs")), "cf_agents_jobs is no longer used");
+  assert.ok(!tools.agent.stats.some((s) => s.sql.includes("sqlite_master")), "no sqlite_master checks during a run");
+
+  // Budgets: the measured value plus ~10% slack (AgentDO rows, end-of-run alarm work included).
+  // Measured on pi-durable 1.7.0 with camelRun's own alarm scheduler: text 86 written / 213 read,
+  // 5 tools 571 / 1082. With the agents package's PiHarness and Lifecycle the same runs were
+  // 92 / 414 and 577 / 1286 (cf_agents_jobs 10 written / 72 read, sqlite_master 120 read).
+  const BUDGET = { text: 95, tools: 630, textRead: 240, toolsRead: 1200 };
+  assert.ok(text.agent.written <= BUDGET.text, `text turn agent rows written: ${text.agent.written}`);
+  assert.ok(tools.agent.written <= BUDGET.tools, `5-tool run agent rows written: ${tools.agent.written}`);
+  assert.ok(text.agent.read <= BUDGET.textRead, `text turn agent rows read: ${text.agent.read}`);
+  assert.ok(tools.agent.read <= BUDGET.toolsRead, `5-tool run agent rows read: ${tools.agent.read}`);
+});

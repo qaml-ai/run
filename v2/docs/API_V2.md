@@ -55,6 +55,10 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
 - `GET /v2/repos/:repoId/files?at=&path=` / `POST /v2/repos/:repoId/write` / `GET /v2/repos/:repoId/ls` / `POST /v2/repos/:repoId/grep` / `POST /v2/repos/:repoId/restore` / `GET /v2/repos/:repoId/history`
 
 ### Durable Keyed Agents (`/v2/agents`)
+Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models`. Platform-credit runs bill the cost
+OpenRouter reports for the call, else tokens at OpenRouter's published price (cached 6h, stale copy served if the
+refresh fails). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
+
 - `PUT /v2/agents/:key` (`upsert`):
   ```json
   {
@@ -84,11 +88,18 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
     "whileRunning": "queue | steer",
     "wait": true,
     "outputSchema": { ... },
+    "outputSchemaRetries": 0,
     "maxSteps": 25,
     "spendLimitUsd": 0.25
   }
   ```
   The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
+
+  **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
+  ```json
+  "outputGrade": { "status": "valid | invalid | unchecked", "attempts": 2, "retries": 1, "maxRetries": 0, "errors": [] }
+  ```
+  `attempts` is the number of answers graded (`retries + 1`); `errors` lists the final answer's problems (at most 10) when `invalid`; `unchecked` means the schema itself could not be compiled, so nothing was enforced. `outputGrade` is present on the `RunRecord` only for runs with an `outputSchema`. Each answer sent back for a retry also emits an `output_graded` event (`{ runId, attempt, status, errors, retrying, retries, maxRetries }`), and `run_completed` carries the final `outputGrade`. `POST /v2/runs` (stateless) is unaffected. This is the first grader of the planned "outcomes" feature; rubric-based grading will report through the same `outputGrade` field.
 
   A tenant credential can set `actor` to an application user it has authenticated. Signed tool calls include that actor in `act` and keep the configured agent subject in `sub`. Runs with a limit or an actor execute individually in batch mode. A steer from a different actor queues as its own run.
 
@@ -115,7 +126,14 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
   - Streams live agent events (`{"type":"event","seq":...,"runId":...,"event":...}`).
   - **Bidirectional SDK Attached Tool Protocol**:
     - SDK sends `{"type":"register_tools","tools":["lookupOrder"]}` on connect.
-    - When `AgentDO` invokes an attached tool with no static `url`, `AgentDO` sends `{"type":"tool_call","callId":"...","name":"lookupOrder","args":{...}}` to the connected tool socket and awaits `{"type":"tool_result","callId":"...","result":{...},"error":null}`!
+    - When `AgentDO` invokes an attached tool with no static `url`, `AgentDO` sends `{"type":"tool_call","callId":"...","name":"lookupOrder","args":{...}}` to the connected tool socket and awaits `{"type":"tool_result","callId":"...","result":{...},"error":null}`.
+    - The call is **parked**, not held: the tool call sleeps on a pi signal (`camelrun.client_tool_result`, keyed by `callId`) with a 5 minute deadline, so the Durable Object holds no invocation and can hibernate while the client works. The `tool_result` frame is delivered to the parked call with `harness.signal`, also after the object was evicted (the hibernatable socket, or a reconnected one, may send it). Only a socket that registered the tool (or the one the call went to) may answer; a result for a call that is not parked is ignored. A result is at most 1 MB of JSON (a larger one fails the call). **A disconnect fails the call at once** (`Tool WebSocket closed (code): reason`), as it always did; a call nobody answers fails after 5 minutes (`Timed out waiting for WebSocket tool ...`).
+- **Async webhook tools** (`"async": true` on a custom tool with a `url`). The tool's server may answer `202 Accepted` and POST its result later:
+  - The webhook request body gains `"callback": { "url": "https://run.camelai.com/v2/tool-callbacks/<callId>", "method": "POST", "token": "<jwt>", "expiresAt": <ms epoch> }` next to `callId`, `agentId`, `runId`, `name` and `args`. `token` is an EdDSA JWT signed with the runtime's tool identity key (the one `GET /v2/.well-known/jwks.json` publishes), audience `camelrun:tool-callback`, naming `tenant`, `agent`, `req` (run id) and `tcid` (call id), valid until the call's deadline plus a minute.
+  - `202`: the call parks on pi signal `camelrun.webhook_tool_callback` keyed by the call id, until the callback or the deadline (`callbackTimeoutMs`, default 1 hour, 1 second to 24 hours). Any other 2xx is the result at once (an async tool may still answer synchronously); any other status fails the call, as for a plain webhook tool. Without `async`, a `202` is an ordinary result, as before.
+  - `POST /v2/tool-callbacks/:callId` with `Authorization: Bearer <token>` and body `{"result": <json>}` or `{"error": "message"}` (at most 1 MiB; a result over 1 MB fails the call). `200 {"status":"accepted"}` the first time and `200 {"status":"duplicate"}` for any repeat (retries are safe; the first result wins). `401` bad, foreign or expired token; `403` token for another call; `400` malformed body; `413` too large; `410 tool_call_closed` the call timed out, was cancelled or never existed.
+  - The webhook URL goes through the same SSRF guard, no-redirect fetch, deadline and 1 MiB response bound as every webhook tool. A runtime without `TOOL_IDENTITY_*` configured fails an async tool's call (`503 tool_identity_unavailable`) instead of sending it without a callback. Stateless runs have no durable waits: `async` is ignored there.
+- **Delegation parks**: the `delegate` and `wait_agent` tools start or watch the child run without waiting and sleep on pi signal `camelrun.child_run_settled` (keyed by the child run id). The child's AgentDO keeps a durable outbox row per waiting parent task (`parent_notifications`) and, when its run settles or needs input, calls the parent's `deliverChildRunSettled`, which accepts it only for its own tenant and a child it created and delivers it with `harness.signal`. `delegate` gives up after 6 hours (and aborts the child), `wait_agent` after 30 seconds, as before; aborting the parent aborts the child.
 - `GET /v2/agents/:idOrKey/history?after=0&limit=50`
 - `POST /v2/agents/:idOrKey/compact` & `POST /v2/agents/:idOrKey/reset-context`: `{ summary?: string, keepLast?: number }`
 - `POST /v2/agents/:idOrKey/fork`: `{ key?: string, atSeq?: number }` -> creates forked agent + forked `camelfs` repo/lineage!

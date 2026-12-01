@@ -6,6 +6,8 @@ compatibility: Node 22+ or Bun (@camelai/run), Python 3.11+ (camelai-run). Env C
 
 # camelRun setup
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](quickstart.md), [concepts](concepts.md) and the [v2 API reference](../v2/docs/API_V2.md).
+
 camelRun (https://run.camelai.com) is a hosted runtime for durable agents. It runs the model loop and keeps each
 agent's history and files. Your tools stay in the project as ordinary functions.
 

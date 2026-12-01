@@ -10,6 +10,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import type { AgentConfig, Env } from "../worker/src/types.ts";
+import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
+
+const fakeApi = () => new FakeToolRuntime().api();
 
 interface InspectState {
   alarm: number | null;
@@ -838,6 +841,9 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
     async startRun() {
       return { id: "run_child_1", status: "completed", text: "done", output: null, filesChanged: [] };
     },
+    async startDelegatedRun() {
+      return { id: "run_child_1", status: "completed", text: "done", output: null, filesChanged: [] };
+    },
   };
 
   const env = {
@@ -877,17 +883,17 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   const extScoped = createCamelRunDelegateExtension({ env, config: makeConfig("org_parent") });
   assert.ok(extScoped.tools);
   const delegateScoped = extScoped.tools.find((t) => t.name === "delegate")!;
-  await delegateScoped.execute({ prompt: "work 1", key: "child-inherit" }, {} as never, {} as never);
+  await delegateScoped.execute({ prompt: "work 1", key: "child-inherit" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
   assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_parent");
 
   // 2. Parent with keyScope="org_parent", definition specifies keyScope="org_def" -> uses "org_def"
-  await delegateScoped.execute({ prompt: "work 2", key: "child-def-override", definition: "def-with-scope" }, {} as never, {} as never);
+  await delegateScoped.execute({ prompt: "work 2", key: "child-def-override", definition: "def-with-scope" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_def");
   assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_def");
 
   // 3. Parent with keyScope="org_parent", definition omits keyScope -> inherits "org_parent"
-  await delegateScoped.execute({ prompt: "work 3", key: "child-def-inherit", definition: "def-no-scope" }, {} as never, {} as never);
+  await delegateScoped.execute({ prompt: "work 3", key: "child-def-inherit", definition: "def-no-scope" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
   assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_parent");
 
@@ -895,6 +901,6 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   const extUnscoped = createCamelRunDelegateExtension({ env, config: makeConfig(null) });
   assert.ok(extUnscoped.tools);
   const delegateUnscoped = extUnscoped.tools.find((t) => t.name === "delegate")!;
-  await delegateUnscoped.execute({ prompt: "work 4", key: "child-null" }, {} as never, {} as never);
+  await delegateUnscoped.execute({ prompt: "work 4", key: "child-null" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, null);
 });

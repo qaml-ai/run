@@ -1,5 +1,7 @@
 # Incoming webhook triggers
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 A trigger starts work when an outside service posts an event. Use a trigger for a
 support ticket, deployment notification, or other one-way automation. Use
 [channels](channels.md) for conversations and replies to the sending service.

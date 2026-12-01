@@ -77,6 +77,7 @@ import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage,
 import type { TenantDO } from "../tenant-do.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
+import { ChildRunSettled } from "./park-signals.ts";
 import type {
   AgentConfig,
   AgentUpsertInput,
@@ -863,6 +864,11 @@ export interface CamelRunHumanExtensionOptions {
   onInputRequired?: (event: HumanInputRequiredEvent) => void | Promise<void>;
   /** Called if a parked human input call is cancelled/aborted while parked. */
   onInputCancelled?: (inputId: string) => void | Promise<void>;
+  /**
+   * Called when a parked tool or gate wakes expired. pi owns expiry: the call returns its expired result and
+   * the run continues; this lets AgentDO mark the `inputs` row expired and emit the events.
+   */
+  onInputExpired?: (inputId: string) => void | Promise<void>;
 }
 
 type AskHumanCheckpoint = {
@@ -896,7 +902,8 @@ export function createCamelRunHumanExtension(
     async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<AskHumanCheckpoint>> {
       if (!api.wake) {
         const inputId = await api.memo("ask_human.inputId", `inp_${randomId("h", 8)}`, context);
-        const expiresAt = api.now() + timeoutMs;
+        // Memoized: a rerun of this fresh-call branch (crash before the park committed) keeps the first deadline.
+        const expiresAt = await api.memo("ask_human.until", api.now() + timeoutMs, context);
         await options?.onInputRequired?.({
           inputId,
           taskId: api.taskId,
@@ -913,18 +920,18 @@ export function createCamelRunHumanExtension(
         });
 
         return {
-          sleep: {
-            checkpoint: { inputId, question: args.question },
-            signals: [HumanInputSignal.key(inputId)],
-            until: expiresAt,
-          },
+          kind: "sleep",
+          checkpoint: { inputId, question: args.question },
+          signals: [HumanInputSignal.key(inputId)],
+          until: expiresAt,
         };
       }
 
       const inputId = api.checkpoint?.inputId ?? (await api.memo("ask_human.inputId", context)) ?? "";
       const sig = inputId ? await api.readSignal(HumanInputSignal, inputId, context) : undefined;
 
-      if (!sig || "expired" in sig || api.wake.reason === "expired") {
+      if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
+        if (inputId) await options?.onInputExpired?.(inputId);
         return {
           isError: true,
           output: [{ type: "text", text: "Human input request expired before a response arrived." }],
@@ -977,8 +984,13 @@ export function createCamelRunHumanExtension(
       const sig = await api.readSignal(HumanInputSignal, inputId, context);
 
       if (sig) {
-        if ("expired" in sig) {
-          return { block: `Approval for tool '${call.name}' expired` };
+        if (sig.kind === "expired") {
+          await options.onInputExpired?.(inputId);
+          return {
+            block:
+              `The user did not respond in a timely manner, so '${call.name}' was not approved and did not run. ` +
+              "Continue without it, or ask again later.",
+          };
         }
         const approved = sig.value.approved === true || sig.value.action === "accept";
         if (approved) {
@@ -987,7 +999,9 @@ export function createCamelRunHumanExtension(
         return { block: `Tool '${call.name}' was denied by human` };
       }
 
-      const expiresAt = api.now() + timeoutMs;
+      // pi re-runs every gate on each wake, registry change and open: memoize the deadline so it is fixed at the
+      // first gate and matches the `inputs` row (INSERT OR IGNORE keeps the first expires_at).
+      const expiresAt = await api.memo(`approval.until:${call.id}`, api.now() + timeoutMs, context);
       await options.onInputRequired?.({
         inputId,
         taskId: api.taskId,
@@ -1115,7 +1129,7 @@ type CompactionHookRuntime = HookApi & {
   ) => Promise<void>;
 };
 
-function buildBillingUsageEvent(
+export function buildBillingUsageEvent(
   message: AssistantMessage,
   api: Pick<HookApi, "conversationId" | "taskId">,
   kind: "response" | "compaction",
@@ -1129,17 +1143,19 @@ function buildBillingUsageEvent(
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const reportedCost = message.usage?.cost?.total ?? 0;
   const qualifiedModel = `${message.provider}/${message.model}`;
-  const costUsd =
-    lookupCatalogModel(qualifiedModel) || reportedCost <= 0
-      ? calculatePiCostUsd(
-          qualifiedModel,
-          inputTokens,
-          outputTokens,
-          0,
-          cacheReadTokens,
-          cacheWriteTokens,
-        )
-      : reportedCost;
+  // Uncatalogued OpenRouter models: OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is
+  // authoritative; otherwise tokens x the fetched price table (calculatePiCostUsd). Other uncatalogued providers keep
+  // using the pi-ai computed total as before.
+  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
+  const calculated = () =>
+    calculatePiCostUsd(qualifiedModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
+  const costUsd = lookupCatalogModel(qualifiedModel)
+    ? calculated()
+    : providerBilled
+      ? reportedCost
+      : message.provider === "openrouter" || reportedCost <= 0
+        ? calculated()
+        : reportedCost;
 
   return {
     conversationId: api.conversationId,
@@ -1271,7 +1287,7 @@ export function createCamelRunBillingExtension(
         async beforeCompact(compaction, api, context) {
           const check = await checkSpendExceeded(api, context);
           if (check.exceeded) {
-            return { decline: true };
+            return { kind: "decline" };
           }
 
           // Overflow means the full live prefix already exceeded the model's context window.
@@ -1442,7 +1458,7 @@ export function createCamelRunBillingExtension(
             return undefined;
           }
 
-          return { summary };
+          return { kind: "summary", summary };
         },
       }),
     ],
@@ -1458,6 +1474,8 @@ export interface CamelRunMcpExtensionOptions {
   getActor?: () => string | undefined;
   defaultInputTimeoutMs?: number;
   onInputRequired?: (event: HumanInputRequiredEvent) => void | Promise<void>;
+  /** Called when a parked MCP input wakes expired (pi owns expiry; the call returns an `input_expired` error). */
+  onInputExpired?: (inputId: string) => void | Promise<void>;
   /** Called if MCP tool discovery fails for any server (so callers do not cache an empty toolset). */
   onDiscoveryError?: (serverName: string, error: unknown) => void;
   fetch?: typeof globalThis.fetch;
@@ -1691,7 +1709,8 @@ function buildSignedRuntimeMcpTool(
 
       if (api.wake && api.checkpoint) {
         const sig = await api.readSignal(HumanInputSignal, api.checkpoint.inputId, context);
-        if (!sig || "expired" in sig || api.wake.reason === "expired") {
+        if (!sig || sig.kind === "expired" || api.wake.reason === "expired") {
+          await options.onInputExpired?.(api.checkpoint.inputId);
           return {
             isError: true,
             output: [
@@ -1763,8 +1782,11 @@ function buildSignedRuntimeMcpTool(
       } catch (error) {
         if (!(error instanceof McpInputRequired)) throw error;
 
-        const inputId = `inp_${randomId("mcp", 8)}`;
-        const expiresAt = api.now() + timeoutMs;
+        // Memoized per park round (keyed by the checkpoint we woke from) so a replayed execute() keeps the same
+        // inputId and deadline instead of minting a second input row.
+        const round = api.checkpoint?.inputId ?? "first";
+        const inputId = await api.memo(`mcp.inputId:${round}`, `inp_${randomId("mcp", 8)}`, context);
+        const expiresAt = await api.memo(`mcp.until:${round}`, api.now() + timeoutMs, context);
 
         if (error.input.method === "agent-runtime/approval") {
           if (approval) {
@@ -1786,11 +1808,10 @@ function buildSignedRuntimeMcpTool(
             mcpInput: { mode: "approval", url: discovered.server.url },
           });
           return {
-            sleep: {
-              checkpoint: { inputId, mode: "approval" },
-              signals: [HumanInputSignal.key(inputId)],
-              until: expiresAt,
-            },
+            kind: "sleep",
+            checkpoint: { inputId, mode: "approval" },
+            signals: [HumanInputSignal.key(inputId)],
+            until: expiresAt,
           };
         }
 
@@ -1819,16 +1840,15 @@ function buildSignedRuntimeMcpTool(
           },
         });
         return {
-          sleep: {
-            checkpoint: {
-              inputId,
-              mode: elicitation.mode,
-              key: error.key,
-              ...(sealedState !== undefined ? { sealedState } : {}),
-            },
-            signals: [HumanInputSignal.key(inputId)],
-            until: expiresAt,
+          kind: "sleep",
+          checkpoint: {
+            inputId,
+            mode: elicitation.mode,
+            key: error.key,
+            ...(sealedState !== undefined ? { sealedState } : {}),
           },
+          signals: [HumanInputSignal.key(inputId)],
+          until: expiresAt,
         };
       }
     },
@@ -1966,6 +1986,14 @@ export interface CamelRunDelegateExtensionOptions {
     status: string;
     result: unknown;
   } | null;
+  /** A tool call parks on a signal until `until`: lets the host's run watch leave the parked run alone. */
+  onPark?: (info: { taskId: number; kind: string; until: number }) => void;
+  /** The parked call woke, finished or was cancelled. */
+  onUnpark?: (taskId: number) => void;
+  /** How long `delegate` waits for the child before it gives up and aborts it (default 6 h). */
+  delegateTimeoutMs?: number;
+  /** How long `wait_agent` waits for the child's run (default 30 s, as its former polling loop did). */
+  waitAgentTimeoutMs?: number;
   /** Optional custom handler for tests or specialized delegation routing. */
   onDelegate?: (args: {
     synchronous: boolean;
@@ -2048,6 +2076,26 @@ async function upsertChildAgent(
   return { id, key };
 }
 
+const DELEGATE_WAIT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+const WAIT_AGENT_TIMEOUT_MS = 30_000;
+
+type RunRecordLike = { id?: string; status?: string; usage?: { costUsd?: number }; text?: string; output?: unknown; filesChanged?: unknown };
+
+/** What a parent stops waiting at: the run ended, or needs input (what `wait_agent` always returned on). */
+function isSettledChildStatus(status: unknown): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
+}
+
+function waitAgentSchema() {
+  return obj(
+    {
+      childId: str({ description: "Child handle ID or child agent ID" }),
+      runId: opt(str({ description: "Optional specific run ID to wait for" })),
+    },
+    { open: true },
+  );
+}
+
 export function createCamelRunDelegateExtension(
   options: CamelRunDelegateExtensionOptions,
 ): Extension {
@@ -2112,21 +2160,42 @@ export function createCamelRunDelegateExtension(
     }
   };
 
-  const runDelegation = async (
-    synchronous: boolean,
-    args: {
-      prompt: string;
-      definition?: string;
-      key?: string;
-      model?: string;
-      instructions?: string;
-      forkRepo?: boolean;
-    },
-  ) => {
-    if (options.onDelegate) {
-      return options.onDelegate({ synchronous, ...args });
-    }
+  type DelegateArgs = {
+    prompt: string;
+    definition?: string;
+    key?: string;
+    model?: string;
+    instructions?: string;
+    forkRepo?: boolean;
+  };
 
+  /** What a parked `delegate` call decides before it touches anything outside, memoized so a rerun finds the same child. */
+  type DelegatePlan = {
+    handleId: string;
+    childKey: string;
+    idempotencyKey: string;
+    deadline: number;
+  };
+  type DelegateStarted = {
+    runId: string;
+    childAgentId: string;
+    childKey: string;
+    handleId: string;
+  };
+
+  const parkTimeouts = {
+    delegate: options.delegateTimeoutMs ?? DELEGATE_WAIT_TIMEOUT_MS,
+    waitAgent: options.waitAgentTimeoutMs ?? WAIT_AGENT_TIMEOUT_MS,
+  };
+
+  /**
+   * Create (or find) the child agent and start its run. `park` is set for `delegate`: the run starts through
+   * `startDelegatedRun`, which makes the child tell the parent task when the run settles.
+   */
+  const startChild = async (
+    args: DelegateArgs,
+    park?: { plan: DelegatePlan; taskId: number },
+  ) => {
     const { env } = options;
     const config = options.getConfig?.() ?? options.config;
     if (!config) {
@@ -2136,7 +2205,7 @@ export function createCamelRunDelegateExtension(
     const defSlug = args.definition?.trim() || undefined;
     const defEntry = defSlug ? await tenantStub.getDefinition(defSlug) : null;
     const defCfg = defEntry?.config;
-    const childKey = args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`;
+    const childKey = park?.plan.childKey ?? (args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`);
     const existingTarget = await tenantStub.resolveAgent(childKey);
     if (existingTarget) {
       const knownChild =
@@ -2197,11 +2266,35 @@ export function createCamelRunDelegateExtension(
         branch: childBranch,
       });
 
-      const runRecord = await getAgentStub(env, childAgent.id).startRun({
+      const handleId = park?.plan.handleId ?? randomId("sub", 6);
+      const parentRunId = options.getRunId?.() ?? "";
+      if (park) {
+        // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
+        // and a rerun after a crash finds the child it already made.
+        options.recordChildAgent?.({
+          id: handleId,
+          childAgentId: childAgent.id,
+          childAgentKey: childKey,
+          parentRunId,
+          status: "running",
+          result: null,
+        });
+      }
+
+      const childStub = getAgentStub(env, childAgent.id);
+      const startBody = {
         prompt: args.prompt,
-        wait: synchronous,
+        wait: false,
+        ...(park ? { idempotencyKey: park.plan.idempotencyKey } : {}),
         ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
-      });
+      };
+      const runRecord = park
+        ? await childStub.startDelegatedRun(startBody, {
+            agentId: config.id,
+            taskId: park.taskId,
+            tenantId: config.tenantId,
+          })
+        : await childStub.startRun(startBody);
       if (pendingReservationKey) {
         options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
         pendingReservationKey = null;
@@ -2211,38 +2304,7 @@ export function createCamelRunDelegateExtension(
       if (!isTerminal) {
         reserveUnsettledChildBudget(runRecord, childSpendLimit);
       }
-      const handleId = randomId("sub", 6);
-      const parentRunId = options.getRunId?.() ?? "";
-
-      options.recordChildAgent?.({
-        id: handleId,
-        childAgentId: childAgent.id,
-        childAgentKey: childKey,
-        parentRunId,
-        status: runRecord.status === "completed" ? "completed" : synchronous ? "failed" : "running",
-        result: runRecord,
-      });
-
-      if (synchronous) {
-        return {
-          id: handleId,
-          childAgentId: childAgent.id,
-          childKey,
-          runId: runRecord.id,
-          status: runRecord.status,
-          text: runRecord.text,
-          output: runRecord.output,
-          filesChanged: runRecord.filesChanged,
-        };
-      }
-
-      return {
-        id: handleId,
-        childAgentId: childAgent.id,
-        childKey,
-        runId: runRecord.id,
-        status: runRecord.status,
-      };
+      return { handleId, childAgentId: childAgent.id, childKey, runRecord, parentRunId };
     } finally {
       if (pendingReservationKey) {
         options.releaseDelegatedBudgetUsd?.(pendingReservationKey);
@@ -2250,13 +2312,157 @@ export function createCamelRunDelegateExtension(
     }
   };
 
-  const delegateTool = defineTool({
+  const runDelegation = async (synchronous: boolean, args: DelegateArgs) => {
+    if (options.onDelegate) {
+      return options.onDelegate({ synchronous, ...args });
+    }
+    const started = await startChild(args);
+    options.recordChildAgent?.({
+      id: started.handleId,
+      childAgentId: started.childAgentId,
+      childAgentKey: started.childKey,
+      parentRunId: started.parentRunId,
+      status: started.runRecord.status === "completed" ? "completed" : "running",
+      result: started.runRecord,
+    });
+    return {
+      id: started.handleId,
+      childAgentId: started.childAgentId,
+      childKey: started.childKey,
+      runId: started.runRecord.id,
+      status: started.runRecord.status,
+    };
+  };
+
+  /** A run record fetched from the child on wake: the signal carries only the status. */
+  const fetchChildRun = async (childAgentId: string, runId: string) =>
+    getAgentStub(options.env, childAgentId).getRun(runId);
+
+  const parkRow = (api: ToolExecutionApi<JsonValue, JsonValue>, kind: string, until: number) => {
+    options.onPark?.({ taskId: api.taskId, kind, until });
+  };
+  const unparkRow = (api: { taskId: number }) => {
+    options.onUnpark?.(api.taskId);
+  };
+
+  const finishDelegate = async (
+    api: ToolExecutionApi<JsonValue, JsonValue>,
+    started: DelegateStarted,
+    rec: RunRecordLike,
+  ): Promise<ToolExecutionResult> => {
+    unparkRow(api);
+    recordChildSpend(rec, isTerminalChildStatus(rec.status));
+    options.recordChildAgent?.({
+      id: started.handleId,
+      childAgentId: started.childAgentId,
+      childAgentKey: started.childKey,
+      parentRunId: options.getRunId?.() ?? "",
+      status: rec.status === "completed" ? "completed" : "failed",
+      result: rec,
+    });
+    return textOutput({
+      id: started.handleId,
+      childAgentId: started.childAgentId,
+      childKey: started.childKey,
+      runId: rec.id,
+      status: rec.status,
+      text: rec.text,
+      output: rec.output,
+      filesChanged: rec.filesChanged,
+    });
+  };
+
+  const abortChild = async (childAgentId: string): Promise<void> => {
+    await getAgentStub(options.env, childAgentId)
+      .abortRuns()
+      .catch(() => undefined);
+  };
+
+  const delegateTool = defineTool<typeof delegateParams, JsonValue, DelegateStarted>({
     name: "delegate",
     description:
       "Synchronously delegate a task to a child agent (optionally from a named definition or on a forked repo) and return its result.",
     parameters: delegateParams,
-    async execute(args) {
-      return textOutput(await runDelegation(true, args));
+    // A rerun finds the same child and run through the memoized plan and the run's idempotency key.
+    replay: "safe",
+    async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<DelegateStarted>> {
+      if (options.onDelegate) {
+        return textOutput(await runDelegation(true, args));
+      }
+      const config = options.getConfig?.() ?? options.config;
+      if (!config) {
+        throw new Error("Agent configuration is not available for delegation");
+      }
+      let started = await api.memo<DelegateStarted>("delegate.started", context);
+      let deadline = 0;
+      if (!started) {
+        const plan = await api.memo<DelegatePlan>(
+          "delegate.plan",
+          {
+            handleId: randomId("sub", 6),
+            childKey: args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`,
+            idempotencyKey: `delegate:${randomId("idem", 8)}`,
+            deadline: api.now() + parkTimeouts.delegate,
+          },
+          context,
+        );
+        deadline = plan.deadline;
+        const first = await startChild(args, { plan, taskId: api.taskId });
+        started = await api.memo<DelegateStarted>(
+          "delegate.started",
+          {
+            runId: first.runRecord.id,
+            childAgentId: first.childAgentId,
+            childKey: first.childKey,
+            handleId: first.handleId,
+          },
+          context,
+        );
+        // A child that settled before the park (it failed to start, or was instant): no wait.
+        if (isSettledChildStatus(first.runRecord.status)) {
+          return finishDelegate(api, started, first.runRecord);
+        }
+      } else {
+        deadline = (await api.memo<DelegatePlan>("delegate.plan", context))?.deadline ?? api.now();
+      }
+      // A signal that arrived before this call parked is kept, so this also answers a child that finished first.
+      const state = await api.readSignal(ChildRunSettled, started.runId, context);
+      if (state?.kind === "value") {
+        return finishDelegate(api, started, await fetchChildRun(started.childAgentId, started.runId));
+      }
+      if (state?.kind === "expired" || api.wake) {
+        // Woke without a value: the deadline, or a lost delivery. The child's own record settles which.
+        const rec = await fetchChildRun(started.childAgentId, started.runId);
+        if (isSettledChildStatus(rec.status)) return finishDelegate(api, started, rec);
+        unparkRow(api);
+        await abortChild(started.childAgentId);
+        options.recordChildAgent?.({
+          id: started.handleId,
+          childAgentId: started.childAgentId,
+          childAgentKey: started.childKey,
+          parentRunId: options.getRunId?.() ?? "",
+          status: "failed",
+          result: rec,
+        });
+        return {
+          isError: true,
+          output: [{ type: "text", text: `Timed out waiting for child agent '${started.childKey}'` }],
+          diagnostics: [{ severity: "error", code: "delegate_timeout", message: "Timed out waiting for the child agent" }],
+        };
+      }
+      parkRow(api, "delegate", deadline);
+      return {
+        kind: "sleep",
+        checkpoint: started,
+        signals: [ChildRunSettled.key(started.runId)],
+        until: deadline,
+      };
+    },
+    async cancel(_args, api, context) {
+      unparkRow(api);
+      const started = api.checkpoint ?? (await api.memo<DelegateStarted>("delegate.started", context));
+      if (!started) return;
+      await abortChild(started.childAgentId);
     },
   });
 
@@ -2355,56 +2561,90 @@ export function createCamelRunDelegateExtension(
     },
   });
 
-  const waitAgentTool = defineTool({
+  type WaitCheckpoint = { runId: string; childAgentId: string };
+
+  const waitAgentTool = defineTool<
+    ReturnType<typeof waitAgentSchema>,
+    JsonValue,
+    WaitCheckpoint
+  >({
     name: "wait_agent",
     description: "Wait for an asynchronous child agent run to finish and return its output.",
-    parameters: obj(
-      {
-        childId: str({ description: "Child handle ID or child agent ID" }),
-        runId: opt(str({ description: "Optional specific run ID to wait for" })),
-      },
-      { open: true },
-    ),
-    async execute(args) {
+    parameters: waitAgentSchema(),
+    replay: "safe",
+    async execute(args, api, context): Promise<ToolExecutionResult | ToolPark<WaitCheckpoint>> {
       const child = options.getChildAgent?.(args.childId);
       if (!child) {
         throw new Error(
           `Unknown child agent '${args.childId}': only child agents created by this agent can be awaited`,
         );
       }
+      const config = options.getConfig?.() ?? options.config;
       const agentId = child.childAgentId;
-      const prevRun = child.result as { id?: string } | undefined;
-      const runId = args.runId ?? prevRun?.id;
       const stub = getAgentStub(options.env, agentId);
-      const deadline = Date.now() + 30_000;
-      while (Date.now() < deadline) {
-        const rec = runId ? await stub.getRun(runId) : (await stub.getState()).lastRun;
-        if (
-          rec &&
-          (rec.status === "completed" ||
-            rec.status === "failed" ||
-            rec.status === "cancelled" ||
-            rec.status === "input_required")
-        ) {
-          recordChildSpend(rec, isTerminalChildStatus(rec.status));
-          options.recordChildAgent?.({
-            id: child.id,
-            childAgentId: child.childAgentId,
-            childAgentKey: child.childAgentKey,
-            parentRunId: options.getRunId?.() ?? "",
-            status:
-              rec.status === "completed"
-                ? "completed"
-                : rec.status === "input_required"
-                  ? "running"
-                  : "failed",
-            result: rec,
-          });
-          return textOutput(rec);
+      const finish = (rec: RunRecordLike): ToolExecutionResult => {
+        unparkRow(api);
+        recordChildSpend(rec, isTerminalChildStatus(rec.status));
+        options.recordChildAgent?.({
+          id: child.id,
+          childAgentId: child.childAgentId,
+          childAgentKey: child.childAgentKey,
+          parentRunId: options.getRunId?.() ?? "",
+          status:
+            rec.status === "completed"
+              ? "completed"
+              : rec.status === "input_required"
+                ? "running"
+                : "failed",
+          result: rec,
+        });
+        return textOutput(rec);
+      };
+
+      // The run to wait for is fixed on the first call; a wake or rerun reads the same one.
+      let runId = await api.memo<string>("wait.runId", context);
+      if (!runId) {
+        const prevRun = child.result as { id?: string } | undefined;
+        runId = args.runId ?? prevRun?.id;
+        if (!runId) {
+          runId = (await stub.getState()).lastRun?.id;
         }
-        await new Promise((r) => setTimeout(r, 50));
+        if (!runId) {
+          unparkRow(api);
+          throw new Error(`Timed out waiting for child agent '${args.childId}'`);
+        }
+        runId = await api.memo<string>("wait.runId", runId, context);
       }
-      throw new Error(`Timed out waiting for child agent '${args.childId}'`);
+      const deadline = await api.memo<number>("wait.deadline", api.now() + parkTimeouts.waitAgent, context);
+
+      const state = await api.readSignal(ChildRunSettled, runId, context);
+      if (state?.kind === "value") {
+        return finish(await stub.getRun(runId));
+      }
+      if (state?.kind === "expired" || api.wake) {
+        const rec = await stub.getRun(runId);
+        if (isSettledChildStatus(rec.status)) return finish(rec);
+        unparkRow(api);
+        throw new Error(`Timed out waiting for child agent '${args.childId}'`);
+      }
+      if (!config) throw new Error("Agent configuration is not available");
+      const current = await stub.getRun(runId);
+      if (isSettledChildStatus(current.status)) return finish(current);
+      // Register for the run, then park on its signal. The child answers with the current record, so a run that
+      // settled meanwhile returns at once, and one that settles later signals this task: nothing polls.
+      const rec = await stub.watchChildRun(runId, {
+        agentId: config.id,
+        taskId: api.taskId,
+        tenantId: config.tenantId,
+      });
+      if (isSettledChildStatus(rec.status)) return finish(rec);
+      parkRow(api, "wait_agent", deadline);
+      return {
+        kind: "sleep",
+        checkpoint: { runId, childAgentId: agentId },
+        signals: [ChildRunSettled.key(runId)],
+        until: deadline,
+      };
     },
   });
 

@@ -1,5 +1,7 @@
 # AWS
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Let an agent read your AWS account without giving it a credential. You run a small MCP server
 in your own account — one Lambda, one Function URL, one tool — and the runtime trusts it the way
 it trusts any tool source of yours: with a token it signs for each call, naming the tenant, the

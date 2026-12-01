@@ -1,10 +1,26 @@
 import { DurableObject } from "cloudflare:workers";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
-import { PiAgentEngine, type ForkEntryMeta, type ForkPage, type LifecycleJobContext } from "./pi/agent-engine.ts";
+import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
+import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
+import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
+import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
+import {
+  deliverDueParentNotifications,
+  enqueueParentNotification,
+  hasDueParentNotification,
+  hasParentNotifications,
+  PARENT_NOTIFY_SCHEMA,
+  parentNotificationDueAt,
+  type ParentDeliveryOutcome,
+  type ParentNotification,
+} from "./pi/parent-notify-outbox.ts";
+import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
+import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
@@ -54,6 +70,8 @@ export { computeNextScheduleDue } from "./schedules.ts";
 
 interface WsAttachment {
   tools: string[];
+  /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
+  id?: string;
 }
 
 export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
@@ -63,20 +81,32 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
   return env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId)) as unknown as RpcStub<AgentDO>;
 }
 
-interface PendingWsCall {
-  ws: WebSocket;
-  resolve: (val: unknown) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
+/**
+ * A run whose tool call is parked on a signal (a child agent, a client's tool result, a webhook callback) holds no
+ * invocation. It stays `running` while pi is idle, which the run watch would read as a stuck run and tick every
+ * minute. Each park writes a row here (task id, run id, deadline) and removes it when the call wakes or is
+ * cancelled; the watch leaves a run alone while it has a row, until the deadline plus PARK_WATCH_GRACE_MS, so a
+ * wake that never comes is still reported.
+ */
+const PARKED_WAITS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS parked_waits (
+    task_id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    until_at INTEGER NOT NULL,
+    call_id TEXT,
+    detail TEXT
+  );
+`;
+const PARK_WATCH_GRACE_MS = 2 * 60_000;
+/** An answered tool call's row stays this long (longer than a callback token lives), so a retried callback is a duplicate. */
+const PARKED_TOMBSTONE_MS = 25 * 3_600_000;
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
  * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
  */
-const WS_TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 /** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
 const MAINTENANCE_BUSY_RETRY_MS = 60_000;
 const PERIODIC_JOB_SLACK_MS = 1_000;
@@ -85,15 +115,18 @@ const EVENTS_RETAINED = 200;
 const EVENTS_TRIM_EVERY = 32;
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 const APP_WEBHOOK_MAX_ATTEMPTS = 12;
-/** A dream or idle-compaction job holds a model call; well past the 30 s default before it counts as hung. */
-const MAINTENANCE_JOB_HUNG_TIMEOUT_S = 10 * 60;
+/** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
+const LEGACY_JOBS_MIGRATED_KEY = "alarm_jobs_from_cf_agents";
 const RUN_LIFECYCLE_EVENTS = new Set([
   "run_queued", "run_started", "run_resumed", "input_required",
   "run_completed", "run_failed", "run_cancelled",
 ]);
+const isParentWaitSettled = (status: string): boolean =>
+  status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
+const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
-  "attachment_invalid", "attachment_size",
+  "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
 ]);
 
 export class AgentDO extends DurableObject<Env> {
@@ -108,7 +141,6 @@ export class AgentDO extends DurableObject<Env> {
   private destroying = false;
   private storageGeneration = 0;
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
-  private pendingWsCalls = new Map<string, PendingWsCall>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
   private lastEventSeq = 0;
@@ -119,11 +151,34 @@ export class AgentDO extends DurableObject<Env> {
   private repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
   private piEngine: PiAgentEngine | null = null;
   private periodicRanInAlarm = false;
+  /** The object's one alarm, shared by pi's wake and camelRun's periodic and maintenance jobs. */
+  private readonly alarmJobs = new AlarmJobs(this.ctx.storage, {
+    onDrop: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_dropped", job, failures, error),
+    onRepeatedFailure: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_failing", job, failures, error),
+  });
+
+  private reportAlarmJobFailure(
+    event: "alarm_job_dropped" | "alarm_job_failing",
+    job: AlarmJob,
+    failures: number,
+    error: unknown,
+  ): void {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error({ message: event === "alarm_job_dropped" ? "Alarm job dropped" : "Alarm job failing", event, jobId: job.id, fn: job.fn, failures, error: message });
+    const cfg = this.readConfigOrNull();
+    recordCamelRunAnalytics(this.env.ANALYTICS, {
+      event,
+      tenantId: cfg?.tenantId ?? "",
+      agentId: cfg?.id ?? "",
+      errorCode: job.fn,
+      errorSummary: `${job.id} failed ${failures} times in a row: ${message}`,
+    });
+  }
 
   private ensurePiEngine(): PiAgentEngine {
     if (!this.piEngine) {
       this.piEngine = new PiAgentEngine({
-        durableObject: this,
+        alarmJobs: this.alarmJobs,
         env: this.env,
         ctx: this.ctx,
         getConfig: () => this.requireConfig(),
@@ -131,7 +186,8 @@ export class AgentDO extends DurableObject<Env> {
         isDestroying: () => this.destroying,
         ensureAgentRepository: () => this.ensureAgentRepository(),
         hasWebSocketTool: (name: string) => this.findSocketForTool(name) !== null,
-        invokeWebSocketTool: (name, args, callId) => this.dispatchWebSocketTool(name, args, callId),
+        dispatchWebSocketTool: (name, args, callId, onSocket) =>
+          this.dispatchWebSocketTool(name, args, callId, onSocket),
         recordAndBroadcastEvent: (runId, type, data) =>
           this.recordAndBroadcastEvent(runId, type, data),
         broadcastEphemeralEvent: (runId, type, data) =>
@@ -153,6 +209,7 @@ export class AgentDO extends DurableObject<Env> {
         },
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
+          this.ensurePiEngine().harness.noteRunSettled();
           const rec = this.materializeRunRecordOrNull(runId);
           if (rec) {
             this.flushPendingChannelReply(runId, rec.text);
@@ -166,10 +223,41 @@ export class AgentDO extends DurableObject<Env> {
             }
           }
           if (!this.destroying && this.sqlReady) {
+            if (this.parkedWaitsExist()) {
+              // Rows still parked go with the run; tombstones of answered calls stay as long as a callback's token can.
+              this.ctx.storage.sql.exec(
+                `DELETE FROM parked_waits WHERE (run_id = ?1 AND until_at >= 0) OR (until_at < 0 AND until_at > ?2)`,
+                runId,
+                -(Date.now() - PARKED_TOMBSTONE_MS),
+              );
+            }
             this.ctx.waitUntil(this.drainRunQueue());
+            this.ctx.waitUntil(this.drainParentNotifications());
+          }
+        },
+        markParked: (taskId, runId, kind, untilAt, extra) => {
+          this.mayHaveParkedWaits = true;
+          this.ctx.storage.sql.exec(
+            `INSERT OR REPLACE INTO parked_waits (task_id, run_id, kind, until_at, call_id, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+            taskId, runId, kind, untilAt, extra?.callId ?? null, extra?.detail ?? null,
+          );
+        },
+        clearParked: (taskId, answered) => {
+          if (!this.parkedWaitsExist()) return;
+          // An answered tool call keeps a tombstone (`until_at` = minus the time it was answered), so a repeated callback
+          // or client result is recognised as a duplicate.
+          if (answered) {
+            this.ctx.storage.sql.exec(
+              `UPDATE parked_waits SET until_at = ?2 WHERE task_id = ?1 AND call_id IS NOT NULL`,
+              taskId,
+              -Date.now(),
+            );
+          } else {
+            this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE task_id = ?1`, taskId);
           }
         },
         runWorkflow: (body) => this.executeWorkflowInternal(body, true),
+        failRunsForCrashLoop: (strikes) => this.failRunsForCrashLoop(strikes),
       });
     }
     return this.piEngine;
@@ -282,6 +370,8 @@ export class AgentDO extends DurableObject<Env> {
       );
     `);
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
+    this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
+    this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
     const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
     if (!scheduleColumns.some((column) => column.name === "time_zone")) {
       this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
@@ -303,6 +393,12 @@ export class AgentDO extends DurableObject<Env> {
     if (!runColumns.some((column) => column.name === "pi_progress_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN pi_progress_json TEXT");
     }
+    if (!runColumns.some((column) => column.name === "output_schema_retries")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_schema_retries INTEGER");
+    }
+    if (!runColumns.some((column) => column.name === "output_grade_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
+    }
     ensureRunSettlementColumn(this.ctx.storage.sql);
     const metaColumns = this.ctx.storage.sql
       .exec<{ name: string }>("PRAGMA table_info(pi_entry_meta)")
@@ -311,6 +407,7 @@ export class AgentDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("ALTER TABLE pi_entry_meta ADD COLUMN repo_commit TEXT");
     }
     this.sqlReady = true;
+    this.startAlarmJobs();
 
     const dreamRow = this.ctx.storage.sql
       .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'last_dreamed_seq' LIMIT 1`)
@@ -774,6 +871,11 @@ export class AgentDO extends DurableObject<Env> {
 
     this.dispatchLiveEvent(record);
 
+    if (runId && PARENT_NOTIFY_EVENTS.has(type) && this.parentNotificationsExist()) {
+      // A parent may be parked on this run. The status row is written around this event, so look a tick later.
+      this.ctx.waitUntil(Promise.resolve().then(() => this.drainParentNotifications()));
+    }
+
     const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
       ? this.runActor(runId)
       : undefined;
@@ -826,38 +928,101 @@ export class AgentDO extends DurableObject<Env> {
     return null;
   }
 
+  /**
+   * Sends a tool call to the client socket that registered the tool. `onSocket` runs before the frame goes out, so
+   * the park that waits for the answer is already on record when a fast client replies. Nothing waits in memory:
+   * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
+   */
   private dispatchWebSocketTool(
     name: string,
     args: Record<string, unknown>,
     callId: string,
-  ): Promise<unknown> {
+    onSocket: (socketId: string) => void,
+  ): void {
     const ws = this.findSocketForTool(name);
     if (!ws) {
-      return Promise.reject(new Error(`No connected WebSocket registered tool '${name}'`));
+      throw new Error(`No connected WebSocket registered tool '${name}'`);
     }
+    const attachment = ws.deserializeAttachment() as WsAttachment | null;
+    onSocket(attachment?.id ?? "");
+    ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
+  }
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingWsCalls.delete(callId);
-        reject(new Error(`Timed out waiting for WebSocket tool '${name}' (${callId})`));
-      }, WS_TOOL_CALL_TIMEOUT_MS);
+  /**
+   * The callback door of an async webhook tool (`POST /v2/tool-callbacks/:callId`, authenticated by the call's bearer
+   * token in the Worker). Delivers the posted result to the parked call as `WebhookToolCallback`. Accepts only a
+   * callback for this agent's tenant and run that matches a call parked in `parked_waits`; pi answers `duplicate` to
+   * a repeated callback, which makes retries idempotent.
+   */
+  async deliverToolCallback(msg: {
+    tenantId: string;
+    runId: string;
+    callId: string;
+    ok: boolean;
+    result?: JsonValue;
+    error?: string;
+  }): Promise<"delivered" | "duplicate" | "closed" | "not_found" | "rejected"> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return "not_found";
+    if (msg.tenantId !== cfg.tenantId) return "rejected";
+    const row = this.parkedWaitsExist()
+      ? this.ctx.storage.sql
+          .exec<{ task_id: number; run_id: string; until_at: number }>(
+            `SELECT task_id, run_id, until_at FROM parked_waits WHERE kind = 'webhook_tool' AND call_id = ?1`,
+            msg.callId,
+          )
+          .toArray()[0]
+      : undefined;
+    if (!row) return "closed";
+    if (row.until_at < 0) return "duplicate"; // the call already took its result
+    if (row.run_id !== msg.runId) return "rejected";
+    const answer = boundedToolAnswer(msg.ok ? { result: msg.result } : { error: msg.error ?? "The tool reported a failure" }, Date.now());
+    const result = await this.ensurePiEngine().deliverSignal(row.task_id, WebhookToolCallback, msg.callId, answer);
+    return result === "invalid" ? "rejected" : result;
+  }
 
-      this.pendingWsCalls.set(callId, { ws, resolve, reject, timer });
+  /** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
+  private async deliverClientToolAnswers(
+    rows: Array<{ task_id: number; call_id: string }>,
+    answer: (callId: string) => { ok: boolean; result?: JsonValue; error?: string; at: number },
+  ): Promise<void> {
+    for (const row of rows) {
       try {
-        ws.send(
-          JSON.stringify({
-            type: "tool_call",
-            callId,
-            name,
-            args,
-          }),
-        );
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingWsCalls.delete(callId);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const result = await this.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer(row.call_id));
+        if (result === "invalid") console.warn({ message: "Client tool result was invalid", callId: row.call_id });
+      } catch (error) {
+        console.warn({
+          message: "Client tool result delivery failed",
+          callId: row.call_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-    });
+    }
+  }
+
+  private failParkedToolCallsOfSocket(ws: WebSocket, reason: string): Promise<void> {
+    if (!this.parkedWaitsExist()) return Promise.resolve();
+    let id: string | undefined;
+    try {
+      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+    } catch {
+      // the attachment of a closed socket is not always readable
+    }
+    if (!id) return Promise.resolve();
+    const rows = this.ctx.storage.sql
+      .exec<{ task_id: number; call_id: string; detail: string | null }>(
+        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
+      )
+      .toArray()
+      .filter((row) => {
+        try {
+          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
+        } catch {
+          return false;
+        }
+      });
+    return this.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -882,31 +1047,57 @@ export class AgentDO extends DurableObject<Env> {
       const tools = Array.isArray(parsed.tools)
         ? parsed.tools.filter((t): t is string => typeof t === "string")
         : [];
-      ws.serializeAttachment({ tools } satisfies WsAttachment);
+      let id: string | undefined;
+      try {
+        id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+      } catch {
+        // a new socket has no attachment yet
+      }
+      ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
       ws.send(JSON.stringify({ type: "tools_registered", tools }));
       return;
     }
 
     if (msgType === "tool_result") {
       const callId = typeof parsed.callId === "string" ? parsed.callId : "";
-      const pending = this.pendingWsCalls.get(callId);
-      if (!pending) {
-        // The call timed out, or this instance was evicted mid-call: the pending map is in memory
-        // only, so the result has no taker. Say so instead of dropping it silently.
-        console.warn({ message: "WebSocket tool result without a pending call", callId });
+      const row = this.parkedWaitsExist()
+        ? this.ctx.storage.sql
+            .exec<{ task_id: number; call_id: string; detail: string | null }>(
+              `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1 AND until_at > 0`,
+              callId,
+            )
+            .toArray()[0]
+        : undefined;
+      if (!row) {
+        // The call timed out or was cancelled (or never existed): there is nothing parked to answer.
+        console.warn({ message: "WebSocket tool result without a parked call", callId });
         return;
       }
-      clearTimeout(pending.timer);
-      this.pendingWsCalls.delete(callId);
-      if (parsed.error) {
-        const errMsg =
-          typeof parsed.error === "string"
-            ? parsed.error
-            : JSON.stringify(parsed.error);
-        pending.reject(new Error(errMsg));
-      } else {
-        pending.resolve(parsed.result ?? null);
+      // Only a socket that registered the tool (or the one the call went to) may answer it.
+      let sender: WsAttachment | null = null;
+      try {
+        sender = ws.deserializeAttachment() as WsAttachment | null;
+      } catch {
+        sender = null;
       }
+      const target = (() => {
+        try {
+          return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
+        } catch {
+          return {};
+        }
+      })();
+      const allowed =
+        (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
+      if (!allowed) {
+        console.warn({ message: "WebSocket tool result from a socket that did not register the tool", callId });
+        return;
+      }
+      const answer = boundedToolAnswer(
+        { result: parsed.result, error: parsed.error },
+        Date.now(),
+      );
+      await this.deliverClientToolAnswers([row], () => answer);
       return;
     }
   }
@@ -917,13 +1108,7 @@ export class AgentDO extends DurableObject<Env> {
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    for (const [callId, pending] of this.pendingWsCalls.entries()) {
-      if (pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingWsCalls.delete(callId);
-        pending.reject(new Error(`Tool WebSocket closed (${code}): ${reason || "disconnected"}`));
-      }
-    }
+    await this.failParkedToolCallsOfSocket(ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
     try {
       ws.close(code, reason);
     } catch {
@@ -932,15 +1117,10 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
-    for (const [callId, pending] of this.pendingWsCalls.entries()) {
-      if (pending.ws === ws) {
-        clearTimeout(pending.timer);
-        this.pendingWsCalls.delete(callId);
-        pending.reject(
-          error instanceof Error ? error : new Error("WebSocket error during tool call"),
-        );
-      }
-    }
+    await this.failParkedToolCallsOfSocket(
+      ws,
+      error instanceof Error ? error.message : "WebSocket error during tool call",
+    );
   }
 
   private readRunRowOrNull(runId: string) {
@@ -956,6 +1136,7 @@ export class AgentDO extends DurableObject<Env> {
         batched_into: string | null;
         text: string;
         output_json: string | null;
+        output_grade_json: string | null;
         tool_calls_json: string;
         files_changed_json: string;
         usage_json: string;
@@ -1079,6 +1260,7 @@ export class AgentDO extends DurableObject<Env> {
       status: row.status as RunStatus,
       text: liveOverlay ? liveOverlay.text : row.text,
       output: row.output_json ? JSON.parse(row.output_json) : null,
+      ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
       batchedInto: row.batched_into,
       inputs,
       toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
@@ -1136,6 +1318,12 @@ export class AgentDO extends DurableObject<Env> {
       .one().spend_limit_usd;
   }
 
+  private runOutputSchemaRetries(runId: string): number | null {
+    return this.ctx.storage.sql
+      .exec<{ output_schema_retries: number | null }>("SELECT output_schema_retries FROM runs WHERE id = ?1", runId)
+      .toArray()[0]?.output_schema_retries ?? null;
+  }
+
   private runActor(runId: string): string | undefined {
     return this.ctx.storage.sql
       .exec<{ actor: string | null }>("SELECT actor FROM runs WHERE id = ?1", runId)
@@ -1172,53 +1360,24 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
-  private async expirePendingInputRow(
-    inp: { id: string; run_id: string; tool_call_id: string; prompt_json: string | null },
-    now: number,
-  ): Promise<boolean> {
+  /**
+   * Safety net for an input row that is past its deadline while pi has not woken its parked call yet (a late
+   * alarm, or an answer that arrived after the deadline). pi owns expiry: the call wakes at its `until`,
+   * returns the expired result and the run continues (see `PiAgentEngine.handleInputExpired`). This only
+   * marks the row expired and says so, once; it never fails or aborts the run.
+   */
+  private expirePendingInputRow(
+    inp: { id: string; run_id: string },
+  ): boolean {
     const updatedInput = this.ctx.storage.sql.exec(
       `UPDATE inputs SET status = 'expired', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
       inp.id,
     );
     if (!updatedInput.rowsWritten) return false;
-
-    let recordExpiry = false;
-    if (this.env.ANALYTICS) {
-      try {
-        recordExpiry = this.ctx.storage.sql.exec<{ status: string }>(
-          "SELECT status FROM runs WHERE id = ?1 LIMIT 1", inp.run_id,
-        ).toArray()[0]?.status === "input_required";
-      } catch {
-        // Keep analytics reads out of the input-expiry failure path.
-      }
-    }
-    const expired = this.ctx.storage.sql.exec(
-      `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('input_required', 'cancelled')`,
-      JSON.stringify({ code: "input_expired", message: "Pending human input timed out" }),
-      now,
-      inp.run_id,
-    );
-    // A cancelled run already has a terminal datapoint, even if an old input remains pending.
-    if (expired.rowsWritten > 0 && recordExpiry) this.recordTerminalRunAnalytics(inp.run_id);
-
-    await this.ensurePiEngine().abortExpiredInput(inp).catch(() => {});
-
     this.recordAndBroadcastEvent(inp.run_id, "input_resolved", {
       id: inp.id,
       status: "expired",
     });
-
-    if (!expired.rowsWritten) return true;
-
-    this.recordAndBroadcastEvent(inp.run_id, "run_failed", {
-      runId: inp.run_id,
-      error: { code: "input_expired", message: "Pending human input timed out" },
-    });
-    const failedRec = this.materializeRunRecord(inp.run_id);
-    const followerIds = this.followerIdsFor(inp.run_id);
-    this.finalizeFollowers(failedRec, followerIds);
-    this.notifyRunWaiters(inp.run_id);
-    for (const id of followerIds) this.notifyRunWaiters(id);
     return true;
   }
 
@@ -1254,6 +1413,19 @@ export class AgentDO extends DurableObject<Env> {
     if (actor !== undefined && (typeof actor !== "string" || !actor.trim() || actor.length > 200)) {
       throw new ApiError(400, "invalid_actor", "actor must be a non-empty string of at most 200 characters");
     }
+    const rawRetries = body.outputSchemaRetries;
+    if (
+      rawRetries !== undefined &&
+      rawRetries !== null &&
+      (typeof rawRetries !== "number" || !Number.isInteger(rawRetries) || rawRetries < 0 || rawRetries > MAX_OUTPUT_SCHEMA_RETRIES)
+    ) {
+      throw new ApiError(
+        400,
+        "invalid_output_schema_retries",
+        `outputSchemaRetries must be an integer from 0 to ${MAX_OUTPUT_SCHEMA_RETRIES}`,
+      );
+    }
+    const outputSchemaRetries = rawRetries ?? null;
     const idempotencyKey = body.idempotencyKey?.trim() || null;
 
     if (idempotencyKey) {
@@ -1358,8 +1530,8 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10)`,
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)`,
         runId,
         idempotencyKey,
         whileRunning,
@@ -1370,6 +1542,7 @@ export class AgentDO extends DurableObject<Env> {
         now,
         spendLimitUsd ?? null,
         actor ?? null,
+        outputSchemaRetries,
       );
       if (files.length > 0) {
         this.ctx.storage.sql.exec(
@@ -1533,6 +1706,7 @@ export class AgentDO extends DurableObject<Env> {
         outputSchema,
         maxSteps: maxSteps > 0 ? maxSteps : undefined,
         spendLimitUsd: this.runSpendLimit(runId),
+        outputSchemaRetries: this.runOutputSchemaRetries(runId),
         keyScope,
         hints,
         slotAcquired: handedOffSlot,
@@ -1587,13 +1761,26 @@ export class AgentDO extends DurableObject<Env> {
 
   private watchableRuns(): Array<{ id: string; status: string; started_at: number }> {
     const sql = this.ctx.storage.sql;
+    const parkedUntil = Date.now() - PARK_WATCH_GRACE_MS;
+    const parked = this.parkedWaitsExist();
     const oldest = (status: string) =>
-      sql
-        .exec<{ id: string; status: string; started_at: number }>(
-          "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
-          status,
-        )
-        .toArray();
+      parked
+        ? sql
+            .exec<{ id: string; status: string; started_at: number }>(
+              `SELECT id, status, started_at FROM runs
+               WHERE status = ? AND batched_into IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?)
+               ORDER BY started_at LIMIT 1`,
+              status,
+              parkedUntil,
+            )
+            .toArray()
+        : sql
+            .exec<{ id: string; status: string; started_at: number }>(
+              "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
+              status,
+            )
+            .toArray();
     const running = oldest("running");
     return oldest("input_required").length > 0 ? running : [...running, ...oldest("queued")];
   }
@@ -1637,7 +1824,10 @@ export class AgentDO extends DurableObject<Env> {
 
     const now = Date.now();
     const candidates: number[] = [];
-    if (this.watchableRuns().length > 0) {
+    // While pi has work, its recovery alarm ticks on boundaries that divide the run watch's minute, so it checks at least as often, and the alarm handler checks
+    // for due periodic work on each tick, so the run watch needs no job of its own. When pi goes idle it
+    // calls back here, and the watch takes over for a run still open.
+    if (this.watchableRuns().length > 0 && !this.alarmJobs.get(PI_ACTIVE_JOB)) {
       candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
     }
 
@@ -1651,6 +1841,15 @@ export class AgentDO extends DurableObject<Env> {
     if (settlementDue !== null) candidates.push(settlementDue);
     // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
     if (hasUnreconciledRuns(this.ctx.storage.sql)) candidates.push(now + 1_000);
+    const parentNotifyDue = this.parentNotificationsExist() ? parentNotificationDueAt(this.ctx.storage.sql) : null;
+    if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
+    // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
+    const parkedDue = this.parkedWaitsExist()
+      ? this.ctx.storage.sql
+          .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
+          .toArray()[0]?.until_at
+      : undefined;
+    if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
 
     const schedRows = this.ctx.storage.sql
       .exec<{ next_due_at: number }>(
@@ -1661,14 +1860,7 @@ export class AgentDO extends DurableObject<Env> {
       candidates.push(Number(schedRows[0].next_due_at));
     }
 
-    const inputRows = this.ctx.storage.sql
-      .exec<{ expires_at: number }>(
-        `SELECT MIN(expires_at) AS expires_at FROM inputs WHERE status = 'pending'`,
-      )
-      .toArray();
-    if (inputRows[0]?.expires_at) {
-      candidates.push(Number(inputRows[0].expires_at));
-    }
+    // Input expiry is pi's: its parked call's `until` is the pi:sleep job, so no inputs term here.
 
     const vmRows = this.ctx.storage.sql
       .exec<{ lease_expires_at: number }>(
@@ -1705,15 +1897,12 @@ export class AgentDO extends DurableObject<Env> {
       }
     }
 
-    const engine = this.ensurePiEngine();
-    await engine.ensureStarted();
     if (this.destroying || !this.sqlReady) return;
 
     // scheduleNextAlarm runs many times per turn (run start, VM lease save, progress, outbox,
-    // run end). A push with the same id rewrites the cf_agents_jobs row even when nothing changed,
-    // so only write when the due time actually moves: a job already due no later than what we need
-    // (within a second) fires in time and re-arms itself.
-    const existing = engine.lifecycle.jobs.get("camelrun:periodic");
+    // run end). Only write when the due time actually moves: a job already due no later than what
+    // we need (within a second) fires in time and re-arms itself.
+    const existing = this.alarmJobs.get("camelrun:periodic");
     if (candidates.length > 0) {
       const earliest = Math.max(now + 250, Math.min(...candidates));
       // Only a FUTURE row is a valid de-dup target. A row with a past time is the job that is running
@@ -1722,26 +1911,19 @@ export class AgentDO extends DurableObject<Env> {
       // the agent for nothing and break "never earlier than the owed row", so only a row within the
       // slack on either side is left alone.
       if (existing && existing.time > now && Math.abs(existing.time - earliest) <= PERIODIC_JOB_SLACK_MS) return;
-      await engine.lifecycle.jobs.push({
+      await this.alarmJobs.push({
         id: "camelrun:periodic",
         fn: "camelrun_periodic",
         time: earliest,
-        singleflight: true,
+        retry: "retry", // settlement delivery, input and run watch: never given up on
       });
     } else if (existing) {
-      await engine.lifecycle.jobs.cancel("camelrun:periodic");
+      await this.alarmJobs.cancel("camelrun:periodic");
     }
   }
 
   private async hasDuePeriodicWork(now: number, cfg: AgentConfig): Promise<boolean> {
     const sql = this.ctx.storage.sql;
-    if (
-      sql
-        .exec(`SELECT 1 FROM inputs WHERE status = 'pending' AND expires_at <= ?1 LIMIT 1`, now)
-        .toArray().length > 0
-    ) {
-      return true;
-    }
     if (
       sql.exec(`SELECT 1 FROM vm_session WHERE lease_expires_at <= ?1 LIMIT 1`, now).toArray()
         .length > 0
@@ -1764,6 +1946,7 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (this.hasReconcilablePendingChannelReplies()) return true;
     if (hasDueSettlement(sql, now)) return true;
+    if (this.parentNotificationsExist() && hasDueParentNotification(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
       return true;
     }
@@ -1806,7 +1989,66 @@ export class AgentDO extends DurableObject<Env> {
     return false;
   }
 
+  /**
+   * Carry over the `agents` package's pending jobs once, then re-arm from camelRun's own table, so a
+   * job left by an isolate that died (or by the previous release) fires. Runs on the first SQL use of
+   * each isolate.
+   */
+  private startAlarmJobs(): void {
+    const sql = this.ctx.storage.sql;
+    const migrated = sql
+      .exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, LEGACY_JOBS_MIGRATED_KEY)
+      .toArray().length > 0;
+    if (!migrated) {
+      try {
+        this.migrateLegacyJobs();
+      } catch (error) {
+        // Not marked: the next isolate tries again. A stray legacy alarm still runs periodic work.
+        console.error("alarm jobs: carrying over cf_agents_jobs failed", error);
+      }
+    }
+    this.ctx.waitUntil(this.alarmJobs.start().catch((error: unknown) => {
+      console.error("alarm jobs: re-arm on start failed", error);
+    }));
+  }
+
+  /**
+   * The previous release scheduled through the `agents` package's `cf_agents_jobs`. Carry its pending
+   * rows over once, in one transaction with the marker. The table itself is left in place; see
+   * `takeLegacyAgentsJobs`.
+   */
+  private migrateLegacyJobs(): void {
+    const sql = this.ctx.storage.sql;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        const legacy = takeLegacyAgentsJobs(sql);
+        for (const job of legacy?.host ?? []) {
+          const existing = this.alarmJobs.get(job.id);
+          // The old rows carry no policy: state it by function here, where the jobs are known.
+          const retry = job.fn === "camelrun_dream" || job.fn === "camelrun_idle_compact" ? "best-effort" : "retry";
+          if (!existing || existing.time > job.time) this.alarmJobs.pushSync({ ...job, retry });
+        }
+        // A pending pi wake means pi may have work, perhaps a run cut off by the deploy. Wake it now:
+        // the job reopens pi, which recovers and resumes, and then follows pi's own wake.
+        if (legacy?.piWakeAt !== undefined && !this.alarmJobs.get(PI_ACTIVE_JOB)) {
+          this.alarmJobs.pushSync({
+            id: PI_ACTIVE_JOB,
+            fn: PI_WAKE_FN,
+            time: Math.min(legacy.piWakeAt, Date.now()),
+            intervalMs: PI_ACTIVE_INTERVAL_MS,
+            retry: "retry",
+          });
+        }
+        sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)`, LEGACY_JOBS_MIGRATED_KEY, String(Date.now()));
+      });
+    } catch (error) {
+      this.alarmJobs.forget(); // the rows it cached were rolled back
+      throw error;
+    }
+  }
+
   override async alarm(): Promise<void> {
+    this.alarmJobs.noteAlarmFired();
     if (this.destroying) return;
     this.ensureSql();
     const cfg = this.readConfigOrNull();
@@ -1815,37 +2057,96 @@ export class AgentDO extends DurableObject<Env> {
     const generation = this.storageGeneration;
     this.periodicRanInAlarm = false;
 
-    const hasJobsTable =
+    // A run still open in camelRun's tables needs its settlement watcher, which opening the engine
+    // re-attaches after an eviction (pi may have finished while no isolate watched it).
+    if (
       this.ctx.storage.sql
-        .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cf_agents_jobs' LIMIT 1`)
-        .toArray().length > 0;
-    const hadDueLifecycleJob =
-      hasJobsTable &&
-      this.ctx.storage.sql
-        .exec(`SELECT 1 FROM cf_agents_jobs WHERE time <= ?1 LIMIT 1`, Date.now())
-        .toArray().length > 0;
+        .exec(`SELECT 1 FROM runs WHERE status = 'running' AND batched_into IS NULL LIMIT 1`)
+        .toArray().length > 0
+    ) {
+      try {
+        await this.ensurePiEngine().ensureStarted();
+      } catch (error) {
+        if (!(error instanceof PiCrashLoopError)) throw error;
+      }
+      if (this.destroying || this.storageGeneration !== generation) return;
+    }
 
-    const engine = this.ensurePiEngine();
-    await engine.ensureStarted();
-    if (this.destroying || this.storageGeneration !== generation) return;
-    await engine.lifecycle.alarm();
+    const ran = await this.alarmJobs.runDue((job) => this.runAlarmJob(job, generation));
     if (this.destroying || this.storageGeneration !== generation) return;
 
-    // On a lifecycle-driven alarm (such as a 30s `pi-wake` heartbeat), only run periodic
-    // maintenance if periodic work is actually due. On a direct/legacy `alarm()` invocation
-    // with no due lifecycle jobs, run periodic maintenance as before.
+    // On an alarm for other jobs (such as pi's recovery tick), only run periodic maintenance if
+    // periodic work is actually due. On an alarm with no due job (a legacy or stray alarm), run it
+    // as before: it re-arms whatever is owed.
     if (
       !this.periodicRanInAlarm &&
-      (!hadDueLifecycleJob || (await this.hasDuePeriodicWork(Date.now(), cfg)))
+      (ran.length === 0 || (await this.hasDuePeriodicWork(Date.now(), cfg)))
     ) {
       await this.runPeriodicTasks();
     }
   }
 
-  async onJob(context: LifecycleJobContext): Promise<void> {
+  /**
+   * The crash-loop breaker stopped pi's wake: its recovery died `strikes` times in a row (typically out of
+   * memory). Fail the runs pi was working on, and say why.
+   */
+  private async failRunsForCrashLoop(strikes: number): Promise<void> {
     if (this.destroying) return;
     this.ensureSql();
-    switch (context.job.fn) {
+    const sql = this.ctx.storage.sql;
+    const error = {
+      code: "recovery_crash_loop",
+      message: "The run was stopped: recovering it crashed the agent repeatedly (likely out of memory).",
+    };
+    const runs = sql
+      .exec<{ id: string }>(`SELECT id FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL`)
+      .toArray();
+    const cfg = this.readConfigOrNull();
+    recordCamelRunAnalytics(this.env.ANALYTICS, {
+      event: "pi_recovery_crash_loop",
+      tenantId: cfg?.tenantId ?? "",
+      agentId: cfg?.id ?? "",
+      runId: runs[0]?.id,
+      errorCode: error.code,
+      errorSummary: `${strikes} consecutive recoveries ended with the isolate dying`,
+    });
+    for (const { id } of runs) {
+      const failed = sql.exec(
+        `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
+        JSON.stringify(error),
+        Date.now(),
+        id,
+      );
+      if (!failed.rowsWritten) continue;
+      sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
+      this.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
+      this.recordTerminalRunAnalytics(id);
+      if (cfg) {
+        void getTenantStub(this.env, cfg.tenantId).releaseSlot(id).catch(() => {});
+      }
+      const rec = this.materializeRunRecord(id);
+      const followerIds = this.followerIdsFor(id);
+      this.finalizeFollowers(rec, followerIds);
+      this.notifyRunWaiters(id);
+      for (const fid of followerIds) this.notifyRunWaiters(fid);
+    }
+    this.activeRunId = null;
+  }
+
+  private async runAlarmJob(job: AlarmJob, generation: number): Promise<AlarmJobOutcome> {
+    if (this.destroying || this.storageGeneration !== generation) return "keep";
+    this.ensureSql();
+    if (PiHarnessHost.owns(job.fn)) {
+      const engine = this.ensurePiEngine();
+      try {
+        await engine.ensureStarted();
+        return await engine.harness.dispatch();
+      } catch (error) {
+        if (error instanceof PiCrashLoopError) return "keep"; // the breaker already stopped the wake
+        throw error;
+      }
+    }
+    switch (job.fn) {
       case "camelrun_periodic":
         this.periodicRanInAlarm = true;
         await this.runPeriodicTasks();
@@ -1854,14 +2155,15 @@ export class AgentDO extends DurableObject<Env> {
         await this.runDreamJob();
         return;
       case "camelrun_idle_compact":
-        await this.runIdleCompactionJob(context.job.payload);
+        await this.runIdleCompactionJob(job.payload);
         return;
     }
+    console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);
   }
 
   /**
    * Dream consolidation and idle compaction each make a model call, so they run as their own
-   * lifecycle jobs: the periodic job only decides they are due and pushes them, and returns in
+   * alarm jobs: the periodic job only decides they are due and pushes them, and returns in
    * milliseconds instead of holding the job slot (and delaying input expiry, VM lease reaping and
    * schedules) for the length of a model call.
    */
@@ -1871,19 +2173,16 @@ export class AgentDO extends DurableObject<Env> {
     payload?: unknown,
     time: number = Date.now(),
   ): Promise<void> {
-    const engine = this.ensurePiEngine();
-    await engine.ensureStarted();
     // A job already deferred into the future (busy retry) must not be pulled back to "now" by the
     // next periodic tick, or a long run would turn the retry into a busy loop.
-    const existing = engine.lifecycle.jobs.get(id);
+    const existing = this.alarmJobs.get(id);
     if (existing && existing.time > Date.now() && existing.time >= time) return;
-    await engine.lifecycle.jobs.push({
+    await this.alarmJobs.push({
       id,
       fn,
       time,
       ...(payload !== undefined ? { payload } : {}),
-      singleflight: true,
-      hungTimeoutSeconds: MAINTENANCE_JOB_HUNG_TIMEOUT_S,
+      retry: "best-effort", // dream and idle compaction: a model call that can wait for the next tick
     });
   }
 
@@ -1967,22 +2266,15 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
 
     try {
-      // 1. Expire stale pending human inputs
+      // 1. Safety net: mark overdue pending inputs expired. pi expires them (its parked call wakes at its
+      // deadline and the run continues); this never fails or aborts a run.
       const expiredInputs = this.ctx.storage.sql
-        .exec<{
-          id: string;
-          run_id: string;
-          tool_call_id: string;
-          prompt_json: string | null;
-        }>(
-          `SELECT id, run_id, tool_call_id, prompt_json FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
+        .exec<{ id: string; run_id: string }>(
+          `SELECT id, run_id FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
           now,
         )
         .toArray();
-      for (const inp of expiredInputs) {
-        await this.expirePendingInputRow(inp, now);
-        if (stopping()) return;
-      }
+      for (const inp of expiredInputs) this.expirePendingInputRow(inp);
 
       this.reportStalledRuns(now);
       this.ctx.waitUntil(this.drainRunQueue());
@@ -2101,6 +2393,8 @@ export class AgentDO extends DurableObject<Env> {
       // retry charge-owed rows whose delivery to TenantDO failed.
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
+      if (stopping()) return;
+      await this.drainParentNotifications(now);
       if (stopping()) return;
       this.reconcilePendingChannelReplies(false, now);
       await this.deliverDueAppWebhooks(now, stopping);
@@ -2617,7 +2911,152 @@ export class AgentDO extends DurableObject<Env> {
     if (typeof body.prompt !== "string") {
       throw new ApiError(400, "invalid_request", "`prompt` must be a string");
     }
+    // A new request lifts the crash-loop seal (queue drains do not): it is the caller's retry.
+    this.ensurePiEngine().harness.clearCrashLoop();
     return this.enqueueOrRunPi(body, hints);
+  }
+
+  // ---- Delegation: a child run tells the parked parent task when it settles ----
+
+  /**
+   * `startRun` for a parent agent that parks its tool call on the run. The run always starts without waiting; when it
+   * settles (or needs input) this object delivers `ChildRunSettled` to the parent task through the durable outbox in
+   * `pi/parent-notify-outbox.ts`. Only callable by a Worker holding the object's stub, never from the HTTP API.
+   */
+  async startDelegatedRun(
+    body: StartRunInput,
+    parent: { agentId: string; taskId: number; tenantId: string },
+  ): Promise<RunRecord> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (parent.tenantId !== cfg.tenantId) {
+      throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
+    }
+    const rec = await this.startRun({ ...body, wait: false });
+    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    return rec;
+  }
+
+  /** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
+  async watchChildRun(
+    runId: string,
+    parent: { agentId: string; taskId: number; tenantId: string },
+  ): Promise<RunRecord> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (parent.tenantId !== cfg.tenantId) {
+      throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
+    }
+    const rec = this.materializeRunRecord(runId);
+    // A run that already settled is answered by this return value; nothing will signal the parent.
+    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    return rec;
+  }
+
+  private watchRunForParent(
+    runId: string,
+    parent: { agentId: string; taskId: number },
+    tenantId: string,
+  ): void {
+    this.mayHaveParentNotifications = true;
+    enqueueParentNotification(this.ctx.storage.sql, {
+      runId,
+      parentTaskId: parent.taskId,
+      parentAgentId: parent.agentId,
+      tenantId,
+    });
+    // The run may already be settled: deliver now, and keep an alarm for the retry.
+    this.ctx.waitUntil(this.drainParentNotifications());
+    this.ctx.waitUntil(this.scheduleNextAlarm());
+  }
+
+  private parentNotifyDrain: Promise<void> | null = null;
+  /**
+   * Whether `parked_waits` / `parent_notifications` may hold a row. False once a probe found them empty and set
+   * true by every write, so an agent that never delegated costs no SQL read per alarm decision (an empty-table
+   * probe still counts as a row read on Cloudflare's meter).
+   */
+  private mayHaveParkedWaits = true;
+  private mayHaveParentNotifications = true;
+
+  private parkedWaitsExist(): boolean {
+    if (!this.mayHaveParkedWaits) return false;
+    const found = this.ctx.storage.sql.exec(`SELECT 1 FROM parked_waits LIMIT 1`).toArray().length > 0;
+    this.mayHaveParkedWaits = found;
+    return found;
+  }
+
+  private parentNotificationsExist(): boolean {
+    if (!this.mayHaveParentNotifications) return false;
+    const found = hasParentNotifications(this.ctx.storage.sql);
+    this.mayHaveParentNotifications = found;
+    return found;
+  }
+
+  private drainParentNotifications(now = Date.now()): Promise<void> {
+    if (this.destroying || !this.sqlReady) return Promise.resolve();
+    if (this.parentNotifyDrain) return this.parentNotifyDrain;
+    if (!this.parentNotificationsExist()) return Promise.resolve();
+    const generation = this.storageGeneration;
+    const stopping = () => this.destroying || this.storageGeneration !== generation;
+    const work = deliverDueParentNotifications(
+      this.ctx.storage.sql,
+      now,
+      (row) => this.deliverParentNotification(row),
+      stopping,
+    )
+      .catch((error) => {
+        console.warn("Parent notification drain failed", error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        this.parentNotifyDrain = null;
+        if (!stopping()) void this.scheduleNextAlarm();
+      });
+    this.parentNotifyDrain = work;
+    return work;
+  }
+
+  private async deliverParentNotification(row: ParentNotification): Promise<ParentDeliveryOutcome> {
+    const cfg = this.requireConfig();
+    return getAgentStub(this.env, row.parentAgentId).deliverChildRunSettled({
+      tenantId: row.tenantId,
+      parentTaskId: row.parentTaskId,
+      runId: row.runId,
+      childAgentId: cfg.id,
+      status: row.status,
+    });
+  }
+
+  /**
+   * Parent side of the outbox: a child run settled, so signal the parked tool call that waits for it.
+   *
+   * Nothing in pi authenticates a signal, so this does: the message must name this agent's own tenant and a child this
+   * agent created (its `children` table, written before the child run starts). A child of another tenant, or an
+   * agent that was never delegated to, is `rejected`. Idempotent: pi answers `duplicate` to a second delivery.
+   */
+  async deliverChildRunSettled(msg: {
+    tenantId: string;
+    parentTaskId: number;
+    runId: string;
+    childAgentId: string;
+    status: string;
+  }): Promise<ParentDeliveryOutcome> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return "not_found";
+    if (msg.tenantId !== cfg.tenantId) return "rejected";
+    const owned = this.ctx.storage.sql
+      .exec(`SELECT 1 FROM children WHERE child_agent_id = ?1 LIMIT 1`, msg.childAgentId)
+      .toArray();
+    if (owned.length === 0) return "rejected";
+    if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
+    const result = await this.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, {
+      runId: msg.runId,
+      childAgentId: msg.childAgentId,
+      status: msg.status,
+      at: Date.now(),
+    });
+    return result === "invalid" ? "rejected" : result;
   }
 
   async appendPassiveNote(text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> {
@@ -2680,6 +3119,7 @@ export class AgentDO extends DurableObject<Env> {
   }> {
     this.ensureSql();
     const res = await this.ensurePiEngine().abortRuns(body);
+    this.ctx.waitUntil(this.drainParentNotifications());
     for (const runId of res.cancelledRunIds) {
       const followers = this.followerIdsFor(runId);
       if (followers.length > 0) {
@@ -2723,7 +3163,7 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private ensureWatchingActiveRun(): void {
-    if (this.piEngine?.lifecycle.isStarted()) {
+    if (this.piEngine?.harness.isOpen()) {
       this.piEngine.ensureWatchingActiveRun();
       return;
     }
@@ -2971,11 +3411,7 @@ export class AgentDO extends DurableObject<Env> {
       );
     }
     if (inp.expires_at <= Date.now()) {
-      await this.expirePendingInputRow(inp, Date.now());
-      if (!this.destroying) {
-        void this.scheduleNextAlarm();
-        this.ctx.waitUntil(this.drainRunQueue());
-      }
+      this.expirePendingInputRow(inp);
       throw new ApiError(410, "input_expired", `Input '${inputId}' has expired`);
     }
 
@@ -3279,8 +3715,9 @@ export class AgentDO extends DurableObject<Env> {
       // Final safety pass in case anything settled during teardown before deleteAll() wipes SQLite.
       await this.waitForAllBillableWork();
       await reconcileAndFlush();
-      await this.ctx.storage.deleteAlarm();
+      await this.alarmJobs.clearAlarm();
       await this.ctx.storage.deleteAll();
+      this.alarmJobs.forget();
       this.storageGeneration++;
       this.cachedConfig = null;
       this.preRunHints.clear();

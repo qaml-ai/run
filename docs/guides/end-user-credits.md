@@ -1,5 +1,7 @@
 # End-user credits
 
+> **Not available in camelRun v2.** This page describes a v1 feature that the v2 runtime does not implement, on the retired `/v1` API (production answers `410 V1_OPERATION_RETIRED`). It is kept for reference. See the [v2 API reference](../../v2/docs/API_V2.md).
+
 Charge your own users for what their agents spend. camelRun keeps a balance for
 each person your app serves, gives each a daily free allowance per part of your
 product, enforces both on every model call, and tells you when someone runs low or

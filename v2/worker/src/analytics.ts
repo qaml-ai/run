@@ -4,7 +4,10 @@ export type CamelRunAnalyticsEventName =
   | "run_cancelled"
   | "model_stream_error"
   | "poisoned_image_quarantined"
-  | "agent_created";
+  | "agent_created"
+  | "pi_recovery_crash_loop"
+  | "alarm_job_failing"
+  | "alarm_job_dropped";
 
 export type CamelRunAnalyticsStatus = "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created";
 
@@ -38,6 +41,9 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   model_stream_error: "error",
   poisoned_image_quarantined: "quarantined",
   agent_created: "created",
+  pi_recovery_crash_loop: "error",
+  alarm_job_failing: "error",
+  alarm_job_dropped: "error",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */

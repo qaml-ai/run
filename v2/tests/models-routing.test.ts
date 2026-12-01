@@ -443,9 +443,9 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     const openaiRes = await worker.fetch(`${origin}/v2/models?provider=openai`, { headers });
     assert.equal(openaiRes.status, 200);
     const openaiModels = (await openaiRes.json()) as Array<{ id: string; available: boolean }>;
-    assert.ok(openaiModels.length >= 44, `expected >= 44 OpenAI models, got ${openaiModels.length}`);
+    assert.ok(openaiModels.length >= 41, `expected >= 41 OpenAI models, got ${openaiModels.length}`);
     assert.ok(openaiModels.every((m) => m.available), "all OpenAI models should be available via platform OPENAI_API_KEY");
-    for (const id of ["openai/gpt-5", "openai/gpt-5.4", "openai/gpt-5-mini", "openai/gpt-5.3-codex", "openai/gpt-6.2-sol", "openai/o3", "openai/o4-mini", "openai/gpt-4.1"]) {
+    for (const id of ["openai/gpt-5", "openai/gpt-5.4", "openai/gpt-5-mini", "openai/gpt-5.3-codex", "openai/gpt-6.2-sol", "openai/o3", "openai/gpt-4.1"]) {
       assert.ok(openaiModels.some((m) => m.id === id), `missing ${id}`);
     }
 

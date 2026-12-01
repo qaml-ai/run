@@ -1,3 +1,5 @@
+<!-- camelRun v2 note: the /v1 API documented below was retired on 2026-11-21 (production answers 410 V1_OPERATION_RETIRED). The v2 API is at https://run.camelai.com/v2; see https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md, docs/quickstart.md and docs/concepts.md. -->
+
 <!-- https://run.camelai.com/docs/quickstart.md -->
 
 # Quickstart

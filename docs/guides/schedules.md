@@ -1,5 +1,7 @@
 # Scheduled agents and email reports
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+
 Open an agent in the console and select **Schedules**. Enter its task, choose
 Daily or Weekdays, set the local time and IANA time zone, and optionally add an
 email recipient and subject. The agent needs no application process to stay

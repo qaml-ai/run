@@ -1,5 +1,7 @@
 # camelRun documentation
 
+> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](quickstart.md), [concepts](concepts.md) and the [v2 API reference](../v2/docs/API_V2.md).
+
 The hosted runtime for durable agents: you define tools in your code, and the
 runtime runs the model loop, keeps each agent's history and files, runs
 model-written code in a sandbox, and wakes agents when there is work.

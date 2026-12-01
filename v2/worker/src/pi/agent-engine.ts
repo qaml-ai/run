@@ -30,10 +30,9 @@ import {
 } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
-import { PiHarness, ROOT_SESSION } from "agents/harness/pi";
-import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
-import type { DurableObject } from "cloudflare:workers";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
@@ -62,10 +61,20 @@ import {
   agentChangeFingerprint as computeAgentChangeFingerprint,
   buildAgentChangePayload,
 } from "./agent-change.ts";
-import { createCamelFsExecutionEnv, type TmpScratchEntry } from "./camelfs-env.ts";
+import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
+import {
+  buildOutputGrade,
+  createCamelRunOutputGraderExtension,
+  normalizeOutputSchemaRetries,
+  countCorrections,
+  parseStructuredAnswer,
+  type OutputGrade,
+} from "./output-grader.ts";
 import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
-import { createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { executeAsyncWebhookTool, executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
   createCamelRunBillingExtension,
@@ -81,6 +90,8 @@ import {
   type BillingUsageEvent,
   type HumanInputRequiredEvent,
 } from "./extensions.ts";
+import { PiHarnessHost } from "./harness-host.ts";
+import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import { ensurePiHistoryIndexes, readPiHistoryPage } from "./history.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import {
@@ -95,7 +106,9 @@ import {
   type MappedHistoryResult,
 } from "./migrate.ts";
 import {
+  assertPlatformModelPriced,
   buildPiModels,
+  hasKnownModelPrice,
   calculatePiCostUsd,
   completePiModel,
   createProviderRequestExtension,
@@ -157,7 +170,8 @@ export interface PiPendingInputMetadata {
 }
 
 export interface PiAgentHost {
-  readonly durableObject: DurableObject<Env>;
+  /** The object's alarm jobs; pi's wake jobs live there beside camelRun's own. */
+  readonly alarmJobs: AlarmJobs;
   readonly env: Env;
   readonly ctx: DurableObjectState;
   getConfig(): AgentConfig;
@@ -165,7 +179,13 @@ export interface PiAgentHost {
   isDestroying(): boolean;
   ensureAgentRepository(): Promise<{ repoId: string; lineage: string; branch: string }>;
   hasWebSocketTool(name: string): boolean;
-  invokeWebSocketTool(name: string, args: Record<string, unknown>, callId: string): Promise<unknown>;
+  /** Sends a tool call to the client socket that registered `name`; `onSocket` runs first with that socket's id. */
+  dispatchWebSocketTool(
+    name: string,
+    args: Record<string, unknown>,
+    callId: string,
+    onSocket: (socketId: string) => void,
+  ): void;
   recordAndBroadcastEvent(
     runId: string | null,
     type: string,
@@ -188,6 +208,17 @@ export interface PiAgentHost {
   /** Runs synchronously inside the terminal run SQLite transaction when a run transitions to terminal. */
   onRunTerminalInTx?(runId: string, replyText: string): void;
   onRunSettled?(runId: string): void;
+  /** pi's recovery crashed repeatedly and its wake was stopped: fail the runs it was working on. */
+  failRunsForCrashLoop(strikes: number): void | Promise<void>;
+  /** A tool call parked on a signal until `untilAt`: the run watch leaves the run alone meanwhile. */
+  markParked?(
+    taskId: number,
+    runId: string,
+    kind: string,
+    untilAt: number,
+    extra?: { callId?: string; detail?: string },
+  ): void;
+  clearParked?(taskId: number, answered?: boolean): void;
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 
@@ -216,6 +247,8 @@ interface ActiveRunTracker {
   startedAt: number;
   actor?: string;
   outputSchema: Record<string, unknown> | null;
+  /** Corrective retries for an invalid answer (null: default). See `output-grader.ts`. */
+  outputSchemaRetries: number | null;
   spendLimitUsd: number | null;
   usage: RunUsage;
   /** Settled/reported USD spend from delegated child runs; counted against spendLimitUsd without double-billing TenantDO. */
@@ -264,6 +297,7 @@ type ActiveRunRow = {
   status: string;
   actor: string | null;
   output_schema_json: string | null;
+  output_schema_retries: number | null;
   spend_limit_usd: number | null;
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
@@ -288,21 +322,8 @@ function commonPrefixLength(left: string, right: string): number {
 }
 
 function tryParseStructuredOutput(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced?.[1]) {
-      try {
-        return JSON.parse(fenced[1].trim());
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
+  const parsed = parseStructuredAnswer(text);
+  return parsed.ok ? parsed.value : null;
 }
 
 function formatCustomToolOutput(result: unknown): ToolExecutionResult {
@@ -358,18 +379,16 @@ function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetada
 /**
  * Pi durable agent engine owned lazily by `AgentDO`.
  *
- * Composes `Lifecycle` (`agents/lifecycle`) + `PiHarness` (`agents/harness/pi`) over
- * `openPiSessionStore(ctx.storage, { prefix: "pi_" })`.
+ * Opens pi-durable directly (`PiHarnessHost`, over `openDurableObjectSqliteStorage(ctx.storage,
+ * { prefix: "pi_" })`) and wakes it through the object's alarm jobs.
  */
 export class PiAgentEngine {
-  readonly lifecycle: Lifecycle<Env>;
-  readonly harness: PiHarness;
+  readonly harness: PiHarnessHost;
 
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
   private activeTracker: ActiveRunTracker | null = null;
-  private startPromise: Promise<void> | null = null;
   private rootReady = false;
   private historyIndexesReady = false;
   private installedCustomFingerprint = "";
@@ -430,10 +449,18 @@ export class PiAgentEngine {
 
   constructor(host: PiAgentHost) {
     this.host = host;
-    this.lifecycle = new Lifecycle<Env>(host.durableObject);
-
-    this.harness = new PiHarness({
-      harness: async ({ storage, onWake }) => {
+    this.harness = new PiHarnessHost({
+      ctx: host.ctx,
+      jobs: host.alarmJobs,
+      isDestroying: () => host.isDestroying(),
+      onIdle: () => host.scheduleNextAlarm(),
+      kv: {
+        get: (k) => host.ctx.storage.sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?1", k).toArray()[0]?.v,
+        set: (k, v) => void host.ctx.storage.sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)", k, v),
+        delete: (k) => void host.ctx.storage.sql.exec("DELETE FROM runtime_kv WHERE k = ?1", k),
+      },
+      onCrashLoop: (strikes) => host.failRunsForCrashLoop(strikes),
+      open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
         if (!this.currentModels) {
           this.currentModels = await buildPiModels({
@@ -501,21 +528,12 @@ export class PiAgentEngine {
           BG,
         );
       },
-      defaults: {},
     });
-
-    this.lifecycle.use(this.harness);
   }
 
   async ensureStarted(): Promise<void> {
-    if (!this.lifecycle.isStarted()) {
-      this.startPromise ??= this.lifecycle.start().catch((err) => {
-        this.startPromise = null;
-        throw err;
-      });
-      await this.startPromise;
-    }
-    // If the DO was evicted mid-run and woken by `pi-wake`, rehydrate the active run tracker
+    if (!this.harness.isOpen()) await this.harness.pi();
+    // If the DO was evicted mid-run and woken by its pi wake alarm, rehydrate the active run tracker
     // so post-eviction billing, spend limits, outputSchema, and terminal settlement continue.
     const tracker = this.activeTracker ?? this.getOrRehydrateActiveTracker();
     if (tracker?.recovered && !tracker.settled && !tracker.pausedForInput) {
@@ -559,7 +577,7 @@ export class PiAgentEngine {
 
   async steerActiveRun(prompt: string, steerRunId: string, actor?: string): Promise<void> {
     await this.ensureStarted();
-    await this.harness.session(ROOT_SESSION).steer(prompt, {
+    await this.harness.steer(prompt, {
       operationId: steerRunId,
       entry: {
         kind: CamelRunUserEntry.kind,
@@ -575,7 +593,7 @@ export class PiAgentEngine {
     if (!this.host.readConfigOrNull()) return null;
 
     const row = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, spend_limit_usd, baseline_entry_id, pi_progress_json
+      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -588,7 +606,7 @@ export class PiAgentEngine {
     this.activeTracker = tracker;
     if (isRunning) {
       this.host.setActiveRunId(row.id);
-      if (this.lifecycle.isStarted()) {
+      if (this.harness.isOpen()) {
         this.trackSubmissionSettlement(tracker, this.host.hasEventSubscribers());
       }
     }
@@ -625,6 +643,7 @@ export class PiAgentEngine {
       startedAt: existingRec.startedAt,
       actor: row.actor ?? undefined,
       outputSchema: row.output_schema_json ? JSON.parse(row.output_schema_json) : null,
+      outputSchemaRetries: row.output_schema_retries ?? null,
       spendLimitUsd: row.spend_limit_usd ?? null,
       usage: { ...existingRec.usage },
       delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
@@ -703,7 +722,6 @@ export class PiAgentEngine {
     this.installedCustomFingerprint = "";
     this.tmpEntries.clear();
     await this.harness.dispose().catch(() => {});
-    await this.lifecycle.dispose().catch(() => {});
   }
 
   private async getResolvedSkills(): Promise<SkillRecord[]> {
@@ -999,6 +1017,14 @@ export class PiAgentEngine {
 
     const host = this.host;
     const getActiveRunId = () => this.getOrRehydrateActiveTracker()?.runId;
+    const parkMarker: ParkMarker = {
+      mark: (info) =>
+        host.markParked?.(info.taskId, getActiveRunId() ?? "", info.kind, info.until, {
+          callId: info.callId,
+          ...(info.detail ? { detail: info.detail } : {}),
+        }),
+      clear: (taskId, answered) => host.clearParked?.(taskId, answered),
+    };
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
       tools.push(
@@ -1013,6 +1039,27 @@ export class PiAgentEngine {
             const curCfg = host.getConfig();
             const runId = getActiveRunId() ?? `run_${api.conversationId}`;
             let result: unknown;
+            if (spec.url && spec.async) {
+              const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {} };
+              return executeAsyncWebhookTool({
+                name: spec.name,
+                api,
+                context,
+                marker: parkMarker,
+                spec,
+                mintCallback: async (expiresAtMs) => ({
+                  url: toolCallbackUrl(host.env, api.callId),
+                  token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
+                }),
+                post: (callback) =>
+                  callWebhookTool(
+                    spec,
+                    { ...payload, callback: { ...callback, method: "POST" } },
+                    { env: host.env, agentId: curCfg.id, runId, signal: context.abortSignal },
+                  ),
+                format: formatCustomToolOutput,
+              });
+            }
             if (spec.url) {
               result = await executeWebhookTool(
                 spec,
@@ -1031,11 +1078,16 @@ export class PiAgentEngine {
                 },
               );
             } else if (host.hasWebSocketTool(spec.name)) {
-              result = await host.invokeWebSocketTool(
-                spec.name,
-                (args ?? {}) as Record<string, unknown>,
-                api.callId,
-              );
+              return executeWebSocketTool({
+                name: spec.name,
+                args: (args ?? {}) as Record<string, unknown>,
+                api,
+                context,
+                marker: parkMarker,
+                hasSocket: (n) => host.hasWebSocketTool(n),
+                dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
+                format: formatCustomToolOutput,
+              });
             } else {
               throw new Error(
                 `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
@@ -1103,6 +1155,25 @@ export class PiAgentEngine {
       );
     }
 
+    if (!snap.extension("camelrun-output-grader")) {
+      this.registry.install(
+        createCamelRunOutputGraderExtension({
+          getGradingConfig: () => {
+            const tracker = this.getOrRehydrateActiveTracker();
+            if (!tracker?.outputSchema) return null;
+            return {
+              schema: tracker.outputSchema,
+              maxRetries: normalizeOutputSchemaRetries(tracker.outputSchemaRetries),
+            };
+          },
+          onGraded: (ev) => {
+            const runId = this.getOrRehydrateActiveTracker()?.runId;
+            if (runId) this.host.recordAndBroadcastEvent(runId, "output_graded", { runId, ...ev });
+          },
+        }),
+      );
+    }
+
     if (!snap.extension("camelrun-billing")) {
       this.registry.install(
         createCamelRunBillingExtension({
@@ -1142,6 +1213,7 @@ export class PiAgentEngine {
           },
           onInputRequired: (ev) => this.handleInputRequired(ev),
           onInputCancelled: (inputId) => this.handleInputCancelled(inputId),
+          onInputExpired: (inputId) => this.handleInputExpired(inputId),
         }),
       );
     }
@@ -1205,6 +1277,11 @@ export class PiAgentEngine {
           env: this.host.env,
           getConfig: () => this.host.getConfig(),
           getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
+          onPark: ({ taskId, kind, until }) => {
+            const runId = this.getOrRehydrateActiveTracker()?.runId;
+            if (runId) this.host.markParked?.(taskId, runId, kind, until);
+          },
+          onUnpark: (taskId) => this.host.clearParked?.(taskId),
           getRemainingBudgetUsd: () => {
             const tracker = this.getOrRehydrateActiveTracker();
             if (!tracker) return undefined;
@@ -1341,6 +1418,11 @@ export class PiAgentEngine {
     if (!snap.extension("camelrun-mcp")) {
       this.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
     }
+    // Hooks run in install order: fit every tool result's images to the model's limits before
+    // camelrun-image-storage moves them to R2.
+    if (!snap.extension("fit-images")) {
+      this.registry.install(createFitImagesExtension(createCloudflareImageProcessor(this.host.env.IMAGES)));
+    }
     if (!snap.extension("camelrun-image-storage")) {
       this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined));
     }
@@ -1358,6 +1440,7 @@ export class PiAgentEngine {
         getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? "",
         getActor: () => this.getOrRehydrateActiveTracker()?.actor,
         onInputRequired: (ev) => this.handleInputRequired(ev),
+        onInputExpired: (inputId) => this.handleInputExpired(inputId),
         onDiscoveryError: () => {
           hadDiscoveryError = true;
         },
@@ -1391,6 +1474,7 @@ export class PiAgentEngine {
       undefined,
       cfg.keyScope ?? null,
     );
+    assertPlatformModelPriced(cfg.model, resolved.isByok);
     if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
       if ((profile?.balanceUsd ?? 0) <= 0) {
@@ -1625,6 +1709,37 @@ export class PiAgentEngine {
     );
   }
 
+  /**
+   * pi owns the expiry of human input: its parked tool or gate woke past `until` and is about to return the
+   * expired result, so the run goes on (docs/guides/human-input.md: "the runtime answers for the person, and
+   * the model goes on with its turn"). Mark the row expired and say so, exactly once, then put the run back
+   * to running. Replay-safe: a rerun finds the row resolved and the run running, and does nothing.
+   */
+  async handleInputExpired(inputId: string): Promise<void> {
+    try {
+      const sql = this.host.ctx.storage.sql;
+      const row = sql
+        .exec<{ run_id: string; status: string }>(`SELECT run_id, status FROM inputs WHERE id = ?1 LIMIT 1`, inputId)
+        .toArray()[0];
+      if (!row) return;
+      const won = sql.exec(
+        `UPDATE inputs SET status = 'expired', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
+        inputId,
+      ).rowsWritten > 0;
+      if (won) {
+        this.host.recordAndBroadcastEvent(row.run_id, "input_resolved", { id: inputId, status: "expired" });
+      } else if (row.status !== "expired") {
+        return; // answered or cancelled: that path owns the run
+      }
+      const paused = sql
+        .exec(`SELECT 1 FROM runs WHERE id = ?1 AND status = 'input_required' LIMIT 1`, row.run_id)
+        .toArray().length > 0;
+      if (paused) await this.resumeRunAfterInput(row.run_id, inputId, this.host.getConfig());
+    } catch (error) {
+      console.error("input expiry bookkeeping failed", inputId, error);
+    }
+  }
+
   private findMostRecentActiveRunId(): string | null {
     const row = this.host.ctx.storage.sql
       .exec<{ id: string }>(
@@ -1828,9 +1943,17 @@ export class PiAgentEngine {
       return { userInput: prompt, verifiedFiles: [] };
     }
     const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
+    // Fit image attachments to the conversation model's limits (pi-durable `fitImage`), unless the
+    // model cannot take images, which keeps the fixed-side resize of oversize images.
+    const modelRef = parsePiModelRef(cfg.model, this.host.env);
+    const model = this.currentModels?.getModel(modelRef.provider, modelRef.modelId);
+    const fit = model && !model.input.includes("image")
+      ? undefined
+      : { limits: imageLimits(model), processor: createCloudflareImageProcessor(this.host.env.IMAGES) };
     const verified = await verifyRunFiles(cfs, refs, {
       env: this.host.env,
       tenantId: cfg.tenantId,
+      ...(fit ? { fit } : {}),
     });
 
     const blocks: (TextContent | ImageContent)[] = [];
@@ -1873,7 +1996,7 @@ export class PiAgentEngine {
       tracker.aborted ||
       tracker.watchHandle ||
       tracker.watchStarting ||
-      !this.lifecycle.isStarted()
+      !this.harness.isOpen()
     ) {
       return;
     }
@@ -2116,7 +2239,7 @@ export class PiAgentEngine {
       await tracker.watchProcessing?.catch(() => {});
       await this.refreshRunSubmission(tracker);
       if (tracker.lastEntryId === null || tracker.settling || tracker.settled || tracker.aborted) return;
-      const watch = await this.harness.session(ROOT_SESSION).watch({
+      const watch = await this.harness.watch({
         from: (tracker.lastEntryId + 1) as EntryId,
         min: 1,
         max: RUN_ENTRY_PAGE_SIZE,
@@ -2216,7 +2339,7 @@ export class PiAgentEngine {
         if (attachWatch && !tracker.watchHandle) {
           await this.startWatchForTracker(tracker).catch(() => {});
         }
-        const result = await this.harness.wait(tracker.runId, { session: ROOT_SESSION });
+        const result = await this.harness.wait(tracker.runId);
 
         // Give the last watch publication a chance to flush, then finish from Pi's committed transcript.
         tracker.settling = true;
@@ -2255,7 +2378,8 @@ export class PiAgentEngine {
         if (result.status === "done" && !postRunSpendError) {
           const text = result.text || tracker.accumulatedText;
           const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
-          this.finishTrackedRun(tracker, { status: "completed", text, output });
+          const outputGrade = tracker.outputSchema ? await this.gradeFinalAnswer(tracker, tracker.outputSchema, text) : undefined;
+          this.finishTrackedRun(tracker, { status: "completed", text, output, outputGrade });
         } else {
           const isCancelled =
             !postRunSpendError &&
@@ -2386,9 +2510,31 @@ export class PiAgentEngine {
     }
   }
 
+  /** Final grade of a run's answer: a pure re-check of the answer that stood, plus the durable retry count. */
+  private async gradeFinalAnswer(
+    tracker: ActiveRunTracker,
+    schema: Record<string, unknown>,
+    text: string,
+  ): Promise<OutputGrade> {
+    const maxRetries = normalizeOutputSchemaRetries(tracker.outputSchemaRetries);
+    let retries = 0;
+    try {
+      const conv = await this.getRootConversation();
+      if (conv) {
+        retries = await countCorrections(
+          (query, limit, cursor) => conv.entries(query, limit, cursor, BG),
+          tracker.answerEntryId ?? undefined,
+        );
+      }
+    } catch {
+      // A failed scan only understates `retries`; the verdict comes from the answer itself.
+    }
+    return buildOutputGrade(text, schema, retries, maxRetries);
+  }
+
   private finishTrackedRun(
     tracker: ActiveRunTracker,
-    terminal: { status: "completed"; text: string; output: unknown } |
+    terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } |
       { status: "failed" | "cancelled"; error: { code: string; message: string } },
   ): void {
     const completed = terminal.status === "completed";
@@ -2400,7 +2546,7 @@ export class PiAgentEngine {
         `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
-             pi_progress_json = NULL, settlement_enqueued_at = ?8
+             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
         terminal.status,
         completed ? terminal.text : tracker.accumulatedText,
@@ -2411,6 +2557,7 @@ export class PiAgentEngine {
         completed ? null : JSON.stringify(terminal.error),
         endedAt,
         tracker.runId,
+        completed && terminal.outputGrade ? JSON.stringify(terminal.outputGrade) : null,
       );
       if (updated.rowsWritten === 0) return;
       didFinish = true;
@@ -2468,6 +2615,7 @@ export class PiAgentEngine {
           runId: tracker.runId,
           text: terminal.text,
           output: terminal.output,
+          ...(terminal.outputGrade ? { outputGrade: terminal.outputGrade } : {}),
           usage: tracker.usage,
         });
       } else {
@@ -2518,6 +2666,7 @@ export class PiAgentEngine {
     actor?: string;
     files: Array<{ lineage: string; file: RunFile }>;
     outputSchema: Record<string, unknown> | null;
+    outputSchemaRetries?: number | null;
     maxSteps?: number;
     spendLimitUsd: number | null;
     keyScope?: string | null;
@@ -2573,6 +2722,13 @@ export class PiAgentEngine {
       hints?.prefetchedProvider,
       effectiveScope,
     );
+
+    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model)) {
+      return failImmediately(
+        "model_price_unknown",
+        `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
+      );
+    }
 
     if (!cfg.model.startsWith("mock") && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =
@@ -2636,6 +2792,7 @@ export class PiAgentEngine {
         startedAt: runRow?.started_at ?? Date.now(),
         actor,
         outputSchema,
+        outputSchemaRetries: params.outputSchemaRetries ?? null,
         spendLimitUsd,
         usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
         delegatedCostUsd: 0,
@@ -2705,7 +2862,6 @@ export class PiAgentEngine {
           : {}),
       };
       await this.harness.submit(userInput, {
-        session: ROOT_SESSION,
         operationId: runId,
         whenBusy: "followUp",
         entry: { kind: CamelRunUserEntry.kind, data: entryData },
@@ -2777,20 +2933,17 @@ export class PiAgentEngine {
     return tracker.runId;
   }
 
-  async abortExpiredInput(inp: {
-    id: string;
-    run_id: string;
-    tool_call_id: string;
-    prompt_json: string | null;
-  }): Promise<void> {
-    await this.stopActiveTrackerForAbort(inp.run_id);
-    await this.ensureStarted();
-    await this.harness.abort({ session: ROOT_SESSION, operationId: inp.run_id }).catch(() => {});
-    await this.finalizeAbortedInputs(
-      inp.run_id,
-      [inp],
-      "Not answered: the request for input expired.",
-    );
+  /**
+   * Deliver a signal to a parked pi task (a child run that settled, a client tool result, a webhook callback).
+   * The caller has authenticated the sender; pi keeps a value that arrives before the task parks.
+   */
+  async deliverSignal<T>(
+    taskId: number,
+    token: import("@earendil-works/pi-durable").SignalToken<T>,
+    key: string,
+    value: T,
+  ): Promise<import("@earendil-works/pi-durable").SignalResult> {
+    return this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
   }
 
   async supersedePendingInputRuns(actor?: string): Promise<string[]> {
@@ -2825,7 +2978,7 @@ export class PiAgentEngine {
     }
 
     await this.ensureStarted();
-    await this.harness.abort({ session: ROOT_SESSION }).catch(() => {});
+    await this.harness.abort().catch(() => {});
     const now = Date.now();
     const closedIds: string[] = [];
     for (const paused of matching) {
@@ -2853,6 +3006,52 @@ export class PiAgentEngine {
     }
     await this.reconcileTerminalRuns();
     return closedIds;
+  }
+
+  /**
+   * The run's input is resolved (answered, or expired in pi): re-attach its tracker (also after an eviction),
+   * take its concurrency slot back, and mark it running again.
+   */
+  private async resumeRunAfterInput(runId: string, inputId: string, cfg: AgentConfig): Promise<void> {
+    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
+
+    // Re-attach or resume tracker for this run (handles both in-memory & post-eviction resume!)
+    let tracker = this.activeTracker;
+    if (!tracker || tracker.runId !== runId || tracker.settled) {
+      const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
+        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json
+         FROM runs WHERE id = ?1 LIMIT 1`,
+        runId,
+      ).one();
+      tracker = this.rehydrateTracker(runRow);
+      tracker.pausedForInput = false;
+      this.activeTracker = tracker;
+      if (this.host.hasEventSubscribers()) {
+        await this.startWatchForTracker(tracker);
+      }
+      this.trackSubmissionSettlement(tracker);
+    } else {
+      tracker.pausedForInput = false;
+      if (!tracker.watchHandle && this.host.hasEventSubscribers()) {
+        await this.startWatchForTracker(tracker);
+      }
+      if (!tracker.watchPromise) {
+        this.trackSubmissionSettlement(tracker);
+      }
+    }
+
+    if (!tracker.slotAcquired) {
+      await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
+      tracker.slotAcquired = true;
+      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
+    }
+
+    this.host.setActiveRunId(runId);
+    this.host.ctx.storage.sql.exec(`UPDATE runs SET status = 'running' WHERE id = ?1`, runId);
+    this.host.recordAndBroadcastEvent(runId, "run_resumed", {
+      runId: runId,
+      inputId: inputId,
+    });
   }
 
   async respondToInput(
@@ -2911,45 +3110,7 @@ export class PiAgentEngine {
     await this.ensureRoot(cfg);
     await this.ensureMcpExtensionReady(cfg);
 
-    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
-
-    // Re-attach or resume tracker for this run (handles both in-memory & post-eviction resume!)
-    let tracker = this.activeTracker;
-    if (!tracker || tracker.runId !== inputRow.run_id || tracker.settled) {
-      const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, spend_limit_usd, baseline_entry_id, pi_progress_json
-         FROM runs WHERE id = ?1 LIMIT 1`,
-        inputRow.run_id,
-      ).one();
-      tracker = this.rehydrateTracker(runRow);
-      tracker.pausedForInput = false;
-      this.activeTracker = tracker;
-      if (this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
-      }
-      this.trackSubmissionSettlement(tracker);
-    } else {
-      tracker.pausedForInput = false;
-      if (!tracker.watchHandle && this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
-      }
-      if (!tracker.watchPromise) {
-        this.trackSubmissionSettlement(tracker);
-      }
-    }
-
-    if (!tracker.slotAcquired) {
-      await tenantStub.acquireSlot(inputRow.run_id, cfg.id, SLOT_LEASE_TTL_MS);
-      tracker.slotAcquired = true;
-      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
-    }
-
-    this.host.setActiveRunId(inputRow.run_id);
-    this.host.ctx.storage.sql.exec(`UPDATE runs SET status = 'running' WHERE id = ?1`, inputRow.run_id);
-    this.host.recordAndBroadcastEvent(inputRow.run_id, "run_resumed", {
-      runId: inputRow.run_id,
-      inputId: inputRow.id,
-    });
+    await this.resumeRunAfterInput(inputRow.run_id, inputRow.id, cfg);
 
     const wait = body?.wait !== undefined ? Boolean(body.wait) : true;
     const settlement = wait ? this.host.waitForRunSettlement(inputRow.run_id) : undefined;
@@ -3018,9 +3179,9 @@ export class PiAgentEngine {
 
     await this.ensureStarted();
     if (body?.keepQueued && this.activeTracker) {
-      await this.harness.abort({ session: ROOT_SESSION, operationId: this.activeTracker.runId }).catch(() => {});
+      await this.harness.abort(this.activeTracker.runId).catch(() => {});
     } else {
-      await this.harness.abort({ session: ROOT_SESSION }).catch(() => {});
+      await this.harness.abort().catch(() => {});
     }
 
     const now = Date.now();
@@ -3232,7 +3393,7 @@ export class PiAgentEngine {
       return { summary: "", upToSeq: 0, compactedCount: 0 };
     }
 
-    const activeEntries = await this.harness.session(ROOT_SESSION).messages();
+    const activeEntries = await this.harness.messages();
     const contentEntries = activeEntries.filter(
       (e) => isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e),
     );
@@ -3373,7 +3534,7 @@ export class PiAgentEngine {
     const tailPage = conv ? await conv.entries({ order: "descending" }, 1, undefined, BG) : null;
     const upToSeq = Number(tailPage?.items[0]?.id ?? 0);
 
-    await this.harness.session(ROOT_SESSION).reset(summary || undefined);
+    await this.harness.reset(summary || undefined);
     this.host.recordAndBroadcastEvent(null, "context_reset", { upToSeq });
     return { ok: true, upToSeq, summary };
   }
@@ -3706,7 +3867,7 @@ export class PiAgentEngine {
     await this.ensureStarted();
     await this.refreshModels(cfg);
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
-    await this.harness.session(ROOT_SESSION).setModel({
+    await this.harness.setModel({
       provider: modelRef.provider,
       id: modelRef.modelId,
     });
@@ -3870,7 +4031,7 @@ export class PiAgentEngine {
     };
     try {
       const out = await entry.tool.execute(args as never, fakeApi as never, BG);
-      if (out && typeof out === "object" && "sleep" in out) {
+      if (out && typeof out === "object" && "kind" in out && (out.kind === "sleep" || out.kind === "wait")) {
         throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
       }
       const result = out as ToolExecutionResult;
@@ -4014,5 +4175,3 @@ export class PiAgentEngine {
     };
   }
 }
-
-export type { LifecycleJobContext };

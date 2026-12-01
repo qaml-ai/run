@@ -1,5 +1,7 @@
 # Reclaim superseded journal checkpoints
 
+> **Partly v1.** Parts of this page describe the v1 runtime (Node, Postgres, ECS, v8-exec), deleted on 2026-11-21. The v2 runtime is described in [Architecture](architecture.md), [Sandbox](sandbox.md) and [Running your own copy](self-host.md).
+
 Stage 1 removes obsolete context copies from Postgres. An operator runs this command with the runtime's
 `AGENT_DATABASE_URL`, or `AGENT_DATABASE_HOST` and `AGENT_DATABASE_SECRET_ARN` settings (including its usual TLS settings).
 Deploy the history-fallback change to all readers before applying reclaim. Forks before the newest retained

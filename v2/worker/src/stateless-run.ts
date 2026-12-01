@@ -4,7 +4,7 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { DEFAULT_MODEL_ID, addModelUsage, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
+import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import {
@@ -143,6 +143,7 @@ export async function executeStatelessRun(
   if (ref.provider !== "mock") {
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
+    assertPlatformModelPriced(model, isByok);
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (!isByok && !platformCreditReserve(env, tenantId)) {
       const profile = await getTenantStub(env, tenantId).getProfile();

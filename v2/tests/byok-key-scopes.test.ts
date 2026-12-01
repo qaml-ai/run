@@ -154,7 +154,8 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
 
   // Run 3: Org B (no key in org_b scope) MUST NOT fall back to env.ANTHROPIC_API_KEY
   const a3 = await (await req("/v2/agents/org-b-agent", "PUT", {
-    model: "anthropic/claude-sonnet-4",
+    // A catalogued (priced) model: an unpriced one would fail closed with model_price_unknown before the key check.
+    model: "anthropic/claude-sonnet-4-0",
     keyScope: "org_b",
     builtins: [],
   })).json() as { id: string };

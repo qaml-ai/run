@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "node:test";
+import { buildBillingUsageEvent } from "../worker/src/pi/extensions.ts";
+import {
+  assertPlatformModelPriced,
+  calculatePiCostUsd,
+  getModelContextWindow,
+  hasKnownModelPrice,
+  resolveTenantByokProvider,
+} from "../worker/src/pi/models.ts";
+import { resetOpenRouterPriceCache } from "../worker/src/pi/openrouter-prices.ts";
+
+const realFetch = globalThis.fetch;
+let fetchCalls = 0;
+let fetchMode: "ok" | "fail" = "ok";
+
+const MODELS_BODY = {
+  data: [
+    {
+      id: "acme/new-model-1",
+      context_length: 400_000,
+      pricing: { prompt: "0.000003", completion: "0.000015", input_cache_read: "0.0000003" },
+      architecture: { input_modalities: ["text", "image"] },
+      top_provider: { max_completion_tokens: 64_000 },
+    },
+    { id: "acme/router-x", pricing: { prompt: "-1", completion: "-1" } },
+    { id: "acme/free-model:free", context_length: 32_000, pricing: { prompt: "0", completion: "0" } },
+  ],
+};
+
+beforeEach(() => {
+  resetOpenRouterPriceCache();
+  fetchCalls = 0;
+  fetchMode = "ok";
+  globalThis.fetch = (async (input: unknown) => {
+    assert.match(String(input), /^https:\/\/openrouter\.ai\/api\/v1\/models/);
+    fetchCalls++;
+    if (fetchMode === "fail") throw new Error("network down");
+    return new Response(JSON.stringify(MODELS_BODY), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+});
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+const env = {} as never;
+const admit = (model: string) =>
+  resolveTenantByokProvider(env, "t1", model, { model, keyScope: null, credentials: null }, null);
+
+test("an unlisted OpenRouter model is admitted and billed at its fetched price", async () => {
+  const model = "openrouter/acme/new-model-1";
+  assert.equal(hasKnownModelPrice(model), false);
+  const { isByok } = await admit(model);
+  assert.equal(isByok, false);
+  assert.equal(hasKnownModelPrice(model), true);
+  assert.doesNotThrow(() => assertPlatformModelPriced(model, false));
+  assert.equal(calculatePiCostUsd(model, 1_000_000, 1_000_000), 18);
+  // 1M input of which 500k cached: 0.5M x $3 + 0.5M x $0.30
+  assert.equal(calculatePiCostUsd(model, 1_000_000, 0, 0, 500_000), 1.65);
+  assert.equal(getModelContextWindow(model), 400_000);
+  await admit(model);
+  assert.equal(fetchCalls, 1, "fresh table is not refetched");
+});
+
+test("free and router (-1) rows: free is priced at $0, negative prices stay unknown", async () => {
+  await admit("openrouter/acme/free-model:free");
+  assert.equal(hasKnownModelPrice("openrouter/acme/free-model:free"), true);
+  assert.equal(calculatePiCostUsd("openrouter/acme/free-model:free", 1e6, 1e6), 0);
+  await admit("openrouter/acme/router-x");
+  assert.equal(hasKnownModelPrice("openrouter/acme/router-x"), false);
+});
+
+test("provider-reported OpenRouter cost wins over the table; without it the table prices the tokens", () => {
+  const usage = (cost: Record<string, unknown>) =>
+    ({
+      provider: "openrouter",
+      model: "acme/new-model-1",
+      stopReason: "stop",
+      usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cost: { total: 0, ...cost } },
+    }) as never;
+  const api = { conversationId: 1, taskId: 1 } as never;
+  assert.equal(buildBillingUsageEvent(usage({ total: 0.0123, totalFromProvider: true }), api, "response").costUsd, 0.0123);
+  // A provider-reported zero (free model) stays zero.
+  assert.equal(buildBillingUsageEvent(usage({ total: 0, totalFromProvider: true }), api, "response").costUsd, 0);
+  // pi-ai computed total from fallback metadata is NOT trusted as "reported".
+  assert.equal(buildBillingUsageEvent(usage({ total: 99 }), api, "response").costUsd, calculatePiCostUsd("openrouter/acme/new-model-1", 1000, 1000));
+  // Catalogued ids ignore the reported cost, unchanged.
+  const cat = { ...(usage({ total: 5, totalFromProvider: true }) as object), model: "meta/muse-ember" } as never;
+  assert.equal(buildBillingUsageEvent(cat, api, "response").costUsd, calculatePiCostUsd("openrouter/meta/muse-ember", 1000, 1000));
+});
+
+test("a failed refresh serves the stale table", async () => {
+  const model = "openrouter/acme/new-model-1";
+  await admit(model);
+  resetOpenRouterPriceCache(); // simulate isolate restart: memo gone ...
+  // ... so seed an expired table the way the edge cache would, then fail the refresh
+  const { seedOpenRouterPrices } = await import("../worker/src/pi/openrouter-prices.ts");
+  seedOpenRouterPrices(
+    { "acme/new-model-1": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3, contextWindow: 400_000, maxTokens: 64_000, reasoning: false, inputModalities: ["text"] } },
+    Date.now() - 24 * 3600_000,
+  );
+  fetchMode = "fail";
+  fetchCalls = 0;
+  const { isByok } = await admit(model);
+  assert.equal(isByok, false);
+  assert.equal(fetchCalls, 1);
+  assert.equal(hasKnownModelPrice(model), true);
+  assert.equal(calculatePiCostUsd(model, 1_000_000, 1_000_000), 18);
+  await admit(model);
+  assert.equal(fetchCalls, 1, "failed refresh backs off instead of hammering OpenRouter");
+});
+
+test("a failed fetch with nothing cached fails closed with model_price_unknown", async () => {
+  fetchMode = "fail";
+  const model = "openrouter/acme/new-model-1";
+  await admit(model);
+  assert.equal(hasKnownModelPrice(model), false);
+  assert.throws(
+    () => assertPlatformModelPriced(model, false),
+    (e: unknown) => (e as { code?: string }).code === "model_price_unknown",
+  );
+  assert.doesNotThrow(() => assertPlatformModelPriced(model, true), "BYOK is unaffected");
+});
+
+test("catalogued ids never touch the network", async () => {
+  await admit("openrouter/meta/muse-ember");
+  await admit("azure/gpt-6.1-terra");
+  assert.equal(fetchCalls, 0);
+});
