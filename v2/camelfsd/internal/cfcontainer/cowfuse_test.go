@@ -82,6 +82,7 @@ func TestUnprivilegedCowFuseMountLazyHydrationAndDelta(t *testing.T) {
 			t.Errorf("Close failed: %v", cErr)
 		}
 	}()
+	guardFuse(t, sess)
 
 	// 1. Walk entire 51-file tree metadata: must trigger ZERO blob fetches!
 	fileCount := 0
@@ -116,6 +117,14 @@ func TestUnprivilegedCowFuseMountLazyHydrationAndDelta(t *testing.T) {
 	}
 	if got := store.fetches.Load(); got != 1 {
 		t.Fatalf("after reading README.md twice, fetches = %d, want 1", got)
+	}
+	// Mount answered one FUSE_POLL (disableKernelPoll) and the kernel sent no more for the
+	// os.ReadFile opens: an in-process open cannot freeze the runtime (see pollHackName).
+	if got := sess.Server.pollRequests.Load(); got != 1 {
+		t.Fatalf("FUSE_POLL requests = %d, want exactly 1 (from disableKernelPoll)", got)
+	}
+	if _, err := os.Stat(filepath.Join(mountDir, pollHackName)); !os.IsNotExist(err) {
+		t.Fatalf("stat %s after Mount: %v, want not exist", pollHackName, err)
 	}
 
 	// 3. Copy-on-Write modify, create, chmod, unlink, rename!

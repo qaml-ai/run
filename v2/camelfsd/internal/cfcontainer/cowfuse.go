@@ -86,6 +86,7 @@ const (
 	opAccess      uint32 = 34
 	opCreate      uint32 = 35
 	opDestroy     uint32 = 38
+	opPoll        uint32 = 40
 	opBatchForget uint32 = 42
 	opReaddirplus uint32 = 44
 	opRename2     uint32 = 45
@@ -258,7 +259,26 @@ type CowFuseServer struct {
 	writeCalls       atomic.Int64
 	blobFetches      atomic.Int64
 	blobBytesFetched atomic.Int64
+	pollRequests     atomic.Int64
+
+	// pollHackLookup makes pollHackName resolve in the root while MountWithConfig disables
+	// FUSE_POLL for the connection; see disableKernelPoll.
+	pollHackLookup atomic.Bool
 }
+
+// The Go runtime registers every file os.OpenFile returns with its epoll netpoller. On a FUSE
+// file, epoll_ctl(EPOLL_CTL_ADD) sends FUSE_POLL and waits for the answer, and the runtime makes
+// that call without leaving its P (it is not a syscall the scheduler knows about). If this same
+// process serves the mount, a garbage-collector stop-the-world that starts in that window waits
+// for the blocked P forever, while the worker that read FUSE_POLL waits for the world to restart:
+// the whole process freezes, timers included, and exit then waits on the unanswered request.
+// The kernel stops sending FUSE_POLL on a connection once it is answered ENOSYS, so
+// MountWithConfig triggers one with plain open(2)+poll(2), which do leave the P, before anything
+// can open a file through the mount. (go-fuse does the same; see its pollHack.)
+const (
+	pollHackName = ".camelfs-poll-hack"
+	pollHackIno  = ^uint64(0)
+)
 
 func (s *CowFuseServer) NegotiatedFlags() (uint32, uint32) {
 	return s.negotiatedFlags.Load(), s.negotiatedFlags2.Load()
@@ -482,10 +502,47 @@ func MountWithConfig(ctx context.Context, manifest []TreeEntry, fetcher BlobFetc
 		serveDone: make(chan error, 1),
 		usedFuser: usedFuser,
 	}
+	srv.pollHackLookup.Store(true)
 	go func() {
 		sess.serveDone <- srv.ServeConcurrent(sCtx, dev)
 	}()
+	if err := sess.disableKernelPoll(); err != nil {
+		// The mount still works; only an in-process open through it can freeze this process.
+		log.Printf("cowfuse: could not disable FUSE_POLL on %s: %v", mountDir, err)
+	}
 	return sess, nil
+}
+
+// disableKernelPoll makes the kernel send FUSE_POLL once, from raw syscalls, so that it is
+// answered ENOSYS and never sent again on this connection (see pollHackName).
+func (s *MountSession) disableKernelPoll() error {
+	defer s.Server.pollHackLookup.Store(false)
+	p := filepath.Join(s.MountDir, pollHackName)
+	var fd int
+	var err error
+	for {
+		fd, err = unix.Open(p, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("open %s: %w", pollHackName, err)
+	}
+	defer unix.Close(fd)
+	for {
+		_, err = unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("poll %s: %w", pollHackName, err)
+	}
+	if s.Server.pollRequests.Load() == 0 {
+		return fmt.Errorf("poll %s: kernel sent no FUSE_POLL", pollHackName)
+	}
+	return nil
 }
 
 func mountViaFusermount(fmPath, mountDir string) (*os.File, error) {
@@ -578,16 +635,19 @@ func (s *MountSession) Close() error {
 			}
 		}
 	}
+	// The unmount aborts the connection, so the workers' reads return ENODEV. Close the device fd
+	// only after they stop: a worker still answering a request would write to a closed fd (EBADF),
+	// or, once the number is reused by the next Mount, read and answer that mount's requests.
 	s.cancel()
-	if s.fuseDev != nil {
-		_ = s.fuseDev.Close()
-	}
 	select {
 	case err := <-s.serveDone:
 		if err != nil && !errors.Is(err, context.Canceled) && firstErr == nil {
 			firstErr = err
 		}
 	case <-time.After(2 * time.Second):
+	}
+	if s.fuseDev != nil {
+		_ = s.fuseDev.Close()
 	}
 	if s.overlayMode && s.ovOnTmpfs && s.ovStateDir != "" {
 		_ = unix.Unmount(s.ovStateDir, unix.MNT_DETACH)
@@ -1092,6 +1152,10 @@ func (s *CowFuseServer) HandlePacket(ctx context.Context, req []byte) []byte {
 
 	s.fuseRequests.Add(1)
 
+	if nodeid == pollHackIno {
+		return s.handlePollHackNode(opcode, unique, body)
+	}
+
 	switch opcode {
 	case opForget, opBatchForget:
 		return nil
@@ -1165,6 +1229,10 @@ func (s *CowFuseServer) HandlePacket(ctx context.Context, req []byte) []byte {
 			return makeErrorReply(unique, -int32(syscall.ENOENT))
 		}
 		return makeErrorReply(unique, 0)
+	case opPoll:
+		// ENOSYS makes the kernel stop sending FUSE_POLL on this connection (fc->no_poll).
+		s.pollRequests.Add(1)
+		return makeErrorReply(unique, -int32(syscall.ENOSYS))
 	case opGetxattr:
 		return makeErrorReply(unique, -int32(syscall.ENODATA))
 	case opListxattr:
@@ -1223,8 +1291,50 @@ func (s *CowFuseServer) handleInit(unique uint64, body []byte) []byte {
 	return finishReply(out, unique, 0)
 }
 
+// pollHackNode is the read-only empty file disableKernelPoll opens. It is never in s.nodes, so
+// readdir does not list it and nothing else can reach it.
+func (s *CowFuseServer) pollHackNode() *cowNode {
+	return &cowNode{ino: pollHackIno, parent: fuseRootID, name: pollHackName, mode: S_IFREG | 0o444, nlink: 1, uid: s.uid, gid: s.gid}
+}
+
+func (s *CowFuseServer) handlePollHackNode(opcode uint32, unique uint64, body []byte) []byte {
+	switch opcode {
+	case opForget, opBatchForget:
+		return nil
+	case opGetattr:
+		out := make([]byte, fuseOutHeaderSize+fuseAttrOutSize)
+		encodeAttr(out[fuseOutHeaderSize+16:], s.pollHackNode())
+		return finishReply(out, unique, 0)
+	case opOpen:
+		if len(body) >= 4 && binary.LittleEndian.Uint32(body[0:4])&uint32(syscall.O_ACCMODE) != uint32(syscall.O_RDONLY) {
+			return makeErrorReply(unique, -int32(syscall.EACCES))
+		}
+		out := make([]byte, fuseOutHeaderSize+fuseOpenOutSize)
+		binary.LittleEndian.PutUint64(out[fuseOutHeaderSize:], pollHackIno)
+		binary.LittleEndian.PutUint32(out[fuseOutHeaderSize+8:], fopenDirectIO)
+		return finishReply(out, unique, 0)
+	case opPoll:
+		s.pollRequests.Add(1)
+		return makeErrorReply(unique, -int32(syscall.ENOSYS))
+	case opRead, opFlush, opRelease, opFsync:
+		return makeErrorReply(unique, 0)
+	case opGetxattr:
+		return makeErrorReply(unique, -int32(syscall.ENODATA))
+	default:
+		return makeErrorReply(unique, -int32(syscall.EACCES))
+	}
+}
+
 func (s *CowFuseServer) handleLookup(unique, parentIno uint64, body []byte) []byte {
 	name := cString(body)
+	if parentIno == fuseRootID && name == pollHackName && s.pollHackLookup.Load() {
+		// Zero entry and attr timeouts: the kernel asks again, and gets ENOENT once the hack is done.
+		out := make([]byte, fuseOutHeaderSize+fuseEntryOutSize)
+		s.encodeEntryOut(out[fuseOutHeaderSize:], s.pollHackNode())
+		binary.LittleEndian.PutUint64(out[fuseOutHeaderSize+16:], 0)
+		binary.LittleEndian.PutUint64(out[fuseOutHeaderSize+24:], 0)
+		return finishReply(out, unique, 0)
+	}
 	s.mu.RLock()
 	parent := s.nodes[parentIno]
 	if parent == nil || !parent.isDir() {

@@ -89,9 +89,10 @@ jobs:
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
-          # The suite takes seconds; a hang (a FUSE request the kernel never answers) must fail with
-          # goroutine stacks, not eat the job's 15 min.
-          go test -timeout 4m ./...
+          # The suite takes seconds. A FUSE request a test binary never answers blocks it in the
+          # kernel where -timeout cannot end it; the script streams per-test progress and, at 6 min,
+          # prints the stuck tests and kernel stacks, aborts the FUSE connections and fails.
+          GO_TEST_WALL_SECONDS=360 scripts/go-test-ci.sh -timeout 4m ./...
           go build -o bin/camelfsd ./cmd/camelfsd
       - name: Build console SPA
         run: npm run build:console
