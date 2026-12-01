@@ -1,12 +1,14 @@
-// camelRun v2 API Worker for celld (https://github.com/denoland/celld): `celld dev` or `celld deploy`
-// from this directory. Also runs under `wrangler dev -c self-host/celld/wrangler.jsonc` from v2/.
+// camelRun v2 API Worker for celld (https://github.com/denoland/celld): `celld dev self-host/wrangler.celld.jsonc`
+// or `celld deploy` from v2/. Also runs under `wrangler dev -c self-host/wrangler.celld.jsonc`, with the camelFS
+// container on Docker.
 //
 // It differs from worker/wrangler.production.jsonc only where celld rejects a key: no images,
 // browser, analytics_engine_datasets, routes, observability or account keys, a containers entry
 // with `image` instead of `images` and `scheduling_policy`, and no code_update_strategy.
-// Set ADMIN_SECRET, VAULT_SECRET and TOOL_IDENTITY_PRIVATE_JWK as secrets (celld: .dev.vars).
+// AI and BROWSER are this Worker's own stand-ins (shims.ts), as in wrangler.jsonc.
+// Set ADMIN_SECRET, VAULT_SECRET and TOOL_IDENTITY_PRIVATE_JWK as secrets (self-host/.dev.vars).
 {
-  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2",
   "main": "index.ts",
   "compatibility_date": "2026-11-05",
@@ -15,8 +17,16 @@
     "SIGNUP_MODE": "closed",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
-    "DEFAULT_MODEL": "mock/default"
+    "DEFAULT_MODEL": "mock/default",
+    "WEB_SEARCH_DEFAULT_PROVIDER": "brave",
+    "SELF_HOST_SEARCH_PROVIDERS": "{\"ceramic\":\"brave\"}",
+    "BROWSER_KITESURF_CDP_URL": "ws://127.0.0.1:8787/devtools/browser",
+    "BROWSER_CDP_URL": ""
   },
+  "services": [
+    { "binding": "AI", "service": "camelrun-v2", "entrypoint": "AiShim" },
+    { "binding": "BROWSER", "service": "camelrun-v2", "entrypoint": "BrowserShim" }
+  ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-media" },
     { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-camelfs" }
@@ -39,7 +49,7 @@
   "containers": [
     {
       "class_name": "CamelfsContainerDO",
-      "image": "../../camelfsd/Dockerfile.cf-container",
+      "image": "../camelfsd/Dockerfile.cf-container",
       "instance_type": "standard-1",
       "max_instances": 20
     }

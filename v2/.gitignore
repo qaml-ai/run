@@ -6,6 +6,5 @@ dist/
 *.sqlite-wal
 camelfsd/bin/
 .DS_Store
-self-host/workerd/data/
 .celld/
 .dev.vars

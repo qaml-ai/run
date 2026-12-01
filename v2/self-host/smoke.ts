@@ -73,6 +73,16 @@ await check("bash", async () => {
   return r.text.replace(/\s+/g, " ").slice(0, 200);
 });
 
+await check("ai-shim", async () => {
+  // An unmapped Cloudflare provider must reach AiShim and fail there by name; nothing else answers.
+  const agent = await camel.agents.upsert("smoke-search", {
+    model: "mock/default", builtins: ["web_search"], search: { provider: "cloudflare-linkup" },
+  });
+  const run = await agent.run('[CALL:web_search {"query":"self host"}]');
+  assert(/search_provider_not_configured: Cloudflare Web Search provider 'linkup' is not mapped/.test(run.text),
+    `web_search did not reach the AI shim: ${run.text.slice(0, 400)}`);
+});
+
 await check("ws+schedule", async () => {
   const agent = await camel.agents.upsert("smoke-sched", { model: "mock/default", builtins: [] });
   const frames: string[] = [];

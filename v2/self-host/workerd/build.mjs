@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// Bundles the camelRun v2 API Worker (through v2/self-host/entry.ts) and the codemode sandbox,
-// then writes a workerd config next to them. Wrangler is used only as the bundler here
-// (`deploy --dry-run`); the result runs on the bare `workerd` binary:
+// Writes a workerd config for the self-host entry (self-host/index.ts) and the codemode sandbox, so camelRun runs on
+// the bare `workerd` binary with no wrangler or miniflare at runtime. It bundles as `npm run build:self-host` and
+// `npm run build:codemode-sandbox` do (wrangler is only the bundler), then writes dist/self-host-workerd/camelrun.capnp:
 //
-//   node self-host/workerd/build.mjs            # from v2/, after npm ci
-//   ADMIN_SECRET=... VAULT_SECRET=... workerd serve self-host/workerd/dist/camelrun.capnp --experimental
+//   npm run build:self-host:workerd               # from v2/, after npm ci
+//   cd dist/self-host-workerd && ADMIN_SECRET=... VAULT_SECRET=... workerd serve camelrun.capnp --experimental
+//
+// The config binds AI and BROWSER to the AiShim and BrowserShim entrypoints, R2 to R2ShimDO, and runs
+// CamelfsContainerDO's container on the local Docker engine. See docs/operations/self-host.md.
 //
 // Options (environment): CAMELRUN_PORT (8787), CAMELRUN_DATA (absolute dir for DO storage,
-// default self-host/workerd/data), CAMELFS_IMAGE (camelfs:selfhost), DOCKER_SOCKET
+// default dist/self-host-workerd/data), CAMELFS_IMAGE (camelfs:selfhost), DOCKER_SOCKET
 // (unix:/var/run/docker.sock), EGRESS_IMAGE (the proxy-everything image miniflare pins).
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -16,56 +19,50 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const V2 = resolve(HERE, "../..");
-const DIST = join(HERE, "dist");
+const DIST = join(V2, "dist/self-host-workerd");
 const PORT = process.env.CAMELRUN_PORT ?? "8787";
-const DATA = resolve(process.env.CAMELRUN_DATA ?? join(HERE, "data"));
+const DATA = resolve(process.env.CAMELRUN_DATA ?? join(DIST, "data"));
 const IMAGE = process.env.CAMELFS_IMAGE ?? "camelfs:selfhost";
 const SOCKET = process.env.DOCKER_SOCKET ?? "unix:/var/run/docker.sock";
-// An empty EGRESS_IMAGE omits the sidecar; ctx.container.interceptOutboundHttp then fails.
+// An empty EGRESS_IMAGE omits the sidecar; workerd then refuses to start any container.
 const EGRESS = process.env.EGRESS_IMAGE
   ?? "cloudflare/proxy-everything:3cb1195@sha256:0ef6716c52430096900b150d84a3302057d6cd2319dae7987128c85d0733e3c8";
+// 2026-04-01 or later gives each container its own PID namespace, which camelfs-cf-containerd expects.
 const COMPAT_DATE = "2026-11-05";
 
-rmSync(DIST, { recursive: true, force: true });
 mkdirSync(DIST, { recursive: true });
 mkdirSync(DATA, { recursive: true });
 
-function bundle(name, main, outdir) {
-  const config = join(DIST, `${name}.wrangler.json`);
-  writeFileSync(config, JSON.stringify({
-    name,
-    main,
-    minify: true,
-    compatibility_date: COMPAT_DATE,
-    compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-  }));
-  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", config, "--outdir", outdir], {
+// The same bundles as `npm run build:self-host` and `npm run build:codemode-sandbox`, with absolute output
+// directories: wrangler resolves a relative --outdir against the config's directory.
+function bundle(config, outdir) {
+  const dir = join(V2, "dist", outdir);
+  execFileSync("npx", ["wrangler", "deploy", "--dry-run", "-c", config, "--outdir", dir], {
     cwd: V2,
     stdio: ["ignore", "ignore", "inherit"],
-    env: { ...process.env, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? "/tmp/xdg", WRANGLER_LOG_PATH: join(DIST, "logs") },
+    env: { ...process.env, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? "/tmp/xdg", WRANGLER_LOG_PATH: join(V2, ".wrangler/logs") },
   });
-  rmSync(config);
-  const mainOut = main.split("/").pop().replace(/\.ts$/, ".js");
-  if (!readdirSync(outdir).includes(mainOut)) throw new Error(`bundle of ${main} has no ${mainOut}`);
-  return readdirSync(outdir)
+  const files = readdirSync(dir);
+  if (!files.includes("index.js")) throw new Error(`wrangler wrote no dist/${outdir}/index.js for ${config}`);
+  return files
     .filter((f) => !f.endsWith(".map") && f !== "README.md")
     .map((f) => {
       const kind = f.endsWith(".wasm") ? "wasm" : f.endsWith(".js") || f.endsWith(".mjs") ? "esModule" : null;
       if (!kind) throw new Error(`unexpected bundle output ${f}`);
-      return `(name = "${f}", ${kind} = embed "${name}/${f}")`;
+      return `(name = "${f}", ${kind} = embed "../${outdir}/${f}")`;
     })
-    // workerd treats the first module as the main one: wrangler names it after the entry file.
-    .sort((a, b) => (a.includes(`"${mainOut}"`) ? -1 : b.includes(`"${mainOut}"`) ? 1 : 0));
+    // workerd treats the first module as the main one.
+    .sort((a, b) => (a.includes('"index.js"') ? -1 : b.includes('"index.js"') ? 1 : 0));
 }
 
-const apiModules = bundle("api", join(V2, "self-host/entry.ts"), join(DIST, "api"));
-const sandboxModules = bundle("codemode", join(V2, "codemode-sandbox/src/index.ts"), join(DIST, "codemode"));
+const apiModules = bundle("self-host/wrangler.jsonc", "self-host");
+const sandboxModules = bundle("codemode-sandbox/wrangler.jsonc", "codemode-sandbox");
 
 const sqlite = (cls) => `(className = "${cls}", uniqueKey = "camelrun-v2-${cls}", enableSql = true)`;
 const text = (name, value) => `(name = "${name}", text = ${JSON.stringify(value)})`;
 const fromEnv = (name) => `(name = "${name}", fromEnvironment = "${name}")`;
 
-const capnp = `# Generated by self-host/workerd/build.mjs. Run: workerd serve camelrun.capnp --experimental
+const capnp = `# Generated by self-host/workerd/build.mjs (npm run build:self-host:workerd). Run: workerd serve camelrun.capnp --experimental
 using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
@@ -94,6 +91,15 @@ const api :Workerd.Worker = (
       text("SIGNUP_MODE", "closed"),
       text("CAMELFS_BACKEND", "cloudflare"),
       text("CAMELFS_CONTAINER_INSTANCE", "standard-1"),
+      // AI and BROWSER: the self-host stand-ins, as service bindings back into this Worker (shims.ts).
+      `(name = "AI", service = (name = "api", entrypoint = "AiShim"))`,
+      `(name = "BROWSER", service = (name = "api", entrypoint = "BrowserShim"))`,
+      text("WEB_SEARCH_DEFAULT_PROVIDER", process.env.WEB_SEARCH_DEFAULT_PROVIDER ?? "brave"),
+      text("SELF_HOST_SEARCH_PROVIDERS", process.env.SELF_HOST_SEARCH_PROVIDERS ?? JSON.stringify({ ceramic: "brave" })),
+      text("BROWSER_KITESURF_CDP_URL", process.env.BROWSER_KITESURF_CDP_URL ?? "ws://127.0.0.1:9222/devtools/browser"),
+      text("BROWSER_CDP_URL", process.env.BROWSER_CDP_URL ?? ""),
+      // Search keys and CDP headers come from workerd's environment; an unset one is left unbound.
+      ...["BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "PARALLEL_API_KEY", "BROWSER_KITESURF_CDP_HEADERS", "BROWSER_CDP_HEADERS"].map(fromEnv),
       text("R2_SHIM_BUCKETS", "MEDIA_BUCKET=camelrun-media,CAMELFS_BUCKET=camelrun-camelfs"),
       `(name = "R2_SHIM", durableObjectNamespace = "R2ShimDO")`,
       `(name = "TENANT_DO", durableObjectNamespace = "TenantDO")`,
