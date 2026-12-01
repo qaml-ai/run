@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from urllib.parse import quote
 
 import httpx
@@ -79,7 +79,9 @@ def run_body(
     max_steps: Optional[int],
     spend_limit_usd: Optional[float],
     actor: Optional[str],
+    browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    # browser_credentials: short-lived [{origin, headers?, cookies?}] for this run's browser sessions, one exact origin each.
     return compact(
         {
             "prompt": prompt,
@@ -91,6 +93,7 @@ def run_body(
             "maxSteps": max_steps,
             "spendLimitUsd": spend_limit_usd,
             "actor": actor,
+            "browserCredentials": list(browser_credentials) if browser_credentials is not None else None,
         }
     )
 

@@ -9,6 +9,7 @@ A new client for camelRun's v2 API. It shares only the package name with 0.x.
 - Keyed agents: `agents.upsert/get/list/delete`, and on the handle `run` (waits and polls until the run
   settles), `submit`, `stream` (server-sent events of one run, ending at its terminal event, with the final
   `RunRecord` as `.result`), `get_run`, `events`, `history`, `abort`, `answer_input`, `fork`, `delete`.
+  `run`, `submit` and `stream` take `browser_credentials=` (a run's short-lived browser-session credentials).
 - `runs.create` (stateless runs), `decisions.decide`, `models.list`, `tokens.*`, `webhooks.*`, `me()`.
 - `verify_webhook` (also `client.webhooks.verify`) checks `X-CamelRun-Signature` (`t=...,v1=...`,
   HMAC-SHA256), rejects stale timestamps and returns the parsed envelope.

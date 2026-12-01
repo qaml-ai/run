@@ -105,6 +105,16 @@ def test_run_without_wait_does_not_poll(api: FakeAPI, client: CamelRun) -> None:
     assert api.calls("GET", "/v2/agents/agt_1/runs/run_1") == []
 
 
+def test_submit_sends_browser_credentials(api: FakeAPI, client: CamelRun) -> None:
+    agent = handle(api, client)
+    api.add("POST", "/v2/agents/agt_1/runs", json_response(run_record("run_1", "queued")))
+    creds = [{"origin": "https://app.test", "headers": {"X-Key": "k"}}]
+    agent.submit("Log in", browser_credentials=creds)
+    body = api.body(api.calls("POST", "/v2/agents/agt_1/runs")[0])
+    assert body["browserCredentials"] == creds
+    assert "browser_credentials" not in body
+
+
 def test_run_failed_raises_with_run(api: FakeAPI, client: CamelRun) -> None:
     agent = handle(api, client)
     failed = run_record("run_1", "failed", error={"code": "model_error", "message": "upstream broke"})

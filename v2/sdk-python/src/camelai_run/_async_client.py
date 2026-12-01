@@ -304,6 +304,7 @@ class AsyncAgentHandle:
         max_steps: Optional[int] = None,
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
+        browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
         throw_on_error: bool = True,
     ) -> RunRecord:
         """Start a run. With ``wait`` (the default), return once it is no longer queued or running.
@@ -321,6 +322,7 @@ class AsyncAgentHandle:
             max_steps=max_steps,
             spend_limit_usd=spend_limit_usd,
             actor=actor,
+            browser_credentials=browser_credentials,
         )
         run = cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body))
         if wait:
@@ -344,6 +346,7 @@ class AsyncAgentHandle:
         max_steps: Optional[int] = None,
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
+        browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> RunRecord:
         """Start a run without waiting (``wait: false``); returns the queued/running record."""
         body = b.run_body(
@@ -356,6 +359,7 @@ class AsyncAgentHandle:
             max_steps=max_steps,
             spend_limit_usd=spend_limit_usd,
             actor=actor,
+            browser_credentials=browser_credentials,
         )
         return cast(RunRecord, await self._client._request("POST", f"{self._path}/runs", json=body))
 
@@ -370,6 +374,7 @@ class AsyncAgentHandle:
         max_steps: Optional[int] = None,
         spend_limit_usd: Optional[float] = None,
         actor: Optional[str] = None,
+        browser_credentials: Optional[Sequence[Mapping[str, Any]]] = None,
         throw_on_error: bool = False,
     ) -> "AsyncRunStream":
         """Start a run and iterate over its events until it settles.
@@ -388,6 +393,7 @@ class AsyncAgentHandle:
             max_steps=max_steps,
             spend_limit_usd=spend_limit_usd,
             actor=actor,
+            browser_credentials=browser_credentials,
         )
         return AsyncRunStream(self, body, throw_on_error)
 
