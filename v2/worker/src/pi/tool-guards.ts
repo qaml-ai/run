@@ -9,6 +9,7 @@ import {
   type Fetcher,
 } from "../lib/no-redirect.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
+import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
@@ -55,7 +56,7 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
 
 export async function executeWebFetch(
   args: { url: string; maxChars?: number },
-  opts?: { signal?: AbortSignal; fetcher?: Fetcher },
+  opts?: { signal?: AbortSignal; fetcher?: Fetcher; network?: NetworkPolicy },
 ): Promise<{ url: string; status: number; contentType: string; body: string }> {
   const maxChars =
     typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
@@ -64,10 +65,19 @@ export async function executeWebFetch(
   const maxBytes = Math.min(maxChars * 4, EGRESS_DEADLINES.webFetchMaxBytes);
   const fetcher: Fetcher = opts?.fetcher ?? fetch;
   const signal = withDeadline(EGRESS_DEADLINES.webFetchMs, opts?.signal);
+  const network = opts?.network;
+  // Every hop is checked, so a redirect cannot leave the agent's allowed hosts.
+  const validate = network
+    ? (raw: string) => {
+        const url = assertSafeBrowserUrl(raw);
+        assertUrlHostAllowed(url, network);
+        return url;
+      }
+    : assertSafeBrowserUrl;
   const { response, finalUrl } = await fetchWithValidatedRedirects(
     fetcher,
     args.url,
-    assertSafeBrowserUrl,
+    validate,
     {
       headers: { "User-Agent": "CamelRun-Worker/2.0" },
       signal,

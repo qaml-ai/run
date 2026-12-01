@@ -749,6 +749,192 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     );
   });
 
+  // Side-by-side finding 2026-12-01: with file tools off by default and only `read` on, Anthropic's agent had no write
+  // tool while camelRun's (whole `files` suite) called `write` and created the file.
+  it("gives the agent only the toolset tools that are enabled: a read-only agent has no write tool", async () => {
+    const env = await client.beta.environments.create({ name: "tools-open", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    const camelState = async (sessionId: string) =>
+      (await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as {
+        builtins: string[];
+        builtinTools?: string[];
+        network?: unknown;
+      };
+    const toolUses = async (sessionId: string, text: string) => {
+      const stream = await client.beta.sessions.events.stream(sessionId);
+      await client.beta.sessions.events.send(sessionId, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+      const turn = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+      return turn.filter((e) => e.type === "agent.tool_use").map((e) => e.name as string);
+    };
+
+    const readOnly = await client.beta.agents.create({
+      name: "read only",
+      model: "mock/echo",
+      tools: [{ type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "read", enabled: true }] }],
+    });
+    const ro = await client.beta.sessions.create({ agent: readOnly.id, environment_id: env.id });
+    const roState = await camelState(ro.id);
+    assert.deepEqual(roState.builtins, ["files"]);
+    assert.deepEqual([...(roState.builtinTools ?? [])].sort(), ["read", "repo_diff", "repo_history", "view_image"]);
+    assert.equal(roState.network, undefined, "unrestricted networking keeps today's behaviour");
+    // The mock model calls a tool only when it is in the tool list the model was given.
+    assert.deepEqual(await toolUses(ro.id, '[CALL:write {"path":"probe.txt","content":"x"}]'), [], "write does not exist for the model");
+    assert.deepEqual(await toolUses(ro.id, '[CALL:edit {"path":"probe.txt","oldText":"a","newText":"b"}]'), []);
+    assert.deepEqual(await toolUses(ro.id, '[CALL:delete_file {"path":"probe.txt"}]'), [], "nor does camelRun's delete_file");
+    assert.deepEqual(await toolUses(ro.id, '[CALL:bash {"command":"echo hi > probe.txt"}]'), []);
+    assert.deepEqual(await toolUses(ro.id, '[CALL:read {"path":"probe.txt"}]'), ["read"], "the enabled tool is there");
+
+    // The same probe with write enabled does call it, so the empty lists above are the tool list, not the probe.
+    const writer = await client.beta.agents.create({
+      name: "read and write",
+      model: "mock/echo",
+      tools: [{ type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "read", enabled: true }, { name: "write", enabled: true }] }],
+    });
+    const rw = await client.beta.sessions.create({ agent: writer.id, environment_id: env.id });
+    assert.deepEqual([...((await camelState(rw.id)).builtinTools ?? [])].sort(), [
+      "delete_file", "read", "repo_checkpoint", "repo_diff", "repo_history", "repo_restore", "view_image", "write",
+    ]);
+    assert.deepEqual(await toolUses(rw.id, '[CALL:write {"path":"probe.txt","content":"x"}]'), ["write"]);
+
+    // A per-tool `enabled: false` under an enabled default removes just that tool.
+    const noBash = await client.beta.agents.create({
+      name: "no bash",
+      model: "mock/echo",
+      tools: [{ type: "agent_toolset_20260401", configs: [{ name: "bash", enabled: false }, { name: "web_search", enabled: false }] }],
+    });
+    const nb = await client.beta.sessions.create({ agent: noBash.id, environment_id: env.id });
+    const nbState = await camelState(nb.id);
+    assert.deepEqual([...nbState.builtins].sort(), ["files", "web_fetch"]);
+    assert.ok(!nbState.builtinTools!.includes("bash") && !nbState.builtinTools!.includes("web_search"));
+    assert.ok(["read", "write", "edit", "list_files", "grep_files", "web_fetch"].every((t) => nbState.builtinTools!.includes(t)));
+    assert.deepEqual(await toolUses(nb.id, '[CALL:bash {"command":"id"}]'), []);
+
+    // Options camelRun cannot honour are refused, never accepted and ignored.
+    for (const configs of [
+      [{ name: "web_search", allowed_domains: ["example.com"] }],
+      [{ name: "web_search", blocked_domains: ["example.com"] }],
+      [{ name: "web_search", user_location: { type: "approximate", country: "US" } }],
+      [{ name: "web_fetch", allowed_domains: ["example.com"] }],
+      [{ name: "web_fetch", max_content_tokens: 1000 }],
+      [{ name: "bash", permission_policy: { type: "auto" } }],
+    ]) {
+      await assert.rejects(
+        client.beta.agents.create({ name: "x", model: "mock/echo", tools: [{ type: "agent_toolset_20260401", configs } as never] }),
+        (err: unknown) => err instanceof Anthropic.BadRequestError && /not supported/.test(err.message),
+        JSON.stringify(configs),
+      );
+    }
+  });
+
+  // Side-by-side finding 2026-12-01: with `networking: limited` and no allowed hosts, `curl example.com` failed on
+  // Anthropic and returned 200 on camelRun (the environment carried only a warning header).
+  it("enforces limited networking: the session agent gets the environment's network policy", async () => {
+    const created = await fetch(`${workerUrl}/anthropic/v1/environments`, {
+      method: "POST",
+      headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+      body: JSON.stringify({ name: "locked", config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_package_managers: true } } }),
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.headers.get("x-camelrun-warning"), null, "no warning header: it is enforced");
+    const locked = (await created.json()) as { id: string; config: unknown };
+    assert.deepEqual(locked.config, {
+      networking: { allow_mcp_servers: false, allow_package_managers: true, allowed_hosts: [], type: "limited" },
+      packages: { apt: [], cargo: [], gem: [], go: [], npm: [], pip: [], type: "packages" },
+      type: "cloud",
+    });
+    const narrow = await client.beta.environments.create({
+      name: "narrow",
+      config: { type: "cloud", networking: { type: "limited", allowed_hosts: ["API.Example.com", "*.docs.example.com"] } },
+    });
+
+    const agent = await client.beta.agents.create({ name: "net", model: "mock/echo", tools: [{ type: "agent_toolset_20260401" }] });
+    const s1 = await client.beta.sessions.create({ agent: agent.id, environment_id: locked.id });
+    const state1 = (await (await fetch(`${workerUrl}/v2/agents/cma_${s1.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { network?: unknown };
+    assert.deepEqual(state1.network, { allowedHosts: [], packageManagers: true });
+    const s2 = await client.beta.sessions.create({ agent: agent.id, environment_id: narrow.id });
+    const state2 = (await (await fetch(`${workerUrl}/v2/agents/cma_${s2.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { network?: unknown };
+    assert.deepEqual(state2.network, { allowedHosts: ["*.docs.example.com", "api.example.com"] });
+
+    const turn = async (sessionId: string, text: string) => {
+      const stream = await client.beta.sessions.events.stream(sessionId);
+      await client.beta.sessions.events.send(sessionId, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+      return readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+    };
+    const resultText = (events: StreamEvent[]) => {
+      const r = events.find((e) => e.type === "agent.tool_result") as { is_error?: boolean; content?: Array<{ text?: string }> } | undefined;
+      assert.ok(r, JSON.stringify(events.map((e) => e.type)));
+      return { isError: r.is_error === true, text: (r.content ?? []).map((c) => c.text ?? "").join("") };
+    };
+    // web_fetch counts as sandbox network on Anthropic: a host outside allowed_hosts is refused before any request.
+    const fetched = resultText(await turn(s2.id, '[CALL:web_fetch {"url":"https://example.com/"}]'));
+    assert.equal(fetched.isError, true);
+    assert.match(fetched.text, /example\.com is not in this agent's allowed hosts/);
+    // bash: this test worker's camelfs backend has no egress control, so a limited VM is refused, never booted open.
+    const bash = resultText(await turn(s1.id, '[CALL:bash {"command":"curl -s https://example.com"}]'));
+    assert.equal(bash.isError, true);
+    assert.match(bash.text, /cannot limit a VM's network/);
+
+    // Settings camelRun cannot honour are refused with invalid_request_error.
+    const bad = async (config: unknown) => {
+      const res = await fetch(`${workerUrl}/anthropic/v1/environments`, {
+        method: "POST",
+        headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+        body: JSON.stringify({ name: "bad", config }),
+      });
+      const body = (await res.json()) as { type: string; error: { type: string; message: string } };
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(body.error.type, "invalid_request_error");
+      return body.error.message;
+    };
+    assert.match(await bad({ type: "cloud", packages: { pip: ["requests"] } }), /does not install environment packages/);
+    assert.match(await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["https://example.com"] } }), /not a host name/);
+    assert.match(await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["93.184.216.34"] } }), /not a host name/);
+    assert.match(await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["example.com:8443"] } }), /not a host name/);
+    const upd = await fetch(`${workerUrl}/anthropic/v1/environments/${narrow.id}`, {
+      method: "POST",
+      headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+      body: JSON.stringify({ config: { type: "cloud", packages: { npm: ["express"] } } }),
+    });
+    assert.equal(upd.status, 400);
+
+    // As on Anthropic, an MCP server must be on an allowed host unless allow_mcp_servers is set.
+    const withMcp = await client.beta.agents.create({
+      name: "mcp",
+      model: "mock/echo",
+      mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example.net/sse" }],
+      tools: [{ type: "mcp_toolset", mcp_server_name: "docs" }],
+    });
+    await assert.rejects(
+      client.beta.sessions.create({ agent: withMcp.id, environment_id: narrow.id }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /mcp\.example\.net/.test(err.message) && /allow_mcp_servers/.test(err.message),
+    );
+    const mcpOk = await client.beta.environments.create({
+      name: "mcp ok",
+      config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_mcp_servers: true } },
+    });
+    assert.ok((await client.beta.sessions.create({ agent: withMcp.id, environment_id: mcpOk.id })).id);
+
+    // On /v2 a browser cannot be kept to the allowed hosts (pages load subresources from anywhere): refused, not partial.
+    const browserLimited = await fetch(`${workerUrl}/v2/agents/net-browser`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/echo", builtins: ["bash", "browser"], network: { allowedHosts: ["example.com"] } }),
+    });
+    assert.equal(browserLimited.status, 400, await browserLimited.clone().text());
+    assert.match(await browserLimited.text(), /cannot limit the `browser` builtin/);
+    const bashLimited = await fetch(`${workerUrl}/v2/agents/net-bash`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/echo", builtins: ["bash", "web_fetch"], network: { allowedHosts: ["example.com"], packageManagers: true } }),
+    });
+    assert.equal(bashLimited.status, 201, await bashLimited.clone().text());
+    const badHost = await fetch(`${workerUrl}/v2/agents/net-bad`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/echo", network: { allowedHosts: ["10.0.0.1"] } }),
+    });
+    assert.equal(badHost.status, 400);
+  });
+
   it("imports exactly what its dry run reports, and with session_ids only those sessions and what they use", async () => {
     const importAs = async (key: string, body: Record<string, unknown>) => {
       const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
@@ -837,6 +1023,15 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.deepEqual(agent.skills, []);
     assert.equal((await client.beta.agents.retrieve(SRC_AGENT_V1.id, { version: 1 })).system, SRC_AGENT_V1.system);
     assert.deepEqual((await client.beta.environments.retrieve(SRC_ENV.id)).config, SRC_ENV.config);
+    // The imported session runs under its environment's limited networking, and the recorded packages are reported
+    // and refuse new sessions (camelRun does not install them).
+    const importedState = (await (await fetch(`${workerUrl}/v2/agents/cma_${SRC_SESSION.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { network?: unknown };
+    assert.deepEqual(importedState.network, { allowedHosts: ["api.example.com"] });
+    assert.ok(report.warnings.some((w) => w.includes(SRC_ENV.id) && /pip \(requests\)/.test(w) && /refused/.test(w)), JSON.stringify(report.warnings));
+    await assert.rejects(
+      client.beta.sessions.create({ agent: SRC_AGENT_V1.id, environment_id: SRC_ENV.id }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /does not install environment packages/.test(err.message),
+    );
     const session = await client.beta.sessions.retrieve(SRC_SESSION.id);
     assert.equal(session.title, "Order 42");
     assert.deepEqual(session.vault_ids, []);

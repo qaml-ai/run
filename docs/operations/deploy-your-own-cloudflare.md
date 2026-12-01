@@ -369,6 +369,25 @@ Token**, with one permission, **Account > Browser Run > Write** ("Browser Render
 this account only. Copy it straight into `npx wrangler secret put BROWSER_RUN_API_TOKEN -c worker/wrangler.mine.jsonc`;
 it is shown once. `docs/guides/browser.md` has the details.
 
+### Limited networking
+
+An agent's `network` policy (and Managed Agents `networking: limited`) needs no setting, secret or binding of its own.
+It needs `CAMELFS_BACKEND` = `cloudflare` with `CAMELFS_CONTAINER_URL` unset: any other backend refuses limited VMs with
+`501 network_policy_unsupported` rather than run them with open egress.
+
+- The main module exports `CamelfsEgressGateway`. The container DO reaches it through `ctx.exports`, which needs a
+  `compatibility_date` of 2025-11-17 or later. A custom main module must re-export it next to `CamelfsBlobGateway`.
+- A limited VM's container starts with `enableInternet: false`. HTTP and HTTPS go through the gateway via
+  `interceptAllOutboundHttp` and `interceptOutboundHttps("*")`, which use 4 of a container's 128 intercept entries.
+  These are set per VM in code; do not set `enableInternet` in the wrangler config.
+- The container image must have `/bin/sh`, `install`, `update-ca-certificates` and
+  `/etc/ssl/certs/ca-certificates.crt` (Debian `ca-certificates`, as `camelfsd/Dockerfile.cf-container` does). The
+  platform's interception CA is installed with them; a limited VM whose image lacks them fails to start
+  (`502 egress_ca_unavailable`).
+- The package-manager hosts (`packageManagers: true`) are the code constant `PACKAGE_MANAGER_HOSTS` in
+  `worker/src/lib/network-policy.ts`.
+- With the `browser` builtin, `network` is refused (`400`): a browser's pages load from any host.
+
 ### Sign-up and abuse controls
 
 `v2/docs/SIGNUP_ABUSE.md` explains each control. All are vars on the API Worker unless noted.

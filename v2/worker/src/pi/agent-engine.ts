@@ -92,6 +92,7 @@ import {
 } from "./output-grader.ts";
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { urlHostAllowed } from "../lib/network-policy.ts";
 import {
   executeAsyncWebhookTool,
   executeClientTool,
@@ -852,6 +853,7 @@ export class PiAgentEngine {
       agentId: cfg.id,
       tmpEntries: this.tmpEntries,
       ensureRepo: () => this.host.ensureAgentRepository(),
+      getNetwork: () => this.host.getConfig().network,
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
@@ -940,6 +942,7 @@ export class PiAgentEngine {
         ref: branch,
         holder: cfg.id,
         leaseS: 600,
+        ...(cfg.network ? { network: cfg.network } : {}),
       });
       this.host.ctx.storage.sql.exec(
         `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
@@ -1477,8 +1480,9 @@ export class PiAgentEngine {
           },
           { open: true },
         ),
-        async execute(args, _api, context) {
-          const fetched = await executeWebFetch(args, { signal: context.abortSignal });
+        execute: async (args, _api, context) => {
+          const network = this.host.getConfig().network;
+          const fetched = await executeWebFetch(args, { signal: context.abortSignal, ...(network ? { network } : {}) });
           return {
             output: [
               {
@@ -1507,14 +1511,25 @@ export class PiAgentEngine {
           // One named provider (the agent's search.provider, else WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic),
           // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
           // message) when the listed providers failed.
+          const network = this.host.getConfig().network;
+          // Limited networking with no allowed host: no search can return a result, so none is run (or billed).
+          if (network && network.allowedHosts.length === 0) {
+            return {
+              output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], note: "network.allowedHosts is empty: web_search returns no results" }) }],
+            };
+          }
           const plan = resolveSearchPlan(this.host.env, this.host.getConfig().search);
           const tracker = this.toolTracker();
-          const outcome = await webSearch(this.host.env, args, plan, {
+          const searched = await webSearch(this.host.env, args, plan, {
             signal: context.abortSignal,
             admitPlatform: price => this.admitPaidTool(price),
             credentials: this.searchCredentials(this.host.getConfig()),
           });
-          this.recordWebSearch(outcome, api.callId, tracker);
+          this.recordWebSearch(searched, api.callId, tracker);
+          // Results on hosts outside the agent's allowed hosts are left out, as in Claude Managed Agents.
+          const outcome = network
+            ? { ...searched, results: searched.results.filter((r) => urlHostAllowed(r.url, network)) }
+            : searched;
           return {
             output: [
               {

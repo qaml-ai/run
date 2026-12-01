@@ -238,6 +238,62 @@ describe("camelRun v2 warm sandboxes (warm container pool, keep-warm pause and r
     assert.ok(!camelAgent.repoId, "no repo was provisioned, so no VM booted");
   });
 
+  const LIMITED = { allowedHosts: ["example.com"] };
+  const postJson = async (path: string, body: unknown) => {
+    const res = await fetch(`${workerUrl}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, body: (await res.json()) as { error?: { code: string; message: string } } & Record<string, unknown> };
+  };
+
+  it("never boots a limited-network VM on a pooled container: it boots cold, and a pool slot refuses it", async () => {
+    await waitFor("a ready slot", async () => (await poolStats()).ready > 0);
+    const t = await bashAgent("warm-limited");
+    const before = await poolStats();
+    // Straight to the lineage DO: the claim is decided there. The local daemon cannot limit egress, so the cold boot's
+    // mount is refused (never booted open), but only after the lineage decided not to claim a slot.
+    const booted = await postJson(`/_test/boot-vm/${encodeURIComponent(t.repo.lineage)}`, { holder: "limited-holder", ref: "refs/heads/main", network: LIMITED });
+    assert.equal(booted.status, 501, JSON.stringify(booted.body));
+    assert.equal(booted.body.error?.code, "network_policy_unsupported");
+    const after = await poolStats();
+    assert.equal(after.hits, before.hits, "a limited boot claims no slot");
+    assert.equal(after.misses, before.misses, "a limited boot does not even ask the pool");
+    assert.ok((await vmsOf(t.repo.lineage)).every((v) => slotOf(v.vmId) === null), "no VM on a pool slot");
+
+    // A pooled container, whose container started with open egress, refuses a limited VM outright.
+    const slot = "0123456789abcdef";
+    const refused = await postJson(`/_test/container-init/pool-${slot}`, { vmId: `vm_${b64url(t.repo.lineage)}_p${slot}`, network: LIMITED });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error?.code, "pool_slot_network");
+  });
+
+  it("keep-warm never hands a paused VM to a different network policy", { timeout: 60_000 }, async () => {
+    const t = await bashAgent("warm-keep-net");
+    assert.match((await t.agent.run(`[CALL:bash {"command":"echo open-ok"}]`)).text, /open-ok/);
+    const [vm] = await vmsOf(t.repo.lineage);
+    const paused = await waitFor("a paused VM", async () => {
+      const [v] = await vmsOf(t.repo.lineage);
+      return v && v.pausedAt > 0 ? v : null;
+    }, 30_000);
+    assert.equal(paused.vmId, vm!.vmId);
+
+    // A command under a limited policy is refused before the resume: the VM stays paused, untouched.
+    const exec = await postJson(`/_test/exec-vm/${encodeURIComponent(t.repo.lineage)}/${encodeURIComponent(vm!.vmId)}`, {
+      command: "echo should-not-run",
+      networkKey: "limited:example.com",
+    });
+    assert.equal(exec.status, 410, JSON.stringify(exec.body));
+    assert.match(exec.body.error?.message ?? "", /another network policy/);
+    const [stillPaused] = await vmsOf(t.repo.lineage);
+    assert.ok(stillPaused!.pausedAt > 0 && stillPaused!.state === "running", "not resumed for another policy");
+
+    // A boot for the same holder under a limited policy stops the paused VM (its workspace committed) instead of
+    // resuming it, then boots its own (refused here: the local daemon cannot limit egress).
+    const booted = await postJson(`/_test/boot-vm/${encodeURIComponent(t.repo.lineage)}`, { holder: t.agent.id, ref: "refs/heads/main", network: LIMITED });
+    assert.equal(booted.status, 501, JSON.stringify(booted.body));
+    const after = await vmsOf(t.repo.lineage);
+    assert.equal(after.find((v) => v.vmId === vm!.vmId)?.state, "stopped", "the paused unrestricted VM was stopped, not reused");
+    assert.ok(!after.some((v) => v.state === "running"), "nothing runs under the wrong policy");
+  });
+
   it("pauses an idle VM instead of stopping it, and resumes the same shell after a two-minute gap", { timeout: 240_000 }, async () => {
     const t = await bashAgent("warm-keep");
     const r1 = await t.agent.run(`[CALL:bash {"command":"export KEEP=same-shell && echo first-ok"}]`);

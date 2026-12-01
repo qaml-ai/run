@@ -6,7 +6,8 @@
  *
  * Mapping (details in v2/docs/compat/anthropic-managed-agents.md):
  *   agent (versioned)  → facade documents in TenantDO `compat_docs` ("cma.agent" + one "cma.agent_version" per version)
- *   environment        → facade document ("cma.env"); networking/packages recorded, NOT enforced
+ *   environment        → facade document ("cma.env"); `limited` networking → the session agent's `network` policy
+ *                        (sandbox egress, web_fetch, web_search); `packages` are refused (not installed)
  *   session            → camelRun keyed agent `cma_<session id>` + facade document ("cma.session")
  *   user.message       → run (queue mode); custom tools → client tools parked on a pending input;
  *   always_ask tools   → `approvalRequired` gate; events are rebuilt from camelRun history, runs and inputs.
@@ -35,6 +36,13 @@ import { CamelFsClient, vmPrewarmEnabled } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
+import {
+  hostMatches,
+  MAX_ALLOWED_HOSTS,
+  normalizeHostPattern,
+  normalizeNetworkPolicy,
+  type NetworkPolicy,
+} from "../../lib/network-policy.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
 import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, putFile, readFileBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
@@ -104,8 +112,6 @@ const MOUNT_NOTE =
   "(the same path below /workspace). They are read-only copies of uploaded files.";
 const MAX_IMPORT_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS_PER_SEND = 50;
-/** `networking: limited` is stored for compatibility only: v2 containers have no egress control. */
-const NETWORKING_WARNING = "networking.limited is recorded but not enforced: camelRun containers have unrestricted egress";
 
 interface AgentDoc extends Json {
   agent: Json;
@@ -455,38 +461,107 @@ function normalizeEnvConfig(raw: unknown): Json {
   const cfg = raw as Json;
   if (cfg.type === "self_hosted") throw notSupported("self_hosted environments (camelRun runs tools in its own containers)");
   if (cfg.type !== "cloud") throw invalid("config.type must be 'cloud'");
-  const net = (cfg.networking ?? { type: "unrestricted" }) as Json;
-  let networking: Json;
-  if (net.type === "unrestricted") networking = { type: "unrestricted" };
-  else if (net.type === "limited") {
-    const hosts = Array.isArray(net.allowed_hosts) ? net.allowed_hosts.filter((h): h is string => typeof h === "string") : [];
-    if (hosts.length > 256 || hosts.some((h) => h.length > 253)) throw invalid("config.networking.allowed_hosts: at most 256 host names");
-    networking = {
-      allow_mcp_servers: Boolean(net.allow_mcp_servers),
-      allow_package_managers: Boolean(net.allow_package_managers),
-      allowed_hosts: hosts,
-      type: "limited",
-    };
-  } else throw invalid("config.networking.type must be 'unrestricted' or 'limited'");
-  const pk = (cfg.packages ?? {}) as Json;
-  const packages = emptyPackages();
-  for (const k of ["apt", "cargo", "gem", "go", "npm", "pip"] as const) {
-    if (Array.isArray(pk[k])) packages[k] = (pk[k] as unknown[]).filter((p): p is string => typeof p === "string").slice(0, 500);
+  const networking = normalizeNetworking(cfg.networking);
+  const packages = recordedPackages(cfg.packages);
+  const named = PACKAGE_MANAGERS.filter((k) => packages[k].length > 0);
+  if (named.length > 0) {
+    // Accepting them would start sessions without the packages the agent expects.
+    throw invalid(
+      `config.packages (${named.join(", ")}): camelRun does not install environment packages yet; ` +
+        "leave packages empty and install them from bash in the session",
+    );
   }
   return { networking, packages, type: "cloud" };
+}
+
+const PACKAGE_MANAGERS = ["apt", "cargo", "gem", "go", "npm", "pip"] as const;
+/** No egress at all: an imported session whose environment is unknown. */
+const NO_NETWORK: NetworkPolicy = { allowedHosts: [] };
+
+/** `networking` as stored. `limited` is enforced for every session on the environment (`sessionNetwork`). */
+function normalizeNetworking(raw: unknown): Json {
+  const net = (raw ?? { type: "unrestricted" }) as Json;
+  if (net.type === "unrestricted") return { type: "unrestricted" };
+  if (net.type !== "limited") throw invalid("config.networking.type must be 'unrestricted' or 'limited'");
+  const list = net.allowed_hosts ?? [];
+  if (!Array.isArray(list) || list.length > MAX_ALLOWED_HOSTS) {
+    throw invalid(`config.networking.allowed_hosts: at most ${MAX_ALLOWED_HOSTS} host names`);
+  }
+  const hosts: string[] = [];
+  for (const h of list) {
+    const host = normalizeHostPattern(h);
+    if (!host) {
+      throw invalid(
+        `config.networking.allowed_hosts: '${String(h).slice(0, 100)}' is not a host name ` +
+          "(use 'example.com' or '*.example.com'; no scheme, port, path or IP address)",
+      );
+    }
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+  return {
+    allow_mcp_servers: Boolean(net.allow_mcp_servers),
+    allow_package_managers: Boolean(net.allow_package_managers),
+    allowed_hosts: hosts,
+    type: "limited",
+  };
+}
+
+function recordedPackages(raw: unknown): ReturnType<typeof emptyPackages> {
+  const pk = (raw ?? {}) as Json;
+  const packages = emptyPackages();
+  for (const k of PACKAGE_MANAGERS) {
+    if (Array.isArray(pk[k])) packages[k] = (pk[k] as unknown[]).filter((p): p is string => typeof p === "string").slice(0, 500);
+  }
+  return packages;
+}
+
+/**
+ * The camelRun network policy a session on `environment` runs under (null: unrestricted). Re-validates the stored
+ * config, so an environment stored before a setting was refused (or imported with it) refuses new sessions too.
+ * With `allow_mcp_servers: false`, every MCP server must be on an allowed host, as Managed Agents requires.
+ */
+function sessionNetwork(environment: Json, agent: Json, opts?: { imported?: boolean }): NetworkPolicy | null {
+  const cfg = (environment.config ?? {}) as Json;
+  const networking = opts?.imported ? normalizeNetworking(cfg.networking) : (normalizeEnvConfig(cfg).networking as Json);
+  if (networking.type !== "limited") return null;
+  const allowedHosts = networking.allowed_hosts as string[];
+  if (!networking.allow_mcp_servers) {
+    for (const server of (agent.mcp_servers as Json[]) ?? []) {
+      let host = "";
+      try {
+        host = new URL(String(server.url)).hostname;
+      } catch {
+        /* an unparsable URL is not on any allowed host */
+      }
+      if (!hostMatches(host, allowedHosts)) {
+        throw invalid(
+          `MCP server '${String(server.name)}' (${host || "invalid URL"}) is not in the environment's networking.allowed_hosts; ` +
+            "add its host or set allow_mcp_servers: true",
+        );
+      }
+    }
+  }
+  return normalizeNetworkPolicy({ allowedHosts, packageManagers: Boolean(networking.allow_package_managers) });
 }
 
 function emptyPackages(): Json & Record<"apt" | "cargo" | "gem" | "go" | "npm" | "pip", string[]> {
   return { apt: [], cargo: [], gem: [], go: [], npm: [], pip: [], type: "packages" };
 }
 
-/** Imported environments keep their recorded config even when it names features we do not run. */
+/**
+ * Imported environments keep their recorded config even when it names features we do not run: `packages` stay
+ * recorded (new sessions on the environment are then refused until they are removed). Never wider than at
+ * Anthropic: networking that does not parse is stored as `limited` with no hosts.
+ */
 function normalizeEnvConfigLenient(raw: unknown): Json {
+  const cfg = (raw && typeof raw === "object" ? raw : {}) as Json;
+  let networking: Json;
   try {
-    return normalizeEnvConfig(raw);
+    networking = normalizeNetworking(cfg.networking);
   } catch {
-    return { networking: { type: "unrestricted" }, packages: emptyPackages(), type: "cloud" };
+    networking = { allow_mcp_servers: false, allow_package_managers: false, allowed_hosts: [], type: "limited" };
   }
+  return { networking, packages: recordedPackages(cfg.packages), type: "cloud" };
 }
 
 async function loadEnv(cma: Cma, id: string): Promise<Json> {
@@ -495,10 +570,8 @@ async function loadEnv(cma: Cma, id: string): Promise<Json> {
   return doc.environment as Json;
 }
 
-/** An environment response; `limited` networking says, in a header, that it is not enforced. */
 function envResponse(c: C, environment: Json): Response {
-  const limited = ((environment.config as Json | undefined)?.networking as Json | undefined)?.type === "limited";
-  return c.json(environment, 200, limited ? { "x-camelrun-warning": NETWORKING_WARNING } : {});
+  return c.json(environment, 200);
 }
 
 // ---- Sessions ----
@@ -1622,7 +1695,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;
-    const config = camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) });
+    // The environment's networking is read once, here: the session keeps it, as its agent config is kept.
+    const network = sessionNetwork(env, snapshot);
+    const config = { ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) }), ...(network ? { network } : {}) };
     const now = new Date().toISOString();
     const doc: SessionDoc = {
       session: {
@@ -1898,7 +1973,13 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       },
       createSession: async (session, messages, files) => {
         const camelKey = `cma_${session.id as string}`;
-        const config = camelConfigFor(session.agent as Json, { model: await modelRoute(cma) });
+        // An imported session runs under its environment's networking. With no environment to read it from, its
+        // networking is unknown: it gets none (limited, no hosts) rather than unrestricted egress.
+        const envDoc = await cma.tenant.compatGet(NS_ENV, String(session.environment_id ?? ""));
+        const network = envDoc
+          ? sessionNetwork(envDoc.environment as Json, session.agent as Json, { imported: true })
+          : NO_NETWORK;
+        const config: AgentUpsertInput = { ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }), ...(network ? { network } : {}) };
         // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
         const written: Array<{ path: string; error?: string }> = [];
         if (files.length > 0) {
@@ -1937,8 +2018,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       origin: anthropicApiOrigin(cma.env),
       assertMcpUrl,
       mapModel: await importModelMapper(cma),
-      // `networking: limited` is recorded, not enforced (NETWORKING_WARNING).
-      networkingEnforced: false,
+      // `networking: limited` is enforced for every session on the environment (sessionNetwork).
+      networkingEnforced: true,
     });
     return c.json(report);
   }));

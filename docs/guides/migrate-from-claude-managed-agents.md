@@ -125,7 +125,7 @@ A shortened example (synthetic data):
   ],
   "sessions_ready": [{ "id": "sesn_011Q3", "ready_to_use": false, "blockers": ["file /workspace/report.md: …", "…"] }],
   "models": [{ "anthropic_model": "claude-sonnet-5-5", "camelrun_model": "anthropic/claude-sonnet-5-5", "status": "imported", "reason": "the same model, sent straight to Anthropic", "used_by": ["agent_011REPORT@1", "sesn_011Q3"] }],
-  "tools": [{ "subject": "env_011PROD", "kind": "networking", "status": "not_enforced", "detail": "networking.limited is recorded but not enforced: camelRun containers have unrestricted egress" }],
+  "tools": [{ "subject": "env_011PROD", "kind": "networking", "status": "enforced", "detail": "networking limited to 1 allowed host(s), enforced for the environment's sessions" }],
   "not_moved": [{ "what": "workspace_files", "detail": "Transcripts are copied; the files in each session's container are not. …", "next_step": "…", "docs": "https://run.camelai.com/docs/guides/migrate-from-claude-managed-agents.md#workspace-files" }]
 }
 ```
@@ -219,21 +219,25 @@ Anthropic prebuilt skills are dropped, and custom skills keep only their id. Upl
 
 ### Networking
 
-`networking: limited` is recorded and not enforced: camelRun containers have unrestricted network access. The
-report lists each limited environment under `tools` as `not_enforced`.
+`networking: limited` is enforced for every session on the environment: the sandbox, `web_fetch` and `web_search`
+reach only `allowed_hosts` (plus the package registries with `allow_package_managers`). The report lists each limited
+environment under `tools` as `enforced`. An imported session whose environment is not in the import gets no network
+access. An environment's `packages` are not installed, so the environment is `needs_action` and new sessions on it are
+refused until they are removed.
 
 ### Tools and permissions
 
 The report's `tools` lists, per agent version, what is honoured (enabled toolset tools, `always_ask`, custom tools)
-and what differs: camelRun's file tools are one suite, so enabling any of read, write, edit, glob or grep enables all
-five; under an MCP toolset whose default is `always_ask` with per-tool exceptions, only the tools listed as
-`always_ask` ask; `web_search` domain limits are not applied.
+and what differs: under an MCP toolset whose default is `always_ask` with per-tool exceptions, only the tools listed
+as `always_ask` ask. Each toolset tool's `enabled` flag is honoured exactly. A tool with a restriction camelRun cannot
+enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tokens`) is imported disabled, and
+`permission_policy: auto` is imported as `always_ask`; both are listed as `dropped` changes.
 
 ## Gaps
 
-- **`networking: limited` is not enforced.** It is stored so your code runs, and environment responses carry an
-  `x-camelrun-warning` header saying so. camelRun containers have unrestricted network access; do not rely on it
-  for isolation. `packages` is stored and not installed.
+- **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
+  session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
+  `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
 - **No vaults, memory stores, Skills API, deployments, multi-agent configs, outcomes or self-hosted
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
 - **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
@@ -241,8 +245,11 @@ five; under an MCP toolset whose default is `always_ask` with per-tool exception
 - **No documents in messages.** Document blocks in `user.message` are refused; images work.
 - **No `agent.thinking` events.** Previews cover `agent.message`. Sessions created before December 2026 get
   previews only for text that arrives as a message is persisted.
-- **Coarse file tool permissions.** Enabling any of read, write, edit, glob or grep enables all five. Asking for
-  write or edit also asks before camelRun's other file-writing tools.
+- **Some per-tool options are refused**: `allowed_domains`, `blocked_domains`, `user_location` and
+  `max_content_tokens` on the web tools, and `permission_policy: auto`. Each tool's `enabled` flag is honoured
+  exactly: a disabled tool does not exist for the model. As on Anthropic, disabling `write` and `edit` does not make
+  the workspace read-only while `bash` is enabled. Asking for write or edit also asks before camelRun's other
+  file-writing tools.
 - **Usage** on a session covers its last 64 turns.
 
 The full coverage table is in `v2/docs/compat/anthropic-managed-agents.md` in the camelRun repository.

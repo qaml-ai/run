@@ -10,6 +10,7 @@ import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
 import type { SearchConfig } from "./pi/web-search.ts";
+import type { NetworkPolicy } from "./lib/network-policy.ts";
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
@@ -364,6 +365,13 @@ export interface AgentConfig {
   mcpServers: McpServerSpec[];
   toolIdentity?: ToolIdentity;
   builtins: BuiltinSuite[];
+  /**
+   * When set, a builtin tool (one a `builtins` suite adds) is registered only if its name is listed: the others do not
+   * exist for the model or for direct and workflow tool calls. Custom, MCP and skill tools are not affected.
+   */
+  builtinTools?: string[];
+  /** Egress limits for the sandbox, web_fetch and web_search (`lib/network-policy.ts`). Absent: unrestricted. */
+  network?: NetworkPolicy;
   /** Tool names (builtin, custom, or MCP `server__tool`; a trailing `*` matches a prefix) that wait for approval. */
   approvalRequired?: string[];
   skills?: string[];
@@ -398,6 +406,10 @@ export interface AgentUpsertInput {
   mcpServers?: McpServerSpec[];
   toolIdentity?: ToolIdentity;
   builtins?: BuiltinSuite[];
+  /** See `AgentConfig.builtinTools`; `null` clears it (every tool of the enabled suites). */
+  builtinTools?: string[] | null;
+  /** See `AgentConfig.network`; `null` clears it (unrestricted). */
+  network?: NetworkPolicy | null;
   approvalRequired?: string[];
   skills?: string[];
   queue?: Partial<QueueModeConfig>;

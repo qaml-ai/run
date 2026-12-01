@@ -36,6 +36,7 @@ import {
 } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
+import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { extractApiError, type Env } from "../types.ts";
 
@@ -150,8 +151,11 @@ export interface CamelFsClientLike {
     idleTimeoutS?: number;
     leaseS?: number;
     env?: Record<string, string>;
+    network?: NetworkPolicy;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
+  /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
+  assertCanLimitNetwork?(): void;
 }
 
 export interface TmpScratchEntry {
@@ -167,6 +171,8 @@ export interface CamelFsExecutionEnvOptions {
   /** Optional commit/ref override for read operations. */
   at?: string;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
+  /** The agent's current network policy; bash runs only in a VM booted under it. */
+  getNetwork?: () => NetworkPolicy | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -1148,6 +1154,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         : String(command);
 
       try {
+        const network = opts.getNetwork?.();
+        // Refused before any repository or VM work: a limited agent never runs a command with open egress.
+        if (network) cfs.assertCanLimitNetwork?.();
         const waitStartedAt = Date.now();
         const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), opts.awaitVmPrewarm?.()]);
         const prewarmWaitMs = Date.now() - waitStartedAt;
@@ -1161,6 +1170,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             ref: branch,
             holder: opts.agentId,
             leaseS: 600,
+            ...(network ? { network } : {}),
           });
           bootMs = Date.now() - bootStartedAt;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
@@ -1183,6 +1193,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
           timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
+          networkKey: sandboxNetworkKey(network),
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,
@@ -1216,6 +1227,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
               ref: branch,
               holder: opts.agentId,
               leaseS: 600,
+              ...(network ? { network } : {}),
             });
             opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt);
             execRes = await cfs.execVm(booted.vmId, lineage, execRequest);

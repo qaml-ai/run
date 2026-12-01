@@ -2,6 +2,7 @@ import { mintCamelfsToken, randomId } from "./crypto.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
+import type { NetworkPolicy } from "./lib/network-policy.ts";
 
 export interface CamelFsLineageInfo {
   lineage: string;
@@ -108,6 +109,11 @@ export interface CamelFsVmExecRequest {
   cwd?: string;
   env?: Record<string, string>;
   timeoutS?: number;
+  /**
+   * `sandboxNetworkKey` of the network policy the caller runs under ("" or absent: unrestricted). A VM booted under
+   * another policy answers 410 `vm_stopped`, so the caller boots one under its own policy instead of reusing it.
+   */
+  networkKey?: string;
   commit?: {
     author?: string;
     message?: string;
@@ -529,6 +535,20 @@ export class CamelFsClient {
     });
   }
 
+  /**
+   * Throws unless this backend can limit a VM's egress (Cloudflare Containers, without a local daemon override). A
+   * limited VM is then refused before anything boots, never run with open egress.
+   */
+  assertCanLimitNetwork(): void {
+    if (!this.nativeCloudflare || this.env.CAMELFS_CONTAINER_URL) {
+      throw new ApiError(
+        501,
+        "network_policy_unsupported",
+        "This camelfs backend cannot limit a VM's network; limited networking needs the Cloudflare Containers backend",
+      );
+    }
+  }
+
   async ensureVm(req: {
     lineage: string;
     ref: string;
@@ -538,7 +558,10 @@ export class CamelFsClient {
     idleTimeoutS?: number;
     leaseS?: number;
     env?: Record<string, string>;
+    /** Egress limits for this VM's container; absent: unrestricted. Only the native Cloudflare backend enforces them. */
+    network?: NetworkPolicy;
   }): Promise<CamelFsVmInfo> {
+    if (req.network) this.assertCanLimitNetwork();
     if (this.nativeCloudflare) {
       return this.lineageStub(req.lineage).bootOrReuseVm({
         vcpus: 2,

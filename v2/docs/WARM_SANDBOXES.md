@@ -15,10 +15,13 @@ container cold start off that path. Both live in `worker/src/camelfs/` and are c
   the container to the VM (`initializeLineage`) and mounts the tree.
 - **Miss** (pool empty). The boot cold-starts its own container, as before. Nothing else changes.
 - **Off** (`WARM_POOL_SIZE=0`). The pool is never asked.
+- **Limited networking.** A VM under a `network` policy never claims a slot: pool containers start with open egress,
+  and a limited VM needs its internet off and its egress intercepts set before start, so it boots cold. A paused
+  (keep-warm) VM resumes only for the network policy it booted under; otherwise it is stopped and replaced.
 
-Every boot logs `camelfs_vm_boot` with `warmPool: "hit" | "miss" | "off"` and its phase times (`poolClaimMs`,
+Every boot logs `camelfs_vm_boot` with `warmPool: "hit" | "miss" | "off" | "limited"` and its phase times (`poolClaimMs`,
 `mountMs`, ...), and writes an Analytics Engine point to `camelrun_runs_prod`: `blob1 = 'vm_boot'`, `blob5` the result
-(`hit`, `miss`, `off`, or `reused` for a VM that was already running), `double1` the boot's total ms, `blob2` the
+(`hit`, `miss`, `off`, `limited` for a limited-network cold boot, or `reused` for a VM that was already running), `double1` the boot's total ms, `blob2` the
 tenant, `blob3` the agent and `blob4` the VM id. The daily hit rate and boot latency:
 
 ```sql

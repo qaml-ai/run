@@ -53,22 +53,37 @@ export const TOOLSET_TYPE = "agent_toolset_20260401";
 export const TOOLSET_TOOLS = ["bash", "edit", "read", "write", "glob", "grep", "web_fetch", "web_search"] as const;
 type ToolsetTool = (typeof TOOLSET_TOOLS)[number];
 
-/** Managed Agents toolset tool → camelRun builtin suite and the tool name the camelRun model sees. */
-const TOOLSET_MAP: Record<ToolsetTool, { suite: BuiltinSuite; camelName: string }> = {
+/**
+ * Managed Agents toolset tool → camelRun builtin suite, the tool name the camelRun model sees, and the other tools of
+ * that suite it brings (`extras`). The agent gets exactly the tools of its enabled entries (`builtinTools`): every
+ * other tool of the suite is not registered. camelRun's file tools with no Managed Agents counterpart go with the
+ * closest one: the read-only ones (image view, repo history and diff) with `read`, the writing ones (delete,
+ * checkpoint, restore) with `write`.
+ */
+const TOOLSET_MAP: Record<ToolsetTool, { suite: BuiltinSuite; camelName: string; extras?: readonly string[] }> = {
   bash: { suite: "bash", camelName: "bash" },
-  read: { suite: "files", camelName: "read" },
-  write: { suite: "files", camelName: "write" },
+  read: { suite: "files", camelName: "read", extras: ["view_image", "repo_history", "repo_diff"] },
+  write: { suite: "files", camelName: "write", extras: ["delete_file", "repo_checkpoint", "repo_restore"] },
   edit: { suite: "files", camelName: "edit" },
   glob: { suite: "files", camelName: "list_files" },
   grep: { suite: "files", camelName: "grep_files" },
   web_fetch: { suite: "web_fetch", camelName: "web_fetch" },
   web_search: { suite: "web_search", camelName: "web_search" },
 };
+
+/**
+ * Per-tool options camelRun cannot honour yet. Each is refused with a 400 rather than accepted and ignored: an
+ * ignored domain list would let the tool reach hosts the caller meant to exclude.
+ */
+export const UNSUPPORTED_TOOL_OPTIONS: Partial<Record<ToolsetTool, readonly string[]>> = {
+  web_search: ["allowed_domains", "blocked_domains", "user_location"],
+  web_fetch: ["allowed_domains", "blocked_domains", "max_content_tokens"],
+};
 const CAMEL_TO_TOOLSET: Record<string, string> = Object.fromEntries(
   Object.entries(TOOLSET_MAP).map(([ma, { camelName }]) => [camelName, ma]),
 );
 
-type Policy = { type: "always_allow" | "always_ask" | "auto" };
+type Policy = { type: "always_allow" | "always_ask" };
 
 /** Tools the camelRun `files` suite adds that write, with no Managed Agents counterpart to configure them. */
 const FILES_WRITE_EXTRAS = ["delete_file", "repo_restore", "repo_checkpoint"];
@@ -76,7 +91,10 @@ const FILES_WRITE_EXTRAS = ["delete_file", "repo_restore", "repo_checkpoint"];
 function policy(input: unknown, fallback: Policy): Policy {
   if (input === null || input === undefined) return fallback;
   const t = (input as { type?: unknown }).type;
-  if (t === "always_allow" || t === "always_ask" || t === "auto") return { type: t };
+  if (t === "always_allow" || t === "always_ask") return { type: t };
+  if (t === "auto") {
+    throw invalid("permission_policy 'auto' is not supported by camelRun (there is no server-side evaluator); use 'always_allow' or 'always_ask'");
+  }
   throw invalid(`Unknown permission_policy type '${String(t)}'`);
 }
 
@@ -120,8 +138,10 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
           permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
           type: name,
         };
-        if (name === "web_search") {
-          for (const k of ["allowed_domains", "blocked_domains", "user_location"]) if (c[k] !== undefined) cfg[k] = c[k];
+        for (const k of UNSUPPORTED_TOOL_OPTIONS[name] ?? []) {
+          if (c[k] !== undefined && c[k] !== null) {
+            throw invalid(`tools[${i}].configs: ${name}.${k} is not supported by camelRun yet; remove it (or use networking.allowed_hosts on the environment)`);
+          }
         }
         return cfg;
       });
@@ -322,6 +342,7 @@ const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
 /** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
 export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentUpsertInput {
   const builtins = new Set<BuiltinSuite>();
+  const builtinTools = new Set<string>();
   const approvalRequired: string[] = [];
   const tools: CustomToolSpec[] = [];
   const mcpServers: McpServerSpec[] = [];
@@ -332,7 +353,15 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
       for (const c of t.configs as Json[]) {
         if (!c.enabled) continue;
         const m = TOOLSET_MAP[c.name as ToolsetTool];
+        for (const k of UNSUPPORTED_TOOL_OPTIONS[c.name as ToolsetTool] ?? []) {
+          if (c[k] !== undefined && c[k] !== null) throw invalid(`${c.name as string}.${k} is not supported by camelRun yet; remove it from the agent`);
+        }
+        if ((c.permission_policy as { type?: string }).type === "auto") {
+          throw invalid("permission_policy 'auto' is not supported by camelRun; use 'always_allow' or 'always_ask'");
+        }
         builtins.add(m.suite);
+        builtinTools.add(m.camelName);
+        for (const extra of m.extras ?? []) builtinTools.add(extra);
         if ((c.permission_policy as Policy).type === "always_ask") {
           approvalRequired.push(m.camelName);
           // camelRun's files suite also writes through these; an asked write or edit asks for them too.
@@ -356,6 +385,10 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
     if (!toolset) continue;
     const def = toolset.default_config as { enabled: boolean; permission_policy: Policy };
     const configs = (toolset.configs as Array<{ enabled: boolean; name: string; permission_policy: Policy }>) ?? [];
+    // An agent stored before 'auto' was refused: refuse it here too rather than run it as always_allow.
+    if ([def, ...configs].some((c) => (c.permission_policy as { type?: string }).type === "auto")) {
+      throw invalid(`mcp_toolset '${s.name as string}': permission_policy 'auto' is not supported by camelRun; use 'always_allow' or 'always_ask'`);
+    }
     const spec: McpServerSpec = { name: s.name as string, url: s.url as string };
     if (!def.enabled) spec.allowTools = configs.filter((c) => c.enabled).map((c) => c.name);
     mcpServers.push(spec);
@@ -374,6 +407,8 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
     model: camelModelFor(model.id as string, opts.model),
     instructions: (agent.system as string | null) ?? "",
     builtins: [...builtins],
+    // Only the enabled tools exist for the model; a disabled one is not registered (not merely refused).
+    builtinTools: [...builtinTools],
     approvalRequired: [...new Set(approvalRequired)],
     tools,
     mcpServers,

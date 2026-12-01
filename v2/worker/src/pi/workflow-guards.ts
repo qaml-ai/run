@@ -24,7 +24,7 @@ export function filterEnabledToolEntries<
   T extends { extension: { name: string }; tool: { name: string; deferred?: boolean } },
 >(
   registeredTools: readonly T[],
-  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers"> & Partial<Pick<AgentConfig, "channel">>,
+  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel">>,
   opts: { hasCodemodeSandbox: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
@@ -32,23 +32,17 @@ export function filterEnabledToolEntries<
   const hasSkills = builtins.has("skills") || (cfg.skills?.length ?? 0) > 0;
   const hasMcp = (cfg.mcpServers?.length ?? 0) > 0;
 
+  // `builtinTools` narrows what the builtin suites add, so a tool left out is never registered.
+  const onlyBuiltins = cfg.builtinTools ? new Set(cfg.builtinTools) : null;
+  const builtin = (name: string) => !onlyBuiltins || onlyBuiltins.has(name);
   const baseEnabled = registeredTools.filter(
     ({ extension, tool: { name } }) =>
       customNames.has(name) ||
       (extension.name === "camelrun-mcp" && hasMcp) ||
-      (FILES_TOOL_NAMES.has(name) && builtins.has("files")) ||
-      (name === "render_image" && builtins.has("images")) ||
-      (name === "bash" && builtins.has("bash")) ||
-      (name === "codemode" && builtins.has("codemode") && opts.hasCodemodeSandbox) ||
-      (name === "ask_human" && builtins.has("human")) ||
       ((name === "read_skill" || name === "search_skills") && hasSkills) ||
-      (extension.name === "camelrun-browser" && builtins.has("browser")) ||
-      (extension.name === "camelrun-delegate" && builtins.has("delegate")) ||
-      (name === "web_fetch" && builtins.has("web_fetch")) ||
-      (name === "web_search" && builtins.has("web_search")) ||
-      (name === "run_workflow" && builtins.has("workflows")) ||
       // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
-      (extension.name === "camelrun-channel" && Boolean(cfg.channel)),
+      (extension.name === "camelrun-channel" && Boolean(cfg.channel)) ||
+      (builtin(name) && enabledBySuite(extension.name, name, builtins, opts)),
   );
   const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);
   const enableToolSearch = builtins.has("tool_search") || hasDeferredTools;
@@ -56,6 +50,27 @@ export function filterEnabledToolEntries<
     ? registeredTools.find(({ tool: { name } }) => name === TOOL_SEARCH_TOOL_NAME)
     : undefined;
   return [...baseEnabled, ...(toolSearchEntry ? [toolSearchEntry] : [])];
+}
+
+/** True when a builtin suite in `builtins` adds the tool `name`. */
+function enabledBySuite(
+  extensionName: string,
+  name: string,
+  builtins: ReadonlySet<string>,
+  opts: { hasCodemodeSandbox: boolean },
+): boolean {
+  return (
+    (FILES_TOOL_NAMES.has(name) && builtins.has("files")) ||
+    (name === "render_image" && builtins.has("images")) ||
+    (name === "bash" && builtins.has("bash")) ||
+    (name === "codemode" && builtins.has("codemode") && opts.hasCodemodeSandbox) ||
+    (name === "ask_human" && builtins.has("human")) ||
+    (extensionName === "camelrun-browser" && builtins.has("browser")) ||
+    (extensionName === "camelrun-delegate" && builtins.has("delegate")) ||
+    (name === "web_fetch" && builtins.has("web_fetch")) ||
+    (name === "web_search" && builtins.has("web_search")) ||
+    (name === "run_workflow" && builtins.has("workflows"))
+  );
 }
 
 /**

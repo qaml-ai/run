@@ -359,7 +359,7 @@ describe("Managed Agents facade security", () => {
     assert.match(native.mcpServers[0]!.url, /api_key=\*\*\*&region=us/);
   });
 
-  it("bounds request bodies and says that limited networking is not enforced", async () => {
+  it("bounds request bodies and accepts limited networking without a not-enforced warning", async () => {
     await assert.rejects(
       tenantA.client.beta.agents.create({ name: "big", model: "mock/echo", system: "x".repeat(3 * 1024 * 1024) }),
       (err: unknown) => err instanceof Anthropic.APIError && err.status === 413,
@@ -373,7 +373,7 @@ describe("Managed Agents facade security", () => {
       config: { type: "cloud", networking: { type: "limited", allowed_hosts: ["api.example.com"] } },
     });
     assert.equal(limited.status, 200);
-    assert.match(limited.headers.get("x-camelrun-warning") ?? "", /not enforced/);
+    assert.equal(limited.headers.get("x-camelrun-warning"), null, "limited networking is enforced, not just recorded");
     const open = await raw(tenantA.key, "POST", "/v1/environments", { name: "open" });
     assert.equal(open.headers.get("x-camelrun-warning"), null);
   });
@@ -445,6 +445,9 @@ describe("Managed Agents facade security", () => {
     assert.deepEqual(reportB.sessions.imported.map((s) => s.id), ["sesn_011GOOD"]);
     // The session's environment is gone at Anthropic: a warning, not a failure, and the key is still not echoed.
     assert.ok(reportB.warnings.some((w) => w.includes("env_011MISSING")), JSON.stringify(reportB.warnings));
+    // Its environment is unknown, so the imported session gets no egress rather than unrestricted egress.
+    const goodItem = (reportB as unknown as { items: Array<{ kind: string; id: string; changes?: string[] }> }).items.find((i) => i.kind === "session" && i.id === "sesn_011GOOD");
+    assert.ok(goodItem?.changes?.some((c) => c.includes("imported with no network access")), JSON.stringify(goodItem));
 
     // Nothing the worker printed, and nothing it wrote to SQLite, holds either key.
     await delay(500);

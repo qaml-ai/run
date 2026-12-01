@@ -17,7 +17,7 @@ export type CamelRunAnalyticsEventName =
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
-  | "hit" | "miss" | "off" | "reused";
+  | "hit" | "miss" | "off" | "reused" | "limited";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;

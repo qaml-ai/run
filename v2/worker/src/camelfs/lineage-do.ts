@@ -22,8 +22,10 @@ import {
   claimWarmContainer,
   destroyContainerInstance,
   EXEC_CALL_GRACE_MS,
+  LIMITED_EGRESS_SHELL_ENV,
   PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
+import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
 import {
   base64ToBytes,
@@ -91,6 +93,8 @@ interface VmRow {
   busy_until: number;
   /** When the idle reaper paused it for keep-warm (0 = not paused). See CamelfsLineageDO.pauseIdleVm. */
   paused_at: number;
+  /** `sandboxNetworkKey` of the policy the VM was booted under ("" unrestricted). */
+  network_key: string;
 }
 
 interface ContainerDeltaResponse {
@@ -158,6 +162,8 @@ export interface BootVmInput {
   idleTimeoutS?: number;
   leaseS?: number;
   env?: Record<string, string>;
+  /** Egress limits for the VM's container (absent: unrestricted). A running VM under another policy is replaced. */
+  network?: NetworkPolicy;
 }
 
 const encoder = new TextEncoder();
@@ -250,7 +256,7 @@ function logVmBoot(
   boot: { vmId: string; tenantId: string; holder: string; reused: boolean },
   marks: Record<string, number>,
   totalMs: number,
-  warmPool?: "hit" | "miss" | "off",
+  warmPool?: "hit" | "miss" | "off" | "limited",
 ): void {
   const { vmId, reused } = boot;
   console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused, ...(warmPool ? { warmPool } : {}), ...marks, totalMs }));
@@ -451,6 +457,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("paused_at")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN paused_at INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!vmColumns.has("network_key")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN network_key TEXT NOT NULL DEFAULT ''`);
     }
   }
 
@@ -1965,10 +1974,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       marks[name] = t - mark;
       mark = t;
     };
+    const network = req.network ? normalizeNetworkPolicy(req.network) : null;
+    const networkKey = sandboxNetworkKey(network);
 
     await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
     lap("admissionMs");
-    const existing = this.getRunningVmByRef(refName);
+    let existing = this.getRunningVmByRef(refName);
+    if (existing && existing.holder === holder && (existing.network_key ?? "") !== networkKey) {
+      // Booted under another network policy: commit its workspace and replace it, never reuse it.
+      await this.stopVmInternal(existing.vm_id, true, { force: true });
+      existing = this.getRunningVmByRef(refName);
+    }
     if (existing) {
       if (existing.holder === holder) {
         // The daemon keeps sessions in memory only. A restarted container (OOM, eviction, image
@@ -2026,7 +2042,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     lap("leaseMs");
     // A warm-pool slot (already started, never mounted) makes this boot only a mount. A miss boots cold, as before.
-    const warm = await claimWarmContainer(this.env);
+    // Pool containers start with open egress, so a limited-network VM never claims one: it boots cold with its
+    // internet off and the egress intercepts set before start ("limited" in the vm_boot point).
+    const warm = network ? ({ result: "limited" } as const) : await claimWarmContainer(this.env);
     lap("poolClaimMs");
     const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
     try {
@@ -2046,8 +2064,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ref: refName,
         commit: lease.commit,
         tree,
-        env: req.env ?? {},
-      });
+        // Under limited egress every HTTPS connection is re-signed by the platform CA; point the CA bundles at it.
+        env: network ? { ...(req.env ?? {}), ...LIMITED_EGRESS_SHELL_ENV } : (req.env ?? {}),
+      }, { network });
       // Includes the container cold start (camelfs_container_start has its own split) and the daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
@@ -2069,8 +2088,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
-         idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms
-       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+         idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
       vmId,
       refName,
       holder,
@@ -2082,6 +2101,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       now,
       now,
       lease.expiresAt,
+      networkKey,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
@@ -2187,6 +2207,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
     if (vm.state === "lost") throw new ApiError(410, "vm_lost", `vm "${vmId}" was lost`);
     if (vm.state !== "running") throw new ApiError(410, "vm_stopped", `vm "${vmId}" is stopped`);
+    if (req.networkKey !== undefined && (vm.network_key ?? "") !== req.networkKey) {
+      // The caller's network policy changed since this VM booted: it boots one under the new policy (ensureVm).
+      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs under another network policy`);
+    }
     if (!req.command?.trim()) throw new ApiError(400, "invalid_request", "command is required");
 
     this.beginExec(vmId);

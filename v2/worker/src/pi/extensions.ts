@@ -2094,6 +2094,8 @@ async function upsertChildAgent(
     instructions: string;
     language?: string | null;
     builtins: BuiltinSuite[];
+    builtinTools?: string[];
+    network?: AgentConfig["network"];
     skills?: string[];
     compactThresholdTokens?: number;
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
@@ -2141,6 +2143,9 @@ async function upsertChildAgent(
     ...(opts.language !== undefined ? { language: opts.language } : {}),
     definition: opts.definitionSlug ?? undefined,
     builtins: opts.builtins,
+    ...(opts.builtinTools ? { builtinTools: opts.builtinTools } : {}),
+    // A child never has more egress than its parent: it takes the parent's network policy (null clears a stale one).
+    network: opts.network ?? null,
     skills: opts.skills,
     compactThresholdTokens: opts.compactThresholdTokens,
     compactOnIdle: opts.compactOnIdle,
@@ -2334,6 +2339,8 @@ export function createCamelRunDelegateExtension(
         instructions,
         language: defCfg?.language !== undefined ? defCfg.language : config.language,
         builtins: childBuiltins,
+        ...(defCfg?.builtins ? {} : config.builtinTools ? { builtinTools: config.builtinTools } : {}),
+        ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
         skills: defCfg?.skills ?? config.skills,
         compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
         compactOnIdle:
