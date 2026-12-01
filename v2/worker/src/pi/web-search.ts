@@ -447,6 +447,11 @@ async function attemptCloudflare(
   return { hits: parseResults(id, body), billing: "platform", ...(answeredBy ? { answeredBy } : {}) };
 }
 
+/** One direct provider's HTTP request for a search on the platform key (the deep health probe, `health-deep.ts`). */
+export function searchRequest(env: SearchEnv, id: DirectSearchProviderId, query: string, count: number, apiKey: string): ProviderRequest {
+  return request(searchEndpoint(env, id), id, query, count, { source: "platform", apiKey });
+}
+
 async function attemptDirect(
   env: SearchEnv,
   id: DirectSearchProviderId,

@@ -204,6 +204,25 @@ jobs:
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true' && steps.v2-deps.outputs.cache-hit != 'true'
         run: npm --prefix v2 ci --prefer-offline --no-audit --no-fund
 
+      # Fails before anything ships when a Worker about to deploy lacks a required secret or var
+      # (production.<worker>.required in v2/config/settings.json); a pending one is a warning on the run.
+      - name: Check Worker config
+        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
+        working-directory: v2
+        env:
+          WORKER: ${{ steps.changes.outputs.worker }}
+          INGRESS: ${{ steps.changes.outputs.ingress }}
+          SVG_RENDERER: ${{ steps.changes.outputs.svg_renderer }}
+          CODEMODE_SANDBOX: ${{ steps.changes.outputs.codemode_sandbox }}
+        run: |
+          workers=()
+          [[ "$WORKER" == "true" ]] && workers+=(camelrun-v2-prod)
+          [[ "$INGRESS" == "true" ]] && workers+=(camelrun-v2-ingress)
+          [[ "$SVG_RENDERER" == "true" ]] && workers+=(camelrun-v2-svg-renderer)
+          [[ "$CODEMODE_SANDBOX" == "true" ]] && workers+=(camelrun-v2-codemode-sandbox)
+          node --experimental-strip-types --disable-warning=ExperimentalWarning \
+            scripts/check-deployed-config.ts "${workers[@]}"
+
       - name: Deploy SVG renderer
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.svg_renderer == 'true'
         working-directory: v2

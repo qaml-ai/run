@@ -45,6 +45,12 @@ export interface Env {
   ABUSE_EGRESS_BYTES_PER_MINUTE?: string;
   ABUSE_EGRESS_SUSTAINED_MINUTES?: string;
   OPS_ABUSE_ALERT_TENANT_ID?: string;
+  /** The synthetic canary tenant's API key (`canary.ts`); unset, the canary does not run. */
+  CANARY_TENANT_KEY?: string;
+  /** Account Analytics: Read, for the analytics alerts in `canary.ts`; unset, they do not run. */
+  CF_ANALYTICS_API_TOKEN?: string;
+  /** The account whose Analytics Engine the analytics alerts query (default camelRun's). */
+  CF_ANALYTICS_ACCOUNT_ID?: string;
   ANALYTICS?: AnalyticsEngineDataset;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;

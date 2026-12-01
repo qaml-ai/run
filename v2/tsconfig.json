@@ -10,6 +10,7 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "isolatedModules": true,
+    "resolveJsonModule": true,
     "verbatimModuleSyntax": true
   },
   "include": ["worker/src/**/*.ts", "ingress/**/*.ts", "scan-login-edge/**/*.ts", "sdk/src/**/*.ts", "sdk/test/**/*.ts", "tests/**/*.ts", "svg-renderer/**/*.ts", "codemode-sandbox/**/*.ts", "scripts/**/*.ts", "self-host/**/*.ts"]

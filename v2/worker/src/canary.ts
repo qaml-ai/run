@@ -1,0 +1,368 @@
+/**
+ * The production Worker's scheduled monitoring (cron every 15 minutes, `wrangler.production.jsonc`):
+ *
+ * - The synthetic canary. As the canary tenant (`CANARY_TENANT_KEY`), through the same routes a customer calls:
+ *   one tiny `/v2/runs` call per model in `CANARY_MODELS` and one `/v2/decisions` call every tick; once an hour
+ *   (the tick in the first quarter of the hour) a `web_search` that must return a result, a `bash` tool call, and a
+ *   Managed Agents session turn through `/anthropic/v1`. Each check is recorded to Analytics Engine
+ *   (`canary_check`); a failing tick sends one `ops.canary_failed` alert.
+ * - Analytics alerts. With `CF_ANALYTICS_API_TOKEN`, a query of the last 15 minutes of `camelrun_runs_prod` for
+ *   platform-key failures: missing_provider_key, model_price_unknown, provider 401 and 402, Azure DeploymentNotFound.
+ *   A class at or over its threshold sends one `ops.analytics_alert`.
+ *
+ * Alerts go where abuse alerts go: the webhooks of the `OPS_ABUSE_ALERT_TENANT_ID` tenant, through the events queue.
+ * Every alert is also a structured `console.error` line (`event: "ops_alert"`), so a Workers Logs alert or a
+ * Logpush filter can page without that tenant. Setup and cost: `v2/docs/MONITORING.md`.
+ */
+import { recordCamelRunAnalytics } from "./analytics.ts";
+import { randomId } from "./crypto.ts";
+import { deliverWebhookMessage } from "./webhooks.ts";
+import type { Env, QueueMessagePayload } from "./types.ts";
+
+/** One per alias and provider family: the default (Azure Sol), the OpenRouter aliases, Claude direct and via OpenRouter, Azure Luna. */
+export const CANARY_MODELS = [
+  "camelrun/default",
+  "camelrun/fast",
+  "camelrun/strong",
+  "anthropic/claude-haiku-5-5",
+  "openrouter/anthropic/claude-haiku-5.5",
+  "azure/gpt-6-luna",
+] as const;
+
+/** The agent checks' model: the cheapest platform model with tool use. */
+export const CANARY_AGENT_MODEL = "azure/gpt-6-luna";
+export const CANARY_CLAUDE_MODEL = "claude-haiku-5-5";
+const CHECK_TIMEOUT_MS = 120_000;
+const ORIGIN = "https://run.camelai.com";
+
+export interface CanaryResult {
+  check: string;
+  ok: boolean;
+  durationMs: number;
+  model?: string;
+  httpStatus?: number;
+  code?: string;
+  detail?: string;
+  costUsd?: number;
+}
+
+export type Call = (request: Request) => Promise<Response>;
+
+interface Json {
+  [key: string]: unknown;
+}
+
+class CheckFailure extends Error {
+  readonly httpStatus?: number;
+  readonly code?: string;
+  constructor(message: string, httpStatus?: number, code?: string) {
+    super(message);
+    this.httpStatus = httpStatus;
+    this.code = code;
+  }
+}
+
+/** `cr_live_<tenantId>.<…>` → tenantId. */
+export function canaryTenantId(key: string | undefined): string | null {
+  const match = /^cr_live_([A-Za-z0-9_-]+)\./.exec(key?.trim() ?? "");
+  return match ? match[1]! : null;
+}
+
+function client(call: Call, key: string) {
+  return async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Json> => {
+    const res = await call(new Request(`${ORIGIN}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${key}`, ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }));
+    const json = (await res.json().catch(() => ({}))) as Json;
+    if (!res.ok) {
+      const error = (json.error ?? {}) as { code?: string; type?: string; message?: string };
+      const code = error.code ?? error.type;
+      throw new CheckFailure(error.message ?? `HTTP ${res.status}`, res.status, code);
+    }
+    return json;
+  };
+}
+
+type Api = ReturnType<typeof client>;
+
+/** A run record's failure, or null when it completed. */
+function runFailure(run: Json): CheckFailure | null {
+  if (run.status === "completed") return null;
+  const error = (run.error ?? {}) as { code?: string; message?: string };
+  return new CheckFailure(error.message ?? `run ${String(run.status)}`, undefined, error.code ?? String(run.status));
+}
+
+function costOf(run: Json): number | undefined {
+  const cost = (run.usage as { costUsd?: unknown } | undefined)?.costUsd;
+  return typeof cost === "number" ? cost : undefined;
+}
+
+async function timed(check: string, model: string | undefined, fn: () => Promise<{ costUsd?: number } | void>): Promise<CanaryResult> {
+  const started = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const out = await Promise.race([
+      fn(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new CheckFailure(`timed out after ${CHECK_TIMEOUT_MS / 1000} s`, undefined, "timeout")), CHECK_TIMEOUT_MS);
+      }),
+    ]);
+    return { check, ok: true, durationMs: Date.now() - started, ...(model ? { model } : {}), ...(out?.costUsd !== undefined ? { costUsd: out.costUsd } : {}) };
+  } catch (error) {
+    const failure = error instanceof CheckFailure ? error : null;
+    return {
+      check,
+      ok: false,
+      durationMs: Date.now() - started,
+      ...(model ? { model } : {}),
+      ...(failure?.httpStatus ? { httpStatus: failure.httpStatus } : {}),
+      ...(failure?.code ? { code: failure.code } : {}),
+      detail: (error instanceof Error ? error.message : String(error)).slice(0, 240),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function modelCheck(api: Api, model: string): Promise<CanaryResult> {
+  return timed(`model:${model}`, model, async () => {
+    const run = await api("POST", "/v2/runs", { model, input: "Reply with the single word OK.", maxSteps: 1, spendLimitUsd: 0.02 });
+    const failure = runFailure(run);
+    if (failure) throw failure;
+    if (typeof run.text !== "string" || !run.text.trim()) throw new CheckFailure("empty reply", undefined, "empty_reply");
+    return { costUsd: costOf(run) };
+  });
+}
+
+function decisionsCheck(api: Api): Promise<CanaryResult> {
+  return timed("decisions", undefined, async () => {
+    const out = await api("POST", "/v2/decisions", { input: "I was charged twice for my subscription.", choices: ["billing", "technical"] });
+    if (out.choice !== "billing" && out.choice !== "technical") throw new CheckFailure("no choice in the answer", undefined, "bad_answer");
+    return { costUsd: typeof out.costUsd === "number" ? out.costUsd : undefined };
+  });
+}
+
+async function agentRun(api: Api, key: string, builtins: string[], prompt: string): Promise<Json> {
+  await api("PUT", `/v2/agents/${key}`, {
+    model: CANARY_AGENT_MODEL,
+    instructions: "You are camelRun's production canary. Do exactly what is asked, then answer in one line.",
+    builtins,
+  });
+  const run = await api("POST", `/v2/agents/${key}/runs`, { prompt, wait: true, maxSteps: 4, spendLimitUsd: 0.05, whileRunning: "queue" });
+  const failure = runFailure(run);
+  if (failure) throw failure;
+  return run;
+}
+
+function toolCalled(run: Json, pattern: RegExp): boolean {
+  const calls = Array.isArray(run.toolCalls) ? (run.toolCalls as Array<{ name?: string; ok?: boolean }>) : [];
+  return calls.some((c) => pattern.test(c.name ?? "") && c.ok !== false);
+}
+
+function webSearchCheck(api: Api): Promise<CanaryResult> {
+  return timed("web_search", CANARY_AGENT_MODEL, async () => {
+    const run = await agentRun(api, "canary-web-search", ["web_search"],
+      "Call web_search once with the query \"Cloudflare Workers documentation\". Reply with only the URL of the first result.");
+    if (!toolCalled(run, /^web_search$/)) throw new CheckFailure("web_search was not called or failed", undefined, "tool_failed");
+    if (!/https?:\/\/\S+/.test(String(run.text ?? ""))) throw new CheckFailure("no result URL in the answer", undefined, "no_results");
+    return { costUsd: costOf(run) };
+  });
+}
+
+function bashCheck(api: Api): Promise<CanaryResult> {
+  return timed("bash", CANARY_AGENT_MODEL, async () => {
+    const nonce = randomId("ok", 6);
+    const run = await agentRun(api, "canary-bash", ["bash"], `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`);
+    if (!toolCalled(run, /bash/)) throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
+    if (!String(run.text ?? "").includes(nonce)) throw new CheckFailure("the answer lacks the command output", undefined, "bad_answer");
+    return { costUsd: costOf(run) };
+  });
+}
+
+/** A Managed Agents turn: find or create the canary agent and environment, open a session, send one message. */
+function managedAgentsCheck(api: Api): Promise<CanaryResult> {
+  return timed("managed_agents", CANARY_CLAUDE_MODEL, async () => {
+    const h = { "anthropic-version": "2023-06-01", "anthropic-beta": "managed-agents-2026-04-01" };
+    const cma = (method: string, path: string, body?: unknown) => api(method, `/anthropic/v1${path}`, body, h);
+    const named = async (path: string, create: Json) => {
+      const list = await cma("GET", `${path}?limit=100`);
+      const found = (list.data as Json[] | undefined)?.find((d) => d.name === create.name);
+      return String((found ?? await cma("POST", path, create)).id);
+    };
+    const environment = await named("/environments", { name: "camelrun-canary", config: { type: "cloud" } });
+    const agent = await named("/agents", { name: "camelrun-canary", model: CANARY_CLAUDE_MODEL, system: "Answer in one word." });
+    const session = String((await cma("POST", "/sessions", { agent, environment_id: environment })).id);
+    try {
+      await cma("POST", `/sessions/${session}/events`, { events: [{ type: "user.message", content: [{ type: "text", text: "Reply with OK." }] }] });
+      for (let attempt = 0; attempt < 45; attempt++) {
+        const events = ((await cma("GET", `/sessions/${session}/events?limit=1000`)).data as Json[] | undefined) ?? [];
+        const error = events.find((e) => e.type === "session.error");
+        if (error) {
+          const detail = (error.error ?? {}) as { type?: string; message?: string };
+          throw new CheckFailure(detail.message ?? "session.error", undefined, detail.type ?? "session_error");
+        }
+        const replied = events.some((e) => e.type === "agent.message");
+        if (replied && events.at(-1)?.type === "session.status_idle") return;
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+      }
+      throw new CheckFailure("no agent.message before the session went idle", undefined, "no_reply");
+    } finally {
+      await cma("DELETE", `/sessions/${session}`).catch(() => {});
+    }
+  });
+}
+
+/** Sends one ops alert: a structured error line always, and the ops alert tenant's webhooks when it is configured. */
+export async function sendOpsAlert(env: Env, eventType: string, eventId: string, payload: Record<string, unknown>): Promise<void> {
+  console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
+  const tenantId = env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
+  if (!tenantId) return;
+  const message: Extract<QueueMessagePayload, { kind: "webhook" }> = { kind: "webhook", tenantId, eventType, eventId, createdAt: Date.now(), payload };
+  try {
+    if (env.EVENTS_QUEUE) await env.EVENTS_QUEUE.send(message);
+    else await deliverWebhookMessage(env, message, true);
+  } catch {
+    console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
+  }
+}
+
+export async function runCanary(env: Env, call: Call, scheduledTime: number): Promise<CanaryResult[]> {
+  const key = env.CANARY_TENANT_KEY?.trim();
+  const tenantId = canaryTenantId(key);
+  if (!key || !tenantId) return [];
+  const api = client(call, key);
+  const hourly = new Date(scheduledTime).getUTCMinutes() < 15;
+  const results = await Promise.all([
+    ...CANARY_MODELS.map((model) => modelCheck(api, model)),
+    decisionsCheck(api),
+    ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
+  ]);
+  for (const r of results) {
+    recordCamelRunAnalytics(env.ANALYTICS, {
+      event: "canary_check",
+      tenantId,
+      agentId: `canary:${r.check}`,
+      status: r.ok ? "completed" : "failed",
+      model: r.model,
+      errorCode: r.code ?? (r.ok ? "" : r.httpStatus ? `http_${r.httpStatus}` : "failed"),
+      errorSummary: r.detail,
+      durationMs: r.durationMs,
+      costUsd: r.costUsd,
+    });
+  }
+  const failed = results.filter((r) => !r.ok);
+  if (failed.length) {
+    const tick = new Date(scheduledTime).toISOString().slice(0, 16);
+    await sendOpsAlert(env, "ops.canary_failed", `canary:${tick}`, {
+      tick,
+      failed: failed.map(({ check, model, httpStatus, code, detail }) => ({ check, model, httpStatus, code, detail })),
+      passed: results.length - failed.length,
+    });
+  }
+  return results;
+}
+
+// ---- Analytics alerts ----
+
+export const ANALYTICS_DATASET = "camelrun_runs_prod";
+const DEFAULT_ACCOUNT_ID = "85bbd288051330fb51ee1c86031a299b";
+
+/** Platform-key failure classes and how many in 15 minutes page. One missing key or deployment is already a gap. */
+export const ANALYTICS_ALERT_THRESHOLDS = {
+  missing_provider_key: 3,
+  model_price_unknown: 5,
+  provider_auth: 3,
+  provider_credit: 1,
+  deployment_not_found: 1,
+} as const;
+export type AlertClass = keyof typeof ANALYTICS_ALERT_THRESHOLDS;
+
+export function classifyFailure(code: string, summary: string): AlertClass | null {
+  if (code === "missing_provider_key") return "missing_provider_key";
+  if (code === "model_price_unknown") return "model_price_unknown";
+  if (/DeploymentNotFound/i.test(summary)) return "deployment_not_found";
+  // The tenant's own balance and spend limit are not provider problems.
+  if (code === "insufficient_credits" || code === "spend_limit_exceeded") return null;
+  if (/\b402\b|payment required|insufficient[_ ](credits|quota|balance)|credit balance is too low/i.test(summary)) return "provider_credit";
+  if (/\b401\b|unauthori[sz]ed|invalid[_ ]?(x-)?api[_ ]?key|incorrect api key|authentication[_ ]error/i.test(summary)) return "provider_auth";
+  return null;
+}
+
+/** The SQL the alert runs (also in MONITORING.md for by-hand use). Tenant ids are `[A-Za-z0-9_-]`. */
+export function analyticsAlertSql(excludeTenantId: string | null): string {
+  const exclude = excludeTenantId && /^[A-Za-z0-9_-]+$/.test(excludeTenantId) ? `\n  AND index1 != '${excludeTenantId}'` : "";
+  return `SELECT blob7 AS code, blob8 AS summary, blob6 AS model, SUM(_sample_interval) AS n
+FROM ${ANALYTICS_DATASET}
+WHERE timestamp >= NOW() - INTERVAL '15' MINUTE
+  AND blob1 IN ('run_failed', 'model_stream_error')
+  AND blob10 != 'byok'${exclude}
+GROUP BY code, summary, model
+ORDER BY n DESC
+LIMIT 500`;
+}
+
+export interface AlertSpike {
+  class: AlertClass;
+  count: number;
+  threshold: number;
+  models: string[];
+}
+
+export function analyticsSpikes(rows: Array<{ code?: unknown; summary?: unknown; model?: unknown; n?: unknown }>): AlertSpike[] {
+  const byClass = new Map<AlertClass, { count: number; models: Map<string, number> }>();
+  for (const row of rows) {
+    const cls = classifyFailure(String(row.code ?? ""), String(row.summary ?? ""));
+    if (!cls) continue;
+    const n = Number(row.n) || 0;
+    const entry = byClass.get(cls) ?? { count: 0, models: new Map() };
+    entry.count += n;
+    const model = String(row.model ?? "");
+    if (model) entry.models.set(model, (entry.models.get(model) ?? 0) + n);
+    byClass.set(cls, entry);
+  }
+  return [...byClass]
+    .filter(([cls, e]) => e.count >= ANALYTICS_ALERT_THRESHOLDS[cls])
+    .map(([cls, e]) => ({
+      class: cls,
+      count: e.count,
+      threshold: ANALYTICS_ALERT_THRESHOLDS[cls],
+      models: [...e.models].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([m]) => m),
+    }));
+}
+
+export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
+  const token = env.CF_ANALYTICS_API_TOKEN?.trim();
+  if (!token) return [];
+  const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
+  let rows: Array<Record<string, unknown>>;
+  try {
+    const res = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${account}/analytics_engine/sql`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      body: analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    rows = ((await res.json()) as { data?: Array<Record<string, unknown>> }).data ?? [];
+  } catch (error) {
+    console.error(JSON.stringify({ event: "analytics_alert_query_failed", error: error instanceof Error ? error.message : String(error) }));
+    return [];
+  }
+  const spikes = analyticsSpikes(rows);
+  if (spikes.length) {
+    const tick = new Date(scheduledTime).toISOString().slice(0, 16);
+    await sendOpsAlert(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes });
+  }
+  return spikes;
+}
+
+export async function runScheduledMonitoring(env: Env, call: Call, scheduledTime: number): Promise<void> {
+  await Promise.all([
+    runCanary(env, call, scheduledTime).catch((error: unknown) => {
+      console.error(JSON.stringify({ event: "canary_crashed", error: error instanceof Error ? error.message : String(error) }));
+    }),
+    checkAnalyticsAlerts(env, scheduledTime),
+  ]);
+}

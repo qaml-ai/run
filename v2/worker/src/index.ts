@@ -76,6 +76,8 @@ import {
   serveHostedTenantMcp,
   servePerAgentMcp,
 } from "./hosted-mcp.ts";
+import { runScheduledMonitoring } from "./canary.ts";
+import { deepHealth } from "./health-deep.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
@@ -187,6 +189,13 @@ app.notFound((c) => {
 app.get("/healthz", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
 app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
+app.get("/v2/health/deep", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) {
+    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  }
+  const report = await deepHealth(c.env, { refresh: c.req.query("refresh") === "1" });
+  return c.json(report, report.ok ? 200 : 503, { "Cache-Control": "no-store" });
+});
 app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
 
 // ---- Internal Native Cloudflare camelFS Admin Endpoints ----
@@ -2897,5 +2906,9 @@ export default {
     _ctx: ExecutionContext,
   ): Promise<void> {
     await processEventsQueueBatch(batch, env);
+  },
+  // The canary and analytics alerts (`canary.ts`); only the production config has the cron trigger.
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    await runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime);
   },
 };

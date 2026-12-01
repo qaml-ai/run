@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
+import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
 import {
   ADMIN_ACCOUNT_AGENTS,
   ADMIN_COHORT_WEEKS,
@@ -1260,6 +1261,37 @@ async function probeCamelfsHealth(env: Env): Promise<AdminCheck> {
   }
 }
 
+/** `GET /v2/health/deep` as Health tab checks: one per provider family, plus config and bindings. */
+function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
+  const age = `checked ${Math.round(deep.ageMs / 60_000)} min ago`;
+  const checks: AdminCheck[] = deep.providers.map((p) => ({
+    key: `provider_${p.family}`,
+    label: `Provider: ${p.label}`,
+    status: p.status === "failed" ? "bad" : p.status === "ok" ? "ok" : "info",
+    value: p.status === "not_configured" ? "Not configured" : p.status === "ok" ? `${p.latencyMs} ms` : (p.detail ?? "Failed"),
+    detail: p.status === "not_configured" ? "No platform key on this Worker." : `Live check ${p.status} (${age}).`,
+  }));
+  const { missingRequired, missingPending } = deep.config;
+  checks.push({
+    key: "config_manifest",
+    label: "Worker config",
+    status: missingRequired.length ? "bad" : missingPending.length ? "warn" : "ok",
+    value: missingRequired.length ? `${missingRequired.length} required missing` : missingPending.length ? `${missingPending.length} pending` : "Complete",
+    detail: missingRequired.length || missingPending.length
+      ? `Missing: ${[...missingRequired, ...missingPending].join(", ")} (production, in v2/config/settings.json).`
+      : "Every secret and var config/settings.json marks required or pending for production is set.",
+  });
+  const absent = Object.entries(deep.bindings).filter(([, present]) => !present).map(([name]) => name);
+  checks.push({
+    key: "bindings",
+    label: "Bindings",
+    status: absent.length ? "warn" : "ok",
+    value: absent.length ? `${absent.length} absent` : "All present",
+    detail: absent.length ? `Absent: ${absent.join(", ")}.` : `${Object.keys(deep.bindings).length} bindings present.`,
+  });
+  return checks;
+}
+
 export async function buildHealth(
   env: Env,
   tenants: HydratedTenant[],
@@ -1387,7 +1419,7 @@ export async function buildHealth(
   topAccounts.sort((a, b) => b.cost - a.cost || b.responses - a.responses);
   const monthProjection = Math.max(monthToDate, monthBeforeToday + (last7Whole / 7) * daysLeft);
 
-  const camelfsCheck = await probeCamelfsHealth(env);
+  const [camelfsCheck, deep] = await Promise.all([probeCamelfsHealth(env), deepHealth(env)]);
   const liveTenantCount = tenants.filter((t) => !t.historicalOnly).length;
   const checks: AdminCheck[] = [
     camelfsCheck,
@@ -1416,6 +1448,7 @@ export async function buildHealth(
         ? `${lowBalanceActiveTenants} active tenant(s) have $0 or negative balance without BYOK provider keys.`
         : "No active tenants are blocked on zero credit balance.",
     },
+    ...deepHealthChecks(deep),
   ];
 
   // Problems first (bad -> warn -> ok -> info)
