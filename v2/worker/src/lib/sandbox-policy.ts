@@ -11,6 +11,13 @@ import { ApiError } from "../types.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 import { workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
+/**
+ * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`. The Worker asks the agent's object
+ * (`sandboxPolicySupport`) before writing a config that carries a policy, so an object still on older code (which has
+ * no such method) is refused before anything is stored, rather than storing a weaker config that could run.
+ */
+export const SANDBOX_POLICY_VERSION = 1;
+
 export interface SandboxPolicyKeys {
   /** `sandboxNetworkKey` ("" unrestricted). */
   networkKey: string;

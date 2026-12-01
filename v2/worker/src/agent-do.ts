@@ -73,6 +73,7 @@ import {
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
 import { isRestricted, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
@@ -4153,6 +4154,11 @@ export class AgentDO extends DurableObject<Env> {
         break;
       }
     }
+  }
+
+  /** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
+  async sandboxPolicySupport(): Promise<{ version: number }> {
+    return { version: SANDBOX_POLICY_VERSION };
   }
 
   async destroyAgent(): Promise<{ deleted: true }> {
