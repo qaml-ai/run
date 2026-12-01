@@ -2034,6 +2034,8 @@ async function upsertChildAgent(
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
     tools?: AgentUpsertInput["tools"];
     mcpServers?: AgentUpsertInput["mcpServers"];
+    browser?: AgentConfig["browser"];
+    search?: AgentConfig["search"];
     definitionSlug?: string | null;
     spendLimitUsd?: number;
     repoId: string | null;
@@ -2079,6 +2081,8 @@ async function upsertChildAgent(
     compactOnIdle: opts.compactOnIdle,
     tools: opts.tools,
     mcpServers: opts.mcpServers,
+    ...(opts.browser ? { browser: opts.browser } : {}),
+    ...(opts.search ? { search: opts.search } : {}),
     ...(opts.spendLimitUsd !== undefined ? { spendLimitUsd: opts.spendLimitUsd } : {}),
     repoId: opts.repoId,
     lineage: opts.lineage,
@@ -2271,6 +2275,9 @@ export function createCamelRunDelegateExtension(
           defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
         tools: defCfg?.tools,
         mcpServers: defCfg?.mcpServers,
+        // The child searches and browses where its definition says, else where its parent does.
+        browser: (defCfg?.browser ?? undefined) || config.browser,
+        search: (defCfg?.search ?? undefined) || config.search,
         definitionSlug: defEntry?.slug ?? null,
         spendLimitUsd: childSpendLimit,
         repoId: childRepoId,

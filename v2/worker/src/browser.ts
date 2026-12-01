@@ -1084,7 +1084,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Public http:// or https:// URL to render" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
         waitForSelector: { type: "string", description: "Optional CSS selector to wait for before extraction" },
         maxChars: { type: "number", description: "Maximum Markdown characters to return (default: 32000)" },
@@ -1102,7 +1102,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
       properties: {
         url: { type: "string", description: "Public http:// or https:// URL to screenshot" },
         path: { type: "string", description: "Optional repository path to save the screenshot (e.g. screenshots/page.png)" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         fullPage: { type: "boolean", description: "Capture the full scrollable page instead of the viewport" },
         selector: { type: "string", description: "Optional CSS selector of a specific element to screenshot" },
         format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Image format (default: png)" },
@@ -1135,7 +1135,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
           description: "Page formats to capture (default: ['markdown', 'accessibilityTree'])",
         },
         path: { type: "string", description: "Optional repository path to save the screenshot when 'screenshot' format is included" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         fullPage: { type: "boolean" },
         format: { type: "string", enum: ["png", "jpeg", "webp"] },
         viewport: {
@@ -1175,7 +1175,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
         excludeExternalLinks: { type: "boolean", description: "For mode='links': exclude external domains" },
         root: { type: "string", description: "For mode='accessibilityTree': CSS selector scoping the ARIA subtree" },
         interestingOnly: { type: "boolean", description: "For mode='accessibilityTree': prune non-semantic nodes" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
         waitForSelector: { type: "string" },
         maxChars: { type: "number" },
