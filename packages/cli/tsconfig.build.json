@@ -1,4 +1,8 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": false, "allowImportingTsExtensions": false, "rewriteRelativeImportExtensions": true, "outDir": "dist", "rootDir": "src" }
+  "compilerOptions": {
+    "noEmit": false, "allowImportingTsExtensions": false, "rewriteRelativeImportExtensions": true, "outDir": "dist", "rootDir": "src",
+    "paths": { "@camelai/run": ["../../v2/sdk/dist/index.d.ts"] }
+  },
+  "include": ["src/**/*.ts"]
 }

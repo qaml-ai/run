@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { main, type Io } from "../src/cli.ts";
+import { startStub, type StubServer } from "../../../v2/sdk/test/stub-server.mjs";
+
+describe("camelrun against the v2 API stub", () => {
+  let stub: StubServer;
+  let dir: string;
+  before(async () => { stub = await startStub(); dir = mkdtempSync(join(tmpdir(), "camelrun-cli-")); });
+  after(async () => { await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  async function cli(argv: string[], { tty = false } = {}) {
+    const out: string[] = [], err: string[] = [];
+    let written = "";
+    const io: Io = {
+      out: text => out.push(text), err: text => err.push(text), write: text => { written += text; }, tty,
+      env: { CAMELRUN_API_KEY: stub.key, CAMELRUN_URL: stub.url, CAMELRUN_CONFIG: join(dir, "credentials.json") },
+    };
+    const code = await main(argv, io);
+    return { code, out: out.join("\n"), err: err.join("\n"), written };
+  }
+
+  it("prints help and its version", async () => {
+    assert.match((await cli(["--help"])).out, /camelrun: manage agents on camelRun v2/);
+    assert.match((await cli(["--version"])).out, /^2\.\d+\.\d+/);
+  });
+
+  it("logs in with a key it checks, and whoami reads the account", async () => {
+    const login = await cli(["login", "--api-key", stub.key, "--url", stub.url]);
+    assert.equal(login.code, 0, login.err);
+    assert.equal(JSON.parse(login.out).tenantId, "tnt_stub");
+    const me = await cli(["whoami"], { tty: true });
+    assert.match(me.out, /Stub tenant \(tenant tnt_stub\)/);
+    assert.equal((await cli(["login", "--api-key", "cr_live_wrong", "--url", stub.url])).code, 1);
+  });
+
+  it("lists models", async () => {
+    const available = JSON.parse((await cli(["models"])).out) as { id: string }[];
+    const all = JSON.parse((await cli(["models", "--all"])).out) as { id: string }[];
+    assert.ok(all.length > available.length);
+  });
+
+  it("upserts, runs, streams and reads history", async () => {
+    const config = join(dir, "agent.json");
+    writeFileSync(config, JSON.stringify({ instructions: "Be concise.", builtins: ["web_fetch"] }));
+    const upsert = await cli(["agents", "upsert", "cli-agent", "--config", config, "--model", "openrouter/meta/muse-ember"]);
+    assert.equal(upsert.code, 0, upsert.err);
+    assert.equal(JSON.parse(upsert.out).key, "cli-agent");
+
+    const run = await cli(["run", "cli-agent", "hello", "there"], { tty: true });
+    assert.equal(run.code, 0, run.err);
+    assert.equal(run.out, "echo: hello there");
+
+    const stream = await cli(["stream", "cli-agent", "go"], { tty: true });
+    assert.equal(stream.code, 0, stream.err);
+    assert.equal(stream.written, "echo: go\n");
+
+    const ndjson = await cli(["stream", "cli-agent", "json"]);
+    const lines = ndjson.out.split("\n").map(line => JSON.parse(line) as { type: string });
+    assert.equal(lines.at(-1)!.type, "run");
+    assert.ok(lines.some(line => line.type === "run_completed"));
+
+    const history = await cli(["history", "cli-agent"], { tty: true });
+    assert.match(history.out, /#1 user: hello there/);
+    assert.match(history.out, /assistant: echo: json/);
+
+    const list = await cli(["agents", "list"], { tty: true });
+    assert.match(list.out, /cli-agent/);
+  });
+
+  it("manages API keys", async () => {
+    const created = JSON.parse((await cli(["keys", "create", "--name", "ci"])).out) as { id: string; apiKey: string };
+    assert.ok(created.apiKey.startsWith("cr_live_"));
+    assert.match((await cli(["keys", "list"], { tty: true })).out, new RegExp(created.id));
+    assert.equal((await cli(["keys", "delete", created.id])).code, 1);
+    assert.equal((await cli(["keys", "delete", created.id, "--yes"])).code, 0);
+  });
+
+  it("refuses to delete without --yes, then deletes", async () => {
+    assert.equal((await cli(["agents", "delete", "cli-agent"])).code, 1);
+    assert.equal((await cli(["agents", "delete", "cli-agent", "--yes"])).code, 0);
+    const missing = await cli(["agents", "get", "cli-agent"]);
+    assert.equal(missing.code, 1);
+    assert.match(missing.err, /404 agent_not_found/);
+  });
+
+  it("points camelrun mcp at the hosted server", async () => {
+    const result = await cli(["mcp"]);
+    assert.equal(result.code, 1);
+    assert.match(result.err, /https:\/\/run\.camelai\.com\/mcp/);
+  });
+});

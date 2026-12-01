@@ -1,7 +1,7 @@
 {
   "name": "@camelai/camelrun",
-  "version": "0.23.1",
-  "description": "camelRun CLI: deploy and manage agents on camelRun from a terminal, or from a coding agent over MCP (camelrun mcp).",
+  "version": "2.0.0",
+  "description": "camelRun CLI for the v2 API: agents, runs, streaming, history, API keys and models from a terminal or a script.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -10,6 +10,7 @@
     "directory": "packages/cli"
   },
   "homepage": "https://run.camelai.com",
+  "bugs": "https://github.com/qaml-ai/run/issues",
   "publishConfig": {
     "registry": "https://registry.npmjs.org",
     "access": "public"
@@ -20,18 +21,18 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/bin.js",
+    "test": "node test/link-sdk.mjs && node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
     "prepublishOnly": "npm run build"
   },
   "engines": {
     "node": ">=22"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.1",
-    "yaml": "^2.9.0",
-    "zod": "^4.6.5"
+    "@camelai/run": "^2.0.0"
   }
 }

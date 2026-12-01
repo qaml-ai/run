@@ -1,7 +1,9 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Credentials } from "./api.ts";
+
+/** Where the CLI talks to, and with which key. */
+export interface Credentials { url: string; apiKey: string }
 
 export const DEFAULT_URL = "https://run.camelai.com";
 
@@ -32,10 +34,10 @@ export function forget(env = process.env) {
   return had ? path : undefined;
 }
 
-/** Flags first, then CAMELRUN_API_KEY / CAMELRUN_URL (with CAMELAI_* fallbacks), then what `camelrun login` saved. */
+/** Flags first, then CAMELRUN_API_KEY (or CAMELAI_API_KEY, as the console names it) / CAMELRUN_URL, then what `camelrun login` saved. */
 export function resolve(flags: { apiKey?: string; url?: string }, env = process.env): Credentials {
   const saved = readSaved(env);
   const apiKey = flags.apiKey || env.CAMELRUN_API_KEY || env.CAMELAI_API_KEY || saved.apiKey;
-  if (!apiKey) throw new Error("No API key: run `camelrun login`, or set CAMELRUN_API_KEY. Create one at https://run.camelai.com/console/tokens. Coding agents: read https://run.camelai.com/SKILL.md");
-  return { apiKey, url: flags.url || env.CAMELRUN_URL || env.CAMELAI_BASE_URL || env.CAMELAI_URL || saved.url || DEFAULT_URL };
+  if (!apiKey) throw new Error("No API key: run `camelrun login`, or set CAMELRUN_API_KEY. Create one (cr_live_…) at https://run.camelai.com/console");
+  return { apiKey, url: flags.url || env.CAMELRUN_URL || saved.url || DEFAULT_URL };
 }
