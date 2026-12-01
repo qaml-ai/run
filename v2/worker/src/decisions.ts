@@ -1,6 +1,5 @@
 import { randomId } from "./crypto.ts";
 import {
-  DEFAULT_MODEL_ID,
   calculateCostUsd,
   isReasoningModel,
   parsePiModelRef,
@@ -8,6 +7,8 @@ import {
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
+import { canonicalJevModel, classifyWithJev, type JevResult } from "./decision-classifiers.ts";
+import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, estimateTokens, type Env, type ProviderCredentials } from "./types.ts";
@@ -55,7 +56,8 @@ export interface DecisionItem {
 export type DecisionAnswer =
   | { type: "noul"; noul: number }
   | { type: "choice"; choice: string; confidence: number; probabilities: Record<string, number> }
-  | { type: "score"; score: number; confidence: number; probabilities: number[] };
+  /** `probabilities` is absent on a Jev answer: System One reports the score and its confidence only. */
+  | { type: "score"; score: number; confidence: number; probabilities?: number[] };
 
 export interface DecisionCommonOptions {
   model?: string;
@@ -200,24 +202,60 @@ function normalizeScoreMap(
   return out;
 }
 
+/**
+ * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID, whatever keys this runtime
+ * has (a missing key is a clear missing_provider_key error, never another model). A Jev short id
+ * (`typesafe/jev-1.14`) is its canonical `openrouter/typesafe/jev-1.14`. The one exception is a test runtime whose
+ * DEFAULT_MODEL is a `mock/*` model: decisions use it there too.
+ */
 export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
   if (rawModel !== undefined) {
     if (typeof rawModel !== "string" || !rawModel.trim()) {
       throw new ApiError(400, "invalid_request", "`model` must be a non-empty string");
     }
-    return rawModel.trim();
+    return canonicalJevModel(rawModel) ?? rawModel.trim();
   }
   const envDefault = env.DEFAULT_MODEL?.trim();
   if (envDefault && (envDefault === "mock" || envDefault.startsWith("mock/"))) {
     return envDefault;
   }
-  if (env.OPENAI_API_KEY) {
-    return DEFAULT_DECISION_MODEL_ID;
+  return DEFAULT_DECISION_MODEL_ID;
+}
+
+/** One Jev classification with the tenant's (or scope's) OpenRouter key, else the platform's. */
+async function runJev(
+  env: Env,
+  model: string,
+  keyScope: string | null,
+  prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined,
+  state: unknown,
+  questions: Record<string, DecisionQuestion>,
+  signal: AbortSignal | undefined,
+): Promise<JevResult> {
+  const byok = prefetchedCredentials?.openrouter ?? null;
+  const apiKey = byok?.apiKey || (keyScope ? "" : env.OPENROUTER_API_KEY || "");
+  if (!apiKey) {
+    throw new ApiError(
+      keyScope ? 400 : 503,
+      "missing_provider_key",
+      `No API key configured for provider 'openrouter' (${model} runs on OpenRouter's System One API)`,
+    );
   }
-  if (env.AZURE_OPENAI_LUNA_ENDPOINT && env.AZURE_OPENAI_LUNA_API_KEY) {
-    return "azure/gpt-6-luna";
+  try {
+    return await classifyWithJev({
+      canonicalModel: canonicalJevModel(model)!,
+      apiKey,
+      ...(byok?.baseUrl ? { baseUrl: byok.baseUrl } : {}),
+      ...(byok?.headers ? { headers: byok.headers } : {}),
+      state,
+      questions,
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const shape = modelErrorFromProvider(err instanceof Error ? err.message : String(err));
+    throw new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
   }
-  return (envDefault || DEFAULT_MODEL_ID).trim();
 }
 
 function validateCommonOptions(req: DecisionCommonOptions): {
@@ -807,6 +845,15 @@ async function evaluateStructuredItem(params: {
     answers = computeDeterministicStructuredAnswers(item.stateText, item.questions, item.questionIds);
     costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
+  } else if (canonicalJevModel(model)) {
+    const questions: Record<string, DecisionQuestion> = {};
+    for (const qid of item.questionIds) questions[qid] = item.questions[qid]!;
+    const jev = await runJev(env, model, keyScope, prefetchedCredentials, item.stateForPrompt, questions, signal);
+    inputTokens = jev.inputTokens;
+    outputTokens = jev.outputTokens;
+    costUsd = jev.costUsd;
+    onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
+    answers = jev.answers;
   } else {
     const outputSchema = buildStructuredOutputSchema(item.questions, item.questionIds);
     const userPayload = JSON.stringify({
@@ -961,6 +1008,32 @@ async function runLegacyDecisionClassifier(
     if (model === "mock" || model.startsWith("mock/")) {
       scores = computeDeterministicScores(req.input, choices, req.instructions);
       gotUsage = true;
+    } else if (canonicalJevModel(model)) {
+      // One System One choice question over the choices; the input is the state.
+      const jev = await runJev(
+        env,
+        model,
+        keyScope,
+        prefetchedCredentials,
+        { input: req.input },
+        {
+          choice: {
+            type: "choice",
+            instructions: req.instructions || "Classify the input into exactly one of the allowed choices.",
+            criteria: Object.fromEntries(choices.map((c) => [c, c])),
+          },
+        },
+        signal,
+      );
+      gotUsage = true;
+      inputTokens = jev.inputTokens;
+      outputTokens = jev.outputTokens;
+      responseCostUsd = jev.costUsd;
+      const answer = jev.answers.choice;
+      if (answer?.type !== "choice") {
+        throw new ApiError(502, "model_error", "System One API returned no choice answer");
+      }
+      scores = normalizeScoreMap(answer.probabilities, choices);
     } else {
       const props: Record<string, Record<string, unknown>> = {};
       for (const c of choices) {

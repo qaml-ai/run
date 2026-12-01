@@ -195,6 +195,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent.
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
+  Also `{ state, questions }` and `{ items }` (structured). `model` is used exactly; without one it is
+  `openai/gpt-4.1-mini`. `typesafe/jev-1.14` and `typesafe/jev-1.13` (canonical `openrouter/typesafe/jev-1.x`) run on
+  OpenRouter's System One API at $0.042 per million input tokens. See `docs/guides/decisions.md` ("In v2").
 - `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
 - `POST /v2/channels` / `POST /v2/channels/:id/inbound`: Slack & Email/HTTP inbound routing into keyed channel agents, queuing outbound replies.
   - `POST /channels/webhook/:id` serves migrated external webhook URLs. Both inbound routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200.

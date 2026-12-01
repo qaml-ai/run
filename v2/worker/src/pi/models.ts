@@ -51,6 +51,7 @@ import {
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { lookupJevCost } from "../decision-classifiers.ts";
 import { lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import {
@@ -246,15 +247,18 @@ export function calculatePiCostUsd(
     }
     return cost;
   };
-  const dynamicEntry = catalogEntry ? undefined : lookupDynamicOpenRouter(resolved);
+  const jevEntry = catalogEntry ? undefined : lookupJevCost(resolved);
+  const dynamicEntry = catalogEntry || jevEntry ? undefined : lookupDynamicOpenRouter(resolved);
   const pricing =
     resolved === "azure/gpt-6.2-sol" && inputTokens > 272_000
       ? { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }
       : catalogEntry
         ? pickTier(catalogEntry.cost)
-        : dynamicEntry
-          ? pickTier(dynamicEntry)
-          : { input: 0.5, output: 2.0 };
+        : jevEntry
+          ? jevEntry
+          : dynamicEntry
+            ? pickTier(dynamicEntry)
+            : { input: 0.5, output: 2.0 };
   const cacheReadRate = pricing.cacheRead ?? pricing.input * 0.1;
   const cacheWriteRate = pricing.cacheWrite ?? pricing.input;
   const tokenCost =
@@ -289,7 +293,11 @@ export function modelPriceStatus(rawModel: string): ModelPriceStatus {
   const ref = parsePiModelRef(resolved);
   const isOpenRouter = ref.provider === "openrouter";
   const live = isOpenRouter ? getOpenRouterListing(ref.modelId) : undefined;
-  const cost = lookupPiAiModel(resolved)?.cost ?? lookupCatalogModel(resolved)?.cost ?? lookupDynamicOpenRouter(resolved);
+  const cost =
+    lookupPiAiModel(resolved)?.cost ??
+    lookupCatalogModel(resolved)?.cost ??
+    lookupJevCost(resolved) ??
+    lookupDynamicOpenRouter(resolved);
   if (!cost) return isOpenRouter && live === "variable" ? "cost_reported" : "unknown";
   if (cost.input > 0 || cost.output > 0) return "priced";
   if (!isOpenRouter) return "unknown";

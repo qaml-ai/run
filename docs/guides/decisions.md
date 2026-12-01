@@ -2,6 +2,28 @@
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 
+## In v2 (`POST /v2/decisions`)
+
+These facts hold for v2 (2026-12-01); the rest of this page is v1's.
+
+- **The model** is the one you name, exactly, or `openai/gpt-4.1-mini` when you name none, whatever keys the runtime
+  has. Without a key for it the request fails with `missing_provider_key`; it never moves to another model.
+- **Jev.** `typesafe/jev-1.14` and `typesafe/jev-1.13` are accepted (short for `openrouter/typesafe/jev-1.14`, which
+  the answer's `model` says). They go to OpenRouter's System One API with your OpenRouter key (or your key scope's),
+  else the platform's, and are billed what OpenRouter reports, else $0.042 per million input tokens (output is free).
+  The structured shape (`state`, `questions`, `items`) and the `input` + `choices` shape both work; a `score` answer
+  from Jev has `score` and `confidence` but no `probabilities`. Jev is not the default yet.
+- **Other models** (`openai/*`, `azure/*`, `openrouter/*`...) answer through a structured-output chat call: their
+  probabilities are what the model writes, not calibrated logits.
+- **Errors.** A provider failure is a `502 model_error` with the provider's message (scrubbed, at most 500 characters)
+  and `providerError` when known (see [Models and keys](models-and-keys.md#in-v2-v2)). A model with no price is
+  refused on platform credits with `400 model_price_unknown`. Invalid JSON from a chat model is
+  `502 decision_failed`, and its tokens are still billed.
+- **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00002 on Jev, about $0.0003 on
+  `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
+
+## v1 (retired)
+
 `POST /v1/decisions` answers typed questions about a state (a message, a record, a document) with a decision model:
 yes/no, one of a set of options, or a level on a scale, each with calibrated probabilities instead of text. It is
 fast (a few hundred milliseconds) and cheap (about $0.00002 for three questions about a short message), so it suits
