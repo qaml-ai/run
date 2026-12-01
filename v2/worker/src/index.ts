@@ -78,6 +78,7 @@ import {
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
+import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
@@ -2543,6 +2544,9 @@ app.post("/v2/admin/console/link", async (c) => {
 });
 
 registerOpsRoutes(app);
+
+// Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.
+app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {

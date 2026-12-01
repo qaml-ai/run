@@ -1,0 +1,459 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import Anthropic from "@anthropic-ai/sdk";
+import { unstable_startWorker } from "wrangler";
+import { camelModelFor } from "../worker/src/compat/anthropic/mapping.ts";
+import { eventsToMessages } from "../worker/src/compat/anthropic/importer.ts";
+import { CamelRun } from "../sdk/src/index.ts";
+
+const ADMIN_SECRET = "test-admin-secret-anthropic-compat";
+const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+type StreamEvent = { type: string; id?: string; [k: string]: unknown };
+
+/** Reads a live session stream until an idle event that satisfies `done`, with a deadline. */
+async function readUntilIdle(
+  stream: AsyncIterable<StreamEvent> & { controller: AbortController },
+  done: (ev: StreamEvent) => boolean = () => true,
+  timeoutMs = 20_000,
+): Promise<StreamEvent[]> {
+  const events: StreamEvent[] = [];
+  const timer = setTimeout(() => stream.controller.abort(), timeoutMs);
+  try {
+    for await (const ev of stream) {
+      events.push(ev);
+      if (ev.type === "session.status_idle" && done(ev)) break;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  const last = events.at(-1);
+  assert.ok(last?.type === "session.status_idle" && done(last), `stream ended without the expected idle: ${JSON.stringify(events.map((e) => e.type))}`);
+  return events;
+}
+
+const stopReason = (ev: StreamEvent) => (ev.stop_reason as { type: string; event_ids?: string[] }).type;
+
+// ---- A fake Anthropic API for the importer ----
+
+const SRC_AGENT_V1 = {
+  id: "agent_011SRCAGENT",
+  type: "agent",
+  name: "Migrated support agent",
+  description: null,
+  system: "You help with orders.",
+  model: { id: "mock/echo" },
+  tools: [
+    { type: "custom", name: "lookup_order", description: "Look up an order", input_schema: { type: "object", properties: { id: { type: "string" } } } },
+  ],
+  mcp_servers: [],
+  skills: [{ type: "anthropic", skill_id: "pptx", version: "latest" }],
+  metadata: { team: "support" },
+  multiagent: null,
+  execution_identity: { type: "service_account" },
+  version: 1,
+  created_at: "2026-10-01T00:00:00.000Z",
+  updated_at: "2026-10-01T00:00:00.000Z",
+  archived_at: null,
+};
+const SRC_AGENT_V2 = { ...SRC_AGENT_V1, system: "You help with orders. Be brief.", version: 2, updated_at: "2026-10-02T00:00:00.000Z" };
+const SRC_ENV = {
+  id: "env_011SRCENV",
+  type: "environment",
+  name: "prod",
+  description: null,
+  metadata: {},
+  config: { type: "cloud", networking: { type: "limited", allowed_hosts: ["api.example.com"], allow_mcp_servers: true, allow_package_managers: false }, packages: { apt: [], cargo: [], gem: [], go: [], npm: [], pip: ["requests"], type: "packages" } },
+  created_at: "2026-10-01T00:00:00.000Z",
+  updated_at: "2026-10-01T00:00:00.000Z",
+  archived_at: null,
+};
+const SRC_SESSION = {
+  id: "sesn_011SRCSESSION",
+  type: "session",
+  agent: { ...SRC_AGENT_V2, type: "agent" },
+  environment_id: SRC_ENV.id,
+  title: "Order 42",
+  metadata: { customer: "c_1" },
+  vault_ids: ["vlt_011PROD"],
+  resources: [],
+  status: "idle",
+  created_at: "2026-10-03T00:00:00.000Z",
+  updated_at: "2026-10-03T00:05:00.000Z",
+  archived_at: null,
+};
+const SRC_EVENTS = [
+  { id: "sevt_a1", type: "user.message", content: [{ type: "text", text: "Where is order 42?" }], processed_at: "2026-10-03T00:00:01.000Z" },
+  { id: "sevt_a2", type: "session.status_running", processed_at: "2026-10-03T00:00:01.100Z" },
+  { id: "sevt_a3", type: "agent.message", content: [{ type: "text", text: "Let me check." }], processed_at: "2026-10-03T00:00:02.000Z" },
+  { id: "sevt_a4", type: "agent.custom_tool_use", name: "lookup_order", input: { id: "42" }, processed_at: "2026-10-03T00:00:02.100Z" },
+  { id: "sevt_a5", type: "session.status_idle", stop_reason: { type: "requires_action", event_ids: ["sevt_a4"] }, processed_at: "2026-10-03T00:00:02.200Z" },
+  { id: "sevt_a6", type: "user.custom_tool_result", custom_tool_use_id: "sevt_a4", content: [{ type: "text", text: "shipped" }], processed_at: "2026-10-03T00:00:03.000Z" },
+  { id: "sevt_a7", type: "agent.message", content: [{ type: "text", text: "Order 42 has shipped." }], processed_at: "2026-10-03T00:00:04.000Z" },
+  { id: "sevt_a8", type: "session.status_idle", stop_reason: { type: "end_turn" }, processed_at: "2026-10-03T00:00:04.100Z" },
+];
+
+describe("Claude Managed Agents compatibility API (/anthropic/v1) with the official Anthropic SDK", () => {
+  let tempDir: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let workerUrl: string;
+  let fakeAnthropic: Server;
+  let fakeAnthropicUrl: string;
+  const fakeRequests: Array<{ path: string; apiKey: string | undefined; beta: string | undefined }> = [];
+  let client: Anthropic;
+  let tenantKey: string;
+
+  before(async () => {
+    fakeAnthropic = createServer((req: IncomingMessage, res) => {
+      const url = new URL(req.url ?? "/", "http://fake");
+      fakeRequests.push({ path: url.pathname, apiKey: req.headers["x-api-key"] as string | undefined, beta: req.headers["anthropic-beta"] as string | undefined });
+      const send = (body: unknown, status = 200) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.headers["x-api-key"] !== "sk-ant-test-key") return send({ type: "error", error: { type: "authentication_error", message: "bad key" } }, 401);
+      const page = (data: unknown[]) => send({ data, next_page: null });
+      switch (url.pathname) {
+        case "/v1/agents": return page([SRC_AGENT_V2]);
+        case `/v1/agents/${SRC_AGENT_V1.id}/versions`: return page([SRC_AGENT_V2, SRC_AGENT_V1]);
+        case "/v1/environments": return page([SRC_ENV]);
+        case "/v1/vaults": return page([{ id: "vlt_011PROD", display_name: "prod secrets" }]);
+        case "/v1/sessions": return page([SRC_SESSION]);
+        case `/v1/sessions/${SRC_SESSION.id}/events`: return page(SRC_EVENTS);
+        default: return send({ type: "error", error: { type: "not_found_error", message: url.pathname } }, 404);
+      }
+    });
+    await new Promise<void>((resolve) => fakeAnthropic.listen(0, "127.0.0.1", resolve));
+    const addr = fakeAnthropic.address();
+    assert.ok(addr && typeof addr === "object");
+    fakeAnthropicUrl = `http://127.0.0.1:${addr.port}`;
+
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-anthropic-compat-"));
+    const configPath = join(tempDir, "wrangler.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        name: "camelrun-anthropic-compat-test",
+        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+        compatibility_date: "2026-03-24",
+        compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+        vars: {
+          ADMIN_SECRET,
+          VAULT_SECRET,
+          CAMELFS_URL: "http://127.0.0.1:9",
+          DEFAULT_MODEL: "mock/default",
+          COMPAT_ANTHROPIC_API_ORIGIN: fakeAnthropicUrl,
+        },
+        durable_objects: {
+          bindings: [
+            { name: "TENANT_DO", class_name: "TenantDO" },
+            { name: "AGENT_DO", class_name: "AgentDO" },
+            { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          ],
+        },
+        migrations: [
+          { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+          { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },
+        ],
+      }),
+    );
+    const workerPort = await getFreePort();
+    worker = await unstable_startWorker({
+      config: configPath,
+      dev: { persist: false, server: { hostname: "127.0.0.1", port: workerPort }, logLevel: "none" },
+    });
+    workerUrl = `http://127.0.0.1:${workerPort}`;
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      try {
+        if ((await fetch(`${workerUrl}/healthz`)).ok) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const tenant = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-compat", initialCreditsUsd: 5 });
+    tenantKey = tenant.apiKey;
+    // The only change a Managed Agents customer makes: baseURL and apiKey.
+    client = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: tenantKey, maxRetries: 0 });
+  });
+
+  after(async () => {
+    await worker?.dispose();
+    await new Promise<void>((resolve) => fakeAnthropic?.close(() => resolve()));
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("maps model ids and rebuilds well-formed transcripts", () => {
+    assert.equal(camelModelFor("claude-opus-5-5", false), "openrouter/anthropic/claude-opus-5.5");
+    assert.equal(camelModelFor("claude-sonnet-4-5-20250929", false), "openrouter/anthropic/claude-sonnet-4.5");
+    assert.equal(camelModelFor("claude-opus-5-5", true), "anthropic/claude-opus-5-5");
+    assert.equal(camelModelFor("azure/gpt-6.1-terra", false), "azure/gpt-6.1-terra");
+    const messages = eventsToMessages([
+      ...SRC_EVENTS,
+      { id: "sevt_b1", type: "user.message", content: [{ type: "text", text: "and order 43?" }], processed_at: "2026-10-03T00:01:00.000Z" },
+      { id: "sevt_b2", type: "agent.custom_tool_use", name: "lookup_order", input: { id: "43" }, processed_at: "2026-10-03T00:01:01.000Z" },
+    ]);
+    assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "tool", "assistant", "user"]);
+    assert.equal(messages[1]!.content.toolCalls?.[0]?.name, "lookup_order");
+    assert.equal(messages[2]!.content.toolCallId, "sevt_a4");
+  });
+
+  it("rejects requests without a camelRun key in Anthropic's error shape", async () => {
+    const anon = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: "sk-ant-not-a-camelrun-key", maxRetries: 0 });
+    await assert.rejects(anon.beta.agents.list(), (err: unknown) => err instanceof Anthropic.AuthenticationError);
+    await assert.rejects(client.beta.agents.retrieve("agent_missing"), (err: unknown) => {
+      assert.ok(err instanceof Anthropic.NotFoundError);
+      assert.equal((err.error as { type?: string; error?: { type?: string } }).error?.type, "not_found_error");
+      return true;
+    });
+  });
+
+  let envId: string;
+  let agentId: string;
+
+  it("creates, versions, lists and archives agents and environments", async () => {
+    const env = await client.beta.environments.create({ name: "default", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    assert.equal(env.type, "environment");
+    assert.deepEqual(env.config, { networking: { type: "unrestricted" }, packages: { apt: [], cargo: [], gem: [], go: [], npm: [], pip: [], type: "packages" }, type: "cloud" });
+    envId = env.id;
+
+    const agent = await client.beta.agents.create({
+      name: "Order helper",
+      model: "mock/echo",
+      system: "You are terse.",
+      tools: [
+        { type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "web_fetch", enabled: true, permission_policy: { type: "always_ask" } }] },
+        { type: "custom", name: "lookup_order", description: "Look up an order", input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+      ],
+      metadata: { owner: "tests" },
+    });
+    assert.match(agent.id, /^agent_01/);
+    assert.equal(agent.version, 1);
+    const toolset = agent.tools[0] as Anthropic.Beta.Agents.BetaManagedAgentsAgentToolset20260401;
+    assert.equal(toolset.configs.length, 8);
+    assert.deepEqual(toolset.configs.find((c) => c.name === "web_fetch"), { enabled: true, name: "web_fetch", permission_policy: { type: "always_ask" }, type: "web_fetch" });
+    agentId = agent.id;
+
+    const updated = await client.beta.agents.update(agent.id, { version: 1, system: "You are very terse." });
+    assert.equal(updated.version, 2);
+    const unchanged = await client.beta.agents.update(agent.id, { system: "You are very terse." });
+    assert.equal(unchanged.version, 2);
+    await assert.rejects(client.beta.agents.update(agent.id, { version: 1, name: "stale" }), (err: unknown) => err instanceof Anthropic.APIError && err.status === 409);
+    assert.equal((await client.beta.agents.retrieve(agent.id, { version: 1 })).system, "You are terse.");
+    const versions: number[] = [];
+    for await (const v of client.beta.agents.versions.list(agent.id)) versions.push(v.version);
+    assert.deepEqual(versions, [2, 1]);
+
+    const scratch = await client.beta.agents.create({ name: "scratch", model: "mock/echo" });
+    assert.ok((await client.beta.agents.archive(scratch.id)).archived_at);
+    const listed: string[] = [];
+    for await (const a of client.beta.agents.list()) listed.push(a.id);
+    assert.ok(listed.includes(agent.id) && !listed.includes(scratch.id));
+
+    await assert.rejects(
+      client.beta.agents.create({ name: "x", model: "mock/echo", skills: [{ type: "anthropic", skill_id: "pptx" }] }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /Not supported/.test(err.message),
+    );
+  });
+
+  it("runs a session: stream, custom tool round trip, tool confirmation, and a matching event list", async () => {
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId, title: "first", metadata: { ticket: "T-1" } });
+    assert.match(session.id, /^sesn_01/);
+    assert.equal(session.status, "idle");
+    assert.equal(session.agent.version, 2);
+    assert.equal(session.agent.system, "You are very terse.");
+
+    // Turn 1: plain message.
+    let stream = await client.beta.sessions.events.stream(session.id);
+    const sent = await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hello there" }] }] });
+    assert.equal(sent.data?.[0]?.type, "user.message");
+    const turn1 = await readUntilIdle(stream as never);
+    assert.deepEqual(turn1.map((e) => e.type), ["user.message", "session.status_running", "agent.message", "session.status_idle"]);
+    assert.equal(turn1[0]!.id, sent.data?.[0]?.id, "stream and send agree on the user.message id");
+    assert.deepEqual((turn1[2] as unknown as { content: unknown }).content, [{ text: "hello there", type: "text" }]);
+    assert.equal(stopReason(turn1[3]!), "end_turn");
+
+    // Turn 2: the model calls the client-executed custom tool; the session idles with requires_action.
+    stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: 'check [CALL:lookup_order {"id":"42"}]' }] }],
+    });
+    const turn2a = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
+    const toolUse = turn2a.find((e) => e.type === "agent.custom_tool_use") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsAgentCustomToolUseEvent;
+    assert.ok(toolUse, JSON.stringify(turn2a));
+    assert.equal(toolUse.name, "lookup_order");
+    assert.deepEqual(toolUse.input, { id: "42" });
+    assert.deepEqual((turn2a.at(-1)!.stop_reason as { event_ids: string[] }).event_ids, [toolUse.id]);
+    assert.equal((await client.beta.sessions.retrieve(session.id)).status, "idle");
+
+    stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.custom_tool_result", custom_tool_use_id: toolUse.id, content: [{ type: "text", text: "order 42 shipped" }] }],
+    });
+    const turn2b = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+    const types2b = turn2b.map((e) => e.type);
+    assert.ok(types2b.includes("user.custom_tool_result") && types2b.includes("agent.message"), JSON.stringify(types2b));
+    const reply = turn2b.find((e) => e.type === "agent.message") as unknown as { content: Array<{ text: string }> };
+    assert.match(reply.content[0]!.text, /order 42 shipped/);
+
+    // Turn 3: an always_ask toolset tool pauses for user.tool_confirmation; deny it with a message the model sees.
+    stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: 'fetch [CALL:web_fetch {"url":"https://example.com"}]' }] }],
+    });
+    const turn3a = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
+    const fetchUse = turn3a.find((e) => e.type === "agent.tool_use") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsAgentToolUseEvent;
+    assert.ok(fetchUse, JSON.stringify(turn3a));
+    assert.equal(fetchUse.name, "web_fetch");
+    assert.equal(fetchUse.evaluated_permission, "ask");
+    stream = await client.beta.sessions.events.stream(session.id);
+    const confirm = await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.tool_confirmation", tool_use_id: fetchUse.id, result: "deny", deny_message: "not now" }],
+    });
+    assert.equal(confirm.data?.[0]?.type, "user.tool_confirmation");
+    const turn3b = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+    const denied = turn3b.find((e) => e.type === "agent.tool_result") as unknown as { is_error?: boolean; tool_use_id: string };
+    assert.ok(denied, JSON.stringify(turn3b.map((e) => e.type)));
+    assert.equal(denied.tool_use_id, fetchUse.id);
+    assert.equal(denied.is_error, true);
+    const afterDeny = turn3b.find((e) => e.type === "agent.message") as unknown as { content: Array<{ text: string }> };
+    assert.match(afterDeny.content[0]!.text, /not now/, "deny_message reaches the model");
+
+    // The persisted list carries the same ids, in order, and filters by type.
+    const all: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id, { limit: 5 })) all.push(ev as StreamEvent);
+    const ids = all.map((e) => e.id);
+    for (const ev of [...turn1, ...turn2a, ...turn2b, ...turn3a, ...turn3b]) assert.ok(ids.includes(ev.id), `listed events include ${ev.type} ${ev.id}`);
+    assert.equal(new Set(ids).size, ids.length, "no duplicate ids");
+    assert.equal(all[0]!.type, "user.message");
+    assert.equal(all.at(-1)!.type, "session.status_idle");
+    assert.ok(all.some((e) => e.type === "user.tool_confirmation" && e.result === "deny"));
+    const onlyMessages: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id, { types: ["agent.message"] })) onlyMessages.push(ev as StreamEvent);
+    assert.ok(onlyMessages.length >= 3 && onlyMessages.every((e) => e.type === "agent.message"));
+
+    const final = await client.beta.sessions.retrieve(session.id);
+    assert.equal(final.status, "idle");
+    assert.equal(final.title, "first");
+    assert.deepEqual(final.metadata, { ticket: "T-1" });
+    assert.ok((final.usage.output_tokens ?? 0) > 0);
+
+    // Behind the facade it is an ordinary camelRun agent.
+    const camel = await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${tenantKey}` } });
+    assert.equal(camel.status, 200);
+    const camelState = (await camel.json()) as { model: string; approvalRequired: string[]; tools: Array<{ name: string; client?: boolean }> };
+    assert.equal(camelState.model, "mock/echo");
+    assert.deepEqual(camelState.approvalRequired, ["web_fetch"]);
+    assert.deepEqual(camelState.tools.map((t) => [t.name, t.client]), [["lookup_order", true]]);
+
+    const sessions: string[] = [];
+    for await (const s of client.beta.sessions.list({ agent_id: agentId })) sessions.push(s.id);
+    assert.deepEqual(sessions, [session.id]);
+    assert.equal((await client.beta.sessions.archive(session.id)).archived_at !== null, true);
+    assert.deepEqual(await client.beta.sessions.delete(session.id), { id: session.id, type: "session_deleted" });
+    assert.equal((await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).status, 404);
+  });
+
+  it("interrupts a running turn", async () => {
+    const session = await client.beta.sessions.create({ agent: { type: "agent", id: agentId, version: 1 }, environment_id: envId });
+    assert.equal(session.agent.version, 1);
+    const stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: 'wait [CALL:lookup_order {"id":"7"}]' }] }],
+    });
+    const waiting = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
+    assert.ok(waiting.some((e) => e.type === "agent.custom_tool_use"));
+    const sent = await client.beta.sessions.events.send(session.id, { events: [{ type: "user.interrupt" }] });
+    assert.equal(sent.data?.[0]?.type, "user.interrupt");
+    const listed: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id)) listed.push(ev as StreamEvent);
+    assert.ok(listed.some((e) => e.type === "user.interrupt"));
+    assert.equal((await client.beta.sessions.retrieve(session.id)).status, "idle");
+    await assert.rejects(
+      client.beta.sessions.events.send(session.id, { events: [{ type: "user.custom_tool_result", custom_tool_use_id: (waiting.find((e) => e.type === "agent.custom_tool_use")!).id!, content: [] }] }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError,
+    );
+  });
+
+  it("imports agents, environments and sessions from Anthropic and continues the session", async () => {
+    const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
+      method: "POST",
+      headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+      body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key" }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const report = (await res.json()) as {
+      agents: { imported: string[] };
+      environments: { imported: string[] };
+      sessions: { imported: Array<{ id: string; messages: number }>; failed: unknown[] };
+      needs_reentry: Array<{ kind: string; id: string }>;
+      warnings: string[];
+    };
+    assert.deepEqual(report.agents.imported, [SRC_AGENT_V1.id]);
+    assert.deepEqual(report.environments.imported, [SRC_ENV.id]);
+    assert.deepEqual(report.sessions.failed, []);
+    assert.deepEqual(report.sessions.imported, [{ id: SRC_SESSION.id, messages: 4 }]);
+    assert.ok(report.needs_reentry.some((r) => r.kind === "vault" && r.id === "vlt_011PROD"));
+    assert.ok(report.needs_reentry.some((r) => r.kind === "session_vaults" && r.id === SRC_SESSION.id));
+    assert.ok(report.warnings.some((w) => w.includes("pptx")));
+    assert.ok(fakeRequests.every((r) => r.apiKey === "sk-ant-test-key" && r.beta === "managed-agents-2026-04-01"));
+
+    // Same ids as at Anthropic: existing code keeps its agent, environment and session ids.
+    const agent = await client.beta.agents.retrieve(SRC_AGENT_V1.id);
+    assert.equal(agent.version, 2);
+    assert.deepEqual(agent.skills, []);
+    assert.equal((await client.beta.agents.retrieve(SRC_AGENT_V1.id, { version: 1 })).system, SRC_AGENT_V1.system);
+    assert.deepEqual((await client.beta.environments.retrieve(SRC_ENV.id)).config, SRC_ENV.config);
+    const session = await client.beta.sessions.retrieve(SRC_SESSION.id);
+    assert.equal(session.title, "Order 42");
+    assert.deepEqual(session.vault_ids, []);
+
+    const history: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(SRC_SESSION.id)) history.push(ev as StreamEvent);
+    assert.deepEqual(
+      history.map((e) => e.type),
+      ["user.message", "agent.message", "agent.custom_tool_use", "session.status_idle", "user.custom_tool_result", "session.status_running", "agent.message"],
+    );
+
+    const stream = await client.beta.sessions.events.stream(SRC_SESSION.id);
+    await client.beta.sessions.events.send(SRC_SESSION.id, { events: [{ type: "user.message", content: [{ type: "text", text: "thanks" }] }] });
+    const turn = await readUntilIdle(stream as never);
+    assert.deepEqual(turn.map((e) => e.type), ["user.message", "session.status_running", "agent.message", "session.status_idle"]);
+
+    // Importing again skips what already exists.
+    const again = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key" }),
+    });
+    const againReport = (await again.json()) as { agents: { skipped: string[] }; sessions: { skipped: string[] } };
+    assert.deepEqual(againReport.agents.skipped, [SRC_AGENT_V1.id]);
+    assert.deepEqual(againReport.sessions.skipped, [SRC_SESSION.id]);
+
+    const badBase = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key", base_url: "https://evil.example" }),
+    });
+    // The key only ever goes to the configured Anthropic origin: a base URL in the request is refused.
+    assert.equal(badBase.status, 400);
+    assert.match(((await badBase.json()) as { error: { message: string } }).error.message, /base_url is not accepted/);
+  });
+});
