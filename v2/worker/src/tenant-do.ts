@@ -8,7 +8,7 @@ import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
-import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
+import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
@@ -2661,6 +2661,16 @@ export class TenantDO extends DurableObject<Env> {
     opts?: { ifAbsent?: boolean; createdAt?: number },
   ): Promise<{ createdAt: number; updatedAt: number; written: boolean }> {
     this.requireProfile();
+    return this.compatPutSync(namespace, id, doc, parent, opts);
+  }
+
+  private compatPutSync(
+    namespace: string,
+    id: string,
+    doc: Record<string, unknown>,
+    parent?: string | null,
+    opts?: { ifAbsent?: boolean; createdAt?: number },
+  ): { createdAt: number; updatedAt: number; written: boolean } {
     const json = JSON.stringify(doc);
     if (json.length > COMPAT_DOC_MAX_BYTES) {
       throw new ApiError(413, "compat_doc_too_large", `Compatibility object exceeds ${COMPAT_DOC_MAX_BYTES} bytes`);
@@ -2764,6 +2774,78 @@ export class TenantDO extends DurableObject<Env> {
   async compatDelete(namespace: string, id: string): Promise<boolean> {
     this.requireProfile();
     return this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
+  }
+
+  /**
+   * One round trip for a facade request (`compat/anthropic/routes.ts`) instead of one per read: verifies the tenant
+   * API key exactly as `authenticateRequest` does (`verifyApiKey`), then, only when its scopes allow `scope`, reads the
+   * named documents, the provider list, claims a document (read and delete, for a spare id), and prepares a run with
+   * `authorizeAndPrepareRun` once per operation, in order, as the facade's internal `/v2` calls did. The run is
+   * prepared only when the document at `run.requireDoc` exists, so a missing session never takes a slot.
+   */
+  async compatAuthorize(params: {
+    tokenHash: string;
+    scope: string | readonly string[];
+    docs?: Array<{ namespace: string; id: string }>;
+    providers?: boolean;
+    claim?: { namespace: string; id: string };
+    run?: {
+      requireDoc: number;
+      idOrKey: string;
+      defaultModel: string;
+      operations: Array<"read" | "run" | "input">;
+      includeProviderCredentials?: boolean;
+      preacquireRunId?: string;
+    };
+  }): Promise<{
+    auth: AuthContext;
+    scopeDenied?: true;
+    docs: Array<Record<string, unknown> | null>;
+    providers?: Array<{ provider: string }>;
+    providersFailed?: true;
+    claimed?: Record<string, unknown> | null;
+    run?: Awaited<ReturnType<TenantDO["authorizeAndPrepareRun"]>>;
+  }> {
+    const verified = await this.verifyApiKey(params.tokenHash);
+    if (!verified) throw new ApiError(401, "unauthorized", "Invalid API key");
+    const auth: AuthContext = { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes };
+    if (!hasScope(auth, params.scope)) return { auth, scopeDenied: true, docs: [] };
+    const docs: Array<Record<string, unknown> | null> = [];
+    for (const d of params.docs ?? []) docs.push(await this.compatGet(d.namespace, d.id));
+    const out: Awaited<ReturnType<TenantDO["compatAuthorize"]>> = { auth, docs };
+    if (params.providers) {
+      try {
+        out.providers = (await this.listProviders()).map((p) => ({ provider: p.provider }));
+      } catch (error) {
+        // A failed lookup is not "no key": the caller refuses rather than route a BYOK tenant onto the platform's key.
+        console.error(JSON.stringify({ event: "provider_key_lookup_failed", source: "compat:authorize", error: error instanceof Error ? error.message : String(error) }));
+        out.providersFailed = true;
+      }
+    }
+    if (params.claim) {
+      const sql = this.ctx.storage.sql;
+      const row = sql
+        .exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, params.claim.namespace, params.claim.id)
+        .toArray()[0];
+      if (row) sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, params.claim.namespace, params.claim.id);
+      out.claimed = row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+    }
+    const run = params.run;
+    if (run && docs[run.requireDoc]) {
+      for (let i = 0; i < run.operations.length; i++) {
+        const last = i === run.operations.length - 1;
+        out.run = await this.authorizeAndPrepareRun({
+          credKind: "tenant",
+          tokenHash: params.tokenHash,
+          idOrKey: run.idOrKey,
+          defaultModel: run.defaultModel,
+          operation: run.operations[i],
+          includeProviderCredentials: last ? (run.includeProviderCredentials ?? false) : false,
+          ...(last && run.preacquireRunId ? { preacquireRunId: run.preacquireRunId } : {}),
+        });
+      }
+    }
+    return out;
   }
 
   // ---- 4b. Tenant-Scoped Skills ----
@@ -3065,6 +3147,11 @@ export class TenantDO extends DurableObject<Env> {
     candidateTokenHash: string;
     candidateSealedToken: string;
     preacquireRunId?: string;
+    /**
+     * A compat document written in the same transaction as the index row (a Managed Agents session), with the
+     * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
+     */
+    compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
   }): Promise<{
     tenantId: string;
     balanceUsd: number;
@@ -3230,6 +3317,12 @@ export class TenantDO extends DurableObject<Env> {
         featuresJson,
         now,
       );
+
+      if (params.compatPut) {
+        if (!created) throw new ApiError(409, "agent_exists", `Agent '${params.key}' already exists`);
+        const c = params.compatPut;
+        this.compatPutSync(c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
+      }
 
       let slotAcquired = false;
       let sealedProviderRow: SealedProviderRow | null = null;

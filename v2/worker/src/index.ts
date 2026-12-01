@@ -82,6 +82,7 @@ import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } 
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
+import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp } from "./compat/openai/routes.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
@@ -1279,6 +1280,32 @@ app.put("/v2/agents/:key", async (c) => {
   }
 
   const input = (await c.req.json().catch(() => ({}))) as AgentUpsertInput;
+  const out = await upsertKeyedAgent(c.env, c.executionCtx, creds, key, input);
+  return c.json(out.body, out.status);
+});
+
+/** Options the Managed Agents facade passes to `upsertKeyedAgent` (see `compat/anthropic/routes.ts`). */
+export interface UpsertKeyedAgentOptions {
+  /** The new agent's id, when the caller already created its Durable Object (`AgentDO.warm`). */
+  candidateAgentId?: string;
+  /** A compat document written with the index row; see `TenantDO.authorizeAndPrepareAgent`. */
+  compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
+  /** Called after the TenantDO step and after the AgentDO step (Server-Timing). */
+  mark?: (step: "prepare" | "init") => void;
+}
+
+/**
+ * `PUT /v2/agents/:key` after its credentials are parsed: the route and the Managed Agents facade both call this, so
+ * the facade's session creation runs the same validation and authorization without a second HTTP pass.
+ */
+export async function upsertKeyedAgent(
+  env: Env,
+  executionCtx: Pick<ExecutionContext, "waitUntil">,
+  creds: Awaited<ReturnType<typeof parseRequestCredentials>>,
+  key: string,
+  input: AgentUpsertInput,
+  opts: UpsertKeyedAgentOptions = {},
+): Promise<{ body: Record<string, unknown> & { id: string }; status: 200 | 201 }> {
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }
@@ -1321,33 +1348,35 @@ app.put("/v2/agents/:key", async (c) => {
     (identity.context !== undefined && (!identity.context || typeof identity.context !== "object" || Array.isArray(identity.context))))) {
     throw new ApiError(400, "invalid_tool_identity", "Tool identity needs a subject and optional context object");
   }
-  const candidateAgentId = randomId("agt", 8);
+  const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
   const minted = await mintAgentToken(creds.tenantId, candidateAgentId);
-  const candidateSealedToken = await sealSecret(minted.token, c.env.VAULT_SECRET);
+  const candidateSealedToken = await sealSecret(minted.token, env.VAULT_SECRET);
 
   const hasInitialPrompt = typeof input.prompt === "string";
   const preacquireRunId =
     hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
 
-  const tenantStub = getTenantStub(c.env, creds.tenantId);
+  const tenantStub = getTenantStub(env, creds.tenantId);
   const prep = await tenantStub.authorizeAndPrepareAgent({
     credKind: creds.kind,
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
     key,
     input,
-    defaultModel: c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
     candidateAgentId,
     candidateTokenHash: minted.tokenHash,
     candidateSealedToken,
     preacquireRunId,
+    ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
   });
+  opts.mark?.("prepare");
 
   const agentToken = prep.canReceiveAgentToken
     ? prep.created
       ? minted.token
       : prep.sealedToken
-        ? await openSecret(prep.sealedToken, c.env.VAULT_SECRET)
+        ? await openSecret(prep.sealedToken, env.VAULT_SECRET)
         : undefined
     : undefined;
 
@@ -1376,7 +1405,7 @@ app.put("/v2/agents/:key", async (c) => {
 
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
   try {
-    initResult = await getAgentStub(c.env, prep.agentId).initAgent(
+    initResult = await getAgentStub(env, prep.agentId).initAgent(
       {
         id: prep.agentId,
         tenantId: prep.tenantId,
@@ -1446,13 +1475,14 @@ app.put("/v2/agents/:key", async (c) => {
     );
   } catch (err) {
     if (prep.slotAcquired && preacquireRunId) {
-      c.executionCtx.waitUntil(tenantStub.releaseSlot(preacquireRunId).catch(() => {}));
+      executionCtx.waitUntil(tenantStub.releaseSlot(preacquireRunId).catch(() => {}));
     }
     throw err;
   }
+  opts.mark?.("init");
 
-  return c.json(
-    {
+  return {
+    body: {
       id: prep.agentId,
       key,
       ...(agentToken ? { agentToken } : {}),
@@ -1464,9 +1494,9 @@ app.put("/v2/agents/:key", async (c) => {
       created: prep.created,
       ...(initResult.run ? { run: initResult.run } : {}),
     },
-    prep.created ? 201 : 200,
-  );
-});
+    status: prep.created ? 201 : 200,
+  };
+}
 
 app.get("/v2/agents", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
@@ -1553,21 +1583,9 @@ async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionCont
     includeProviderCredentials: true,
     preacquireRunId,
   });
-  try {
-    return Response.json(
-      await getAgentStub(env, prep.agentId).startRun(body, {
-        runId: preacquireRunId,
-        preacquiredSlot: prep.slotAcquired,
-        prefetchedProvider: prep.prefetchedProvider,
-        prefetchedBalanceUsd: prep.balanceUsd,
-      }),
-    );
-  } catch (err) {
-    if (prep.slotAcquired && preacquireRunId) {
-      ctx.waitUntil(tenantStub.releaseSlot(preacquireRunId).catch(() => {}));
-    }
-    throw err;
-  }
+  return Response.json(
+    await startPreparedRun(env, ctx, creds.tenantId, prep, preacquireRunId, (stub, hints) => stub.startRun(body, hints)),
+  );
 }
 
 app.post("/v2/agents/:idOrKey/runs", (c) => startAgentRun(c.req.raw, c.env, c.executionCtx, c.req.param("idOrKey")));
@@ -2781,7 +2799,7 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
 registerOpsRoutes(app);
 
 // Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.
-app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
+app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 // OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
 app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
 

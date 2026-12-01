@@ -212,6 +212,28 @@ A session's `usage` follows Anthropic's definitions, summed over camelRun's rece
 - `server_tool_use` counts web searches a provider answered (`web_search_requests`) and `web_fetch` calls.
 - `list_cost` is camelRun's cost in cents (model tokens, agent time, VM time and searches).
 
+### Request path and latency
+
+Each hot route makes one TenantDO call before it touches the agent: `TenantDO.compatAuthorize` checks the key (as
+`authenticateRequest` does) and its scope, then reads what the route needs.
+
+| Route | TenantDO | AgentDO |
+|---|---|---|
+| `POST /v1/sessions` | key, agent, environment, asked version, provider list and a spare agent id; then the shared `PUT /v2/agents/:key` handler's `authorizeAndPrepareAgent`, which also writes the session document | `initAgent` |
+| `POST /v1/sessions/:id/events` (message) | key, session document, and the first event's `authorizeAndPrepareRun` (slot, provider key) | `startRun`, or `startSessionRun` with a budget (it subtracts the session's spend itself) |
+| `POST /v1/sessions/:id/events` (tool result or confirmation) | key, session document, `authorizeAndPrepareRun` for `agent:read` then `agent:input` | `respondToToolCall` (finds the pending input and answers it) |
+| `GET /v1/sessions/:id/events/stream` (and the thread stream), `GET /v1/sessions/:id` | key and session document | run state and history tail, with the event socket opening alongside |
+
+Nothing is cached: the key, the session document, the provider keys and the agent version are read on every request,
+so a revoked key, an archived session or a new provider key applies to the next request. Errors keep their old order:
+an invalid key before an invalid body.
+
+Creating the Durable Object of a new name costs about 0.5 s in production (a native `PUT` of a new agent took 0.67 s,
+of an existing one 0.18 s, on 2026-12-01). Each tenant therefore keeps one spare agent id whose object already exists
+(compat document `cma.spare_agent`): a session takes it, and leaves a new one in `waitUntil`. Without a spare, the new
+id's object is created in parallel with the TenantDO call. A spare is an empty object with no config, no index row and
+no alarm. These routes return `Server-Timing` with one entry per Durable Object step.
+
 ### Live stream
 
 `GET /v1/sessions/:id/events/stream` sends only new events, as `event: <type>` SSE frames with a ping every 15 s.
@@ -219,10 +241,11 @@ A session's `usage` follows Anthropic's definitions, summed over camelRun's rece
 The stream subscribes to the agent's own event WebSocket, the hibernatable socket `/v2/agents/:id/events` bridges.
 A frame that can change the session's events (run, tool and input events, compaction, grading) triggers a rebuild.
 Each rebuild reads the history written since the last one (a cursor), the run list and the pending inputs: one
-TenantDO read and three AgentDO reads. Reads are coalesced to at most one per 250 ms, plus one settle read 600 ms
-after a wake for writes that land just after the event. Buffered events are whole messages built from persisted
-history; the socket's text deltas feed only the previews below. A preview costs one history read (the newest 50
-messages) per model request. A safety re-read covers a lost
+TenantDO read and three AgentDO reads, all in parallel. Reads are coalesced to at most one per 250 ms, plus one settle
+read 600 ms after a wake for writes that land just after the event; a run's end and a stop for input are read at once.
+The socket opens alongside the stream's first reads, and the first rebuild runs once it is up. Buffered events are
+whole messages built from persisted history; the socket's text deltas feed only the previews below. A preview costs
+one history read (the newest 50 messages) per model request. A safety re-read covers a lost
 frame: every 30 s while the session is idle, every 5 s while a run is active or the socket is down (it reconnects
 at the same pace). An idle open stream therefore costs two pings and one read a minute.
 

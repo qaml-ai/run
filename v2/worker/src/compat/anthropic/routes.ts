@@ -26,12 +26,15 @@
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
-import { assertTenantScope, authenticateRequest } from "../../auth.ts";
+import { startPreparedRun } from "../../agent-run-start.ts";
+import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
+import { randomId } from "../../crypto.ts";
+import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { CamelFsClient } from "../../camelfs.ts";
-import { hasKnownModelPrice, modelImageInput } from "../../pi/models.ts";
+import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { ApiError, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
+import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
 import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, putFile, readFileBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
@@ -69,10 +72,22 @@ import {
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
+/** Shared request handlers the facade calls directly instead of through an internal `/v2` request. */
+export interface DirectHandlers {
+  upsertKeyedAgent: typeof upsertKeyedAgent;
+}
+
 const NS_AGENT = "cma.agent";
 const NS_AGENT_VERSION = "cma.agent_version";
 const NS_ENV = "cma.env";
 const NS_SESSION = "cma.session";
+/**
+ * One agent id per tenant whose Durable Object already exists. Creating the object of a new name costs about 0.5 s in
+ * production (measured 2026-12-01: a native PUT of a new agent 0.67 s, of an existing one 0.18 s), so each session
+ * creation takes the spare made after the previous one and leaves a new spare in `waitUntil`.
+ */
+const NS_SPARE = "cma.spare_agent";
+const SPARE_ID = "next";
 const MAX_LOGGED_EVENTS = 500;
 /** Request bodies: objects and events; the importer takes only a key and a few options. */
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -119,9 +134,12 @@ interface Cma {
   exec: ExecutionContext;
   auth: AuthContext;
   bearer: string;
+  /** sha256 of the bearer and the tenant it names (`parseRequestCredentials`); not yet verified. */
+  tokenHash: string;
   origin: string;
   tenant: ReturnType<typeof getTenantStub>;
   internal: InternalFetch;
+  direct: DirectHandlers;
   requestId: string;
 }
 
@@ -138,7 +156,11 @@ function bearerFrom(req: Request): string | null {
   return key?.trim() || null;
 }
 
-async function cmaContext(c: C, internal: InternalFetch): Promise<Cma> {
+/**
+ * The caller's credential, checked for shape only. `route` then verifies it with `authenticateRequest`; the hot paths
+ * (`fastRoute`) verify it in the same TenantDO call that reads what they need (`TenantDO.compatAuthorize`).
+ */
+async function cmaCredentials(c: C, internal: InternalFetch, direct: DirectHandlers): Promise<Cma> {
   const token = bearerFrom(c.req.raw);
   if (!token) throw new CompatError(401, "authentication_error", "Send a camelRun API key as x-api-key or Authorization: Bearer");
   if (token.startsWith("agt_tok_")) {
@@ -150,19 +172,62 @@ async function cmaContext(c: C, internal: InternalFetch): Promise<Cma> {
   }
   // Only the bearer travels on: an X-Admin-Key or X-Tenant-Id sent to the facade is ignored.
   const authed = new Request(c.req.url, { headers: { authorization: `Bearer ${token}` } });
-  // Its errors (invalid key, suspended account) carry their status and never repeat the credential.
-  const auth = await authenticateRequest(c.env, authed);
-  if (auth.kind !== "tenant") throw new CompatError(403, "permission_error", "Use a tenant API key (cr_live_…)");
+  // Its errors (an unparsable key) carry their status and never repeat the credential.
+  const creds = await parseRequestCredentials(c.env, authed);
+  if (creds.kind !== "tenant") throw new CompatError(403, "permission_error", "Use a tenant API key (cr_live_…)");
   return {
     env: c.env,
     exec: c.executionCtx as unknown as ExecutionContext,
-    auth,
+    auth: { kind: "tenant", tenantId: creds.tenantId, scopes: [] },
     bearer: token,
+    tokenHash: creds.tokenHash,
     origin: new URL(c.req.url).origin,
-    tenant: getTenantStub(c.env, auth.tenantId),
+    tenant: getTenantStub(c.env, creds.tenantId),
     internal,
+    direct,
     requestId: requestIds.get(c.req.raw) ?? newRequestId(),
   };
+}
+
+/** `authenticateRequest`, as every non-hot route does: its errors (invalid key, suspended account) keep their status. */
+async function authenticate(c: C, cma: Cma): Promise<void> {
+  const auth = await authenticateRequest(c.env, new Request(c.req.url, { headers: { authorization: `Bearer ${cma.bearer}` } }));
+  if (auth.kind !== "tenant") throw new CompatError(403, "permission_error", "Use a tenant API key (cr_live_…)");
+  cma.auth = auth;
+  cma.tenant = getTenantStub(c.env, auth.tenantId);
+}
+
+function scopeError(scope: string | readonly string[]): CompatError {
+  return new CompatError(403, "permission_error", `This API key lacks the ${Array.isArray(scope) ? scope.join(" or ") : scope} scope`);
+}
+
+type AuthorizeParams = Omit<Parameters<ReturnType<typeof getTenantStub>["compatAuthorize"]>[0], "tokenHash" | "scope">;
+type Authorized = Awaited<ReturnType<ReturnType<typeof getTenantStub>["compatAuthorize"]>>;
+
+/**
+ * Verifies the key, checks `scope` and reads what `params` names in one TenantDO round trip. The errors are the ones
+ * `route` gives (an invalid key or suspended account first, then the scope), before any other.
+ */
+async function authorize(cma: Cma, scope: string | readonly string[], params: AuthorizeParams = {}): Promise<Authorized> {
+  const out = await cma.tenant.compatAuthorize({ tokenHash: cma.tokenHash, scope, ...params });
+  if (out.auth.kind !== "tenant") throw new CompatError(403, "permission_error", "Use a tenant API key (cr_live_…)");
+  cma.auth = out.auth;
+  if (out.scopeDenied) throw scopeError(scope);
+  return out;
+}
+
+/** A deferred validation result: computed before the TenantDO call, thrown after the authentication errors. */
+type Checked<T> = { ok: true; value: T } | { ok: false; error: unknown };
+async function check<T>(fn: () => T | Promise<T>): Promise<Checked<T>> {
+  try {
+    return { ok: true, value: await fn() };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+function unwrap<T>(r: Checked<T>): T {
+  if (!r.ok) throw r.error;
+  return r.value;
 }
 
 /** Calls one of the worker's own `/v2` routes as the same tenant credential. */
@@ -189,6 +254,29 @@ async function v2<T = Json>(cma: Cma, method: string, path: string, body?: unkno
     throw new CompatError(res.status, typeForStatus(res.status), `${code}${err?.message ?? `camelRun returned ${res.status}`}`);
   }
   return parsed as T;
+}
+
+/** The value of a settled promise, or its rejection rethrown. */
+function settled<T>(r: PromiseSettledResult<T>): T {
+  if (r.status === "rejected") throw r.reason;
+  return r.value;
+}
+
+/** Elapsed ms per step for a `Server-Timing` response header (`load;dur=12, agent;dur=480`). */
+class ServerTiming {
+  private readonly steps: Array<[string, number]> = [];
+  private last = Date.now();
+  mark(name: string): void {
+    const now = Date.now();
+    this.steps.push([name, now - this.last]);
+    this.last = now;
+  }
+  header(): string {
+    return this.steps.map(([name, ms]) => `${name};dur=${ms}`).join(", ");
+  }
+  headers(): Record<string, string> {
+    return { "Server-Timing": this.header() };
+  }
 }
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -259,11 +347,13 @@ function boolParam(c: C, name: string): boolean {
 }
 
 /** Where this tenant's `claude-*` models go (`modelRouteFor`). */
-async function modelRoute(cma: Cma): Promise<ModelRoute> {
+async function modelRoute(cma: Cma, prefetched?: Pick<Authorized, "providers" | "providersFailed">): Promise<ModelRoute> {
   // A failed lookup is not "no key": it would route a BYOK tenant onto the platform's key.
-  const providers = await cma.tenant.listProviders().catch((error: unknown) => {
+  const failed = () => new ApiError(503, "provider_key_lookup_failed", "Could not read this account's provider keys; try again");
+  if (prefetched?.providersFailed) throw failed();
+  const providers = prefetched?.providers ?? await cma.tenant.listProviders().catch((error: unknown) => {
     console.error(JSON.stringify({ event: "provider_key_lookup_failed", source: "compat:anthropic", error: error instanceof Error ? error.message : String(error) }));
-    throw new ApiError(503, "provider_key_lookup_failed", "Could not read this account's provider keys; try again");
+    throw failed();
   });
   return modelRouteFor({
     tenantHasKey: providers.some((p) => p.provider === "anthropic"),
@@ -395,10 +485,41 @@ function envResponse(c: C, environment: Json): Response {
 // ---- Sessions ----
 
 async function loadSession(cma: Cma, id: string): Promise<SessionDoc> {
-  const doc = (await cma.tenant.compatGet(NS_SESSION, id)) as SessionDoc | null;
+  return sessionDoc(await cma.tenant.compatGet(NS_SESSION, id), id);
+}
+
+function sessionDoc(raw: unknown, id: string): SessionDoc {
+  const doc = raw as SessionDoc | null;
   // A session document only ever names the keyed agent of its own id in this tenant.
   if (!doc || doc.camelKey !== `cma_${id}` || typeof doc.camelAgentId !== "string") throw notFound("Session", id);
   return doc;
+}
+
+/** A session route's id and document in the same round trip as the key check, with `route`'s error order. */
+async function authorizeSession(
+  c: C,
+  cma: Cma,
+  scope: string | readonly string[],
+  run?: Omit<NonNullable<AuthorizeParams["run"]>, "requireDoc" | "idOrKey" | "defaultModel">,
+): Promise<{ doc: SessionDoc; authorized: Authorized }> {
+  const id = await check(() => pid(c, "Session"));
+  const authorized = await authorize(cma, scope, id.ok
+    ? {
+        docs: [{ namespace: NS_SESSION, id: id.value }],
+        ...(run ? { run: { ...run, requireDoc: 0, idOrKey: `cma_${id.value}`, defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID } } : {}),
+      }
+    : {});
+  try {
+    return { doc: sessionDoc(authorized.docs[0], unwrap(id)), authorized };
+  } catch (err) {
+    releasePreparedSlot(cma, authorized, run?.preacquireRunId);
+    throw err;
+  }
+}
+
+/** A slot `compatAuthorize` took for a run that will not start. */
+function releasePreparedSlot(cma: Cma, authorized: Authorized, runId: string | undefined): void {
+  if (authorized.run?.slotAcquired && runId) cma.exec.waitUntil(cma.tenant.releaseSlot(runId).catch(() => {}));
 }
 
 async function saveSession(cma: Cma, doc: SessionDoc): Promise<void> {
@@ -481,10 +602,11 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
   };
 }
 
-function resolveAgentVersion(cma: Cma, doc: AgentDoc, version: unknown): Promise<Json> | Json {
+function resolveAgentVersion(cma: Cma, doc: AgentDoc, version: unknown, prefetched?: Json | null): Promise<Json> | Json {
   if (version === undefined || version === null || version === doc.agent.version) return doc.agent;
   if (typeof version !== "number" || !Number.isInteger(version) || version < 1) throw invalid("version must be a positive integer");
-  return cma.tenant.compatGet(NS_AGENT_VERSION, versionId(doc.agent.id as string, version)).then((v) => {
+  const read = prefetched !== undefined ? Promise.resolve(prefetched) : cma.tenant.compatGet(NS_AGENT_VERSION, versionId(doc.agent.id as string, version));
+  return read.then((v) => {
     if (!v) throw new CompatError(404, "not_found_error", `Agent '${String(doc.agent.id)}' has no version ${version}`);
     return v;
   });
@@ -497,6 +619,22 @@ function budgetToUsd(budget: unknown): number | undefined {
     throw invalid('budget.max_list_cost must be { amount: "<cents>", currency: "USD" }');
   }
   return Number(amt.amount) / 100;
+}
+
+/**
+ * Leaves an agent id whose Durable Object exists as the tenant's spare (`NS_SPARE`): `warmed` (the fresh object this
+ * request started creating and did not use) when given, else a new one. A spare overwritten by a concurrent refill is
+ * an empty object with no config.
+ */
+async function refillSpare(cma: Cma, warmedId: string | null, warmedCall: Promise<unknown> | null): Promise<void> {
+  try {
+    if (warmedId && warmedCall) await warmedCall;
+    const agentId = warmedId ?? randomId("agt", 8);
+    await getAgentStub(cma.env, agentId).warm(true);
+    await cma.tenant.compatPut(NS_SPARE, SPARE_ID, { agentId });
+  } catch (err) {
+    console.warn(JSON.stringify({ event: "cma_spare_agent_failed", error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300) }));
+  }
 }
 
 /**
@@ -547,34 +685,92 @@ async function prepareImages(cma: Cma, doc: SessionDoc, images: ReturnType<typeo
   return attachImages(new CamelFsClient(cma.env, cma.auth.tenantId), repo, resolved, sessionId);
 }
 
-async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[] = []): Promise<Json[]> {
+/** What the first event of a send needs prepared in the request's first TenantDO call (`compatAuthorize`). */
+function firstEventPrep(events: unknown): { prep: Omit<NonNullable<AuthorizeParams["run"]>, "requireDoc" | "idOrKey" | "defaultModel">; kind: PreparedKind } | undefined {
+  const first = Array.isArray(events) && events.length > 0 && events.length <= MAX_EVENTS_PER_SEND ? (events[0] as Json | null) : null;
+  const type = first && typeof first === "object" ? first.type : undefined;
+  // The internal routes each event used to call, and their scope checks: POST runs (agent:run) for a message;
+  // GET inputs (agent:read), then POST inputs/:id (agent:input) for a tool result or confirmation.
+  if (type === "user.message") {
+    return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, preacquireRunId: randomId("run", 8) } };
+  }
+  if (type === "user.custom_tool_result" || type === "user.tool_confirmation") return { kind: "input", prep: { operations: ["read", "input"] } };
+  return undefined;
+}
+
+type PreparedKind = "run" | "input";
+interface PreparedEvent {
+  kind: PreparedKind;
+  run: NonNullable<Authorized["run"]>;
+  preacquireRunId?: string;
+}
+
+/** `authorizeAndPrepareRun` for a session's keyed agent, as the internal `/v2` routes call it. */
+async function prepareEvent(cma: Cma, doc: SessionDoc, kind: PreparedKind): Promise<PreparedEvent> {
+  const operations: Array<"read" | "run" | "input"> = kind === "run" ? ["run"] : ["read", "input"];
+  const preacquireRunId = kind === "run" ? randomId("run", 8) : undefined;
+  let run: PreparedEvent["run"] | undefined;
+  for (let i = 0; i < operations.length; i++) {
+    const last = i === operations.length - 1;
+    run = await cma.tenant.authorizeAndPrepareRun({
+      credKind: "tenant",
+      tokenHash: cma.tokenHash,
+      idOrKey: doc.camelKey,
+      defaultModel: cma.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+      operation: operations[i],
+      includeProviderCredentials: last && kind === "run",
+      ...(last && preacquireRunId ? { preacquireRunId } : {}),
+    });
+  }
+  return { kind, run: run!, ...(preacquireRunId ? { preacquireRunId } : {}) };
+}
+
+async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[] = [], prepared?: PreparedEvent, timing?: ServerTiming): Promise<Json[]> {
+  let unused = prepared;
+  try {
+    return await sendEventsPrepared(cma, doc, events, runIds, () => {
+      const p = unused;
+      unused = undefined;
+      return p;
+    }, timing);
+  } finally {
+    // The first event was refused before it used its prepared run (a bad prompt, for one): free its slot.
+    if (unused?.run.slotAcquired && unused.preacquireRunId) {
+      cma.exec.waitUntil(cma.tenant.releaseSlot(unused.preacquireRunId).catch(() => {}));
+    }
+  }
+}
+
+async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[], takePrepared: () => PreparedEvent | undefined, timing?: ServerTiming): Promise<Json[]> {
   if (!Array.isArray(events) || events.length === 0) throw invalid("events must be a non-empty array");
   if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`At most ${MAX_EVENTS_PER_SEND} events per request`);
   const out: Json[] = [];
   const key = encodeURIComponent(doc.camelKey);
   let logChanged = false;
-  for (const raw of events) {
+  for (const [index, raw] of events.entries()) {
     const ev = (raw && typeof raw === "object" ? raw : {}) as Json;
     const now = new Date().toISOString();
+    /** The first event's run, prepared with the key check; a later event prepares its own. */
+    const prepFor = async (kind: PreparedKind): Promise<PreparedEvent> => {
+      const p = index === 0 ? takePrepared() : undefined;
+      if (p && p.kind === kind) return p;
+      if (p?.run.slotAcquired && p.preacquireRunId) cma.exec.waitUntil(cma.tenant.releaseSlot(p.preacquireRunId).catch(() => {}));
+      const fresh = await prepareEvent(cma, doc, kind);
+      timing?.mark("prepare");
+      return fresh;
+    };
     switch (ev.type) {
       case "user.message": {
         const { prompt, images } = parseUserContent(ev.content);
         const files = images.length > 0 ? await prepareImages(cma, doc, images) : [];
-        // A session budget is cumulative; camelRun limits each run, so each run gets what is left.
+        // A session budget is cumulative; camelRun limits each run, so each run gets what is left: the agent sums
+        // the cost of its runs and starts the run in the same call.
         const budgetUsd = budgetToUsd(doc.session.budget);
-        let spendLimitUsd: number | undefined;
-        if (budgetUsd !== undefined) {
-          const { runs } = await readSessionState(cma, doc);
-          const spent = runs.reduce((acc, r) => acc + (r.usage?.costUsd ?? 0), 0);
-          spendLimitUsd = Math.max(0, budgetUsd - spent);
-        }
-        const run = await v2<RunRecord>(cma, "POST", `/v2/agents/${key}/runs`, {
-          prompt,
-          whileRunning: "queue",
-          wait: false,
-          ...(files.length > 0 ? { files } : {}),
-          ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
-        });
+        const body = { prompt, whileRunning: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
+        const p = await prepFor("run");
+        const run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
+          budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+        timing?.mark("run");
         // Support traces an SDK request to the camelRun agent and run with this line.
         console.log({
           message: "anthropic compat run",
@@ -601,18 +797,29 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
         const ref = ev.type === "user.custom_tool_result" ? ev.custom_tool_use_id : ev.tool_use_id;
         const callId = typeof ref === "string" ? callIdFromEventId(ref) : null;
         if (!callId) throw invalid(`Unknown tool use event '${String(ref).slice(0, 128)}'`);
-        const { runs } = await v2<{ runs: RunRecord[] }>(cma, "GET", `/v2/agents/${key}/inputs`);
-        const input = runs.flatMap((r) => r.inputs ?? []).find((i) => i.toolCallId === callId && i.status === "pending");
+        const p = await prepFor("input");
+        const stub = getAgentStub(cma.env, p.run.agentId);
         const what = ev.type === "user.custom_tool_result" ? "result" : "confirmation";
-        if (!input) throw invalid(`Tool use '${String(ref)}' is not waiting for a ${what}`);
-        const isClient = (input.prompt as Json | undefined)?.clientTool === true;
+        // One agent call finds the pending input and answers it; the checks and their order are the ones the
+        // facade made around separate GET inputs and POST inputs/:id calls.
+        const answerOrRefusal = async (expect: "client_result" | "approval", body: Checked<{ approved?: boolean; answer?: unknown; wait: false; message?: string }>) => {
+          const res = await stub.respondToToolCall(callId, expect, body.ok ? body.value : null);
+          timing?.mark("input");
+          if (res.ok) return res.run;
+          if (res.reason === "not_waiting") throw invalid(`Tool use '${String(ref)}' is not waiting for a ${what}`);
+          if (res.reason === "not_client") throw invalid(`'${String(ref)}' is not a custom tool use`);
+          if (res.reason === "refused") throw (body as { error: unknown }).error;
+          throw invalid(`'${String(ref)}' does not need confirmation`);
+        };
         if (ev.type === "user.custom_tool_result") {
-          if (!isClient) throw invalid(`'${String(ref)}' is not a custom tool use`);
-          const answer = toolResultAnswer(ev.content, ev.is_error);
-          if (JSON.stringify(answer).length > MAX_TOOL_RESULT_CHARS) {
-            throw new CompatError(413, "request_too_large", `A custom tool result may be at most ${MAX_TOOL_RESULT_CHARS} bytes`);
-          }
-          await v2(cma, "POST", `/v2/agents/${key}/inputs/${encodeURIComponent(input.id)}`, { answer, wait: false });
+          const body = await check(() => {
+            const answer = toolResultAnswer(ev.content, ev.is_error);
+            if (JSON.stringify(answer).length > MAX_TOOL_RESULT_CHARS) {
+              throw new CompatError(413, "request_too_large", `A custom tool result may be at most ${MAX_TOOL_RESULT_CHARS} bytes`);
+            }
+            return { answer, wait: false as const };
+          });
+          await answerOrRefusal("client_result", body);
           out.push({
             id: `sevt_r${(ref as string).slice("sevt_t".length)}`,
             content: Array.isArray(ev.content) ? ev.content : [],
@@ -622,22 +829,20 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
             type: "user.custom_tool_result",
           });
         } else {
-          if (ev.result !== "allow" && ev.result !== "deny") throw invalid("result must be 'allow' or 'deny'");
-          if (ev.deny_message !== undefined && ev.deny_message !== null) {
-            if (ev.result !== "deny") throw invalid("deny_message is only allowed when result is 'deny'");
-            if (typeof ev.deny_message !== "string" || ev.deny_message.length > 4000) throw invalid("deny_message must be a string of at most 4000 characters");
-          }
-          if (isClient || input.kind !== "approval") throw invalid(`'${String(ref)}' does not need confirmation`);
           const denyMessage = typeof ev.deny_message === "string" && ev.deny_message ? ev.deny_message : undefined;
-          await v2(cma, "POST", `/v2/agents/${key}/inputs/${encodeURIComponent(input.id)}`, {
-            approved: ev.result === "allow",
-            wait: false,
-            ...(denyMessage ? { message: denyMessage } : {}),
+          const body = await check(() => {
+            if (ev.result !== "allow" && ev.result !== "deny") throw invalid("result must be 'allow' or 'deny'");
+            if (ev.deny_message !== undefined && ev.deny_message !== null) {
+              if (ev.result !== "deny") throw invalid("deny_message is only allowed when result is 'deny'");
+              if (typeof ev.deny_message !== "string" || ev.deny_message.length > 4000) throw invalid("deny_message must be a string of at most 4000 characters");
+            }
+            return { approved: ev.result === "allow", wait: false as const, ...(denyMessage ? { message: denyMessage } : {}) };
           });
+          await answerOrRefusal("approval", body);
           const logged: LoggedEvent = {
             id: `sevt_c${(ref as string).slice("sevt_t".length)}`,
             processed_at: now,
-            result: ev.result,
+            result: ev.result as "allow" | "deny",
             tool_use_id: ref as string,
             type: "user.tool_confirmation",
             ...(denyMessage ? { deny_message: denyMessage } : {}),
@@ -838,6 +1043,8 @@ const STREAM_ACTIVE_POLL_MS = 5_000;
 const STREAM_SETTLE_MS = 600;
 /** Reads never come closer together than this, however many frames arrive. */
 const STREAM_MIN_GAP_MS = 250;
+/** Triggers read at once, without the minimum gap: the end of a turn, or a stop for a tool result or confirmation. */
+const STREAM_URGENT_TRIGGERS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 /** Agent events that can change what the session's event list shows. Deltas are not among them. */
 const LIVE_TRIGGERS = new Set([
   "run_queued", "run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled",
@@ -881,7 +1088,8 @@ interface Preview {
  * The stream subscribes to the agent's own event WebSocket (the same hibernatable socket `/v2/agents/:id/events`
  * bridges) and rebuilds the session's events only when a frame says something changed: a run, tool or input event.
  * Each rebuild reads the history written since the last one (a cursor), the run list and the pending inputs: one
- * TenantDO and three AgentDO reads, coalesced to at most one per 250 ms plus one settle read 600 ms after a wake.
+ * TenantDO and three AgentDO reads in parallel, coalesced to at most one per 250 ms plus one settle read 600 ms after
+ * a wake; a run's end or a stop for input is read at once.
  * A safety re-read covers a frame lost in transit: every 30 s while the session is idle, every 5 s while a run is
  * active or the socket is down.
  *
@@ -889,7 +1097,7 @@ interface Preview {
  * the `agent.message` that will follow, then one `event_delta` per frame. Previews are never stored and the buffered
  * `agent.message` is unchanged; see `openPreview` for when a model request is previewed and under which id.
  */
-async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: boolean }): Promise<Response> {
+async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: boolean }, timing?: ServerTiming): Promise<Response> {
   const sessionId = doc.session.id as string;
   const stub = getAgentStub(cma.env, doc.camelAgentId);
   const messageIds = messageIdsOf(doc);
@@ -900,6 +1108,8 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   let ended = false;
   let wake: (() => void) | null = null;
   let dirty = false;
+  /** A frame said the run ended or needs input: read without waiting out the minimum gap. */
+  let urgent = false;
   let settleAt = 0;
   const signal = c.req.raw.signal;
   let socket: WebSocket | null = null;
@@ -988,6 +1198,8 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
               if (preview) preview.closed = true;
             });
             dirty = true;
+            // A run that ended or stopped for input is what the client waits on: read it now, not after the gap.
+            if (STREAM_URGENT_TRIGGERS.has(type)) urgent = true;
             wake?.();
           }
         } catch {
@@ -1028,10 +1240,16 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   };
   signal.addEventListener("abort", finish);
   void writer.closed.catch(finish);
-  // The socket comes up before the baseline is read, so nothing between the two is missed.
-  await connect(false);
-  const [initialState, startTail] = await Promise.all([readSessionState(cma, doc), historyTail(cma, doc)]);
-  if (socket) previewFloor = startTail?.seq ?? 0;
+  // The socket opens alongside the baseline reads. Nothing between the two is missed: the first pass of the loop
+  // rebuilds once the socket is up (anything that changed while it was coming up), and with previews the socket sets
+  // its own floor from a tail read after it is up (`connect(true)`), so only requests that start after it are previewed.
+  const [, initialState, startTail] = await Promise.all([
+    connect(opts.previews),
+    readSessionState(cma, doc),
+    historyTail(cma, doc),
+  ]);
+  dirty = true;
+  timing?.mark("open");
   // What already happened is not replayed: seed with every event derivable now without new history (including a
   // model request already in flight).
   for (const ev of buildSessionEvents({
@@ -1050,13 +1268,20 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   let active = isActive(initialState);
 
   const refresh = async (): Promise<boolean> => {
-    const fresh = (await cma.tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
+    // The document (deletion, logged events) and the agent's state in parallel: a session's agent never changes.
+    const [freshRes, stateRes, historyRes] = await Promise.allSettled([
+      cma.tenant.compatGet(NS_SESSION, sessionId) as Promise<SessionDoc | null>,
+      readSessionState(cma, doc),
+      readHistory(cma, doc, cursor),
+    ]);
+    const fresh = settled(freshRes);
     if (!fresh) {
       const ev = { id: `sevt_d_${sessionId}`, processed_at: new Date().toISOString(), type: "session.deleted" };
       await frame("session.deleted", ev);
       return false;
     }
-    const [state, history] = await Promise.all([readSessionState(cma, fresh), readHistory(cma, fresh, cursor)]);
+    const state = settled(stateRes);
+    const history = settled(historyRes);
     active = isActive(state);
     cursor = history.maxSeq;
     const events = buildSessionEvents({
@@ -1092,7 +1317,7 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
       const pollMs = active || !socket ? STREAM_ACTIVE_POLL_MS : STREAM_IDLE_POLL_MS;
       let due = lastRead + pollMs;
       if (settleAt) due = Math.min(due, settleAt);
-      if (dirty) due = Math.min(due, lastRead + STREAM_MIN_GAP_MS);
+      if (dirty) due = Math.min(due, urgent ? now : lastRead + STREAM_MIN_GAP_MS);
       const waitMs = Math.max(0, Math.min(due, lastPing + STREAM_PING_MS) - now);
       if (waitMs > 0) {
         await new Promise<void>((resolve) => {
@@ -1111,9 +1336,10 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
         await write(`event: ping\ndata: {"type":"ping"}\n\n`);
       }
       const wasDirty = dirty;
-      const readDue = t >= lastRead + pollMs || (settleAt && t >= settleAt) || (dirty && t >= lastRead + STREAM_MIN_GAP_MS);
+      const readDue = t >= lastRead + pollMs || (settleAt && t >= settleAt) || (dirty && (urgent || t >= lastRead + STREAM_MIN_GAP_MS));
       if (!readDue) continue;
       dirty = false;
+      urgent = false;
       settleAt = wasDirty ? t + STREAM_SETTLE_MS : 0;
       lastRead = t;
       // Deltas already received go out before the rebuild that may carry their buffered message.
@@ -1136,13 +1362,14 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache",
       connection: "keep-alive",
+      ...(timing ? timing.headers() : {}),
     },
   });
 }
 
 // ---- App ----
 
-export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindings: Env }> {
+export function createAnthropicCompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   // Every response carries a `request-id` (the SDK's `request_id`), success or error, and is logged with it. An error
   // response already has the id its body names; the rest get a fresh one.
@@ -1175,13 +1402,22 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
   type Handler = (c: C, cma: Cma) => Promise<Response>;
   const route = (scope: string | readonly string[], handler: Handler) => async (c: C) => {
     try {
-      const cma = await cmaContext(c, internal);
+      const cma = await cmaCredentials(c, internal, direct);
+      await authenticate(c, cma);
       try {
         assertTenantScope(cma.auth, scope);
       } catch {
-        throw new CompatError(403, "permission_error", `This API key lacks the ${Array.isArray(scope) ? scope.join(" or ") : scope} scope`);
+        throw scopeError(scope);
       }
       return await handler(c, cma);
+    } catch (err) {
+      return toErrorResponse(err, requestIds.get(c.req.raw));
+    }
+  };
+  /** A hot path: the handler verifies the key itself, in its first TenantDO call (`authorize`). */
+  const fastRoute = (handler: Handler) => async (c: C) => {
+    try {
+      return await handler(c, await cmaCredentials(c, internal, direct));
     } catch (err) {
       return toErrorResponse(err, requestIds.get(c.req.raw));
     }
@@ -1308,40 +1544,75 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
   app.all("/v1/environments/:id/work", unsupported("self-hosted environment work queues"));
 
   // Sessions
-  app.post("/v1/sessions", route(WRITE, async (c, cma) => {
-    const body = await readJson(c);
-    const ref = body.agent;
-    let agentId: string;
-    let version: unknown;
-    let overrides: Json | null = null;
-    if (typeof ref === "string") agentId = ref;
-    else if (ref && typeof ref === "object" && typeof (ref as Json).id === "string") {
-      const r = ref as Json;
-      agentId = r.id as string;
-      version = r.version;
-      if (r.type === "agent_with_overrides") overrides = r;
-      else if (r.type !== "agent") throw invalid("agent.type must be 'agent' or 'agent_with_overrides'");
-    } else throw invalid("agent is required");
-    if (!ID_RE.test(agentId)) throw notFound("Agent", agentId);
-    if (typeof body.environment_id !== "string" || !ID_RE.test(body.environment_id)) throw invalid("environment_id is required");
-    if (body.resources !== undefined && body.resources !== null && !Array.isArray(body.resources)) throw invalid("resources must be an array");
-    const resources = (Array.isArray(body.resources) ? body.resources : []) as unknown[];
-    if (resources.length > MAX_SESSION_RESOURCES) throw invalid(`At most ${MAX_SESSION_RESOURCES} resources per session`);
-    const resourceInputs = resources.map((r) => parseResourceInput(r));
-    if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) {
-      throw notSupported("vaults; set MCP credentials with camelRun MCP headers or `auth: runtime` on /v2 agents");
-    }
-    if (body.deployment_id !== undefined && body.deployment_id !== null) throw notSupported("deployments");
-    if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
-      throw invalid("title must be a string of at most 1000 characters");
-    }
-    const agentDoc = await loadAgent(cma, agentId);
+  app.post("/v1/sessions", fastRoute(async (c, cma) => {
+    const timing = new ServerTiming();
+    // Everything that needs no Durable Object is checked first; its errors are thrown after the key check's.
+    const input = await check(async () => {
+      const body = await readJson(c);
+      const ref = body.agent;
+      let agentId: string;
+      let version: unknown;
+      let overrides: Json | null = null;
+      if (typeof ref === "string") agentId = ref;
+      else if (ref && typeof ref === "object" && typeof (ref as Json).id === "string") {
+        const r = ref as Json;
+        agentId = r.id as string;
+        version = r.version;
+        if (r.type === "agent_with_overrides") overrides = r;
+        else if (r.type !== "agent") throw invalid("agent.type must be 'agent' or 'agent_with_overrides'");
+      } else throw invalid("agent is required");
+      if (!ID_RE.test(agentId)) throw notFound("Agent", agentId);
+      if (typeof body.environment_id !== "string" || !ID_RE.test(body.environment_id)) throw invalid("environment_id is required");
+      if (body.resources !== undefined && body.resources !== null && !Array.isArray(body.resources)) throw invalid("resources must be an array");
+      const resources = (Array.isArray(body.resources) ? body.resources : []) as unknown[];
+      if (resources.length > MAX_SESSION_RESOURCES) throw invalid(`At most ${MAX_SESSION_RESOURCES} resources per session`);
+      const resourceInputs = resources.map((r) => parseResourceInput(r));
+      if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) {
+        throw notSupported("vaults; set MCP credentials with camelRun MCP headers or `auth: runtime` on /v2 agents");
+      }
+      if (body.deployment_id !== undefined && body.deployment_id !== null) throw notSupported("deployments");
+      if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
+        throw invalid("title must be a string of at most 1000 characters");
+      }
+      return { body, agentId, version, overrides, resourceInputs, environmentId: body.environment_id };
+    });
+    const wanted = input.ok && typeof input.value.version === "number" && Number.isInteger(input.value.version) && input.value.version >= 1
+      ? input.value.version
+      : null;
+    // The new agent's Durable Object: a spare made after an earlier session, else a fresh id whose object starts
+    // being created now, alongside the TenantDO call (the warm call writes nothing).
+    const freshAgentId = randomId("agt", 8);
+    const freshWarm = input.ok ? getAgentStub(cma.env, freshAgentId).warm(false).catch(() => null) : null;
+    // One TenantDO call: the key and its scope, the agent, the environment, the asked version, the provider list
+    // (where claude-* models go) and the spare agent id.
+    const authorized = await authorize(cma, WRITE, input.ok
+      ? {
+          docs: [
+            { namespace: NS_AGENT, id: input.value.agentId },
+            { namespace: NS_ENV, id: input.value.environmentId },
+            ...(wanted !== null ? [{ namespace: NS_AGENT_VERSION, id: versionId(input.value.agentId, wanted) }] : []),
+          ],
+          providers: true,
+          claim: { namespace: NS_SPARE, id: SPARE_ID },
+        }
+      : {});
+    timing.mark("authorize");
+    const spare = typeof authorized.claimed?.agentId === "string" && /^agt_[A-Za-z0-9_-]{1,64}$/.test(authorized.claimed.agentId)
+      ? authorized.claimed.agentId
+      : null;
+    // Whatever happens next, leave a spare for the next session: the fresh object when the spare was used.
+    cma.exec.waitUntil(refillSpare(cma, spare ? freshAgentId : null, freshWarm));
+    const { body, agentId, version, overrides, resourceInputs } = unwrap(input);
+    const agentDoc = authorized.docs[0] as AgentDoc | null;
+    if (!agentDoc) throw notFound("Agent", agentId);
     if (agentDoc.agent.archived_at) throw invalid(`Agent '${agentId}' is archived`);
     // Every file exists (in this tenant) before anything is created.
     for (const r of resourceInputs) await readFileMeta(cma, r.fileId);
-    const env = await loadEnv(cma, body.environment_id);
+    const envDoc = authorized.docs[1] as { environment: Json } | null;
+    if (!envDoc) throw notFound("Environment", body.environment_id as string);
+    const env = envDoc.environment;
     if (env.archived_at) throw invalid(`Environment '${String(env.id)}' is archived`);
-    let agent = await resolveAgentVersion(cma, agentDoc, version);
+    let agent = await resolveAgentVersion(cma, agentDoc, version, wanted !== null ? (authorized.docs[2] ?? null) : undefined);
     if (overrides) {
       const patch: Json = {};
       for (const k of ["mcp_servers", "model", "skills", "system", "tools"]) if (overrides[k] !== undefined) patch[k] = overrides[k];
@@ -1351,8 +1622,7 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;
-    const config = camelConfigFor(snapshot, { model: await modelRoute(cma) });
-    const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
+    const config = camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) });
     const now = new Date().toISOString();
     const doc: SessionDoc = {
       session: {
@@ -1368,17 +1638,58 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
         vault_ids: [],
       },
       camelKey,
-      camelAgentId: created.id,
+      camelAgentId: "",
       logged: [],
       ids: 2,
       resources: [],
     };
-    await saveSession(cma, doc);
-    for (const r of resourceInputs) await addFileResource(cma, doc, r);
-    if (Array.isArray(body.initial_events) && body.initial_events.length > 0) {
-      await sendEvents(cma, doc, body.initial_events);
+    // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
+    // written in the transaction that indexes the agent, then the agent's own object configured.
+    const camelAgentId = spare ?? freshAgentId;
+    let created: { id: string };
+    try {
+      created = (await cma.direct.upsertKeyedAgent(
+        cma.env,
+        cma.exec,
+        { kind: "tenant", tenantId: cma.auth.tenantId, tokenHash: cma.tokenHash },
+        camelKey,
+        config as AgentUpsertInput,
+        {
+          candidateAgentId: camelAgentId,
+          compatPut: { namespace: NS_SESSION, id, parent: (snapshot.id as string) ?? null, doc, agentIdField: "camelAgentId" },
+          mark: (step) => timing.mark(step),
+        },
+      )).body;
+    } catch (err) {
+      // The agent's object refused its config after the document was written: the session does not exist.
+      await cma.tenant.compatDelete(NS_SESSION, id).catch(() => false);
+      throw err;
     }
-    return c.json(renderSession(doc, await readSessionState(cma, doc)));
+    doc.camelAgentId = created.id;
+    for (const r of resourceInputs) await addFileResource(cma, doc, r);
+    if (resourceInputs.length > 0) timing.mark("resources");
+    // A session's first message usually follows at once: start booting its workspace VM now, so a container cold start
+    // (2–12 s) overlaps the client's round trips and the first model call instead of the first bash command.
+    if (config.builtins?.includes("bash")) {
+      cma.exec.waitUntil(
+        getAgentStub(cma.env, created.id).prewarmWorkspace().catch((err: unknown) => {
+          console.warn(JSON.stringify({
+            event: "cma_session_prewarm_failed",
+            sessionId: id,
+            error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+          }));
+        }),
+      );
+    }
+    const hasInitialEvents = Array.isArray(body.initial_events) && body.initial_events.length > 0;
+    if (hasInitialEvents) {
+      await sendEvents(cma, doc, body.initial_events as Json[]);
+      timing.mark("events");
+    }
+    // The agent was created by this request; without initial events it has no runs and no inputs to read back.
+    const state: SessionState = hasInitialEvents ? await readSessionState(cma, doc) : { runs: [], pending: [], activeRunId: null };
+    if (hasInitialEvents) timing.mark("state");
+    return c.json(renderSession(doc, state), 200, timing.headers());
   }));
   app.get("/v1/sessions", route(READ, async (c, cma) => {
     const limit = limitParam(c, 20, 100);
@@ -1393,9 +1704,13 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     const data = statuses.length > 0 ? sessions.filter((s) => statuses.includes(s.status as string)) : sessions;
     return c.json({ data, next_page: page.next, prev_page: null });
   }));
-  app.get("/v1/sessions/:id", route(READ, async (c, cma) => {
-    const doc = await loadSession(cma, pid(c, "Session"));
-    return c.json(renderSession(doc, await readSessionState(cma, doc)));
+  app.get("/v1/sessions/:id", fastRoute(async (c, cma) => {
+    const timing = new ServerTiming();
+    const { doc } = await authorizeSession(c, cma, READ);
+    timing.mark("authorize");
+    const state = await readSessionState(cma, doc);
+    timing.mark("state");
+    return c.json(renderSession(doc, state), 200, timing.headers());
   }));
   app.post("/v1/sessions/:id", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
@@ -1435,13 +1750,26 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
   }));
 
   // Session events
-  app.post("/v1/sessions/:id/events", route(RUN, async (c, cma) => {
-    const doc = await loadSession(cma, pid(c, "Session"));
-    if (doc.session.archived_at) throw invalid("Archived sessions do not accept events");
-    const body = await readJson(c, MAX_EVENTS_BODY_BYTES);
+  app.post("/v1/sessions/:id/events", fastRoute(async (c, cma) => {
+    const timing = new ServerTiming();
+    const body = await check(() => readJson(c, MAX_EVENTS_BODY_BYTES));
+    // The first event's run is prepared in the key check's TenantDO call: the same authorizeAndPrepareRun calls the
+    // internal /v2 routes made (scope, agent, slot, provider credentials), with no second authentication.
+    const first = body.ok ? firstEventPrep(body.value.events) : undefined;
+    const { doc, authorized } = await authorizeSession(c, cma, RUN, first?.prep);
+    timing.mark("authorize");
+    const prepared: PreparedEvent | undefined = first && authorized.run
+      ? { kind: first.kind, run: authorized.run, ...(first.prep.preacquireRunId ? { preacquireRunId: first.prep.preacquireRunId } : {}) }
+      : undefined;
+    if (doc.session.archived_at || !body.ok) {
+      releasePreparedSlot(cma, authorized, prepared?.preacquireRunId);
+      if (doc.session.archived_at) throw invalid("Archived sessions do not accept events");
+    }
+    // sendEvents frees the prepared slot if the first event never starts its run.
     const runIds: string[] = [];
-    const data = await sendEvents(cma, doc, body.events, runIds);
+    const data = await sendEvents(cma, doc, unwrap(body).events, runIds, prepared, timing);
     return c.json({ data }, 200, {
+      ...timing.headers(),
       "x-camelrun-agent-id": doc.camelAgentId,
       ...(runIds.length > 0 ? { "x-camelrun-run-id": runIds.join(",") } : {}),
     });
@@ -1451,9 +1779,12 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     const events = filterEvents(c, await allSessionEvents(cma, doc));
     return c.json(offsetPage(events, pageParam(c), limitParam(c, 100, 1000)));
   }));
-  app.get("/v1/sessions/:id/events/stream", route(READ, async (c, cma) => {
-    const doc = await loadSession(cma, pid(c, "Session"));
-    return streamSession(c, cma, doc, { previews: deltaParams(c).messages });
+  app.get("/v1/sessions/:id/events/stream", fastRoute(async (c, cma) => {
+    const timing = new ServerTiming();
+    const previews = await check(() => deltaParams(c));
+    const { doc } = await authorizeSession(c, cma, READ);
+    timing.mark("authorize");
+    return streamSession(c, cma, doc, { previews: unwrap(previews).messages }, timing);
   }));
   // Session resources: files only (`addFileResource`).
   app.post("/v1/sessions/:id/resources", route(WRITE, async (c, cma) => {
@@ -1528,10 +1859,13 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     const events = filterEvents(c, await allSessionEvents(cma, doc));
     return c.json(offsetPage(events, pageParam(c), limitParam(c, 100, 1000)));
   }));
-  app.get("/v1/sessions/:id/threads/:tid/stream", route(READ, async (c, cma) => {
-    const doc = await loadSession(cma, pid(c, "Session"));
+  app.get("/v1/sessions/:id/threads/:tid/stream", fastRoute(async (c, cma) => {
+    const timing = new ServerTiming();
+    const previews = await check(() => deltaParams(c));
+    const { doc } = await authorizeSession(c, cma, READ);
+    timing.mark("authorize");
     threadOf(doc, c.req.param("tid"));
-    return streamSession(c, cma, doc, { previews: deltaParams(c).messages });
+    return streamSession(c, cma, doc, { previews: unwrap(previews).messages }, timing);
   }));
 
   // camelRun extension: copy agents, environments and sessions from Anthropic into this tenant.
