@@ -35,7 +35,7 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
+import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
@@ -416,6 +416,10 @@ export class PiAgentEngine {
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
   private readonly activeBillingWork = new Set<Promise<unknown>>();
   private resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null = null;
+  /** A workspace VM boot started at run start (`prewarmVm`), awaited by the first bash command. Never rejects. */
+  private vmPrewarm: Promise<void> | null = null;
+  /** When this agent's VM was last known warm (a prewarm finished or a command ran). */
+  private vmWarmAt = 0;
   private blockedImagesCache: Set<string> | null = null;
 
   private getBlockedImagesStore(): BlockedImagesStore {
@@ -811,11 +815,62 @@ export class PiAgentEngine {
         if (Number.isFinite(billableMs) && billableMs > 0) {
           opts?.onBillableMs?.(billableMs);
         }
+        this.vmWarmAt = Date.now();
         const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok);
         if (pending) opts?.onStandaloneSettlement?.(pending);
       },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
+      awaitVmPrewarm: () => this.vmPrewarm ?? Promise.resolve(),
     });
+  }
+
+  /**
+   * Boots this agent's workspace VM in parallel with a run's first model call, so the first bash command finds it
+   * running instead of paying the container cold start (2–15 s in production). Only for agents with the `bash`
+   * builtin, at most one boot in flight, and once per idle period: not again until an idle timeout has passed since
+   * the last prewarm or command, so a run that never uses bash does not keep a VM alive. Fire-and-forget: a failure is logged and the first command boots as before.
+   *
+   * MONEY: booting is not billed VM time. VM time is billed per command (`billableMs` of each exec); a prewarmed VM
+   * that is never used is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` at the platform's cost. `CAMELFS_VM_PREWARM=off`
+   * turns it off.
+   */
+  private prewarmVm(cfg: AgentConfig): void {
+    if (!(cfg.builtins ?? []).includes("bash") || this.host.env.CAMELFS_VM_PREWARM === "off") return;
+    if (this.vmPrewarm) return;
+    const idleMs = defaultVmIdleTimeoutS(this.host.env) * 1000;
+    // Within an idle timeout of the last boot or command the VM is still up (the reaper counts from then).
+    if (Date.now() - this.vmWarmAt < idleMs) return;
+    const work = (async () => {
+      const { lineage, branch } = await this.host.ensureAgentRepository();
+      const booted = await new CamelFsClient(this.host.env, cfg.tenantId).ensureVm({
+        lineage,
+        ref: branch,
+        holder: cfg.id,
+        leaseS: 600,
+      });
+      this.host.ctx.storage.sql.exec(
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at`,
+        branch,
+        booted.vmId,
+        booted.leaseExpiresAt,
+      );
+      void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
+      this.vmWarmAt = Date.now();
+    })()
+      .catch((err: unknown) => {
+        console.warn(JSON.stringify({
+          event: "camelfs_vm_prewarm_failed",
+          agentId: cfg.id,
+          error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+        }));
+      })
+      .finally(() => {
+        if (this.vmPrewarm === work) this.vmPrewarm = null;
+      });
+    this.vmPrewarm = work;
+    this.host.ctx.waitUntil(work);
   }
 
   private recordFilesChanged(files: string[]): void {
@@ -2996,6 +3051,8 @@ export class PiAgentEngine {
         return true;
       });
       if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
+      // The workspace VM boots while the model thinks about the prompt.
+      this.prewarmVm(cfg);
 
       if (this.host.hasEventSubscribers()) {
         await this.startWatchForTracker(tracker);

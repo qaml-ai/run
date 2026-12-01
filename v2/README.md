@@ -67,6 +67,13 @@ capped at 1170 s so the container call always outlasts it): the dispatch stamps
 `vms.busy_until` in SQLite, so a reaper on a fresh isolate after an eviction honours it too, and
 a VM is only reaped when no command is running. An idle VM is reaped after
 `CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command.
+When a run starts on an agent with the `bash` builtin, the agent boots its VM in
+parallel with the first model call (repo provisioning, ref lease, mount and
+container start all happen then), so the first command finds it running. It does
+so once per idle period (not again within `CAMELFS_VM_IDLE_TIMEOUT_S` of the last
+boot or command), never for agents without `bash`, and a failure only means the
+first command boots as before. Booting is not billed VM time; an unused VM is
+reaped at the platform's cost. `CAMELFS_VM_PREWARM=off` turns it off.
 
 The lineage DO's SQLite file is bounded: `hot_blobs` (blobs up to 256 KiB) and `meta_objects`
 (tree and commit JSON) are caches over R2 pruned oldest-first to 1 GiB and 512 MiB per lineage,

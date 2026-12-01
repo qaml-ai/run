@@ -66,6 +66,8 @@ export interface Env {
   APP_RUNTIME_CREDIT_TENANT_IDS?: string;
   OPS_INTERNAL_DOMAINS?: string;
   CAMELFS_BACKEND?: "http" | "cloudflare";
+  /** `off` stops booting a bash agent's workspace VM at run start (`PiAgentEngine.prewarmVm`). */
+  CAMELFS_VM_PREWARM?: string;
   CAMELFS_URL?: string;
   CAMELFS_SIGNING_KEY?: string;
   CAMELFS_DEV_TOKEN?: string;

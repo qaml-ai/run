@@ -310,6 +310,53 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     await camel.close();
   });
 
+  it("prewarms the workspace VM when a bash agent's run starts, boots it once, and never for an agent without bash", async () => {
+    const { apiKey } = await CamelRun.createTenant({
+      baseUrl: workerUrl,
+      adminKey: ADMIN_SECRET,
+      name: "cf-vm-prewarm-tenant",
+      initialCreditsUsd: 50,
+    });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "prewarm-repo" });
+    const coder = await camel.agents.upsert("cf-prewarm", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    const plainRepo = await camel.repos.create({ name: "prewarm-plain-repo" });
+    const plain = await camel.agents.upsert("cf-prewarm-plain", { model: "mock/default", repoId: plainRepo.repoId, builtins: ["files"] });
+
+    // A turn that never calls bash still boots the VM, in parallel with the model call.
+    const t0 = Date.now();
+    const r1 = await coder.run("Just say hello");
+    assert.equal(r1.status, "completed");
+    assert.equal(r1.usage.vmMs, 0, "a prewarm is not billed as VM time");
+    let vms: VmRowView[] = [];
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      vms = await adminVms(repo.lineage);
+      if (vms.some((v) => v.state === "running")) break;
+      await sleep(50);
+    }
+    const warm = vms.find((v) => v.state === "running");
+    assert.ok(warm, `prewarm booted no VM: ${JSON.stringify(vms)}`);
+    console.log(`prewarm: VM running ${Date.now() - t0} ms after the run started`);
+
+    // The first bash command uses that VM: no second boot.
+    const t1 = Date.now();
+    const r2 = await coder.run(`Now [CALL:bash {"command":"echo warm-shell"}]`);
+    console.log(`prewarm: first bash turn took ${Date.now() - t1} ms`);
+    assert.equal(r2.status, "completed");
+    assert.match(r2.text, /warm-shell/);
+    vms = await adminVms(repo.lineage);
+    assert.deepEqual(vms.map((v) => v.vmId), [warm.vmId], `one VM booted: ${JSON.stringify(vms)}`);
+
+    // No bash, no VM.
+    const r3 = await plain.run("Just say hello");
+    assert.equal(r3.status, "completed");
+    await sleep(1_000);
+    assert.deepEqual(await adminVms(plainRepo.lineage), []);
+
+    await camel.close();
+  });
+
   it("acks collected deltas only after committing, and commits a change set wider than one chunk", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,
