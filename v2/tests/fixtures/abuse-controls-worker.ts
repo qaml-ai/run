@@ -95,6 +95,8 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="age") { this.ctx.storage.sql.exec("UPDATE tenant_profile SET created_at=created_at-?",Number(body.ms)); return this.getAbuseStatus(); }
     if(op==="identity") { await this.configureAbuseIdentity(body.identity as AbuseIdentity); return this.getAbuseStatus(); }
     if(op==="unsuspend") return this.unsuspendAbuse("Reviewed", "operator@example.com");
+    if(op==="manual-suspend") return this.suspendAbuse(String(body.reason??""), "operator@example.com");
+    if(op==="add-repo") { this.ctx.storage.sql.exec("INSERT INTO repos(id,name,lineage,created_at) VALUES(?,?,?,?)",String(body.id),String(body.id),String(body.lineage),Date.now()); return {}; }
     if(op==="raise") return this.raiseAbuseQuota(body as Partial<AbuseQuotas>,"operator@example.com");
     if(op==="alarm") { await this.alarm(); return this.getAbuseStatus(); }
     if(op==="alarm-disabled") {
@@ -133,6 +135,8 @@ export class AbuseTestLineage extends DurableObject {
   }
   async resumeCalls(id:string) { return await this.ctx.storage.get<number>(`resumes:${id}`)??0; }
   async stopVmForAbuse(id:string) { await this.ctx.storage.put(`stops:${id}`,(await this.stopCalls(id))+1); await this.ctx.storage.put(id,true); }
+  async setRunning(ids:string[]) { await this.ctx.storage.put("running",ids); }
+  async listVms() { return (await this.ctx.storage.get<string[]>("running")??[]).map(vmId=>({vmId,state:"running"})); }
   async stopCalls(id:string) { return await this.ctx.storage.get<number>(`stops:${id}`)??0; }
   async stopped(id:string) { return await this.ctx.storage.get<boolean>(id)??false; }
 }
@@ -143,6 +147,7 @@ export default {
     const [tenant,op]=new URL(request.url).pathname.slice(1).split("/");
     const body=await request.json() as Record<string,unknown>;
     if(op==="vm-config") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").configure(String(body.id),Boolean(body.failResume),Boolean(body.required)); return Response.json({}); }
+    if(op==="vm-running") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").setRunning(body.ids as string[]); return Response.json({}); }
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
     if(op==="vm-legacy-observation") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").legacyObservation(String(body.id),Boolean(body.legacy)); return Response.json({}); }

@@ -1994,6 +1994,19 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     return c.json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
   });
 
+  app.post("/v2/admin/ops/account/suspend", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; tenant?: unknown; reason?: unknown };
+    const tenantId = operatorTenantId(body.tenantId ?? body.tenant);
+    if (typeof body.reason !== "string" || !body.reason.trim()) {
+      throw new ApiError(400, "invalid_request", "Give a reason for suspending the account");
+    }
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const {vmsStopping=[],vmLookupFailures=0,...abuse} = await tenant.suspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    return c.json({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures }, 200, { "Cache-Control": "no-store" });
+  });
+
   app.post("/v2/admin/ops/account/unsuspend", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };

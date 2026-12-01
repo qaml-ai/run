@@ -92,6 +92,11 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
       signal: AbortSignal.timeout(15_000),
     });
 
+  type WorkerResponse = Awaited<ReturnType<typeof worker.fetch>>;
+  const expectStatusOk = async (response: WorkerResponse) => {
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+
   // 0. Unauthenticated requests to /v2/admin/ops/* are rejected with 401
   const unauth = await worker.fetch("https://ops-api.test/v2/admin/ops/me");
   assert.equal(unauth.status, 401);
@@ -306,11 +311,74 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, runsPerDay: 10 }),
   });
   assert.equal(lowered.status, 400);
+  // Operator suspension: enforced in log mode for an observed account and for an exempt operator account.
+  const tenantReq = (apiKey: string, path: string, method = "GET", body?: unknown) =>
+    worker.fetch(`https://ops-api.test${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  const expectSuspended = async (response: WorkerResponse) => {
+    assert.equal(response.status, 403, await response.clone().text());
+    assert.deepEqual((await response.json() as { error: unknown }).error, {
+      code: "tenant_suspended", message: "This account is suspended. Contact support.",
+    });
+  };
+  const missingReason = await adminReq("/v2/admin/ops/account/suspend", {
+    method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: " " }),
+  });
+  assert.equal(missingReason.status, 400);
+  const missingAccount = await adminReq("/v2/admin/ops/account/suspend", {
+    method: "POST", body: JSON.stringify({ tenantId: "tnt_absent", reason: "Reviewed" }),
+  });
+  assert.equal(missingAccount.status, 404);
+  for (const account of [ann, bot]) {
+    await expectStatusOk(await tenantReq(account.apiKey, "/v2/me"));
+    const suspend = await adminReq("/v2/admin/ops/account/suspend", {
+      method: "POST", body: JSON.stringify({ tenantId: account.tenantId, reason: "Confirmed abuse report" }),
+    });
+    assert.equal(suspend.status, 200, await suspend.clone().text());
+    const suspendBody = await suspend.json() as { abuse: AdminAccountDetail["account"]["abuse"]; vmsStopping: string[] };
+    assert.equal(suspendBody.abuse?.suspensionKind, "manual");
+    assert.equal(suspendBody.abuse?.suspensionEnforced, true);
+    assert.equal(suspendBody.abuse?.autoSuspendMode, "log");
+    assert.deepEqual(suspendBody.vmsStopping, []);
+    await expectSuspended(await tenantReq(account.apiKey, "/v2/me"));
+    await expectSuspended(await tenantReq(account.apiKey, "/v2/agents"));
+    await expectSuspended(await tenantReq(account.apiKey, "/v2/runs", "POST", { model: "mock/echo", input: "hello" }));
+    await expectSuspended(await tenantReq(account.apiKey, "/v2/mcp", "POST", {
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "suspension-test", version: "1" } },
+    }));
+    const detail = await (await adminReq(`/v2/admin/ops/account?tenant=${account.tenantId}`)).json() as AdminAccountDetail;
+    assert.equal(detail.account.abuse?.suspended, true);
+    assert.equal(detail.account.abuse?.suspensionKind, "manual");
+    assert.equal(detail.account.abuse?.reason, "Confirmed abuse report");
+    assert.equal(typeof detail.account.abuse?.suspendedAt, "number");
+    assert.ok(detail.account.abuse?.alerts.some(event => event.kind === "operator_suspended" && event.operator === "miguel@camelai.com"));
+  }
+  for (const account of [ann, bot]) {
+    const exempt = (await (await adminReq(`/v2/admin/ops/account?tenant=${account.tenantId}`)).json() as AdminAccountDetail).account.abuse;
+    assert.equal(exempt?.anomalyEligible, false, "funded and operator accounts are exempt from automatic suspension");
+  }
+  const restoreBot = await adminReq("/v2/admin/ops/account/unsuspend", {
+    method: "POST", body: JSON.stringify({ tenantId: bot.tenantId, reason: "Operator reviewed account" }),
+  });
+  assert.equal(restoreBot.status, 200, await restoreBot.clone().text());
+  await expectStatusOk(await tenantReq(bot.apiKey, "/v2/me"));
+
   const restore = await adminReq("/v2/admin/ops/account/unsuspend", {
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Operator reviewed account" }),
   });
   assert.equal(restore.status, 200, await restore.clone().text());
   assert.deepEqual((await restore.json() as {vmRecovery:unknown[]}).vmRecovery,[]);
+  const restoredAnn = await adminReq(`/v2/admin/ops/account?tenant=${ann.tenantId}`);
+  const restoredAbuse = (await restoredAnn.json() as AdminAccountDetail).account.abuse;
+  assert.equal(restoredAbuse?.suspended, false);
+  assert.equal(restoredAbuse?.suspensionKind, null);
+  assert.ok(restoredAbuse?.alerts.some(event => event.kind === "unsuspended" && event.operator === "miguel@camelai.com"));
+  await expectStatusOk(await tenantReq(ann.apiKey, "/v2/me"));
 
   const reset = await adminReq("/v2/admin/ops/account/reset-usage", {
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, reason: "Correct a failed VM measurement" }),

@@ -16,9 +16,9 @@ const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-r
 const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp",
   "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory",
-  "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
+  "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
-const MUTATION_TOOLS = new Set(["unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
+const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
 
 interface RpcBody {
   jsonrpc: string;
@@ -673,6 +673,7 @@ test("legacy ops MCP remains retired and never forwards to v2", async () => {
 test("ops MCP mutation tools forward operator identity and explicit POST payloads", async () => {
   const { env, calls } = environment({ ok: true });
   const cases = [
+    { name: "suspend_account", path: "account/suspend", args: { tenantId: "tnt_abuse", reason: "Confirmed abuse" } },
     { name: "unsuspend_account", path: "account/unsuspend", args: { tenantId: "tnt_abuse", reason: "Reviewed" } },
     { name: "raise_abuse_quota", path: "account/abuse-quota", args: { tenantId: "tnt_abuse", runsPerDay: 500 } },
     { name: "inventory_account_storage", path: "account/storage-inventory", args: { tenantId: "tnt_abuse" } },
@@ -697,12 +698,14 @@ test("ops MCP mutation tools forward operator identity and explicit POST payload
 test("ops MCP cookie mutations require the browser CSRF header while reads still work", async () => {
   const { env, calls } = environment({ ok: true });
   const headers = { Cookie: await sessionCookie("operator@camelai.com"), Origin: "https://run.camelai.com" };
-  const params = { name: "unsuspend_account", arguments: { tenantId: "tnt_reviewed", reason: "Reviewed" } };
-  const refused = await rpc(env, "tools/call", params, headers);
-  assert.equal((await refused.json() as RpcBody).result?.isError, true);
-  assert.equal(calls.length, 0);
-  const allowed = await rpc(env, "tools/call", params, { ...headers, "X-Agent-Runtime-Console": "1" });
-  assert.equal((await allowed.json() as RpcBody).result?.isError ?? false, false);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.headers.get("x-ops-viewer"), "operator@camelai.com");
+  for (const [index, name] of ["unsuspend_account", "suspend_account"].entries()) {
+    const params = { name, arguments: { tenantId: "tnt_reviewed", reason: "Reviewed" } };
+    const refused = await rpc(env, "tools/call", params, headers);
+    assert.equal((await refused.json() as RpcBody).result?.isError, true);
+    assert.equal(calls.length, index);
+    const allowed = await rpc(env, "tools/call", params, { ...headers, "X-Agent-Runtime-Console": "1" });
+    assert.equal((await allowed.json() as RpcBody).result?.isError ?? false, false);
+    assert.equal(calls.length, index + 1);
+    assert.equal(calls[index]!.headers.get("x-ops-viewer"), "operator@camelai.com");
+  }
 });

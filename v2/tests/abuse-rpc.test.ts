@@ -26,6 +26,7 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
     const tenant = compatibleTenantStub(unavailable as RpcStub<TenantDO>, "test");
     await tenant.configureAbuseIdentity({ kind: "self_serve", email: null, verified: false, provider: "password" });
     await tenant.assertAbuseAdmission();
+    await tenant.assertAccountAccess();
     await tenant.admitAbuseRun("run");
     await tenant.admitAbuseVm("vm", "lineage");
     await tenant.finishAbuseVm("vm");
@@ -45,7 +46,7 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
     assert.equal((await tenant.getAbuseStorageReconciliation("key")).pending, true);
     assert.equal(await tenant.reconcileAbuseStorage("key", 0, 0), false);
     assert.equal(await tenant.getAbuseRegistration("test"), undefined);
-    for (const operation of [() => tenant.unsuspendAbuse(), () => tenant.resetAbuseUsage(), () => tenant.raiseAbuseQuota({runsPerDay:500}), () => tenant.inventoryAbuseStorage(), () => tenant.consoleIdentityInventory(),()=>tenant.forceRetireAbuseVm("vm","Reviewed"),()=>tenant.markAbuseOperator("operator")]) {
+    for (const operation of [() => tenant.suspendAbuse("Reviewed"), () => tenant.unsuspendAbuse(), () => tenant.resetAbuseUsage(), () => tenant.raiseAbuseQuota({runsPerDay:500}), () => tenant.inventoryAbuseStorage(), () => tenant.consoleIdentityInventory(),()=>tenant.forceRetireAbuseVm("vm","Reviewed"),()=>tenant.markAbuseOperator("operator")]) {
       await assert.rejects(operation, error => error instanceof ApiError && error.code === "abuse_upgrade_pending");
     }
   }
@@ -56,7 +57,7 @@ test("old or unavailable TenantDO abuse methods fail open without affecting bill
 test("operator actions preserve backend failures instead of labeling them as version skew",async()=>{
   for(const message of ["Checkpoint storage is unavailable","Snapshot retry is not implemented","The RPC receiver does not implement the method \"unsuspendAbuse\"."]) {
     const backendFailure={status:503,code:"snapshot_unavailable",message};
-    for(const method of ["unsuspendAbuse","raiseAbuseQuota","resetAbuseUsage","inventoryAbuseStorage","consoleIdentityInventory","forceRetireAbuseVm","markAbuseOperator"] as const) {
+    for(const method of ["suspendAbuse","unsuspendAbuse","raiseAbuseQuota","resetAbuseUsage","inventoryAbuseStorage","consoleIdentityInventory","forceRetireAbuseVm","markAbuseOperator"] as const) {
       const tenant=compatibleTenantStub({[method]:async()=>{throw backendFailure;}} as unknown as RpcStub<TenantDO>,"test");
       const invoke=tenant[method] as (...args:unknown[])=>Promise<unknown>;
       await assert.rejects(()=>invoke(),error=>error instanceof ApiError && error.status===503 && error.code===backendFailure.code && error.message===backendFailure.message);
@@ -72,6 +73,8 @@ test("quota and suspension rejections survive the compatibility boundary", async
     const tenant = compatibleTenantStub({ admitAbuseRun: async () => { throw {status,code,message:"Denied"}; } } as unknown as RpcStub<TenantDO>, "test");
     await assert.rejects(() => tenant.admitAbuseRun("run"), error => error instanceof ApiError && error.status===status && error.code===code);
   }
+  const suspended = compatibleTenantStub({ assertAccountAccess: async () => { throw {status:403,code:"tenant_suspended",message:"This account is suspended. Contact support."}; } } as unknown as RpcStub<TenantDO>, "test");
+  await assert.rejects(() => suspended.assertAccountAccess(), error => error instanceof ApiError && error.status===403 && error.code==="tenant_suspended");
   assert.equal(abuseConfig({} as Env).autoSuspendMode, "log");
 });
 

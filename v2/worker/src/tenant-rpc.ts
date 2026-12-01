@@ -3,19 +3,19 @@ import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
 import type { AbuseStatus } from "./abuse-controls.ts";
 
 const abuseMethods = new Set([
-  "configureAbuseIdentity", "getAbuseRegistration", "getAbuseStatus", "assertAbuseAdmission", "admitAbuseRun",
+  "configureAbuseIdentity", "getAbuseRegistration", "getAbuseStatus", "assertAbuseAdmission", "assertAccountAccess", "admitAbuseRun",
   "admitAbuseStorage", "preserveAbuseStorage", "beginAbuseStorageWrite", "beginAbuseStorageDelete",
   "getAbuseStorageReconciliation", "reconcileAbuseStorage", "finishAbuseStorageWrite", "cancelAbuseStorageWrite",
   "beginAbuseStorageWrites", "finishAbuseStorageWrites", "cancelAbuseStorageWrites",
   "failAbuseStorageWrite", "recordAbuseStorageSize", "admitAbuseVm", "finishAbuseVm", "sampleAbuseVm",
-  "unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator",
+  "suspendAbuse", "unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator",
 ]);
-const operatorAbuseMethods = new Set(["unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator"]);
+const operatorAbuseMethods = new Set(["suspendAbuse", "unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator"]);
 
 export function unavailableAbuseStatus(): AbuseStatus {
   return {
     verified: null, provider: null, eligible: false, exemption: "unavailable", anomalyEligible: false, suspended: false,
-    reason: null, suspendedAt: null, autoSuspendMode: "log",
+    suspensionKind: null, suspensionEnforced: false, reason: null, suspendedAt: null, autoSuspendMode: "log",
     usage: { day: new Date().toISOString().slice(0, 10), runs: 0, vmMinutes: 0, r2Bytes: 0 },
     quotas: { runsPerDay: 200, vmMinutesPerDay: 60, r2Bytes: 1024 ** 3 }, overrides: null, alerts: [],
   };

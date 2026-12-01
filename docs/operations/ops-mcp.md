@@ -90,6 +90,7 @@ origin; omitting this header still permits report tools but rejects mutation too
 
 | Tool | Inputs | Effect |
 |---|---|---|
+| `suspend_account` | `tenantId`, nonempty `reason` | Operator suspension, enforced immediately whatever `AUTO_SUSPEND_MODE` says: API keys, agent tokens, OAuth and MCP calls, runs and VM starts answer 403 `tenant_suspended`; running VMs stop after a final checkpoint; console sign-in still works; stored data is preserved |
 | `unsuspend_account` | `tenantId`, nonempty `reason` | Resets current-day run/VM usage and anomaly streaks, resumes retained paused VMs and restores admission; stored data is preserved |
 | `raise_abuse_quota` | `tenantId`; one or more positive integers: `vmMinutesPerDay`, `runsPerDay`, `r2Bytes` | Raises new-account quota overrides; lowering a quota is rejected |
 | `inventory_account_storage` | `tenantId` | Advances one bounded page of existing media, skills and camelFS storage inventory; repeat until `done: true` before enabling legacy storage quotas |

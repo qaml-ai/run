@@ -16,6 +16,22 @@ Live account state is under `account.abuse`; historical-only accounts omit this 
 visibility without receiving new-account quotas. Unverified password status is recorded for the future email
 verification flow; it does not prevent existing password accounts from signing in.
 
+## Suspend an account manually
+
+`POST /v2/admin/ops/account/suspend` (ops MCP `suspend_account`) suspends an account on an operator's decision.
+It requires a reason and records the operator (`operator_suspended` in the account history). A manual suspension
+is always enforced, whatever `AUTO_SUSPEND_MODE` or anomaly eligibility says: every API-key, agent-token and OAuth
+request (REST and hosted MCP), run (API, schedule, channel or webhook) and VM start or command answers
+403 `tenant_suspended` ("This account is suspended. Contact support."). The operator's reason is not shown to the
+customer. Running VMs are stopped by the abuse stop with its final checkpoint, as an enforced automatic suspension
+does; the response lists `vmsStopping` and counts lineages it could not inspect (`vmLookupFailures`). Console
+sign-in still works and shows the suspension. `account.abuse` reports `suspended`, `suspensionKind`
+(`manual` or `automatic`), `suspensionEnforced`, `reason` and `suspendedAt`. Unsuspend lifts it.
+
+```json
+{ "tenantId": "tnt_example", "reason": "Confirmed abuse report" }
+```
+
 ## Restore access or raise a quota
 
 Use **Unsuspend** with a reason after reviewing the anomaly. This restores admission and preserves the account's

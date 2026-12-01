@@ -5,7 +5,7 @@ import { getTenantStub } from "./tenant-rpc.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
-import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
+import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
@@ -959,6 +959,11 @@ export class TenantDO extends DurableObject<Env> {
     return (await this.ensureAbuseIdentity()).markOperator(kind,operator);
   }
   async assertAbuseAdmission(): Promise<void> { (await this.ensureAbuseIdentity()).assertAdmission(); }
+  /** Credential gate for OAuth callers; API keys and agent tokens check inside verification. */
+  async assertAccountAccess(): Promise<void> {
+    if (this.neverInitialized()) return;
+    assertNotManuallySuspended(this.ctx.storage.sql);
+  }
   async admitAbuseRun(id: string): Promise<void> { (await this.ensureAbuseIdentity()).admitRun(id); }
   async admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> {
     (await this.ensureAbuseIdentity()).admitStorage(objects);
@@ -1030,6 +1035,38 @@ export class TenantDO extends DurableObject<Env> {
   async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
     return (await this.ensureAbuseIdentity()).sampleVm(id,egressBytes);
   }
+  /**
+   * Operator suspension: blocks every credential, run and VM start at once, whatever
+   * AUTO_SUSPEND_MODE says. Running VMs stop through the alarm's abuse stop, which takes the
+   * final checkpoint, exactly as an enforced automatic suspension does.
+   */
+  async suspendAbuse(reason:string,operator?:string):Promise<AbuseSuspendResult> {
+    const note=typeof reason==="string"?reason.trim():"";
+    if(!note) throw new ApiError(400,"invalid_request","Give a reason for suspending the account");
+    const controls=await this.ensureAbuseIdentity();
+    controls.suspendManually(note,operator);
+    // Exempt accounts register no VMs at admission. Register every running VM so the alarm stops it.
+    let vmLookupFailures=0;
+    const namespace=this.env.CAMELFS_LINEAGE_DO;
+    const lineages=this.ctx.storage.sql.exec<{lineage:string}>("SELECT DISTINCT lineage FROM repos").toArray();
+    if(namespace) for(const {lineage} of lineages) {
+      try {
+        for(const vm of await namespace.get(namespace.idFromName(lineage)).listVms({limit:200})) {
+          if(vm.state==="running") controls.trackVm(vm.vmId,lineage);
+        }
+      } catch(error) {
+        if(extractApiError(error)?.status===404) continue;
+        vmLookupFailures++;
+        console.error(JSON.stringify({event:"tenant_operator_suspend_vm_lookup_failed",tenantId:this.requireProfile().id}));
+      }
+    }
+    const vmsStopping=controls.vms().map(vm=>vm.id);
+    if(vmsStopping.length) {
+      const alarm=await this.ctx.storage.getAlarm();
+      if(alarm===null || alarm>Date.now()) await this.ctx.storage.setAlarm(Date.now());
+    }
+    return {...controls.status(),vmsStopping,vmLookupFailures};
+  }
   async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseUnsuspendResult> {
     if(this.abuseRecoveryInProgress) return this.abuseRecoveryInProgress;
     const recovery=(async()=>{
@@ -1093,7 +1130,7 @@ export class TenantDO extends DurableObject<Env> {
         // Funding and operator/staff exemptions disable both controls. Quota
         // flags and account age alone must not disable anomaly observation.
         let status=controls.status();
-        if(!status.eligible && !status.anomalyEligible) {
+        if(!status.eligible && !status.anomalyEligible && !isSuspensionEnforced(status)) {
           await lineage.resumeVmAfterAbuse(vm.id);
           controls.finishVm(vm.id,false);
           continue;
@@ -1101,7 +1138,7 @@ export class TenantDO extends DurableObject<Env> {
         let sample: {stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}|undefined;
         let probeError:unknown;
         try {
-          sample=status.autoSuspendMode === "log"
+          sample=status.autoSuspendMode === "log" && !isSuspensionEnforced(status)
             ? await lineage.getVmAbuseObservation(vm.id)
             : await lineage.getVmAbuseStats(vm.id);
         } catch(error) { probeError=error; }
@@ -1114,9 +1151,9 @@ export class TenantDO extends DurableObject<Env> {
           continue;
         }
         status=controls.status();
-        if(!status.eligible && !status.anomalyEligible) { await lineage.resumeVmAfterAbuse(vm.id); controls.finishVm(vm.id,false); continue; }
+        if(!status.eligible && !status.anomalyEligible && !isSuspensionEnforced(status)) { await lineage.resumeVmAfterAbuse(vm.id); controls.finishVm(vm.id,false); continue; }
         if(sample) status=controls.sampleVm(vm.id,sample.egressBytes);
-        const suspensionEnforced=status.anomalyEligible && status.autoSuspendMode === "enforce" && status.suspended;
+        const suspensionEnforced=isSuspensionEnforced(status);
         let stop=suspensionEnforced || (status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay);
         if(!stop) {
           try { controls.admitVm(vm.id,vm.lineage); }
@@ -1186,6 +1223,8 @@ export class TenantDO extends DurableObject<Env> {
       )
       .toArray()[0];
     if (!row) return null;
+    // A valid key of an operator-suspended account is refused (403), never treated as unknown.
+    assertNotManuallySuspended(this.ctx.storage.sql);
 
     const now = Date.now();
     const lastTouched = this.lastKeyTouchAt.get(row.id) ?? row.last_used_at ?? 0;
@@ -1245,6 +1284,7 @@ export class TenantDO extends DurableObject<Env> {
       )
       .toArray()[0];
     if (!row) return null;
+    assertNotManuallySuspended(this.ctx.storage.sql);
 
     return {
       tenantId: profile.id,
