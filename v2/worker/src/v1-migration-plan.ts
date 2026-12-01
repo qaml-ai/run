@@ -132,14 +132,6 @@ const V1_BUILTINS: Record<string, BuiltinSuite | null> = {
   schedule: null,
 };
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
-const V2_WEBHOOK_EVENTS: Record<string, string> = {
-  "run.completed": "run.completed",
-  "run.failed": "run.failed",
-  "run.cancelled": "run.cancelled",
-  "run.input_required": "run.input_required",
-  "input.requested": "run.input_required",
-};
-
 export function v1DefinitionSlug(name: string): string {
   const slug = name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
   return slug || "v1-definition";
@@ -152,7 +144,6 @@ async function digest(value: string, length = 16): Promise<string> {
 export interface V1PlannedDefinition { slug: string; v1Id: string; config: AgentUpsertInput; modelNeedsChoosing: string | null; dropped: string[] }
 export interface V1PlannedAgent { key: string; v1Id: string; input: AgentUpsertInput | null; definition: string | null; waitingForModel: string | null; skipped: string | null }
 export interface V1PlannedSchedule { id: string; agentKey: string; body: { id: string; prompt: string; intervalSeconds?: number; cronExpr?: string; timeZone?: string } | null; skipped: string | null }
-export interface V1PlannedWebhook { id: string; url: string; events: string[] | null; skipped: string | null }
 
 export interface V1MigrationPlan {
   v1Tenant: string;
@@ -161,7 +152,8 @@ export interface V1MigrationPlan {
   definitions: V1PlannedDefinition[];
   agents: V1PlannedAgent[];
   schedules: V1PlannedSchedule[];
-  webhooks: V1PlannedWebhook[];
+  /** v1 webhook endpoints are not recreated: their signing secrets stay sealed. Listed so people set them up again. */
+  webhooksToRecreate: Array<{ host: string; events: string[] }>;
   /** v1 channels are not recreated: their signing secrets and bot tokens stay sealed in the v1 snapshot. */
   channelsToRecreate: Array<{ name: string; type: string }>;
   secretsToReenter: string[];
@@ -223,7 +215,7 @@ export async function planV1Migration(record: V1ExportTenant, env: Env): Promise
     v1Tenant: record.v1Tenant,
     status: record.status,
     credit: { paidUsd: 0, grantUsd: 0, withheld: null },
-    definitions: [], agents: [], schedules: [], webhooks: [],
+    definitions: [], agents: [], schedules: [], webhooksToRecreate: [],
     channelsToRecreate: [], secretsToReenter: secrets,
     providerKeys: [...new Set(record.providerKeys.map(key => key.provider))].sort(),
   };
@@ -293,16 +285,8 @@ export async function planV1Migration(record: V1ExportTenant, env: Env): Promise
     });
   }
 
-  for (const webhook of record.webhooks) {
-    const id = `wh_v1${await digest(`${record.v1Tenant}:${webhook.id}`, 12)}`;
-    const events = [...new Set(webhook.events.map(event => V2_WEBHOOK_EVENTS[event]).filter((e): e is string => Boolean(e)))];
-    let skipped: string | null = events.length ? null : "no_v2_events";
-    try { assertSafeWebhookUrl(webhook.url, env); } catch { skipped = "unsafe_url"; }
-    plan.webhooks.push({ id, url: webhook.url, events: skipped ? null : events, skipped });
-    if (!skipped) secrets.push(`Webhook ${new URL(webhook.url).host} (new signing secret)`);
-  }
-
   plan.channelsToRecreate = record.channels.map(channel => ({ name: channel.name ?? channel.id, type: channel.type }));
+  plan.webhooksToRecreate = record.webhooks.map(webhook => ({ host: URL.parse(webhook.url)?.host ?? "unknown host", events: webhook.events }));
   return plan;
 }
 

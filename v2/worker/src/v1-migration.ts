@@ -7,7 +7,7 @@
 //
 // A claim is a `v1_migrations` row in the console-accounts DO, written compare-and-set: the first v2 tenant to claim a
 // v1 tenant owns it for good. Everything applied is keyed deterministically (credit refIds, definition slugs, agent
-// keys, schedule and webhook ids) and created only when absent, so a retry is a no-op and nothing the person made in
+// keys and schedule ids) and created only when absent, so a retry is a no-op and nothing the person made in
 // v2 is overwritten. Nothing is substituted silently: a v1 model with no v2 equivalent keeps its definition with
 // `modelNeedsChoosing`, and its agents wait for a model instead of getting the default.
 
@@ -76,13 +76,12 @@ export interface V1ApplyResult {
   definitions: number;
   agents: number;
   schedules: number;
-  webhooks: number;
 }
 
 /** Applies `plan` to `v2Tenant`. Every step creates only what is absent, so a repeat is a no-op. */
 export async function applyV1MigrationPlan(env: Env, v2Tenant: string, plan: V1MigrationPlan, fetchSelf: FetchSelf): Promise<V1ApplyResult> {
   const tenant = getTenantStub(env, v2Tenant);
-  const result: V1ApplyResult = { credit: { paidUsd: 0, grantUsd: 0, grantSkipped: null }, definitions: 0, agents: 0, schedules: 0, webhooks: 0 };
+  const result: V1ApplyResult = { credit: { paidUsd: 0, grantUsd: 0, grantSkipped: null }, definitions: 0, agents: 0, schedules: 0 };
 
   for (const definition of plan.definitions) {
     if (!(await tenant.getDefinition(definition.slug))) await tenant.upsertDefinition(definition.slug, definition.config);
@@ -117,12 +116,6 @@ export async function applyV1MigrationPlan(env: Env, v2Tenant: string, plan: V1M
     result.schedules++;
   }
 
-  for (const webhook of plan.webhooks) {
-    if (!webhook.events) continue;
-    await tenant.createWebhook({ id: webhook.id, url: webhook.url, events: webhook.events });
-    result.webhooks++;
-  }
-
   if (plan.credit.paidUsd > 0 || plan.credit.grantUsd > 0) {
     const credit = await tenant.applyV1MigrationCredits({
       v1Tenant: plan.v1Tenant, paidUsd: plan.credit.paidUsd, grantUsd: plan.credit.grantUsd, grantCapUsd: V1_GRANT_CAP_USD,
@@ -141,12 +134,15 @@ function noticeEntry(plan: V1MigrationPlan, applied: V1ApplyResult): V1Migration
     agents: applied.agents,
     schedules: applied.schedules,
     channels: 0,
-    webhooks: applied.webhooks,
     modelsToChoose: [
       ...plan.definitions.filter(d => d.modelNeedsChoosing).map(d => `definition ${d.slug} (was ${d.modelNeedsChoosing})`),
       ...plan.agents.filter(a => a.waitingForModel).map(a => `agent ${a.key} (was ${a.waitingForModel})`),
     ],
-    secretsToReenter: [...plan.secretsToReenter, ...plan.channelsToRecreate.map(c => `Channel ${c.name} (${c.type}): recreate it in v2`)],
+    secretsToReenter: [
+      ...plan.secretsToReenter,
+      ...plan.channelsToRecreate.map(c => `Channel ${c.name} (${c.type}): recreate it in v2`),
+      ...plan.webhooksToRecreate.map(w => `Webhook to ${w.host}: recreate it in v2`),
+    ],
     providerKeys: plan.providerKeys,
   };
 }

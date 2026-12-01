@@ -70,7 +70,7 @@ test("identity keys: provider ids and verified emails only, never a GitHub login
   assert.deepEqual(proactive, ["google:g-1", "email:verified@example.com"], "an unverified v1 email is never linked ahead of sign-in");
 });
 
-test("plan: definitions, agents, schedules and webhooks translate; unmappable models wait; secrets never move", async () => {
+test("plan: definitions, agents and schedules translate; unmappable models wait; channels and webhooks are listed, not moved", async () => {
   const plan = await planV1Migration(record({
     credit: { paidRemainingUsd: 12.5, freeRemainingUsd: 3.25, disputed: false, ledgerMatchesBalance: true },
     definitions: [
@@ -127,7 +127,11 @@ test("plan: definitions, agents, schedules and webhooks translate; unmappable mo
   assert.deepEqual({ ...plan.schedules[0].body, id: undefined }, { id: undefined, prompt: "Daily summary", intervalSeconds: 86400 });
   assert.match(plan.schedules[0].id, /^sch_v1[0-9a-f]{12}$/);
   assert.equal(plan.schedules[1].skipped, "agent_not_migrated");
-  assert.deepEqual(plan.webhooks.map(w => [w.events, w.skipped]), [[["run.completed", "run.input_required"], null], [null, "no_v2_events"]]);
+  assert.deepEqual(plan.webhooksToRecreate, [
+    { host: "hooks.example.com", events: ["run.completed", "input.requested"] },
+    { host: "hooks.example.com", events: ["run.started"] },
+  ]);
+  assert.ok(!("webhooks" in plan), "webhooks are never migrated");
   assert.deepEqual(plan.channelsToRecreate, [{ name: "Inbound", type: "webhook" }]);
   assert.ok(plan.secretsToReenter.some(s => s.startsWith("MCP server keyed")));
   assert.deepEqual(plan.providerKeys, ["openrouter"]);

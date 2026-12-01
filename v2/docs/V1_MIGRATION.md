@@ -72,10 +72,10 @@ The flow is off unless `V1_MIGRATION` is `claim` (production ships `off`). The a
   token are listed to re-add. Dropped settings (run limits, temperature, mounts, OpenAPI sources, delegate allowlists)
   are listed in the dry run.
 - Schedules on migrated agents (`sch_v1<hash>`), interval or cron prompts only.
-- Webhook endpoints (`wh_v1<hash>`) with their v2-supported events, with a new signing secret.
 
-Not moved: v1 API keys, provider keys (people re-enter them), channels (their bot tokens and signing secrets stay
-sealed; the notice lists them to recreate), chat history.
+Not moved: v1 API keys, provider keys (people re-enter them), channels and webhook endpoints (their bot tokens and
+signing secrets stay sealed; the notice lists each one to recreate, and says nothing about them when an account had
+none), chat history.
 
 The console shows a one-time banner (`GET /v2/me/v1-migration`, `POST /v2/me/v1-migration/dismiss`): what moved, the
 credit, "create new API keys", "re-enter provider keys" and "old chats are not available".

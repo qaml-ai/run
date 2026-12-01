@@ -10,7 +10,6 @@ interface V1MigrationNoticeEntry {
   definitions: number;
   agents: number;
   schedules: number;
-  webhooks: number;
   modelsToChoose: string[];
   secretsToReenter: string[];
   providerKeys: string[];
@@ -32,7 +31,6 @@ export function V1MigrationBanner() {
     sum(e => e.definitions) && plural(sum(e => e.definitions), "definition"),
     sum(e => e.agents) && plural(sum(e => e.agents), "agent"),
     sum(e => e.schedules) && plural(sum(e => e.schedules), "schedule"),
-    sum(e => e.webhooks) && plural(sum(e => e.webhooks), "webhook"),
   ].filter(Boolean);
   const models = entries.flatMap(entry => entry.modelsToChoose);
   const secrets = entries.flatMap(entry => entry.secretsToReenter);

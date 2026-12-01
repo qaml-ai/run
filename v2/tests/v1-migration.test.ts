@@ -127,7 +127,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     assert.equal(old.config.model, undefined);
     assert.deepEqual(s.agents.map(a => a.key).sort(), ["plain", "researcher"], "the agent whose model has no v2 equivalent waits");
     assert.equal(s.agents.find(a => a.key === "researcher")!.model, "anthropic/claude-haiku-5-5");
-    assert.equal(s.webhooks.length, 1);
+    assert.equal(s.webhooks.length, 0, "webhooks are not migrated");
     const researcher = s.agents.find(a => a.key === "researcher")!;
     const schedules = await json<{ schedules: Array<{ id: string; prompt: string }> }>(await call(`/v2/agents/researcher/schedules`, { headers: { Authorization: `Bearer ${first.apiKey}` } }));
     assert.equal(schedules.schedules.length, 1, `schedule on ${researcher.key}`);
@@ -137,6 +137,8 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     assert.equal(n!.entries[0].creditUsd, 15.5);
     assert.ok((n!.entries[0].modelsToChoose as string[]).some(m => m.includes("old-model")));
     assert.ok((n!.entries[0].secretsToReenter as string[]).some(m => m.includes("Inbound")));
+    assert.ok((n!.entries[0].secretsToReenter as string[]).includes("Webhook to hooks.example.com: recreate it in v2"));
+    assert.equal(n!.entries[0].webhooks, undefined);
     assert.deepEqual(n!.entries[0].providerKeys, ["openrouter"]);
 
     // An agent from the unmapped definition must name a model: never the default.
@@ -153,7 +155,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     const after = await state(first.tenantId);
     assert.equal(after.balanceUsd, 15.5);
     assert.equal(after.agents.length, 2);
-    assert.equal(after.webhooks.length, 1);
+    assert.equal(after.webhooks.length, 0);
 
     await json(await call("/v2/me/v1-migration/dismiss", { method: "POST", body: {}, headers: { Authorization: `Bearer ${first.apiKey}` } }));
     assert.equal(await notice(first.apiKey), null, "the banner shows once");

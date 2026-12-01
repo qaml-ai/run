@@ -146,10 +146,9 @@ export interface V1MigrationNoticeEntry {
   agents: number;
   schedules: number;
   channels: number;
-  webhooks: number;
   /** Definitions kept without a model because their v1 model has no v2 equivalent. */
   modelsToChoose: string[];
-  /** Integrations whose secrets were not carried over (MCP headers, webhook and channel signing secrets). */
+  /** What to set up again because its secrets did not move: MCP servers with tokens, channels, webhooks. */
   secretsToReenter: string[];
   providerKeys: string[];
 }
@@ -3511,24 +3510,12 @@ export class TenantDO extends DurableObject<Env> {
   // ---- 7. Webhooks & Channels ----
 
   async createWebhook(input: {
-    /** Internal only (v1 migration): a deterministic id; an existing webhook with it is returned unchanged. */
-    id?: string;
     url: string;
     events?: string[];
     secret?: string;
-  }): Promise<WebhookView & { secret?: string }> {
+  }): Promise<WebhookView & { secret: string }> {
     this.requireProfile();
-    if (input.id) {
-      const prior = this.ctx.storage.sql
-        .exec<{ id: string; url: string; events_json: string; enabled: number; created_at: number }>(
-          `SELECT id, url, events_json, enabled, created_at FROM webhooks WHERE id = ?1`, input.id,
-        )
-        .toArray()[0];
-      if (prior) {
-        return { id: prior.id, url: prior.url, events: JSON.parse(prior.events_json) as string[], enabled: prior.enabled === 1, createdAt: prior.created_at };
-      }
-    }
-    const id = input.id ?? randomId("wh", 8);
+    const id = randomId("wh", 8);
     const secret = input.secret?.trim() || randomId("whsec", 16);
     const sealedSecret = await sealSecret(secret, this.env.VAULT_SECRET);
     const events = input.events && input.events.length > 0 ? input.events : ["*"];
