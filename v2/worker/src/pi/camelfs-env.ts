@@ -1148,18 +1148,33 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         : String(command);
 
       try {
+        const waitStartedAt = Date.now();
         const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), opts.awaitVmPrewarm?.()]);
+        const prewarmWaitMs = Date.now() - waitStartedAt;
 
         let session = opts.getVmSession?.(branch) ?? null;
+        let bootMs = 0;
         if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
+          const bootStartedAt = Date.now();
           const booted = await cfs.ensureVm({
             lineage,
             ref: branch,
             holder: opts.agentId,
             leaseS: 600,
           });
+          bootMs = Date.now() - bootStartedAt;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
           opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt);
+        }
+        // How long this command waited for a VM before it could run: a prewarm still in flight, or its own boot.
+        if (prewarmWaitMs + bootMs >= 100) {
+          console.log(JSON.stringify({
+            event: "camelfs_exec_vm_wait",
+            agentId: opts.agentId,
+            vmId: session.vmId,
+            prewarmWaitMs,
+            bootMs,
+          }));
         }
 
         const execRequest: CamelFsVmExecRequest = {

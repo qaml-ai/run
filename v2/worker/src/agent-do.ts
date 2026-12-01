@@ -3098,6 +3098,18 @@ export class AgentDO extends DurableObject<Env> {
     };
   }
 
+  /**
+   * Starts booting this agent's workspace VM ahead of its first run, when a caller knows a run is coming (a Managed
+   * Agents session was just created). Same boot as a run start's prewarm (`PiAgentEngine.prewarmWorkspace`): only for
+   * bash agents of a tenant that can pay for VM compute, once per idle period. Returns as soon as the boot started.
+   */
+  async prewarmWorkspace(): Promise<{ started: boolean; reason?: string }> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || this.destroying) return { started: false, reason: "no_agent" };
+    return this.ensurePiEngine().prewarmWorkspace(cfg);
+  }
+
   async startRun(body: StartRunInput, hints?: StartRunHints): Promise<RunRecord> {
     this.ensureSql();
     if (typeof body.prompt !== "string") {
