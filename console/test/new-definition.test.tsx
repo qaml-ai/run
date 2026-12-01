@@ -1,0 +1,106 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { DefinitionsPage } from "../web/pages/definitions";
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+const listed = {
+  slug: "support",
+  config: { model: "openai/gpt-5", instructions: "Original", builtins: ["files"] },
+  createdAt: 1,
+  updatedAt: 2,
+};
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function renderDefinitions(slug: string, lookup = json(listed)) {
+  const requests: { path: string; init: RequestInit }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    if (path === "/console/v2/definitions") return json({ definitions: [listed] });
+    if (path === "/console/v2/models") return json([]);
+    requests.push({ path, init });
+    if (path === `/console/v2/definitions/${encodeURIComponent(slug)}`) {
+      if (init.method === "GET") return lookup;
+      if (init.method === "PUT") return json({});
+    }
+    throw new Error(`Unexpected ${init.method} ${path}`);
+  }));
+
+  render(<DefinitionsPage />);
+  return requests;
+}
+
+async function openNewDefinition(slug: string, lookup?: Response) {
+  const requests = renderDefinitions(slug, lookup);
+  await screen.findByRole("cell", { name: listed.slug });
+  fireEvent.click(screen.getByRole("button", { name: "New definition" }));
+  fireEvent.change(screen.getByLabelText("Slug"), { target: { value: slug } });
+  return { requests, create: screen.getByRole<HTMLButtonElement>("button", { name: "Create definition" }) };
+}
+
+it("blocks a listed slug even when the form is submitted directly and opens its edit dialog", async () => {
+  const { requests, create } = await openNewDefinition("support");
+  expect(screen.getByText("A definition named support already exists.")).toBeTruthy();
+  const edit = screen.getByRole("button", { name: "Edit it" });
+  expect(create.disabled).toBe(true);
+  fireEvent.submit(create.form!);
+  expect(requests).toEqual([]);
+
+  fireEvent.click(edit);
+  expect(screen.getByRole("dialog", { name: "Edit support" })).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Original");
+  expect(screen.queryByRole("heading", { name: "New definition" })).toBeNull();
+});
+
+it("opens the edit dialog for an unlisted slug found by the pre-create lookup", async () => {
+  const existing = { ...listed, slug: "old-def", config: { ...listed.config, instructions: "Unlisted instructions" } };
+  const { requests, create } = await openNewDefinition("old-def", json(existing));
+  fireEvent.click(create);
+  expect(await screen.findByText("A definition named old-def already exists.")).toBeTruthy();
+  expect(create.disabled).toBe(true);
+  expect(requests.map(({ path, init }) => `${init.method} ${path}`)).toEqual(["GET /console/v2/definitions/old-def"]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit it" }));
+  expect(screen.getByRole("dialog", { name: "Edit old-def" })).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Unlisted instructions");
+});
+
+it("saves the dialog body and closes the dialog after a 404", async () => {
+  const lookup = json({ error: { code: "definition_not_found", message: "Definition 'new-def' not found" } }, 404);
+  const { requests, create } = await openNewDefinition("new-def", lookup);
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "openai/gpt-5" } });
+  fireEvent.change(screen.getByLabelText("Instructions"), { target: { value: "New instructions" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: /^files / }));
+  fireEvent.click(create);
+
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests.map(({ path, init }) => `${init.method} ${path}`)).toEqual([
+    "GET /console/v2/definitions/new-def",
+    "PUT /console/v2/definitions/new-def",
+  ]);
+  expect(JSON.parse(String(requests[1].init.body))).toEqual({
+    model: "openai/gpt-5", instructions: "New instructions", builtins: ["files"],
+  });
+});
+
+it("shows a failed lookup and allows a retry without sending a PUT", async () => {
+  const message = "Definition lookup failed";
+  const { requests, create } = await openNewDefinition("new-def", json({ error: { code: "internal_error", message } }, 500));
+  fireEvent.click(create);
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(create.disabled).toBe(false);
+  expect(requests.map(({ path, init }) => `${init.method} ${path}`)).toEqual(["GET /console/v2/definitions/new-def"]);
+});
+
+it("allows editing a listed definition without showing a slug conflict", async () => {
+  renderDefinitions("support");
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+  expect(screen.getByRole("dialog", { name: "Edit support" })).toBeTruthy();
+  expect(screen.queryByText(/already exists/)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(false);
+});

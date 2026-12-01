@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ConfirmButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
-import { api, formatTime, useApi, type BuiltinSuite, type Definition, type Model } from "@/lib/api";
+import { api, ApiError, formatTime, useApi, type BuiltinSuite, type Definition, type Model } from "@/lib/api";
 
 const BUILTINS: { id: BuiltinSuite; help: string }[] = [
   { id: "files", help: "read, write, list, and search repository files" },
@@ -39,15 +39,21 @@ function parseList(label: string, text: string): { value?: unknown[]; error?: st
 
 export function DefinitionDialog({
   definition,
+  definitions,
   onClose,
   onSaved,
+  onEdit,
 }: {
   definition?: Definition;
+  definitions?: Definition[];
   onClose: () => void;
   onSaved: () => void;
+  onEdit: (definition: Definition) => void;
 }) {
   const cfg = definition?.config;
   const [slug, setSlug] = useState(definition?.slug ?? "");
+  // A definition with this slug that the list didn't show, found by the check right before creating.
+  const [taken, setTaken] = useState<Definition>();
   const [model, setModel] = useState(cfg?.model ?? "");
   const [keyScope, setKeyScope] = useState(cfg?.keyScope ?? "");
   const [instructions, setInstructions] = useState(cfg?.instructions ?? "");
@@ -60,10 +66,14 @@ export function DefinitionDialog({
 
   const models = useApi<Model[]>("/v2/models");
 
+  // PUT /v2/definitions/:slug replaces an existing definition, so creating never uses a taken slug.
+  const name = slug.trim();
+  const listed = !definition && name ? definitions?.find(def => def.slug === name) : undefined;
+  const conflict = definition ? undefined : listed ?? (taken?.slug === name ? taken : undefined);
+
   async function save(event: FormEvent) {
     event.preventDefault();
-    const cleanSlug = slug.trim();
-    if (!cleanSlug) return;
+    if (!name || conflict) return;
     const parsedServers = parseList("MCP servers", servers);
     if (parsedServers.error) {
       setError(parsedServers.error);
@@ -81,7 +91,7 @@ export function DefinitionDialog({
     setBusy(true);
     setError(undefined);
     try {
-      const path = `/v2/definitions/${encodeURIComponent(cleanSlug)}`;
+      const path = `/v2/definitions/${encodeURIComponent(name)}`;
       let config = body;
       if (definition) {
         // PUT replaces the whole config, so preserve the latest fields outside this dialog.
@@ -90,6 +100,14 @@ export function DefinitionDialog({
         for (const field of EDITED_FIELDS) delete preserved[field];
         if ("model" in body) delete preserved.modelNeedsChoosing;
         config = { ...preserved, ...body };
+      } else {
+        try {
+          const existing = await api<Definition>(path);
+          setTaken(existing);
+          return;
+        } catch (caught) {
+          if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
+        }
       }
       await api(path, { method: "PUT", body: config });
       onSaved();
@@ -121,8 +139,16 @@ export function DefinitionDialog({
               placeholder="e.g. support-agent"
               className="font-mono text-xs"
               value={slug}
+              aria-invalid={conflict ? true : undefined}
+              aria-describedby={conflict ? "definition-slug-taken" : undefined}
               onChange={event => setSlug(event.target.value)}
             />
+            {conflict && (
+              <p id="definition-slug-taken" role="alert" className="text-destructive text-xs">
+                A definition named {conflict.slug} already exists.{" "}
+                <button type="button" className="underline underline-offset-4" onClick={() => onEdit(conflict)}>Edit it</button>
+              </p>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="flex flex-col gap-2">
@@ -221,7 +247,7 @@ export function DefinitionDialog({
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy || !slug.trim()}>
+            <Button type="submit" disabled={busy || !name || !!conflict}>
               {busy && <Loader2 className="animate-spin" />}{definition ? "Save" : "Create definition"}
             </Button>
           </DialogFooter>
@@ -314,9 +340,13 @@ export function DefinitionsPage() {
       )}
       {editing && (
         <DefinitionDialog
+          // A new key remounts the dialog, so "Edit it" opens the edit form with that definition's values.
+          key={editing === "new" ? "new" : `edit:${editing.slug}`}
           definition={editing === "new" ? undefined : editing}
+          definitions={list}
           onClose={() => setEditing(undefined)}
           onSaved={() => void definitionsRes.reload()}
+          onEdit={setEditing}
         />
       )}
     </>
