@@ -3,7 +3,7 @@
 # camelRun
 
 **The open-source runtime for durable AI agents.**
-Claude Managed Agents compatible. Any model. Runs on Cloudflare, or in your own account.
+Claude Managed Agents compatible. Any model. Runs on Cloudflare or on your own servers.
 
 [Website](https://run.camelai.com) · [Quickstart](docs/quickstart.md) · [Concepts](docs/concepts.md) · [API](v2/docs/API_V2.md) · [Pricing](docs/pricing.md)
 
@@ -47,7 +47,7 @@ Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migr
 | **Fork anything** | Fork an agent with its full history and files, then try another approach without losing the first. |
 | **A real computer** | Every agent gets a shell, a versioned workspace and a fast code sandbox. |
 | **Your tools stay yours** | Tools defined in your code run in your process. The agent calls them; your data never leaves your server. |
-| **Open source** | AGPL-3.0. Read every line, self-host it, or run it in your own Cloudflare account. |
+| **Open source, run it anywhere** | Read every line. Use our hosted service, deploy to your own Cloudflare account, or self-host on your own machines with [celld](https://github.com/denoland/celld) (experimental). |
 | **No silent fallbacks** | You get the model and provider you asked for, or a clear error. Never a quiet substitute. |
 | **Pay for what runs** | Model usage plus $0.05 per running hour. Idle agents are free. Bring your own keys any time. |
 
@@ -57,6 +57,7 @@ Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migr
 - **Decisions:** calibrated yes/no, choice and score answers in a few hundred milliseconds.
 - **Everywhere your users are:** channels, webhooks, schedules and human approval steps.
 - **Teams of agents:** delegation and durable multi-agent workflows.
+- **Answers you can trust:** structured output, checked by a grader before it's returned.
 - **Memory that improves:** agents consolidate what they learn while they sleep.
 - **In the tools you already use:** connect ChatGPT, Claude, Codex or any MCP client to the hosted MCP server.
 - **Built for your customers:** per-customer API keys and per-customer provider keys.
@@ -76,8 +77,10 @@ Next: the [Quickstart](docs/quickstart.md), then [Concepts](docs/concepts.md).
 ## Under the hood
 
 camelRun is built entirely on Cloudflare: Workers, SQLite Durable Objects, R2, Queues and Containers, with
-[pi](https://github.com/earendil-works/pi) as the agent loop. No Postgres, no servers to babysit. Read the
-[architecture](docs/operations/architecture.md), or [deploy your own copy](docs/operations/self-host.md).
+[pi](https://github.com/earendil-works/pi) as the agent loop. No Postgres, no servers to babysit. The same code runs
+on your own machines with [celld](https://github.com/denoland/celld), which provides Durable Objects, R2, Queues and
+Containers outside Cloudflare. Read the [architecture](docs/operations/architecture.md), or
+[deploy your own copy](docs/operations/self-host.md).
 
 Building on the code? Start with [AGENTS.md](AGENTS.md) and [v2/README.md](v2/README.md).
 
