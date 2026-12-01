@@ -268,19 +268,21 @@ test("AccountDialog operator controls adjust credits and update limits with CSRF
   const user = userEvent.setup();
   const mutations: Array<{ path: string; method: string; csrf: string | null; body: unknown }> = [];
   const resJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const effect = {
+    requiresConfirmation: true, blocksNow: true, blocksInDays: 0, after: { monthlyCapUsd: 5, capEnforced: true, billing: "prepaid" },
+    monthSpendUsd: 120, trailingDailyUsd: 40,
+    message: "A $5.00 monthly cap is at or below this tenant's month-to-date spend of $120.00: every platform-billed run would be refused.",
+  };
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const path = new URL(url, "https://ops.example.test").pathname + new URL(url, "https://ops.example.test").search;
     const method = init?.method ?? "GET";
     if (method !== "GET") {
       const headers = new Headers(init?.headers);
-      mutations.push({
-        path,
-        method,
-        csrf: headers.get("X-Agent-Runtime-Console"),
-        body: init?.body ? JSON.parse(String(init.body)) : undefined,
-      });
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      mutations.push({ path, method, csrf: headers.get("X-Agent-Runtime-Console"), body });
       if (path === "/api/account/credits") return resJson({ ok: true, tenantId: "ann", balanceUsd: 29.4 });
+      if (path === "/api/account" && body?.dryRun) return resJson({ ok: true, dryRun: true, effect });
       if (path === "/api/account") return resJson({ ok: true });
     }
     requests.push(path);
@@ -289,7 +291,11 @@ test("AccountDialog operator controls adjust credits and update limits with CSRF
     if (path.startsWith("/api/growth")) return resJson(growth(days));
     if (path.startsWith("/api/acquisition")) return resJson(sourceReport);
     if (path.startsWith("/api/usage")) return resJson(usage(days));
-    if (path.startsWith("/api/account")) return resJson({ ...ann, account: { ...ann.account, tier: "pro", monthly_cap_usd: 1000 } });
+    if (path.startsWith("/api/account")) return resJson({ ...ann, account: { ...ann.account, tier: "pro", monthly_cap_usd: 1000, billing_mode: "prepaid", funding: {
+      tenantId: "ann", billingMode: "prepaid", effectiveBilling: "prepaid", operator: false, balanceUsd: 29.4, balanceDays: 0.7,
+      monthlyCapUsd: 1000, capEnforced: true, monthSpendUsd: 120, todaySpendUsd: 10, trailingDailyUsd: 40,
+      capHeadroomUsd: 880, capHeadroomDays: 22, capUsedFraction: 0.12, status: "ok", reasons: [],
+    } }, audit: [{ at: NOW, actor: "alex@example.test", action: "update_limits", field: "monthly_cap_usd", old_value: "1000", new_value: "2000", reason: "pilot" }] });
     return resJson({ error: "not_found" }, 404);
   }));
 
@@ -310,19 +316,35 @@ test("AccountDialog operator controls adjust credits and update limits with CSRF
     body: { tenantId: "ann", amountUsd: 25, note: "Support grant" },
   });
   expect(await within(dialog).findByText(/Updated balance to \$29\.40/)).toBeTruthy();
+  // Month-to-date spend and the audit trail sit next to the cap.
+  expect(within(dialog).getByText(/\$120\.00 · \$40\.00\/day over 7 days/)).toBeTruthy();
+  expect(within(dialog).getByText("Billing and limits changes")).toBeTruthy();
 
+  // Editing the tier sends the tier only: the cap is never rewritten by another field's save.
   const tierInput = within(dialog).getByLabelText("Tenant tier");
   await user.clear(tierInput);
   await user.type(tierInput, "enterprise");
-  await user.click(within(dialog).getByRole("button", { name: "Save limits" }));
-
+  await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
   await waitFor(() => expect(mutations).toHaveLength(2));
-  expect(mutations[1]).toEqual({
-    path: "/api/account",
-    method: "PATCH",
-    csrf: "1",
-    body: { tenantId: "ann", tier: "enterprise", monthlyCapUsd: 1000 },
-  });
+  expect(mutations[1]).toEqual({ path: "/api/account", method: "PATCH", csrf: "1", body: { tenantId: "ann", tier: "enterprise" } });
+
+  // A cap below month-to-date spend: dry run first, then an explicit confirmation with a reason.
+  await user.clear(tierInput);
+  await user.type(tierInput, "pro");
+  const capInput = within(dialog).getByLabelText("Tenant-wide monthly spend cap (USD)");
+  await user.clear(capInput);
+  await user.type(capInput, "5");
+  await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(mutations).toHaveLength(3));
+  expect(mutations[2].body).toEqual({ tenantId: "ann", monthlyCapUsd: 5, dryRun: true });
+  expect(await within(dialog).findByText(/at or below this tenant's month-to-date spend/)).toBeTruthy();
+  const apply = within(dialog).getByRole("button", { name: "Apply anyway" });
+  expect((apply as HTMLButtonElement).disabled).toBe(true);
+  await user.click(within(dialog).getByLabelText(/I understand what this refuses/));
+  await user.type(within(dialog).getByLabelText("Reason for the change"), "emergency stop");
+  await user.click(apply);
+  await waitFor(() => expect(mutations).toHaveLength(4));
+  expect(mutations[3].body).toEqual({ tenantId: "ann", monthlyCapUsd: 5, reason: "emergency stop", confirm: true });
 });
 
 test("account abuse controls show verification and usage and submit audited restoration and quota changes", async () => {

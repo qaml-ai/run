@@ -9,6 +9,7 @@ without their own key, `web_search` returned nothing, and nothing alerted. Four 
 | Deep health | `GET /v2/health/deep`, the ops Health tab | a key that is set but rejected, out of credit, or pointing at a missing deployment |
 | Synthetic canary | `worker/src/canary.ts`, cron every 15 minutes | a customer-visible path that fails, end to end |
 | Analytics alerts | `worker/src/canary.ts`, same cron | real tenants' runs failing on platform keys |
+| Funding | `worker/src/funding-guard.ts`, same cron, and every 402 | an operator tenant refused for funding, or near its cap |
 
 ## Production config and deploy gate
 
@@ -58,7 +59,13 @@ Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELF
     { "family": "gemini", "label": "Gemini", "configured": false, "status": "not_configured" }
   ],
   "bindings": { "BROWSER": true, "IMAGES": true, "CAMELFS_CONTAINER_DO": true, "CODEMODE_SANDBOX": true, "EVENTS_QUEUE": true },
-  "config": { "missingRequired": [], "missingPending": ["OPS_ABUSE_ALERT_TENANT_ID"] }
+  "config": { "missingRequired": [], "missingPending": ["OPS_ABUSE_ALERT_TENANT_ID"] },
+  "funding": [
+    { "tenantId": "tnt_0123456789abcdef", "billingMode": "internal", "effectiveBilling": "internal", "operator": true,
+      "balanceUsd": 24.99, "balanceDays": null, "monthlyCapUsd": 1000, "capEnforced": false, "monthSpendUsd": 236,
+      "todaySpendUsd": 236, "trailingDailyUsd": 253, "capHeadroomUsd": 764, "capHeadroomDays": 3.02,
+      "capUsedFraction": 0.236, "status": "ok", "reasons": [] }
+  ]
 }
 ```
 
@@ -70,8 +77,15 @@ Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELF
   share one run, and nothing runs them on ordinary requests. Only the search probes cost money (one search each,
   about $0.013 per refresh).
 - The report has names, statuses and a short cause. It never has a key or an upstream body.
+- `funding` has one row per operator tenant (configured first-party tenants and registered kind `operator`):
+  billing, balance and its days at the trailing 7-day rate (prepaid only: internal billing is never refused for
+  balance), the cap, whether it is enforced, its headroom in USD and days, and why the row is not `ok`. A `blocked`
+  row makes `ok` false.
 - The ops dashboard Health tab (`/ops`, System checks) shows the same report: one check per provider, a
-  "Worker config" check and a "Bindings" check. The ops MCP `health` tool returns them too.
+  "Worker config" check, a "Bindings" check and a "Funding: <tenant>" check per operator tenant. It also has
+  "Tenants at or near their monthly cap": every tenant whose month-to-date spend is at or over its stored cap, within
+  a day of it at the trailing rate, or at 80%, worst first. Look at it before enforcing or lowering caps. The ops MCP
+  `health` tool returns the checks too.
 
 ## Synthetic canary
 
@@ -97,7 +111,9 @@ external uptime check on `https://run.camelai.com/v2/health` should too.
 **Cost.** About $0.25 a day for the per-tick calls (mostly `camelrun/strong`), and about $0.35 a day for the hourly
 agent checks (search $0.005–0.007, workspace VM about $0.004, models under $0.003). That is about $0.60 a day, under
 $20 a month. The canary tenant's prepaid balance is the hard bound: it has no top-up, so when it runs out every check
-fails with `insufficient_credits` and alerts. (`monthlyCapUsd` is stored but not enforced.)
+fails with `insufficient_credits` and alerts. If the canary tenant is billed as internal (registered kind
+`operator`, see `docs/operations/billing.md`), the per-check `spendLimitUsd` is the bound instead; set a hard monthly
+cap on it with confirmation if a tenant-wide bound is wanted.
 
 ### Set up the canary tenant (a human, once)
 
@@ -144,6 +160,8 @@ alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers L
 |---|---|---|
 | `ops.canary_failed` | a canary tick had a failed check | `tick`, `failed: [{ check, model, httpStatus, code, detail }]`, `passed` |
 | `ops.analytics_alert` | a failure class reached its threshold in the last 15 minutes | `tick`, `window`, `spikes: [{ class, count, threshold, models }]` |
+| `ops.funding_blocked` | an operator tenant got a 402 `monthly_cap_exceeded` or `insufficient_credits`; at once, at most once an hour per tenant | `tenantId`, `code`, `message`, `model`, `billing`, `surface`, `headroom` |
+| `ops.funding_warning` | the cron found an operator tenant at 80% or 100% of its cap (once per month per cap value), a day's spend over 3x its trailing rate (once a day), or an operator tenant on prepaid billing (once a day) | `tenantId`, `warnings: [{ kind, detail }]`, `headroom` |
 | `tenant.suspension_detected`, `tenant.suspended`, `tenant.vm_recovery_required` | abuse controls (`docs/SIGNUP_ABUSE.md`) | as before |
 
 ### Set up the ops alert tenant (a human, once)
@@ -156,7 +174,7 @@ curl -fsS -X POST https://run.camelai.com/v2/admin/tenants -H "X-Admin-Key: $ADM
 # 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL, or a camelRun channel) to the alerts.
 curl -fsS -X POST https://run.camelai.com/v2/webhooks -H "Authorization: Bearer $(jq -r .apiKey "$TMPDIR/ops.json")" \
   -H 'content-type: application/json' \
-  -d '{"url":"https://<receiver>","events":["ops.canary_failed","ops.analytics_alert","tenant.suspension_detected","tenant.suspended","tenant.vm_recovery_required"]}'
+  -d '{"url":"https://<receiver>","events":["ops.canary_failed","ops.analytics_alert","ops.funding_blocked","ops.funding_warning","tenant.suspension_detected","tenant.suspended","tenant.vm_recovery_required"]}'
 # 3. Point the Worker at it (a dashboard var, kept by keep_vars), then remove the temp file.
 #    Dashboard: Workers > camelrun-v2-prod > Settings > Variables > OPS_ABUSE_ALERT_TENANT_ID = <tenantId>
 rm -f "$TMPDIR/ops.json"
@@ -208,3 +226,36 @@ LIMIT 500
 Set it: `aws secretsmanager get-secret-value --region us-west-2 --secret-id camel-bots/CF_ANALYTICS_API_TOKEN
 --query SecretString --output text | npx wrangler secret put CF_ANALYTICS_API_TOKEN -c worker/wrangler.production.jsonc`.
 Thresholds live in `ANALYTICS_ALERT_THRESHOLDS` (`worker/src/canary.ts`). The query runs on account `CF_ANALYTICS_ACCOUNT_ID` (default camelRun's, `85bbd288051330fb51ee1c86031a299b`).
+
+## Funding
+
+On 2026-12-01 camelAI's tenant was refused every platform-billed run for about two hours: the first enforcement of
+`monthlyCapUsd` (`b22dfbe55`) met a $5 cap that had been saved by accident and never mattered. Nothing alerted. Now:
+
+- **Internal billing.** Operator tenants (our own products) are billed as internal: metered as usual, never refused
+  for balance, and their cap only alerts unless an operator makes it hard. Details: `docs/operations/billing.md`.
+- **Every refusal is recorded.** Each 402 `monthly_cap_exceeded` or `insufficient_credits` writes a
+  `funding_blocked` point to `camelrun_runs_prod`, including refusals at admission, before any run row exists
+  (`blob3` = `funding:<surface>`: run, stateless_run, decision, voice, media, tool, vm, byok_infra; `blob6` = model,
+  `blob7` = code, `blob10` = platform or byok). An operator tenant's refusal also sends `ops.funding_blocked`, at most
+  once an hour per tenant (deduplicated in the tenant's `TenantDO`, `funding_alerts`).
+- **Warnings before a block.** Every 15 minutes the cron checks each operator tenant: spend at 80% and 100% of its cap,
+  a UTC day's spend above 3x the trailing 7-day daily rate (and above $25), an operator tenant still on prepaid
+  billing, and (prepaid only) a spent balance. Each sends one `ops.funding_warning` per key (cap: per month and cap
+  value; the rest: per day). Thresholds: `CAP_WARN_FRACTION`, `SPEND_SPIKE_FACTOR` and `SPEND_SPIKE_MIN_USD` in
+  `worker/src/funding-guard.ts`.
+- **Headroom on view.** `/v2/health/deep` `funding`, the Health tab's funding checks and its caps check, and the ops
+  account dialog (month-to-date spend, trailing rate and what the cap refuses, next to the cap field).
+- **Cap changes are confirmed and audited.** `docs/operations/billing.md` (Monthly caps, Audit trail).
+
+Refusals in the last day, by tenant and code:
+
+```sql
+SELECT index1 AS tenant, blob7 AS code, blob3 AS surface, SUM(_sample_interval) AS n
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 = 'funding_blocked'
+GROUP BY tenant, code, surface ORDER BY n DESC LIMIT 100
+```
+
+The alerts need `OPS_ABUSE_ALERT_TENANT_ID` (above) like every other ops alert; without it they are only the
+`ops_alert` log lines.

@@ -1,4 +1,5 @@
 import { assertPlatformFunds } from "./starter-credit.ts";
+import { withFundingReport } from "./funding-guard.ts";
 import { DurableObject } from "cloudflare:workers";
 import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { timingSafeEqual } from "node:crypto";
@@ -391,8 +392,9 @@ export class VoiceCallDO extends DurableObject<Env> {
 
       if (key.platform) {
         const profile = await getTenantStub(this.env, tenant).getProfile();
-        const available = assertPlatformFunds(profile, undefined, Boolean(platformCreditReserve(this.env, tenant)));
-        if (profile && profile.monthlyCapUsd > 0) spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
+        const available = await withFundingReport(this.env, { tenantId: tenant, billing: "platform", surface: "voice" },
+          () => assertPlatformFunds(profile, undefined, Boolean(platformCreditReserve(this.env, tenant))));
+        if (profile && profile.monthlyCapUsd > 0 && Number.isFinite(available)) spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
       }
 
       const maxMinutes = eleven

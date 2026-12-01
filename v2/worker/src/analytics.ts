@@ -12,12 +12,14 @@ export type CamelRunAnalyticsEventName =
   | "alarm_job_dropped"
   | "browser_ms_unreported"
   | "canary_check"
+  /** A 402 monthly_cap_exceeded or insufficient_credits: agentId is `funding:<surface>`, errorCode the code. */
+  | "funding_blocked"
   /** A workspace VM boot: status is its warm-pool result (hit, miss, off) or `reused`; durationMs is the boot's total. */
   | "vm_boot";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
-  | "hit" | "miss" | "off" | "reused" | "limited";
+  | "hit" | "miss" | "off" | "reused" | "limited" | "blocked";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -57,6 +59,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   alarm_job_dropped: "error",
   browser_ms_unreported: "error",
   canary_check: "completed",
+  funding_blocked: "blocked",
   vm_boot: "miss",
 };
 

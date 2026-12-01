@@ -386,6 +386,48 @@ export interface AdminSignupInvite {
   revoked: boolean;
 }
 
+/** `TenantDO.getFundingHeadroom` (worker/src/funding-guard.ts). USD, not micros. */
+export interface AdminFundingHeadroom {
+  tenantId: string;
+  billingMode: "prepaid" | "internal";
+  effectiveBilling: "prepaid" | "internal";
+  operator: boolean;
+  balanceUsd: number;
+  balanceDays: number | null;
+  monthlyCapUsd: number;
+  capEnforced: boolean;
+  monthSpendUsd: number;
+  todaySpendUsd: number;
+  trailingDailyUsd: number;
+  capHeadroomUsd: number | null;
+  capHeadroomDays: number | null;
+  capUsedFraction: number | null;
+  status: "ok" | "warn" | "blocked";
+  reasons: string[];
+}
+
+/** One operator change to a tenant's billing, cap, limits or credit. Values as stored, as text. */
+export interface AdminAuditEntry {
+  at: string;
+  actor: string;
+  action: string;
+  field: string;
+  old_value: string | null;
+  new_value: string | null;
+  reason: string | null;
+}
+
+/** `PATCH /v2/admin/ops/account`'s effect of a cap or billing change, on a 409 confirmation_required or a dry run. */
+export interface AdminCapChangeEffect {
+  requiresConfirmation: boolean;
+  blocksNow: boolean;
+  blocksInDays: number | null;
+  after: { monthlyCapUsd: number; capEnforced: boolean; billing: "prepaid" | "internal" };
+  monthSpendUsd: number;
+  trailingDailyUsd: number;
+  message: string;
+}
+
 export interface AdminAccountDetail {
   schema_version: 1;
   range: AdminWindow;
@@ -393,7 +435,15 @@ export interface AdminAccountDetail {
   account: AdminAccountName & {
     staff: boolean;
     deleted: boolean;
-    billing: "prepaid" | "none" | null;
+    /** internal: one of camelAI's own products; usage is recorded, funding never refuses work. */
+    billing: "prepaid" | "internal" | "none" | null;
+    /** The tenant's stored billing mode (internal can also come from configured_first_party). */
+    billing_mode?: "prepaid" | "internal";
+    /** In BUILDER_CUTOVER_CREDIT_TENANT_ID or APP_RUNTIME_CREDIT_TENANT_IDS. */
+    configured_first_party?: boolean;
+    /** Internal tenants: the monthly cap refuses work (true) or only alerts (false). */
+    hard_monthly_cap?: boolean;
+    funding?: AdminFundingHeadroom;
     balance: number;
     purchased: number;
     granted: number;
@@ -419,6 +469,8 @@ export interface AdminAccountDetail {
   counts: { api_keys: number; definitions: number; volumes: number; schedules: number };
   provider_keys: string[];
   mcp_clients: string[];
+  /** Newest first. Absent from older Workers. */
+  audit?: AdminAuditEntry[];
 }
 
 export interface AdminActivationCoverage {

@@ -1,4 +1,5 @@
-import { assertPlatformFunds, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
+import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
+import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
@@ -904,7 +905,9 @@ async function resolveProviderContext(
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
   let budgetUsd = maxUsd;
   if (!resolved.isByok) {
-    const available = assertPlatformFunds(billing ?? await getTenantStub(env, tenantId).getProfile(), model, Boolean(platformCreditReserve(env, tenantId)));
+    const profile = billing ?? await getTenantStub(env, tenantId).getProfile();
+    const available = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "decision" },
+      () => assertPlatformFunds(profile, model, Boolean(platformCreditReserve(env, tenantId))));
     if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
   }
   assertPlatformModelPriced(model, resolved.isByok, env);
@@ -1347,7 +1350,7 @@ export async function runDecisionClassifier(
     const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
     const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
     const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
-    const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !platformCreditReserve(env, tenantId);
+    const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !isInternalBilling(profile, !!platformCreditReserve(env, tenantId));
     let model = resolveDecisionModel(env, raw);
     if (wantsDefault && raw !== undefined) {
       model = profile?.defaultModel ?? model;

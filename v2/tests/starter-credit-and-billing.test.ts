@@ -6,7 +6,7 @@ import { registerHooks } from "node:module";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { ApiError, type Env } from "../worker/src/types.ts";
-import { isStarterCreditModel, STARTER_CREDIT_MODEL } from "../worker/src/starter-credit.ts";
+import { assertPlatformFunds, isStarterCreditModel, STARTER_CREDIT_MODEL } from "../worker/src/starter-credit.ts";
 
 // Run the production TenantDO schema, transactions and admission paths on SQLite without a listener.
 const hooks = registerHooks({
@@ -260,10 +260,13 @@ test("platform runs and decisions refuse a reached cap and admit default Luna wh
   assert.ok(billing.starterCreditUsd < 0.75);
 });
 
-test("reserve tenants retain the worker default at zero cash and respect their monthly cap", async t => {
+test("reserve tenants retain the worker default at zero cash; their monthly cap alerts unless an operator made it hard", async t => {
   const { tenant, env, settle } = await setup(t, 0, 0.01, true);
   assert.equal((await tenant.getMe()).defaultModel, "azure/gpt-6.1-terra");
   await settle("at-cap", 0.01);
+  // Internal billing (funding-guard.ts): a configured first-party tenant is never refused for funding by default.
+  assert.equal(assertPlatformFunds(await tenant.getProfile(), "azure/gpt-6.1-terra", true), Infinity);
+  await tenant.updateTenantLimits({ hardMonthlyCap: true, audit: { actor: "test", reason: "fixture" } });
   await assert.rejects(() => executeStatelessRun(env, "test", { input: "hello" }),
     (err: unknown) => err instanceof ApiError && err.code === "monthly_cap_exceeded");
 });

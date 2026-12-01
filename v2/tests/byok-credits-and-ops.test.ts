@@ -466,6 +466,9 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   })).status, 200);
   assert.equal((await adminReq("/v2/admin/ops/account", {
     method: "PATCH", body: { tenantId: githubUser.tenantId, monthlyCapUsd: afterLuna.monthSpendUsd },
+  })).status, 409, "a cap at month-to-date spend needs confirmation");
+  assert.equal((await adminReq("/v2/admin/ops/account", {
+    method: "PATCH", body: { tenantId: githubUser.tenantId, monthlyCapUsd: afterLuna.monthSpendUsd, confirm: true, reason: "test cap" },
   })).status, 200);
   await expectBillingError(`/v2/agents/${lunaAgentId}/runs`, { prompt: "hello", wait: false }, "monthly_cap_exceeded");
   await expectBillingError("/v2/speech", speech, "monthly_cap_exceeded");
