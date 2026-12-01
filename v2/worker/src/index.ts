@@ -2240,7 +2240,8 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
       throw new ApiError(403, "verified_email_required", "Sign up with a GitHub or Google account with a verified primary email address.");
     }
     const context = consoleAuthContext(body.authContext);
-    await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
+    // No Turnstile here: GitHub and Google run their own bot checks when the account is created, and this path
+    // already requires the provider's verified email. Turnstile guards the email and password forms only.
     await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
     assertSignupEmailAllowed(c.env, email);
     if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
