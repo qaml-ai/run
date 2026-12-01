@@ -43,7 +43,10 @@ describe("assertSandboxPolicyConfirmed", () => {
 class FakeCamelFs implements CamelFsClientLike {
   boots: Array<Record<string, unknown>> = [];
   execs: CamelFsVmExecRequest[] = [];
-  constructor(private readonly echo: boolean) {}
+  private readonly echo: boolean;
+  constructor(echo: boolean) {
+    this.echo = echo;
+  }
   async read(): Promise<never> { throw new Error("unused"); }
   async write(): Promise<never> { throw new Error("unused"); }
   async ls(): Promise<never> { throw new Error("unused"); }
