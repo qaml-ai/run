@@ -3566,6 +3566,9 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async getChannelInternal(channelId: string): Promise<ChannelInternalRecord | null> {
+    // Reached before authentication (channel ingress and its Authorization-signature check), with a tenant id taken
+    // from the channel id: a made-up tenant must not get a schema.
+    if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
     const row = this.ctx.storage.sql
