@@ -4,7 +4,7 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried } from "./pi/models.ts";
+import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import {
@@ -144,6 +144,7 @@ export async function executeStatelessRun(
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
     assertPlatformModelPriced(model, isByok, env);
+    await assertModelCostResolved(env, tenantId, model, isByok);
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
     if (!isByok && !platformCreditReserve(env, tenantId)) {
@@ -192,6 +193,7 @@ export async function executeStatelessRun(
   let finalText = "";
   let structuredOutput: unknown = null;
   let error: { code: string; message: string } | null = null;
+  const pendingCosts: Array<{ model: string; generationId: string | null }> = [];
 
   const settleAccumulatedUsage = () =>
     settleUsageNow(env, tenantId, {
@@ -238,6 +240,9 @@ export async function executeStatelessRun(
           responseCount += 1;
           const cacheRead = chunk.cacheReadTokens ?? 0;
           addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
+          if ((chunk.costPending || chunk.costUnknown) && !isByok) {
+            pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
+          }
           if (cacheRead) onCacheRead?.(cacheRead);
           if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
           assistantMessage = chunk.message;
@@ -354,6 +359,18 @@ export async function executeStatelessRun(
     }
     succeeded = true;
   } finally {
+    // MONEY: costs OpenRouter did not report are read afterwards by TenantDO (never guessed).
+    for (const [i, pending] of pendingCosts.entries()) {
+      await owePendingModelCost(env, tenantId, {
+        refId: `cost:${runId}:${i}`,
+        model: pending.model,
+        generationId: pending.generationId,
+        note: "POST /v2/runs",
+      }).catch((error: unknown) => {
+        console.error(JSON.stringify({ event: "pending_cost_owe_failed", tenantId, refId: `cost:${runId}:${i}`, error: error instanceof Error ? error.message : String(error) }));
+        if (succeeded) throw error;
+      });
+    }
     if (responseCount > 0 || usage.inputTokens > 0 || usage.outputTokens > 0 || usage.costUsd > 0) {
       if (succeeded) {
         // MONEY: the run result is the terminal state; it is not returned until TenantDO acknowledged the charge.

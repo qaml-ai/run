@@ -139,6 +139,7 @@ import {
   completePiModel,
   createProviderRequestExtension,
   agentThinkingLevel,
+  assertModelCostResolved,
   getModelContextWindow,
   parsePiModelRef,
   PI_COMPACT_RESERVE_TOKENS,
@@ -976,9 +977,20 @@ export class PiAgentEngine {
    * still shown in the run's usage). Outside a run it is owed on its own.
    */
   private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
-    if (!Number.isFinite(priceUsd) || priceUsd < 0) return;
     const cfg = this.host.readConfigOrNull();
-    if (!cfg) return;
+    // $0 is a search on the tenant's own key (counted below, never billed); anything else not billable is logged.
+    if (!Number.isFinite(priceUsd) || priceUsd < 0 || !cfg) {
+      // Never silent: an answered search that is not billed is logged with why.
+      console.error(JSON.stringify({
+        event: "web_search_unbilled",
+        tenantId: cfg?.tenantId ?? "",
+        agentId: cfg?.id ?? "",
+        provider,
+        callId,
+        reason: !cfg ? "agent config missing" : `invalid price (${String(priceUsd)})`,
+      }));
+      return;
+    }
     const tracker = this.getOrRehydrateActiveTracker();
     if (priceUsd === 0) {
       // On the tenant's own key: counted, never billed.
@@ -1804,10 +1816,11 @@ export class PiAgentEngine {
       cfg.keyScope ?? null,
     );
     assertPlatformModelPriced(cfg.model, resolved.isByok, this.host.env);
-    if (!cfg.model.startsWith("mock") && resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    await assertModelCostResolved(this.host.env, cfg.tenantId, cfg.model, resolved.isByok);
+    if (!isMockModel(cfg.model) && resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       await assertByokInfraFunds(this.host.env, cfg.tenantId);
     }
-    if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    if (!isMockModel(cfg.model) && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
       if ((profile?.balanceUsd ?? 0) <= 0) {
         throw new ApiError(
@@ -1909,6 +1922,30 @@ export class PiAgentEngine {
     }
   }
 
+  /**
+   * MONEY: a platform-billed response whose cost is pending (OpenRouter reported none) or unknown is owed through the
+   * outbox; TenantDO reads the exact cost afterwards, or alerts and pauses the model. Never billed at a guess.
+   */
+  private async owePendingCost(cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string): Promise<void> {
+    await this.owe({
+      refId: `cost:${cfg.id}:${key}`,
+      tenantId: cfg.tenantId,
+      kind: "pending_cost",
+      input: {
+        responseCount: 0,
+        model: `${ev.provider}/${ev.model}`,
+        inputTokens: 0,
+        outputTokens: 0,
+        vmMs: 0,
+        costUsd: 0,
+        generationId: ev.costPending?.generationId ?? null,
+        note: `Agent ${cfg.key} (${cfg.id}) ${ev.costPending?.generationId ? `generation ${ev.costPending.generationId}` : "unpriced response"}`,
+        agentId: cfg.id,
+        ...(actor ? { actor } : {}),
+      },
+    });
+  }
+
   private async handleBillingUsage(ev: BillingUsageEvent): Promise<void> {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) {
@@ -1924,6 +1961,7 @@ export class PiAgentEngine {
         cfg.keyScope ?? null,
       );
       const costUsd = isByok ? 0 : ev.costUsd;
+      if ((ev.costPending || ev.costUnknown) && !isByok) await this.owePendingCost(cfg, ev, `compaction:${ev.taskId}`);
       // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
       await this.owe({
         refId: `compaction:${cfg.id}:${ev.taskId}`,
@@ -1954,6 +1992,9 @@ export class PiAgentEngine {
     }
     tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
     if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
+    if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
+      await this.owePendingCost(cfg, ev, `${tracker.runId}:${ev.taskId}`, tracker.actor);
+    }
 
     if (tracker.actor) {
       this.host.ctx.storage.transactionSync(() => {
@@ -4536,6 +4577,13 @@ export class PiAgentEngine {
 
     const finalDoc = completion.text.trim() || "# Consolidated Agent Memory\n";
     const dreamCostUsd = isByok ? 0 : completion.costUsd;
+    if ((completion.costPending || completion.costUnknown) && !isByok) {
+      await this.owePendingCost(
+        cfg,
+        { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending } as BillingUsageEvent,
+        `dream:${randomId("drm", 8)}`,
+      );
+    }
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
       // MONEY: record the charge immediately after the LLM call, BEFORE cfs.write(),
       // so a write conflict or transient storage error never drops spent LLM usage.

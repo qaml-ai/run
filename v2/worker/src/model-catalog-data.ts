@@ -574,18 +574,11 @@ function buildCatalog(): V2ModelCatalogEntry[] {
 export const V2_MODEL_CATALOG: V2ModelCatalogEntry[] = buildCatalog();
 
 const CATALOG_BY_ID = new Map<string, V2ModelCatalogEntry>();
-const CATALOG_BY_MODEL_ID = new Map<string, V2ModelCatalogEntry>();
 
 for (const entry of V2_MODEL_CATALOG) {
   CATALOG_BY_ID.set(entry.id.toLowerCase(), entry);
   if (entry.provider === "gemini") {
     CATALOG_BY_ID.set(`google/${entry.modelId}`.toLowerCase(), entry);
-  }
-  // Prefer direct first-party provider entries for bare modelId lookups over aggregator entries.
-  const bareKey = entry.modelId.toLowerCase();
-  const existing = CATALOG_BY_MODEL_ID.get(bareKey);
-  if (!existing || (existing.provider === "openrouter" && entry.provider !== "openrouter")) {
-    CATALOG_BY_MODEL_ID.set(bareKey, entry);
   }
 }
 
@@ -594,11 +587,16 @@ export function lookupCatalogModel(rawModel: string): V2ModelCatalogEntry | unde
   if (!lower) return undefined;
   const exact = CATALOG_BY_ID.get(lower);
   if (exact) return exact;
+  // Explicit alias: ChatGPT sign-in (openai-codex) serves OpenAI's own models, priced and sized as OpenAI lists them.
+  if (lower.startsWith("openai-codex/")) {
+    const asOpenAi = CATALOG_BY_ID.get(`openai/${lower.slice("openai-codex/".length)}`);
+    if (asOpenAi) return asOpenAi;
+  }
   if (lower.startsWith("openai-responses/")) {
     const asOpenAi = CATALOG_BY_ID.get(`openai/${lower.slice("openai-responses/".length)}`);
     if (asOpenAi) return asOpenAi;
   }
-  const slash = lower.indexOf("/");
-  const bare = slash > 0 ? lower.slice(slash + 1) : lower;
-  return CATALOG_BY_MODEL_ID.get(bare);
+  // Exact provider/id only (plus the explicit google/ and openai-responses/ aliases above): a bare id, or an id under
+  // another provider, is never priced or sized as some other provider's model.
+  return undefined;
 }

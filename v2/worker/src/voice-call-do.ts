@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
+import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { timingSafeEqual } from "node:crypto";
 import { redactDetail } from "./lib/voice-socket.ts";
-import { NO_USAGE, REALTIME_VOICE_FOR, realtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
+import { NO_USAGE, realtimePrice, type RealtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { logSettlementFailure } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -50,6 +51,8 @@ type VoiceCharge = {
 };
 
 type Row = {
+  /** The price at admission: a call is billed at the rate it started under (P9). Absent on rows from before. */
+  rate?: RealtimePrice;
   call: Call;
   tenant: string;
   v2AgentId: string;
@@ -155,9 +158,14 @@ function computeVoiceCost(
   provider: string,
   model: string,
   charge: VoiceCharge,
+  snapshot?: RealtimePrice,
 ): number {
-  const rate = voicePrice(env, `${provider}/${model}`);
-  if (!rate) return 0;
+  // The rate snapshotted at admission; a row from before snapshots existed reads today's rate.
+  const rate = snapshot ?? voicePrice(env, `${provider}/${model}`);
+  if (!rate) {
+    // Never $0: the charge stays owed and is retried until a price exists.
+    throw new ApiError(500, "realtime_unpriced", `No realtime price for ${provider}/${model}`);
+  }
   const { usage, audioSeconds, duration } = charge;
   if ("perMinute" in rate) {
     return ((duration ?? audioSeconds) * rate.perMinute) / 60 / 1_000_000;
@@ -266,7 +274,7 @@ export class VoiceCallDO extends DurableObject<Env> {
 
   private async recordCharge(row: Row, charge: VoiceCharge): Promise<number> {
     const { tenant, call } = row;
-    const cost = computeVoiceCost(this.env, call.provider, call.model, charge);
+    const cost = computeVoiceCost(this.env, call.provider, call.model, charge, row.rate);
     const inputTokens = charge.usage.inputText + charge.usage.inputAudio;
     const outputTokens = charge.usage.outputText + charge.usage.outputAudio;
     const tenantStub = getTenantStub(this.env, tenant);
@@ -435,6 +443,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         options,
         platform: key.platform,
         ...(key.azure ? { azure: true } : {}),
+        rate,
         trustedActor,
         createdAt: now,
         seq: 0,
@@ -942,7 +951,7 @@ export class VoiceCallDO extends DurableObject<Env> {
             usage: { ...NO_USAGE },
             audioSeconds: Math.ceil(authoritativeDuration),
             duration: authoritativeDuration,
-          }) * 1_000_000,
+          }, row.rate) * 1_000_000,
         ) / 1_000_000;
       const refundUsd = this.roundUsd(Math.max(0, this.priorSpeechCostUsd(row) - authoritativeCostUsd));
       refund = {

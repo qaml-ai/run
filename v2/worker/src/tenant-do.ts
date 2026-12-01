@@ -11,6 +11,8 @@ import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
+import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
+import { recordCamelRunAnalytics } from "./analytics.ts";
 import {
   compareSlug,
   normalizeAndValidateSkill,
@@ -245,6 +247,9 @@ export interface TenantOpsSnapshot {
     channels: number;
   };
 }
+
+/** Failed generation-cost lookups (about 4 minutes of backoff) before a pending cost is unresolved and its model paused. */
+export const PENDING_COST_UNRESOLVED_ATTEMPTS = 7;
 
 type SealedProviderRow = {
   provider: string;
@@ -1110,6 +1115,142 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    try {
+      await this.abuseAlarm();
+    } finally {
+      await this.resolvePendingCosts().catch((error: unknown) => {
+        console.error(JSON.stringify({ event: "pending_cost_resolve_failed", error: error instanceof Error ? error.message : String(error) }));
+      });
+    }
+  }
+
+  // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----
+
+  private ensurePendingCostTable(): void {
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_costs (
+      ref_id TEXT PRIMARY KEY,
+      model TEXT NOT NULL,
+      generation_id TEXT,
+      input_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      next_attempt_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      unresolved_at INTEGER
+    )`);
+  }
+
+  /**
+   * Owe a charge whose amount is not known yet: OpenRouter's response for a 0-priced or variable-priced model carried
+   * no usage.cost. The exact cost is read from OpenRouter's generation record (GET /api/v1/generation) by the alarm,
+   * with backoff, and settled under `refId`. Never guessed: after PENDING_COST_UNRESOLVED_ATTEMPTS failed lookups
+   * (or with no generation id at all) the row is marked unresolved, alerted, and the model is refused for this
+   * tenant (assertModelCostResolved) until it settles. Idempotent on refId.
+   */
+  async owePendingCost(input: {
+    refId: string;
+    model: string;
+    generationId: string | null;
+    note?: string;
+    agentId?: string;
+    actor?: string;
+  }): Promise<{ queued: true }> {
+    this.requireProfile();
+    this.ensurePendingCostTable();
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO pending_costs (ref_id, model, generation_id, input_json, created_at, next_attempt_at, attempts, unresolved_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)`,
+      input.refId,
+      input.model,
+      input.generationId,
+      JSON.stringify({ note: input.note, agentId: input.agentId, actor: input.actor }),
+      now,
+      input.generationId ? null : now,
+    );
+    if (!input.generationId) this.alertUnresolvedCost(input.refId, input.model, "no generation id");
+    await this.armPendingCosts(now + 1_000);
+    return { queued: true };
+  }
+
+  /** Refuse a model while a charge for it could not be resolved (see owePendingCost). */
+  async assertModelCostResolved(model: string): Promise<void> {
+    this.ensurePendingCostTable();
+    const row = this.ctx.storage.sql
+      .exec<{ ref_id: string }>("SELECT ref_id FROM pending_costs WHERE model = ?1 AND unresolved_at IS NOT NULL LIMIT 1", model)
+      .toArray()[0];
+    if (row) {
+      throw new ApiError(
+        503,
+        "model_cost_unresolved",
+        `Model '${model}' is paused for this account: the cost of an earlier call (${row.ref_id}) could not be read from the provider yet`,
+      );
+    }
+  }
+
+  private alertUnresolvedCost(refId: string, model: string, reason: string): void {
+    const tenantId = this.readProfileOrNull()?.id ?? "";
+    console.error(JSON.stringify({ event: "model_cost_unresolved", tenantId, refId, model, reason }));
+    if (this.env.ANALYTICS) {
+      try {
+        recordCamelRunAnalytics(this.env.ANALYTICS, {
+          event: "model_cost_unresolved", tenantId, agentId: "", model, errorCode: "model_cost_unresolved", errorSummary: `${refId}: ${reason}`,
+        });
+      } catch {}
+    }
+  }
+
+  private async armPendingCosts(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  private async resolvePendingCosts(): Promise<void> {
+    if (!this.readProfileOrNull()) return;
+    this.ensurePendingCostTable();
+    const now = Date.now();
+    const due = this.ctx.storage.sql
+      .exec<{ ref_id: string; model: string; generation_id: string | null; input_json: string; attempts: number; unresolved_at: number | null }>(
+        "SELECT ref_id, model, generation_id, input_json, attempts, unresolved_at FROM pending_costs WHERE generation_id IS NOT NULL AND next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT 20",
+        now,
+      )
+      .toArray();
+    for (const row of due) {
+      const apiKey = this.env.OPENROUTER_API_KEY;
+      const cost = apiKey ? await fetchOpenRouterGenerationCost(apiKey, row.generation_id!) : null;
+      if (cost !== null) {
+        const extra = JSON.parse(row.input_json) as { note?: string; agentId?: string; actor?: string };
+        await this.settleUsage({
+          refId: row.ref_id,
+          model: row.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: 0,
+          costUsd: cost,
+          responseCount: 0,
+          note: extra.note ?? `OpenRouter generation ${row.generation_id}`,
+          ...(extra.agentId ? { agentId: extra.agentId } : {}),
+          ...(extra.actor ? { actor: extra.actor } : {}),
+        });
+        this.ctx.storage.sql.exec("DELETE FROM pending_costs WHERE ref_id = ?1", row.ref_id);
+        if (row.unresolved_at !== null) console.warn(JSON.stringify({ event: "model_cost_resolved", refId: row.ref_id, model: row.model, costUsd: cost }));
+        continue;
+      }
+      const attempts = row.attempts + 1;
+      const next = now + Math.min(3_600_000, 2_000 * 2 ** Math.min(attempts, 11));
+      const unresolved = row.unresolved_at === null && attempts >= PENDING_COST_UNRESOLVED_ATTEMPTS;
+      this.ctx.storage.sql.exec(
+        "UPDATE pending_costs SET attempts = ?1, next_attempt_at = ?2, unresolved_at = CASE WHEN ?3 = 1 THEN ?4 ELSE unresolved_at END WHERE ref_id = ?5",
+        attempts, next, unresolved ? 1 : 0, now, row.ref_id,
+      );
+      if (unresolved) this.alertUnresolvedCost(row.ref_id, row.model, `generation ${row.generation_id} has no cost after ${attempts} lookups`);
+    }
+    const nextDue = this.ctx.storage.sql
+      .exec<{ at: number | null }>("SELECT MIN(next_attempt_at) AS at FROM pending_costs WHERE generation_id IS NOT NULL")
+      .one().at;
+    if (nextDue !== null) await this.armPendingCosts(Math.max(nextDue, now + 1_000));
+  }
+
+  private async abuseAlarm(): Promise<void> {
     if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
     let controls:TenantAbuseControls;
     try {
@@ -1999,6 +2140,8 @@ export class TenantDO extends DurableObject<Env> {
     actor?: string;
     byok?: boolean;
     skipLedger?: boolean;
+    /** pending_cost rows only (owePendingCost): the OpenRouter generation whose cost is settled. Ignored here. */
+    generationId?: string | null;
     /** Individual model responses; auxiliary metering passes zero. Omitted by legacy callers. */
     responseCount?: number;
   }): Promise<{ settled: true; infraCoveredUsd?: number }> {

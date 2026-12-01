@@ -5,6 +5,7 @@ export type CamelRunAnalyticsEventName =
   | "model_stream_error"
   | "poisoned_image_quarantined"
   | "model_reasoning_retry"
+  | "model_cost_unresolved"
   | "agent_created"
   | "pi_recovery_crash_loop"
   | "alarm_job_failing"
@@ -44,6 +45,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   model_stream_error: "error",
   poisoned_image_quarantined: "quarantined",
   model_reasoning_retry: "error",
+  model_cost_unresolved: "error",
   agent_created: "created",
   pi_recovery_crash_loop: "error",
   alarm_job_failing: "error",

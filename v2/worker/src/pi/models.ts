@@ -258,8 +258,17 @@ export function calculatePiCostUsd(
           ? jevEntry
           : dynamicEntry
             ? pickTier(dynamicEntry)
-            : { input: 0.5, output: 2.0 };
-  const cacheReadRate = pricing.cacheRead ?? pricing.input * 0.1;
+            : null;
+  if (!pricing) {
+    // No price is never a default price: only a call with no tokens (VM time alone) can be costed.
+    if (inputTokens > 0 || outputTokens > 0) {
+      throw new ApiError(400, "model_price_unknown", `Model '${model}' has no known price`);
+    }
+    return Number(vmCost.toFixed(8));
+  }
+  // A model with no listed cache price bills cached tokens at its input price (as OpenRouter's table does): never an
+  // assumed discount.
+  const cacheReadRate = pricing.cacheRead ?? pricing.input;
   const cacheWriteRate = pricing.cacheWrite ?? pricing.input;
   const tokenCost =
     (uncachedInput * pricing.input +
@@ -311,17 +320,22 @@ export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MO
 }
 
 /**
- * Per-Mtok rate for a `cost_reported` model whose response unexpectedly carries no OpenRouter cost. Never $0; set at
- * a frontier model's price so an unreported router call is not billed below what it may have cost.
- */
-export const UNREPORTED_COST_FALLBACK_PRICE = { input: 15, output: 75 } as const;
-
-/**
- * USD for one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
+ * The cost of one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
  * `/v2/runs`, `/v2/decisions` and memory consolidation. Catalogued models bill tokens x price; OpenRouter's own
- * reported cost wins for uncatalogued and `cost_reported` models.
+ * reported cost wins for uncatalogued and `cost_reported` models. Nothing is guessed:
+ * - a `cost_reported` response without `usage.cost` is `pending` on its generation id: its exact cost is read from
+ *   OpenRouter afterwards and settled then (TenantDO.owePendingCost);
+ * - a model with no price at all is `unknown` (admission refuses those on platform credits, so on a BYOK call this
+ *   only means the informational cost is 0).
  */
-export function responseCostUsd(rawModel: string, message: AssistantMessage): number {
+export interface ResponseCost {
+  costUsd: number;
+  /** Set when the cost must be looked up afterwards: OpenRouter's generation id (null when the response had none). */
+  pending?: { generationId: string | null };
+  unknown?: true;
+}
+
+export function responseCost(rawModel: string, message: AssistantMessage): ResponseCost {
   const uncachedInputTokens = message.usage?.input ?? 0;
   const outputTokens = message.usage?.output ?? 0;
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
@@ -329,21 +343,47 @@ export function responseCostUsd(rawModel: string, message: AssistantMessage): nu
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const reportedCost = message.usage?.cost?.total ?? 0;
   const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
-  const calculated = () =>
-    calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
-  if (modelPriceStatus(rawModel) === "cost_reported") {
-    if (providerBilled) return reportedCost;
-    console.warn(JSON.stringify({ event: "model_cost_unreported", model: rawModel, inputTokens, outputTokens }));
-    return Number(
-      (
-        (inputTokens * UNREPORTED_COST_FALLBACK_PRICE.input + outputTokens * UNREPORTED_COST_FALLBACK_PRICE.output) /
-        1_000_000
-      ).toFixed(8),
-    );
+  // A mock model's cost is the one it reports (mockCostPerCallUsd in tests).
+  if (message.provider === "mock") return { costUsd: Math.max(0, reportedCost) };
+  const status = modelPriceStatus(rawModel);
+  if (status === "cost_reported") {
+    if (providerBilled) return { costUsd: reportedCost };
+    return { costUsd: 0, pending: { generationId: message.responseId || null } };
   }
-  if (lookupCatalogModel(VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel)) return calculated();
-  if (providerBilled) return reportedCost;
-  return message.provider === "openrouter" || reportedCost <= 0 ? calculated() : reportedCost;
+  if (providerBilled && !lookupCatalogModel(VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel)) return { costUsd: reportedCost };
+  if (status === "unknown") return { costUsd: 0, unknown: true };
+  return { costUsd: calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens) };
+}
+
+/** `responseCost(...).costUsd`: the amount known now (0 while a cost is pending or unknown). */
+export function responseCostUsd(rawModel: string, message: AssistantMessage): number {
+  return responseCost(rawModel, message).costUsd;
+}
+
+/**
+ * A platform-billed response whose cost is not known yet (pending) or at all (unknown): owe it to TenantDO, which
+ * reads the exact cost from OpenRouter and settles it, or marks it unresolved, alerts and pauses the model.
+ */
+export async function owePendingModelCost(
+  env: Env,
+  tenantId: string,
+  input: { refId: string; model: string; generationId: string | null; note: string; agentId?: string; actor?: string },
+): Promise<void> {
+  await tenantStub(env, tenantId).owePendingCost(input);
+}
+
+/** Refuse a cost_reported model on platform credits while an earlier call's cost for it is unresolved. */
+export async function assertModelCostResolved(
+  env: Env,
+  tenantId: string,
+  rawModel: string,
+  isByok: boolean,
+): Promise<void> {
+  if (isByok) return;
+  const ref = parsePiModelRef(rawModel, env);
+  const model = `${ref.provider}/${ref.modelId}`;
+  if (modelPriceStatus(model) !== "cost_reported") return;
+  await tenantStub(env, tenantId).assertModelCostResolved(model);
 }
 
 /**
@@ -2409,8 +2449,11 @@ export type PiModelStreamChunk =
       outputTokens: number;
       stopReason: string;
       cacheReadTokens?: number;
-      /** Platform-credit USD for this response (responseCostUsd); the caller bills 0 for BYOK. */
+      /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
       costUsd: number;
+      /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
+      costPending?: { generationId: string | null };
+      costUnknown?: true;
       message: AssistantMessage;
     };
 
@@ -2547,7 +2590,14 @@ export async function* streamPiModel(
     outputTokens,
     cacheReadTokens,
     stopReason: finalMessage.stopReason,
-    costUsd: responseCostUsd(`${ref.provider}/${ref.modelId}`, finalMessage),
+    ...(() => {
+      const cost = responseCost(`${ref.provider}/${ref.modelId}`, finalMessage);
+      return {
+        costUsd: cost.costUsd,
+        ...(cost.pending ? { costPending: cost.pending } : {}),
+        ...(cost.unknown ? { costUnknown: true as const } : {}),
+      };
+    })(),
     message: finalMessage,
   };
 }
@@ -2560,6 +2610,8 @@ export async function completePiModel(
   outputTokens: number;
   cacheReadTokens: number;
   costUsd: number;
+  costPending?: { generationId: string | null };
+  costUnknown?: true;
   message: AssistantMessage;
 }> {
   let text = "";
@@ -2580,6 +2632,8 @@ export async function completePiModel(
     outputTokens: doneChunk.outputTokens,
     cacheReadTokens: doneChunk.cacheReadTokens ?? 0,
     costUsd: doneChunk.costUsd,
+    ...(doneChunk.costPending ? { costPending: doneChunk.costPending } : {}),
+    ...(doneChunk.costUnknown ? { costUnknown: true as const } : {}),
     message: doneChunk.message,
   };
 }

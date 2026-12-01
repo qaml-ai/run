@@ -75,7 +75,8 @@ test("free and router (-1) rows: free is priced at $0, a variable price is bille
   assert.equal(hasKnownModelPrice("openrouter/acme/gone-model"), false);
 });
 
-test("provider-reported OpenRouter cost wins over the table; without it the table prices the tokens", () => {
+test("provider-reported OpenRouter cost wins over the table; without it the table prices the tokens", async () => {
+  await admit("openrouter/acme/new-model-1");
   const usage = (cost: Record<string, unknown>) =>
     ({
       provider: "openrouter",

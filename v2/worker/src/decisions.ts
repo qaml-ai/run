@@ -4,11 +4,14 @@ import {
   isReasoningModel,
   parsePiModelRef,
   assertPlatformModelPriced,
+  assertModelCostResolved,
+  owePendingModelCost,
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
 import { canonicalJevModel, classifyWithJev, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
+import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
@@ -652,8 +655,9 @@ function answerMissing(qid: string, what: string): ApiError {
   return new ApiError(502, "decision_answer_missing", `The decision model returned no ${what} for question '${qid}'`);
 }
 
+/** Every value the model gave is a number (negatives count as 0, like out-of-range noul is clamped), and some are > 0. */
 function positiveSum(values: number[]): boolean {
-  return values.every((v) => Number.isFinite(v) && v >= 0) && values.reduce((a, b) => a + b, 0) > 0;
+  return values.every((v) => Number.isFinite(v)) && values.reduce((a, b) => a + Math.max(0, b), 0) > 0;
 }
 
 function normalizeStructuredAnswers(
@@ -761,6 +765,8 @@ async function evaluateStructuredItem(params: {
   item: ValidatedDecisionItem;
   signal?: AbortSignal;
   onUsage?: (usage: DecisionItemUsage) => void;
+  /** Platform-billed: a cost OpenRouter did not report is owed for TenantDO to read afterwards. */
+  isByok?: boolean;
 }): Promise<{
   answers: Record<string, DecisionAnswer>;
   inputTokens: number;
@@ -769,6 +775,7 @@ async function evaluateStructuredItem(params: {
   costUsd: number;
 }> {
   const { env, tenantId, model, keyScope, prefetchedCredentials, item, signal, onUsage } = params;
+  let pendingCost: { model: string; generationId: string | null } | undefined;
   const est = estimateStructuredItemTokens(item);
   let inputTokens = est.inputTokens;
   let outputTokens = est.outputTokens;
@@ -819,7 +826,13 @@ async function evaluateStructuredItem(params: {
         outputTokens = chunk.outputTokens;
         cacheReadTokens = chunk.cacheReadTokens ?? 0;
         responseCostUsd = chunk.costUsd;
+        if (chunk.costPending || chunk.costUnknown) {
+          pendingCost = { model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null };
+        }
       }
+    }
+    if (pendingCost && !params.isByok) {
+      await owePendingModelCost(env, tenantId, { refId: `cost:dec:${randomId("d", 8)}`, ...pendingCost, note: "POST /v2/decisions" });
     }
 
     costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
@@ -848,10 +861,12 @@ async function resolveProviderContext(
 }> {
   const ref = parsePiModelRef(model, env);
   if (ref.provider === "mock") {
+    assertMockModelAllowed(env, model);
     return { isByok: false };
   }
   const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   assertPlatformModelPriced(model, resolved.isByok, env);
+  await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
   if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
     const profile = await getTenantStub(env, tenantId).getProfile();
@@ -1012,6 +1027,14 @@ async function runLegacyDecisionClassifier(
           outputTokens = chunk.outputTokens;
           cacheReadTokens = chunk.cacheReadTokens ?? 0;
           responseCostUsd = chunk.costUsd;
+          if ((chunk.costPending || chunk.costUnknown) && !isByok) {
+            await owePendingModelCost(env, tenantId, {
+              refId: `cost:dec:${randomId("d", 8)}`,
+              model: `${chunk.message.provider}/${chunk.message.model}`,
+              generationId: chunk.costPending?.generationId ?? null,
+              note: "POST /v2/decisions",
+            });
+          }
         }
       }
 
@@ -1102,6 +1125,7 @@ async function runStructuredDecision(
       model,
       keyScope,
       prefetchedCredentials,
+      isByok,
       item,
       signal,
       onUsage: (u) => {
@@ -1216,6 +1240,7 @@ async function runStructuredBatchDecision(
             model,
             keyScope,
             prefetchedCredentials,
+            isByok,
             item: validated,
             signal,
             onUsage: (u) => {

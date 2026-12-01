@@ -24,7 +24,8 @@ export const SETTLEMENT_OUTBOX_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_settlements_due ON settlements(next_attempt_at);
 `;
 
-export type SettlementKind = "run" | "compaction" | "dream" | "vm" | "search" | "browser";
+/** `pending_cost`: a charge whose amount TenantDO reads from OpenRouter afterwards (owePendingCost). */
+export type SettlementKind = "run" | "compaction" | "dream" | "vm" | "search" | "browser" | "pending_cost";
 
 export interface OwedSettlement {
   refId: string;
@@ -234,6 +235,17 @@ export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
  */
 export async function deliverSettlement(env: Env, owed: OwedSettlement): Promise<void> {
   const tenantStub = getTenantStub(env, owed.tenantId);
+  if (owed.kind === "pending_cost") {
+    await tenantStub.owePendingCost({
+      refId: owed.refId,
+      model: owed.input.model,
+      generationId: owed.input.generationId ?? null,
+      ...(owed.input.note ? { note: owed.input.note } : {}),
+      ...(owed.input.agentId ? { agentId: owed.input.agentId } : {}),
+      ...(owed.input.actor ? { actor: owed.input.actor } : {}),
+    });
+    return;
+  }
   let costUsd = owed.input.costUsd;
   if (owed.kind === "run" && owed.input.byok === true) {
     costUsd = Number((calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0) + calculateAgentTimeCostUsd(owed.input.agentMs ?? 0)).toFixed(8));
