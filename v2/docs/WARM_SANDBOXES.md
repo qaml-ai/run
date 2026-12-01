@@ -18,6 +18,9 @@ container cold start off that path. Both live in `worker/src/camelfs/` and are c
 - **Limited networking.** A VM under a `network` policy never claims a slot: pool containers start with open egress,
   and a limited VM needs its internet off and its egress intercepts set before start, so it boots cold. A paused
   (keep-warm) VM resumes only for the network policy it booted under; otherwise it is stopped and replaced.
+- **Read-only workspaces** use the pool: read-only is applied when the pooled container is mounted. A paused VM resumes
+  only for the workspace policy it was mounted under. A pooled container started on an older daemon image (protocol
+  below 4) is replaced when claimed, so it never mounts a read-only workspace writable.
 
 Every boot logs `camelfs_vm_boot` with `warmPool: "hit" | "miss" | "off" | "limited"` and its phase times (`poolClaimMs`,
 `mountMs`, ...), and writes an Analytics Engine point to `camelrun_runs_prod`: `blob1 = 'vm_boot'`, `blob5` the result

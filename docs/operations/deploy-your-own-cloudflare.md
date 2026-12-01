@@ -388,6 +388,15 @@ It needs `CAMELFS_BACKEND` = `cloudflare` with `CAMELFS_CONTAINER_URL` unset: an
   `worker/src/lib/network-policy.ts`.
 - With the `browser` builtin, `network` is refused (`400`): a browser's pages load from any host.
 
+### Read-only workspaces
+
+An agent's `workspace` policy needs no setting, secret or binding of its own. It needs `CAMELFS_BACKEND` =
+`cloudflare`: an external camelfsd fails read-only commands with `501 workspace_read_only_unsupported`. The workspace
+daemon applies it at mount, so the container image must be the one built from this release's
+`camelfsd/Dockerfile.cf-container` (daemon protocol 4). The Worker replaces a container on an older daemon before
+mounting on it, pooled ones included. Like network policies, every component confirms the policy it applied, and a
+boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expected only during a rollout).
+
 ### Sign-up and abuse controls
 
 `v2/docs/SIGNUP_ABUSE.md` explains each control. All are vars on the API Worker unless noted.

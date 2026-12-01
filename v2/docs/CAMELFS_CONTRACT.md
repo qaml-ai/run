@@ -163,7 +163,11 @@ fallback the FUSE server refuses the writes itself (`EROFS`). A policy that cann
   A delta that touches a read-only path is refused the same way (that would mean enforcement failed).
 - `/apply_ops` into read-only content: `403 workspace_read_only`.
 - A retried `/mount` for a live session with another policy: `409 access_mismatch` (the Worker boots a new VM).
-- The mount response carries `"access": { "readOnly"?, "readOnlyPaths"? }`.
+- The mount response carries `"access": { "readOnly"?, "readOnlyPaths"? }`, the policy it applied. The Worker refuses
+  a restricted mount whose response does not echo the same policy (`503 sandbox_policy_unconfirmed`), so an older
+  image can never mount a read-only workspace writable.
+- The daemon reports `X-Camelfs-Daemon-Protocol: 4` (read-only workspaces). The Worker replaces a container whose
+  daemon reports another protocol, warm-pool containers included, before mounting anything on it.
 - With `readOnly` the shell's `HOME` is `<session>/home`, tenant-owned, beside the workspace and never collected.
   `/tmp` is the container's own and is never collected either.
 

@@ -117,7 +117,13 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     workspace; neither is ever persisted. A changed policy takes effect at the next command: the VM is replaced, never
     reused. Only the Cloudflare Containers backend mounts read-only workspaces; an external `CAMELFS_URL` backend fails
     the command with `501 workspace_read_only_unsupported`. The owner's own repo API (`/v2/repos/:id/write`) is
-    unaffected.
+    unaffected. Read-only is a mount option, so a read-only VM may boot on a warm-pool container; a VM is never
+    reused or resumed (keep-warm) under another workspace or network policy. Delegated children inherit the parent's
+    workspace policy, as they do its network policy.
+  - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
+    echo the `network` and `workspace` policy they applied; a missing or different echo (code from before the policy,
+    during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
+    writable agent needs no echo.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
     default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
