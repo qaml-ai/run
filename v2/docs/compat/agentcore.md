@@ -198,8 +198,8 @@ scopes in the request (default `agentcore:*`; the caller must be able to grant t
 
 The tenant's `AgentCoreDO` stores `{v, tenantId, accessKeyId, secret, apiKey}`, AES-GCM sealed with `VAULT_SECRET`
 (format `b1.`). The version, tenant id and access key id are the AES-GCM additional data, so a sealed value copied to
-another record does not open, and the decrypted identity is checked against the record. Records in the earlier `v1.`
-format (unbound) still open. The secret is shown once.
+another record does not open, and the decrypted identity is checked against the record. Only `b1.` records open; this
+code never shipped another format. The secret is shown once.
 
 **Verifying a request** (`caller.ts`, `sigv4.ts`):
 
@@ -209,7 +209,10 @@ format (unbound) still open. The secret is shown once.
    `Authorization` headers arrive comma-joined and fail here. The credential date must be a real calendar date, and
    `SignedHeaders` lowercase, sorted, unique and including `host` and `x-amz-date`.
 3. Check the access key id's tag. A made-up id, or a real id with another tenant id swapped in, is refused here,
-   before any Durable Object is addressed, so anonymous traffic creates no storage.
+   before any Durable Object is addressed, so anonymous traffic creates no storage. A forged bearer API key or agent
+   token for a made-up tenant reaches its `TenantDO`, which checks `sqlite_master` for a tenant table and returns
+   without creating its schema (`verifyApiKey`, `verifyAgentToken`, `getProfile` and the combined run checks), on every
+   route, not just these.
 4. Read the access key record (a read; it creates no schema and writes nothing) and unseal it.
 5. Recompute the signature over the canonical request. The canonical URI is the wire path, each segment encoded
    again. The query is re-encoded and sorted, and only the signed headers are used. The payload hash is always the
@@ -244,7 +247,7 @@ management and the importer: agent tokens, OAuth tokens and the admin key are re
 | ListActors, ListSessions | yes | `ListSessions.filter` ignored |
 | BatchCreateMemoryRecords, BatchUpdateMemoryRecords, BatchDeleteMemoryRecords | yes | per-record success/failure; `recordExpirySpecification` ignored |
 | ListMemoryRecords | yes | `namespace` (exact, or prefix if it ends in `/`), `namespacePath` (hierarchical), strategy and metadata filters |
-| RetrieveMemoryRecords | partial | lexical: SQLite FTS5 (porter stemming, BM25) over every record that passes the filters, scores normalized to (0, 1]; **no embeddings**, so paraphrases without shared words do not match |
+| RetrieveMemoryRecords | partial | lexical: SQLite FTS5 (porter stemming, BM25) over every record of the memory that passes the filters, scores normalized to (0, 1]; **no embeddings**, so paraphrases without shared words do not match |
 | GetMemoryRecord, DeleteMemoryRecord | yes | |
 | IngestData, StartMemoryExtractionJob, ListMemoryExtractionJobs | no | camelRun runs no managed extraction strategies |
 | **Control plane: Memory** | | |
@@ -264,7 +267,7 @@ Importer translation:
 | Harness | definition `agentcore-harness-<name>` | system prompt → instructions; model through `modelMap`; `remote_mcp` → `mcpServers` (headers only with `copyMcpHeaders`); browser → `browser`; code interpreter → `bash` and `files`; gateway → its imported MCP targets; inline functions, hooks, skills reported |
 | Gateway `mcpServer` target | MCP server, attached to every imported definition | OAuth/API-key credentials reported (not exportable) |
 | Gateway OpenAPI, Smithy, Lambda, API Gateway, HTTP targets | not moved | reported with what to do instead |
-| Memory | facade memory with the same id and strategies | events keep their AWS ids; re-import does not duplicate; a memory id that already exists from another source (account or region) is refused with `SourceCollision`, never merged |
+| Memory | facade memory with the same id and strategies | events keep their AWS ids; re-import does not duplicate; a memory id that already exists from another source (account or region) is refused with `SourceCollision`, never merged. The check and the claim are one `AgentCoreDO` call, so concurrent imports cannot both pass, and every event and record write names the source, so a memory deleted and recreated from another source mid-import refuses the rest |
 | Memory session (conversational events) | keyed agent `agentcore.<memory name>.<hash>`, the hash over the source memory ARN, actor and session, on `sessionDefinition` (or the only imported definition), history via `import-history` | plain text turns and the Strands JSON encoding (toolUse/toolResult → tool calls and results); branches other than main are not replayed |
 | Memory records | facade records, plus skill `agentcore/memory-<name>` (one reference file per namespace, ≤ 480 KiB) | the skill is **not attached** to agents, because records of different end users share it |
 | Credential providers, runtime sessions, CloudWatch | not moved | |
@@ -281,9 +284,11 @@ Importer translation:
   after 30 s.
 - **Bounded reads.** Every body is read with a byte cap enforced while streaming (a declared `Content-Length` over
   the cap is refused unread; a chunked body is cancelled as soon as it passes the cap): the import request 64 KiB,
-  an access-key request 8 KiB, an AWS JSON response 16 MiB, an STS response 64 KiB. One session's events and one
-  memory's records stop at 24 MiB of responses each. Pagination stops at `limits.pages` and when AWS repeats a
-  `nextToken`; both are reported in `truncated`.
+  an access-key request 8 KiB, an AWS JSON response 16 MiB, an STS response 64 KiB. Budgets across pages: one
+  listing of summaries 8 MiB, one session's events 24 MiB, one memory's records 24 MiB. Pages are consumed one at a
+  time; before each call the record limit and the remaining budget are checked, and the call may read only what is
+  left of the budget. Pagination also stops at `limits.pages` and when AWS repeats a `nextToken`. Every stop is
+  reported in `truncated`.
 - **Imported data is validated** like data written through the API: event and record metadata, namespaces,
   strategies and sizes. What fails is skipped and counted in `warnings`.
 - **Test coverage.** The fake AWS in the test echoes the secret and session token in an error. The test then checks
@@ -306,14 +311,22 @@ Importer translation:
 - **Reads are bounded.** Filters, ordering and keyset pagination run in SQLite; payloads are only read when returned.
   A page reads about one row per item returned (measured: `ListEvents` with `maxResults: 1` over 2,000 events of
   8 KiB reads 2 rows and 220 bytes; each 100-event page reads 102 rows). A metadata filter on events scans the
-  session's rows in SQLite (no payloads). Retrieval reads rows in proportion to the records that contain a query term
-  (a term in all 21,000 records: about 63,000 rows read, 770 bytes returned for `topK: 5`); nothing is skipped.
+  session's rows in SQLite (no payloads). Retrieval matches the memory's FTS token together with the query terms
+  (`mtoken : "<memory>" AND text : (...)`), so it reads rows in proportion to the memory's records that contain a
+  query term, not the tenant's: measured, a 32-term query in a 50-record memory next to a 21,000-record memory with
+  the same words reads 150 rows; the same query in the large memory reads about 63,000 rows and returns 100 (15 KB).
+  Nothing is skipped.
+- **Timestamps** must be 1970-01-01 through 9999-12-31; they are stored as safe-integer milliseconds, so every
+  cursor (the sort key of the last row) decodes again.
 - **Expiry.** Events expire `eventExpiryDuration` days after they were stored, records at `expiresAt`. Expired rows
   never count toward quotas, never deduplicate a `clientToken`, and are never returned. Each write first deletes up
   to 500 expired events of its memory; `AgentCoreDO`'s own alarm (every 6 hours while it holds data, every 30 s while
-  a backlog remains) deletes the rest 2,000 rows at a time. It is not `AgentDO`, so it does not use `AlarmJobs`.
+  a backlog remains) deletes the rest, up to 2,000 records and 2,000 events per run (separate budgets, so an event
+  backlog cannot starve records). It is not `AgentDO`, so it does not use `AlarmJobs`.
 - **Tenant isolation.** The `AgentCoreDO` name is derived from the authenticated tenant id only. The object creates
-  its schema on the first write, after authentication. Importer writes go
+  its schema on the first write, after authentication. There is one schema and no upgrade path: nothing was deployed
+  before it, so there is no older `AgentCoreDO` data to convert. A later shape change follows the usual
+  expand/contract rule. Importer writes go
   through the caller's own `/v2` routes, so the usual scopes and admission checks apply.
 - **The sandbox has no egress allowlist.** Imported definitions can call any MCP URL. The `bash`/`browser` builtins
   that stand in for Code Interpreter and Browser reach the open internet, unlike a VPC-mode AgentCore runtime.

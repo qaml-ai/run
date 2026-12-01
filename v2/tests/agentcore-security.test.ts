@@ -2,6 +2,10 @@
  * AgentCore facade security and scale, against the Worker in Miniflare:
  *  - anonymous SigV4 requests with made-up access-key ids touch no Durable Object (the persisted DO directories do not
  *    change), and a tenant id swapped into a real id is refused the same way;
+ *  - forged bearer API keys and agent tokens for made-up tenants create no tables in any Durable Object, on the
+ *    facade, key management, the importer and an ordinary /v2 route (workerd may open an empty file; nothing is written);
+ *  - a valid OAuth token is refused by the facade, key management and the importer;
+ *  - timestamps outside 1970..9999 are refused and every emitted cursor decodes again;
  *  - `last_used_at` moves only after a request authenticates; deleting the wrapped API key revokes SigV4;
  *  - no scope escalation through access-key minting; OAuth, admin and agent credentials are refused;
  *  - the payload hash, presign and session-token refusals end to end;
@@ -10,11 +14,12 @@
  *    AGENTCORE_QUERY_STATS), and nothing past the old 20,000-row window is dropped.
  */
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
 import test from "node:test";
 import { CreateEventCommand, ListActorsCommand, ListEventsCommand } from "@aws-sdk/client-bedrock-agentcore";
 import { CreateMemoryCommand } from "@aws-sdk/client-bedrock-agentcore-control";
-import { ADMIN_SECRET, AgentCoreWorld, createTenant, mintKey, queryStats, rejects, sdkClients, signedFetch, type Harness } from "./helpers/agentcore-harness.ts";
+import { ADMIN_SECRET, AgentCoreWorld, createTenant, mintKey, queryStats, rejects, sdkClients, signedFetch, sqliteIsEmpty, type Harness } from "./helpers/agentcore-harness.ts";
 
 const world = new AgentCoreWorld();
 let hp: Promise<Harness> | null = null;
@@ -383,7 +388,134 @@ test("large datasets: a page materializes a page, every row is reachable, and se
   assert.ok(Math.max(...listStats.map((s) => s.bytes)) < 64 * 1024);
   assert.ok(Math.max(...listStats.map((s) => s.rowsRead)) < 250, `record pages seek too: ${Math.max(...listStats.map((s) => s.rowsRead))}`);
 
+  // A second, small memory using the same words: a broad 32-term search there must not walk the big memory's
+  // postings (the memory is part of the indexed match).
+  const small = (await control.send(new CreateMemoryCommand({ name: "small_mem", eventExpiryDuration: 30 }))).memory!.id!;
+  const smallRecords = Array.from({ length: 50 }, (_, i) => ({ requestIdentifier: `s${i}`, namespaces: ["/users/u1/"], content: { text: `Common fact number ${i} about the weather.` }, timestamp: t0 / 1000 }));
+  assert.equal((await call(h, `/agentcore/memories/${small}/memoryRecords/batchCreate`, { records: smallRecords }, a.apiKey)).status, 201);
+  const broad = ["common", "fact", "number", "about", "weather", ...Array.from({ length: 27 }, (_, i) => String(i + 1))].join(" ");
+  h.logs.length = 0;
+  const inSmall = await call(h, `/agentcore/memories/${small}/retrieve`, { namespacePath: "/", searchCriteria: { searchQuery: broad, topK: 100 }, maxResults: 100 }, a.apiKey);
+  assert.equal((inSmall.json.memoryRecordSummaries as unknown[]).length, 50);
+  const inBig = await call(h, `/agentcore/memories/${memoryId}/retrieve`, { namespacePath: "/", searchCriteria: { searchQuery: broad, topK: 100 }, maxResults: 100 }, a.apiKey);
+  assert.equal((inBig.json.memoryRecordSummaries as unknown[]).length, 100);
+  const [sSmall, sBig] = queryStats(h.logs, "RetrieveMemoryRecords");
+  t.diagnostic(`32-term search, small memory (50 records) next to a 21,000-record one: ${JSON.stringify(sSmall)}`);
+  t.diagnostic(`32-term search in the 21,000-record memory: ${JSON.stringify(sBig)}`);
+  assert.ok(sSmall!.rowsRead < 2_000, `the small memory's search does not scale with the big memory: ${sSmall!.rowsRead}`);
+
   await rejects(data.send(new ListEventsCommand({ memoryId, actorId: "big-actor", sessionId: "big-session", nextToken: "bm90LWEtY3Vyc29y" })), "ValidationException", 400);
   await rejects(data.send(new ListActorsCommand({ memoryId, nextToken: Buffer.from(JSON.stringify({ k: "events", p: [1, 2] })).toString("base64") })), "ValidationException", 400);
   await data.send(new CreateEventCommand({ memoryId, actorId: "big-actor", sessionId: "other", eventTimestamp: new Date(), payload: conv("after") }));
+});
+
+/** Storage files per class, and which new TenantDO databases hold anything. */
+function snapshot() {
+  return { agentCore: world.doFiles("AgentCoreDO"), agent: world.doFiles("AgentDO"), tenant: world.doFiles("TenantDO") };
+}
+
+test("forged bearer API keys and agent tokens for made-up tenants create no tables on any route", async (t) => {
+  const h = await harness();
+  const a = await createTenant(h, "sec-forged");
+  await newMemory(h, a.apiKey, "forged_mem");
+  const before = snapshot();
+  const tokens: string[] = [];
+  for (let i = 0; i < 10; i++) tokens.push(`cr_live_tnt_${hex(8)}.${hex(16)}`, `agt_tok_tnt_${hex(8)}.agt_${hex(6)}.${hex(16)}`);
+  tokens.push(`cr_live_${a.tenantId}.${hex(16)}`, `agt_tok_${a.tenantId}.agt_${hex(6)}.${hex(16)}`); // a real tenant, wrong secret
+  const importBody = JSON.stringify({ region: "us-east-1", credentials: { accessKeyId: "ASIAFAKEFAKEFAKE0001", secretAccessKey: "x".repeat(40), sessionToken: "t".repeat(40) }, dryRun: true });
+  for (const bearer of tokens) {
+    for (const [method, path, body] of [
+      ["POST", "/agentcore/memories/forged_mem-0123456789/actors", "{}"],
+      ["POST", "/agentcore/control/memories/create", JSON.stringify({ name: "x", eventExpiryDuration: 3 })],
+      ["GET", "/v2/agentcore/access-keys", undefined],
+      ["POST", "/v2/agentcore/access-keys", "{}"],
+      ["POST", "/v2/import/agentcore", importBody],
+      ["GET", "/v2/me", undefined],
+      ["GET", "/v2/agents", undefined],
+    ] as const) {
+      const res = await h.fetch(path, { method, bearer, ...(body ? { body } : {}) });
+      assert.ok(res.status === 401 || res.status === 403, `${method} ${path} with ${bearer.slice(0, 12)}: ${res.status}`);
+      await res.body?.cancel();
+    }
+  }
+  const after = snapshot();
+  assert.deepEqual(after.agentCore, before.agentCore, "no AgentCoreDO opened");
+  assert.deepEqual(after.agent, before.agent, "no AgentDO opened");
+  const fresh = after.tenant.filter((f) => !before.tenant.includes(f) && f.endsWith(".sqlite") && !f.endsWith("metadata.sqlite"));
+  for (const f of fresh) assert.ok(sqliteIsEmpty(join(world.persistDir, f)), `${f} holds tables`);
+  t.diagnostic(`forged tenants opened ${fresh.length} TenantDO files, all empty`);
+  // The real tenant still works, its migrations still run.
+  assert.equal((await h.fetch("/v2/me", { bearer: a.apiKey })).status, 200);
+});
+
+test("a valid OAuth token is refused by the facade, key management and the importer", async () => {
+  const h = await harness();
+  const a = await createTenant(h, "sec-oauth");
+  const memoryId = await newMemory(h, a.apiKey, "oauth_mem");
+  const token = `aro_${hex(32)}`;
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const now = Date.now();
+  const scope = "* agentcore:* tokens:write";
+  const bucket = await h.mf.getR2Bucket("MEDIA_BUCKET");
+  await bucket.put(`oauth/grants/${a.tenantId}/grant-sec.json`, JSON.stringify({ grantId: "grant-sec", tenantId: a.tenantId, clientId: "client-sec", clientName: "Test client", clientKind: "chatgpt", scope, email: null, login: null, resource: null, createdAt: now, usedAt: now, revokedAt: null }));
+  await bucket.put(`oauth/tokens/${tokenHash}.json`, JSON.stringify({ kind: "access", tokenHash, tenantId: a.tenantId, grantId: "grant-sec", clientId: "client-sec", clientKind: "chatgpt", scope, resource: null, createdAt: now, expiresAt: now + 3_600_000, revokedAt: null }));
+  assert.equal((await h.fetch("/v2/agents", { bearer: token })).status, 200, "the OAuth token is valid on a route that takes OAuth");
+  const facade = await call(h, `/agentcore/memories/${memoryId}/actors`, {}, token);
+  assert.equal(facade.status, 403);
+  assert.equal(facade.type, "AccessDeniedException");
+  assert.match(facade.text, /OAuth/);
+  assert.equal((await call(h, "/v2/agentcore/access-keys", undefined, token, "GET")).status, 403);
+  assert.equal((await call(h, "/v2/agentcore/access-keys", {}, token)).status, 403);
+  const imp = await call(h, "/v2/import/agentcore", { region: "us-east-1", credentials: { accessKeyId: "ASIAFAKEFAKEFAKE0001", secretAccessKey: "x".repeat(40), sessionToken: "t".repeat(40) }, dryRun: true }, token);
+  assert.equal(imp.status, 403);
+});
+
+test("timestamps outside 1970..9999 are refused, and every cursor the facade emits decodes again", async () => {
+  const h = await harness();
+  const a = await createTenant(h, "sec-cursors");
+  const memoryId = await newMemory(h, a.apiKey, "cursor_mem");
+  const ev = (sessionId: string, eventTimestamp: unknown) => call(h, `/agentcore/memories/${memoryId}/events`, { actorId: "u1", sessionId, eventTimestamp, payload: conv(`at ${String(eventTimestamp)}`) }, a.apiKey);
+  for (const bad of [1e13, -1, 1e300, "+275760-09-13T00:00:00Z", "not a date"]) assert.equal((await ev("s1", bad)).status, 400, String(bad));
+  const MAX = 253_402_300_799.999;
+  const stamps = [0, 0, MAX, MAX, 1_764_000_000, 1_764_000_000.5];
+  for (const [i, ts] of stamps.entries()) assert.equal((await ev(i % 2 ? "s1" : "s2", ts)).status, 201, String(ts));
+  // Page every listing one item at a time: every token must be accepted and every item seen once.
+  const pageAll = async (path: string, key: string, extra: Record<string, unknown> = {}) => {
+    const out: unknown[] = [];
+    let next: string | undefined;
+    do {
+      const r = await call(h, path, { maxResults: 1, ...extra, ...(next ? { nextToken: next } : {}) }, a.apiKey);
+      assert.equal(r.status, 200, r.text);
+      out.push(...(r.json[key] as unknown[]));
+      next = r.json.nextToken as string | undefined;
+    } while (next);
+    return out;
+  };
+  assert.equal((await pageAll(`/agentcore/memories/${memoryId}/actor/u1/sessions/s1`, "events")).length, 3);
+  assert.equal((await pageAll(`/agentcore/memories/${memoryId}/actor/u1/sessions/s2`, "events")).length, 3);
+  assert.deepEqual((await pageAll(`/agentcore/memories/${memoryId}/actor/u1/sessions`, "sessionSummaries")).map((x) => (x as { sessionId: string }).sessionId).sort(), ["s1", "s2"]);
+  await ev("s3", 5); await call(h, `/agentcore/memories/${memoryId}/events`, { actorId: "u2", sessionId: "s1", eventTimestamp: 5, payload: conv("u2") }, a.apiKey);
+  assert.equal((await pageAll(`/agentcore/memories/${memoryId}/actors`, "actorSummaries")).length, 2);
+  const recs = [0, MAX, 1_764_000_000].map((timestamp, i) => ({ requestIdentifier: `r${i}`, namespaces: ["/c/"], content: { text: `record ${i}` }, timestamp }));
+  assert.equal((await call(h, `/agentcore/memories/${memoryId}/memoryRecords/batchCreate`, { records: recs }, a.apiKey)).status, 201);
+  assert.equal((await call(h, `/agentcore/memories/${memoryId}/memoryRecords/batchCreate`, { records: [{ requestIdentifier: "bad", namespaces: ["/c/"], content: { text: "x" }, timestamp: 1e13 }] }, a.apiKey)).status, 400);
+  assert.equal((await pageAll(`/agentcore/memories/${memoryId}/memoryRecords`, "memoryRecordSummaries", { namespace: "/c/" })).length, 3);
+  assert.equal((await pageAll(`/agentcore/memories/${memoryId}/retrieve`, "memoryRecordSummaries", { namespace: "/c/", searchCriteria: { searchQuery: "record", topK: 3 } })).length, 3);
+});
+
+test("reserved names: a __proto__ metadata key is kept as data, inherited names are not strategy kinds", async () => {
+  const h = await harness();
+  const a = await createTenant(h, "sec-proto");
+  const memoryId = await newMemory(h, a.apiKey, "proto_mem");
+  // Written as raw JSON: an object literal with __proto__ would set the prototype instead.
+  const res = await h.fetch(`/agentcore/memories/${memoryId}/events`, { method: "POST", bearer: a.apiKey, body: `{"actorId":"u1","sessionId":"s1","eventTimestamp":1764000000,"payload":[{"conversational":{"role":"USER","content":{"text":"hi"}}}],"metadata":{"__proto__":{"stringValue":"kept"}}}` });
+  assert.equal(res.status, 201, await res.clone().text());
+  const listed = await call(h, `/agentcore/memories/${memoryId}/actor/u1/sessions/s1`, { includePayloads: false }, a.apiKey);
+  assert.match(listed.text, /"__proto__":\{"stringValue":"kept"\}/);
+  const filtered = await h.fetch(`/agentcore/memories/${memoryId}/actor/u1/sessions/s1`, { method: "POST", bearer: a.apiKey, body: `{"filter":{"eventMetadata":[{"left":{"metadataKey":"__proto__"},"operator":"EQUALS_TO","right":{"metadataValue":{"stringValue":"kept"}}}]}}` });
+  assert.equal(((await filtered.json()) as { events: unknown[] }).events.length, 1);
+  for (const kind of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+    const r = await h.fetch("/agentcore/control/memories/create", { method: "POST", bearer: a.apiKey, body: `{"name":"p_${kind.replace(/_/g, "")}","eventExpiryDuration":3,"memoryStrategies":[{"${kind}":{"name":"x"}}]}` });
+    assert.equal(r.status, 400, kind);
+  }
 });

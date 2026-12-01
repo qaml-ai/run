@@ -74,14 +74,20 @@ function int(v: unknown, field: string, min: number, max: number, dflt: number):
   return n;
 }
 
-/** rest-json timestamps are epoch seconds; accept ISO strings too. Returns ms. */
+/** The supported range: 1970-01-01 through 9999-12-31 (UTC), in ms. Outside it a timestamp is refused. */
+export const MAX_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+
+/**
+ * rest-json timestamps are epoch seconds; accept ISO strings too. Returns ms: a safe integer from 0 through
+ * MAX_TIMESTAMP_MS, so every stored timestamp sorts and paginates (cursors carry it) without loss.
+ */
 export function parseTimestamp(v: unknown, field: string): number {
-  if (typeof v === "number" && Number.isFinite(v)) return Math.round(v * 1000);
-  if (typeof v === "string") {
-    const t = Date.parse(v);
-    if (Number.isFinite(t)) return t;
-  }
-  throw validation(`Value at '${field}' must be a timestamp`, "CannotParse");
+  let ms = Number.NaN;
+  if (typeof v === "number" && Number.isFinite(v)) ms = Math.round(v * 1000);
+  else if (typeof v === "string") ms = Date.parse(v);
+  if (!Number.isSafeInteger(ms)) throw validation(`Value at '${field}' must be a timestamp`, "CannotParse");
+  if (ms < 0 || ms > MAX_TIMESTAMP_MS) throw validation(`Value at '${field}' must be between 1970-01-01 and 9999-12-31`);
+  return ms;
 }
 
 const secs = (ms: number) => ms / 1000;
@@ -160,14 +166,16 @@ export function validateMetadataMap(v: unknown, field: string, max: number, kind
   if (!isObj(v)) throw validation(`Value at '${field}' must be a map`, "CannotParse");
   const keys = Object.keys(v);
   if (keys.length > max) throw validation(`Value at '${field}' must have at most ${max} entries`);
-  const out: JsonObject = {};
+  // Null prototype: a key such as "__proto__" is stored as data, never as the object's prototype.
+  const out: JsonObject = Object.create(null) as JsonObject;
   for (const k of keys) {
     if (!METADATA_KEY_RE.test(k)) throw validation(`Metadata key '${k.slice(0, 40)}' is invalid`);
     out[k] = metadataValue(v[k], `${field}.${k}`, kind);
   }
   const limit = kind === "event" ? EVENT_METADATA_BYTES : RECORD_METADATA_BYTES;
   if (jsonBytes(out) > limit) throw new AwsError(413, "ValidationException", `Value at '${field}' exceeds ${limit} bytes`, "FieldValidationFailed");
-  return out;
+  // A plain object for RPC (null-prototype objects do not serialize); JSON.parse keeps "__proto__" as an own key.
+  return JSON.parse(JSON.stringify(out)) as JsonObject;
 }
 
 const EVENT_OPERATORS = ["EQUALS_TO", "EXISTS", "NOT_EXISTS"];
@@ -471,7 +479,7 @@ function strategiesFromInput(list: unknown, now: number, field = "memoryStrategi
     const at = `${field}[${i}]`;
     if (!isObj(item) || Object.keys(item).length !== 1) throw validation(`${at} must set exactly one strategy`);
     const [kind, cfg] = Object.entries(item)[0]!;
-    const type = STRATEGY_KINDS[kind];
+    const type = Object.hasOwn(STRATEGY_KINDS, kind) ? STRATEGY_KINDS[kind] : undefined;
     if (!type || !isObj(cfg)) throw validation(`${at}: unknown strategy ${kind.slice(0, 40)}`);
     const name = str(cfg.name, `${at}.name`, { re: NAME_RE });
     const f = strategyFields(cfg, at);

@@ -190,6 +190,18 @@ function fakeOtherRegion(region: string, host: string, method: string, p: string
     ] });
     if (p === `${mem}/memoryRecords`) return json({ memoryRecordSummaries: [] });
   }
+  if (region === "sa-east-1") {
+    // Records pages of 100 x 16,000 characters (about 1.6 MB each), with a new cursor forever.
+    const id = "budget_mem-BudgetBud01";
+    if (host === "bedrock-agentcore-control" && method === "POST" && p === "/memories/") return json({ memories: [{ id, arn: arn(region, id), status: "ACTIVE", createdAt: 1, updatedAt: 1 }] });
+    if (host === "bedrock-agentcore-control" && p === `/memories/${id}/details`) return json({ memory: { id, arn: arn(region, id), name: "budget_mem", eventExpiryDuration: 30, status: "ACTIVE", createdAt: 1, updatedAt: 1, strategies: [] } });
+    if (p === `/memories/${id}/actors`) return json({ actorSummaries: [] });
+    if (p === `/memories/${id}/memoryRecords`) {
+      const n = parsed.nextToken ? Number(String(parsed.nextToken).slice(1)) : 0;
+      const text = "r".repeat(16_000);
+      return json({ memoryRecordSummaries: Array.from({ length: 100 }, (_, j) => ({ memoryRecordId: `mem-${String(n * 100 + j).padStart(36, "0")}`, content: { text }, memoryStrategyId: "s", namespaces: ["/b/"], createdAt: 1764000000 })), nextToken: `p${n + 1}` });
+    }
+  }
   if (region === "ap-south-1") {
     const id = "loop_mem-LoopLoop01";
     if (host === "bedrock-agentcore-control") {
@@ -737,7 +749,9 @@ test("importer limits: streamed oversized bodies and responses are cut off, redi
   const report = JSON.parse(text) as Report;
   const errs = Object.fromEntries(report.errors.map((e) => [e.step, e.type]));
   assert.equal(errs.ListGateways, "UnexpectedRedirect", text);
-  assert.equal(errs.ListAgentRuntimes, "ResponseTooLarge", text);
+  // 17 MiB is over the 8 MiB a listing may read in all: cut off while streaming and reported.
+  assert.ok(report.truncated.includes("ListAgentRuntimes: stopped after 8388608 bytes"), text);
+  assert.equal(errs.ListAgentRuntimes, undefined);
   assert.ok(seen.every((s) => new URL(s.url).hostname.endsWith(".ap-south-1.amazonaws.com")), "the redirect target was never fetched");
   assert.ok(report.truncated.some((t) => t.startsWith("ListActors loop_mem") && t.includes("repeated a nextToken")), text);
   assert.ok(report.truncated.some((t) => t.startsWith("memory/loop_mem/user-1/sess-1") && t.includes("repeated a nextToken")), text);
@@ -782,4 +796,47 @@ test("importer: two AWS sources with the same memory name, actor and session imp
   assert.equal(eu.created.sessions.length, 0);
   const ev = (await (await h.fetch("/agentcore/memories/support_mem-AbCdEf1234/actor/user-1/sessions/sess-1", { method: "POST", bearer: c.apiKey, body: "{}" })).json()) as { events: unknown[] };
   assert.equal(ev.events.length, 4, "east's events are untouched");
+});
+
+test("importer: two concurrent imports of one memory id from different sources never mix; exactly one wins", async () => {
+  const h = await harness();
+  const c = await h.createTenant("agentcore-import-race");
+  const body = (region: string) => JSON.stringify({ region, credentials: DIRECT_SESSION, include: { runtimes: false, harnesses: false, gateways: false }, sessions: false });
+  const [east, eu] = (await Promise.all(["us-east-1", "eu-west-1"].map(async (region) => {
+    const r = await h.fetch("/v2/import/agentcore", { method: "POST", bearer: c.apiKey, body: body(region) });
+    const t = await r.text();
+    assert.equal(r.status, 200, t);
+    return JSON.parse(t) as Report;
+  }))) as [Report, Report];
+  const lost = [east, eu].filter((r) => r.errors.some((e) => e.type === "SourceCollision"));
+  assert.equal(lost.length, 1, JSON.stringify([east.errors, eu.errors]));
+  const eastWon = lost[0] === eu;
+  const ev = (await (await h.fetch("/agentcore/memories/support_mem-AbCdEf1234/actor/user-1/sessions/sess-1", { method: "POST", bearer: c.apiKey, body: "{}" })).json()) as { events: Array<{ eventId: string }> };
+  const ids = ev.events.map((e) => e.eventId);
+  if (eastWon) assert.ok(ids.length === 4 && ids.every((i) => i.includes("#aa")), ids.join(","));
+  else assert.ok(ids.length === 2 && ids.every((i) => i.includes("#bb")), ids.join(","));
+  const mem = (await (await h.fetch("/agentcore/control/memories/support_mem-AbCdEf1234/details", { bearer: c.apiKey })).json()) as { memory: { arn: string } };
+  assert.match(mem.memory.arn, eastWon ? /:123456789012:/ : /:210987654321:/, "the memory keeps the winner's source");
+});
+
+test("importer: record pages are consumed under the byte and record budgets, not buffered first", async () => {
+  const h = await harness();
+  const c = await h.createTenant("agentcore-import-budget");
+  const run = async (limits: Record<string, number>) => {
+    seen.length = 0;
+    const r = await h.fetch("/v2/import/agentcore", { method: "POST", bearer: c.apiKey, body: JSON.stringify({ region: "sa-east-1", credentials: DIRECT_SESSION, include: { runtimes: false, harnesses: false, gateways: false }, sessions: false, dryRun: true, limits }) });
+    const t = await r.text();
+    assert.equal(r.status, 200, t);
+    return { report: JSON.parse(t) as Report & { created: { memories: Array<{ records: number }> } }, pages: seen.filter((x) => x.url.endsWith("/memoryRecords")).length };
+  };
+  // 500 pages allowed, about 1.6 MB each: the 24 MiB budget stops it after 15 pages; the 16th is cut off unread.
+  const big = await run({ pages: 500 });
+  assert.equal(big.pages, 16, JSON.stringify(big.report.truncated));
+  assert.ok(big.report.truncated.includes(`memory/budget_mem: records stopped after ${24 * 1024 * 1024} bytes`), JSON.stringify(big.report.truncated));
+  assert.equal(big.report.created.memories[0]!.records, 1500);
+  // A small record limit stops after the first page.
+  const few = await run({ pages: 500, records: 5 });
+  assert.equal(few.pages, 1);
+  assert.equal(few.report.created.memories[0]!.records, 5);
+  assert.ok(few.report.truncated.includes("memory/budget_mem: records capped at 5"));
 });

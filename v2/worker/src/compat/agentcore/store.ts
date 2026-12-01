@@ -22,6 +22,9 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../types.ts";
+import { decodeCursor, encodeCursor, encodeOffset } from "./cursor.ts";
+
+export { decodeCursor, decodeToken, encodeCursor, encodeOffset } from "./cursor.ts";
 
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 export type JsonObject = { [k: string]: Json };
@@ -127,63 +130,27 @@ export function newEventId(tsMs: number): string {
 const utf8 = new TextEncoder();
 const jsonBytes = (v: unknown) => utf8.encode(JSON.stringify(v) ?? "").byteLength;
 
-function b64(s: string): string {
-  let bin = "";
-  for (const b of utf8.encode(s)) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-
-function unb64(s: string): string {
-  const bin = atob(s);
-  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-}
-
-type Pos = Array<string | number>;
-
-/** Keyset cursors: the sort key of the last row returned, tagged with the listing it belongs to. */
-export function encodeCursor(kind: string, pos: Pos): string {
-  return b64(JSON.stringify({ k: kind, p: pos }));
-}
-
-export function decodeCursor(kind: string, token: string | undefined, shape: Array<"s" | "n">): Pos | null {
-  if (!token) return null;
-  try {
-    const parsed = JSON.parse(unb64(token)) as { k?: unknown; p?: unknown };
-    if (parsed.k === kind && Array.isArray(parsed.p) && parsed.p.length === shape.length &&
-        parsed.p.every((v, i) => (shape[i] === "n" ? typeof v === "number" && Number.isSafeInteger(v) : typeof v === "string" && v.length <= 1024))) {
-      return parsed.p as Pos;
-    }
-  } catch {
-    // fall through
-  }
-  throw new Error("invalid_token");
-}
-
-/** Offset tokens, for listings that are small by construction (memories, a top-K result). */
-export function encodeOffset(offset: number): string {
-  return btoa(JSON.stringify({ o: offset }));
-}
-
-export function decodeToken(token: string | undefined | null): number {
-  if (!token) return 0;
-  try {
-    const parsed = JSON.parse(atob(token)) as { o?: unknown };
-    if (typeof parsed.o === "number" && Number.isSafeInteger(parsed.o) && parsed.o >= 0) return parsed.o;
-  } catch {
-    // fall through
-  }
-  throw new Error("invalid_token");
-}
-
 const STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "is", "are", "was", "for", "on", "with", "what", "who", "does", "do", "i", "my", "me", "you", "it", "that", "this"]);
 export function queryTerms(text: string): string[] {
   return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => !STOP.has(t)))].slice(0, 32);
 }
 
-/** An FTS5 MATCH expression: any of the query terms, each quoted (terms are letters and digits only). */
-export function ftsQuery(text: string): string | null {
+/**
+ * The FTS token naming one memory: "m", the memory id's UTF-8 bytes in hex, "0". It is one unicode61 token, ends in a
+ * digit so porter leaves it alone, and differs for every memory id.
+ */
+export function memoryToken(memoryId: string): string {
+  return `m${[...utf8.encode(memoryId)].map((b) => b.toString(16).padStart(2, "0")).join("")}0`;
+}
+
+/**
+ * An FTS5 MATCH expression scoped to one memory: its token in the `mtoken` column AND any of the query terms in
+ * `text` (terms are letters and digits only, each quoted). FTS5 intersects the memory's posting list with the
+ * terms', so other memories' records containing the terms are skipped in the index, not read and discarded.
+ */
+export function ftsQuery(memoryId: string, text: string): string | null {
   const terms = queryTerms(text);
-  return terms.length ? terms.map((t) => `"${t}"`).join(" OR ") : null;
+  return terms.length ? `mtoken : "${memoryToken(memoryId)}" AND text : (${terms.map((t) => `"${t}"`).join(" OR ")})` : null;
 }
 
 type Row = Record<string, SqlStorageValue>;
@@ -208,8 +175,9 @@ export function metadataSql(filters: MetadataFilter[] | undefined, col: string):
       else { where.push(`json_extract(${col}, ?) = ?`); binds.push(path, v.value as string | number); }
       continue;
     }
-    const op = { GREATER_THAN: ">", AFTER: ">", LESS_THAN: "<", BEFORE: "<", GREATER_THAN_OR_EQUALS: ">=", LESS_THAN_OR_EQUALS: "<=" }[f.operator];
-    if (!op) throw new Error("invalid_filter");
+    const ops: Record<string, string> = { GREATER_THAN: ">", AFTER: ">", LESS_THAN: "<", BEFORE: "<", GREATER_THAN_OR_EQUALS: ">=", LESS_THAN_OR_EQUALS: "<=" };
+    if (!Object.hasOwn(ops, f.operator)) throw new Error("invalid_filter");
+    const op = ops[f.operator]!;
     where.push(`json_extract(${col}, ?) ${op} ?`);
     binds.push(path, v.value as string | number);
   }
@@ -278,20 +246,20 @@ export class AgentCoreDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS ac_records (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         record_id TEXT NOT NULL UNIQUE, memory_id TEXT NOT NULL, strategy_id TEXT NOT NULL, namespace TEXT NOT NULL,
-        text TEXT NOT NULL, metadata TEXT, created_at INTEGER NOT NULL, ts INTEGER, expires_at INTEGER
+        text TEXT NOT NULL, metadata TEXT, created_at INTEGER NOT NULL, ts INTEGER, expires_at INTEGER, mtoken TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS ac_records_memory ON ac_records(memory_id, created_at);
       CREATE INDEX IF NOT EXISTS ac_records_expiry ON ac_records(expires_at) WHERE expires_at IS NOT NULL;
-      CREATE VIRTUAL TABLE IF NOT EXISTS ac_records_fts USING fts5(text, content='ac_records', content_rowid='seq', tokenize='porter unicode61');
+      CREATE VIRTUAL TABLE IF NOT EXISTS ac_records_fts USING fts5(text, mtoken, content='ac_records', content_rowid='seq', tokenize='porter unicode61');
       CREATE TRIGGER IF NOT EXISTS ac_records_ai AFTER INSERT ON ac_records BEGIN
-        INSERT INTO ac_records_fts(rowid, text) VALUES (new.seq, new.text);
+        INSERT INTO ac_records_fts(rowid, text, mtoken) VALUES (new.seq, new.text, new.mtoken);
       END;
       CREATE TRIGGER IF NOT EXISTS ac_records_ad AFTER DELETE ON ac_records BEGIN
-        INSERT INTO ac_records_fts(ac_records_fts, rowid, text) VALUES ('delete', old.seq, old.text);
+        INSERT INTO ac_records_fts(ac_records_fts, rowid, text, mtoken) VALUES ('delete', old.seq, old.text, old.mtoken);
       END;
-      CREATE TRIGGER IF NOT EXISTS ac_records_au AFTER UPDATE OF text ON ac_records BEGIN
-        INSERT INTO ac_records_fts(ac_records_fts, rowid, text) VALUES ('delete', old.seq, old.text);
-        INSERT INTO ac_records_fts(rowid, text) VALUES (new.seq, new.text);
+      CREATE TRIGGER IF NOT EXISTS ac_records_au AFTER UPDATE OF text, mtoken ON ac_records BEGIN
+        INSERT INTO ac_records_fts(ac_records_fts, rowid, text, mtoken) VALUES ('delete', old.seq, old.text, old.mtoken);
+        INSERT INTO ac_records_fts(rowid, text, mtoken) VALUES (new.seq, new.text, new.mtoken);
       END;
     `);
     this.schemaReady = true;
@@ -338,19 +306,22 @@ export class AgentCoreDO extends DurableObject<Env> {
     }
   }
 
-  /** Delete up to `budget` expired events and records across all memories. Returns true if more may remain. */
+  /**
+   * Delete up to `budget` expired records, and up to `budget` expired events across all memories. Each kind has its
+   * own budget, so an event backlog cannot starve record cleanup. Returns true if more may remain.
+   */
   private pruneExpired(budget: number): boolean {
+    const seqs = this.sql.exec<{ seq: number }>(`SELECT seq FROM ac_records WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?`, Date.now(), budget).toArray().map((r) => r.seq);
+    if (seqs.length) this.sql.exec(`DELETE FROM ac_records WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
+    let more = seqs.length >= budget;
     let left = budget;
     for (const m of this.sql.exec<Row>(`SELECT memory_id, json FROM ac_memories`).toArray()) {
       if (left <= 0) return true;
       const cutoff = Date.now() - (JSON.parse(String(m.json)) as MemoryResource).eventExpiryDuration * 86_400_000;
       left -= this.pruneEvents(String(m.memory_id), cutoff, left);
     }
-    if (left <= 0) return true;
-    const seqs = this.sql.exec<{ seq: number }>(`SELECT seq FROM ac_records WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?`, Date.now(), left).toArray().map((r) => r.seq);
-    if (seqs.length) this.sql.exec(`DELETE FROM ac_records WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
-    left -= seqs.length;
-    return left <= 0;
+    if (left <= 0) more = true;
+    return more;
   }
 
   private pruneEvents(memoryId: string, cutoff: number, limit: number): number {
@@ -414,6 +385,36 @@ export class AgentCoreDO extends DurableObject<Env> {
     return { memory: mem, created: true };
   }
 
+  /**
+   * Importer: create the memory if it is absent, or confirm the existing one came from the same source. Check and
+   * create happen in one synchronous step of one call, so two concurrent imports of the same memory id from
+   * different sources cannot both pass. Children writes then name the source too (putEvents, putRecords), so a memory
+   * deleted and recreated from another source mid-import refuses the rest.
+   */
+  async claimImportedMemory(mem: MemoryResource & { importedFrom: string }): Promise<{ status: "created" | "same" } | { status: "conflict"; importedFrom: string | null }> {
+    this.schema();
+    const result = this.ctx.storage.transactionSync(() => {
+      const existing = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id).toArray()[0];
+      if (existing) {
+        const from = (JSON.parse(String(existing.json)) as MemoryResource).importedFrom ?? null;
+        return from === mem.importedFrom ? { status: "same" as const } : { status: "conflict" as const, importedFrom: from };
+      }
+      const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
+      if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
+      if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
+      this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at) VALUES (?, ?, ?)`, mem.id, JSON.stringify(mem), mem.createdAt);
+      return { status: "created" as const };
+    });
+    if (result.status === "created") await this.armCleanup();
+    return result;
+  }
+
+  /** The memory's import source, or undefined if it does not exist (null if it was not imported). */
+  private memorySource(memoryId: string): string | null | undefined {
+    const r = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
+    return r ? ((JSON.parse(String(r.json)) as MemoryResource).importedFrom ?? null) : undefined;
+  }
+
   async findMemoryByName(name: string): Promise<MemoryResource | null> {
     for (const m of await this.listMemories()) if (m.name === name) return m;
     return null;
@@ -471,10 +472,11 @@ export class AgentCoreDO extends DurableObject<Env> {
    * Insert one event. `eventId` is kept when given (imports keep AWS ids); `clientToken` makes retries idempotent.
    * Returns null when the memory does not exist. Expired rows never count toward quotas or deduplicate.
    */
-  async putEvent(ev: StoredEvent & { clientToken?: string }): Promise<{ event: StoredEvent; created: boolean } | null> {
+  async putEvent(ev: StoredEvent & { clientToken?: string; source?: string }): Promise<{ event: StoredEvent; created: boolean } | null> {
     const cutoff = this.expiryCutoff(ev.memoryId);
     if (cutoff === null) return null;
     this.schema();
+    if (ev.source !== undefined && this.memorySource(ev.memoryId) !== ev.source) throw new Error("source_conflict");
     const size = jsonBytes({ payload: ev.payload, metadata: ev.metadata ?? null, branch: ev.branch ?? null });
     if (size > LIMITS.eventPayloadBytes) throw new Error("event_too_large");
     // Expired rows: a bounded batch for this memory, plus any expired row this insert would collide with.
@@ -498,19 +500,20 @@ export class AgentCoreDO extends DurableObject<Env> {
       JSON.stringify(ev.payload), ev.metadata ? JSON.stringify(ev.metadata) : null, now, ev.clientToken ?? null,
     );
     await this.armCleanup();
-    const { clientToken: _ct, ...event } = ev;
+    const { clientToken: _ct, source: _src, ...event } = ev;
     return { event, created: true };
   }
 
   /** Bulk insert for the importer (one RPC per session). Existing ids are kept, not overwritten. */
-  async putEvents(events: StoredEvent[]): Promise<{ created: number; existing: number; skipped: number }> {
+  async putEvents(events: StoredEvent[], source?: string): Promise<{ created: number; existing: number; skipped: number; conflict?: true }> {
     let created = 0, existing = 0, skipped = 0;
     for (const ev of events) {
       try {
-        const r = await this.putEvent(ev);
+        const r = await this.putEvent({ ...ev, ...(source !== undefined ? { source } : {}) });
         if (!r) { skipped++; continue; }
         if (r.created) created++; else existing++;
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message === "source_conflict") return { created, existing, skipped, conflict: true };
         skipped++;
       }
     }
@@ -619,10 +622,11 @@ export class AgentCoreDO extends DurableObject<Env> {
     return rec;
   }
 
-  async putRecords(memoryId: string, records: Array<StoredRecord & { requestIdentifier?: string }>, mode: "create" | "update"):
-    Promise<{ ok: Array<{ memoryRecordId: string; requestIdentifier?: string }>; failed: Array<{ memoryRecordId: string; requestIdentifier?: string; errorCode: number; errorMessage: string }> } | null> {
+  async putRecords(memoryId: string, records: Array<StoredRecord & { requestIdentifier?: string }>, mode: "create" | "update", source?: string):
+    Promise<{ ok: Array<{ memoryRecordId: string; requestIdentifier?: string }>; failed: Array<{ memoryRecordId: string; requestIdentifier?: string; errorCode: number; errorMessage: string }>; conflict?: true } | null> {
     if (!(await this.getMemory(memoryId))) return null;
     this.schema();
+    if (source !== undefined && this.memorySource(memoryId) !== source) return { ok: [], failed: [], conflict: true };
     const ok: Array<{ memoryRecordId: string; requestIdentifier?: string }> = [];
     const failed: Array<{ memoryRecordId: string; requestIdentifier?: string; errorCode: number; errorMessage: string }> = [];
     const now = Date.now();
@@ -663,9 +667,9 @@ export class AgentCoreDO extends DurableObject<Env> {
       }
       if (count >= LIMITS.recordsPerMemory) { failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 402, errorMessage: "Memory record limit reached" }); continue; }
       this.sql.exec(
-        `INSERT INTO ac_records (record_id, memory_id, strategy_id, namespace, text, metadata, created_at, ts, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ac_records (record_id, memory_id, strategy_id, namespace, text, metadata, created_at, ts, expires_at, mtoken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         rec.memoryRecordId, memoryId, rec.memoryStrategyId, namespace, rec.content.text,
-        rec.metadata ? JSON.stringify(rec.metadata) : null, rec.createdAt || now, rec.timestamp ?? null, rec.expiresAt ?? null,
+        rec.metadata ? JSON.stringify(rec.metadata) : null, rec.createdAt || now, rec.timestamp ?? null, rec.expiresAt ?? null, memoryToken(memoryId),
       );
       count++;
       ok.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier });
@@ -727,12 +731,12 @@ export class AgentCoreDO extends DurableObject<Env> {
   async retrieveRecords(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[]; query: string; topK: number; offset: number; maxResults: number }):
     Promise<{ records: StoredRecord[]; nextToken?: string } | null> {
     if (!(await this.getMemory(memoryId))) return null;
-    const match = ftsQuery(f.query);
+    const match = ftsQuery(memoryId, f.query);
     if (!match) return { records: [] };
     const { where, binds } = this.recordWhere(memoryId, f);
     const topK = Math.min(f.topK, LIMITS.pageMax);
     const rows = this.q(
-      `SELECT ${RECORD_COLS}, bm25(ac_records_fts) AS s FROM ac_records_fts JOIN ac_records r ON r.seq = ac_records_fts.rowid
+      `SELECT ${RECORD_COLS}, bm25(ac_records_fts, 1.0, 0.0) AS s FROM ac_records_fts JOIN ac_records r ON r.seq = ac_records_fts.rowid
        WHERE ac_records_fts MATCH ? AND ${where.join(" AND ")} ORDER BY s, r.created_at DESC LIMIT ?`,
       match, ...binds, topK,
     );

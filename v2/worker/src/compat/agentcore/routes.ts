@@ -143,9 +143,10 @@ async function handleAws(request: Request, env: Env, plane: "data" | "control", 
     const caller = await identifyCaller(env, request, url, body);
     const op = matchOperation(plane, request.method, path);
     if (!op) throw new AwsError(404, "UnknownOperationException", `No AgentCore ${plane === "data" ? "" : "control "}operation matches ${request.method} ${path}`);
-    const handler = (plane === "data" ? DATA_PLANE_HANDLERS : CONTROL_PLANE_HANDLERS)[op.name];
+    const handlers = plane === "data" ? DATA_PLANE_HANDLERS : CONTROL_PLANE_HANDLERS;
+    const handler = Object.hasOwn(handlers, op.name) ? handlers[op.name] : undefined;
     if (!handler) {
-      const alt = ALTERNATIVES[op.name];
+      const alt = Object.hasOwn(ALTERNATIVES, op.name) ? ALTERNATIVES[op.name] : undefined;
       throw new AwsError(501, "NotImplementedException", `camelRun's AgentCore facade does not implement ${op.name}.${alt ? ` Instead, ${alt}.` : " See https://run.camelai.com docs: guides/migrate-from-bedrock-agentcore."}`);
     }
     requireAgentCoreScope(caller.auth, handler.write);

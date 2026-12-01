@@ -32,6 +32,8 @@ const MAX_AWS_RESPONSE = 16 * 1024 * 1024;
 const MAX_STS_RESPONSE = 64 * 1024;
 /** What one session's events, and one memory's records, may add up to in this request's memory. */
 const SESSION_EVENT_BYTES = 24 * 1024 * 1024;
+/** What one listing of summaries (gateways, runtimes, actors, sessions, ...) may read in all. */
+const LIST_BYTES = 8 * 1024 * 1024;
 const MEMORY_RECORD_BYTES = 24 * 1024 * 1024;
 const DEFAULT_LIMITS = { sessions: 200, eventsPerSession: 1000, records: 5000, pages: 50 };
 const SKILL_BYTES = 480 * 1024;
@@ -116,7 +118,11 @@ class AwsClient {
     this.creds = creds;
   }
 
-  async call(host: "control" | "data", method: string, path: string, opts: { query?: Record<string, string | undefined>; body?: unknown } = {}): Promise<JsonObject> {
+  /**
+   * One signed JSON call. `maxBytes` (default 16 MiB) is the most of the response body that will be read; a budget
+   * smaller than the per-response cap that runs out raises `BudgetExceeded`, which callers report as truncation.
+   */
+  async call(host: "control" | "data", method: string, path: string, opts: { query?: Record<string, string | undefined>; body?: unknown; maxBytes?: number } = {}): Promise<JsonObject> {
     const service = host === "control" ? "bedrock-agentcore-control" : "bedrock-agentcore";
     const url = new URL(`https://${service}.${this.region}.amazonaws.com${path}`);
     for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
@@ -126,7 +132,7 @@ class AwsClient {
       method, url, body, credentials: this.creds, region: this.region, service: "bedrock-agentcore",
       headers: body === undefined ? { accept: "application/json" } : { accept: "application/json", "content-type": "application/json" },
     });
-    return this.send(url, method, headers, body);
+    return this.send(url, method, headers, body, Math.min(opts.maxBytes ?? MAX_AWS_RESPONSE, MAX_AWS_RESPONSE));
   }
 
   async assumeRole(roleArn: string, externalId?: string): Promise<AwsCredentials> {
@@ -167,24 +173,25 @@ class AwsClient {
   /** Bytes of AWS response bodies read so far (budgets for one session / one memory are taken from this). */
   bytesRead = 0;
 
-  private async readLimited(res: Response, max: number, what: string): Promise<string> {
+  private async readLimited(res: Response, max: number, what: string, cap = max): Promise<string> {
     try {
       const bytes = await readBytesLimited(res, max);
       this.bytesRead += bytes.byteLength;
       return new TextDecoder().decode(bytes);
     } catch (err) {
+      if (err instanceof BodyTooLargeError && max < cap) throw new AwsCallError(502, "BudgetExceeded", `${what} response over the remaining ${max} byte budget; not read`);
       if (err instanceof BodyTooLargeError) throw new AwsCallError(502, "ResponseTooLarge", `${what} response over ${max} bytes; not read`);
       throw new AwsCallError(502, "NetworkError", `${what} response could not be read`);
     }
   }
 
-  private async send(url: URL, method: string, headers: Record<string, string>, body?: string): Promise<JsonObject> {
+  private async send(url: URL, method: string, headers: Record<string, string>, body: string | undefined, maxBytes: number): Promise<JsonObject> {
     const res = await this.fetchOnce(url, method, headers, body);
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
       throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
     }
-    const text = await this.readLimited(res, MAX_AWS_RESPONSE, "AWS");
+    const text = await this.readLimited(res, maxBytes, "AWS", MAX_AWS_RESPONSE);
     let json: JsonObject = {};
     try {
       json = text ? (JSON.parse(text) as JsonObject) : {};
@@ -459,15 +466,31 @@ async function camel(ctx: Ctx, method: string, path: string, body?: unknown): Pr
 }
 
 /**
- * Follow `nextToken` for at most `limits.pages` pages. Stops (and says so in `report.truncated`) at the page limit
- * or when AWS hands back a cursor it already gave, which would otherwise loop.
+ * Follow `nextToken` for at most `limits.pages` pages and LIST_BYTES of responses. Each page may read only what is
+ * left of that budget. Stops (and says so in `report.truncated`) at either limit or when AWS hands back a cursor it
+ * already gave, which would otherwise loop.
  */
-async function paginate(limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken?: string) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
+async function paginate(aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
   const items: JsonObject[] = [];
   const cursors = new Set<string>();
+  const start = aws.bytesRead;
   let next: string | undefined;
   for (let page = 0; page < limits.pages; page++) {
-    const res = await fetchPage(next);
+    const left = LIST_BYTES - (aws.bytesRead - start);
+    if (left <= 0) {
+      report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
+      return items;
+    }
+    let res: JsonObject;
+    try {
+      res = await fetchPage(next, left);
+    } catch (err) {
+      if (err instanceof AwsCallError && err.type === "BudgetExceeded") {
+        report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
+        return items;
+      }
+      throw err;
+    }
     for (const it of (res[key] as JsonObject[] | undefined) ?? []) items.push(it);
     next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
     if (!next) return items;
@@ -521,7 +544,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   const gatewayServers: Array<{ name: string; url: string; from: string; gatewayArn?: string; headers?: Record<string, string> }> = [];
   if (opts.include.gateways !== false) {
     try {
-      const gws = await paginate(opts.limits, report, "ListGateways", (t) => aws.call("control", "GET", "/gateways/", { query: { maxResults: "100", nextToken: t } }), "items");
+      const gws = await paginate(aws, opts.limits, report, "ListGateways", (t, maxBytes) => aws.call("control", "GET", "/gateways/", { maxBytes, query: { maxResults: "100", nextToken: t } }), "items");
       for (const gs of gws) {
         const gwId = String(gs.gatewayId);
         if (!selected(opts.include.gateways, gwId, String(gs.name))) continue;
@@ -533,7 +556,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           }
           if (gw.policyEngineConfiguration) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "policy engine", reason: "AgentCore Policy (Cedar) has no camelRun equivalent; use tools with requiresApproval or MCP allowTools" });
           if (gw.interceptorConfigurations) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "interceptors", reason: "Lambda interceptors run on AWS" });
-          const targets = await paginate(opts.limits, report, `ListGatewayTargets ${gw.name}`, (t) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { query: { maxResults: "100", nextToken: t } }), "items");
+          const targets = await paginate(aws, opts.limits, report, `ListGatewayTargets ${gw.name}`, (t, maxBytes) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { maxBytes, query: { maxResults: "100", nextToken: t } }), "items");
           for (const ts of targets) {
             const tgt = await aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/${encodeURIComponent(String(ts.targetId))}/`);
             const resource = `gateway/${gw.name}/target/${tgt.name}`;
@@ -583,7 +606,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   // ---- runtimes ----
   if (opts.include.runtimes !== false) {
     try {
-      const runtimes = await paginate(opts.limits, report, "ListAgentRuntimes", (t) => aws.call("control", "POST", "/runtimes/", { query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
+      const runtimes = await paginate(aws, opts.limits, report, "ListAgentRuntimes", (t, maxBytes) => aws.call("control", "POST", "/runtimes/", { maxBytes, query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
       for (const rs of runtimes) {
         const id = String(rs.agentRuntimeId);
         if (!selected(opts.include.runtimes, id, String(rs.agentRuntimeName))) continue;
@@ -625,7 +648,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   // ---- harnesses (AgentCore's managed agent loop: the closest thing to a camelRun definition) ----
   if (opts.include.harnesses !== false) {
     try {
-      const list = await paginate(opts.limits, report, "ListHarnesses", (t) => aws.call("control", "GET", "/harnesses", { query: { maxResults: "100", nextToken: t } }), "harnesses");
+      const list = await paginate(aws, opts.limits, report, "ListHarnesses", (t, maxBytes) => aws.call("control", "GET", "/harnesses", { maxBytes, query: { maxResults: "100", nextToken: t } }), "harnesses");
       for (const hs of list) {
         const id = String(hs.harnessId);
         if (!selected(opts.include.harnesses, id, String(hs.harnessName))) continue;
@@ -688,7 +711,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
     if (!sessionDefinition && definitionSlugs.length === 1) sessionDefinition = definitionSlugs[0];
     try {
       const store = agentCoreStub(ctx.env, ctx.tenantId);
-      const memories = await paginate(opts.limits, report, "ListMemories", (t) => aws.call("control", "POST", "/memories/", { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
+      const memories = await paginate(aws, opts.limits, report, "ListMemories", (t, maxBytes) => aws.call("control", "POST", "/memories/", { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
       for (const ms of memories) {
         const memoryId = String(ms.id);
         if (!selected(opts.include.memories, memoryId)) continue;
@@ -706,23 +729,27 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
             eventExpiryDuration: typeof mem.eventExpiryDuration === "number" && Number.isInteger(mem.eventExpiryDuration) && mem.eventExpiryDuration >= 3 && mem.eventExpiryDuration <= 3650 ? mem.eventExpiryDuration : 90,
             strategies: strat.strategies, status: "ACTIVE", createdAt: now, updatedAt: now, importedFrom: sourceArn,
           };
-          const existingMem = await store.getMemory(memoryId);
-          if (existingMem && existingMem.importedFrom !== sourceArn) {
-            // Same memory id from another account or region (or a memory created here): never merge two sources.
-            report.errors.push({ step: `memory ${memoryId}`, type: "SourceCollision", message: `camelRun memory ${memoryId} already exists ${existingMem.importedFrom ? `from ${existingMem.importedFrom}` : "(created in camelRun)"}; not merging ${sourceArn}. Import it into another tenant, or delete the existing memory first.` });
-            continue;
+          // Claim the memory id for this source in one DO call (a dry run only reads). Same id from another account or
+          // region, or a memory created in camelRun: never merge two sources.
+          const collision = (from: string | null) => new AwsCallError(409, "SourceCollision", `camelRun memory ${memoryId} already exists ${from ? `from ${from}` : "(created in camelRun)"}; not merging ${sourceArn}. Import it into another tenant, or delete the existing memory first.`);
+          const replaced = () => new AwsCallError(409, "SourceCollision", `camelRun memory ${memoryId} was deleted or replaced by another source during this import; stopped writing ${sourceArn} into it.`);
+          if (opts.dryRun) {
+            const existingMem = await store.getMemory(memoryId);
+            if (existingMem && existingMem.importedFrom !== sourceArn) throw collision(existingMem.importedFrom ?? null);
+          } else {
+            const claim = await store.claimImportedMemory({ ...resource, importedFrom: sourceArn });
+            if (claim.status === "conflict") throw collision(claim.importedFrom);
           }
-          if (!opts.dryRun) await store.createMemory(resource);
           if (mem.encryptionKeyArn) report.warnings.push(`memory/${name}: was encrypted with KMS key ${mem.encryptionKeyArn}; in camelRun it is stored in Cloudflare Durable Object SQLite (encrypted at rest by Cloudflare).`);
           if (resource.strategies.length) report.cannotMove.push({ resource: `memory/${name}`, what: `${resource.strategies.length} managed extraction strategies`, reason: "camelRun does not run AgentCore's LLM extraction; existing records are copied, new ones come from BatchCreateMemoryRecords or camelRun dreaming (MEMORY.md)" });
 
           // events → facade + session history
           let eventCount = 0;
           let sessionCount = 0;
-          const actors = await paginate(opts.limits, report, `ListActors ${name}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
+          const actors = await paginate(aws, opts.limits, report, `ListActors ${name}`, (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
           outer: for (const a of actors) {
             const actorId = String(a.actorId);
-            const sessions = await paginate(opts.limits, report, `ListSessions ${name}/${actorId}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
+            const sessions = await paginate(aws, opts.limits, report, `ListSessions ${name}/${actorId}`, (t, maxBytes) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { maxBytes, body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
             for (const s of sessions) {
               if (sessionCount >= opts.limits.sessions) { report.truncated.push(`memory/${name}: sessions capped at ${opts.limits.sessions}`); break outer; }
               sessionCount++;
@@ -734,13 +761,20 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
               let next: string | undefined;
               for (let page = 0; ; page++) {
                 if (page >= opts.limits.pages) { report.truncated.push(`${where}: events stopped after ${opts.limits.pages} pages`); break; }
-                const res = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) } });
+                const left = SESSION_EVENT_BYTES - (aws.bytesRead - startBytes);
+                let res: JsonObject;
+                try {
+                  res = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) }, maxBytes: left });
+                } catch (err) {
+                  if (err instanceof AwsCallError && err.type === "BudgetExceeded") { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
+                  throw err;
+                }
                 raw.push(...(((res.events as JsonObject[] | undefined) ?? [])));
                 next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
                 if (!next) break;
                 if (raw.length >= opts.limits.eventsPerSession) { report.truncated.push(`${where}: events capped at ${opts.limits.eventsPerSession}`); break; }
                 if (cursors.has(next)) { report.truncated.push(`${where}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
-                if (aws.bytesRead - startBytes > SESSION_EVENT_BYTES) { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
+                if (aws.bytesRead - startBytes >= SESSION_EVENT_BYTES) { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
                 cursors.add(next);
               }
               let invalidEvents = 0;
@@ -767,7 +801,8 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
               events.sort((x, y) => x.eventTimestamp - y.eventTimestamp);
               if (invalidEvents) report.warnings.push(`${where}: ${invalidEvents} events had invalid metadata or were over ${LIMITS.eventPayloadBytes} bytes and were skipped`);
               if (!opts.dryRun && events.length) {
-                const put = await store.putEvents(events);
+                const put = await store.putEvents(events, sourceArn);
+                if (put.conflict) throw replaced();
                 if (put.skipped) report.warnings.push(`memory/${name}: ${put.skipped} events in ${actorId}/${sessionId} were over a camelRun limit and skipped`);
               }
               eventCount += events.length;
@@ -803,38 +838,64 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           const prefixes = new Set<string>();
           for (const st of resource.strategies) for (const ns of ((st.namespaces as string[] | undefined) ?? [])) prefixes.add(ns.split("{")[0] || "/");
           if (prefixes.size === 0) prefixes.add("/");
+          // Pages are consumed one at a time: before each call the record limit and the remaining byte budget are
+          // checked, and the call itself may read only what is left of the budget.
           const seen = new Map<string, StoredRecord>();
           let invalidRecords = 0;
-          const recordStart = aws.bytesRead;
-          for (const prefix of prefixes) {
-            if (seen.size >= opts.limits.records) break;
-            if (aws.bytesRead - recordStart > MEMORY_RECORD_BYTES) { report.truncated.push(`memory/${name}: records stopped after ${MEMORY_RECORD_BYTES} bytes`); break; }
-            const list = await paginate(opts.limits, report, `ListMemoryRecords ${name} ${prefix}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memoryRecordSummaries");
-            for (const r of list) {
-              if (seen.size >= opts.limits.records) { report.truncated.push(`memory/${name}: records capped at ${opts.limits.records}`); break; }
-              const text = String(((r.content ?? {}) as JsonObject).text ?? "");
-              if (!r.memoryRecordId || !text) continue;
+          let recordBytes = 0;
+          let stopped: string | null = null;
+          byPrefix: for (const prefix of prefixes) {
+            const label = `ListMemoryRecords ${name} ${prefix}`;
+            const cursors = new Set<string>();
+            let next: string | undefined;
+            for (let page = 0; ; page++) {
+              if (seen.size >= opts.limits.records) { stopped = `records capped at ${opts.limits.records}`; break byPrefix; }
+              const left = MEMORY_RECORD_BYTES - recordBytes;
+              if (left <= 0) { stopped = `records stopped after ${MEMORY_RECORD_BYTES} bytes`; break byPrefix; }
+              if (page >= opts.limits.pages) { report.truncated.push(`${label}: stopped after ${opts.limits.pages} pages`); break; }
+              const before = aws.bytesRead;
+              let res: JsonObject;
               try {
-                const id = String(r.memoryRecordId);
-                const ns = Array.isArray(r.namespaces) && typeof r.namespaces[0] === "string" ? r.namespaces[0] : "/";
-                if (!/^mem-[a-zA-Z0-9_-]{36,46}$/.test(id) || ns.length > 1024 || !NAMESPACE_RE.test(ns)) throw new Error("invalid");
-                const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
-                const metadata = validateMetadataMap(r.metadata ?? undefined, "metadata", 20, "record");
-                seen.set(id, {
-                  memoryRecordId: id, memoryStrategyId: String(r.memoryStrategyId ?? "imported").slice(0, 100),
-                  namespaces: [ns], content: { text: text.slice(0, 16_000) },
-                  createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}),
-                  ...(metadata ? { metadata } : {}),
-                });
-              } catch {
-                invalidRecords++;
+                res = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(next ? { nextToken: next } : {}) }, maxBytes: left });
+              } catch (err) {
+                if (err instanceof AwsCallError && err.type === "BudgetExceeded") { stopped = `records stopped after ${MEMORY_RECORD_BYTES} bytes`; break byPrefix; }
+                throw err;
               }
+              recordBytes += aws.bytesRead - before;
+              for (const r of (res.memoryRecordSummaries as JsonObject[] | undefined) ?? []) {
+                if (seen.size >= opts.limits.records) { stopped = `records capped at ${opts.limits.records}`; break byPrefix; }
+                const text = String(((r.content ?? {}) as JsonObject).text ?? "");
+                if (!r.memoryRecordId || !text) continue;
+                try {
+                  const id = String(r.memoryRecordId);
+                  const ns = Array.isArray(r.namespaces) && typeof r.namespaces[0] === "string" ? r.namespaces[0] : "/";
+                  if (!/^mem-[a-zA-Z0-9_-]{36,46}$/.test(id) || ns.length > 1024 || !NAMESPACE_RE.test(ns)) throw new Error("invalid");
+                  const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
+                  const metadata = validateMetadataMap(r.metadata ?? undefined, "metadata", 20, "record");
+                  seen.set(id, {
+                    memoryRecordId: id, memoryStrategyId: String(r.memoryStrategyId ?? "imported").slice(0, 100),
+                    namespaces: [ns], content: { text: text.slice(0, 16_000) },
+                    createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}),
+                    ...(metadata ? { metadata } : {}),
+                  });
+                } catch {
+                  invalidRecords++;
+                }
+              }
+              next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
+              if (!next) break;
+              if (cursors.has(next)) { report.truncated.push(`${label}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
+              cursors.add(next);
             }
           }
+          if (stopped) report.truncated.push(`memory/${name}: ${stopped}`);
           if (invalidRecords) report.warnings.push(`memory/${name}: ${invalidRecords} records had invalid ids, namespaces or metadata and were skipped`);
           const records = [...seen.values()];
           if (!opts.dryRun && records.length) {
-            for (let i = 0; i < records.length; i += 100) await store.putRecords(memoryId, records.slice(i, i + 100), "create");
+            for (let i = 0; i < records.length; i += 100) {
+              const put = await store.putRecords(memoryId, records.slice(i, i + 100), "create", sourceArn);
+              if (!put || put.conflict) throw replaced();
+            }
           }
           if (records.length) {
             const skillSlug = `agentcore/memory-${name.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`.slice(0, 128);
