@@ -120,6 +120,8 @@ export async function executeWebhookTool(
     runId: string;
     name: string;
     args: unknown;
+    /** A channel turn's origin: the channel, conversation and sender (with `verified`). */
+    origin?: Record<string, unknown>;
   },
   opts: {
     env: WebhookUrlEnv;

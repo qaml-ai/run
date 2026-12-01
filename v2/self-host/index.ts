@@ -40,6 +40,9 @@ export class TenantDO extends runtime.TenantDO {
 export class AgentDO extends runtime.AgentDO {
   constructor(ctx: DurableObjectState, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+export class ChannelDO extends runtime.ChannelDO {
+  constructor(ctx: DurableObjectState, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export class VoiceCallDO extends runtime.VoiceCallDO {
   constructor(ctx: DurableObjectState, env: Env) { super(ctx, withSelfHostShims(env)); }
 }

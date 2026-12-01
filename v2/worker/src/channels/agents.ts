@@ -1,0 +1,105 @@
+import { getAgentStub } from "../agent-do.ts";
+import { mintAgentToken, randomId, sealSecret, sha256Hex } from "../crypto.ts";
+import { languageInput } from "../lib/language.ts";
+import { DEFAULT_MODEL_ID } from "../pi/models.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import type { AgentUpsertInput, Env } from "../types.ts";
+
+/** What agent provisioning needs to know about a channel. */
+export interface ChannelAgentSource {
+  id: string;
+  tenantId: string;
+  name: string;
+  kind: string;
+  definition: string | null;
+  agentConfigJson: string;
+  /** Set for adapter channels: the agent learns its channel (for send_channel_message). Legacy http leaves it out. */
+  bindChannel: boolean;
+}
+
+/** Legacy agent key (http kind and v1 webhook channels): `ch_<channel>_<thread>`, unchanged. */
+export function legacyAgentKey(channelId: string, threadId: string): string {
+  const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
+  const safeChan = channelId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `ch_${safeChan}_${safeThread}`;
+}
+
+/**
+ * Agent key for a conversation of an adapter channel: deterministic, so the SDK can address the same agent.
+ * `ch_<channel>_<readable part>_<first 10 hex of sha256(conversationKey)>`; the hash keeps distinct keys distinct
+ * after the readable part is sanitised and cut.
+ */
+export async function adapterAgentKey(channelId: string, conversationKey: string): Promise<string> {
+  const safeChan = channelId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const readable = conversationKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+  const digest = (await sha256Hex(conversationKey)).slice(0, 10);
+  return `ch_${safeChan}_${readable}_${digest}`;
+}
+
+/**
+ * Create the conversation's agent on first use, and re-apply the channel's definition and config on every delivery so
+ * definition edits reach existing channel agents (behaviour carried over from the inline path).
+ */
+export async function ensureChannelAgent(
+  env: Env,
+  channel: ChannelAgentSource,
+  agentKey: string,
+): Promise<{ agentId: string; created: boolean }> {
+  const tenantStub = getTenantStub(env, channel.tenantId);
+  const defEntry = channel.definition ? await tenantStub.getDefinition(channel.definition) : null;
+  const defCfg = defEntry?.config ?? null;
+  let channelCfg: AgentUpsertInput = {};
+  try {
+    channelCfg = JSON.parse(channel.agentConfigJson) as AgentUpsertInput;
+  } catch {
+    channelCfg = {};
+  }
+  const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
+  const mergedModel = config.model ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
+  const mergedInstructions = config.instructions ?? `Channel agent for ${channel.name}.`;
+  const existing = await tenantStub.resolveAgent(agentKey);
+  // Files tools provision a workspace lazily. Keep it on later deliveries unless the channel or definition
+  // explicitly selects (or clears) a repo.
+  const repoId = config.repoId !== undefined ? config.repoId : existing?.repoId ?? null;
+  const repo = repoId ? await tenantStub.getRepo(repoId) : null;
+  const branch = config.branch ?? existing?.branch ?? "refs/heads/main";
+  const agentId = existing?.id ?? randomId("agt", 8);
+
+  if (!existing) {
+    const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
+    const sealedToken = await sealSecret(token, env.VAULT_SECRET);
+    await tenantStub.upsertAgentIndex({
+      id: agentId, key: agentKey, tokenHash, sealedToken, model: mergedModel, repoId, branch, definitionSlug: channel.definition,
+    });
+  } else {
+    await tenantStub.updateAgentRepo(agentId, repoId, branch);
+  }
+
+  await getAgentStub(env, agentId).initAgent({
+    id: agentId,
+    tenantId: channel.tenantId,
+    key: agentKey,
+    model: mergedModel,
+    thinkingLevel: config.thinkingLevel ?? null,
+    keyScope: config.keyScope ?? null,
+    instructions: mergedInstructions,
+    language: config.language !== undefined ? languageInput(config.language) : null,
+    definition: channel.definition,
+    tools: config.tools ?? [],
+    mcpServers: config.mcpServers ?? [],
+    toolIdentity: config.toolIdentity ?? null,
+    builtins: config.builtins ?? [],
+    skills: config.skills ?? [],
+    repoId,
+    lineage: repo?.lineage ?? null,
+    branch,
+    queue: { mode: config.queue?.mode ?? "each", windowMs: config.queue?.windowMs ?? 0 },
+    spendLimitUsd: config.spendLimitUsd ?? 10,
+    idleTtlSeconds: config.idleTtlSeconds ?? 86400,
+    compactThresholdTokens: config.compactThresholdTokens ?? 0,
+    compactOnIdle: config.compactOnIdle ?? null,
+    dreaming: { enabled: config.dreaming?.enabled ?? false, idleSeconds: config.dreaming?.idleSeconds ?? 3600 },
+    ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
+  });
+  return { agentId, created: !existing };
+}

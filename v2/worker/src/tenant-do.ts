@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
+import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
@@ -97,12 +98,24 @@ export interface WebhookTargetRecord {
 
 export interface ChannelView {
   id: string;
-  kind: "slack" | "email" | "http";
+  kind: string;
   name: string;
   definition: string | null;
   outboundUrl: string | null;
   webhookSettings?: ChannelWebhookSettings;
   createdAt: number;
+  /** Adapter channels (telegram, slack, email, and http created with a scope): their adapter. Legacy rows: absent. */
+  adapter?: string;
+  scope?: ChannelRuntimeConfig["scope"];
+  keyTemplate?: string;
+  access?: ChannelRuntimeConfig["access"];
+  limits?: ChannelRuntimeConfig["limits"];
+  settings?: Record<string, unknown>;
+  account?: Record<string, string>;
+  status?: ChannelRuntimeConfig["status"];
+  statusReason?: string;
+  /** Masked credentials, e.g. `{ botToken: "1234:…abcd" }`; never the values. */
+  credentials?: Record<string, string>;
 }
 
 export interface ChannelInternalRecord extends ChannelView {
@@ -113,13 +126,33 @@ export interface ChannelInternalRecord extends ChannelView {
 
 export interface ChannelCreateInput {
   id?: string;
-  kind?: "slack" | "email" | "http";
+  kind?: string;
   name?: string;
   definition?: string;
   agentConfig?: AgentUpsertInput;
   outboundUrl?: string;
   secret?: string;
   webhookSettings?: ChannelWebhookSettings;
+  /** Set by worker/src/channels.ts for adapter channels, after it checked the credentials with the platform. */
+  adapterRecord?: ChannelAdapterRecord;
+  /** The id the adapter's webhook was registered with (minted for this tenant before the row exists). */
+  preassignedId?: string;
+}
+
+/** The adapter columns of a channel row, sealed values already sealed. */
+export interface ChannelAdapterRecord {
+  adapter: string;
+  scope: ChannelRuntimeConfig["scope"];
+  keyTemplate?: string;
+  access: ChannelRuntimeConfig["access"];
+  limits: ChannelRuntimeConfig["limits"];
+  settings: Record<string, unknown>;
+  account: Record<string, string>;
+  status: ChannelRuntimeConfig["status"];
+  statusReason?: string;
+  sealedCredentials: string | null;
+  sealedWebhookSecret: string | null;
+  maskedCredentials: Record<string, string>;
 }
 
 export interface V1MigrationClaim {
@@ -363,6 +396,91 @@ const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 const COMPAT_DOC_MAX_BYTES = 512 * 1024;
 const COMPAT_DOCS_PER_NAMESPACE = 100_000;
 
+
+interface ChannelRow {
+  id: string;
+  kind: string;
+  name: string;
+  definition_slug: string | null;
+  agent_config_json: string;
+  outbound_url: string | null;
+  sealed_secret: string | null;
+  webhook_settings_json: string | null;
+  created_at: number;
+  adapter: string | null;
+  adapter_json: string | null;
+  sealed_credentials: string | null;
+  sealed_webhook_secret: string | null;
+  status: string | null;
+  status_reason: string | null;
+}
+
+function adapterJsonOf(record: ChannelAdapterRecord) {
+  return {
+    scope: record.scope,
+    ...(record.keyTemplate ? { keyTemplate: record.keyTemplate } : {}),
+    access: record.access,
+    limits: record.limits,
+    settings: record.settings,
+    account: record.account,
+    masked: record.maskedCredentials,
+  };
+}
+
+function channelViewOf(row: ChannelRow): ChannelView {
+  const base: ChannelView = {
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    definition: row.definition_slug,
+    outboundUrl: row.outbound_url,
+    ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
+    createdAt: row.created_at,
+  };
+  if (!row.adapter || !row.adapter_json) return base;
+  const json = JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf>;
+  return {
+    ...base,
+    adapter: row.adapter,
+    scope: json.scope,
+    ...(json.keyTemplate ? { keyTemplate: json.keyTemplate } : {}),
+    access: json.access,
+    limits: json.limits,
+    settings: json.settings,
+    account: json.account,
+    status: (row.status ?? "active") as ChannelRuntimeConfig["status"],
+    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
+    credentials: json.masked ?? {},
+  };
+}
+
+function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConfig {
+  const json = row.adapter_json ? JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf> : null;
+  return {
+    id: row.id,
+    tenantId,
+    kind: row.kind,
+    adapter: (row.adapter as ChannelRuntimeConfig["adapter"]) ?? null,
+    name: row.name,
+    definition: row.definition_slug,
+    agentConfigJson: row.agent_config_json,
+    scope: json?.scope ?? "thread",
+    ...(json?.keyTemplate ? { keyTemplate: json.keyTemplate } : {}),
+    access: json?.access ?? { mode: "anyone", allow: [], approvers: [] },
+    limits: json?.limits ?? DEFAULT_LIMITS,
+    settings: json?.settings ?? {},
+    account: json?.account ?? {},
+    status: (row.status ?? "active") as ChannelRuntimeConfig["status"],
+    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
+    sealedCredentials: row.sealed_credentials,
+    sealedWebhookSecret: row.sealed_webhook_secret,
+    outboundUrl: row.outbound_url,
+    sealedSecret: row.sealed_secret,
+    ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
+    createdAt: row.created_at,
+  };
+}
+
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
   private abuseState?: TenantAbuseControls;
@@ -582,6 +700,12 @@ export class TenantDO extends DurableObject<Env> {
     const channelColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(channels)").toArray();
     if (!channelColumns.some(({ name }) => name === "webhook_settings_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN webhook_settings_json TEXT");
+    }
+    // Adapter channels (2026-12-01). Legacy rows keep these null.
+    for (const column of ["adapter", "adapter_json", "sealed_credentials", "sealed_webhook_secret", "status", "status_reason"]) {
+      if (!channelColumns.some(({ name }) => name === column)) {
+        this.ctx.storage.sql.exec(`ALTER TABLE channels ADD COLUMN ${column} TEXT`);
+      }
     }
     const providerColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(provider_keys)").toArray();
     if (!providerColumns.some(({ name }) => name === "model_aliases_json")) {
@@ -4169,8 +4293,14 @@ export class TenantDO extends DurableObject<Env> {
         throw new ApiError(400, "invalid_request", "A webhook signature requires a non-empty secret");
       }
     }
-    const id = input.id ?? mintChannelId(profile.id);
-    const kind = input.kind === "slack" || input.kind === "email" ? input.kind : "http";
+    if (input.preassignedId !== undefined && parseChannelTenantId(input.preassignedId) !== profile.id) {
+      throw new ApiError(400, "invalid_request", "A preassigned channel id must belong to this tenant");
+    }
+    const id = input.id ?? input.preassignedId ?? mintChannelId(profile.id);
+    const adapterRecord = input.adapterRecord;
+    const kind = adapterRecord
+      ? (input.kind ?? adapterRecord.adapter)
+      : input.kind === "slack" || input.kind === "email" ? input.kind : "http";
     const name = input.name?.trim() || `${kind}-${id}`;
     const sealedSecret = input.secret
       ? await sealSecret(input.secret, this.env.VAULT_SECRET)
@@ -4178,8 +4308,9 @@ export class TenantDO extends DurableObject<Env> {
     const createdAt = Date.now();
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+      `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at,
+         adapter, adapter_json, sealed_credentials, sealed_webhook_secret, status, status_reason)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
       id,
       kind,
       name,
@@ -4189,41 +4320,33 @@ export class TenantDO extends DurableObject<Env> {
       sealedSecret,
       settings === undefined ? null : JSON.stringify(settings),
       createdAt,
+      adapterRecord?.adapter ?? null,
+      adapterRecord ? JSON.stringify(adapterJsonOf(adapterRecord)) : null,
+      adapterRecord?.sealedCredentials ?? null,
+      adapterRecord?.sealedWebhookSecret ?? null,
+      adapterRecord?.status ?? null,
+      adapterRecord?.statusReason ?? null,
     );
+    const row = this.readChannelRow(id);
+    return channelViewOf(row!);
+  }
 
-    return {
-      id,
-      kind,
-      name,
-      definition: input.definition ?? null,
-      outboundUrl: input.outboundUrl ?? null,
-      ...(settings === undefined ? {} : { webhookSettings: settings }),
-      createdAt,
-    };
+  private readChannelRow(channelId: string): ChannelRow | null {
+    return (this.ctx.storage.sql.exec(`SELECT * FROM channels WHERE id = ?1 LIMIT 1`, channelId).toArray()[0] as unknown as ChannelRow | undefined) ?? null;
   }
 
   async listChannels(): Promise<ChannelView[]> {
     this.requireProfile();
     const rows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        kind: "slack" | "email" | "http";
-        name: string;
-        definition_slug: string | null;
-        outbound_url: string | null;
-        webhook_settings_json: string | null;
-        created_at: number;
-      }>(`SELECT id, kind, name, definition_slug, outbound_url, webhook_settings_json, created_at FROM channels ORDER BY created_at DESC`)
-      .toArray();
-    return rows.map((r) => ({
-      id: r.id,
-      kind: r.kind,
-      name: r.name,
-      definition: r.definition_slug,
-      outboundUrl: r.outbound_url,
-      ...(r.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(r.webhook_settings_json) as ChannelWebhookSettings }),
-      createdAt: r.created_at,
-    }));
+      .exec(`SELECT * FROM channels ORDER BY created_at DESC`)
+      .toArray() as unknown as ChannelRow[];
+    return rows.map(channelViewOf);
+  }
+
+  async getChannel(channelId: string): Promise<ChannelView | null> {
+    this.requireProfile();
+    const row = this.readChannelRow(channelId);
+    return row ? channelViewOf(row) : null;
   }
 
   async getChannelInternal(channelId: string): Promise<ChannelInternalRecord | null> {
@@ -4232,32 +4355,70 @@ export class TenantDO extends DurableObject<Env> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
-    const row = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        kind: "slack" | "email" | "http";
-        name: string;
-        definition_slug: string | null;
-        agent_config_json: string;
-        outbound_url: string | null;
-        sealed_secret: string | null;
-        webhook_settings_json: string | null;
-        created_at: number;
-      }>(`SELECT * FROM channels WHERE id = ?1 LIMIT 1`, channelId)
-      .toArray()[0];
+    const row = this.readChannelRow(channelId);
     if (!row) return null;
     return {
-      id: row.id,
+      ...channelViewOf(row),
       tenantId: profile.id,
-      kind: row.kind,
-      name: row.name,
-      definition: row.definition_slug,
       agentConfigJson: row.agent_config_json,
-      outboundUrl: row.outbound_url,
       sealedSecret: row.sealed_secret,
-      ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
-      createdAt: row.created_at,
     };
+  }
+
+  /** What a ChannelDO runs on: the row with its sealed values, as one snapshot. */
+  async getChannelRuntime(channelId: string): Promise<ChannelRuntimeConfig | null> {
+    if (this.neverInitialized()) return null;
+    const profile = this.readProfileOrNull();
+    if (!profile) return null;
+    const row = this.readChannelRow(channelId);
+    return row ? channelRuntimeOf(row, profile.id) : null;
+  }
+
+  /**
+   * Update an adapter channel's mutable fields. Returns the new runtime snapshot so the caller can push it to the
+   * ChannelDO. `adapterPatch` carries already-sealed credentials when they changed.
+   */
+  async updateChannel(channelId: string, patch: {
+    name?: string;
+    definition?: string | null;
+    agentConfig?: AgentUpsertInput;
+    adapterRecord?: ChannelAdapterRecord;
+  }): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
+    const profile = this.requireProfile();
+    const row = this.readChannelRow(channelId);
+    if (!row) return null;
+    this.ctx.storage.sql.exec(
+      `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = ?4,
+         adapter_json = coalesce(?5, adapter_json), sealed_credentials = coalesce(?6, sealed_credentials),
+         status = coalesce(?7, status), status_reason = ?8
+       WHERE id = ?1`,
+      channelId,
+      patch.name?.trim() || row.name,
+      patch.definition !== undefined ? patch.definition : row.definition_slug,
+      patch.agentConfig !== undefined ? JSON.stringify(patch.agentConfig) : row.agent_config_json,
+      patch.adapterRecord ? JSON.stringify(adapterJsonOf(patch.adapterRecord)) : null,
+      patch.adapterRecord?.sealedCredentials ?? null,
+      patch.adapterRecord?.status ?? null,
+      patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
+    );
+    const updated = this.readChannelRow(channelId)!;
+    return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
+  }
+
+  /** Pairing in the ChannelDO names the owner; it is kept here so updates and a fresh ChannelDO know it. */
+  async setChannelOwner(channelId: string, owner: string | null): Promise<void> {
+    this.requireProfile();
+    const row = this.readChannelRow(channelId);
+    if (!row?.adapter_json) return;
+    const json = JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf>;
+    json.access = { ...json.access, ...(owner ? { owner } : {}) };
+    if (!owner) delete json.access.owner;
+    this.ctx.storage.sql.exec(`UPDATE channels SET adapter_json = ?2 WHERE id = ?1`, channelId, JSON.stringify(json));
+  }
+
+  async setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> {
+    this.requireProfile();
+    this.ctx.storage.sql.exec(`UPDATE channels SET status = ?2, status_reason = ?3 WHERE id = ?1 AND adapter IS NOT NULL`, channelId, status, reason);
   }
 
   async deleteChannel(channelId: string): Promise<boolean> {
@@ -4842,6 +5003,12 @@ export class TenantDO extends DurableObject<Env> {
         tenant_id TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS channel_email_routes (
+        address TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS v1_migrations (
         v1_tenant TEXT PRIMARY KEY,
         v2_tenant TEXT,
@@ -4961,6 +5128,41 @@ export class TenantDO extends DurableObject<Env> {
       `SELECT tenant_id FROM channel_routes WHERE channel_id = ?1`, channelId,
     ).toArray()[0];
     return row?.tenant_id ?? null;
+  }
+
+  /** Email channels: an address belongs to one channel, across every tenant (the registry lives here). */
+  async registerChannelEmailRoute(address: string, channelId: string, tenantId: string): Promise<void> {
+    this.ensureConsoleAccountTables();
+    const value = address.trim().toLowerCase();
+    this.ctx.storage.transactionSync(() => {
+      const existing = this.ctx.storage.sql.exec<{ channel_id: string }>(
+        `SELECT channel_id FROM channel_email_routes WHERE address = ?1`, value,
+      ).toArray()[0];
+      if (existing && existing.channel_id !== channelId) {
+        throw new ApiError(409, "email_address_taken", `The address ${value} is already used by another channel`);
+      }
+      if (!existing) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO channel_email_routes (address, channel_id, tenant_id, created_at) VALUES (?1, ?2, ?3, ?4)`,
+          value, channelId, tenantId, Date.now(),
+        );
+      }
+    });
+  }
+
+  async resolveChannelEmailRoute(address: string): Promise<{ channelId: string; tenantId: string } | null> {
+    this.ensureConsoleAccountTables();
+    const row = this.ctx.storage.sql.exec<{ channel_id: string; tenant_id: string }>(
+      `SELECT channel_id, tenant_id FROM channel_email_routes WHERE address = ?1`, address.trim().toLowerCase(),
+    ).toArray()[0];
+    return row ? { channelId: row.channel_id, tenantId: row.tenant_id } : null;
+  }
+
+  async deleteChannelEmailRoutes(channelId: string, tenantId: string): Promise<number> {
+    this.ensureConsoleAccountTables();
+    return this.ctx.storage.sql.exec(
+      `DELETE FROM channel_email_routes WHERE channel_id = ?1 AND tenant_id = ?2 RETURNING address`, channelId, tenantId,
+    ).toArray().length;
   }
 
   async deleteChannelRoute(channelId: string, tenantId?: string): Promise<boolean> {

@@ -41,6 +41,7 @@
       { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
       { "name": "TENANT_DO", "class_name": "TenantDO" },
       { "name": "AGENT_DO", "class_name": "AgentDO" },
+      { "name": "CHANNEL_DO", "class_name": "ChannelDO" },
       { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
       { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }
@@ -61,6 +62,7 @@
         "TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO",
         "SignupGuardDO", "AgentCoreDO"
       ]
-    }
+    },
+    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
   ]
 }

@@ -2,7 +2,7 @@ import { importJWK, jwtVerify, SignJWT, type JWK } from "jose";
 import { ApiError, type AgentConfig, type Env } from "./types.ts";
 
 export type ToolApproval = { input: string; by: { id: string }; at: number };
-export type ToolCallIdentity = { runId: string; callId: string; actor?: string; approval?: ToolApproval };
+export type ToolCallIdentity = { runId: string; callId: string; actor?: string; approval?: ToolApproval; origin?: Record<string, unknown> };
 
 function signingKey(env: Env) {
   if (!env.TOOL_IDENTITY_ISSUER || !env.TOOL_IDENTITY_PRIVATE_JWK) {
@@ -36,6 +36,8 @@ export async function signToolIdentity(env: Env, agent: AgentConfig, audience: s
     ...(call ? { req: call.runId, tcid: call.callId } : {}),
     ...(call?.actor ? { act: call.actor } : {}),
     ...(call?.approval ? { approval: call.approval } : {}),
+    // A channel turn: which channel and conversation, and who wrote (`from.verified` false when nothing proves it).
+    ...(call?.origin ? { origin: call.origin } : {}),
   })
     .setProtectedHeader({ alg: "EdDSA", kid: privateKey.kid, typ: "JWT" })
     .setIssuer(issuer)

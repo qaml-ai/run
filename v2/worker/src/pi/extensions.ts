@@ -1481,6 +1481,8 @@ export interface CamelRunMcpExtensionOptions {
   agent: AgentConfig;
   getRunId?: () => string;
   getActor?: () => string | undefined;
+  /** A channel turn's origin, signed into the tool identity token as `origin`. */
+  getOrigin?: () => Record<string, unknown> | undefined;
   defaultInputTimeoutMs?: number;
   onInputRequired?: (event: HumanInputRequiredEvent) => void | Promise<void>;
   /** Called when a parked MCP input wakes expired (pi owns expiry; the call returns an `input_expired` error). */
@@ -1676,7 +1678,7 @@ async function discoverStandardMcpTools(
               {
                 env: options.env,
                 agent: options.agent,
-                call: { runId, callId: api.callId, actor },
+                call: { runId, callId: api.callId, actor, origin: options.getOrigin?.() },
               },
               context.abortSignal,
             );
@@ -1782,7 +1784,7 @@ function buildSignedRuntimeMcpTool(
           {
             env: options.env,
             agent: options.agent,
-            call: { runId, callId: api.callId, actor, approval },
+            call: { runId, callId: api.callId, actor, approval, origin: options.getOrigin?.() },
           },
           context.abortSignal,
           mcpInput,

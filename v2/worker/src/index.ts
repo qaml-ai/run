@@ -37,11 +37,19 @@ import {
   validateRefName,
 } from "./lib/repo-diff.ts";
 import {
+  channelEvents,
   channelUsesAuthorizationSignature,
   createChannelRecord,
   deleteChannelRecord,
+  getChannelRecord,
+  handleAdapterInbound,
   handleChannelInbound,
   listChannelRecords,
+  pairChannel,
+  testChannel,
+  updateChannelRecord,
+  wantsStream,
+  type ChannelCreateBody,
 } from "./channels.ts";
 import {
   hashPassword,
@@ -139,6 +147,7 @@ import {
 } from "./webhooks.ts";
 
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway };
+export { ChannelDO } from "./channels/channel-do.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
 
@@ -1916,44 +1925,68 @@ app.post("/v2/voice/providers/elevenlabs/tools/:tool", (c) => handleElevenLabsTo
 app.get("/v2/admin/voice/elevenlabs", (c) => handleAdminElevenLabsDiagnostics(c));
 app.post("/v2/admin/voice/elevenlabs/reset", (c) => handleAdminElevenLabsReset(c));
 
-app.post("/v2/channels", async (c) => {
+async function channelAuth(c: { env: Env; req: { raw: Request } }) {
   const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
   if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
-  const body = (await c.req.json()) as {
-    id?: string;
-    kind?: "slack" | "email" | "http";
-    name?: string;
-    definition?: string;
-    agentConfig?: AgentUpsertInput;
-    outboundUrl?: string;
-    secret?: string;
-    webhookSettings?: ChannelWebhookSettings;
-  };
+  return auth;
+}
+
+app.post("/v2/channels", async (c) => {
+  const auth = await channelAuth(c);
+  const body = (await c.req.json()) as ChannelCreateBody;
   if (body.id !== undefined && auth.kind !== "admin") {
     throw new ApiError(403, "forbidden", "Only an admin can specify a channel ID");
   }
-  const created = await createChannelRecord(c.env, auth.tenantId, body);
+  const created = await createChannelRecord(c.env, auth.tenantId, body, c.req.raw);
   return c.json(created, 201);
 });
 
 app.get("/v2/channels", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
-  assertTenantScope(auth);
-  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
-  const channels = await listChannelRecords(c.env, auth.tenantId);
+  const auth = await channelAuth(c);
+  const channels = await listChannelRecords(c.env, auth.tenantId, c.req.raw);
   return c.json({ channels });
 });
 
+app.get("/v2/channels/:id", async (c) => {
+  const auth = await channelAuth(c);
+  return c.json(await getChannelRecord(c.env, auth.tenantId, c.req.param("id"), c.req.raw));
+});
+
+app.patch("/v2/channels/:id", async (c) => {
+  const auth = await channelAuth(c);
+  const body = (await c.req.json()) as ChannelCreateBody & { status?: "active" | "disabled" };
+  return c.json(await updateChannelRecord(c.env, auth.tenantId, c.req.param("id"), body, c.req.raw));
+});
+
 app.delete("/v2/channels/:id", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
-  assertTenantScope(auth);
-  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
-  const deleted = await deleteChannelRecord(c.env, auth.tenantId, c.req.param("id"));
-  if (!deleted) {
+  const auth = await channelAuth(c);
+  const result = await deleteChannelRecord(c.env, auth.tenantId, c.req.param("id"));
+  if (!result.deleted) {
     throw new ApiError(404, "not_found", "Channel not found");
   }
-  return c.json({ deleted: true });
+  return c.json(result);
+});
+
+app.post("/v2/channels/:id/pair", async (c) => {
+  const auth = await channelAuth(c);
+  return c.json(await pairChannel(c.env, auth.tenantId, c.req.param("id")), 201);
+});
+
+app.get("/v2/channels/:id/events", async (c) => {
+  const auth = await channelAuth(c);
+  const limit = Number(c.req.query("limit") ?? "100");
+  const before = c.req.query("before");
+  return c.json(await channelEvents(c.env, auth.tenantId, c.req.param("id"), {
+    limit: Number.isFinite(limit) ? limit : 100,
+    ...(before && /^\d+$/.test(before) ? { before: Number(before) } : {}),
+  }));
+});
+
+app.post("/v2/channels/:id/test", async (c) => {
+  const auth = await channelAuth(c);
+  const body = (await c.req.json().catch(() => ({}))) as { text?: unknown };
+  return c.json(await testChannel(c.env, auth.tenantId, c.req.param("id"), body.text));
 });
 
 const MAX_CHANNEL_WEBHOOK_BYTES = 1024 * 1024; // 1 MiB
@@ -2046,17 +2079,30 @@ app.on("POST", ["/channels/webhook/:id", "/v2/channels/:id/inbound"], async (c) 
       if (!(await channelUsesAuthorizationSignature(c.env, c.req.param("id")))) throw error;
     }
   }
+  const channelId = c.req.param("id");
+  // Telegram, Slack: verified, recorded and acknowledged by the ChannelDO, then run.
+  const adapterResponse = await handleAdapterInbound(c.env, channelId, rawBody, c.req.raw, authedTenantId);
+  if (adapterResponse) return adapterResponse;
   const isLegacyWebhook = c.req.path.startsWith("/channels/webhook/");
+  const stream = !isLegacyWebhook && wantsStream(c.req.raw);
   const out = await handleChannelInbound(
     c.env,
-    c.req.param("id"),
+    channelId,
     rawBody,
     c.req.raw.headers,
     authedTenantId,
     // Legacy v1 webhook receivers (e.g. external cron/NAS radars) expect an
     // immediate 202 Accepted while multi-agent runs execute durably in AgentDO.
-    { wait: !isLegacyWebhook },
+    // A streamed reply starts the run without waiting and returns its events.
+    { wait: !isLegacyWebhook && !stream },
   );
+  if (stream && typeof out.agentId === "string" && typeof out.runId === "string" && out.duplicate !== true) {
+    const upstream = await bridgeEvents(getAgentStub(c.env, out.agentId), { after: 0, runId: out.runId, follow: true }, c.req.raw.signal);
+    const streamed = new Response(upstream.body, upstream);
+    streamed.headers.set("X-CamelRun-Run", out.runId);
+    streamed.headers.set("X-CamelRun-Agent-Key", String(out.agentKey ?? ""));
+    return streamed;
+  }
   // Preserve Slack's challenge response; accepted deliveries use HTTP 202 on both URLs.
   return c.json(out, typeof out.challenge === "string" ? 200 : 202);
 });

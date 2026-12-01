@@ -86,6 +86,7 @@
         "name": "AGENT_DO",
         "class_name": "AgentDO"
       },
+      { "name": "CHANNEL_DO", "class_name": "ChannelDO" },
       {
         "name": "VOICE_CALL_DO",
         "class_name": "VoiceCallDO"
@@ -139,7 +140,8 @@
       ]
     },
     { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
-    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] },
+    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
   ],
   "account_id": "85bbd288051330fb51ee1c86031a299b",
   "keep_vars": true,
