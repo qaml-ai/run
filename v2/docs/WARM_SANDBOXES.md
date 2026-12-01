@@ -42,7 +42,7 @@ container is destroyed with it, like a cold-booted one. A fresh slot replaces ev
 ready slot (`poolHeartbeat`, which also keeps the container's 10-minute orphan alarm away), drops dead ones, trims
 extras, and recycles a slot after 30 minutes unclaimed, so a new image reaches the pool within half an hour of a deploy.
 
-**Size and placement.** Production sets `WARM_POOL_SIZE=4`; pilot and staging use the default. `WARM_POOL_SIZE` is unset = 2, `0` = off, at most 20; anything else is logged
+**Size and placement.** Production sets `WARM_POOL_SIZE=2`; pilot and staging use the default (also 2). `WARM_POOL_SIZE` is unset = 2, `0` = off, at most 20; anything else is logged
 (`camelfs_warm_pool_config_invalid`) and treated as 0. There is one pool per deployment. A slot's Durable Object is
 created next to the manager, or at `CAMELFS_WARM_POOL_LOCATION` (a location hint such as `wnam`) when set; a cold
 container is created next to its lineage DO instead. Per-region pools need the boot to know its caller's region,
@@ -51,7 +51,7 @@ which the lineage DO does not; that is a follow-up.
 **Cost.** Containers bill memory and disk for every second they run, and CPU only for active use (Cloudflare list
 price, 2026-11: $0.0000025 per GiB-second, $0.00000007 per GB-second, $0.000020 per active vCPU-second). An idle
 `standard-1` (1/2 vCPU, 4 GiB, 8 GB) costs about $0.038 an hour, so the pool costs at most
-`WARM_POOL_SIZE` × $0.038 an hour (about $110 a month at production's 4, $55 at the default 2), plus the overlap while a claimed slot is
+`WARM_POOL_SIZE` × $0.038 an hour (about $55 a month at production's 2; $110 at 4), plus the overlap while a claimed slot is
 replaced. The platform pays it: a pooled container is not VM time for any tenant.
 
 ## Keep-warm (`CAMELFS_VM_KEEPWARM_S`)
@@ -87,7 +87,7 @@ own VM, and that boot claims a pool container when one is ready, so it is only a
 A prewarm boots a VM that a run may never use (it is reaped after the idle timeout, at the platform's cost) and takes a
 pool slot for it. Once the pool covers boots on its own, prewarm is only cost. The plan:
 
-1. Deploy with `CAMELFS_PREWARM=on` and `WARM_POOL_SIZE=4`.
+1. Deploy with `CAMELFS_PREWARM=on` and `WARM_POOL_SIZE=2`.
 2. Watch the `vm_boot` hit rate (query above) for a day. Prewarm boots count too; they claim like any boot.
 3. When the hit rate (`hit` / (`hit` + `miss`)) is at least 95% over a day, set `CAMELFS_PREWARM=off` and keep watching
    the rate and the first bash command's wait (`camelfs_exec_vm_wait`). Raise `WARM_POOL_SIZE` instead if misses rise.
