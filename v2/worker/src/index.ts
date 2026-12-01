@@ -83,6 +83,7 @@ import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from ".
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
+import { handleLanggraphImport } from "./compat/langgraph/import.ts";
 import {
   handleAdminElevenLabsDiagnostics,
   handleAdminElevenLabsReset,
@@ -1509,6 +1510,12 @@ app.get("/v2/agents/:idOrKey/history", async (c) => {
   const limit = c.req.query("limit") ? Number(c.req.query("limit")) : 50;
   return c.json(await stub.getHistory({ after, limit, before }));
 });
+
+// LangGraph Agent Server / Deep Agents importer (compat/langgraph). It writes through these same /v2 routes with the
+// caller's own key, so it gets their auth, scopes and quotas.
+app.post("/v2/import/langgraph", (c) =>
+  handleLanggraphImport(c.req.raw, c.env, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))),
+);
 
 app.post("/v2/agents/:idOrKey/import-history", async (c) => {
   const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
