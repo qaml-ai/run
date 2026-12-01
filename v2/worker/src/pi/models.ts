@@ -1160,6 +1160,39 @@ function imageRequestFetch(transport: typeof fetch, codex: boolean): typeof fetc
   };
 }
 
+/** pi-ai's message for an OpenAI/Azure Responses `response.failed` event that carried no error and no reason. */
+const NO_ERROR_DETAILS = "Unknown error (no error details in response)";
+
+/**
+ * What a `response.failed` event says besides its (missing) error: the response id (which the provider can trace),
+ * its status, how much output it had, and which other fields it set (names only, never values). Azure sent 16 of
+ * these to one tenant in the 48 hours to 2026-12-01 and the run said only "Unknown error".
+ */
+export function describeFailedResponse(event: unknown): string | undefined {
+  if (!event || typeof event !== "object") return undefined;
+  const { type, response } = event as { type?: unknown; response?: unknown };
+  if (type !== "response.failed" || !response || typeof response !== "object") return undefined;
+  const r = response as Record<string, unknown>;
+  const parts: string[] = [];
+  if (typeof r.id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(r.id)) parts.push(`response ${r.id}`);
+  if (typeof r.status === "string" && /^[a-z_]{1,40}$/.test(r.status)) parts.push(`status ${r.status}`);
+  parts.push(`${Array.isArray(r.output) ? r.output.length : 0} output items`);
+  const usage = r.usage as { output_tokens?: unknown } | null | undefined;
+  if (usage && typeof usage.output_tokens === "number") parts.push(`${usage.output_tokens} output tokens`);
+  return parts.join(", ");
+}
+
+/** The top-level fields a failed response set, by name, for the log line (values may hold user content). */
+function failedResponseFieldNames(event: unknown): string[] {
+  const response = (event as { response?: unknown } | null)?.response;
+  if (!response || typeof response !== "object") return [];
+  return Object.entries(response as Record<string, unknown>)
+    .filter(([, v]) => v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0))
+    .map(([k]) => k)
+    .filter((k) => /^[A-Za-z0-9_]{1,64}$/.test(k))
+    .slice(0, 40);
+}
+
 /** Resolves after `ms`, or as soon as `signal` aborts (the next attempt then sees the abort). */
 function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
@@ -1345,9 +1378,18 @@ export function wrapStreamsWithOverrides(
           let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
           let finalMsg: AssistantMessage | undefined;
+          let failedResponseEvent: unknown;
+          const callerStreamEvent = attemptOptions?.onProviderStreamEvent;
+          const observedOptions = {
+            ...(attemptOptions ?? {}),
+            onProviderStreamEvent: async (data: unknown, eventModel: Model<Api>) => {
+              if ((data as { type?: unknown } | null)?.type === "response.failed") failedResponseEvent = data;
+              await callerStreamEvent?.(data, eventModel);
+            },
+          } as typeof attemptOptions;
           try {
             const adapted = await adapt(
-              attemptModel, context, attemptOptions,
+              attemptModel, context, observedOptions,
               attempt === 0 ? undefined : new Set(included),
               attemptIncluded,
             );
@@ -1388,6 +1430,16 @@ export function wrapStreamsWithOverrides(
             failure = errorEvent(err);
           }
 
+          if (failure && failedResponseEvent !== undefined && failure.error.errorMessage?.includes(NO_ERROR_DETAILS)) {
+            const detail = describeFailedResponse(failedResponseEvent);
+            if (detail) failure.error.errorMessage = `${failure.error.errorMessage} (${detail})`;
+            console.warn(JSON.stringify({
+              event: "model_response_failed_without_error",
+              tenantId: imageStorage.tenantId,
+              model: `${model.provider}/${model.id}`,
+              fields: failedResponseFieldNames(failedResponseEvent),
+            }));
+          }
           if (failure) {
             const errMsg = failure.error.errorMessage ?? "";
             const aborted = options?.signal?.aborted || failure.reason === "aborted" ||
