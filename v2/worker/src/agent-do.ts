@@ -2872,7 +2872,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network">> & {
+      builtinTools?: string[] | null;
+      network?: AgentConfig["network"] | null;
       browser?: AgentConfig["browser"] | null;
       search?: AgentConfig["search"] | null;
       id: string;
@@ -2925,6 +2927,12 @@ export class AgentDO extends DurableObject<Env> {
       builtins: incoming.builtins ?? existing?.builtins ?? [],
       ...((incoming.approvalRequired ?? existing?.approvalRequired)?.length
         ? { approvalRequired: [...(incoming.approvalRequired ?? existing?.approvalRequired ?? [])] }
+        : {}),
+      ...((incoming.builtinTools !== undefined ? incoming.builtinTools : existing?.builtinTools)
+        ? { builtinTools: [...(incoming.builtinTools !== undefined ? incoming.builtinTools : existing?.builtinTools)!] }
+        : {}),
+      ...((incoming.network !== undefined ? incoming.network : existing?.network)
+        ? { network: (incoming.network !== undefined ? incoming.network : existing?.network)! }
         : {}),
       skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
       queue: {
@@ -3274,6 +3282,8 @@ export class AgentDO extends DurableObject<Env> {
       toolIdentity: cfg.toolIdentity,
       builtins: cfg.builtins,
       approvalRequired: cfg.approvalRequired ?? [],
+      ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
+      ...(cfg.network ? { network: cfg.network } : {}),
       skills: cfg.skills ?? [],
       queue: cfg.queue,
       repoId: cfg.repoId,

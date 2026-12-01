@@ -24,12 +24,13 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { CamelfsBlobGateway, CamelfsContainerDO, getWarmPoolManager } from "./camelfs/container-do.ts";
+import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway, getWarmPoolManager } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
+import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -150,7 +151,7 @@ import {
   processEventsQueueBatch,
 } from "./webhooks.ts";
 
-export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway };
+export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway };
 export { ChannelDO } from "./channels/channel-do.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
@@ -1284,6 +1285,22 @@ function normalizeApprovalRequired(raw: unknown): string[] {
   return [...out];
 }
 
+/** `builtinTools`: up to 256 builtin tool names; `null` clears the list. */
+function normalizeBuiltinTools(raw: unknown): string[] | null {
+  if (raw === null) return null;
+  if (!Array.isArray(raw) || raw.length > 256) {
+    throw new ApiError(400, "invalid_request", "`builtinTools` must be an array of at most 256 tool names, or null");
+  }
+  const out = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(entry)) {
+      throw new ApiError(400, "invalid_request", "`builtinTools` entries are builtin tool names");
+    }
+    out.add(entry);
+  }
+  return [...out];
+}
+
 async function getAgentTarget(
   env: Env,
   req: Request,
@@ -1360,6 +1377,12 @@ export async function upsertKeyedAgent(
   }
   if (input.approvalRequired !== undefined) {
     input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
+  }
+  if (input.builtinTools !== undefined) {
+    input.builtinTools = normalizeBuiltinTools(input.builtinTools);
+  }
+  if (input.network !== undefined) {
+    input.network = normalizeNetworkPolicy(input.network);
   }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
@@ -1463,6 +1486,18 @@ export async function upsertKeyedAgent(
         toolIdentity: identity,
         builtins: input.builtins ?? defCfg?.builtins,
         approvalRequired: input.approvalRequired ?? defCfg?.approvalRequired,
+        builtinTools:
+          input.builtinTools !== undefined
+            ? input.builtinTools
+            : defCfg?.builtinTools !== undefined
+              ? normalizeBuiltinTools(defCfg.builtinTools)
+              : undefined,
+        network:
+          input.network !== undefined
+            ? input.network
+            : defCfg?.network !== undefined
+              ? normalizeNetworkPolicy(defCfg.network)
+              : undefined,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
         queue: queueCfg,
         repoId: prep.repoId,

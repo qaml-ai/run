@@ -4,6 +4,36 @@ import { TOOL_SEARCH_TOOL_NAME } from "@earendil-works/pi-durable/tool-search";
 import { ApiError } from "../worker/src/types.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "../worker/src/pi/workflow-guards.ts";
 
+test("filterEnabledToolEntries registers only the builtin tools listed in builtinTools", () => {
+  const registered = ["read", "write", "edit", "list_files", "grep_files", "delete_file", "repo_restore", "view_image", "bash", "web_fetch"].map(
+    (name) => ({ extension: { name: name === "web_fetch" ? "camelrun-custom-and-web" : "coding" }, tool: { name } }),
+  );
+  registered.push({ extension: { name: "camelrun-custom-and-web" }, tool: { name: "lookup" } });
+  registered.push({ extension: { name: "camelrun-mcp" }, tool: { name: "docs__search" } });
+  const cfg = {
+    builtins: ["files", "bash", "web_fetch"] as const,
+    tools: [{ name: "lookup" }],
+    skills: [],
+    mcpServers: [{ name: "docs", url: "https://mcp.example.com" }],
+  };
+  const all = filterEnabledToolEntries(registered, { ...cfg, builtins: [...cfg.builtins] }, { hasCodemodeSandbox: false });
+  assert.equal(all.length, registered.length, "without builtinTools every tool of the enabled suites is there");
+  const readOnly = filterEnabledToolEntries(
+    registered,
+    { ...cfg, builtins: [...cfg.builtins], builtinTools: ["read", "view_image"] },
+    { hasCodemodeSandbox: false },
+  );
+  // Custom and MCP tools are not builtin: builtinTools leaves them alone.
+  assert.deepEqual(readOnly.map((t) => t.tool.name).sort(), ["docs__search", "lookup", "read", "view_image"]);
+  // A listed tool still needs its suite.
+  const noSuite = filterEnabledToolEntries(
+    registered,
+    { ...cfg, builtins: ["bash"], builtinTools: ["read", "bash"] },
+    { hasCodemodeSandbox: false },
+  );
+  assert.deepEqual(noSuite.map((t) => t.tool.name).sort(), ["bash", "docs__search", "lookup"]);
+});
+
 test("filterEnabledToolEntries enforces builtins, custom tools, skills, MCP, codemode, and deferred tool_search", () => {
   const registered = [
     { extension: { name: "coding" }, tool: { name: "read" } },

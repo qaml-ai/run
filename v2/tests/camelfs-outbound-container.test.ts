@@ -14,10 +14,10 @@ const blobHash = (content: string) => createHash("sha256").update(`blob ${Buffer
 
 // Explicitly opt into Docker. Use a locally built Dockerfile.cf-container image;
 // normal TS suites neither start Docker nor download a container image.
-test("V2-L4: real container curl is intercepted into its own durable lineage", {
-  skip: image ? false : "set CAMELFS_TEST_CONTAINER_IMAGE to a local Dockerfile.cf-container image",
-  timeout: 120_000,
-}, async (t) => {
+type Call = <T = { exitCode: number; stdout: string; stderr: string }>(lineage: string, action: string, body?: unknown) => Promise<T>;
+
+/** Bundles the fixture worker and starts it in Miniflare with real containers; stops `lineages` when the test ends. */
+async function startRuntime(t: import("node:test").TestContext, lineages: string[]): Promise<Call> {
   execFileSync("docker", ["image", "inspect", image!], { stdio: "pipe" });
   const dir = mkdtempSync(join(tmpdir(), "camelfs-real-outbound-"));
   let worker: Miniflare | undefined;
@@ -65,6 +65,7 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
         exports: {
           CamelfsBlobGateway: { type: "worker" },
           TenantDO: { type: "durable-object", storage: "sqlite" },
+          CamelfsEgressGateway: { type: "worker" },
           CamelfsLineageDO: { type: "durable-object", storage: "sqlite" },
           CamelfsContainerDO: {
             type: "durable-object", storage: "sqlite",
@@ -90,7 +91,7 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
     },
     telemetry: { enabled: false },
   });
-  const call = async <T = { exitCode: number; stdout: string; stderr: string }>(lineage: string, action: string, body = {}) => {
+  const call: Call = async <T,>(lineage: string, action: string, body: unknown = {}) => {
     const res = await runtime.dispatchFetch(`http://fixture.test/_fixture/${lineage}/${action}`, {
       method: "POST", body: JSON.stringify(body),
     });
@@ -99,8 +100,16 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
   };
   // Stop through the production owner-driven path even if an assertion fails.
   stopContainers = async () => {
-    for (const lineage of ["alice", "bob"]) await call(lineage, "stop").catch(() => {});
+    for (const lineage of lineages) await call(lineage, "stop").catch(() => {});
   };
+  return call;
+}
+
+test("V2-L4: real container curl is intercepted into its own durable lineage", {
+  skip: image ? false : "set CAMELFS_TEST_CONTAINER_IMAGE to a local Dockerfile.cf-container image",
+  timeout: 120_000,
+}, async (t) => {
+  const call = await startRuntime(t, ["alice", "bob"]);
   for (const lineage of ["alice", "bob"]) await call(lineage, "seed");
   const curl = async (lineage: string, hash: string, spoofLineage?: string) => {
     const result = await call(lineage, "curl", { hash, spoofLineage });
@@ -119,4 +128,49 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
   assert.equal(await curl("alice", "f".repeat(64)), "\n404");
   await call("alice", "stop");
   assert.equal(await curl("alice", aliceHash), "alice-private\n200", "interception is reinstalled after container restart");
+});
+
+// Side-by-side finding 2026-12-01: `networking: limited` with no allowed host still let `curl example.com` through.
+// A limited VM starts with its internet off and only CamelfsEgressGateway forwards, for allowed hosts.
+test("limited networking: allowed hosts are reachable, everything else is blocked (raw IPs, other ports, DNS)", {
+  skip: image ? false : "set CAMELFS_TEST_CONTAINER_IMAGE to a local Dockerfile.cf-container image",
+  timeout: 240_000,
+}, async (t) => {
+  const call = await startRuntime(t, ["carol", "dave"]);
+  const curl = (url: string) => `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' ${url}`;
+  // carol: allowedHosts ["example.com"] (fixtures/camelfs-outbound-worker.ts); dave: unrestricted.
+  const [httpsAllowed, httpAllowed, otherHost, subdomain, httpIp, httpsIp, otherPort, rawTcp, udpDns, sshPort, hostSpoof] =
+    await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("carol", "shell", {
+      commands: [
+        curl("https://example.com/"),
+        curl("http://example.com/"),
+        curl("https://example.org/"),
+        curl("https://www.example.com/"),
+        curl("http://1.1.1.1/"),
+        curl("https://1.1.1.1/"),
+        curl("http://example.com:8080/"),
+        "timeout 10 bash -c 'echo > /dev/tcp/1.1.1.1/53' && echo open",
+        // A DNS query straight to a public resolver: no answer comes back.
+        `timeout 10 python3 -c "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(5);s.sendto(bytes.fromhex('abcd01000001000000000000076578616d706c65036f72670000010001'),('8.8.8.8',53));print(len(s.recv(512)))"`,
+        "timeout 10 bash -c 'echo > /dev/tcp/github.com/22' && echo open",
+        // The TLS name is allowed but the Host header (what the gateway forwards to) is not.
+        `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --connect-to example.org:443:example.com:443 https://example.org/`,
+      ],
+    });
+  assert.equal(httpsAllowed!.stdout, "200", `HTTPS to an allowed host verifies through the interception CA: ${httpsAllowed!.stderr}`);
+  assert.equal(httpAllowed!.stdout, "200", httpAllowed!.stderr);
+  assert.equal(otherHost!.stdout, "403", "another host gets the gateway's 403");
+  assert.equal(subdomain!.stdout, "403", "an exact host does not cover its subdomains");
+  assert.equal(httpIp!.stdout, "403", "plain HTTP to an IP address is refused");
+  assert.notEqual(httpsIp!.exitCode, 0, "HTTPS to an IP address has no route");
+  assert.notEqual(otherPort!.stdout, "200", "other ports have no route");
+  assert.ok(!rawTcp!.stdout.includes("open"), "raw TCP has no route");
+  assert.notEqual(udpDns!.exitCode, 0, `DNS to a public resolver gets no answer: ${udpDns!.stdout}`);
+  assert.ok(!sshPort!.stdout.includes("open"), "ssh (git over ssh) has no route");
+  assert.equal(hostSpoof!.stdout, "403", "the forwarded host is checked, not the TLS server name");
+
+  const [open] = await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("dave", "shell", {
+    commands: [curl("https://example.org/")],
+  });
+  assert.equal(open!.stdout, "200", `unrestricted VMs keep today's egress: ${open!.stderr}`);
 });

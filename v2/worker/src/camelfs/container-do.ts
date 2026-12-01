@@ -2,6 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
+import { hostMatches, sandboxAllowedHosts, type NetworkPolicy } from "../lib/network-policy.ts";
 
 declare global {
   namespace Cloudflare {
@@ -10,6 +11,10 @@ declare global {
 }
 
 const BLOB_HOST = "camelfs.internal";
+/** The VM's sandbox allowed hosts (sorted), or null for unrestricted; fixed by `initializeLineage`. */
+const NETWORK_KEY = "egress-allowed-hosts-v1";
+/** The egress the running container was started with ("" unrestricted, `limited:<hosts>`). */
+const STARTED_EGRESS_KEY = "egress-started-v1";
 const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
 const DAEMON_PROTOCOL = 3;
 
@@ -26,6 +31,60 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
     return ns.get(ns.idFromString(this.ctx.props.containerId)).readBlob(match[1]!);
   }
 }
+
+/** The page a blocked request gets: 403 naming the host, as Claude Managed Agents answers. */
+function egressBlocked(host: string, why: string): Response {
+  return new Response(`camelRun blocked this request: ${why} (${host.slice(0, 253)})\n`, {
+    status: 403,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Camelrun-Egress": "blocked" },
+  });
+}
+
+/**
+ * Every HTTP and HTTPS request a limited-network container makes lands here (`interceptAllOutboundHttp` and
+ * `interceptOutboundHttps("*")` with the container's internet off). It forwards a request only when the URL's host
+ * is allowed; the URL comes from the Host header, which the container controls, so that is what is checked (not the
+ * TLS server name). Redirects go back to the container, whose next request is checked again. The allowed hosts come
+ * from props, which only the platform's outbound binding supplies.
+ */
+export class CamelfsEgressGateway extends WorkerEntrypoint<Env, { allowedHosts: string[] }> {
+  async fetch(request: Request): Promise<Response> {
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return egressBlocked("?", "the request has no valid URL");
+    }
+    const host = url.hostname.toLowerCase();
+    if (url.protocol !== "http:" && url.protocol !== "https:") return egressBlocked(host, "only HTTP and HTTPS can leave the sandbox");
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return egressBlocked(host, "IP addresses are not allowed hosts");
+    if (url.username || url.password) return egressBlocked(host, "URLs with credentials are not allowed");
+    if (!hostMatches(host, this.ctx.props.allowedHosts ?? [])) {
+      return egressBlocked(host, "host is not in this environment's allowed hosts");
+    }
+    return fetch(new Request(request, { redirect: "manual" }));
+  }
+}
+
+/** Where a limited-network container's interception CA is installed, world-readable, for the tenant's runtimes. */
+export const EGRESS_CA_PATH = "/usr/local/share/ca-certificates/cloudflare-containers-ca.crt";
+const PLATFORM_CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+const SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
+
+/**
+ * Shell environment for a limited-network VM: every HTTPS connection is terminated by the platform with the
+ * interception CA, so the tools that keep their own CA bundle are pointed at the system one (which has it).
+ */
+export const LIMITED_EGRESS_SHELL_ENV: Readonly<Record<string, string>> = {
+  SSL_CERT_FILE: SYSTEM_CA_BUNDLE,
+  CURL_CA_BUNDLE: SYSTEM_CA_BUNDLE,
+  REQUESTS_CA_BUNDLE: SYSTEM_CA_BUNDLE,
+  PIP_CERT: SYSTEM_CA_BUNDLE,
+  GIT_SSL_CAINFO: SYSTEM_CA_BUNDLE,
+  CARGO_HTTP_CAINFO: SYSTEM_CA_BUNDLE,
+  npm_config_cafile: SYSTEM_CA_BUNDLE,
+  NODE_EXTRA_CA_CERTS: EGRESS_CA_PATH,
+};
 
 /**
  * CamelfsContainerDO wraps a single Cloudflare Container (`ctx.container`)
@@ -127,9 +186,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
    * (and so one lineage) for its whole life: a container is single-use, and a second VM is refused. A warm-pool
-   * container must have been started by the pool and never bound before.
+   * container must have been started by the pool and never bound before. `network` fixes the VM's egress for the
+   * container's whole life (every start reads it); a pooled container was started with open egress, so it never takes
+   * a limited VM.
    */
-  async initializeLineage(vmId: string): Promise<void> {
+  async initializeLineage(vmId: string, network?: NetworkPolicy | null): Promise<void> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
     if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
@@ -139,13 +200,40 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (bound && bound !== vmId) {
       throw new ApiError(409, "container_already_used", "A container serves one VM only; this one already served another");
     }
+    const hosts = network ? sandboxAllowedHosts(network) : null;
+    if (hosts && vmPoolSlot(vmId)) {
+      throw new ApiError(409, "pool_slot_network", "A warm-pool container starts with open egress; a limited-network VM boots its own");
+    }
     if (!bound && vmPoolSlot(vmId) && (await this.ctx.storage.get<string>(POOL_STATE_KEY)) !== "ready") {
       throw new ApiError(409, "pool_slot_not_ready", "This warm-pool container was not started by the pool");
     }
     const previous = await this.ctx.storage.get<string>("blob-lineage-v1");
     if (previous && previous !== lineage) throw new Error("Container lineage cannot change");
+    const keyOf = (h: string[] | null) => (h ? `limited:${h.join(",")}` : "");
+    if (bound && keyOf(await this.allowedHosts()) !== keyOf(hosts)) {
+      throw new ApiError(409, "vm_network_changed", "A VM's network policy cannot change; boot a new VM");
+    }
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
-    if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed" });
+    if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts });
+  }
+
+  /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
+  private async allowedHosts(): Promise<string[] | null> {
+    return (await this.ctx.storage.get<string[] | null>(NETWORK_KEY)) ?? null;
+  }
+
+  /**
+   * Limited egress: the container's internet is off and every HTTP (port 80) and HTTPS (port 443) request goes to
+   * CamelfsEgressGateway. Registered after the blob host so `camelfs.internal` keeps its own handler. HTTPS
+   * intercepts must exist before start() so the platform writes the interception CA the container trusts.
+   */
+  protected async interceptEgress(
+    container: Pick<Container, "interceptAllOutboundHttp" | "interceptOutboundHttps">,
+    allowedHosts: string[],
+  ): Promise<void> {
+    const gateway = this.ctx.exports.CamelfsEgressGateway({ props: { allowedHosts } });
+    await container.interceptAllOutboundHttp(gateway);
+    await container.interceptOutboundHttps("*", gateway);
   }
 
   // ---- Warm pool: one slot container ----
@@ -168,7 +256,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       // Local daemon override (tests): the router starts one daemon per container key on its first request.
       await this.overrideHealthz(key);
     } else {
-      await this.ensureStarted({ enableInternet: true });
+      await this.ensureStarted();
     }
     await this.ctx.storage.put(POOL_STATE_KEY, "ready");
     await this.armOrphanAlarm();
@@ -342,14 +430,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
   }
 
-  private ensureStarted(opts?: { enableInternet?: boolean }) {
+  private ensureStarted() {
     if (!this.starting) {
-      this.starting = this.startContainer(opts).finally(() => { this.starting = undefined; });
+      this.starting = this.startContainer().finally(() => { this.starting = undefined; });
     }
     return this.starting;
   }
 
-  private async startContainer(opts?: { enableInternet?: boolean }): Promise<{
+  private async startContainer(): Promise<{
     controlToken: string;
     container: Container;
     coldStarted: boolean;
@@ -366,10 +454,17 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // Old images cannot use the fixed internal host. Replace them, including warm instances
     // whose old DO already persisted an authentication token.
     if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await container.destroy();
+    const allowedHosts = await this.allowedHosts();
+    const egressKey = allowedHosts ? `limited:${allowedHosts.join(",")}` : "";
+    // A container started under other egress settings (enableInternet is fixed at start) is replaced.
+    if (container.running && (await this.ctx.storage.get<string>(STARTED_EGRESS_KEY) ?? "") !== egressKey) {
+      await container.destroy();
+    }
     // Destroy clears interception. Install after any stop and again after a DO code update.
     // Only the platform supplies this DO's identity; VM requests cannot change it.
     if (!container.running || !this.blobInterceptorRegistered) {
       await this.interceptBlobRequests(container);
+      if (allowedHosts) await this.interceptEgress(container, allowedHosts);
       this.blobInterceptorRegistered = true;
     }
     if (!container.running) {
@@ -379,7 +474,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       const images = (container as unknown as { images?: Record<string, string> }).images;
       const imageRef = images?.camelfs ?? (images ? Object.values(images)[0] : undefined);
       const startOpts: Record<string, unknown> = {
-        enableInternet: opts?.enableInternet ?? true,
+        // Limited egress: nothing leaves but what an intercept handles (no other protocol, no raw IP, and DNS answers
+        // only intercepted names).
+        enableInternet: allowedHosts === null,
         env: { CAMELFS_DAEMON_TOKEN: controlToken },
       };
       if (imageRef) {
@@ -388,9 +485,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       const instanceType = this.env.CAMELFS_CONTAINER_INSTANCE || "standard-1";
       startOpts.instance = instanceType;
       container.start(startOpts as Parameters<Container["start"]>[0]);
+      await this.ctx.storage.put(STARTED_EGRESS_KEY, egressKey);
 
       try {
         const execReadyMs = await this.waitForDaemon(container, t0, controlToken);
+        if (allowedHosts) await this.trustEgressCa(container);
         await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
         const bootMs = Date.now() - t0;
         // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
@@ -420,6 +519,29 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }
     }
     return { container, controlToken: controlToken!, coldStarted: false, bootMs: 0, execReadyMs: 0 };
+  }
+
+  /**
+   * Adds the platform's interception CA to the system trust store (as root, before any tenant command runs), so
+   * HTTPS to an allowed host verifies. A container that cannot trust it fails to start rather than run half-broken.
+   */
+  protected async trustEgressCa(container: Container): Promise<void> {
+    const script =
+      `set -e; test -s ${PLATFORM_CA_PATH}; install -m 0644 ${PLATFORM_CA_PATH} ${EGRESS_CA_PATH}; ` +
+      `update-ca-certificates >/dev/null 2>&1; grep -q . ${SYSTEM_CA_BUNDLE}`;
+    const exec = (container as unknown as {
+      exec?: (argv: string[], opts?: { signal?: AbortSignal; stdout?: string; stderr?: string }) => Promise<{ exitCode: Promise<number> }>;
+    }).exec;
+    if (!exec) throw new ApiError(502, "egress_ca_unavailable", "The container cannot run the CA setup for limited networking");
+    const proc = await exec.call(container, ["/bin/sh", "-c", script], {
+      signal: AbortSignal.timeout(30_000),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const rc = await proc.exitCode;
+    if (rc !== 0) {
+      throw new ApiError(502, "egress_ca_unavailable", `Installing the interception CA for limited networking exited with ${rc}`);
+    }
   }
 
   private async waitForDaemon(container: Container, t0: number, controlToken: string): Promise<number> {
@@ -532,9 +654,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     await this.armOrphanAlarm(bound + 60_000);
-    const { container, controlToken, coldStarted, bootMs, execReadyMs } = await this.ensureStarted({
-      enableInternet: true,
-    });
+    const { container, controlToken, coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
     const tcp = container.getTcpPort(this.port);
     const res = await tcp.fetch(`http://container${path}`, {
       method,
@@ -575,6 +695,8 @@ export async function callContainerDaemon<T>(
   path: string,
   method: "GET" | "POST" = "POST",
   payload?: unknown,
+  /** `/mount` only: the VM's network policy, fixed for its life. */
+  mount?: { network?: NetworkPolicy | null },
 ): Promise<T> {
   const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
   const timeoutMs = daemonCallTimeoutMs(path, payload);
@@ -585,7 +707,11 @@ export async function callContainerDaemon<T>(
   const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKey));
   // Bind before the VM can start fetching. Later exec/collect/ack calls keep the immutable
   // binding and need no additional inter-DO RPC on their request path.
-  if (containerStub && path === "/mount") await containerStub.initializeLineage(vmId);
+  if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
+    // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
+    throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
+  }
+  if (containerStub && path === "/mount") await containerStub.initializeLineage(vmId, mount?.network ?? null);
 
   if (env.CAMELFS_CONTAINER_URL) {
     if (!env.CAMELFS_CONTAINER_TOKEN) {

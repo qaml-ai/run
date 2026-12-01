@@ -1,0 +1,169 @@
+/**
+ * An agent's network policy (`AgentConfig.network`). Without one an agent has unrestricted egress. With one:
+ *
+ * - the workspace sandbox (bash) reaches only `allowedHosts`, plus the package-manager hosts below when
+ *   `packageManagers` is true. The container starts with its internet off and every HTTP and HTTPS request goes
+ *   through `CamelfsEgressGateway`, which forwards only allowed hosts. Nothing else leaves the container: no other
+ *   protocol, no raw IP, and DNS answers only for intercepted names (Cloudflare Containers outbound traffic).
+ * - `web_fetch` fetches only `allowedHosts` (each redirect hop too) and `web_search` returns only results on them.
+ *   The package-manager hosts do not apply to these tools, as in Claude Managed Agents.
+ *
+ * Host patterns: an exact host name (`example.com` matches only itself) or `*.example.com` (its subdomains only).
+ */
+import { ApiError } from "../types.ts";
+
+export interface NetworkPolicy {
+  allowedHosts: string[];
+  /** Adds PACKAGE_MANAGER_HOSTS to what the sandbox can reach (not web_fetch or web_search). */
+  packageManagers?: boolean;
+}
+
+/**
+ * Registries, code hosts and OS mirrors a sandbox reaches with `packageManagers: true`. The same list Claude Managed
+ * Agents documents for `allow_package_managers` (platform.claude.com/docs/en/managed-agents/environments).
+ */
+export const PACKAGE_MANAGER_HOSTS: readonly string[] = [
+  // Code hosting
+  "github.com",
+  "api.github.com",
+  "codeload.github.com",
+  "raw.githubusercontent.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "gitlab.com",
+  "bitbucket.org",
+  // Node.js
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "nodejs.org",
+  // Python
+  "pypi.org",
+  "files.pythonhosted.org",
+  // Rust
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
+  "static.rust-lang.org",
+  // Go
+  "proxy.golang.org",
+  "sum.golang.org",
+  // Java
+  "repo1.maven.org",
+  "repo.maven.apache.org",
+  "services.gradle.org",
+  "plugins.gradle.org",
+  "plugins-artifacts.gradle.org",
+  // Ruby
+  "rubygems.org",
+  "index.rubygems.org",
+  // PHP
+  "packagist.org",
+  "repo.packagist.org",
+  // Ubuntu / Debian (apt)
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ppa.launchpad.net",
+  "deb.debian.org",
+  "security.debian.org",
+  // Containers
+  "registry-1.docker.io",
+  "auth.docker.io",
+  "production.cloudflare.docker.com",
+  "download.docker.com",
+  "ghcr.io",
+];
+
+export const MAX_ALLOWED_HOSTS = 256;
+const LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+const HOST_RE = new RegExp(`^(?:\\*\\.)?${LABEL}(?:\\.${LABEL})+$`);
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+/** A host pattern, lowercased, or null when it is not one (a URL, a port, an IP address, a bare TLD). */
+export function normalizeHostPattern(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const host = raw.trim().toLowerCase().replace(/\.$/, "");
+  if (host.length === 0 || host.length > 253 || !HOST_RE.test(host) || IPV4_RE.test(host)) return null;
+  return host;
+}
+
+/** Validates `network` on an agent upsert. `null` clears it (unrestricted). */
+export function normalizeNetworkPolicy(raw: unknown, field = "network"): NetworkPolicy | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_request", `\`${field}\` must be an object ({ allowedHosts, packageManagers? }) or null`);
+  }
+  const r = raw as Record<string, unknown>;
+  for (const k of Object.keys(r)) {
+    if (k !== "allowedHosts" && k !== "packageManagers") {
+      throw new ApiError(400, "invalid_request", `\`${field}.${k}\` is not a network policy field`);
+    }
+  }
+  const list = r.allowedHosts ?? [];
+  if (!Array.isArray(list) || list.length > MAX_ALLOWED_HOSTS) {
+    throw new ApiError(400, "invalid_request", `\`${field}.allowedHosts\` must be an array of at most ${MAX_ALLOWED_HOSTS} host names`);
+  }
+  const hosts = new Set<string>();
+  for (const h of list) {
+    const host = normalizeHostPattern(h);
+    if (!host) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        `\`${field}.allowedHosts\`: '${String(h).slice(0, 100)}' is not a host name (use 'example.com' or '*.example.com'; no scheme, port, path or IP address)`,
+      );
+    }
+    hosts.add(host);
+  }
+  if (r.packageManagers !== undefined && typeof r.packageManagers !== "boolean") {
+    throw new ApiError(400, "invalid_request", `\`${field}.packageManagers\` must be a boolean`);
+  }
+  return { allowedHosts: [...hosts].sort(), ...(r.packageManagers ? { packageManagers: true } : {}) };
+}
+
+/** True when `host` matches a pattern: exact, or `*.suffix` for strict subdomains of `suffix`. */
+export function hostMatches(host: string, patterns: readonly string[]): boolean {
+  const h = host.trim().toLowerCase().replace(/\.$/, "");
+  if (!h) return false;
+  for (const p of patterns) {
+    if (p.startsWith("*.")) {
+      if (h.endsWith(p.slice(1)) && h.length > p.length - 1) return true;
+    } else if (h === p) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The hosts the sandbox may reach under `policy`. */
+export function sandboxAllowedHosts(policy: NetworkPolicy): string[] {
+  const hosts = new Set(policy.allowedHosts);
+  if (policy.packageManagers) for (const h of PACKAGE_MANAGER_HOSTS) hosts.add(h);
+  return [...hosts].sort();
+}
+
+/** A stable key for the sandbox side of a policy: "" for unrestricted. VMs booted under one key are never reused under another. */
+export function sandboxNetworkKey(policy: NetworkPolicy | null | undefined): string {
+  return policy ? `limited:${sandboxAllowedHosts(policy).join(",")}` : "";
+}
+
+/** Throws the error `web_fetch` reports when `url` is not on an allowed host. */
+export function assertUrlHostAllowed(url: string | URL, policy: NetworkPolicy): void {
+  const parsed = typeof url === "string" ? new URL(url) : url;
+  if (!hostMatches(parsed.hostname, policy.allowedHosts)) {
+    throw new ApiError(
+      403,
+      "url_not_allowed",
+      `${parsed.hostname} is not in this agent's allowed hosts (network.allowedHosts)`,
+    );
+  }
+}
+
+/** True when `url` parses and its host is allowed. */
+export function urlHostAllowed(url: unknown, policy: NetworkPolicy): boolean {
+  if (typeof url !== "string") return false;
+  try {
+    return hostMatches(new URL(url).hostname, policy.allowedHosts);
+  } catch {
+    return false;
+  }
+}

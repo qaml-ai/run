@@ -115,6 +115,16 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     Web Search needs the `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider). Cloudflare Web Search
     runs through the account's `default` AI Gateway unless `CF_AI_GATEWAY_ID` names another. The `cloudflare-*`
     providers are billed to the platform for every agent, key-scoped ones included (they have no tenant key).
+  - `builtinTools: string[] | null` (up to 256) narrows the tools the `builtins` suites add: a builtin tool not in the
+    list is not registered (the model does not see it; direct and workflow calls cannot reach it). Custom, MCP and
+    skill tools are not affected. `null` clears it. It selects tools; it is not a sandbox (`bash` can still write).
+  - `network: { allowedHosts: string[], packageManagers?: boolean } | null` limits egress. The workspace sandbox
+    reaches only `allowedHosts` (`example.com` exactly, `*.example.com` its subdomains; no IPs) over HTTP and HTTPS,
+    plus the package-manager hosts with `packageManagers: true`; every other port, protocol, raw IP and DNS query
+    is blocked (the container's internet is off and an outbound gateway forwards allowed hosts). `web_fetch`
+    fetches only `allowedHosts` (each redirect too) and `web_search` returns only results on them. A VM booted
+    under another policy is replaced; delegated children inherit it. A camelfs backend without egress control
+    refuses to boot a limited VM (`501 network_policy_unsupported`). `null` clears it (unrestricted).
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with

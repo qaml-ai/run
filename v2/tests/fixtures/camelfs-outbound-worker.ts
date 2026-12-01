@@ -1,13 +1,21 @@
 import {
   CamelfsBlobGateway,
   CamelfsContainerDO as RuntimeContainerDO,
+  CamelfsEgressGateway,
+  LIMITED_EGRESS_SHELL_ENV,
 } from "../../worker/src/camelfs/container-do.ts";
 import { CamelfsLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
 import { TenantDO } from "../../worker/src/tenant-do.ts";
+import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 // A lineage admits its storage against its tenant's quota (TenantDO), so the tenant must exist.
-export { CamelfsBlobGateway, CamelfsLineageDO, TenantDO };
+export { CamelfsBlobGateway, CamelfsEgressGateway, CamelfsLineageDO, TenantDO };
+
+/** Lineages whose VM runs under limited networking; the others are unrestricted. */
+const NETWORK: Record<string, NetworkPolicy> = {
+  carol: { allowedHosts: ["example.com"] },
+};
 
 /** Exercises the real container start and egress path without mounting FUSE. */
 export class CamelfsContainerDO extends RuntimeContainerDO {
@@ -37,11 +45,28 @@ export class CamelfsContainerDO extends RuntimeContainerDO {
     const decoder = new TextDecoder();
     return { exitCode: result.exitCode, stdout: decoder.decode(result.stdout), stderr: decoder.decode(result.stderr) };
   }
+
+  /** Runs each command as the tenant user, with the shell environment a VM of this policy gets. */
+  async tenantShell(commands: string[], limited: boolean): Promise<Array<{ exitCode: number; stdout: string; stderr: string }>> {
+    await this.proxy("/healthz", "GET");
+    const env = Object.entries(limited ? LIMITED_EGRESS_SHELL_ENV : {}).map(([k, v]) => `${k}=${v}`);
+    const out = [];
+    for (const command of commands) {
+      const proc = await this.ctx.container!.exec(
+        ["/usr/sbin/runuser", "-u", "node", "--", "/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", ...env, "bash", "-c", command],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const result = await proc.output();
+      const decoder = new TextDecoder();
+      out.push({ exitCode: result.exitCode, stdout: decoder.decode(result.stdout), stderr: decoder.decode(result.stderr) });
+    }
+    return out;
+  }
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const match = /^\/_fixture\/([a-z]+)\/(seed|curl|stop|upgrade)$/.exec(new URL(request.url).pathname);
+    const match = /^\/_fixture\/([a-z]+)\/(seed|curl|stop|upgrade|shell)$/.exec(new URL(request.url).pathname);
     if (!match) return new Response(null, { status: 404 });
     const lineage = match[1]!;
     const lineages = env.CAMELFS_LINEAGE_DO as unknown as DurableObjectNamespace<CamelfsLineageDO>;
@@ -59,12 +84,16 @@ export default {
     const vmId = `vm_${btoa(lineage).replaceAll("=", "").replaceAll("+", "-").replaceAll("/", "_")}_0000000000000000`;
     const containers = env.CAMELFS_CONTAINER_DO as unknown as DurableObjectNamespace<CamelfsContainerDO>;
     const container = containers.get(containers.idFromName(vmId));
-    await container.initializeLineage(vmId);
+    await container.initializeLineage(vmId, NETWORK[lineage] ?? null);
     if (match[2] === "stop") {
       await container.destroyContainer();
       return Response.json({ stopped: true });
     }
     if (match[2] === "upgrade") return Response.json(await container.upgradeWarmContainer());
+    if (match[2] === "shell") {
+      const { commands } = await request.json() as { commands: string[] };
+      return Response.json(await container.tenantShell(commands, Boolean(NETWORK[lineage])));
+    }
     const body = await request.json() as { hash: string; spoofLineage?: string };
     if (!/^[a-f0-9]{64}$/.test(body.hash)) return new Response(null, { status: 400 });
     return Response.json(await container.curlBlob(body.hash, body.spoofLineage));

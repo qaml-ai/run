@@ -1,6 +1,7 @@
 import app, { type CamelfsLineageDO, type CamelfsContainerDO } from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 import { ApiError } from "../../worker/src/types.ts";
+import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
 
 export * from "../../worker/src/index.ts";
 
@@ -20,9 +21,9 @@ export default {
     if (init && request.method === "POST") {
       const namespace = env.CAMELFS_CONTAINER_DO!;
       const stub = namespace.get(namespace.idFromName(decodeURIComponent(init[1]!)));
-      const { vmId } = (await request.json()) as { vmId: string };
+      const { vmId, network } = (await request.json()) as { vmId: string; network?: NetworkPolicy };
       try {
-        await (stub as unknown as CamelfsContainerDO).initializeLineage(vmId);
+        await (stub as unknown as CamelfsContainerDO).initializeLineage(vmId, network ?? null);
         return Response.json({ ok: true });
       } catch (err) {
         const e = err instanceof ApiError ? err : null;
@@ -36,7 +37,33 @@ export default {
       const stub = namespace.get(namespace.idFromName(decodeURIComponent(stop[1]!)));
       return Response.json(await (stub as unknown as CamelfsLineageDO).stopVm(decodeURIComponent(stop[2]!)));
     }
+    // Boots or reuses a VM through the lineage DO itself (as CamelFsClient.ensureVm does on this backend), with an
+    // optional network policy, so a test sees what the lineage decides before any daemon call.
+    const boot = /^\/_test\/boot-vm\/([^/]+)$/.exec(url.pathname);
+    if (boot && request.method === "POST") {
+      const namespace = env.CAMELFS_LINEAGE_DO!;
+      const stub = namespace.get(namespace.idFromName(decodeURIComponent(boot[1]!)));
+      const body = (await request.json()) as { holder: string; ref: string; network?: NetworkPolicy };
+      return asJson(() => (stub as unknown as CamelfsLineageDO).bootOrReuseVm({ lineage: decodeURIComponent(boot[1]!), ...body }));
+    }
+    // One command on a VM with the caller's network key (what a bash tool call sends).
+    const exec = /^\/_test\/exec-vm\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+    if (exec && request.method === "POST") {
+      const namespace = env.CAMELFS_LINEAGE_DO!;
+      const stub = namespace.get(namespace.idFromName(decodeURIComponent(exec[1]!)));
+      const body = (await request.json()) as { command: string; networkKey?: string };
+      return asJson(() => (stub as unknown as CamelfsLineageDO).execVm(decodeURIComponent(exec[2]!), { execId: `t${Date.now()}`, ...body }));
+    }
     return app.fetch(request, env, ctx);
   },
 };
+
+async function asJson(fn: () => Promise<unknown>): Promise<Response> {
+  try {
+    return Response.json(await fn());
+  } catch (err) {
+    const e = err instanceof ApiError ? err : null;
+    return Response.json({ error: { code: e?.code ?? "error", message: String(err) } }, { status: e?.status ?? 500 });
+  }
+}
 
