@@ -13,6 +13,7 @@ import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
+import { isProductionRuntime } from "./lib/runtime-env.ts";
 import {
   compareSlug,
   normalizeAndValidateSkill,
@@ -1245,7 +1246,7 @@ export class TenantDO extends DurableObject<Env> {
         continue;
       }
       const attempts = row.attempts + 1;
-      const next = now + Math.min(3_600_000, 2_000 * 2 ** Math.min(attempts, 11));
+      const next = now + Math.min(3_600_000, this.pendingCostRetryBaseMs() * 2 ** Math.min(attempts, 11));
       const unresolved = row.unresolved_at === null && attempts >= PENDING_COST_UNRESOLVED_ATTEMPTS;
       this.ctx.storage.sql.exec(
         "UPDATE pending_costs SET attempts = ?1, next_attempt_at = ?2, unresolved_at = CASE WHEN ?3 = 1 THEN ?4 ELSE unresolved_at END WHERE ref_id = ?5",
@@ -1257,6 +1258,82 @@ export class TenantDO extends DurableObject<Env> {
       .exec<{ at: number | null }>("SELECT MIN(next_attempt_at) AS at FROM pending_costs WHERE generation_id IS NOT NULL")
       .one().at;
     if (nextDue !== null) await this.armPendingCosts(Math.max(nextDue, now + 1_000));
+  }
+
+  /** 2 s, doubling. Tests (never production) may shorten it with PENDING_COST_RETRY_BASE_MS. */
+  private pendingCostRetryBaseMs(): number {
+    const override = Number(this.env.PENDING_COST_RETRY_BASE_MS);
+    return !isProductionRuntime(this.env) && Number.isFinite(override) && override > 0 ? override : 2_000;
+  }
+
+  /** The charges owed with an amount not settled yet, for operators (ops pending-costs). */
+  async listPendingCosts(): Promise<Array<{
+    refId: string; model: string; generationId: string | null; createdAt: number; attempts: number; unresolvedAt: number | null;
+  }>> {
+    this.requireProfile();
+    this.ensurePendingCostTable();
+    return this.ctx.storage.sql
+      .exec<{ ref_id: string; model: string; generation_id: string | null; created_at: number; attempts: number; unresolved_at: number | null }>(
+        "SELECT ref_id, model, generation_id, created_at, attempts, unresolved_at FROM pending_costs ORDER BY created_at",
+      )
+      .toArray()
+      .map((r) => ({ refId: r.ref_id, model: r.model, generationId: r.generation_id, createdAt: r.created_at, attempts: r.attempts, unresolvedAt: r.unresolved_at }));
+  }
+
+  /**
+   * An operator settles a pending charge at an amount they established (e.g. from OpenRouter's dashboard) or clears it
+   * without charging. Either way the model is unpaused for the tenant, and the action is audited: a row in
+   * pending_cost_audit (who, why, what) and a structured log line.
+   */
+  async operatorResolvePendingCost(input: {
+    refId: string;
+    action: "settle" | "clear";
+    costUsd?: number;
+    reason: string;
+    operator: string;
+  }): Promise<{ refId: string; action: "settle" | "clear"; costUsd: number | null }> {
+    const profile = this.requireProfile();
+    this.ensurePendingCostTable();
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_cost_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, ref_id TEXT NOT NULL, model TEXT NOT NULL, action TEXT NOT NULL,
+      cost_usd REAL, reason TEXT NOT NULL, operator TEXT NOT NULL, at INTEGER NOT NULL
+    )`);
+    const row = this.ctx.storage.sql
+      .exec<{ model: string; generation_id: string | null; input_json: string }>(
+        "SELECT model, generation_id, input_json FROM pending_costs WHERE ref_id = ?1",
+        input.refId,
+      )
+      .toArray()[0];
+    if (!row) throw new ApiError(404, "pending_cost_not_found", `No pending charge '${input.refId}'`);
+    if (input.action === "settle") {
+      if (input.costUsd === undefined || !Number.isFinite(input.costUsd) || input.costUsd < 0) {
+        throw new ApiError(400, "invalid_request", "`costUsd` (a non-negative amount) is required to settle");
+      }
+      const extra = JSON.parse(row.input_json) as { agentId?: string; actor?: string };
+      await this.settleUsage({
+        refId: input.refId,
+        model: row.model,
+        inputTokens: 0,
+        outputTokens: 0,
+        vmMs: 0,
+        costUsd: input.costUsd,
+        responseCount: 0,
+        note: `Pending cost settled by ${input.operator}: ${input.reason}`,
+        ...(extra.agentId ? { agentId: extra.agentId } : {}),
+        ...(extra.actor ? { actor: extra.actor } : {}),
+      });
+    }
+    const now = Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM pending_costs WHERE ref_id = ?1", input.refId);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO pending_cost_audit (ref_id, model, action, cost_usd, reason, operator, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      input.refId, row.model, input.action, input.action === "settle" ? input.costUsd! : null, input.reason, input.operator, now,
+    );
+    console.warn(JSON.stringify({
+      event: "pending_cost_operator_resolved", tenantId: profile.id, refId: input.refId, model: row.model,
+      action: input.action, costUsd: input.action === "settle" ? input.costUsd : null, operator: input.operator,
+    }));
+    return { refId: input.refId, action: input.action, costUsd: input.action === "settle" ? input.costUsd! : null };
   }
 
   private async abuseAlarm(): Promise<void> {

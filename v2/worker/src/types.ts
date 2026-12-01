@@ -136,6 +136,8 @@ export interface Env {
   MEDIA_OPENAI_BASE_URL?: string;
   /** "1" lets a production-like runtime (Cloudflare camelFS, live Stripe) serve mock/* models: tests only. */
   ALLOW_MOCK_MODELS?: string;
+  /** Tests only (ignored in production): the pending-cost lookup's first retry delay in ms (default 2000). */
+  PENDING_COST_RETRY_BASE_MS?: string;
   VOICE_ELEVENLABS_BASE_URL?: string;
   VOICE_PUBLIC_URL?: string;
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;

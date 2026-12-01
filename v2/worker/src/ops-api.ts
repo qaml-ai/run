@@ -2041,6 +2041,38 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
   });
 
+  // Charges whose amount is read from the provider afterwards (OpenRouter's generation record). An unresolved one
+  // pauses its model for the tenant (model_cost_unresolved) until it settles here or by itself.
+  app.get("/v2/admin/ops/account/pending-costs", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const tenantId = operatorTenantId(c.req.query("tenantId"));
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/account/pending-cost", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; refId?: unknown; action?: unknown; costUsd?: unknown; reason?: unknown };
+    const tenantId = operatorTenantId(body.tenantId);
+    if (typeof body.refId !== "string" || !body.refId.trim()) throw new ApiError(400, "invalid_request", "`refId` must name a pending charge");
+    if (body.action !== "settle" && body.action !== "clear") throw new ApiError(400, "invalid_request", "`action` must be settle or clear");
+    if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
+    if (body.action === "settle" && (typeof body.costUsd !== "number" || !Number.isFinite(body.costUsd) || body.costUsd < 0)) {
+      throw new ApiError(400, "invalid_request", "`costUsd` must be a non-negative number to settle");
+    }
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const result = await tenant.operatorResolvePendingCost({
+      refId: body.refId.trim(),
+      action: body.action,
+      ...(typeof body.costUsd === "number" ? { costUsd: body.costUsd } : {}),
+      reason: body.reason.trim(),
+      operator: c.req.header("x-ops-viewer")?.trim() || "operator",
+    });
+    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+  });
+
   app.post("/v2/admin/ops/account/reset-usage", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
