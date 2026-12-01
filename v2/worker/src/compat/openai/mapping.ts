@@ -693,7 +693,8 @@ export class ItemBuilder {
           item.output = failed ? null : text;
           item.error = failed ? text : null;
         }
-        item.status = item.type === "web_search_call" ? "completed" : failed ? "failed" : "completed";
+        // A web search that fails (no provider configured, or every provider down) reads `failed`, as in OpenAI's API.
+        item.status = failed ? "failed" : "completed";
         updated.push(call);
       }
     }

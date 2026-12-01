@@ -8,7 +8,8 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
-import { camelModelFor } from "../worker/src/compat/anthropic/mapping.ts";
+import { advanceTail, buildSessionEvents, camelModelFor, modelRouteFor, sumUsage, type HistoryMessage } from "../worker/src/compat/anthropic/mapping.ts";
+import type { RunRecord } from "../worker/src/types.ts";
 import { eventsToMessages } from "../worker/src/compat/anthropic/importer.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
@@ -51,6 +52,13 @@ async function readUntilIdle(
 }
 
 const stopReason = (ev: StreamEvent) => (ev.stop_reason as { type: string; event_ids?: string[] }).type;
+
+/** One text turn as Anthropic streams it. */
+const TEXT_TURN = [
+  "session.status_running", "session.thread_status_running", "user.message",
+  "span.model_request_start", "agent.message", "span.model_request_end",
+  "session.thread_status_idle", "session.usage", "session.status_idle",
+];
 
 // ---- A fake Anthropic API for the importer ----
 
@@ -100,6 +108,12 @@ const SRC_SESSION = {
   updated_at: "2026-10-03T00:05:00.000Z",
   archived_at: null,
 };
+/** Not referenced by SRC_SESSION: a session_ids import leaves these alone. */
+const OTHER_AGENT = { ...SRC_AGENT_V1, id: "agent_011OTHER", name: "Unrelated agent", version: 1 };
+const OTHER_ENV = { ...SRC_ENV, id: "env_011OTHER", name: "staging" };
+const OTHER_SESSION = { ...SRC_SESSION, id: "sesn_011OTHER", agent: { ...OTHER_AGENT, type: "agent" }, environment_id: OTHER_ENV.id, vault_ids: [], title: "Other" };
+/** Archived at Anthropic, and listed anyway: imported only with include_archived. */
+const ARCHIVED_AGENT = { ...SRC_AGENT_V1, id: "agent_011ARCHIVED", name: "Old agent", archived_at: "2026-10-05T00:00:00.000Z" };
 const SRC_EVENTS = [
   { id: "sevt_a1", type: "user.message", content: [{ type: "text", text: "Where is order 42?" }], processed_at: "2026-10-03T00:00:01.000Z" },
   { id: "sevt_a2", type: "session.status_running", processed_at: "2026-10-03T00:00:01.100Z" },
@@ -118,12 +132,33 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
   let fakeAnthropic: Server;
   let fakeAnthropicUrl: string;
   const fakeRequests: Array<{ path: string; apiKey: string | undefined; beta: string | undefined }> = [];
+  /** Messages API calls a tenant's own Anthropic key (base URL `<fake>/byok`) made. */
+  const messagesCalls: Array<{ apiKey: string | undefined; body: Record<string, unknown> }> = [];
   let client: Anthropic;
   let tenantKey: string;
 
   before(async () => {
     fakeAnthropic = createServer((req: IncomingMessage, res) => {
       const url = new URL(req.url ?? "/", "http://fake");
+      if (url.pathname === "/byok/v1/messages") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+          messagesCalls.push({ apiKey: req.headers["x-api-key"] as string | undefined, body });
+          const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            ev("message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: String(body.model ?? ""), stop_reason: null, usage: { input_tokens: 12, output_tokens: 0, cache_read_input_tokens: 3000, cache_creation_input_tokens: 400 } } }) +
+              ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+              ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "direct to anthropic" } }) +
+              ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
+              ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 7 } }) +
+              ev("message_stop", { type: "message_stop" }),
+          );
+        });
+        return;
+      }
       fakeRequests.push({ path: url.pathname, apiKey: req.headers["x-api-key"] as string | undefined, beta: req.headers["anthropic-beta"] as string | undefined });
       const send = (body: unknown, status = 200) => {
         res.writeHead(status, { "content-type": "application/json" });
@@ -132,12 +167,18 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       if (req.headers["x-api-key"] !== "sk-ant-test-key") return send({ type: "error", error: { type: "authentication_error", message: "bad key" } }, 401);
       const page = (data: unknown[]) => send({ data, next_page: null });
       switch (url.pathname) {
-        case "/v1/agents": return page([SRC_AGENT_V2]);
+        case "/v1/agents": return page([SRC_AGENT_V2, OTHER_AGENT, ARCHIVED_AGENT]);
+        case `/v1/agents/${SRC_AGENT_V1.id}`: return send(SRC_AGENT_V2);
         case `/v1/agents/${SRC_AGENT_V1.id}/versions`: return page([SRC_AGENT_V2, SRC_AGENT_V1]);
-        case "/v1/environments": return page([SRC_ENV]);
+        case `/v1/agents/${OTHER_AGENT.id}/versions`: return page([OTHER_AGENT]);
+        case `/v1/agents/${ARCHIVED_AGENT.id}/versions`: return page([ARCHIVED_AGENT]);
+        case "/v1/environments": return page([SRC_ENV, OTHER_ENV]);
+        case `/v1/environments/${SRC_ENV.id}`: return send(SRC_ENV);
         case "/v1/vaults": return page([{ id: "vlt_011PROD", display_name: "prod secrets" }]);
-        case "/v1/sessions": return page([SRC_SESSION]);
+        case "/v1/sessions": return page([SRC_SESSION, OTHER_SESSION]);
+        case `/v1/sessions/${SRC_SESSION.id}`: return send(SRC_SESSION);
         case `/v1/sessions/${SRC_SESSION.id}/events`: return page(SRC_EVENTS);
+        case `/v1/sessions/${OTHER_SESSION.id}/events`: return page([]);
         default: return send({ type: "error", error: { type: "not_found_error", message: url.pathname } }, 404);
       }
     });
@@ -205,6 +246,17 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(camelModelFor("claude-sonnet-4-5-20250929", false), "openrouter/anthropic/claude-sonnet-4.5");
     assert.equal(camelModelFor("claude-opus-5-5", true), "anthropic/claude-opus-5-5");
     assert.equal(camelModelFor("azure/gpt-6.1-terra", false), "azure/gpt-6.1-terra");
+    // Direct to Anthropic with the tenant's key (BYOK, no price needed) or the platform's key (the ref must be priced).
+    const priced = new Set(["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-4-5"]);
+    const isPriced = (ref: string) => priced.has(ref);
+    const tenant = modelRouteFor({ tenantHasKey: true, platformHasKey: false, isPriced });
+    const platform = modelRouteFor({ tenantHasKey: false, platformHasKey: true, isPriced });
+    const neither = modelRouteFor({ tenantHasKey: false, platformHasKey: false, isPriced });
+    assert.equal(camelModelFor("claude-unlisted-9", tenant), "anthropic/claude-unlisted-9");
+    assert.equal(camelModelFor("claude-haiku-5-5", platform), "anthropic/claude-haiku-5-5");
+    assert.equal(camelModelFor("claude-sonnet-4-5-20990101", platform), "anthropic/claude-sonnet-4-5", "an unpriced dated id uses its priced undated form");
+    assert.equal(camelModelFor("claude-unlisted-9", platform), "openrouter/anthropic/claude-unlisted-9", "an unpriced id goes through OpenRouter");
+    assert.equal(camelModelFor("claude-haiku-5-5", neither), "openrouter/anthropic/claude-haiku-5.5");
     const messages = eventsToMessages([
       ...SRC_EVENTS,
       { id: "sevt_b1", type: "user.message", content: [{ type: "text", text: "and order 43?" }], processed_at: "2026-10-03T00:01:00.000Z" },
@@ -213,6 +265,54 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "tool", "assistant", "user"]);
     assert.equal(messages[1]!.content.toolCalls?.[0]?.name, "lookup_order");
     assert.equal(messages[2]!.content.toolCallId, "sevt_a4");
+  });
+
+  it("reports usage in Anthropic's terms: uncached input_tokens, cache tokens apart, active_seconds from agent time", () => {
+    const run = (usage: Partial<RunRecord["usage"]>, extra: Partial<RunRecord> = {}): RunRecord =>
+      ({ id: "run_x", startedAt: 1_000, endedAt: 61_000, status: "completed", toolCalls: [], usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, ...usage }, ...extra }) as RunRecord;
+    const usage = sumUsage([
+      // camelRun's inputTokens include cache reads and writes (34,404 with 34,384 read, as the production test saw).
+      run({ inputTokens: 34_404, cacheReadTokens: 34_384, outputTokens: 135, agentMs: 2_500, costUsd: 0.0123 }),
+      run({ inputTokens: 33_756, cacheReadTokens: 27_990, cacheWriteTokens: 5_746, outputTokens: 10, agentMs: 1_250, webSearches: 2 }, { toolCalls: [{ id: "c1", name: "web_fetch", ok: true }] }),
+      // A run from before agent time was metered counts its wall-clock span.
+      run({ inputTokens: 5, outputTokens: 1 }, { startedAt: 0, endedAt: 4_000 }),
+    ]);
+    assert.deepEqual(usage, {
+      active_seconds: 7.75,
+      cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 5_746 },
+      cache_read_input_tokens: 62_374,
+      input_tokens: 20 + 20 + 5,
+      list_cost: { amount: "1", currency: "USD" },
+      output_tokens: 146,
+      server_tool_use: { web_fetch_requests: 1, web_search_requests: 2 },
+    });
+  });
+
+  it("opens a model span while the model works, and closes it with an error when the run ends first", () => {
+    const agent = { name: "a", model: { id: "mock/echo" }, tools: [], mcp_servers: [] };
+    const run = (status: RunRecord["status"]): RunRecord =>
+      ({ id: "run_1", startedAt: 1_000, endedAt: status === "running" ? undefined : 2_000, status, toolCalls: [], usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 }, error: status === "failed" ? { code: "provider_error", message: "boom" } : null }) as unknown as RunRecord;
+    const user: HistoryMessage = { seq: 7, runId: "run_1", role: "user", content: { text: "hi" }, createdAt: 1_100 };
+    const working = buildSessionEvents({ history: [user], runs: [run("running")], pending: [], logged: [], agent, sessionId: "sesn_01X" });
+    assert.deepEqual(working.map((e) => [e.type, e.id]), [
+      ["session.status_running", "sevt_sr_run_1"],
+      ["session.thread_status_running", "sevt_hr_run_1"],
+      ["user.message", "sevt_u_run_1"],
+      ["span.model_request_start", "sevt_ps7"],
+    ]);
+    // The answer, read later (the stream's next batch after `tail`), reuses the start id: no duplicate.
+    const answer: HistoryMessage = { seq: 8, runId: "run_1", role: "assistant", content: { text: "hello", usage: { input: 3, output: 2, cacheRead: 10, cacheWrite: 0 }, stopReason: "stop" }, createdAt: 1_200 };
+    const later = buildSessionEvents({ history: [answer], runs: [run("completed")], pending: [], logged: [], agent, sessionId: "sesn_01X", sinceMs: 0, tail: advanceTail(null, [user]) });
+    assert.deepEqual(later.slice(0, 3).map((e) => e.id), ["sevt_ps7", "sevt_m8", "sevt_pe8"]);
+    assert.deepEqual(later[2]!.model_usage, { cache_creation_input_tokens: 0, cache_read_input_tokens: 10, input_tokens: 3, output_tokens: 2 });
+    const failed = buildSessionEvents({ history: [user], runs: [run("failed")], pending: [], logged: [], agent, sessionId: "sesn_01X" });
+    assert.deepEqual(failed.map((e) => e.type), [
+      "session.status_running", "session.thread_status_running", "user.message",
+      "span.model_request_start", "span.model_request_end", "session.error",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
+    assert.equal(failed[4]!.is_error, true);
+    assert.equal(failed[4]!.model_request_start_id, "sevt_ps7");
   });
 
   it("rejects requests without a camelRun key in Anthropic's error shape", async () => {
@@ -285,10 +385,26 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const sent = await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hello there" }] }] });
     assert.equal(sent.data?.[0]?.type, "user.message");
     const turn1 = await readUntilIdle(stream as never);
-    assert.deepEqual(turn1.map((e) => e.type), ["user.message", "session.status_running", "agent.message", "session.status_idle"]);
-    assert.equal(turn1[0]!.id, sent.data?.[0]?.id, "stream and send agree on the user.message id");
-    assert.deepEqual((turn1[2] as unknown as { content: unknown }).content, [{ text: "hello there", type: "text" }]);
-    assert.equal(stopReason(turn1[3]!), "end_turn");
+    // Anthropic's order: running before the user.message echo, a span around the model request, usage before idle.
+    assert.deepEqual(turn1.map((e) => e.type), TEXT_TURN);
+    const byType = (events: StreamEvent[], type: string) => events.find((e) => e.type === type)!;
+    assert.equal(byType(turn1, "user.message").id, sent.data?.[0]?.id, "stream and send agree on the user.message id");
+    assert.deepEqual((byType(turn1, "agent.message") as unknown as { content: unknown }).content, [{ text: "hello there", type: "text" }]);
+    assert.equal(stopReason(turn1.at(-1)!), "end_turn");
+    const threadRunning = byType(turn1, "session.thread_status_running") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSessionThreadStatusRunningEvent;
+    assert.equal(threadRunning.agent_name, "Order helper");
+    assert.equal(threadRunning.session_thread_id, `sthr_${session.id.slice("sesn_".length)}`);
+    const threadIdle = byType(turn1, "session.thread_status_idle") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSessionThreadStatusIdleEvent;
+    assert.equal(threadIdle.stop_reason.type, "end_turn");
+    const spanStart = byType(turn1, "span.model_request_start");
+    const spanEnd = byType(turn1, "span.model_request_end") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSpanModelRequestEndEvent;
+    assert.equal(spanEnd.model_request_start_id, spanStart.id);
+    assert.equal(spanEnd.is_error, false);
+    assert.deepEqual(Object.keys(spanEnd.model_usage).sort(), ["cache_creation_input_tokens", "cache_read_input_tokens", "input_tokens", "output_tokens"]);
+    assert.ok(spanEnd.model_usage.output_tokens > 0);
+    const usage1 = byType(turn1, "session.usage") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSessionUsageEvent;
+    assert.ok((usage1.usage.output_tokens ?? 0) >= spanEnd.model_usage.output_tokens);
+    assert.equal(typeof usage1.usage.active_seconds, "number");
 
     // Turn 2: the model calls the client-executed custom tool; the session idles with requires_action.
     stream = await client.beta.sessions.events.stream(session.id);
@@ -298,6 +414,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const turn2a = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
     const toolUse = turn2a.find((e) => e.type === "agent.custom_tool_use") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsAgentCustomToolUseEvent;
     assert.ok(toolUse, JSON.stringify(turn2a));
+    // As at Anthropic: the span closes before the tool use, and the pause is thread idle, usage, session idle.
+    assert.deepEqual(turn2a.map((e) => e.type).slice(-6), [
+      "span.model_request_start", "span.model_request_end", "agent.custom_tool_use",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
     assert.equal(toolUse.name, "lookup_order");
     assert.deepEqual(toolUse.input, { id: "42" });
     assert.deepEqual((turn2a.at(-1)!.stop_reason as { event_ids: string[] }).event_ids, [toolUse.id]);
@@ -309,7 +430,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     });
     const turn2b = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
     const types2b = turn2b.map((e) => e.type);
-    assert.ok(types2b.includes("user.custom_tool_result") && types2b.includes("agent.message"), JSON.stringify(types2b));
+    assert.deepEqual(types2b, [
+      "user.custom_tool_result", "session.status_running", "session.thread_status_running",
+      "span.model_request_start", "agent.message", "span.model_request_end",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
     const reply = turn2b.find((e) => e.type === "agent.message") as unknown as { content: Array<{ text: string }> };
     assert.match(reply.content[0]!.text, /order 42 shipped/);
 
@@ -342,7 +467,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const ids = all.map((e) => e.id);
     for (const ev of [...turn1, ...turn2a, ...turn2b, ...turn3a, ...turn3b]) assert.ok(ids.includes(ev.id), `listed events include ${ev.type} ${ev.id}`);
     assert.equal(new Set(ids).size, ids.length, "no duplicate ids");
-    assert.equal(all[0]!.type, "user.message");
+    assert.deepEqual(all.slice(0, TEXT_TURN.length).map((e) => e.type), TEXT_TURN, "the list has the stream's sequence");
+    assert.deepEqual(all.slice(0, TEXT_TURN.length).map((e) => e.id), turn1.map((e) => e.id), "and the same ids");
     assert.equal(all.at(-1)!.type, "session.status_idle");
     assert.ok(all.some((e) => e.type === "user.tool_confirmation" && e.result === "deny"));
     const onlyMessages: StreamEvent[] = [];
@@ -392,6 +518,50 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     );
   });
 
+  it("imports exactly what its dry run reports, and with session_ids only those sessions and what they use", async () => {
+    const importAs = async (key: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
+        method: "POST",
+        headers: { "x-api-key": key, "content-type": "application/json" },
+        body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key", ...body }),
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      return (await res.json()) as Record<string, unknown> & { dry_run: boolean };
+    };
+    const withoutFlag = ({ dry_run: _, ...rest }: Record<string, unknown>) => rest;
+
+    // session_ids: the session, its agent (all versions) and its environment. Not the other agent, environment,
+    // session or the archived agent, and no account-wide vault listing.
+    const scoped = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "import-scoped", initialCreditsUsd: 1 });
+    const dry = await importAs(scoped.apiKey, { dry_run: true, session_ids: [SRC_SESSION.id, "sesn_011GONE"] });
+    assert.equal(dry.dry_run, true);
+    assert.deepEqual(dry.agents, { imported: [SRC_AGENT_V1.id], skipped: [] });
+    assert.deepEqual(dry.environments, { imported: [SRC_ENV.id], skipped: [] });
+    assert.deepEqual(dry.sessions, { imported: [{ id: SRC_SESSION.id, messages: 4 }], skipped: [], failed: [{ id: "sesn_011GONE", error: "not found at Anthropic" }] });
+    assert.deepEqual((dry.needs_reentry as Array<{ kind: string }>).map((r) => r.kind), ["session_vaults"]);
+    const scopedClient = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: scoped.apiKey, maxRetries: 0 });
+    await assert.rejects(scopedClient.beta.agents.retrieve(SRC_AGENT_V1.id), (err: unknown) => err instanceof Anthropic.NotFoundError, "a dry run writes nothing");
+    const real = await importAs(scoped.apiKey, { session_ids: [SRC_SESSION.id, "sesn_011GONE"] });
+    assert.equal(real.dry_run, false);
+    assert.deepEqual(withoutFlag(real), withoutFlag(dry), "the real run did what the dry run said");
+    const versions: number[] = [];
+    for await (const v of scopedClient.beta.agents.versions.list(SRC_AGENT_V1.id)) versions.push(v.version);
+    assert.deepEqual(versions, [2, 1]);
+    await assert.rejects(scopedClient.beta.agents.retrieve(OTHER_AGENT.id), (err: unknown) => err instanceof Anthropic.NotFoundError);
+    await assert.rejects(scopedClient.beta.environments.retrieve(OTHER_ENV.id), (err: unknown) => err instanceof Anthropic.NotFoundError);
+
+    // A whole-account import: the archived agent Anthropic listed is left out of both runs alike.
+    const whole = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "import-whole", initialCreditsUsd: 1 });
+    const wholeDry = await importAs(whole.apiKey, { dry_run: true });
+    assert.deepEqual((wholeDry.agents as { imported: string[] }).imported, [SRC_AGENT_V1.id, OTHER_AGENT.id]);
+    const wholeReal = await importAs(whole.apiKey, {});
+    assert.deepEqual(withoutFlag(wholeReal), withoutFlag(wholeDry));
+    // With include_archived it comes along.
+    const archived = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "import-archived", initialCreditsUsd: 1 });
+    const withArchived = await importAs(archived.apiKey, { dry_run: true, include_archived: true });
+    assert.deepEqual((withArchived.agents as { imported: string[] }).imported, [SRC_AGENT_V1.id, OTHER_AGENT.id, ARCHIVED_AGENT.id]);
+  });
+
   it("imports agents, environments and sessions from Anthropic and continues the session", async () => {
     const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
       method: "POST",
@@ -406,10 +576,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       needs_reentry: Array<{ kind: string; id: string }>;
       warnings: string[];
     };
-    assert.deepEqual(report.agents.imported, [SRC_AGENT_V1.id]);
-    assert.deepEqual(report.environments.imported, [SRC_ENV.id]);
+    assert.deepEqual(report.agents.imported, [SRC_AGENT_V1.id, OTHER_AGENT.id]);
+    assert.deepEqual(report.environments.imported, [SRC_ENV.id, OTHER_ENV.id]);
     assert.deepEqual(report.sessions.failed, []);
-    assert.deepEqual(report.sessions.imported, [{ id: SRC_SESSION.id, messages: 4 }]);
+    assert.deepEqual(report.sessions.imported, [{ id: SRC_SESSION.id, messages: 4 }, { id: OTHER_SESSION.id, messages: 0 }]);
     assert.ok(report.needs_reentry.some((r) => r.kind === "vault" && r.id === "vlt_011PROD"));
     assert.ok(report.needs_reentry.some((r) => r.kind === "session_vaults" && r.id === SRC_SESSION.id));
     assert.ok(report.warnings.some((w) => w.includes("pptx")));
@@ -429,13 +599,17 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     for await (const ev of client.beta.sessions.events.list(SRC_SESSION.id)) history.push(ev as StreamEvent);
     assert.deepEqual(
       history.map((e) => e.type),
-      ["user.message", "agent.message", "agent.custom_tool_use", "session.status_idle", "user.custom_tool_result", "session.status_running", "agent.message"],
+      // Imported turns have no camelRun run: no status running/idle of their own, spans or usage.
+      [
+        "user.message", "agent.message", "agent.custom_tool_use", "session.thread_status_idle", "session.status_idle",
+        "user.custom_tool_result", "session.status_running", "session.thread_status_running", "agent.message",
+      ],
     );
 
     const stream = await client.beta.sessions.events.stream(SRC_SESSION.id);
     await client.beta.sessions.events.send(SRC_SESSION.id, { events: [{ type: "user.message", content: [{ type: "text", text: "thanks" }] }] });
     const turn = await readUntilIdle(stream as never);
-    assert.deepEqual(turn.map((e) => e.type), ["user.message", "session.status_running", "agent.message", "session.status_idle"]);
+    assert.deepEqual(turn.map((e) => e.type), TEXT_TURN);
 
     // Importing again skips what already exists.
     const again = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
@@ -444,8 +618,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key" }),
     });
     const againReport = (await again.json()) as { agents: { skipped: string[] }; sessions: { skipped: string[] } };
-    assert.deepEqual(againReport.agents.skipped, [SRC_AGENT_V1.id]);
-    assert.deepEqual(againReport.sessions.skipped, [SRC_SESSION.id]);
+    assert.deepEqual(againReport.agents.skipped, [SRC_AGENT_V1.id, OTHER_AGENT.id]);
+    assert.deepEqual(againReport.sessions.skipped, [SRC_SESSION.id, OTHER_SESSION.id]);
 
     const badBase = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
       method: "POST",
@@ -455,5 +629,54 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     // The key only ever goes to the configured Anthropic origin: a base URL in the request is refused.
     assert.equal(badBase.status, 400);
     assert.match(((await badBase.json()) as { error: { message: string } }).error.message, /base_url is not accepted/);
+  });
+
+  it("sends claude-* models straight to Anthropic, prompt-cached, when the tenant has a key, else through OpenRouter", async () => {
+    // The catalog prices the direct ids, so a platform-billed run on them never fails with model_price_unknown.
+    const models = (await (await fetch(`${workerUrl}/v2/models?provider=anthropic`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as Array<{ id: string; cost: { input: number; output: number; cacheRead?: number } }>;
+    const haiku = models.find((m) => m.id === "anthropic/claude-haiku-5-5");
+    assert.ok(haiku && haiku.cost.input > 0 && haiku.cost.output > 0 && (haiku.cost.cacheRead ?? 0) > 0, JSON.stringify(haiku));
+
+    // This worker has no platform ANTHROPIC_API_KEY: a tenant without a key goes through OpenRouter.
+    const env = await client.beta.environments.create({ name: "claude-routing", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    const viaOpenRouter = await client.beta.agents.create({ name: "or", model: "claude-haiku-5-5" });
+    const orSession = await client.beta.sessions.create({ agent: viaOpenRouter.id, environment_id: env.id });
+    const orAgent = (await (await fetch(`${workerUrl}/v2/agents/cma_${orSession.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { model: string };
+    assert.equal(orAgent.model, "openrouter/anthropic/claude-haiku-5.5");
+
+    // A tenant with its own Anthropic key: anthropic/<id>, with cache_control on the request.
+    const own = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-compat-byok", initialCreditsUsd: 5 });
+    const put = await fetch(`${workerUrl}/v2/providers/anthropic`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${own.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ apiKey: "sk-ant-tenant-own-key", baseUrl: `${fakeAnthropicUrl}/byok` }),
+    });
+    assert.equal(put.status, 200, await put.clone().text());
+    const ownClient = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: own.apiKey, maxRetries: 0 });
+    const ownEnv = await ownClient.beta.environments.create({ name: "direct", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    const direct = await ownClient.beta.agents.create({ name: "direct", model: "claude-haiku-5-5", system: "Be brief." });
+    const session = await ownClient.beta.sessions.create({ agent: direct.id, environment_id: ownEnv.id });
+    const camel = (await (await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${own.apiKey}` } })).json()) as { model: string };
+    assert.equal(camel.model, "anthropic/claude-haiku-5-5");
+
+    const stream = await ownClient.beta.sessions.events.stream(session.id);
+    await ownClient.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hi" }] }] });
+    const turn = await readUntilIdle(stream as never);
+    const reply = turn.find((e) => e.type === "agent.message") as unknown as { content: Array<{ text: string }> } | undefined;
+    assert.equal(reply?.content[0]?.text, "direct to anthropic", JSON.stringify(turn));
+    assert.equal(stopReason(turn.at(-1)!), "end_turn");
+    const call = messagesCalls.at(-1);
+    assert.ok(call, "the tenant's key reached the Messages API");
+    assert.equal(call.apiKey, "sk-ant-tenant-own-key");
+    assert.equal(call.body.model, "claude-haiku-5-5");
+    assert.match(JSON.stringify(call.body), /"cache_control":\{"type":"ephemeral"/, "prompt caching is on for the direct path");
+
+    // Session usage: Anthropic's input_tokens is the uncached input; cache reads and writes are reported apart.
+    const after = await ownClient.beta.sessions.retrieve(session.id);
+    assert.equal(after.usage.input_tokens, 12);
+    assert.equal(after.usage.cache_read_input_tokens, 3000);
+    assert.equal(after.usage.cache_creation?.ephemeral_5m_input_tokens, 400);
+    assert.equal(after.usage.output_tokens, 7);
+    assert.ok((after.usage.active_seconds ?? 0) > 0 && (after.usage.active_seconds ?? 0) < 30, String(after.usage.active_seconds));
   });
 });

@@ -67,6 +67,13 @@ capped at 1170 s so the container call always outlasts it): the dispatch stamps
 `vms.busy_until` in SQLite, so a reaper on a fresh isolate after an eviction honours it too, and
 a VM is only reaped when no command is running. An idle VM is reaped after
 `CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command.
+When a run starts on an agent with the `bash` builtin, the agent boots its VM in
+parallel with the first model call (repo provisioning, ref lease, mount and
+container start all happen then), so the first command finds it running. It does
+so once per idle period (not again within `CAMELFS_VM_IDLE_TIMEOUT_S` of the last
+boot or command), never for agents without `bash`, and a failure only means the
+first command boots as before. Booting is not billed VM time; an unused VM is
+reaped at the platform's cost. `CAMELFS_VM_PREWARM=off` turns it off.
 
 The lineage DO's SQLite file is bounded: `hot_blobs` (blobs up to 256 KiB) and `meta_objects`
 (tree and commit JSON) are caches over R2 pruned oldest-first to 1 GiB and 512 MiB per lineage,
@@ -98,6 +105,14 @@ Set `AZURE_OPENAI_SOL_ENDPOINT` to the Azure resource serving the
 `gpt-6.2-sol` deployment and `AZURE_OPENAI_SOL_API_KEY` to its key before
 selecting `azure/gpt-6.2-sol` as the Worker default. The same route serves
 explicit model requests and uses low reasoning effort.
+
+`web_search` runs on the platform's search keys, tried in order: `EXA_API_KEY`
+(Exa), `BRAVE_SEARCH_API_KEY` (Brave Web Search) and `PARALLEL_API_KEY`
+(Parallel). A provider without a key is skipped and one that fails falls through
+to the next. With none set the tool answers the model that search is not
+configured. Each answered search is billed at its provider's price
+(`docs/pricing.md`). Set `ANTHROPIC_API_KEY` to send Managed Agents `claude-*`
+models straight to Anthropic; without it they go through OpenRouter.
 
 Set `BUILDER_CUTOVER_CREDIT_TENANT_ID` to the shared Camel Bots tenant and
 `APP_RUNTIME_CREDIT_TENANT_IDS` to the comma-separated IDs of the other

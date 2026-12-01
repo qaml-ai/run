@@ -64,6 +64,8 @@ export function scrubber(apiKey: string): (text: string) => string {
 const MAX_COLLECTION_BYTES = 32 * 1024 * 1024;
 
 type Get = (path: string) => Promise<{ body: Json; bytes: number }>;
+/** One object by id: `null` when Anthropic answers 404. */
+type GetOne = (path: string) => Promise<Json | null>;
 
 /** Lists every page of a Managed Agents collection (`{ data, next_page }`, cursor in `page`). */
 async function listAll(get: Get, path: string): Promise<Json[]> {
@@ -281,7 +283,7 @@ export async function importFromAnthropic(
   const origin = opts.origin ?? ANTHROPIC_API_ORIGIN;
   const fetchImpl: Fetch = opts.fetchImpl ?? ((input, init) => fetch(input, init));
 
-  const get: Get = async (path) => {
+  const request = async (path: string, allowMissing: boolean): Promise<{ body: Json; bytes: number } | null> => {
     let res: Response;
     try {
       res = await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, {
@@ -302,6 +304,7 @@ export async function importFromAnthropic(
     } catch {
       parsed = null;
     }
+    if (res.status === 404 && allowMissing) return null;
     if (!res.ok) {
       const raw = ((parsed?.error as Json | undefined)?.message as string | undefined) ?? `HTTP ${res.status}`;
       const msg = scrub(`Anthropic ${path.split("?")[0]}: ${String(raw)}`).slice(0, 300);
@@ -313,6 +316,8 @@ export async function importFromAnthropic(
     }
     return { body: parsed, bytes };
   };
+  const get: Get = async (path) => (await request(path, false))!;
+  const getOne: GetOne = async (path) => (await request(path, true))?.body ?? null;
 
   const report: ImportReport = {
     dry_run: dryRun,
@@ -324,13 +329,56 @@ export async function importFromAnthropic(
   };
   const archived = includeArchived ? "&include_archived=true" : "";
   const safeId = (v: unknown): string | null => (typeof v === "string" && SAFE_ID.test(v) ? v : null);
+  // Archived objects are imported only with include_archived, whatever Anthropic's listing returned, so a dry run and
+  // a real run decide the same way. An agent or environment a selected session references is imported either way.
+  const live = (o: Json) => includeArchived || !o.archived_at;
 
-  for (const agent of await listAll(get, `/v1/agents?limit=100${archived}`)) {
-    const id = safeId(agent.id);
-    if (!id) {
-      report.warnings.push("an agent with an invalid id was skipped");
-      continue;
+  // 1. Sessions first: with session_ids they decide which agents and environments come along.
+  const sessions: Json[] = [];
+  if (onlySessions) {
+    for (const id of onlySessions) {
+      const session = await getOne(`/v1/sessions/${encodeURIComponent(id)}`);
+      if (!session || safeId(session.id) !== id) report.sessions.failed.push({ id, error: "not found at Anthropic" });
+      else sessions.push(session);
     }
+  } else {
+    const seen = new Set<string>();
+    for (const session of await listAll(get, `/v1/sessions?limit=100${archived}`)) {
+      const id = safeId(session.id);
+      if (!id || seen.has(id) || !live(session)) continue;
+      seen.add(id);
+      sessions.push(session);
+    }
+  }
+
+  // 2. Agents: every agent, or with session_ids only those the sessions run (latest version, then all versions).
+  const agents: Json[] = [];
+  if (onlySessions) {
+    const wanted = new Set<string>();
+    for (const session of sessions) {
+      const id = safeId((session.agent as Json | undefined)?.id);
+      if (id) wanted.add(id);
+    }
+    for (const id of wanted) {
+      const agent = await getOne(`/v1/agents/${encodeURIComponent(id)}`);
+      if (agent && safeId(agent.id) === id) agents.push(agent);
+      else report.warnings.push(`agent ${id}: not found at Anthropic; its sessions keep their own copy of its config`);
+    }
+  } else {
+    const seen = new Set<string>();
+    for (const agent of await listAll(get, `/v1/agents?limit=100${archived}`)) {
+      const id = safeId(agent.id);
+      if (!id) {
+        report.warnings.push("an agent with an invalid id was skipped");
+        continue;
+      }
+      if (seen.has(id) || !live(agent)) continue;
+      seen.add(id);
+      agents.push(agent);
+    }
+  }
+  for (const agent of agents) {
+    const id = agent.id as string;
     if (await sink.exists("agent", id)) {
       report.agents.skipped.push(id);
       continue;
@@ -343,9 +391,30 @@ export async function importFromAnthropic(
     report.agents.imported.push(id);
   }
 
-  for (const env of await listAll(get, `/v1/environments?limit=100${archived}`)) {
-    const id = safeId(env.id);
-    if (!id) continue;
+  // 3. Environments: every environment, or with session_ids only those the sessions name.
+  const environments: Json[] = [];
+  if (onlySessions) {
+    const wanted = new Set<string>();
+    for (const session of sessions) {
+      const id = safeId(session.environment_id);
+      if (id) wanted.add(id);
+    }
+    for (const id of wanted) {
+      const env = await getOne(`/v1/environments/${encodeURIComponent(id)}`);
+      if (env && safeId(env.id) === id) environments.push(env);
+      else report.warnings.push(`environment ${id}: not found at Anthropic`);
+    }
+  } else {
+    const seen = new Set<string>();
+    for (const env of await listAll(get, `/v1/environments?limit=100${archived}`)) {
+      const id = safeId(env.id);
+      if (!id || seen.has(id) || !live(env)) continue;
+      seen.add(id);
+      environments.push(env);
+    }
+  }
+  for (const env of environments) {
+    const id = env.id as string;
     if (await sink.exists("environment", id)) {
       report.environments.skipped.push(id);
       continue;
@@ -357,21 +426,23 @@ export async function importFromAnthropic(
     report.environments.imported.push(id);
   }
 
-  try {
-    for (const vault of await listAll(get, `/v1/vaults?limit=100`)) {
-      const id = safeId(vault.id);
-      if (!id) continue;
-      const name = String(vault.display_name ?? vault.name ?? id).slice(0, 128);
-      report.needs_reentry.push({ kind: "vault", id, detail: `vault '${name}': credentials are write-only at Anthropic` });
+  // Vaults are account-wide: listed for a whole-account import. With session_ids, `session_vaults` names the ones used.
+  if (!onlySessions) {
+    try {
+      for (const vault of await listAll(get, `/v1/vaults?limit=100`)) {
+        const id = safeId(vault.id);
+        if (!id) continue;
+        const name = String(vault.display_name ?? vault.name ?? id).slice(0, 128);
+        report.needs_reentry.push({ kind: "vault", id, detail: `vault '${name}': credentials are write-only at Anthropic` });
+      }
+    } catch (err) {
+      report.warnings.push(`vaults could not be listed (${(err as Error).message})`);
     }
-  } catch (err) {
-    report.warnings.push(`vaults could not be listed (${(err as Error).message})`);
   }
 
-  for (const session of await listAll(get, `/v1/sessions?limit=100${archived}`)) {
-    const id = safeId(session.id);
-    if (!id) continue;
-    if (onlySessions && !onlySessions.has(id)) continue;
+  // 4. Sessions with their transcripts.
+  for (const session of sessions) {
+    const id = session.id as string;
     if (await sink.exists("session", id)) {
       report.sessions.skipped.push(id);
       continue;

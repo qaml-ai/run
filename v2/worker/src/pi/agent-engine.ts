@@ -35,7 +35,7 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
+import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
@@ -84,6 +84,7 @@ import {
 } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
+import { webSearch, type SearchProviderId } from "./web-search.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -415,6 +416,10 @@ export class PiAgentEngine {
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
   private readonly activeBillingWork = new Set<Promise<unknown>>();
   private resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null = null;
+  /** A workspace VM boot started at run start (`prewarmVm`), awaited by the first bash command. Never rejects. */
+  private vmPrewarm: Promise<void> | null = null;
+  /** When this agent's VM was last known warm (a prewarm finished or a command ran). */
+  private vmWarmAt = 0;
   private blockedImagesCache: Set<string> | null = null;
 
   private getBlockedImagesStore(): BlockedImagesStore {
@@ -810,11 +815,62 @@ export class PiAgentEngine {
         if (Number.isFinite(billableMs) && billableMs > 0) {
           opts?.onBillableMs?.(billableMs);
         }
+        this.vmWarmAt = Date.now();
         const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok);
         if (pending) opts?.onStandaloneSettlement?.(pending);
       },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
+      awaitVmPrewarm: () => this.vmPrewarm ?? Promise.resolve(),
     });
+  }
+
+  /**
+   * Boots this agent's workspace VM in parallel with a run's first model call, so the first bash command finds it
+   * running instead of paying the container cold start (2–15 s in production). Only for agents with the `bash`
+   * builtin, at most one boot in flight, and once per idle period: not again until an idle timeout has passed since
+   * the last prewarm or command, so a run that never uses bash does not keep a VM alive. Fire-and-forget: a failure is logged and the first command boots as before.
+   *
+   * MONEY: booting is not billed VM time. VM time is billed per command (`billableMs` of each exec); a prewarmed VM
+   * that is never used is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` at the platform's cost. `CAMELFS_VM_PREWARM=off`
+   * turns it off.
+   */
+  private prewarmVm(cfg: AgentConfig): void {
+    if (!(cfg.builtins ?? []).includes("bash") || this.host.env.CAMELFS_VM_PREWARM === "off") return;
+    if (this.vmPrewarm) return;
+    const idleMs = defaultVmIdleTimeoutS(this.host.env) * 1000;
+    // Within an idle timeout of the last boot or command the VM is still up (the reaper counts from then).
+    if (Date.now() - this.vmWarmAt < idleMs) return;
+    const work = (async () => {
+      const { lineage, branch } = await this.host.ensureAgentRepository();
+      const booted = await new CamelFsClient(this.host.env, cfg.tenantId).ensureVm({
+        lineage,
+        ref: branch,
+        holder: cfg.id,
+        leaseS: 600,
+      });
+      this.host.ctx.storage.sql.exec(
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at`,
+        branch,
+        booted.vmId,
+        booted.leaseExpiresAt,
+      );
+      void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
+      this.vmWarmAt = Date.now();
+    })()
+      .catch((err: unknown) => {
+        console.warn(JSON.stringify({
+          event: "camelfs_vm_prewarm_failed",
+          agentId: cfg.id,
+          error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+        }));
+      })
+      .finally(() => {
+        if (this.vmPrewarm === work) this.vmPrewarm = null;
+      });
+    this.vmPrewarm = work;
+    this.host.ctx.waitUntil(work);
   }
 
   private recordFilesChanged(files: string[]): void {
@@ -890,6 +946,45 @@ export class PiAgentEngine {
     this.renewConcurrencySlotIfDue(tracker);
     tracker.usage.vmMs += billableMs;
     tracker.usage.costUsd = Number((tracker.usage.costUsd + addedCost).toFixed(8));
+    this.persistTrackerProgress(tracker);
+  }
+
+  /**
+   * MONEY: one answered web search on the platform's key, at its provider's price. It is a platform cost whatever the
+   * run's model billing is: in a platform-billed run it joins the run's `costUsd` (settled with the run, counted by its
+   * spend limit); a BYOK run's settlement bills only VM and agent time, so there it is owed as its own settlement (and
+   * still shown in the run's usage). Outside a run it is owed on its own.
+   */
+  private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) return;
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return;
+    const tracker = this.getOrRehydrateActiveTracker();
+    const owedSeparately = !tracker || tracker.usage.byok === true;
+    if (owedSeparately) {
+      const owed: OwedSettlement = {
+        refId: `search:${cfg.id}:${tracker?.runId ?? "none"}:${callId || randomId("call", 8)}`,
+        tenantId: cfg.tenantId,
+        kind: "search",
+        input: {
+          responseCount: 0,
+          model: `web_search:${provider}`,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: 0,
+          costUsd: priceUsd,
+          note: `Web search (${provider}) ${cfg.key} (${cfg.id})`,
+          agentId: cfg.id,
+          ...(tracker?.actor ? { actor: tracker.actor } : {}),
+        },
+      };
+      this.host.ctx.waitUntil(this.owe(owed));
+    }
+    if (!tracker) return;
+    tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
+    tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
+    tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+    this.renewConcurrencySlotIfDue(tracker);
     this.persistTrackerProgress(tracker);
   }
 
@@ -1034,47 +1129,26 @@ export class PiAgentEngine {
     tools.push(
       defineTool({
         name: "web_search",
-        description: "Search the web for current information.",
+        description:
+          "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known); read a page further with web_fetch.",
         parameters: obj(
           {
             query: str({ description: "Search query" }),
-            limit: opt(num({ description: "Maximum number of results (default 5)" })),
+            limit: opt(num({ description: "Maximum number of results (default 5, at most 10)" })),
           },
           { open: true },
         ),
-        async execute(args, _api, context) {
-          const results: Array<{ title: string; url: string; snippet: string }> = [];
-          try {
-            const ddg = `https://api.duckduckgo.com/?q=${encodeURIComponent(args.query)}&format=json&no_html=1`;
-            const res = await fetch(ddg, { signal: context.abortSignal });
-            if (res.ok) {
-              const json = (await res.json()) as {
-                AbstractText?: string;
-                AbstractURL?: string;
-                RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
-              };
-              if (json.AbstractText) {
-                results.push({
-                  title: args.query,
-                  url: json.AbstractURL || "",
-                  snippet: json.AbstractText,
-                });
-              }
-              for (const t of (json.RelatedTopics ?? []).slice(0, Number(args.limit ?? 5))) {
-                if (t.Text) {
-                  results.push({
-                    title: t.Text.slice(0, 80),
-                    url: t.FirstURL || "",
-                    snippet: t.Text,
-                  });
-                }
-              }
-            }
-          } catch {
-            // Offline fallback
-          }
+        execute: async (args, api, context) => {
+          // Throws WebSearchError (the model sees its message) when no provider is configured or all of them failed.
+          const outcome = await webSearch(this.host.env, args, { signal: context.abortSignal });
+          this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId);
           return {
-            output: [{ type: "text", text: JSON.stringify({ query: args.query, results }) }],
+            output: [
+              {
+                type: "text",
+                text: JSON.stringify({ query: outcome.query, provider: outcome.provider, results: outcome.results }),
+              },
+            ],
           };
         },
       }) as ToolRegistration,
@@ -2977,6 +3051,8 @@ export class PiAgentEngine {
         return true;
       });
       if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
+      // The workspace VM boots while the model thinks about the prompt.
+      this.prewarmVm(cfg);
 
       if (this.host.hasEventSubscribers()) {
         await this.startWatchForTracker(tracker);
@@ -3745,6 +3821,8 @@ export class PiAgentEngine {
     after?: number;
     before?: number;
     limit?: number;
+    /** Adds assistant model usage and stop reason (see `readPiHistoryPage`). */
+    usage?: boolean;
   }): Promise<MappedHistoryResult | null> {
     if (!this.rootReady && !this.hasPiRootConversation()) {
       return null;

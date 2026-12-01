@@ -27,11 +27,13 @@ import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
 import { assertTenantScope, authenticateRequest } from "../../auth.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
+import { hasKnownModelPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import type { AuthContext, Env, RunRecord } from "../../types.ts";
 import { CompatError, errorResponse, invalid, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import {
+  advanceTail,
   buildSessionEvents,
   callIdFromEventId,
   camelConfigFor,
@@ -45,12 +47,16 @@ import {
   promptFromContent,
   redactAgentForRead,
   restoreRedactedMcpUrls,
+  runActiveMs,
   sessionAgentSnapshot,
   sumUsage,
   toolResultAnswer,
   type HistoryMessage,
+  type HistoryTail,
   type Json,
   type LoggedEvent,
+  modelRouteFor,
+  type ModelRoute,
   type PendingInput,
 } from "./mapping.ts";
 
@@ -218,9 +224,14 @@ function boolParam(c: C, name: string): boolean {
   return v === "true" || v === "1";
 }
 
-async function hasAnthropicKey(cma: Cma): Promise<boolean> {
+/** Where this tenant's `claude-*` models go (`modelRouteFor`). */
+async function modelRoute(cma: Cma): Promise<ModelRoute> {
   const providers = await cma.tenant.listProviders().catch(() => []);
-  return providers.some((p) => p.provider === "anthropic");
+  return modelRouteFor({
+    tenantHasKey: providers.some((p) => p.provider === "anthropic"),
+    platformHasKey: Boolean(cma.env.ANTHROPIC_API_KEY),
+    isPriced: hasKnownModelPrice,
+  });
 }
 
 /** The runtime's SSRF guard for outbound URLs, applied to MCP server URLs when they are written. */
@@ -385,7 +396,7 @@ async function readHistory(cma: Cma, doc: SessionDoc, after = 0): Promise<{ mess
   const messages: HistoryMessage[] = [];
   let cursor = after;
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
-    const res = await stub.getHistory({ after: cursor, limit: HISTORY_PAGE });
+    const res = await stub.getHistory({ after: cursor, limit: HISTORY_PAGE, usage: true });
     for (const m of res.messages) messages.push(m as HistoryMessage);
     if (res.messages.length < HISTORY_PAGE || res.nextAfter <= cursor) break;
     cursor = res.nextAfter;
@@ -394,9 +405,10 @@ async function readHistory(cma: Cma, doc: SessionDoc, after = 0): Promise<{ mess
   return { messages, maxSeq };
 }
 
-async function newestSeq(cma: Cma, doc: SessionDoc): Promise<number> {
-  const res = await getAgentStub(cma.env, doc.camelAgentId).getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 1 });
-  return res.messages[0]?.seq ?? 0;
+/** Where the history ends now: enough of its newest messages to know the open tool calls of the last turn. */
+async function historyTail(cma: Cma, doc: SessionDoc): Promise<HistoryTail | null> {
+  const res = await getAgentStub(cma.env, doc.camelAgentId).getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
+  return advanceTail(null, res.messages as HistoryMessage[]);
 }
 
 function isActive(state: SessionState): boolean {
@@ -406,7 +418,7 @@ function isActive(state: SessionState): boolean {
 function renderSession(doc: SessionDoc, state: SessionState): Json {
   const s = doc.session;
   const created = Date.parse(s.created_at as string);
-  const active = state.runs.reduce((acc, r) => acc + Math.max(0, ((r.endedAt ?? Date.now()) - r.startedAt) / 1000), 0);
+  const active = state.runs.reduce((acc, r) => acc + runActiveMs(r), 0) / 1000;
   return {
     id: s.id,
     agent: redactAgentForRead(s.agent as Json),
@@ -417,7 +429,7 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
     metadata: s.metadata ?? {},
     outcome_evaluations: [],
     resources: [],
-    stats: { active_seconds: Math.round(active), duration_seconds: Math.round((Date.now() - created) / 1000) },
+    stats: { active_seconds: Math.round(active * 1000) / 1000, duration_seconds: Math.round((Date.now() - created) / 1000) },
     // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle.
     status: isActive(state) ? "running" : "idle",
     title: s.title ?? null,
@@ -583,7 +595,14 @@ async function allSessionEvents(cma: Cma, doc: SessionDoc): Promise<Json[]> {
   // Runs first, then history: a run that reads as finished already has its messages persisted.
   const state = await readSessionState(cma, doc);
   const { messages } = await readHistory(cma, doc);
-  return buildSessionEvents({ history: messages, runs: state.runs, pending: state.pending, logged: doc.logged, agent: doc.session.agent as Json });
+  return buildSessionEvents({
+    history: messages,
+    runs: state.runs,
+    pending: state.pending,
+    logged: doc.logged,
+    agent: doc.session.agent as Json,
+    sessionId: doc.session.id as string,
+  });
 }
 
 // ---- Live stream ----
@@ -620,8 +639,9 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
   const sessionId = doc.session.id as string;
   const stub = getAgentStub(cma.env, doc.camelAgentId);
   const sinceMs = Date.now();
-  const [initialState, startSeq] = await Promise.all([readSessionState(cma, doc), newestSeq(cma, doc)]);
-  // What already happened is not replayed: seed with every event derivable now without new history.
+  const [initialState, startTail] = await Promise.all([readSessionState(cma, doc), historyTail(cma, doc)]);
+  // What already happened is not replayed: seed with every event derivable now without new history (including a
+  // model request already in flight).
   const seen = new Set(
     buildSessionEvents({
       history: [],
@@ -629,10 +649,13 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       pending: initialState.pending,
       logged: doc.logged,
       agent: doc.session.agent as Json,
+      sessionId,
       sinceMs: 0,
+      tail: startTail,
     }).map((e) => e.id as string),
   );
-  let cursor = startSeq;
+  let tail = startTail;
+  let cursor = startTail?.seq ?? 0;
   let active = isActive(initialState);
 
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
@@ -703,8 +726,11 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       pending: state.pending,
       logged: fresh.logged,
       agent: fresh.session.agent as Json,
+      sessionId,
       sinceMs,
+      tail,
     });
+    tail = advanceTail(tail, history.messages);
     for (const ev of events) {
       const id = ev.id as string;
       if (seen.has(id)) continue;
@@ -949,7 +975,7 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;
-    const config = camelConfigFor(snapshot, { hasAnthropicKey: await hasAnthropicKey(cma) });
+    const config = camelConfigFor(snapshot, { model: await modelRoute(cma) });
     const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
     const now = new Date().toISOString();
     const doc: SessionDoc = {
@@ -1080,7 +1106,7 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
       },
       createSession: async (session, messages) => {
         const camelKey = `cma_${session.id as string}`;
-        const config = camelConfigFor(session.agent as Json, { hasAnthropicKey: await hasAnthropicKey(cma) });
+        const config = camelConfigFor(session.agent as Json, { model: await modelRoute(cma) });
         const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
         if (messages.length > 0) {
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });

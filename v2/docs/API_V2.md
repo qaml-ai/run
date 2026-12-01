@@ -132,6 +132,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     "error": null
   }
   ```
+  `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
+  A run that searched has `webSearches` and `webSearchUsd` (Exa $0.007, Brave $0.005, Parallel $0.001 a search,
+  included in `costUsd`).
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)

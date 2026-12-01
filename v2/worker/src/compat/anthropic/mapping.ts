@@ -262,15 +262,41 @@ export function normalizeMetadata(raw: unknown, base: Record<string, string> = {
 }
 
 /**
+ * How a session's `claude-*` model is served. `anthropicDirect` is true when the tenant has its own Anthropic key or
+ * the platform has `ANTHROPIC_API_KEY`. `isPriced` (platform-billed only) says whether camelRun can price a model ref;
+ * with it, a direct id camelRun cannot price falls back to its undated form, then to OpenRouter.
+ */
+export interface ModelRoute {
+  anthropicDirect: boolean;
+  isPriced?: (ref: string) => boolean;
+}
+
+/**
+ * Straight to Anthropic when the tenant has its own Anthropic key (BYOK, billed by Anthropic) or the platform has
+ * `ANTHROPIC_API_KEY` (billed at the catalog price, so the ref must be priced); otherwise through OpenRouter.
+ */
+export function modelRouteFor(input: { tenantHasKey: boolean; platformHasKey: boolean; isPriced: (ref: string) => boolean }): ModelRoute {
+  if (input.tenantHasKey) return { anthropicDirect: true };
+  if (input.platformHasKey) return { anthropicDirect: true, isPriced: input.isPriced };
+  return { anthropicDirect: false };
+}
+
+/**
  * Managed Agents model id → camelRun model ref. Ids containing `/` are camelRun-native and pass through
  * (`mock/echo`, `azure/gpt-6.1-terra`, `openrouter/...`), which is how a migrated agent switches provider.
- * `claude-*` uses the tenant's Anthropic key when one is configured, else the platform OpenRouter route.
+ * `claude-*` goes straight to Anthropic (`anthropic/<id>`, prompt-cached) when a key is there, else to the platform
+ * OpenRouter route.
  */
-export function camelModelFor(modelId: string, hasAnthropicKey: boolean): string {
+export function camelModelFor(modelId: string, route: boolean | ModelRoute): string {
   if (modelId.includes("/")) return modelId;
-  if (hasAnthropicKey) return `anthropic/${modelId}`;
-  // claude-opus-5-5 → anthropic/claude-opus-5.5; dated ids (claude-sonnet-4-5-20250929) drop the date.
+  const r: ModelRoute = typeof route === "boolean" ? { anthropicDirect: route } : route;
+  // claude-sonnet-4-5-20250929 → claude-sonnet-4-5.
   const undated = modelId.replace(/-\d{8}$/, "");
+  if (r.anthropicDirect) {
+    if (!r.isPriced || r.isPriced(`anthropic/${modelId}`)) return `anthropic/${modelId}`;
+    if (undated !== modelId && r.isPriced(`anthropic/${undated}`)) return `anthropic/${undated}`;
+  }
+  // claude-opus-5-5 → anthropic/claude-opus-5.5 on OpenRouter.
   return `openrouter/anthropic/${undated.replace(/-(\d+)-(\d+)$/, "-$1.$2")}`;
 }
 
@@ -283,7 +309,7 @@ const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
 };
 
 /** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
-export function camelConfigFor(agent: Json, opts: { hasAnthropicKey: boolean }): AgentUpsertInput {
+export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentUpsertInput {
   const builtins = new Set<BuiltinSuite>();
   const approvalRequired: string[] = [];
   const tools: CustomToolSpec[] = [];
@@ -334,7 +360,7 @@ export function camelConfigFor(agent: Json, opts: { hasAnthropicKey: boolean }):
   const model = agent.model as Json;
   const effort = (model.effort as { type?: string } | undefined)?.type;
   const out: AgentUpsertInput = {
-    model: camelModelFor(model.id as string, opts.hasAnthropicKey),
+    model: camelModelFor(model.id as string, opts.model),
     instructions: (agent.system as string | null) ?? "",
     builtins: [...builtins],
     approvalRequired: [...new Set(approvalRequired)],
@@ -400,7 +426,7 @@ interface ToolClassifier {
 }
 
 export function toolClassifier(agent: Json): ToolClassifier {
-  const cfg = camelConfigFor(agent, { hasAnthropicKey: false });
+  const cfg = camelConfigFor(agent, { model: { anthropicDirect: false } });
   const customTools = new Set((cfg.tools ?? []).map((t) => t.name));
   const mcpServers = new Set(((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string));
   const approvals = cfg.approvalRequired ?? [];
@@ -416,9 +442,58 @@ function textBlocks(text: unknown): Json[] {
 }
 
 /**
+ * Where a history read left off: the newest message, and the tool calls of the latest assistant turn still without a
+ * result. A model request is in flight when a running run's newest message is its user message, or a tool result
+ * that answered the last open call.
+ */
+export interface HistoryTail {
+  seq: number;
+  createdAt: number;
+  role: HistoryMessage["role"];
+  runId: string | null;
+  openCalls: string[];
+}
+
+/** The tail after `messages` (ascending), starting from `tail`. */
+export function advanceTail(tail: HistoryTail | null, messages: HistoryMessage[]): HistoryTail | null {
+  let t = tail;
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    let openCalls = t?.openCalls ?? [];
+    if (m.role === "user") openCalls = [];
+    else if (m.role === "assistant") {
+      openCalls = ((m.content.toolCalls as Array<{ id: string }> | undefined) ?? []).map((c) => c.id);
+    } else {
+      const answered = String(m.content.toolCallId ?? "");
+      openCalls = openCalls.filter((id) => id !== answered);
+    }
+    t = { seq: m.seq, createdAt: m.createdAt, role: m.role, runId: m.runId, openCalls };
+  }
+  return t;
+}
+
+/** The primary thread's id: Managed Agents sessions have one thread unless they are multi-agent. */
+export function primaryThreadId(sessionId: string): string {
+  return `sthr_${sessionId.replace(/^sesn_/, "")}`;
+}
+
+interface ModelUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/**
  * Rebuilds the Managed Agents event log of one session from camelRun history, runs and pending inputs.
  * Ids are derived from camelRun identifiers so a listing and a live stream agree on every id.
  * `sinceMs` limits run-closure events for runs with no messages in `history` (used by the stream window).
+ * `tail` is where an earlier read of the same history stopped (the stream's cursor), so the first new message knows
+ * what came before it.
+ *
+ * Per turn, in Anthropic's order: `session.status_running`, `session.thread_status_running`, `user.message`, then for
+ * each model request `span.model_request_start`, `agent.message`, `span.model_request_end` and its tool uses and
+ * results, and at the end `session.thread_status_idle`, `session.usage` and `session.status_idle`.
  */
 export function buildSessionEvents(input: {
   history: HistoryMessage[];
@@ -426,11 +501,12 @@ export function buildSessionEvents(input: {
   pending: PendingInput[];
   logged: LoggedEvent[];
   agent: Json;
+  sessionId?: string;
   sinceMs?: number;
+  tail?: HistoryTail | null;
 }): Json[] {
   const cls = toolClassifier(input.agent);
   const runsById = new Map(input.runs.map((r) => [r.id, r]));
-  const pendingByCall = new Map(input.pending.map((p) => [p.toolCallId, p]));
   const confirmations = new Map(
     input.logged.filter((e) => e.type === "user.tool_confirmation" && e.tool_use_id).map((e) => [e.tool_use_id!, e]),
   );
@@ -441,6 +517,33 @@ export function buildSessionEvents(input: {
   let currentRun: string | null = null;
   const seenRuns = new Set<string>();
   const userMessageRuns = new Set<string>();
+  let tail: HistoryTail | null = input.tail ?? null;
+  const thread = {
+    agent_name: typeof input.agent.name === "string" ? input.agent.name : "agent",
+    session_thread_id: primaryThreadId(input.sessionId ?? "sesn_primary"),
+  };
+  // Cumulative usage at the end of a run: every run that started no later than it (camelRun's recent-run window).
+  const usageAt = (runId: string | null): Json => {
+    const run = runId ? runsById.get(runId) : undefined;
+    const upTo = run ? input.runs.filter((r) => !r.batchedInto && r.startedAt <= run.startedAt) : input.runs;
+    return sumUsage(upTo);
+  };
+
+  /** Running pair: `session.status_running` then `session.thread_status_running`. */
+  const running = (key: string, at: string) => {
+    events.push({ id: `sevt_s${key}`, processed_at: at, type: "session.status_running" });
+    events.push({ id: `sevt_h${key}`, processed_at: at, ...thread, type: "session.thread_status_running" });
+  };
+  /** Idle triple: thread idle, `session.usage`, session idle, with one stop reason. */
+  const idle = (key: string, at: string, stopReason: Json, runId: string | null) => {
+    events.push({ id: `sevt_h${key}`, processed_at: at, ...thread, stop_details: null, stop_reason: stopReason, type: "session.thread_status_idle" });
+    if (runId) events.push({ id: `sevt_u${key}`, processed_at: at, type: "session.usage", usage: usageAt(runId) });
+    events.push({ id: `sevt_s${key}`, processed_at: at, stop_details: null, stop_reason: stopReason, type: "session.status_idle" });
+  };
+  /** A model request was made after the tail message: it is in flight, or the run ended before it answered. */
+  const awaitingModel = (t: HistoryTail | null, runId: string) =>
+    Boolean(t && t.runId === runId && (t.role === "user" || (t.role === "tool" && t.openCalls.length === 0)));
+  const spanStart = (prev: HistoryTail) => ({ id: `sevt_ps${prev.seq}`, processed_at: iso(prev.createdAt), type: "span.model_request_start" });
 
   const closeRun = (runId: string) => {
     const run = runsById.get(runId);
@@ -459,15 +562,27 @@ export function buildSessionEvents(input: {
     if (status === "input_required") {
       const waiting = input.pending.filter((p) => p.runId === runId);
       if (waiting.length > 0) {
-        events.push({
-          id: `sevt_sa${encodeCallId(waiting[0]!.toolCallId)}`,
-          processed_at: iso(endedAt),
-          stop_details: null,
-          stop_reason: { event_ids: waiting.map((p) => `sevt_t${encodeCallId(p.toolCallId)}`), type: "requires_action" },
-          type: "session.status_idle",
-        });
+        idle(
+          `a${encodeCallId(waiting[0]!.toolCallId)}`,
+          iso(endedAt),
+          { event_ids: waiting.map((p) => `sevt_t${encodeCallId(p.toolCallId)}`), type: "requires_action" },
+          runId,
+        );
       }
       return;
+    }
+    // A run that failed or was interrupted while the model was working closes that request with an error.
+    if ((status === "failed" || status === "cancelled") && awaitingModel(tail, runId)) {
+      const start = spanStart(tail!);
+      events.push(start);
+      events.push({
+        id: `sevt_pf${tail!.seq}`,
+        is_error: true,
+        model_request_start_id: start.id,
+        model_usage: { cache_creation_input_tokens: 0, cache_read_input_tokens: 0, input_tokens: 0, output_tokens: 0 },
+        processed_at: iso(endedAt),
+        type: "span.model_request_end",
+      });
     }
     const code = run?.error?.code ?? "unknown";
     const overBudget = status === "failed" && code.includes("spend_limit");
@@ -483,49 +598,68 @@ export function buildSessionEvents(input: {
         type: "session.error",
       });
     }
-    events.push({
-      id: `sevt_si_${runId}`,
-      processed_at: iso(endedAt),
-      stop_details: null,
-      stop_reason: { type: overBudget ? "budget_reached" : status === "failed" ? "retries_exhausted" : "end_turn" },
-      type: "session.status_idle",
-    });
+    idle(`i_${runId}`, iso(endedAt), { type: overBudget ? "budget_reached" : status === "failed" ? "retries_exhausted" : "end_turn" }, runId);
   };
 
-  const enterRun = (runId: string | null, at: number) => {
+  // In the stream (`sinceMs`), a run met mid-way (its user message came before the window) was announced already.
+  const enterRun = (runId: string | null, at: number, viaUserMessage: boolean) => {
     if (runId === currentRun) return;
     if (currentRun) closeRun(currentRun);
     currentRun = runId;
     if (runId && !seenRuns.has(runId)) {
       seenRuns.add(runId);
-      events.push({ id: `sevt_sr_${runId}`, processed_at: iso(runsById.get(runId)?.startedAt ?? at), type: "session.status_running" });
+      if (viaUserMessage || input.sinceMs === undefined) running(`r_${runId}`, iso(runsById.get(runId)?.startedAt ?? at));
     }
   };
 
   for (const msg of input.history) {
     const at = msg.createdAt;
     if (msg.role === "system") continue;
+    const prev = tail;
+    tail = advanceTail(tail, [msg]);
     if (msg.role === "user") {
       const firstOfRun = msg.runId !== null && !userMessageRuns.has(msg.runId);
       if (msg.runId) userMessageRuns.add(msg.runId);
       if (currentRun && currentRun !== msg.runId) {
+        // The previous run closes on what came before this message.
+        const t = tail;
+        tail = prev;
         closeRun(currentRun);
+        tail = t;
         currentRun = null;
       }
+      // Anthropic: the session is running before the user.message echo.
+      enterRun(msg.runId, at, true);
       events.push({
         id: firstOfRun ? `sevt_u_${msg.runId}` : `sevt_u${msg.seq}`,
         content: textBlocks(msg.content.text),
         processed_at: iso(at),
         type: "user.message",
       });
-      enterRun(msg.runId, at);
       continue;
     }
-    enterRun(msg.runId, at);
+    enterRun(msg.runId, at, false);
     if (msg.role === "assistant") {
       const text = msg.content.text;
+      // One model request per assistant message; imported transcripts (no run) have none to report.
+      const span = msg.runId !== null;
+      const start = span ? (prev ? spanStart(prev) : { id: `sevt_pm${msg.seq}`, processed_at: iso(at), type: "span.model_request_start" }) : null;
+      if (start) events.push(start);
       if (typeof text === "string" && text) {
         events.push({ id: `sevt_m${msg.seq}`, content: textBlocks(text), processed_at: iso(at), type: "agent.message" });
+      }
+      if (start) {
+        const u = (msg.content.usage as ModelUsage | undefined) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+        const stop = msg.content.stopReason;
+        events.push({
+          id: `sevt_pe${msg.seq}`,
+          is_error: stop === "error" || stop === "aborted",
+          model_request_start_id: start.id,
+          // pi-ai's `input` is already the uncached input, as Anthropic's `input_tokens` is.
+          model_usage: { cache_creation_input_tokens: u.cacheWrite, cache_read_input_tokens: u.cacheRead, input_tokens: u.input, output_tokens: u.output },
+          processed_at: iso(Math.max(at, prev?.createdAt ?? 0)),
+          type: "span.model_request_end",
+        });
       }
       for (const call of (msg.content.toolCalls as Array<{ id: string; name: string; args?: Json }> | undefined) ?? []) {
         const id = `sevt_t${encodeCallId(call.id)}`;
@@ -555,15 +689,9 @@ export function buildSessionEvents(input: {
         }
         const confirmation = confirmations.get(id);
         if (ask && confirmation) {
-          events.push({
-            id: `sevt_sa${encodeCallId(call.id)}`,
-            processed_at: iso(at),
-            stop_details: null,
-            stop_reason: { event_ids: [id], type: "requires_action" },
-            type: "session.status_idle",
-          });
+          idle(`a${encodeCallId(call.id)}`, iso(at), { event_ids: [id], type: "requires_action" }, msg.runId);
           events.push({ ...confirmation });
-          events.push({ id: `sevt_sc${encodeCallId(call.id)}`, processed_at: confirmation.processed_at, type: "session.status_running" });
+          running(`c${encodeCallId(call.id)}`, confirmation.processed_at);
         }
       }
       continue;
@@ -582,13 +710,7 @@ export function buildSessionEvents(input: {
     const content = textBlocks(msg.content.text);
     const isError = msg.content.isError === true;
     if (kind === "custom") {
-      events.push({
-        id: `sevt_sa${encodeCallId(callId)}`,
-        processed_at: iso(at),
-        stop_details: null,
-        stop_reason: { event_ids: [`sevt_t${encodeCallId(callId)}`], type: "requires_action" },
-        type: "session.status_idle",
-      });
+      idle(`a${encodeCallId(callId)}`, iso(at), { event_ids: [`sevt_t${encodeCallId(callId)}`], type: "requires_action" }, msg.runId);
       events.push({
         id: `sevt_r${encodeCallId(callId)}`,
         content,
@@ -597,12 +719,17 @@ export function buildSessionEvents(input: {
         processed_at: iso(at),
         type: "user.custom_tool_result",
       });
-      events.push({ id: `sevt_sc${encodeCallId(callId)}`, processed_at: iso(at), type: "session.status_running" });
+      running(`c${encodeCallId(callId)}`, iso(at));
     } else if (kind === "mcp") {
       events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, mcp_tool_use_id: `sevt_t${encodeCallId(callId)}`, processed_at: iso(at), type: "agent.mcp_tool_result" });
     } else {
       events.push({ id: `sevt_r${encodeCallId(callId)}`, content, is_error: isError, processed_at: iso(at), tool_use_id: `sevt_t${encodeCallId(callId)}`, type: "agent.tool_result" });
     }
+  }
+  // A running run whose newest message is its prompt or the last tool result is waiting on the model.
+  const tailRun = tail?.runId ? runsById.get(tail.runId) : undefined;
+  if (tailRun?.status === "running" && !input.pending.some((p) => p.runId === tailRun.id) && awaitingModel(tail, tailRun.id)) {
+    events.push(spanStart(tail!));
   }
   if (currentRun) closeRun(currentRun);
 
@@ -622,7 +749,7 @@ export function buildSessionEvents(input: {
     if (run.status !== "completed" && run.status !== "failed" && run.status !== "cancelled") continue;
     if (input.sinceMs !== undefined ? (run.endedAt ?? run.startedAt) < input.sinceMs : run.status !== "failed") continue;
     seenRuns.add(run.id);
-    events.push({ id: `sevt_sr_${run.id}`, processed_at: iso(run.startedAt), type: "session.status_running" });
+    running(`r_${run.id}`, iso(run.startedAt));
     closeRun(run.id);
   }
   for (const intr of interrupts) if (!usedInterrupts.has(intr.id)) events.push({ ...intr });
@@ -633,31 +760,57 @@ export function buildSessionEvents(input: {
     if (emitted.has(conf.id)) continue;
     late.push({ ...conf });
     const call = conf.tool_use_id?.startsWith("sevt_t") ? conf.tool_use_id.slice("sevt_t".length) : null;
-    if (call) late.push({ id: `sevt_sc${call}`, processed_at: conf.processed_at, type: "session.status_running" });
+    if (call) {
+      late.push({ id: `sevt_sc${call}`, processed_at: conf.processed_at, type: "session.status_running" });
+      late.push({ id: `sevt_hc${call}`, processed_at: conf.processed_at, ...thread, type: "session.thread_status_running" });
+    }
   }
   // In the stream a confirmation is older than the history read with it (the tool result it allowed or denied).
   return input.sinceMs !== undefined ? [...late, ...events] : [...events, ...late];
 }
 
+/** A run's running time in ms: camelRun's agent time (`agentMs`), else its wall-clock span for runs that predate it. */
+export function runActiveMs(r: RunRecord, now = Date.now()): number {
+  if (typeof r.usage?.agentMs === "number" && Number.isFinite(r.usage.agentMs)) return Math.max(0, r.usage.agentMs);
+  return Math.max(0, (r.endedAt ?? now) - r.startedAt);
+}
+
+/**
+ * Session usage in Anthropic's terms. camelRun's `inputTokens` counts all input, cache reads and writes included;
+ * Anthropic's `input_tokens` is the uncached input only, so the cache tokens are taken out. `active_seconds` is
+ * camelRun's agent time (`agentMs`: time in `running`, not queued, waiting for a tool result or confirmation, or
+ * parked), the time agent time is billed on. `server_tool_use` counts web searches a provider answered and web_fetch
+ * calls.
+ */
 export function sumUsage(runs: RunRecord[]): Json {
   let input = 0;
   let output = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
   let cost = 0;
+  let activeMs = 0;
+  let searches = 0;
+  let fetches = 0;
   for (const r of runs) {
-    input += r.usage?.inputTokens ?? 0;
+    const read = r.usage?.cacheReadTokens ?? 0;
+    const write = r.usage?.cacheWriteTokens ?? 0;
+    input += Math.max(0, (r.usage?.inputTokens ?? 0) - read - write);
     output += r.usage?.outputTokens ?? 0;
-    cacheRead += r.usage?.cacheReadTokens ?? 0;
-    cacheWrite += r.usage?.cacheWriteTokens ?? 0;
+    cacheRead += read;
+    cacheWrite += write;
     cost += r.usage?.costUsd ?? 0;
+    activeMs += runActiveMs(r);
+    searches += r.usage?.webSearches ?? 0;
+    fetches += (r.toolCalls ?? []).filter((t) => t.name === "web_fetch").length;
   }
   return {
+    active_seconds: Math.round(activeMs) / 1000,
     cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: cacheWrite },
     cache_read_input_tokens: cacheRead,
     input_tokens: input,
     list_cost: { amount: String(Math.round(cost * 100)), currency: "USD" },
     output_tokens: output,
+    server_tool_use: { web_fetch_requests: fetches, web_search_requests: searches },
   };
 }
 
