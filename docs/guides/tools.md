@@ -734,7 +734,8 @@ it is made from (whose builtins it then has):
   then the result also has `fallbackFrom`, the providers that failed first. Your
   own Exa, Brave or Parallel key (`PUT /v2/providers/exa`, or a key scope's) is
   used for that provider and the search costs nothing; a key scope never uses the
-  platform's key.
+  platform's key for them. The `cloudflare-*` providers run on camelRun's
+  account for every agent, key-scoped ones included.
 - `x_search` (`{query, allowedHandles?, excludedHandles?, fromDate?, toDate?}`)
   searches X through Grok and returns a summary, source citations, and usage.
   It works with any main model. Set an xAI key under Models & keys

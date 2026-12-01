@@ -12,9 +12,9 @@ camelAI's own account and domains, so expect to edit them.
 
 - A Cloudflare account on a plan with Durable Objects (SQLite), R2, Queues,
   Containers, Browser Run, Workers AI, Images and Workers Analytics Engine. All
-  of these are bound in `v2/worker/wrangler.production.jsonc`. Create the AI
-  Gateway named in its `CF_AI_GATEWAY_ID` (or set it to `default`), with AI
-  Gateway credits for Web Search. Without Workers AI or Browser Run, see
+  of these are bound in `v2/worker/wrangler.production.jsonc`. Web Search runs
+  through the account's `default` AI Gateway (every account has one; set
+  `CF_AI_GATEWAY_ID` to use another) and is paid with AI Gateway credits. Without Workers AI or Browser Run, see
   [the self-host shims](#plain-workerd-with-the-self-host-shims).
 - Node 22+ and Go 1.24+, to build and test (see [AGENTS.md](../../AGENTS.md)).
 - Model provider keys. Set them per tenant through `PUT /v2/providers/:provider`,
@@ -87,7 +87,7 @@ implements that part can be bound in their place.
 
 | Feature | On Cloudflare | Without it |
 | --- | --- | --- |
-| `web_search` on `cloudflare-ceramic` (the default), `cloudflare-exa`, `cloudflare-linkup` | Workers AI (`"ai": {"binding": "AI"}`) and an AI Gateway named in `CF_AI_GATEWAY_ID` (every account has one called `default`), with AI Gateway credits | Set `WEB_SEARCH_DEFAULT_PROVIDER` to `exa`, `brave` or `parallel` with its key, or bind the AI shim |
+| `web_search` on `cloudflare-ceramic` (the default), `cloudflare-exa`, `cloudflare-linkup` | Workers AI (`"ai": {"binding": "AI"}`), through the account's `default` AI Gateway (or the one `CF_AI_GATEWAY_ID` names), paid with AI Gateway credits | Set `WEB_SEARCH_DEFAULT_PROVIDER` to `exa`, `brave` or `parallel` with its key, or bind the AI shim |
 | `web_search` on `exa`, `brave`, `parallel` | Nothing: a direct API call with `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` or `PARALLEL_API_KEY` (or a tenant's own key) | Works the same |
 | Browser tools, engines `kitesurf` (default) and `chromium` | Browser Run (`"browser": {"binding": "BROWSER"}`) | Bind the browser shim, with a Kitesurf or Chrome DevTools endpoint |
 | Browser tools on a tenant's own browser (`browser: {provider: "cdp"}`) | Nothing: the Worker speaks CDP to the tenant's endpoint | Works the same |
@@ -112,7 +112,7 @@ config turns on and fails on one that cannot work.
   in its place. Search quality is that provider's, not Ceramic's. Searches are
   still priced as the Cloudflare provider the agent named; set
   `WEB_SEARCH_DEFAULT_PROVIDER` to the direct provider for its own price. The
-  Worker sends a gateway id, so set `CF_AI_GATEWAY_ID` to any value.
+  shim ignores the gateway id the Worker sends.
 - **`BrowserShim`** runs the Quick Actions camelRun uses (markdown, screenshot,
   snapshot, and extract's scrape, links, content and accessibility tree) over
   the Chrome DevTools Protocol. Engine `kitesurf` goes to
@@ -120,6 +120,7 @@ config turns on and fails on one that cannot work.
   `BROWSER_KITESURF_CDP_HEADERS` / `BROWSER_CDP_HEADERS` (JSON, as secrets) on
   the connection. An engine with no endpoint fails with
   `browser_not_configured`; the other engine is not used in its place.
+  Kitesurf is the default engine here as in production.
 
 Kitesurf is open source (Apache-2.0, `github.com/cloudflare/kitesurf`). It is
 not published as an npm package: it builds with Bazel and Rust and isolates
@@ -157,7 +158,6 @@ const camelrun :Workerd.Worker = (
   bindings = [
     (name = "AI", service = (name = "camelrun", entrypoint = "AiShim")),
     (name = "BROWSER", service = (name = "camelrun", entrypoint = "BrowserShim")),
-    (name = "CF_AI_GATEWAY_ID", text = "self-host"),
     (name = "WEB_SEARCH_DEFAULT_PROVIDER", text = "brave"),
     (name = "SELF_HOST_SEARCH_PROVIDERS", text = "{\"ceramic\":\"brave\"}"),
     (name = "BRAVE_SEARCH_API_KEY", fromEnvironment = "BRAVE_SEARCH_API_KEY"),

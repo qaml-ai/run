@@ -115,13 +115,18 @@ describe("web_search providers (stubbed)", () => {
     assert.throws(() => resolveSearchPlan({ WEB_SEARCH_DEFAULT_PROVIDER: "google" }), errCode("search_not_configured", /google/));
   });
 
-  it("says Cloudflare search is not configured without the AI binding or a gateway id, and never picks another provider", async () => {
+  it("says Cloudflare search is not configured without the AI binding, and never picks another provider", async () => {
     const { calls, fetcher } = stubFetch({ exa: () => json(EXA_ANSWER) });
     await assert.rejects(webSearch({ ...allKeys, CF_AI_GATEWAY_ID: "gw" }, { query: "q" }, { provider: "cloudflare-ceramic" }, { fetcher }), errCode("search_not_configured", /AI binding/));
-    const ai = fakeAi(() => Response.json(CF_ANSWER));
-    await assert.rejects(webSearch({ ...allKeys, AI: ai.AI }, { query: "q" }, { provider: "cloudflare-ceramic" }, { fetcher }), errCode("search_not_configured", /CF_AI_GATEWAY_ID/));
-    assert.equal(ai.calls.length, 0);
     assert.equal(calls.length, 0, "the platform's Exa key is not used in Ceramic's place");
+  });
+
+  it("runs through the account's default AI Gateway unless CF_AI_GATEWAY_ID names another", async () => {
+    const ai = fakeAi(() => Response.json(CF_ANSWER));
+    await webSearch({ AI: ai.AI }, { query: "q" }, { provider: "cloudflare-ceramic" });
+    await webSearch({ AI: ai.AI, CF_AI_GATEWAY_ID: "  " }, { query: "q" }, { provider: "cloudflare-ceramic" });
+    await webSearch({ AI: ai.AI, CF_AI_GATEWAY_ID: "mine" }, { query: "q" }, { provider: "cloudflare-ceramic" });
+    assert.deepEqual(ai.calls.map((c) => c.gatewayId), ["default", "default", "mine"]);
   });
 
   it("names the provider and a scrubbed error when Cloudflare fails; a stand-in's coded error keeps its code", async () => {
@@ -185,13 +190,13 @@ describe("web_search providers (stubbed)", () => {
       { provider: "exa", code: "search_provider_failed", message: "exa answered HTTP 401 (unauthorized)" },
       { provider: "brave", code: "search_provider_failed", message: "brave answered with something other than JSON (or more than 2097152 bytes)" },
     ]);
-    // Cloudflare (no gateway id here) fails, and the listed Brave answers.
-    const ai = fakeAi(() => Response.json(CF_ANSWER));
+    // Cloudflare fails, and the listed Brave answers.
+    const ai = fakeAi(() => new Response("{}", { status: 503 }));
     const braveUp = stubFetch({ brave: () => json(BRAVE_ANSWER) });
     const fromCf = await webSearch({ ...allKeys, AI: ai.AI }, { query: "q" }, { provider: "cloudflare-ceramic", fallback: ["brave"] }, { fetcher: braveUp.fetcher });
     assert.equal(fromCf.provider, "brave");
     assert.equal(fromCf.fallbackFrom?.[0]?.provider, "cloudflare-ceramic");
-    assert.equal(fromCf.fallbackFrom?.[0]?.code, "search_not_configured");
+    assert.equal(fromCf.fallbackFrom?.[0]?.code, "search_provider_failed");
 
     const allDown = stubFetch({ exa: () => json({}, 503), brave: () => json({}, 429), parallel: () => { throw new TypeError("fetch failed"); } });
     await assert.rejects(

@@ -4,7 +4,9 @@
  * `{ items: [{ title, url, description?, lastModifiedDate? }], metadata: { query, requestId, latencyMs } }`.
  *
  * camelRun always passes `provider` (`ceramic`, `exa` or `linkup`) and never `byokAlias` (no tenant key is stored in
- * camelRun's Cloudflare account). The API requires a gateway, so `CF_AI_GATEWAY_ID` must be set.
+ * camelRun's Cloudflare account). The API requires a gateway: `CF_AI_GATEWAY_ID` names one, and when it is unset the
+ * search runs through `default`, the gateway every Cloudflare account has (a documented default, not a fallback: a
+ * failing gateway is an error, never another gateway).
  *
  * That is the whole contract a stand-in has to meet: the self-host shim (`v2/self-host/shims.ts`, `AiShim`) implements
  * it with a direct provider the operator configured. A stand-in may add `metadata.answeredBy` to say what answered.
@@ -30,7 +32,10 @@ export interface AiSearchBinding {
   websearch(request: AiWebSearchRequestSubset): Promise<Response>;
 }
 
-/** Thrown when this deployment cannot run Cloudflare Web Search at all (no binding, no gateway id). */
+/** The AI Gateway a search runs through when `CF_AI_GATEWAY_ID` is unset: the one every Cloudflare account has. */
+export const DEFAULT_AI_GATEWAY_ID = "default";
+
+/** Thrown when this deployment cannot run Cloudflare Web Search at all (no AI binding). */
 export class AiSearchNotConfigured extends Error {
   readonly code = "search_not_configured";
 }
@@ -48,11 +53,6 @@ export function cloudflareWebSearch(
       `search_not_configured: ${provider} needs the AI binding (Workers AI, or the self-host AiShim); this deployment has none. Set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel with its key instead`,
     );
   }
-  const gatewayId = env.CF_AI_GATEWAY_ID?.trim();
-  if (!gatewayId) {
-    throw new AiSearchNotConfigured(
-      `search_not_configured: ${provider} runs through an AI Gateway and CF_AI_GATEWAY_ID is not set (every account has a gateway named "default")`,
-    );
-  }
+  const gatewayId = env.CF_AI_GATEWAY_ID?.trim() || DEFAULT_AI_GATEWAY_ID;
   return ai.websearch({ gatewayId, query, provider: CLOUDFLARE_SEARCH_PROVIDER[provider], limit });
 }

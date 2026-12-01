@@ -5,7 +5,8 @@
  * Providers:
  * - `cloudflare-ceramic` (the platform default), `cloudflare-exa`, `cloudflare-linkup`: Cloudflare Web Search through
  *   the `AI` binding (`worker/src/bindings/ai-search.ts`), always with the provider named explicitly, on camelRun's
- *   AI Gateway credits.
+ *   AI Gateway credits (gateway `CF_AI_GATEWAY_ID`, else `default`). Billed to the platform for every agent, key-scoped
+ *   ones included: there is no tenant key for them.
  * - `exa`, `brave`, `parallel`: the providers' own APIs, on the platform's key (`EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`,
  *   `PARALLEL_API_KEY`) or on a tenant's own key (BYOK, see `SearchCredentialResolver`).
  *

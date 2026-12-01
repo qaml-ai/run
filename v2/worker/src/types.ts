@@ -59,7 +59,7 @@ export interface Env {
    * `worker/src/bindings/ai-search.ts`; self-hosters bind the search shim in `v2/self-host/` in its place.
    */
   AI: Pick<Ai, "websearch">;
-  /** The AI Gateway `env.AI.websearch` runs through; the API requires one, so search on Cloudflare needs it set. */
+  /** The AI Gateway `env.AI.websearch` runs through (optional; unset: `default`, which every Cloudflare account has). */
   CF_AI_GATEWAY_ID?: string;
   SVG_RENDERER?: Fetcher;
   EVENTS_QUEUE?: Queue<QueueMessagePayload>;

@@ -81,6 +81,13 @@ describe("browser billing in a run", () => {
     assert.equal(kitesurf.usage.browserMs, 40000);
     assert.equal(kitesurf.usage.browserUsd, undefined);
 
+    // An agent that names the provider but no engine gets Kitesurf too.
+    const named = await camel.agents.upsert("browser-named", { model: "mock/default", builtins: ["browser"], browser: { provider: "cloudflare" } });
+    const namedRun = await named.run('[CALL:browser_markdown {"url":"https://example.com/d?ms=10"}]');
+    assert.match(namedRun.text, /Rendered by kitesurf/);
+    const chromiumAgent = await camel.agents.upsert("browser-chromium", { model: "mock/default", builtins: ["browser"], browser: { provider: "cloudflare", engine: "chromium" } });
+    assert.match((await chromiumAgent.run('[CALL:browser_markdown {"url":"https://example.com/e?ms=10"}]')).text, /Rendered by chromium/);
+
     const unreported = await agent.run('[CALL:browser_markdown {"url":"https://example.com/c","engine":"chromium"}]');
     assert.equal(unreported.status, "completed", JSON.stringify(unreported.error));
     assert.equal(unreported.usage.browserCalls, 1);

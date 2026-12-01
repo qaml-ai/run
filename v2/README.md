@@ -108,7 +108,8 @@ explicit model requests and uses low reasoning effort.
 
 `web_search` asks one named provider: the agent's `search.provider`, else
 `WEB_SEARCH_DEFAULT_PROVIDER` (production: `cloudflare-ceramic`, Cloudflare Web
-Search through the `AI` binding and the `CF_AI_GATEWAY_ID` gateway), else
+Search through the `AI` binding and the account's `default` AI Gateway, or the
+one `CF_AI_GATEWAY_ID` names), else
 `cloudflare-ceramic`. The direct providers `exa`, `brave` and `parallel` use the
 platform's `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` and `PARALLEL_API_KEY`, or a
 tenant's own key. There is no automatic chain: an agent's `search.fallback`

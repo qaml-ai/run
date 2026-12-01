@@ -278,9 +278,11 @@ export function resolveBrowserEngine(
   env?: Pick<BrowserEnv, "BROWSER_DEFAULT_ENGINE">,
 ): BrowserEngine {
   if (requested === undefined || requested === null || requested === "") {
+    // Kitesurf is the default engine everywhere; BROWSER_DEFAULT_ENGINE can change it for a deployment.
     const envDefault = env?.BROWSER_DEFAULT_ENGINE?.trim().toLowerCase();
+    if (!envDefault || envDefault === "kitesurf") return "kitesurf";
     if (envDefault === "chromium") return "chromium";
-    return "kitesurf";
+    throw new ApiError(500, "invalid_browser_engine", `BROWSER_DEFAULT_ENGINE is '${envDefault}': expected "kitesurf" or "chromium"`);
   }
   if (requested === "kitesurf" || requested === "chromium") {
     return requested;

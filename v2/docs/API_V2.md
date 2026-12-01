@@ -89,8 +89,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
   - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
-    clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with the deployment's
-    default engine (`BROWSER_DEFAULT_ENGINE`, else Kitesurf); `engine` sets this agent's default, and a tool call's
+    clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
+    can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's
     own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
     pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
     `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
@@ -102,7 +102,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     then has `fallbackFrom: [{ provider, code, message }]`. With nothing left the tool fails with a coded message:
     `search_provider_failed` (the provider answered an error or timed out; its message, scrubbed of the query and
     secrets), `search_provider_not_configured` (no key for a direct provider), `search_not_configured` (Cloudflare
-    Web Search needs the `AI` binding and `CF_AI_GATEWAY_ID`, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider).
+    Web Search needs the `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider). Cloudflare Web Search
+    runs through the account's `default` AI Gateway unless `CF_AI_GATEWAY_ID` names another. The `cloudflare-*`
+    providers are billed to the platform for every agent, key-scoped ones included (they have no tenant key).
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
@@ -161,7 +163,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
-  Run reported) and `browserUsd` (Chromium $0.09 per browser-hour, Kitesurf $0 in beta; included in `costUsd`).
+  Run reported) and `browserUsd` (Chromium $0.09 per browser-hour from the first millisecond, Kitesurf $0 in beta;
+  included in `costUsd`).
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)

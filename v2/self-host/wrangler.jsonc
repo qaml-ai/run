@@ -17,8 +17,6 @@
     "WEB_SEARCH_DEFAULT_PROVIDER": "brave",
     // ...and answer agents that name a Cloudflare provider with one you chose (no substitution beyond this map).
     "SELF_HOST_SEARCH_PROVIDERS": "{\"ceramic\":\"brave\"}",
-    // The Web Search API takes a gateway id; the shim ignores it, but the Worker sends one.
-    "CF_AI_GATEWAY_ID": "self-host",
     // The browser: Kitesurf (`docker run -p 127.0.0.1:8787:8787 ghcr.io/cloudflare/kitesurf`, default engine) and,
     // for engine "chromium", a Chrome DevTools endpoint (a Chrome or Browserless container). Unset: browser_not_configured.
     "BROWSER_KITESURF_CDP_URL": "ws://127.0.0.1:8787/devtools/browser",

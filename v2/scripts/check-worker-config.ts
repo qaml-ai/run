@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Reports, at deploy time, which optional Cloudflare products a Worker config turns on and what `web_search` and the
- * browser tools will use, and fails on a config that cannot work (for example the `AI` binding without the gateway
- * id the Web Search API requires). Secrets are not visible here, so anything that depends on one is reported as
+ * browser tools will use, and fails on a config that cannot work (for example a Cloudflare search default without
+ * the AI binding, or an unknown default engine). Secrets are not visible here, so anything that depends on one is reported as
  * "needs secret X", never assumed.
  *
  *   node --experimental-strip-types scripts/check-worker-config.ts worker/wrangler.production.jsonc [more configs...]
@@ -78,16 +78,15 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   const aiShim = serviceBinding(config, "AI");
   const ai = binding(config, "ai") ?? (aiShim ? "AI" : undefined);
   if (ai && ai !== "AI") report.errors.push(`the ai binding must be named "AI" (it is "${ai}")`);
-  const gateway = str("CF_AI_GATEWAY_ID");
-  if (ai && !gateway) {
-    report.errors.push("the AI binding is set but CF_AI_GATEWAY_ID is not: the Web Search API requires a gateway id");
-  }
-  if (!ai && gateway) report.notes.push("CF_AI_GATEWAY_ID is set but there is no AI binding: it is unused");
+  const gatewayVar = str("CF_AI_GATEWAY_ID");
+  const gateway = gatewayVar || "default";
+  const gatewayText = gatewayVar ? `gateway "${gatewayVar}" (CF_AI_GATEWAY_ID; create it in the account before deploying)` : `gateway "default" (every account has it; CF_AI_GATEWAY_ID overrides)`;
+  if (!ai && gatewayVar) report.notes.push("CF_AI_GATEWAY_ID is set but there is no AI binding: it is unused");
   report.notes.push(
     aiShim
       ? `Workers AI: AI is the service ${aiShim} (a stand-in; Cloudflare providers answer by SELF_HOST_SEARCH_PROVIDERS: ${str("SELF_HOST_SEARCH_PROVIDERS") || "none mapped"})`
       : ai
-      ? `Workers AI: bound as AI, gateway "${gateway}" (create it in the account before deploying)`
+      ? `Workers AI: bound as AI, ${gatewayText}`
       : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
   );
   const configured = str("WEB_SEARCH_DEFAULT_PROVIDER");
@@ -98,13 +97,13 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
     const how = configured ? "WEB_SEARCH_DEFAULT_PROVIDER" : "the built-in default";
     if (isDirectSearchProvider(provider)) {
       report.notes.push(`web_search default: ${provider} (${how}); needs secret ${SEARCH_KEY_ENV[provider]}, which this check cannot see`);
-    } else if (ai && gateway) {
+    } else if (ai) {
       report.notes.push(`web_search default: ${provider} (${how}), Cloudflare Web Search through gateway "${gateway}"`);
     } else if (configured) {
-      report.errors.push(`WEB_SEARCH_DEFAULT_PROVIDER is ${provider}, which needs the AI binding and CF_AI_GATEWAY_ID`);
+      report.errors.push(`WEB_SEARCH_DEFAULT_PROVIDER is ${provider}, which needs the AI binding`);
     } else {
       report.notes.push(
-        `web_search default: ${provider} (${how}), but there is no AI binding or gateway: searches fail with search_not_configured until AI is bound, or set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel`,
+        `web_search default: ${provider} (${how}), but there is no AI binding: searches fail with search_not_configured until AI is bound, or set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel`,
       );
     }
   }

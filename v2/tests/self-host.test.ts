@@ -52,7 +52,6 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
         VAULT_SECRET: "self-host-vault-secret-32-bytes-xxxx",
         CAMELFS_URL: "http://127.0.0.1:9",
         DEFAULT_MODEL: "mock/default",
-        CF_AI_GATEWAY_ID: "self-host",
         SELF_HOST_SEARCH_PROVIDERS: JSON.stringify({ ceramic: "exa" }),
         EXA_API_KEY: "operator-exa-key",
         WEB_SEARCH_EXA_URL: exa.url,

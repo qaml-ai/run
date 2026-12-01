@@ -96,6 +96,8 @@ test("resolveBrowserEngine defaults to kitesurf, respects env default, and valid
   assert.equal(resolveBrowserEngine("kitesurf", { BROWSER_DEFAULT_ENGINE: "chromium" }), "kitesurf");
   assert.equal(resolveBrowserEngine("chromium"), "chromium");
   assert.throws(() => resolveBrowserEngine("firefox"), /Invalid browser engine/);
+  assert.equal(resolveBrowserEngine(undefined, { BROWSER_DEFAULT_ENGINE: "" }), "kitesurf");
+  assert.throws(() => resolveBrowserEngine(undefined, { BROWSER_DEFAULT_ENGINE: "firefox" }), /BROWSER_DEFAULT_ENGINE is 'firefox'/);
 });
 
 test("Workers binding quickAction sends browser: 'kitesurf' by default and omits browser for chromium", async () => {
