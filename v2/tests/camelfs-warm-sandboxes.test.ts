@@ -310,7 +310,7 @@ describe("camelRun v2 warm sandboxes (warm container pool, keep-warm pause and r
     // A read-only boot stops it and boots its own: on a pooled container when one is ready (read-only is a mount
     // option, applied by the daemon there), and the lineage confirms the policy it applied.
     await waitFor("a ready slot", async () => (await poolStats()).ready > 0);
-    const ro = await postJson(`/_test/boot-vm/${lineage}`, { holder: t.agent.id, ref: "refs/heads/main", access: { readOnly: true } });
+    const ro = await postJson(`/_test/boot-vm/${lineage}`, { holder: t.agent.id, ref: "refs/heads/main", idleTimeoutS: IDLE_TIMEOUT_S, access: { readOnly: true } });
     assert.equal(ro.status, 200, JSON.stringify(ro.body));
     assert.equal(ro.body.accessKey, "ro");
     assert.equal(ro.body.networkKey, "");

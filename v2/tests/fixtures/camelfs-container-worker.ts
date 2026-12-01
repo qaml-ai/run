@@ -43,7 +43,7 @@ export default {
     if (boot && request.method === "POST") {
       const namespace = env.CAMELFS_LINEAGE_DO!;
       const stub = namespace.get(namespace.idFromName(decodeURIComponent(boot[1]!)));
-      const body = (await request.json()) as { holder: string; ref: string; network?: NetworkPolicy; access?: { readOnly?: boolean; readOnlyPaths?: string[] } };
+      const body = (await request.json()) as { holder: string; ref: string; idleTimeoutS?: number; network?: NetworkPolicy; access?: { readOnly?: boolean; readOnlyPaths?: string[] } };
       return asJson(() => (stub as unknown as CamelfsLineageDO).bootOrReuseVm({ lineage: decodeURIComponent(boot[1]!), ...body }));
     }
     // One command on a VM with the caller's network key (what a bash tool call sends).
