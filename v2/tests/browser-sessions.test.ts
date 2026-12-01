@@ -40,7 +40,7 @@ const PAGES: Record<string, FakePage> = {
 interface Harness {
   manager: BrowserSessionManager;
   browser: FakeBrowser;
-  usage: Array<{ usage: BrowserUsage; ref: string }>;
+  usage: Array<{ usage: BrowserUsage; ref: string; runId: string | null }>;
   settings: BrowserSessionSettings;
   files: Map<string, string>;
   records: Map<string, OriginCredential>;
@@ -81,7 +81,7 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
     settings: () => settings,
     driver: async (provider, eng) => driver(provider, eng),
     credentialRecord: async (name) => records.get(name) ?? null,
-    onUsage: (u, ref) => void usage.push({ usage: u, ref }),
+    onUsage: (u, ref, runId) => void usage.push({ usage: u, ref, runId }),
     scheduleReap: async (at) => void reaps.push(at),
     readWorkspaceFile: async (path) => {
       const b64 = files.get(path);
@@ -158,17 +158,33 @@ describe("browser sessions: lifecycle", () => {
     await h.manager.closeAll("test");
   });
 
-  it("closes ephemeral sessions at run end and keeps the others; reaps idle ones", async () => {
+  it("keeps sessions across runs by default, closes opt-in ephemeral ones at run end, and reaps idle ones as the agent's own bill", async () => {
     const h = harness();
-    await h.manager.open({ name: "temp" }, ctx);
-    await h.manager.open({ name: "kept", ephemeral: false, idleTimeoutSeconds: 60 }, ctx);
+    await h.manager.open({ name: "temp", ephemeral: true }, ctx);
+    await h.manager.open({ name: "kept", idleTimeoutSeconds: 60 }, ctx);
+    assert.equal(h.manager.store.get("kept")?.ephemeral, false, "ephemeral defaults to false");
+    h.recorded.times = { startTime: 1_000, endTime: 31_000 };
     await h.manager.onRunSettled("run_1");
     assert.deepEqual(h.manager.store.listOpen().map((s) => s.id), ["kept"]);
+    // The next run (a chat's next message) finds the session still open.
+    const next = await h.manager.snapshot("kept", { runId: "run_2", callId: "c2" }, {});
+    assert.equal(next.session.id, "kept");
     h.clock.skew = 61_000;
     await h.manager.reap();
     assert.deepEqual(h.manager.store.listOpen(), []);
     assert.equal(h.manager.store.get("kept")?.closeReason, "idle_timeout");
     assert.ok(h.reaps.length > 0, "the reap alarm is armed");
+    // Closed outside a run (run end, idle reaper): billed with no run, as the agent's own settlement.
+    assert.deepEqual(h.usage.map((u) => u.runId), [null, null]);
+    assert.ok(h.usage.every((u) => u.usage.browserMsUsed === 30_000));
+  });
+
+  it("bills an explicit browser_close to the run it was called in", async () => {
+    const h = harness();
+    await h.manager.open({}, ctx);
+    h.recorded.times = { startTime: 0, endTime: 5_000 };
+    await executeSessionTool(h.manager, "browser_close", {}, { runId: "run_7", callId: "c" });
+    assert.deepEqual(h.usage.map((u) => [u.runId, u.usage.browserMsUsed]), [["run_7", 5_000]]);
   });
 
   it("refuses an engine switch on a cdp browser and never picks another engine", async () => {
@@ -407,7 +423,7 @@ describe("browser sessions: reconnect, engines, profiles, credentials, SSRF", ()
     const h = harness({ settings: { credentials: ["app"] } });
     h.records.set("app", { source: "record:app", origin: "https://app.test", headers: { "X-Api-Key": "rec-secret-1" }, cookies: { auth: "cookie-secret-1" } });
     await h.manager.putRunCredentials("run_1", [{ source: "run", origin: "https://app.test", headers: { Authorization: "Bearer run-token-xyz" }, cookies: { rt: "run-cookie-1" } }]);
-    await h.manager.open({ url: "https://app.test/login", profile: "p", ephemeral: false }, ctx);
+    await h.manager.open({ url: "https://app.test/login", profile: "p" }, ctx);
     const onOrigin = h.browser.continued.find((c) => c.url === "https://app.test/login");
     assert.equal(onOrigin?.headers?.["X-Api-Key"], "rec-secret-1");
     assert.equal(onOrigin?.headers?.Authorization, "Bearer run-token-xyz");

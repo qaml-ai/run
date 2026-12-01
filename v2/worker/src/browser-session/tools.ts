@@ -63,7 +63,7 @@ export const SESSION_TOOL_SCHEMAS: LlmToolSchema[] = [
         userAgent: { type: "string", description: "User agent override" },
         colorScheme: { type: "string", enum: ["light", "dark"] },
         profile: { type: "string", description: "Named profile: its saved cookies and localStorage are loaded now and saved when the session closes (logins that survive between sessions)" },
-        ephemeral: { type: "boolean", description: "Close the session when this run ends (default true); false keeps it until browser_close or its idle timeout" },
+        ephemeral: { type: "boolean", description: "Close the session when this run ends (default false: the session is kept across runs until browser_close or its idle timeout)" },
         idleTimeoutSeconds: { type: "number", description: "Close after this long unused (30-1200, default 600)" },
         timeoutMs,
       },
@@ -71,7 +71,7 @@ export const SESSION_TOOL_SCHEMAS: LlmToolSchema[] = [
   },
   {
     name: "browser_close",
-    description: "Close a browser session (saving its profile, if it has one). Browser time is billed until the session closes.",
+    description: "Close a browser session (saving its profile, if it has one). Sessions stay open across runs until closed or idle for their timeout, and browser time is billed until then: close one you are done with.",
     parameters: { type: "object", properties: { session, saveProfile: { type: "boolean", description: "Save the profile (default true when the session has one)" } } },
   },
   {
@@ -303,7 +303,7 @@ export async function executeSessionTool(manager: BrowserSessionManager, name: S
       );
     }
     case "browser_close":
-      return text(await manager.closeByTool(s, { ...(bool(args.saveProfile) !== undefined ? { saveProfile: bool(args.saveProfile) } : {}) }));
+      return text(await manager.closeByTool(s, { ...(bool(args.saveProfile) !== undefined ? { saveProfile: bool(args.saveProfile) } : {}) }, ctx.runId));
     case "browser_sessions": {
       let note = "";
       if (str(args.deleteProfile)) note = manager.deleteProfile(str(args.deleteProfile)!) ? `Deleted profile '${args.deleteProfile}'.\n` : `No profile '${args.deleteProfile}'.\n`;

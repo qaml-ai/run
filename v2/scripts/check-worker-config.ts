@@ -120,6 +120,24 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
       ? `Browser: Cloudflare Browser Run bound as BROWSER, default engine ${engine || "kitesurf"}`
       : "Browser: not bound. The code assumes BROWSER is bound: browser tools on the cloudflare provider fail with browser_not_configured until it is (bind Browser Run, or the self-host BrowserShim)",
   );
+  // Interactive sessions: Chromium through the BROWSER binding; Kitesurf through Browser Run's CDP endpoint, which
+  // needs the account id and an API token (Browser Rendering - Edit). Without them browser_open on Kitesurf answers
+  // browser_engine_unsupported (never a Chromium session in its place).
+  if (vars.BROWSER_RUN_API_TOKEN !== undefined) {
+    report.errors.push("BROWSER_RUN_API_TOKEN is in vars: it is a Cloudflare API token, set it as a secret (wrangler secret put BROWSER_RUN_API_TOKEN) and remove it from the config");
+  }
+  const sessionAccount = str("BROWSER_RUN_ACCOUNT_ID");
+  const accountId = typeof config.account_id === "string" ? config.account_id : "";
+  if (sessionAccount && accountId && sessionAccount !== accountId) {
+    report.errors.push(`BROWSER_RUN_ACCOUNT_ID (${sessionAccount}) is not this Worker's account_id (${accountId}): Kitesurf sessions would run, and bill, on another account`);
+  }
+  if (browser && !browserShim) {
+    report.notes.push(
+      `Browser sessions: Chromium through BROWSER; Kitesurf sessions require ${sessionAccount ? `BROWSER_RUN_ACCOUNT_ID ${sessionAccount} (var)` : "BROWSER_RUN_ACCOUNT_ID (a var or secret, which this check cannot see)"} and secret BROWSER_RUN_API_TOKEN (Browser Rendering - Edit), which this check cannot see; without them browser_open on Kitesurf fails with browser_engine_unsupported`,
+    );
+  } else if (browserShim) {
+    report.notes.push("Browser sessions: not available through the self-host BrowserShim (browser_open answers browser_sessions_unsupported); use a cdp provider record");
+  }
   return report;
 }
 

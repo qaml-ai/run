@@ -25,7 +25,7 @@ export interface BrowserSessionEngineDeps {
   getConfig: () => AgentConfig;
   keyScope: () => string | null;
   cdpEndpoint: () => Promise<CdpEndpoint>;
-  onUsage: (usage: BrowserUsage, ref: string) => void;
+  onUsage: (usage: BrowserUsage, ref: string, runId: string | null) => void;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   onFilesChanged: (files: string[]) => void;
   onRepoCommit: (tenantId: string, repoId: string, commit: string) => void | Promise<void>;

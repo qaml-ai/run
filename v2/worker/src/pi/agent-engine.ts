@@ -1041,10 +1041,13 @@ export class PiAgentEngine {
    * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
    * guessed.
    */
-  private recordBrowserUsage(usage: BrowserUsage, callId: string): void {
+  private recordBrowserUsage(usage: BrowserUsage, callId: string, opts?: { runId: string | null }): void {
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
-    const tracker = this.getOrRehydrateActiveTracker();
+    const active = this.getOrRehydrateActiveTracker();
+    // A browser session's time (opts given) joins only the run it was closed in; closed outside a run (idle reaper,
+    // run end, agent delete) it is the agent's own settlement, never charged to whatever run is active then.
+    const tracker = opts ? (opts.runId !== null && active?.runId === opts.runId ? active : null) : active;
     const ms = usage.browserMsUsed;
     if (ms === undefined && usage.billing === "platform") {
       console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
@@ -1133,7 +1136,7 @@ export class PiAgentEngine {
       getConfig: () => this.host.getConfig(),
       keyScope: () => (this.currentKeyScope !== undefined ? this.currentKeyScope : (this.host.getConfig().keyScope ?? null)),
       cdpEndpoint: () => this.cdpEndpointFor(this.host.getConfig()),
-      onUsage: (usage, ref) => this.recordBrowserUsage(usage, ref),
+      onUsage: (usage, ref, runId) => this.recordBrowserUsage(usage, ref, { runId }),
       ensureRepo: () => this.host.ensureAgentRepository(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),

@@ -104,7 +104,7 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     Browser Run, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
     (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 600). A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
-    the deployment's `BROWSER_RUN_ACCOUNT_ID` and `BROWSER_RUN_API_TOKEN`.
+    the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
     default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
@@ -180,7 +180,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
   Run reported) and `browserUsd` (Chromium $0.09 per browser-hour from the first millisecond, Kitesurf $0 in beta;
   included in `costUsd`). A browser session is billed when it closes, on the start and end times Browser Run records
-  for it (wall time while open, idle included), into the run active then or as its own settlement.
+  for it (wall time while open, idle included): an agent's `browser_close` joins that run's usage; a close outside a
+  run (idle timeout, agent delete) is the agent's own settlement. Sessions persist across runs unless opened with
+  `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)

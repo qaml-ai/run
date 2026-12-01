@@ -3367,7 +3367,7 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 
 | Tool | Inputs | Result |
 | --- | --- | --- |
-| `browser_open` | `url?`, `engine?` (`kitesurf` / `chromium`), `name?`, `viewport?` `{width,height}`, `deviceScaleFactor?`, `mobile?`, `userAgent?`, `colorScheme?`, `profile?`, `ephemeral?` (default true), `idleTimeoutSeconds?` (30-1200, default 600) | session id and the page's snapshot |
+| `browser_open` | `url?`, `engine?` (`kitesurf` / `chromium`), `name?`, `viewport?` `{width,height}`, `deviceScaleFactor?`, `mobile?`, `userAgent?`, `colorScheme?`, `profile?`, `ephemeral?` (default false), `idleTimeoutSeconds?` (30-1200, default 600) | session id and the page's snapshot |
 | `browser_close` | `session?`, `saveProfile?` | closed, profile saved |
 | `browser_sessions` | `deleteProfile?` | open and recent sessions, saved profiles, the limit |
 | `browser_snapshot` | `session?`, `ref?` (a subtree), `offset?`, `maxChars?` | the accessibility snapshot |
@@ -3408,9 +3408,10 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
   every earlier ref is stale.
 - **Your own CDP browser** (`browser: { provider: "cdp" }`): as Kitesurf, unless the reconnect finds the session's tab
   again.
-- Sessions close on `browser_close`, on their idle timeout (the alarm reaps them), when the run that opened them ends
-  if they are ephemeral (the default; pass `ephemeral: false` to keep one across runs), and when the agent is
-  deleted.
+- Sessions outlive the run that opened them: in a chat, where each user message is its own run, the browser is still
+  there on the next turn. They close on `browser_close`, after `idleTimeoutSeconds` unused (default 600; the alarm
+  reaps them), and when the agent is deleted. `ephemeral: true` opts a session into also closing when the run that
+  opened it ends.
 - An agent may have `browser.maxSessions` open at once (default 3, at most 10); one more is `browser_session_limit`,
   naming the open ones.
 
@@ -3432,9 +3433,9 @@ Measured against production Browser Run on 2026-12-01 (the smoke test, `v2/scrip
 | state across a lost connection | rebuilt from cookies, localStorage and URL | resumed |
 | price | $0 (beta) | $0.09 per browser-hour |
 
-Interactive Kitesurf sessions need the deployment's `BROWSER_RUN_ACCOUNT_ID` and `BROWSER_RUN_API_TOKEN` (a token with
-Browser Rendering - Edit): without them `browser_open` on Kitesurf is `browser_engine_unsupported` and tells the agent
-to use Chromium. Chromium sessions use the Worker's `BROWSER` binding.
+Interactive Kitesurf sessions need the deployment's `BROWSER_RUN_ACCOUNT_ID` and the secret `BROWSER_RUN_API_TOKEN`
+(a token with Browser Rendering - Edit); `npm run check:config` lists both. Without them `browser_open` on Kitesurf is
+`browser_engine_unsupported`, naming what is missing and telling the agent to use Chromium. Chromium sessions use the Worker's `BROWSER` binding.
 
 ## Logins
 
@@ -3509,9 +3510,10 @@ they answer. The link is a credential: anyone who has it can use the browser unt
 Browser time is billed per session from the time Browser Run records for it (its start and end), on the same price
 table as the one-shot tools: Chromium $0.09 per browser-hour, Kitesurf $0 in beta, your own browser $0 (you pay your
 vendor). A session is billed by wall time while it is open, idle time included, until it is closed or its idle timeout
-closes it, so close sessions you are done with. The charge settles when the session closes: into the run that is
-active then (`browserCalls`, `browserMs`, `browserUsd` in its usage), or, when no run is active (an idle timeout), as
-its own settlement, the way a BYOK run's browser time is. If Browser Run has not reported the end after a few minutes,
+closes it, so close sessions you are done with. The charge settles when the session closes: a `browser_close` the
+agent calls joins that run's usage (`browserCalls`, `browserMs`, `browserUsd`); a close outside a run (the idle
+reaper, an ephemeral session at run end, agent delete) is the agent's own settlement on the account, never added to
+another run that happens to be active. If Browser Run has not reported the end after a few minutes,
 the measured wall time is billed and logged as `browser_session_ms_measured`.
 
 ## Errors

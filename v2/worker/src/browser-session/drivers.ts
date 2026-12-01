@@ -107,10 +107,12 @@ export function kitesurfDriver(env: BrowserSessionEnv, options: { openSocket?: C
   const account = env.BROWSER_RUN_ACCOUNT_ID?.trim();
   const token = env.BROWSER_RUN_API_TOKEN?.trim();
   if (!account || !token) {
+    const missing = [!account ? "BROWSER_RUN_ACCOUNT_ID" : "", !token ? "BROWSER_RUN_API_TOKEN" : ""].filter(Boolean).join(" and ");
+    console.error(JSON.stringify({ event: "browser_kitesurf_sessions_not_configured", missing }));
     throw new ApiError(
       400,
       "browser_engine_unsupported",
-      'browser_engine_unsupported: interactive Kitesurf sessions are not configured on this deployment (Kitesurf sessions go through Browser Run\'s CDP endpoint, which needs BROWSER_RUN_ACCOUNT_ID and BROWSER_RUN_API_TOKEN). Open the session with engine: "chromium".',
+      `browser_engine_unsupported: interactive Kitesurf sessions are not configured on this deployment (missing ${missing}: Kitesurf sessions go through Browser Run's CDP endpoint, which needs the account id and an API token). Open the session with engine: "chromium".`,
     );
   }
   const base = env.BROWSER_RUN_API_BASE && !isProduction(env) ? env.BROWSER_RUN_API_BASE.replace(/\/+$/, "") : "https://api.cloudflare.com";

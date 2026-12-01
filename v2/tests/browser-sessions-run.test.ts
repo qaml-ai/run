@@ -79,6 +79,13 @@ describe("browser sessions in a run (workerd, the account's cdp browser)", () =>
     const after = await agent.run('[CALL:browser_snapshot({"session":"s1"})]');
     assert.match(after.text, /browser_session_closed/);
 
+    // A session outlives its run by default: the next run (a chat's next message) keeps using it.
+    const first = await agent.run('[CALL:browser_open({"url":"https://app.test/login","name":"chat"})]');
+    assert.match(first.text, /kept across runs/);
+    const second = await agent.run('[CALL:browser_type({"session":"chat","ref":"e1","text":"Bo"})] [CALL:browser_close({"session":"chat"})]');
+    assert.match(second.text, /Typed 2 character\(s\) into textbox "Name"/);
+    assert.match(second.text, /Closed browser session 'chat'/);
+
     // Run credentials: validated up front, never echoed.
     const bad = await api(`/v2/agents/sessions/runs`, { method: "POST", body: JSON.stringify({ prompt: "x", browserCredentials: [{ origin: "https://app.test/path", headers: { "X-Key": "secret-value-1" } }] }) });
     assert.equal(bad.status, 400);

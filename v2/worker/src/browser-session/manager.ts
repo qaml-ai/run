@@ -78,8 +78,12 @@ export interface SessionManagerHost {
   driver(provider: BrowserProviderId, engine: BrowserEngine | "cdp"): Promise<SessionDriver>;
   /** A tenant credential record by name (`browser-credential-<name>`), or null when there is none. */
   credentialRecord(name: string): Promise<OriginCredential | null>;
-  /** MONEY: a session's browser time, billed like a Browser Run call. */
-  onUsage(usage: BrowserUsage, ref: string): void;
+  /**
+   * MONEY: a session's browser time, billed like a Browser Run call. `runId` is the run the close happened in (an
+   * agent's explicit browser_close), or null for a close outside any run (idle reaper, run end, agent delete): that
+   * time is the agent's own settlement, never charged to whichever run happens to be active.
+   */
+  onUsage(usage: BrowserUsage, ref: string, runId: string | null): void;
   /** Arm the AgentDO alarm for the next reap. */
   scheduleReap(at: number): Promise<void>;
   readWorkspaceFile(path: string): Promise<{ name: string; base64: string; size: number }>;
@@ -360,7 +364,9 @@ export class BrowserSessionManager {
       engine,
       remoteId,
       status: "open",
-      ephemeral: args.ephemeral !== false,
+      // Sessions outlive their run by default (in a chat each message is its own run); `ephemeral: true` opts into
+      // closing at run end. Every session still closes after its idle timeout.
+      ephemeral: args.ephemeral === true,
       runId: ctx.runId,
       profile,
       emulation,
@@ -388,7 +394,7 @@ export class BrowserSessionManager {
           const loaded = await this.loadProfile(live, profile);
           notes.push(loaded ? `Profile '${profile}' loaded: ${loaded.cookies} cookies, localStorage for ${loaded.origins} origin(s).` : `Profile '${profile}' is new: it will be saved when the session closes.`);
         }
-        let summary = `Opened browser session '${id}' (${this.engineLabel(row)}, viewport ${emulation.viewport.width}x${emulation.viewport.height}, idle timeout ${Math.round(idleMs / 1000)} s${row.ephemeral ? ", closes when this run ends" : ", kept after this run"}).`;
+        let summary = `Opened browser session '${id}' (${this.engineLabel(row)}, viewport ${emulation.viewport.width}x${emulation.viewport.height}, idle timeout ${Math.round(idleMs / 1000)} s${row.ephemeral ? ", closes when this run ends" : ", kept across runs until browser_close or the idle timeout"}).`;
         if (args.url) {
           const timeout = clampInt(args.timeoutMs, SESSION_LIMITS.defaultActionTimeoutMs, 1_000, SESSION_LIMITS.maxActionTimeoutMs);
           await this.navigateTo(id, live, args.url, timeout);
@@ -461,7 +467,7 @@ export class BrowserSessionManager {
   }
 
   /** Closes a session: saves its profile (when it has one and is connected), ends the browser, bills its time. */
-  async close(id: string, reason: string, opts: { saveProfile?: boolean } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
+  async close(id: string, reason: string, opts: { saveProfile?: boolean; runId?: string | null } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
     const row = this.store.get(id);
     if (!row || row.status !== "open") return { closed: false };
     const live = this.live.get(id);
@@ -502,7 +508,7 @@ export class BrowserSessionManager {
         // the browser closes itself after its keep-alive
       }
     }
-    await this.bill(row, closedAt, 0);
+    await this.bill(row, closedAt, 0, opts.runId ?? null);
     await this.armReap();
     return { closed: true, ...(profileSaved !== undefined ? { profileSaved } : {}), ...(note ? { note } : {}) };
   }
@@ -522,7 +528,7 @@ export class BrowserSessionManager {
    * `browser_session_ms_measured`. Kitesurf ($0) and a tenant's CDP browser ($0, the tenant's own bill) are recorded
    * with the measured wall time.
    */
-  private async bill(row: SessionRow, closedAt: number, attempts: number): Promise<void> {
+  private async bill(row: SessionRow, closedAt: number, attempts: number, runId: string | null): Promise<void> {
     const measured = Math.max(0, closedAt - row.acquiredAt);
     const usage = (ms: number): BrowserUsage => ({ provider: row.provider, billing: row.provider === "cdp" ? "tenant" : "platform", engine: row.engine, browserMsUsed: ms });
     if (row.provider === "cloudflare" && row.engine === "chromium" && row.remoteId) {
@@ -535,17 +541,17 @@ export class BrowserSessionManager {
       }
       if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
         this.store.deletePendingBill(row.id);
-        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`);
+        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`, runId);
         return;
       }
       if (attempts < SESSION_LIMITS.pendingBillAttempts) {
-        this.store.putPendingBill(row.id, { row: { ...row, sealedState: null, snapshot: null }, closedAt }, closedAt + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
+        this.store.putPendingBill(row.id, { row: { ...row, sealedState: null, snapshot: null }, closedAt, runId }, closedAt + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
         return;
       }
       console.warn(JSON.stringify({ event: "browser_session_ms_measured", sessionId: row.id, engine: row.engine, ms: measured, reason: "Browser Run did not report the session's end time" }));
     }
     this.store.deletePendingBill(row.id);
-    this.host.onUsage(usage(measured), `session:${row.id}`);
+    this.host.onUsage(usage(measured), `session:${row.id}`, runId);
   }
 
   /** Closes the ephemeral sessions of a run that ended, and takes its credentials out of the others. */
@@ -566,8 +572,8 @@ export class BrowserSessionManager {
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) await this.close(row.id, reason).catch(() => {});
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
-      const { row, closedAt } = bill.input as { row: SessionRow; closedAt: number };
-      await this.bill(row, closedAt, SESSION_LIMITS.pendingBillAttempts).catch(() => {});
+      const { row, closedAt, runId } = bill.input as { row: SessionRow; closedAt: number; runId?: string | null };
+      await this.bill(row, closedAt, SESSION_LIMITS.pendingBillAttempts, runId ?? null).catch(() => {});
     }
   }
 
@@ -580,8 +586,8 @@ export class BrowserSessionManager {
       if (lastUsed + row.idleMs <= now) await this.close(row.id, "idle_timeout").catch(() => {});
     }
     for (const bill of this.store.duePendingBills(now)) {
-      const { row, closedAt } = bill.input as { row: SessionRow; closedAt: number };
-      await this.bill(row, closedAt, bill.attempts).catch(() => {});
+      const { row, closedAt, runId } = bill.input as { row: SessionRow; closedAt: number; runId?: string | null };
+      await this.bill(row, closedAt, bill.attempts, runId ?? null).catch(() => {});
     }
     this.store.deleteExpiredClosed(now);
     return this.store.nextDueAt();
@@ -1894,10 +1900,10 @@ export class BrowserSessionManager {
   }
 
   /** Explicit close by the agent. */
-  async closeByTool(session: unknown, args: { saveProfile?: boolean }): Promise<string> {
+  async closeByTool(session: unknown, args: { saveProfile?: boolean }, runId: string | null = null): Promise<string> {
     const id = this.resolveSessionId(session);
     const row = this.store.get(id)!;
-    const r = await this.locked(id, () => this.close(id, "closed_by_agent", { saveProfile: args.saveProfile }));
+    const r = await this.locked(id, () => this.close(id, "closed_by_agent", { saveProfile: args.saveProfile, runId }));
     const secs = Math.round((this.now() - row.createdAt) / 1000);
     return `Closed browser session '${id}' (${this.engineLabel(row)}, open ${secs} s).${r.profileSaved ? ` Profile '${row.profile}' saved.` : ""}${r.note ? ` Note: ${r.note}.` : ""}`;
   }
