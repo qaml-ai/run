@@ -81,6 +81,7 @@ import { runScheduledMonitoring } from "./canary.ts";
 import { deepHealth } from "./health-deep.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
+import { normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -1384,6 +1385,9 @@ export async function upsertKeyedAgent(
   if (input.network !== undefined) {
     input.network = normalizeNetworkPolicy(input.network);
   }
+  if (input.workspace !== undefined && input.workspace !== null) {
+    input.workspace = normalizeWorkspaceAccess(input.workspace);
+  }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
@@ -1528,6 +1532,7 @@ export async function upsertKeyedAgent(
             : defCfg?.search !== undefined && defCfg.search !== null
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
+        ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
       },
       hasInitialPrompt
         ? {

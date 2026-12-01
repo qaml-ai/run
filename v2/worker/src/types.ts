@@ -6,6 +6,7 @@ import type { ToolImageRef } from "./tool-images.ts";
 import type { AgentDO } from "./agent-do.ts";
 import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
+import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -390,6 +391,11 @@ export interface AgentConfig {
   search?: SearchConfig;
   /** Set on an adapter channel's agents: the channel they answer on (gives them send_channel_message). */
   channel?: { id: string; kind: string };
+  /**
+   * Read-only workspace (`readOnly`) or read-only subtrees (`readOnlyPaths`), enforced by the sandbox's mounts so it
+   * holds for bash and everything it runs. Absent: fully writable.
+   */
+  workspace?: WorkspaceAccess;
   createdAt: number;
   updatedAt: number;
 }
@@ -424,6 +430,8 @@ export interface AgentUpsertInput {
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
   search?: SearchConfig | null;
+  /** `{ readOnly?: boolean, readOnlyPaths?: string[] }`; `null` makes the workspace writable again. */
+  workspace?: WorkspaceAccess | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;

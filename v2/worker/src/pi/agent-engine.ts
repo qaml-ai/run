@@ -51,6 +51,7 @@ import {
 import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath, vmPrewarmEnabled } from "../camelfs.ts";
+import { isRestricted } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
@@ -854,6 +855,8 @@ export class PiAgentEngine {
       tmpEntries: this.tmpEntries,
       ensureRepo: () => this.host.ensureAgentRepository(),
       getNetwork: () => this.host.getConfig().network,
+      // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
+      getWorkspaceAccess: () => this.host.getConfig().workspace,
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
@@ -943,6 +946,7 @@ export class PiAgentEngine {
         holder: cfg.id,
         leaseS: 600,
         ...(cfg.network ? { network: cfg.network } : {}),
+        ...(isRestricted(cfg.workspace) ? { access: cfg.workspace } : {}),
       });
       this.host.ctx.storage.sql.exec(
         `INSERT INTO vm_session (branch, vm_id, lease_expires_at)
@@ -1809,6 +1813,7 @@ export class PiAgentEngine {
           tenantId: cfg.tenantId,
           agentId: cfg.id,
           ensureRepo: () => this.host.ensureAgentRepository(),
+          getWorkspaceAccess: () => this.host.getConfig().workspace,
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
         }),
@@ -1832,6 +1837,7 @@ export class PiAgentEngine {
           tenantId: cfg.tenantId,
           agentId: cfg.id,
           ensureRepo: () => this.host.ensureAgentRepository(),
+          getWorkspaceAccess: () => this.host.getConfig().workspace,
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
           onBrowserUsage: (usage, callId, response) => this.recordBrowserUsage(usage, callId, response),

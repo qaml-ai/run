@@ -96,8 +96,9 @@ import type {
   McpServerSpec,
   RpcStub,
 } from "../types.ts";
-import { createCloudflareImageProcessor } from "./camelfs-env.ts";
+import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
+import { assertWorkspaceWritable, deniesWrite, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { responseCost, wasReasoningRetried } from "./models.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -392,6 +393,8 @@ export interface CamelRunRepoExtensionOptions {
   tenantId: string;
   agentId: string;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
+  /** Read-only workspace policy: writing tools refuse read-only content with `workspace_read_only`. */
+  getWorkspaceAccess?: () => WorkspaceAccess | undefined;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
   client?: CamelFsClient;
@@ -422,6 +425,25 @@ export function normalizeCheckpointRef(name?: string): string {
 
 export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOptions): Extension {
   const getCfs = () => options.client ?? new CamelFsClient(options.env, options.tenantId);
+
+  // pi's write/edit tools report a failed write by its code only (`permission_denied`). Refuse a write into
+  // read-only content before it runs, so the model reads why: the execution env refuses it too, and bash's mounts.
+  const readOnlyWriteHook = hook(ToolTask, {
+    async beforeTool(call) {
+      if (call.name !== "write" && call.name !== "edit") return undefined;
+      const access = options.getWorkspaceAccess?.();
+      if (!isRestricted(access)) return undefined;
+      const raw = (call.arguments as { path?: unknown } | undefined)?.path;
+      if (typeof raw !== "string") return undefined;
+      const canonical = resolveCamelEnvPath(raw);
+      if (isTempScratchPath(canonical) || isVirtualSkillsPath(canonical) || !deniesWrite(access, canonical)) return undefined;
+      return {
+        block: access?.readOnly
+          ? `workspace_read_only: the workspace is read-only, so '${call.name}' cannot change ${canonical}. Write to /tmp instead.`
+          : `workspace_read_only: ${canonical} is in a read-only part of the workspace, so '${call.name}' cannot change it.`,
+      };
+    },
+  });
 
   const listFilesTool = defineTool({
     name: "list_files",
@@ -484,6 +506,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
     async execute(args) {
       const { repoId, lineage, branch } = await options.ensureRepo();
       const path = normalizeRepoPath(args.path);
+      assertWorkspaceWritable(options.getWorkspaceAccess?.(), { deletes: [path] });
       const out = await getCfs().write(lineage, {
         ref: branch,
         holder: options.agentId,
@@ -507,6 +530,8 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       { open: true },
     ),
     async execute(args) {
+      // A checkpoint is a ref, not a commit, but it is a write a read-only agent must not make.
+      assertWorkspaceWritable(options.getWorkspaceAccess?.(), { wholeTree: true });
       const { lineage, branch } = await options.ensureRepo();
       const cfs = getCfs();
       const refsRes = await cfs.listRefs(lineage, branch);
@@ -534,6 +559,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       { open: true },
     ),
     async execute(args) {
+      assertWorkspaceWritable(options.getWorkspaceAccess?.(), { wholeTree: true });
       const { repoId, lineage, branch } = await options.ensureRepo();
       const out = await getCfs().restore(lineage, {
         ref: branch,
@@ -650,6 +676,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
     async execute(args) {
       const path = normalizeRepoPath(args.path);
       if (!/\.png$/i.test(path)) throw new Error("Choose a .png output path");
+      assertWorkspaceWritable(options.getWorkspaceAccess?.(), { puts: [{ path }] });
       const { repoId, lineage, branch } = await options.ensureRepo();
       const cfs = getCfs();
       const entries = Object.entries(args.files ?? {});
@@ -741,6 +768,7 @@ export function createCamelRunRepoExtension(options: CamelRunRepoExtensionOption
       viewImageTool as ToolRegistration,
       renderImageTool as ToolRegistration,
     ],
+    hooks: [readOnlyWriteHook],
   });
 }
 
@@ -1953,6 +1981,8 @@ export interface CamelRunBrowserExtensionOptions {
   tenantId: string;
   agentId: string;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
+  /** Read-only workspace policy: screenshots are refused into read-only content. */
+  getWorkspaceAccess?: () => WorkspaceAccess | undefined;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
   /**
@@ -1993,6 +2023,7 @@ export function createCamelRunBrowserExtension(
             saveScreenshot: async ({ path: rawPath, contentType, base64, url }) => {
               const path = normalizeRepoPath(rawPath);
               assertScreenshotPathExtension(path, contentType);
+              assertWorkspaceWritable(options.getWorkspaceAccess?.(), { puts: [{ path }] });
               const { repoId, lineage, branch } = await options.ensureRepo();
               const cfs = new CamelFsClient(options.env, options.tenantId);
               const out = await cfs.write(lineage, {

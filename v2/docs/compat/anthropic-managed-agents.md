@@ -131,7 +131,7 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | Managed Agents | camelRun |
 |---|---|
 | Agent (versioned) | Facade documents in TenantDO `compat_docs`: `cma.agent` holds the latest, `cma.agent_version` one row per version (no cap) |
-| Environment | A facade document (`cma.env`). `networking: limited` becomes the session agent's `network` policy and **is enforced** (see Networking below). Non-empty `packages` are refused |
+| Environment | A facade document (`cma.env`). `networking: limited` becomes the session agent's `network` policy and **is enforced** (see Networking below). Non-empty `packages` are refused. `metadata["camelrun.workspace"] = "read_only"` (or `metadata["camelrun.read_only_paths"] = "ref,vendor/lib"`) gives every session created in it a sandbox-enforced read-only workspace (see below) |
 | Session | A keyed agent `cma_<session id>` plus a `cma.session` document. The agent version is copied into the session when it is created, as in Managed Agents |
 | `model: "claude-…"` | `anthropic/<id>`, straight to Anthropic with prompt caching (`cache_control`), when the tenant has an Anthropic key (BYOK) or the platform has `ANTHROPIC_API_KEY` (billed at the catalog's Anthropic price; an id the catalog cannot price uses its undated form, else OpenRouter). Otherwise `openrouter/anthropic/<id with dots>`, priced from OpenRouter. The route is chosen when the session is created. Any id containing `/` (`azure/gpt-6.1-terra`, `mock/echo`) is a camelRun model and passes through, so one field moves an agent to another provider. A platform-billed model with no price fails the run with `model_price_unknown` (a `session.error`) |
 | `model.effort` | `thinkingLevel` (`xhigh` and `max` map to `high`) |
@@ -147,6 +147,24 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
 | `budget.max_list_cost` | each run gets `spendLimitUsd` = budget − spend so far; a run stopped by it idles with `stop_reason: budget_reached` |
 | events list / stream | rebuilt from camelRun history (durable), recent runs and pending inputs, plus a small log of interrupts and confirmations |
+
+### Read-only workspaces
+
+In Managed Agents, read-only is tool selection: with `write` and `edit` disabled, `bash` can still write. camelRun
+keeps that by default and adds an environment-level, sandbox-enforced mode (`v2/worker/src/compat/anthropic/workspace.ts`):
+
+- `metadata["camelrun.workspace"] = "read_only"` on the environment: the session agent gets `workspace: { readOnly:
+  true }`. Nothing it runs, `bash` included, can change `/workspace`, and nothing is committed. `/tmp` and `$HOME` stay
+  writable scratch that is never persisted.
+- `metadata["camelrun.read_only_paths"] = "ref,vendor/lib"`: only those subtrees are read-only.
+- `metadata["camelrun.workspace"] = "read_write"` (or neither key): writable, as in Managed Agents.
+
+Tool flags never imply a read-only workspace: they select tools only (Tool selection below). An agent without `write`
+has no `delete_file`, `repo_checkpoint` or `repo_restore` either, but with `bash` it can still write, unless the
+environment asks for a read-only workspace.
+
+Metadata (not a new `config` field) so the official SDKs send it without casts. The policy is copied into the session
+when it is created, like the agent version.
 
 ### The two engine features under it
 

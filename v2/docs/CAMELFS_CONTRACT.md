@@ -148,6 +148,28 @@ Finds the running VM for `(lineage, ref)` when `holder` matches, or starts one f
 }
 ```
 
+### Read-only workspaces (Cloudflare container daemon)
+
+The Worker's `/mount` call to `camelfs-cf-containerd` takes `"readOnly": true` (whole workspace) or
+`"readOnlyPaths": ["ref", ...]` (subtrees, workspace-relative). In the kernel overlay mode a read-only workspace is the
+overlay mounted `MS_RDONLY`; each read-only path is a bind mount of that path remounted
+`MS_RDONLY|MS_NOSUID|MS_NODEV`, resolved beneath the workspace without following symlinks. Every write from any process
+fails with `EROFS`. The tenant shell has no capabilities and `no_new_privs`, and the kernel locks a read-only mount
+flag in any user namespace the tenant creates, so it cannot remount or unmount them. In the unprivileged CowFuse
+fallback the FUSE server refuses the writes itself (`EROFS`). A policy that cannot be applied fails the mount
+(`fuse_mount_failed`); it never falls back to a writable mount.
+
+- `/collect_delta` on a read-only workspace: `409 workspace_read_only` (the Worker never asks: nothing to commit).
+  A delta that touches a read-only path is refused the same way (that would mean enforcement failed).
+- `/apply_ops` into read-only content: `403 workspace_read_only`.
+- A retried `/mount` for a live session with another policy: `409 access_mismatch` (the Worker boots a new VM).
+- The mount response carries `"access": { "readOnly"?, "readOnlyPaths"? }`.
+- With `readOnly` the shell's `HOME` is `<session>/home`, tenant-owned, beside the workspace and never collected.
+  `/tmp` is the container's own and is never collected either.
+
+`v2/camelfsd/scripts/readonly-e2e.sh` runs the attack list (writes, `git`, remount, unmount, user-namespace
+remounts, the overlay upper and FUSE lower, the setuid `fusermount3`) in the real image.
+
 ### `POST /v1/vms/{vmId}/exec`
 Runs `command` in the VM's **persistent bash shell** (preserving `cwd` and exported environment variables across calls!) and publishes any `/workspace` changes, updated VM accounting, and the execution receipt in one transaction before returning. Idempotent by `execId`.
 - Request:

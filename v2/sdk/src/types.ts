@@ -181,7 +181,11 @@ export interface AgentConfig {
   dreaming?: DreamingConfig;
   browser?: BrowserConfig | null;
   search?: SearchConfig | null;
+  /** Read-only workspace or read-only subtrees, enforced by the sandbox's mounts (bash included); `null` clears it. */
+  workspace?: WorkspaceAccess | null;
 }
+/** `readOnly`: nothing the agent runs can change /workspace. `readOnlyPaths`: only those subtrees are read-only. */
+export interface WorkspaceAccess { readOnly?: boolean; readOnlyPaths?: string[]; }
 export type UpsertAgentInput = AgentConfig;
 export type DefinitionConfig = Omit<AgentConfig, "tools" | "definition" | "toolIdentity"> & { name?: string; tools?: ToolDefinition[]; };
 export interface AgentDefinition extends DefinitionConfig { slug: string; createdAt?: number; updatedAt?: number; }
@@ -242,6 +246,7 @@ export interface AgentSummary {
   compactOnIdle?: CompactOnIdleConfig;
   browser?: BrowserConfig;
   search?: SearchConfig;
+  workspace?: WorkspaceAccess;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
   messageCount?: number;
