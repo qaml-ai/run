@@ -860,14 +860,40 @@ export class PiAgentEngine {
    * that is never used is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` at the platform's cost. `CAMELFS_VM_PREWARM=off`
    * turns it off.
    */
+  /**
+   * The prewarm of `prewarmVm`, started before any run (`AgentDO.prewarmWorkspace`): when a Managed Agents session is
+   * created, its first message usually follows within a second, and a container cold start takes 2–12 s, of which a
+   * run-start prewarm only hides the first model call (about 1.1 s for Sonnet). Outside a run nothing has checked the
+   * tenant's balance yet, so this checks VM-compute credits first: a session alone never boots a VM for a tenant that
+   * could not run one. The boot itself still goes through the lineage's abuse admission. Never throws.
+   */
+  async prewarmWorkspace(cfg: AgentConfig): Promise<{ started: boolean; reason?: string }> {
+    if (!(cfg.builtins ?? []).includes("bash")) return { started: false, reason: "no_bash" };
+    if (this.host.env.CAMELFS_VM_PREWARM === "off") return { started: false, reason: "disabled" };
+    if (this.vmPrewarm || this.vmRecentlyWarm()) return { started: false, reason: "warm" };
+    try {
+      await this.assertVmComputeCredits(cfg);
+    } catch (err) {
+      return { started: false, reason: extractApiError(err)?.code ?? "credit_check_failed" };
+    }
+    if (this.vmPrewarm || this.vmRecentlyWarm()) return { started: false, reason: "warm" };
+    this.prewarmVm(cfg);
+    return { started: this.vmPrewarm !== null };
+  }
+
+  /** Within an idle timeout of the last boot or command the VM is still up (the reaper counts from then). */
+  private vmRecentlyWarm(): boolean {
+    return Date.now() - this.vmWarmAt < defaultVmIdleTimeoutS(this.host.env) * 1000;
+  }
+
   private prewarmVm(cfg: AgentConfig): void {
     if (!(cfg.builtins ?? []).includes("bash") || this.host.env.CAMELFS_VM_PREWARM === "off") return;
     if (this.vmPrewarm) return;
-    const idleMs = defaultVmIdleTimeoutS(this.host.env) * 1000;
-    // Within an idle timeout of the last boot or command the VM is still up (the reaper counts from then).
-    if (Date.now() - this.vmWarmAt < idleMs) return;
+    if (this.vmRecentlyWarm()) return;
+    const startedAt = Date.now();
     const work = (async () => {
       const { lineage, branch } = await this.host.ensureAgentRepository();
+      const repoReadyAt = Date.now();
       const booted = await new CamelFsClient(this.host.env, cfg.tenantId).ensureVm({
         lineage,
         ref: branch,
@@ -884,6 +910,15 @@ export class PiAgentEngine {
       );
       void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
       this.vmWarmAt = Date.now();
+      console.log(JSON.stringify({
+        event: "camelfs_vm_prewarm",
+        agentId: cfg.id,
+        vmId: booted.vmId,
+        reused: booted.reused ?? false,
+        repoMs: repoReadyAt - startedAt,
+        bootMs: this.vmWarmAt - repoReadyAt,
+        totalMs: this.vmWarmAt - startedAt,
+      }));
     })()
       .catch((err: unknown) => {
         console.warn(JSON.stringify({

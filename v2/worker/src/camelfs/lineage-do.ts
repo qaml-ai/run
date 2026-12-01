@@ -221,6 +221,11 @@ export interface CamelFsLineageStorageStats {
   errorBytes: number;
 }
 
+/** One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs. */
+function logVmBoot(vmId: string, reused: boolean, marks: Record<string, number>, totalMs: number): void {
+  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused, ...marks, totalMs }));
+}
+
 function isVmLostError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
 }
@@ -1898,10 +1903,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
     this.requireLineage();
-    return this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req));
+    const requestedAt = Date.now();
+    return this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
   }
 
-  private async bootOrReuseVmOnRef(req: BootVmInput): Promise<CamelFsVmInfo> {
+  private async bootOrReuseVmOnRef(req: BootVmInput, requestedAt = Date.now()): Promise<CamelFsVmInfo> {
     const meta = this.requireLineage();
     const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim() || "default";
@@ -1910,8 +1916,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const idleTimeoutS = req.idleTimeoutS && req.idleTimeoutS > 0 ? req.idleTimeoutS : 300;
     const leaseS = req.leaseS && req.leaseS > 0 ? req.leaseS : 600;
     const now = Date.now();
+    // Phase marks for the camelfs_vm_boot log: where a first bash command's (or a prewarm's) boot time goes.
+    const marks: Record<string, number> = { refWaitMs: now - requestedAt };
+    let mark = now;
+    const lap = (name: string) => {
+      const t = Date.now();
+      marks[name] = t - mark;
+      mark = t;
+    };
 
     await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
+    lap("admissionMs");
     const existing = this.getRunningVmByRef(refName);
     if (existing) {
       if (existing.holder === holder) {
@@ -1932,6 +1947,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             existing.vm_id,
           );
           await this.scheduleReapAlarm();
+          lap("reuseMs");
+          logVmBoot(existing.vm_id, true, marks, Date.now() - requestedAt);
           return {
             vmId: existing.vm_id,
             lineage: meta.lineage,
@@ -1960,12 +1977,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (this.countOutbox() > 0) {
       await this.flushOutboxToR2();
     }
+    lap("outboxFlushMs");
 
     const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
     const tree = await this.getTreeFast(lease.tree);
+    lap("leaseMs");
     const vmId = encodeVmId(meta.lineage);
     try {
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
+      lap("admitVmMs");
     } catch (error) {
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch });
       throw error;
@@ -1980,8 +2000,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         tree,
         env: req.env ?? {},
       });
+      // Includes the container cold start (camelfs_container_start has its own split) and the daemon's mount.
+      lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
+      lap("readmitVmMs");
     } catch (err) {
       // The container may already be running (mount or probe failed after start): stop it, or it is
       // billed until the platform evicts it. The random vmId suffix means nothing addresses it again.
@@ -2013,6 +2036,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       lease.expiresAt,
     );
     await this.scheduleReapAlarm();
+    logVmBoot(vmId, false, marks, Date.now() - requestedAt);
 
     return {
       vmId,

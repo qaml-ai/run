@@ -358,6 +358,68 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     await camel.close();
   });
 
+  it("boots a Managed Agents session's VM when the session is created, only for bash and a funded tenant", async () => {
+    const cma = async (apiKey: string, path: string, body?: unknown) => {
+      const res = await fetch(`${workerUrl}/anthropic/v1${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "x-api-key": apiKey, "content-type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      assert.equal(res.status, 200, `${path}: ${res.status}`);
+      return { json: (await res.json()) as Record<string, unknown>, headers: res.headers };
+    };
+    /** The session agent's repo is provisioned by the prewarm itself; null when nothing booted. */
+    const sessionLineage = async (apiKey: string, sessionId: string): Promise<string | null> => {
+      const agent = (await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, {
+        headers: { authorization: `Bearer ${apiKey}` },
+      })).json()) as { repoId?: string | null };
+      if (!agent.repoId) return null;
+      const repo = (await (await fetch(`${workerUrl}/v2/repos/${agent.repoId}`, {
+        headers: { authorization: `Bearer ${apiKey}` },
+      })).json()) as { lineage: string };
+      return repo.lineage;
+    };
+    const bash = { type: "agent_toolset_20260401" };
+    const readOnly = { type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "read", enabled: true }] };
+
+    const funded = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-cma-prewarm", initialCreditsUsd: 50 });
+    const env = (await cma(funded.apiKey, "/environments", { name: "e", config: { type: "cloud" } })).json;
+    const coder = (await cma(funded.apiKey, "/agents", { name: "coder", model: "mock/echo", tools: [bash] })).json;
+    const t0 = Date.now();
+    const created = await cma(funded.apiKey, "/sessions", { agent: coder.id, environment_id: env.id });
+    const session = created.json;
+    assert.equal(session.status, "idle");
+    assert.match(created.headers.get("server-timing") ?? "", /^load;dur=\d+, agent;dur=\d+, save;dur=\d+$/);
+
+    // No event was sent: the VM boots from the session's creation alone.
+    let vms: VmRowView[] = [];
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const lineage = await sessionLineage(funded.apiKey, session.id as string);
+      vms = lineage ? await adminVms(lineage) : [];
+      if (vms.some((v) => v.state === "running")) break;
+      await sleep(50);
+    }
+    const warm = vms.find((v) => v.state === "running");
+    assert.ok(warm, `session prewarm booted no VM: ${JSON.stringify(vms)}`);
+    console.log(`cma prewarm: VM running ${Date.now() - t0} ms after the session request`);
+    assert.equal(vms.length, 1);
+
+    // A session whose toolset has no bash boots nothing (and provisions no repo).
+    const reader = (await cma(funded.apiKey, "/agents", { name: "reader", model: "mock/echo", tools: [readOnly] })).json;
+    const plain = (await cma(funded.apiKey, "/sessions", { agent: reader.id, environment_id: env.id })).json;
+    await sleep(1_000);
+    assert.equal(await sessionLineage(funded.apiKey, plain.id as string), null);
+
+    // A tenant with no balance and no BYOK key gets the session but no VM.
+    const broke = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-cma-prewarm-broke", initialCreditsUsd: 0 });
+    const brokeEnv = (await cma(broke.apiKey, "/environments", { name: "e", config: { type: "cloud" } })).json;
+    const brokeAgent = (await cma(broke.apiKey, "/agents", { name: "coder", model: "mock/echo", tools: [bash] })).json;
+    const brokeSession = (await cma(broke.apiKey, "/sessions", { agent: brokeAgent.id, environment_id: brokeEnv.id })).json;
+    await sleep(1_000);
+    assert.equal(await sessionLineage(broke.apiKey, brokeSession.id as string), null);
+  });
+
   it("acks collected deltas only after committing, and commits a change set wider than one chunk", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,

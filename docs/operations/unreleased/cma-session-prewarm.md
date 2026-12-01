@@ -1,0 +1,3 @@
+# Managed Agents sessions start their workspace when they are created
+
+Creating a session through the Claude Managed Agents API (`/anthropic/v1/sessions`) now starts booting the session's workspace VM right away when its toolset enables `bash`, instead of when the first message starts a run. A first "write a file with bash" turn sent right after the session is created waits about a second less for the container, and none at all when the client pauses a couple of seconds first. It only happens for accounts with credit for VM compute, and booting is not billed. Session creation also reads the agent, the environment and the provider settings in parallel, and returns a `Server-Timing` header.

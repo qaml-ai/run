@@ -145,8 +145,26 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       try {
         const execReadyMs = await this.waitForDaemon(container, t0, controlToken);
         await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
-        return { container, controlToken, coldStarted: true, bootMs: Date.now() - t0, execReadyMs };
+        const bootMs = Date.now() - t0;
+        // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
+        // command when no prewarm hid it. execReadyMs is when the platform first ran a process in the container.
+        console.log(JSON.stringify({
+          event: "camelfs_container_start",
+          vmId: this.ctx.id.name ?? null,
+          instance: instanceType,
+          bootMs,
+          execReadyMs,
+          healthzMs: bootMs - execReadyMs,
+        }));
+        return { container, controlToken, coldStarted: true, bootMs, execReadyMs };
       } catch (err) {
+        console.warn(JSON.stringify({
+          event: "camelfs_container_start_failed",
+          vmId: this.ctx.id.name ?? null,
+          instance: instanceType,
+          elapsedMs: Date.now() - t0,
+          error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+        }));
         // start() already ran: a container that never answered is still billed until destroyed.
         await this.destroyContainer().catch((destroyErr) => {
           console.error("camelfs container: destroy after failed start", destroyErr);

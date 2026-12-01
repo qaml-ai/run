@@ -157,6 +157,26 @@ async function v2<T = Json>(cma: Cma, method: string, path: string, body?: unkno
   return parsed as T;
 }
 
+/** The value of a settled promise, or its rejection rethrown. */
+function settled<T>(r: PromiseSettledResult<T>): T {
+  if (r.status === "rejected") throw r.reason;
+  return r.value;
+}
+
+/** Elapsed ms per step for a `Server-Timing` response header (`load;dur=12, agent;dur=480`). */
+class ServerTiming {
+  private readonly steps: Array<[string, number]> = [];
+  private last = Date.now();
+  mark(name: string): void {
+    const now = Date.now();
+    this.steps.push([name, now - this.last]);
+    this.last = now;
+  }
+  header(): string {
+    return this.steps.map(([name, ms]) => `${name};dur=${ms}`).join(", ");
+  }
+}
+
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function pid(c: C, kind: string): string {
@@ -965,9 +985,18 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
       throw invalid("title must be a string of at most 1000 characters");
     }
-    const agentDoc = await loadAgent(cma, agentId);
+    const timing = new ServerTiming();
+    // Independent reads, each a TenantDO round trip: fetch them together, then report errors in the old order
+    // (the agent's before the environment's).
+    const [agentRes, envRes, routeRes] = await Promise.allSettled([
+      loadAgent(cma, agentId),
+      loadEnv(cma, body.environment_id),
+      modelRoute(cma),
+    ]);
+    timing.mark("load");
+    const agentDoc = settled(agentRes);
     if (agentDoc.agent.archived_at) throw invalid(`Agent '${agentId}' is archived`);
-    const env = await loadEnv(cma, body.environment_id);
+    const env = settled(envRes);
     if (env.archived_at) throw invalid(`Environment '${String(env.id)}' is archived`);
     let agent = await resolveAgentVersion(cma, agentDoc, version);
     if (overrides) {
@@ -979,8 +1008,22 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;
-    const config = camelConfigFor(snapshot, { model: await modelRoute(cma) });
+    const config = camelConfigFor(snapshot, { model: settled(routeRes) });
     const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
+    timing.mark("agent");
+    // A session's first message usually follows at once: start booting its workspace VM now, so a container cold start
+    // (2–12 s) overlaps the client's round trips and the first model call instead of the first bash command.
+    if (config.builtins?.includes("bash")) {
+      cma.exec.waitUntil(
+        getAgentStub(cma.env, created.id).prewarmWorkspace().catch((err: unknown) => {
+          console.warn(JSON.stringify({
+            event: "cma_session_prewarm_failed",
+            sessionId: id,
+            error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+          }));
+        }),
+      );
+    }
     const now = new Date().toISOString();
     const doc: SessionDoc = {
       session: {
@@ -1000,10 +1043,16 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
       logged: [],
     };
     await saveSession(cma, doc);
-    if (Array.isArray(body.initial_events) && body.initial_events.length > 0) {
-      await sendEvents(cma, doc, body.initial_events);
+    timing.mark("save");
+    const hasInitialEvents = Array.isArray(body.initial_events) && body.initial_events.length > 0;
+    if (hasInitialEvents) {
+      await sendEvents(cma, doc, body.initial_events as Json[]);
+      timing.mark("events");
     }
-    return c.json(renderSession(doc, await readSessionState(cma, doc)));
+    // The agent was created by this request; without initial events it has no runs and no inputs to read back.
+    const state: SessionState = hasInitialEvents ? await readSessionState(cma, doc) : { runs: [], pending: [], activeRunId: null };
+    if (hasInitialEvents) timing.mark("state");
+    return c.json(renderSession(doc, state), 200, { "Server-Timing": timing.header() });
   }));
   app.get("/v1/sessions", route(READ, async (c, cma) => {
     const limit = limitParam(c, 20, 100);
