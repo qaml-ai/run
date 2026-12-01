@@ -413,6 +413,10 @@ export const PLATFORM_AZURE_MODELS = new Set(["gpt-6-luna", "gpt-6.1-terra", "gp
 export const DEFAULT_MODEL_ID = "azure/gpt-6.1-terra";
 export const calculateCostUsd = calculatePiCostUsd;
 
+export function isUnscopedPlatformAzureModel(modelId: string, keyScope?: string | null): boolean {
+  return !keyScope?.trim() && PLATFORM_AZURE_MODELS.has(modelId);
+}
+
 export function addModelUsage(
   usage: RunUsage,
   model: string,
@@ -470,10 +474,10 @@ export function getProviderLookupCandidates(
     modelId = model.slice(slashIdx + 1);
   }
 
-  if (explicitProvider === "azure" && PLATFORM_AZURE_MODELS.has(modelId)) {
-    return { isMock: false, modelId, explicitProvider, candidates: keyScope?.trim() ? ["azure"] : [] };
+  if (explicitProvider === "azure") {
+    const candidates = isUnscopedPlatformAzureModel(modelId, keyScope) ? [] : ["azure"];
+    return { isMock: false, modelId, explicitProvider, candidates };
   }
-  if (explicitProvider === "azure") return { isMock: false, modelId, explicitProvider, candidates: ["azure"] };
   if (explicitProvider === "openai-codex") return { isMock: false, modelId, explicitProvider, candidates: ["openai-codex"] };
   if (explicitProvider === "custom" || explicitProvider?.startsWith("bedrock-openai-")) {
     return { isMock: false, modelId, explicitProvider, candidates: [explicitProvider] };
@@ -566,6 +570,12 @@ async function resolveTenantByokProviderInner(
   if (isMock) {
     return { isByok: false, prefetchedProvider };
   }
+  if (candidates.length === 0) {
+    return {
+      isByok: false,
+      prefetchedProvider: { model: rawModel, keyScope: normScope, credentials: null },
+    };
+  }
   if (
     prefetchedProvider !== undefined &&
     prefetchedProvider.model === rawModel &&
@@ -574,12 +584,6 @@ async function resolveTenantByokProviderInner(
     return {
       isByok: hasByokCredentials(prefetchedProvider.credentials),
       prefetchedProvider,
-    };
-  }
-  if (candidates.length === 0) {
-    return {
-      isByok: false,
-      prefetchedProvider: { model: rawModel, keyScope: normScope, credentials: null },
     };
   }
   const stub = tenantStub(env, tenantId);
@@ -753,8 +757,8 @@ function normalizeAzureOpenAIBaseUrl(rawEndpoint: string): string {
 
 /**
  * Resolves the Azure OpenAI endpoint and credentials for a model ID:
- * - Tenant BYOK (`azure`) credentials always override platform deployments when present.
- * - Platform `gpt-6-luna` routes to `AZURE_OPENAI_LUNA_ENDPOINT`/`API_KEY` (falling back to Sol if unset).
+ * - Scoped requests and custom Azure deployments use the tenant's credentials.
+ * - Platform `gpt-6-luna` routes to `AZURE_OPENAI_LUNA_ENDPOINT`/`API_KEY`.
  * - Platform `gpt-6.1-terra` and `gpt-6.2-sol` route to `AZURE_OPENAI_SOL_ENDPOINT`/`API_KEY`.
  */
 export function resolveAzurePlatformConfig(
@@ -771,8 +775,9 @@ export function resolveAzurePlatformConfig(
     keyScope?: string | null;
   },
 ): ResolvedAzureEndpoint | null {
-  const byok = options?.byok ?? null;
-  if (byok) {
+  if (!isUnscopedPlatformAzureModel(modelId, options?.keyScope)) {
+    const byok = options?.byok;
+    if (!hasByokCredentials(byok)) return null;
     const deploymentName =
       byok.modelAliases && Object.hasOwn(byok.modelAliases, modelId)
         ? byok.modelAliases[modelId]!
@@ -791,14 +796,6 @@ export function resolveAzurePlatformConfig(
       api,
       ...(byok.headers && Object.keys(byok.headers).length > 0 ? { headers: byok.headers } : {}),
     };
-  }
-
-  if (options?.keyScope?.trim()) {
-    return null;
-  }
-
-  if (!PLATFORM_AZURE_MODELS.has(modelId)) {
-    return null;
   }
 
   // Luna has its own deployment: without AZURE_OPENAI_LUNA_* it is not served (never sent to Sol's endpoint).
@@ -2020,9 +2017,13 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }),
   );
 
-  // 2. Dual-endpoint Azure platform provider + BYOK override
+  // 2. Azure platform deployments and tenant deployments
   {
-    const azureByok = await eagerSecret("azure");
+    const requestedAzureId = requestedRef?.provider === "azure" ? requestedRef.modelId : undefined;
+    const azureByok =
+      requestedAzureId && isUnscopedPlatformAzureModel(requestedAzureId, normScope)
+        ? null
+        : await eagerSecret("azure");
     const azureCatalogModels: Model<Api>[] = Object.values(AZURE_MODELS).map((m) => {
       const cfg = resolveAzurePlatformConfig(env, m.id, { byok: azureByok, keyScope: normScope });
       return {
@@ -2054,19 +2055,14 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       );
     }
 
-    const anyPlatformAzure =
-      !normScope &&
-      Boolean(
-        (env.AZURE_OPENAI_SOL_ENDPOINT && env.AZURE_OPENAI_SOL_API_KEY) ||
-          (env.AZURE_OPENAI_LUNA_ENDPOINT && env.AZURE_OPENAI_LUNA_API_KEY),
-      );
-
-    const resolvePerAzureModel = async (model: Model<Api>) => {
-      const byok = await getSecret("azure");
-      const cfg = resolveAzurePlatformConfig(env, model.id, {
-        byok,
+    const getAzureConfig = async (modelId: string) =>
+      resolveAzurePlatformConfig(env, modelId, {
+        byok: isUnscopedPlatformAzureModel(modelId, normScope) ? null : await getSecret("azure"),
         keyScope: normScope,
       });
+
+    const resolvePerAzureModel = async (model: Model<Api>) => {
+      const cfg = await getAzureConfig(model.id);
       if (!cfg) {
         throw new ApiError(
           503,
@@ -2082,38 +2078,54 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       };
     };
 
-    models.setProvider(
-      createProvider({
-        id: "azure",
-        name: "Azure OpenAI",
-        auth: createLazyAuth("Azure OpenAI", async () => {
-          const byok = await getSecret("azure");
-          const configured = Boolean(byok || anyPlatformAzure);
-          if (!configured) return undefined;
-          return {
-            // A tenant record supplies its own credentials only: never a platform key.
-            apiKey: byok
-              ? byok.apiKey || undefined
-              : env.AZURE_OPENAI_SOL_API_KEY || env.AZURE_OPENAI_LUNA_API_KEY || undefined,
-            headers: byok?.headers,
-          };
-        }),
-        models: azureCatalogModels,
-        api: {
-          "azure-openai-responses": wrapStreamsWithOverrides(
-            azureOpenAIResponsesApi(),
-            resolvePerAzureModel,
-            imageStorage,
-          ),
-          "openai-responses": wrapStreamsWithOverrides(openAIResponsesApi(), resolvePerAzureModel, imageStorage),
-          "openai-completions": wrapStreamsWithOverrides(
-            openAICompletionsApi(),
-            resolvePerAzureModel,
-            imageStorage,
-          ),
-        },
+    const azureProvider = createProvider({
+      id: "azure",
+      name: "Azure OpenAI",
+      auth: createLazyAuth("Azure OpenAI", async () => {
+        const credentials = requestedAzureId
+          ? await getAzureConfig(requestedAzureId)
+          : resolveAzurePlatformConfig(env, "gpt-6.2-sol", { keyScope: normScope }) ??
+            resolveAzurePlatformConfig(env, "gpt-6-luna", { keyScope: normScope }) ??
+            await getSecret("azure");
+        return credentials ? { apiKey: credentials.apiKey, headers: credentials.headers } : undefined;
       }),
-    );
+      models: azureCatalogModels,
+      api: {
+        "azure-openai-responses": wrapStreamsWithOverrides(
+          azureOpenAIResponsesApi(),
+          resolvePerAzureModel,
+          imageStorage,
+        ),
+        "openai-responses": wrapStreamsWithOverrides(openAIResponsesApi(), resolvePerAzureModel, imageStorage),
+        "openai-completions": wrapStreamsWithOverrides(
+          openAICompletionsApi(),
+          resolvePerAzureModel,
+          imageStorage,
+        ),
+      },
+    });
+    models.setProvider(azureProvider);
+
+    // pi-ai's provider auth callback has no model argument. Select credentials at the
+    // model-aware entry point so a registry can serve both platform and tenant deployments.
+    const getProviderAuth = models.getAuth.bind(models);
+    models.getAuth = async (model, overrides) => {
+      if (typeof model === "string") return getProviderAuth(model, overrides);
+      if (model.provider !== "azure" || models.getProvider("azure") !== azureProvider) {
+        return getProviderAuth(model, overrides);
+      }
+      overrides?.signal?.throwIfAborted();
+      const cfg = await getAzureConfig(model.id);
+      overrides?.signal?.throwIfAborted();
+      if (!cfg || (!cfg.apiKey && !cfg.headers)) return undefined;
+      return {
+        auth: {
+          ...(cfg.apiKey ? { apiKey: cfg.apiKey } : {}),
+          ...(cfg.headers || model.headers ? { headers: { ...cfg.headers, ...model.headers } } : {}),
+        },
+        source: "Azure OpenAI",
+      };
+    };
   }
 
   // 3. OpenAI

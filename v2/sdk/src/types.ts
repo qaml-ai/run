@@ -33,7 +33,7 @@ export type WebSocketConstructorLike = new (url: string) => WebSocketLike;
 
 export interface CamelRunOptions {
   apiKey: string;
-  baseUrl: string;
+  baseUrl?: string;
   fetch?: FetchLike;
   WebSocket?: WebSocketConstructorLike;
 }
@@ -46,6 +46,9 @@ export interface TenantInfo {
   name: string;
   balanceUsd: number;
   tier: string;
+  defaultModel?: string;
+  starterCreditUsd?: number;
+  starterCreditModel?: string;
   busyAgents: { active: number; limit: number };
 }
 
@@ -78,7 +81,16 @@ export interface BillingUsageEntry {
   amountUsd?: number;
   [key: string]: unknown;
 }
-export interface BillingInfo { balanceUsd: number; monthlyCapUsd: number | null; usage: BillingUsageEntry[]; }
+export interface BillingInfo {
+  balanceUsd: number;
+  monthlyCapUsd: number | null;
+  usage: BillingUsageEntry[];
+  starterCreditUsd?: number;
+  starterCreditModel?: string;
+  infraCreditUsd?: number;
+  monthSpendUsd?: number;
+  defaultModel?: string;
+}
 export interface AddCreditsInput { amountUsd: number; refId?: string; note?: string; adminKey: string; }
 
 export type BuiltinCategory =

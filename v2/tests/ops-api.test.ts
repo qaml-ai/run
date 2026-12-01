@@ -147,13 +147,12 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   assert.equal(regRes.status, 200);
 
   // 2. Grant Ann credits and create an agent + run a mock turn so usage_daily has live data
-  //    (Ann signed up via GitHub OAuth so she starts with $5 starter grant + $25 topup = $30)
   const topupRes = await adminReq("/v2/admin/ops/account/credits", {
     method: "POST",
     body: JSON.stringify({ tenantId: ann.tenantId, amountUsd: 25, note: "Welcome topup" }),
   });
   assert.equal(topupRes.status, 200);
-  assert.equal(((await topupRes.json()) as { balanceUsd: number }).balanceUsd, 30);
+  assert.equal(((await topupRes.json()) as { balanceUsd: number }).balanceUsd, 25);
 
   const forgedStripe = await adminReq("/v2/admin/ops/account/credits", {
     method: "POST",
@@ -262,7 +261,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   assert.equal(rev.tiles.buyers.current, 0);
   assert.equal(rev.tiles.paying_accounts, 0);
   assert.equal(rev.free_credit.accounts, 1);
-  assert.equal(rev.free_credit.given, 30 * 1_000_000);
+  assert.equal(rev.free_credit.given, 26 * 1_000_000);
   assert.equal(rev.monthly.length, 12);
   assert.equal(rev.spend.paying_charged, Math.round(rev.spend.paying_provider_cost * 1_000_000));
   assert.equal(rev.spend.free_charged, Math.round(rev.spend.free_provider_cost * 1_000_000));

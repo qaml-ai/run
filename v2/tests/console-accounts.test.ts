@@ -140,6 +140,50 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
   assert.equal(unknownEmail.status, 401);
   assert.equal(((await unknownEmail.json()) as { error: { message: string } }).error.message, "Wrong email or password");
 
+  const tenantRequest = (apiKey: string, path: string, method = "GET") => worker.fetch(`https://console-accounts.test${path}`, {
+    method, headers: { Authorization: `Bearer ${apiKey}` },
+  });
+  for (const [account, signIn] of [
+    [signup, () => adminPost("/v2/admin/console/password-login", { email: "ada@example.com", password: "correct-horse-battery" })],
+    [gh1, () => adminPost("/v2/admin/console/oauth-login", { provider: "github", externalId: "9001", email: "dev@example.com", emailVerified: true })],
+  ] as const) {
+    const secondKey = await tenantRequest(account.apiKey, "/v2/tokens", "POST");
+    assert.equal(secondKey.status, 201);
+    const other = await secondKey.json() as { id: string; token: string };
+    const listing = await tenantRequest(account.apiKey, "/v2/tokens");
+    const { tokens } = await listing.json() as { tokens: Array<{ id: string; current: boolean }> };
+    assert.equal(tokens.filter(token => token.current).length, 1);
+    assert.equal(tokens.find(token => token.id === other.id)?.current, false);
+    const keyPath = `/v2/tokens/${tokens.find(token => token.current)!.id}`;
+    const refusal = await tenantRequest(account.apiKey, keyPath, "DELETE");
+    assert.equal(refusal.status, 409);
+    assert.deepEqual(await refusal.json(), { error: { code: "cannot_revoke_active_key", message: "Cannot revoke the API key authenticating this request." } });
+    // An independent credential can still delete the key in TenantDO, leaving the sealed account key stale.
+    assert.equal((await tenantRequest(other.token, keyPath, "DELETE")).status, 200);
+    assert.equal((await tenantRequest(account.apiKey, "/v2/me")).status, 401);
+    const [healed, concurrent] = await Promise.all([signIn(), signIn()]);
+    assert.equal(concurrent.status, 200);
+    assert.equal(healed.status, 200);
+    const fresh = await healed.json() as { apiKey: string; tenantId: string };
+    assert.equal(fresh.tenantId, account.tenantId);
+    assert.ok(fresh.apiKey !== account.apiKey);
+    assert.ok((await concurrent.json() as { apiKey: string }).apiKey === fresh.apiKey);
+    assert.equal((await tenantRequest(fresh.apiKey, "/v2/me")).status, 200);
+    assert.ok((await (await signIn()).json() as { apiKey: string }).apiKey === fresh.apiKey);
+    const repaired = await (await tenantRequest(fresh.apiKey, "/v2/tokens")).json() as { tokens: unknown[] };
+    assert.equal(repaired.tokens.length, 2, "concurrent logins retain one replacement and the independent key");
+  }
+
+  const legacy = await (await adminPost("/v2/tenants", { name: "Legacy alias only" })).json() as { tenantId: string };
+  assert.equal((await adminPost("/v2/admin/console/link", { tenantId: legacy.tenantId, githubLogin: "no-email-legacy" })).status, 200);
+  const noEmail = await adminPost("/v2/admin/console/oauth-login", {
+    provider: "github", externalId: "unbound-id", login: "no-email-legacy", emailVerified: true, email: "verified@example.com",
+  });
+  assert.equal(noEmail.status, 409);
+  const missing = await noEmail.json() as { error: { code: string; message: string } };
+  assert.equal(missing.error.code, "account_link_required");
+  assert.match(missing.error.message, /no email on file.*support@camelai\.com.*one-time/i);
+
   // 5. Linking an existing v2 tenant (e.g. pre-seeded prod tenant with credits) to email + GitHub login
   const seededRes = await adminPost("/v2/tenants", { name: "Miguel Prod", initialCreditsUsd: 75 });
   assert.equal(seededRes.status, 201);

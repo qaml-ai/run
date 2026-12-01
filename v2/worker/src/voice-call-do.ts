@@ -1,3 +1,4 @@
+import { assertPlatformFunds } from "./starter-credit.ts";
 import { DurableObject } from "cloudflare:workers";
 import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { timingSafeEqual } from "node:crypto";
@@ -390,13 +391,7 @@ export class VoiceCallDO extends DurableObject<Env> {
 
       if (key.platform && !platformCreditReserve(this.env, tenant)) {
         const profile = await getTenantStub(this.env, tenant).getProfile();
-        if ((profile?.balanceUsd ?? 0) <= 0) {
-          throw new ApiError(
-            402,
-            "insufficient_credits",
-            "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-          );
-        }
+        assertPlatformFunds(profile);
       }
 
       const maxMinutes = eleven

@@ -6,6 +6,7 @@ import type { Env, RunRecord, StartRunHints } from "./types.ts";
 export interface PreparedRun {
   agentId: string;
   balanceUsd: number;
+  billing?: StartRunHints["prefetchedBilling"];
   slotAcquired: boolean;
   prefetchedProvider: StartRunHints["prefetchedProvider"];
 }
@@ -27,6 +28,7 @@ export async function startPreparedRun(
       runId: preacquireRunId,
       preacquiredSlot: prep.slotAcquired,
       prefetchedProvider: prep.prefetchedProvider,
+      prefetchedBilling: prep.billing,
       prefetchedBalanceUsd: prep.balanceUsd,
     });
   } catch (err) {

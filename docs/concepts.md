@@ -42,8 +42,9 @@ curl $BASE/v2/agents/user-123/runs -H "$AUTH" -H "Content-Type: application/json
   -d '{"prompt": "…", "wait": true}'
 ```
 
-- **Without `wait: true`**, the call returns at once. Read the run later with
-  `GET /v2/agents/:key/runs/:runId`.
+- **The call waits by default** (`wait: true`) for the run to finish or pause
+  for input. Pass `wait: false` to return immediately and read the run later
+  with `GET /v2/agents/:key/runs/:runId`.
 - **Status** is one of `queued`, `running`, `input_required`, `completed`,
   `failed` or `cancelled`.
 - **A prompt sent while a run is active** is queued (`whileRunning: "queue"`)

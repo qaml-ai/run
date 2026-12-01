@@ -446,6 +446,23 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
   assert.match(logout.headers.get("set-cookie") ?? "", /Max-Age=0/);
 });
 
+test("a revoked cookie-backed key clears both session paths on me", async () => {
+  const token = await sealConsoleSession({ apiKey: "cr_live_test.revoked", exp: Date.now() + 60_000 }, SESSION_SECRET);
+  const env = { ASSETS: createAssetsStub({}), CONSOLE_SESSION_SECRET: SESSION_SECRET, V2: { fetch: async () => new Response(null, { status: 401 }) } };
+  const url = "https://run.camelai.com/console/v2/me";
+  const stale = await worker.fetch(new Request(url, { headers: { Cookie: `cr_console=${token}` } }), env);
+  assert.equal(stale.status, 401);
+  const cookies = getSetCookies(stale);
+  assert.equal(cookies.length, 2);
+  for (const cookie of cookies) {
+    assert.match(cookie, /^cr_console=;/);
+    assert.match(cookie, /Max-Age=0/);
+  }
+  assert.deepEqual(cookies.map(cookie => cookie.match(/Path=([^;]+)/)?.[1]).sort(), ["/", "/console"]);
+  const bearer = await worker.fetch(new Request(url, { headers: { Authorization: "Bearer revoked" } }), env);
+  assert.deepEqual(getSetCookies(bearer), []);
+});
+
 test("rejects expired or tampered console session cookies", async () => {
   const expired = await sealConsoleSession({ apiKey: "cr_live_tnt_1.a_b", exp: Date.now() - 1000 }, SESSION_SECRET);
   assert.equal(await openConsoleSession(expired, SESSION_SECRET), null);

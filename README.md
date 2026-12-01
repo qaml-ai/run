@@ -91,6 +91,7 @@ The runtime (`v2/`, `console/`, `shared/`, and everything else not listed below)
 The client SDKs and frontend packages are MIT, so you can use them in any application:
 
 - `clients/` (the v1 TypeScript and Python SDKs) and `sdk/`: [MIT](clients/LICENSE)
+- `v2/sdk/` (the v2 TypeScript SDK): [MIT](v2/sdk/LICENSE)
 - `packages/` (React, Vue, Svelte, Solid, `create-run-app`, the CLI): MIT, each with its own `LICENSE`
 - `shared/client-protocol.ts`, which ships inside the v1 SDK: MIT
 - `examples/`: [MIT](examples/LICENSE)

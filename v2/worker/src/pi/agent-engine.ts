@@ -1,3 +1,4 @@
+import { assertPlatformFunds } from "../starter-credit.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
 import { Buffer } from "node:buffer";
@@ -276,6 +277,7 @@ type RunProgressEvent =
 
 interface ActiveRunTracker {
   runId: string;
+  billingModel: string;
   startedAt: number;
   /** Start of the open `running` segment billed as agent time (null while paused for input / not running). Mirrors runs.agent_seg_started_at. */
   agentSegStartedAt: number | null;
@@ -336,6 +338,7 @@ type ActiveRunRow = {
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
   agent_seg_started_at: number | null;
+  billing_model: string | null;
 };
 
 function extractAssistantText(msg: AssistantMessage): string {
@@ -644,7 +647,7 @@ export class PiAgentEngine {
     if (!this.host.readConfigOrNull()) return null;
 
     const row = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at
+      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -691,6 +694,7 @@ export class PiAgentEngine {
     }
     return {
       runId: row.id,
+      billingModel: row.billing_model ?? this.host.getConfig().model,
       startedAt: existingRec.startedAt,
       agentSegStartedAt: isRunning ? row.agent_seg_started_at : null,
       actor: row.actor ?? undefined,
@@ -1915,6 +1919,18 @@ export class PiAgentEngine {
     });
   }
 
+  async assertRunAdmission(cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {
+    if (isMockModel(cfg.model) || platformCreditReserve(this.host.env, cfg.tenantId)) return;
+    const billing = hints?.prefetchedBilling ?? await getTenantStub(this.host.env, cfg.tenantId).getProfile();
+    try {
+      assertPlatformFunds(billing, cfg.model);
+    } catch (error) {
+      // A scoped or tenant key moves this run onto BYOK billing.
+      const provider = await resolveTenantByokProvider(this.host.env, cfg.tenantId, cfg.model, hints?.prefetchedProvider, keyScope);
+      if (!provider.isByok) throw error;
+    }
+  }
+
   private async assertPlatformLlmCredits(cfg: AgentConfig) {
     const resolved = await resolveTenantByokProvider(
       this.host.env,
@@ -1930,13 +1946,7 @@ export class PiAgentEngine {
     }
     if (!isMockModel(cfg.model) && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
-      if ((profile?.balanceUsd ?? 0) <= 0) {
-        throw new ApiError(
-          402,
-          "insufficient_credits",
-          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-        );
-      }
+      assertPlatformFunds(profile, cfg.model);
     }
     return resolved;
   }
@@ -1954,6 +1964,10 @@ export class PiAgentEngine {
     }
     const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
     const profile = await tenantStub.getProfile();
+    if (!isByok && !isMockModel(cfg.model)) {
+      assertPlatformFunds(profile, cfg.model);
+      return { isByok };
+    }
     if ((profile?.balanceUsd ?? 0) > 0) {
       return { isByok };
     }
@@ -3104,7 +3118,7 @@ export class PiAgentEngine {
             kind: "run",
             input: {
               responseCount,
-              model: billingCfg.model,
+              model: tracker.billingModel,
               inputTokens: usage.inputTokens,
               outputTokens: usage.outputTokens,
               cacheReadTokens: usage.cacheReadTokens ?? 0,
@@ -3197,7 +3211,8 @@ export class PiAgentEngine {
   }): Promise<RunRecord> {
     const cfg = this.host.getConfig();
     const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
-    const { runId, prompt, actor, outputSchema, maxSteps, spendLimitUsd, hints } = params;
+    const { runId, prompt, actor, outputSchema, maxSteps, hints } = params;
+    let { spendLimitUsd } = params;
     let slotAcquired = params.slotAcquired;
 
     const failImmediately = (code: string, message: string): RunRecord => {
@@ -3269,15 +3284,14 @@ export class PiAgentEngine {
     }
 
     if (!isMockModel(cfg.model) && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
-      const balanceUsd =
-        hints?.prefetchedBalanceUsd !== undefined
-          ? hints.prefetchedBalanceUsd
-          : (await tenantStub.getProfile())?.balanceUsd;
-      if (balanceUsd !== undefined && balanceUsd <= 0) {
-        return failImmediately(
-          "insufficient_credits",
-          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-        );
+      try {
+        // Queued and scheduled runs can start after other usage has settled.
+        const billing = await tenantStub.getProfile();
+        const available = assertPlatformFunds(billing, cfg.model);
+        if (billing && billing.balanceUsd <= 0) spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
+      } catch (err) {
+        if (err instanceof ApiError) return failImmediately(err.code, err.message);
+        throw err;
       }
     }
 
@@ -3327,6 +3341,7 @@ export class PiAgentEngine {
       const baselineEntryId = this.latestRootEntryId();
       const tracker: ActiveRunTracker = {
         runId,
+        billingModel: cfg.model,
         startedAt: runRow?.started_at ?? Date.now(),
         agentSegStartedAt: Date.now(),
         actor,
@@ -3370,12 +3385,15 @@ export class PiAgentEngine {
       };
       const started = this.host.ctx.storage.transactionSync(() => {
         const updated = this.host.ctx.storage.sql.exec(
-          `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4
+          `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
+               billing_model = ?5, spend_limit_usd = ?6
            WHERE id = ?3 AND status = 'queued'`,
           baselineEntryId,
           JSON.stringify(tracker.usage),
           runId,
           tracker.agentSegStartedAt,
+          tracker.billingModel,
+          tracker.spendLimitUsd,
         );
         if (updated.rowsWritten === 0) return false;
         slotAcquired = false; // Ownership transferred to tracker
@@ -3561,7 +3579,7 @@ export class PiAgentEngine {
     let tracker = this.activeTracker;
     if (!tracker || tracker.runId !== runId || tracker.settled) {
       const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at
+        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model
          FROM runs WHERE id = ?1 LIMIT 1`,
         runId,
       ).one();

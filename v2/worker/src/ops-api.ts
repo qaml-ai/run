@@ -234,7 +234,7 @@ function payerOf(t: HydratedTenant): AdminPayer {
   if (t.staff) return "staff";
   const ledger = effectiveLedgerTotals(t.snapshot);
   if (ledger.purchasedUsd - ledger.refundedUsd > 0) return "paying";
-  if (ledger.grantedUsd > 0 || t.snapshot.profile.balanceUsd > 0) return "free";
+  if (ledger.grantedUsd > 0 || (t.snapshot.starterCredit?.grantedUsd ?? 0) > 0 || t.snapshot.profile.balanceUsd > 0) return "free";
   return "unbilled";
 }
 
@@ -1043,7 +1043,8 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     const freeLeftUsd = Math.max(0, Math.min(liveGrantedUsd, liveGrantedUsd - liveTotals.usageUsd, balanceUsd));
     const purchasedLeftUsd = Math.max(0, balanceUsd - freeLeftUsd);
     outstandingPurchased += toMicros(purchasedLeftUsd);
-    outstandingFree += toMicros(freeLeftUsd);
+    const starter = t.snapshot.starterCredit;
+    outstandingFree += toMicros(freeLeftUsd + (starter?.remainingUsd ?? 0));
 
     if (ledgerTotals.firstTopupAt !== null) {
       if (ledgerTotals.firstTopupAt >= win.from && ledgerTotals.firstTopupAt < win.until) {
@@ -1112,10 +1113,12 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     }
 
     if (t.counted) {
-      if (grantedUsd > 0) {
-        freeProviderCostAllTime += Math.min(grantedUsd, t.snapshot.ledgerSummary.usageUsd);
-        const givenMicros = toMicros(grantedUsd);
-        const usedMicros = Math.min(givenMicros, toMicros(t.snapshot.ledgerSummary.usageUsd));
+      const totalGranted = grantedUsd + (starter?.grantedUsd ?? 0);
+      if (totalGranted > 0) {
+        const totalUsed = Math.min(grantedUsd, t.snapshot.ledgerSummary.usageUsd) + (starter?.usedUsd ?? 0);
+        freeProviderCostAllTime += totalUsed;
+        const givenMicros = toMicros(totalGranted);
+        const usedMicros = toMicros(totalUsed);
         const leftMicros = Math.max(0, givenMicros - usedMicros);
         const bucket = freeCreditBucket(givenMicros, usedMicros);
         freeAccountsCount++;
@@ -1126,7 +1129,7 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
         if (isPaying) freeBought++;
         freeRows.push({
           ...accountNameOf(t),
-          via: t.signIn === "github" ? "github" : "operator",
+          via: t.signIn === "github" ? "github" : starter ? "other" : "operator",
           given: givenMicros,
           used: usedMicros,
           left: leftMicros,
@@ -1377,7 +1380,7 @@ export async function buildHealth(
         responses: tResponsesCur,
       });
     }
-    if (!t.historicalOnly && tResponsesCur > 0 && t.snapshot.profile.balanceUsd <= 0 && t.snapshot.providers.length === 0) {
+    if (!t.historicalOnly && tResponsesCur > 0 && t.snapshot.profile.balanceUsd <= 0 && (t.snapshot.starterCredit?.remainingUsd ?? 0) <= 0 && t.snapshot.providers.length === 0) {
       lowBalanceActiveTenants++;
     }
   }
@@ -1755,7 +1758,7 @@ export async function buildAccountDetail(
       billing: "prepaid",
       balance: toMicros(snapshot.profile.balanceUsd),
       purchased: toMicros(netPurchased),
-      granted: toMicros(Math.max(0, ledgerTotals.grantedUsd)),
+      granted: toMicros(Math.max(0, ledgerTotals.grantedUsd) + (snapshot.starterCredit?.grantedUsd ?? 0)),
       ...(infraCredit ? { infra_credit: toMicros(infraCredit.remainingUsd) } : {}),
       tier: snapshot.profile.tier,
       monthly_cap_usd: snapshot.profile.monthlyCapUsd,

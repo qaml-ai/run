@@ -21,9 +21,9 @@ Standard error envelope:
 
 ### Tenants, Keys, Providers, Billing & Definitions
 - `POST /v2/tenants` (admin): `{ name, initialCreditsUsd?: number }` -> `{ tenantId, name, apiKey, balanceUsd }`
-- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit } }`
+- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel }`
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
-- `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }` (AES-GCM sealed with `VAULT_SECRET` in D1)
+- `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }`. Provider secrets are sealed with AES-GCM using `VAULT_SECRET` and stored in TenantDO SQLite.
   - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
     (or `headers`, and an optional https `baseUrl` of its own) for that `web_search` provider. A search on it uses
     that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
@@ -39,7 +39,7 @@ Standard error envelope:
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, usage: [...] }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...] }`
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
 - `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and lost disputes. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.

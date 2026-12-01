@@ -138,6 +138,7 @@ export interface RunBillingContext {
 }
 
 type UnsettledRunRow = {
+  billing_model: string | null;
   id: string;
   status: string;
   usage_json: string;
@@ -160,7 +161,7 @@ export function reconcileUnsettledRuns(
 ): string[] {
   const rows = sql
     .exec<UnsettledRunRow>(
-      `SELECT id, status, usage_json, actor, ended_at, batched_into FROM runs
+      `SELECT id, status, usage_json, actor, ended_at, batched_into, billing_model FROM runs
        WHERE status IN ('completed', 'failed', 'cancelled') AND settlement_enqueued_at IS NULL
        ORDER BY ended_at LIMIT ?1`,
       limit,
@@ -187,7 +188,7 @@ export function reconcileUnsettledRuns(
         tenantId: billing.tenantId,
         kind: "run",
         input: {
-          model: billing.model,
+          model: row.billing_model ?? billing.model,
           inputTokens,
           outputTokens,
           cacheReadTokens: Number(usage.cacheReadTokens ?? 0),

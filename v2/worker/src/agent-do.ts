@@ -128,7 +128,7 @@ const isParentWaitSettled = (status: string): boolean =>
   status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const EXPECTED_RUN_FAILURES = new Set([
-  "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
+  "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
 ]);
 
@@ -316,7 +316,8 @@ export class AgentDO extends DurableObject<Env> {
         ended_at INTEGER,
         baseline_entry_id INTEGER,
         pi_progress_json TEXT,
-        agent_seg_started_at INTEGER
+        agent_seg_started_at INTEGER,
+        billing_model TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, started_at ASC);
       CREATE TABLE IF NOT EXISTS run_files (
@@ -419,6 +420,9 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (!runColumns.some((column) => column.name === "output_grade_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "billing_model")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_model TEXT");
     }
     if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
@@ -1503,8 +1507,10 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(400, "invalid_attachments", "Attachments require a queued turn and a configured repository");
     }
 
-    // Mid-turn steer into an active running Pi turn
     const engine = this.ensurePiEngine();
+    await engine.assertRunAdmission(cfg, body.keyScope !== undefined ? body.keyScope : cfg.keyScope ?? null, hints);
+
+    // Mid-turn steer into an active running Pi turn
     if (
       whileRunning === "steer" &&
       this.activeRunId &&

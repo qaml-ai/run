@@ -1,3 +1,4 @@
+import { assertPlatformFunds, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
@@ -884,6 +885,7 @@ async function resolveProviderContext(
   tenantId: string,
   model: string,
   keyScope: string | null,
+  billing?: PlatformBilling | null,
 ): Promise<{
   isByok: boolean;
   prefetchedCredentials?: Record<string, ProviderCredentials | null>;
@@ -897,19 +899,12 @@ async function resolveProviderContext(
   const resolved = decisionModelSpec(model)?.host === "cloudflare"
     ? { isByok: false, prefetchedProvider: undefined }
     : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
+  if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
+  if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
+    assertPlatformFunds(billing ?? await getTenantStub(env, tenantId).getProfile(), model);
+  }
   assertPlatformModelPriced(model, resolved.isByok, env);
   await assertModelCostResolved(env, tenantId, model, resolved.isByok);
-  if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
-  if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
-    const profile = await getTenantStub(env, tenantId).getProfile();
-    if ((profile?.balanceUsd ?? 0) <= 0) {
-      throw new ApiError(
-        402,
-        "insufficient_credits",
-        "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-      );
-    }
-  }
   return {
     isByok: resolved.isByok,
     prefetchedCredentials: {
@@ -955,6 +950,7 @@ async function runLegacyDecisionClassifier(
   tenantId: string,
   req: DecisionRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<DecisionResponse> {
   if (typeof req.input !== "string" || !req.input.trim()) {
     throw new ApiError(400, "invalid_request", "`input` must be a non-empty string");
@@ -981,7 +977,7 @@ async function runLegacyDecisionClassifier(
     }
   }
 
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
+  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope, billing);
 
   let gotUsage = false;
   let succeeded = false;
@@ -1132,6 +1128,7 @@ async function runStructuredDecision(
   tenantId: string,
   req: StructuredDecisionRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<StructuredDecisionResponse> {
   const startedAt = Date.now();
   const { keyScope, actor, maxUsd } = validateCommonOptions(req);
@@ -1146,7 +1143,7 @@ async function runStructuredDecision(
     }
   }
 
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
+  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope, billing);
   const usageRef: { current: DecisionItemUsage | null } = { current: null };
   let succeeded = false;
   let out!: Awaited<ReturnType<typeof evaluateStructuredItem>>;
@@ -1201,6 +1198,7 @@ async function runStructuredBatchDecision(
   tenantId: string,
   req: StructuredDecisionBatchRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<StructuredDecisionBatchResponse> {
   const startedAt = Date.now();
   if ("state" in req || "questions" in req) {
@@ -1243,7 +1241,7 @@ async function runStructuredBatchDecision(
     }
   }
 
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
+  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope, billing);
 
   const results = new Array<StructuredBatchItemResult>(req.items.length);
   let totalInputTokens = 0;
@@ -1344,10 +1342,15 @@ export async function runDecisionClassifier(
   const fallbacks = parseFallbackModels(req as DecisionCommonOptions);
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
-    const attemptReq = (attempt === 0 ? req : { ...req, model: fallbacks[attempt - 1] }) as DecisionEndpointRequest;
-    const model = resolveDecisionModel(env, (attemptReq as DecisionCommonOptions).model);
+    const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
+    const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
+    const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
+    const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !platformCreditReserve(env, tenantId);
+    const model = wantsDefault && (starterOnly || raw !== undefined)
+      ? profile?.defaultModel ?? resolveDecisionModel(env, raw)
+      : resolveDecisionModel(env, raw);
     try {
-      const out = await runDecisionOnce(env, tenantId, attemptReq, signal);
+      const out = await runDecisionOnce(env, tenantId, { ...req, model } as DecisionEndpointRequest, signal, profile);
       return {
         ...out,
         model,
@@ -1385,12 +1388,13 @@ function runDecisionOnce(
   tenantId: string,
   req: DecisionEndpointRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<DecisionEndpointResponse> {
   if ("items" in req && req.items !== undefined) {
-    return runStructuredBatchDecision(env, tenantId, req as StructuredDecisionBatchRequest, signal);
+    return runStructuredBatchDecision(env, tenantId, req as StructuredDecisionBatchRequest, signal, billing);
   }
   if (("state" in req && req.state !== undefined) || ("questions" in req && req.questions !== undefined)) {
-    return runStructuredDecision(env, tenantId, req as StructuredDecisionRequest, signal);
+    return runStructuredDecision(env, tenantId, req as StructuredDecisionRequest, signal, billing);
   }
-  return runLegacyDecisionClassifier(env, tenantId, req as DecisionRequest, signal);
+  return runLegacyDecisionClassifier(env, tenantId, req as DecisionRequest, signal, billing);
 }

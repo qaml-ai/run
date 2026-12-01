@@ -200,7 +200,7 @@ export class TenantAbuseControls {
     const config = abuseConfig(this.env);
     // V2-L6: cache only account exemptions. Quota flags/age must not disable
     // observation, and a flag change must not reuse the old combined cache.
-    const cacheKey=JSON.stringify(["account-exemptions-v2",row.identity,this.env.OPS_INTERNAL_DOMAINS,this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID,this.env.APP_RUNTIME_CREDIT_TENANT_IDS]);
+    const cacheKey=JSON.stringify(["account-exemptions-v3",row.identity,this.env.OPS_INTERNAL_DOMAINS,this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID,this.env.APP_RUNTIME_CREDIT_TENANT_IDS]);
     let cached=row.eligibility?JSON.parse(row.eligibility) as {key:string;exemption:string|null}:null;
     if(!cached || cached.key!==cacheKey) {
       const internal=new Set((this.env.OPS_INTERNAL_DOMAINS??"camelai.com,qaml.ai").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean));
@@ -208,7 +208,8 @@ export class TenantAbuseControls {
       const operator=!identity || identity.kind==="operator_made" || identity.kind==="operator" || profile.id===this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID || (this.env.APP_RUNTIME_CREDIT_TENANT_IDS??"").split(",").map(s=>s.trim()).includes(profile.id);
       let exemption=operator?"operator":staff?"staff":null;
       if(exemption===null) {
-        const funded=this.storage.sql.exec<{ref_id:string}>("SELECT ref_id FROM credit_ledger WHERE kind IN ('purchase','topup','grant') AND amount_usd>0 AND ref_id<>'initial_grant' LIMIT 1").toArray()[0];
+        // Luna grants live in starter_credit. Older free signup grants also confer no exemption.
+        const funded=this.storage.sql.exec<{ref_id:string}>("SELECT ref_id FROM credit_ledger WHERE kind IN ('purchase','topup','grant') AND amount_usd>0 AND ref_id<>'initial_grant' AND ref_id NOT GLOB 'starter_grant:*' LIMIT 1").toArray()[0];
         const infra=this.storage.sql.exec("SELECT 1 FROM infra_credit_refs WHERE kind='grant' AND amount_usd>0 AND ref_id<>'initial_infra_grant' LIMIT 1").toArray().length>0;
         if(funded || infra) exemption=funded?.ref_id.startsWith("stripe:")?"purchase":"grant";
       }
