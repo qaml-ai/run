@@ -1,5 +1,6 @@
 import type { ChannelAdapter } from "./contract.ts";
 import { httpAdapter } from "./adapters/http.ts";
+import { telegramAdapter } from "./adapters/telegram.ts";
 import { ApiError } from "../types.ts";
 
 /** The channel kinds that have an adapter on the core. */
@@ -9,6 +10,7 @@ export type AdapterId = (typeof ADAPTER_IDS)[number];
 /** The first-party adapters. `CHANNEL_ADAPTERS=first-party` is the only mode this build implements. */
 const ADAPTERS: Partial<Record<AdapterId, ChannelAdapter>> = {
   http: httpAdapter,
+  telegram: telegramAdapter,
 };
 
 export function isAdapterId(value: unknown): value is AdapterId {
