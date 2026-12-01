@@ -5,6 +5,7 @@ import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-h
 import { MEDIA_SIGNED_URL_TTL_SECONDS, verifyMediaUrlSignature } from "./svg-render.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { assertMockModelAllowed, isMockModel, requireProductionBinding, testOverrideUrl } from "./lib/runtime-env.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
 async function assertPlatformBalance(env: Env, tenantId: string): Promise<void> {
@@ -19,7 +20,7 @@ async function assertPlatformBalance(env: Env, tenantId: string): Promise<void> 
   }
 }
 
-// Minimal valid 1x1 transparent PNG
+// Minimal valid 1x1 transparent PNG: the canned output of a mock image model (refused in production)
 const MINIMAL_PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
   0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
@@ -28,6 +29,34 @@ const MINIMAL_PNG_BYTES = new Uint8Array([
   0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
   0x60, 0x82,
 ]);
+
+/** The image model when a request names none (docs/guides/images.md). */
+export const DEFAULT_IMAGE_MODEL = "gpt-image-2.5-flare";
+
+/** Platform-key image prices in USD per million tokens, as OpenAI bills them. Models not listed are BYOK only. */
+export const IMAGE_TOKEN_PRICES: Record<string, { textIn: number; imageIn: number; imageOut: number }> = {
+  "gpt-image-2.5-flare": { textIn: 5, imageIn: 8, imageOut: 30 },
+};
+
+interface ImageUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  input_tokens_details?: { text_tokens?: number; image_tokens?: number };
+}
+
+/** Cost of one image from the provider's reported usage; null when it reported none. */
+export function imageCostUsd(
+  price: { textIn: number; imageIn: number; imageOut: number },
+  usage: ImageUsage | undefined,
+): { costUsd: number; inputTokens: number; outputTokens: number } | null {
+  const input = Number(usage?.input_tokens);
+  const output = Number(usage?.output_tokens);
+  if (!usage || !Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output <= 0) return null;
+  const textIn = Number(usage.input_tokens_details?.text_tokens ?? input - Number(usage.input_tokens_details?.image_tokens ?? 0));
+  const imageIn = Math.max(0, input - textIn);
+  const costUsd = (textIn * price.textIn + imageIn * price.imageIn + output * price.imageOut) / 1_000_000;
+  return { costUsd: Number(costUsd.toFixed(8)), inputTokens: input, outputTokens: output };
+}
 
 const BASE64_ANY_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
@@ -295,7 +324,15 @@ export async function handleTranscriptionRequest(
   const cred = await tenantStub.getProviderSecret("openai");
   const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
   const platformKey = !cred;
-  const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
+  const mock = isMockModel(model);
+  assertMockModelAllowed(env, model);
+  // No key is an error, never a made-up transcript.
+  if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for transcription");
+  const useUpstream = !mock;
+  const ratePerMinute = TRANSCRIPTION_USD_PER_MINUTE[model];
+  if (useUpstream && platformKey && ratePerMinute === undefined) {
+    throw new ApiError(400, "model_price_unknown", `Transcription model '${model}' has no known price on platform credits; use ${Object.keys(TRANSCRIPTION_USD_PER_MINUTE).join(", ")}, or your own OpenAI key`);
+  }
 
   if (useUpstream && audioBytes.byteLength === 0) {
     throw new ApiError(400, "invalid_request", "Audio file is required");
@@ -304,8 +341,8 @@ export async function handleTranscriptionRequest(
     await assertPlatformBalance(env, tenantId);
   }
 
-  if (env.MEDIA_BUCKET) {
-    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, {
+  if (requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET)) {
+    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET!).put(`${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, {
       httpMetadata: { contentType },
       customMetadata: { tenantId, model, createdAt: String(Date.now()) },
     });
@@ -346,11 +383,16 @@ export async function handleTranscriptionRequest(
       language?: string | null;
       duration?: number;
     };
-    const rawDuration = Number(data.duration ?? 0);
-    const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
-    const costUsd = durationSeconds > 0
-      ? Math.max(0.0001, (durationSeconds / 60) * 0.006)
-      : 0.0006;
+    const rawDuration = Number(data.duration);
+    const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+    if (platformKey && durationSeconds === null) {
+      // The price is per minute of audio: without the provider's duration there is nothing true to bill.
+      console.error(JSON.stringify({ event: "transcription_duration_unknown", tenantId, model, refId: `tr:${mediaId}` }));
+      throw new ApiError(502, "transcription_duration_unknown", "The provider reported no audio duration, so the transcription cannot be billed");
+    }
+    const costUsd = durationSeconds !== null && ratePerMinute !== undefined
+      ? Number(((durationSeconds / 60) * ratePerMinute).toFixed(8))
+      : 0;
 
     // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
     // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
@@ -377,6 +419,7 @@ export async function handleTranscriptionRequest(
     });
   }
 
+  // A mock model only (refused in production): canned text, never billed.
   return jsonResponse({
     id: mediaId,
     text: hintText || `Transcribed ${filename} (${audioBytes.byteLength} bytes)`,
@@ -389,7 +432,8 @@ export async function handleTranscriptionRequest(
 
 /** OpenAI base for media calls: the tenant's own endpoint, else the platform's (`MEDIA_OPENAI_BASE_URL`, tests). */
 function openAiBase(env: Env, cred: { apiKey?: string | null; baseUrl?: string | null } | null | undefined): string {
-  const base = cred?.baseUrl || (cred?.apiKey ? undefined : env.MEDIA_OPENAI_BASE_URL) || "https://api.openai.com/v1";
+  // The tenant's endpoint; on the platform key OpenAI itself (a loopback override only in tests).
+  const base = cred ? cred.baseUrl || "https://api.openai.com/v1" : testOverrideUrl(env, env.MEDIA_OPENAI_BASE_URL) || "https://api.openai.com/v1";
   return base.replace(/\/+$/, "");
 }
 
@@ -404,9 +448,16 @@ const SPEECH_USD_PER_MILLION_CHARS: Record<string, number> = {
   "gpt-4o-mini-tts": 15,
 };
 
-export function speechCostUsd(model: string, characters: number): number {
-  const rate = SPEECH_USD_PER_MILLION_CHARS[model] ?? 15;
-  return Math.max(0.0001, Number(((Math.max(0, characters) * rate) / 1_000_000).toFixed(8)));
+/** USD for `characters` of speech on `model`; null when the model has no known price (never a guessed rate or floor). */
+export function speechCostUsd(model: string, characters: number): number | null {
+  const rate = SPEECH_USD_PER_MILLION_CHARS[model];
+  if (rate === undefined) return null;
+  return Number(((Math.max(0, characters) * rate) / 1_000_000).toFixed(8));
+}
+
+/** Platform-key transcription price in USD per minute of audio (OpenAI list prices). */
+export const TRANSCRIPTION_USD_PER_MINUTE: Record<string, number> = {
+  "whisper-1": 0.006,
 }
 
 export async function handleSpeechRequest(
@@ -433,7 +484,14 @@ export async function handleSpeechRequest(
   const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
   const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
   const platformKey = !cred;
-  const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
+  const mock = isMockModel(model);
+  assertMockModelAllowed(env, model);
+  // No key is an error, never a silent clip.
+  if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for speech");
+  const useUpstream = !mock;
+  if (useUpstream && platformKey && speechCostUsd(model, 0) === null) {
+    throw new ApiError(400, "model_price_unknown", `Speech model '${model}' has no known price on platform credits; use ${Object.keys(SPEECH_USD_PER_MILLION_CHARS).join(", ")}, or your own OpenAI key`);
+  }
 
   if (useUpstream && platformKey) {
     await assertPlatformBalance(env, tenantId);
@@ -472,7 +530,7 @@ export async function handleSpeechRequest(
     audioBytes = new Uint8Array(await upstream.arrayBuffer());
     contentType = upstream.headers.get("content-type") || "audio/mpeg";
     // Tenants on their own OpenAI key pay the provider directly (usage is still metered, like voice calls).
-    costUsd = platformKey ? speechCostUsd(model, speechInput.length) : 0;
+    costUsd = platformKey ? speechCostUsd(model, speechInput.length)! : 0;
     // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
     await settleUsageNow(env, tenantId, {
       responseCount: 0,
@@ -486,13 +544,13 @@ export async function handleSpeechRequest(
       ...(platformKey ? {} : { byok: true }),
     }, "POST /v2/speech");
   } else {
-    // No OpenAI key configured, or an explicit mock model: a silent clip, never billed.
+    // A mock model only (refused in production): a silent clip, never billed.
     audioBytes = synthesizeSilentWav(250);
     contentType = "audio/wav";
   }
 
-  if (env.MEDIA_BUCKET) {
-    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`speech/${mediaId}`, audioBytes, {
+  if (requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET)) {
+    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET!).put(`speech/${mediaId}`, audioBytes, {
       httpMetadata: { contentType },
       customMetadata: { tenantId, voice, model },
     });
@@ -537,18 +595,24 @@ export async function handleImageGenerateRequest(
   const cred = await tenantStub.getProviderSecret("openai");
   const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
   const platformKey = !cred;
-  const isCustomBaseUrl = Boolean(cred?.baseUrl);
-  const model =
-    !requestedModel || (!isCustomBaseUrl && requestedModel === "gpt-image-1")
-      ? "gpt-image-2.5-flare"
-      : requestedModel;
-  const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
+  // The requested model exactly; with none, the documented default. Never rewritten to another model.
+  const model = requestedModel || DEFAULT_IMAGE_MODEL;
+  const mock = isMockModel(model);
+  assertMockModelAllowed(env, model);
+  // No key is an error, never a placeholder image.
+  if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for images");
+  const useUpstream = !mock;
+  const imagePrice = IMAGE_TOKEN_PRICES[model];
+  if (useUpstream && platformKey && !imagePrice) {
+    throw new ApiError(400, "image_model_unsupported", `Image model '${model}' is not offered on platform credits; use ${Object.keys(IMAGE_TOKEN_PRICES).join(", ")}, or your own OpenAI key`);
+  }
 
   if (useUpstream && platformKey) {
     await assertPlatformBalance(env, tenantId);
   }
 
   let imageBytes: Uint8Array = MINIMAL_PNG_BYTES;
+  let usageTokens = { inputTokens: 0, outputTokens: 0 };
   let costUsd = 0;
 
   if (useUpstream && apiKey) {
@@ -612,10 +676,11 @@ export async function handleImageGenerateRequest(
       throw new ApiError(upstream.status >= 500 ? 502 : upstream.status, "image_generation_failed", errMsg);
     }
 
-    let json: { data?: Array<{ b64_json?: string; url?: string }> };
+    let json: { data?: Array<{ b64_json?: string; url?: string }>; usage?: ImageUsage };
     try {
       json = (await upstream.json()) as {
         data?: Array<{ b64_json?: string; url?: string }>;
+        usage?: ImageUsage;
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to read upstream image response";
@@ -647,7 +712,14 @@ export async function handleImageGenerateRequest(
     } else {
       throw new ApiError(502, "image_generation_failed", "Upstream image response contained neither b64_json nor url");
     }
-    costUsd = 0.04;
+    // Billed per token from the provider's usage; a platform image without usage is not billed at a guess.
+    const billed = imagePrice ? imageCostUsd(imagePrice, json.usage) : null;
+    if (platformKey && billed === null) {
+      console.error(JSON.stringify({ event: "image_cost_unreported", tenantId, model, refId: `img:${imageId}` }));
+      throw new ApiError(502, "image_cost_unreported", "The provider reported no token usage for the image, so it cannot be billed");
+    }
+    costUsd = billed?.costUsd ?? 0;
+    usageTokens = billed ? { inputTokens: billed.inputTokens, outputTokens: billed.outputTokens } : usageTokens;
   }
 
   // Provider output can come from a tenant-configured endpoint. Inspect bytes before writing to public media storage.
@@ -658,8 +730,8 @@ export async function handleImageGenerateRequest(
   }
   const contentType = header.mimeType;
 
-  if (env.MEDIA_BUCKET) {
-    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET).put(`images/${imageId}`, imageBytes, {
+  if (requireProductionBinding(env, "MEDIA_BUCKET", env.MEDIA_BUCKET)) {
+    await abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET!).put(`images/${imageId}`, imageBytes, {
       httpMetadata: { contentType },
       customMetadata: {
         tenantId,
@@ -678,8 +750,8 @@ export async function handleImageGenerateRequest(
       responseCount: 0,
       refId: `img:${imageId}`,
       model,
-      inputTokens: 0,
-      outputTokens: 0,
+      inputTokens: usageTokens.inputTokens,
+      outputTokens: usageTokens.outputTokens,
       vmMs: 0,
       costUsd: platformKey ? costUsd : 0,
       note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
@@ -921,7 +993,7 @@ export async function handleVoiceSearchRequest(
   if (!apiKey) {
     throw new ApiError(503, "missing_provider_key", "ElevenLabs API key is not configured for voice search");
   }
-  const base = (cred?.baseUrl || env.VOICE_ELEVENLABS_BASE_URL || "https://api.elevenlabs.io").replace(/\/+$/, "");
+  const base = (cred ? cred.baseUrl || "https://api.elevenlabs.io" : testOverrideUrl(env, env.VOICE_ELEVENLABS_BASE_URL) || "https://api.elevenlabs.io").replace(/\/+$/, "");
   const query = new URLSearchParams({ page_size: String(limit) });
   if (q) query.set("search", q);
   if (category) query.set("category", category);

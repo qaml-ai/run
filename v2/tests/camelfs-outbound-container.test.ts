@@ -72,6 +72,7 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
         },
         env: {
           CAMELFS_BACKEND: { type: "text", value: "cloudflare" },
+          ALLOW_MOCK_MODELS: { type: "text", value: "1" },
           VAULT_SECRET: { type: "text", value: "fixture-vault" },
           CAMELFS_BUCKET: { type: "r2", name: "camelfs-real-outbound" },
           CAMELFS_LINEAGE_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "CamelfsLineageDO" },

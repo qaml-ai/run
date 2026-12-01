@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import {
   ADMIN_ACCOUNT_AGENTS,
@@ -1331,7 +1332,7 @@ export async function buildHealth(
             ? 0
             : typeof u.ownKeyRuns === "number"
               ? Math.min(rowResponses, Math.max(0, u.ownKeyRuns))
-              : (u.costUsd === 0 && !u.model.startsWith("mock") && t.snapshot.providers.length > 0
+              : (u.costUsd === 0 && !isMockModel(u.model) && t.snapshot.providers.length > 0
                   ? rowResponses
                   : 0);
         const platformRuns = Math.max(0, rowResponses - ownKeyRuns);

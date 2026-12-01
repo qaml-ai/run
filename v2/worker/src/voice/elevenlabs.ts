@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { testOverrideUrl } from "../lib/runtime-env.ts";
 import { elevenlabsLanguage } from "../lib/language.ts";
 import { redactDetail } from "../lib/voice-socket.ts";
 import { openSecret, sealSecret } from "../crypto.ts";
@@ -56,7 +57,7 @@ export function terminationReasonToEnd(text: string): "max_duration" | "client" 
 }
 
 export function elevenlabsCalls(env: Env, origin: string) {
-  const base = (env.VOICE_ELEVENLABS_BASE_URL ?? "https://api.elevenlabs.io").replace(/\/+$/, "");
+  const base = (testOverrideUrl(env, env.VOICE_ELEVENLABS_BASE_URL) ?? "https://api.elevenlabs.io").replace(/\/+$/, "");
   const publicBase = (env.VOICE_PUBLIC_URL ?? origin).replace(/\/+$/, "");
   const inbound = publicBase + ELEVENLABS_INBOUND_PATH;
   const indexStub = getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME);

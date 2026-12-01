@@ -75,6 +75,7 @@ import {
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
+import { assertMockModelAllowed } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -1973,9 +1974,12 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     return null;
   };
 
+  // Mock models are canned test output: refused on a production runtime (unless ALLOW_MOCK_MODELS=1).
+  if (requestedRef?.provider === "mock") assertMockModelAllowed(env, `mock/${requestedRef.modelId}`);
+
   const models = createModels();
 
-  // 1. Mock provider (always registered for tests)
+  // 1. Mock provider (registered for tests; a production runtime refuses mock models above)
   models.setProvider(
     createMockProvider({
       extraModelIds: requestedRef?.provider === "mock" ? [requestedRef.modelId] : [],

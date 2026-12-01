@@ -1483,19 +1483,25 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     });
     assert.ok(inbound);
 
-    // Media (R2 image generation + fetch, speech, transcription)
-    const img = await camel.media.generateImage({ prompt: "desert camel at sunset" });
+    // Media (R2 image generation + fetch, speech, transcription). This runtime has no OpenAI key: without one a media
+    // call is missing_provider_key (no placeholder), so the round trip uses mock/* models.
+    await assert.rejects(
+      () => camel.media.generateImage({ prompt: "no key" }),
+      (e: unknown) => (e as { code?: string }).code === "missing_provider_key",
+    );
+    const img = await camel.media.generateImage({ prompt: "desert camel at sunset", model: "mock/image" });
     assert.ok(img.id);
     const imgRec = await camel.media.getImage(img.id);
     assert.ok((imgRec.data?.byteLength ?? 0) > 0);
 
-    const speech = await camel.media.speech({ input: "Welcome to camelRun v2" });
+    const speech = await camel.media.speech({ input: "Welcome to camelRun v2", model: "mock/tts" });
     assert.ok((speech.audio?.byteLength ?? 0) > 0);
 
     const transcript = await camel.media.transcribe({
       file: new TextEncoder().encode("fake-audio-frame"),
       mimeType: "audio/wav",
       prompt: "camelRun",
+      model: "mock/whisper",
     });
     assert.equal(typeof transcript.text, "string");
 

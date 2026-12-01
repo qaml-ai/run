@@ -413,6 +413,7 @@ describe("F5: webhook/channel SSRF protection, no-redirect, and signed-only repl
     const env = {
       VAULT_SECRET,
       CAMELFS_BACKEND: "cloudflare",
+      ALLOW_MOCK_MODELS: "1",
       TENANT_DO: mockDoNamespace(new Map([["tnt_1", tenantStub]])),
     } as unknown as Env;
 
@@ -559,6 +560,7 @@ describe("F5: webhook/channel SSRF protection, no-redirect, and signed-only repl
     const env = {
       VAULT_SECRET,
       CAMELFS_BACKEND: "cloudflare",
+      ALLOW_MOCK_MODELS: "1",
       TENANT_DO: mockDoNamespace(new Map([[tenantId, tenantStub]])),
       AGENT_DO: mockDoNamespace(new Map([["agt_ch01", agentStub]])),
     } as unknown as Env;

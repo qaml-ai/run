@@ -1,4 +1,5 @@
 import { abuseMeteredBucket } from "../abuse-storage.ts";
+import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
 import { Buffer } from "node:buffer";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
@@ -1769,7 +1770,7 @@ export class PiAgentEngine {
       this.registry.install(createFitImagesExtension(createCloudflareImageProcessor(this.host.env.IMAGES)));
     }
     if (!snap.extension("camelrun-image-storage")) {
-      this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined));
+      this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(this.host.env, "MEDIA_BUCKET", this.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET!) : undefined));
     }
   }
 
@@ -2393,7 +2394,7 @@ export class PiAgentEngine {
 
     for (const f of verified) {
       if (!isImageAttachment(f)) continue;
-      const bucket = this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined;
+      const bucket = requireProductionBinding(this.host.env, "MEDIA_BUCKET", this.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET!) : undefined;
       if (f.resized && bucket) {
         blocks.push(storedPiImage(cfg.tenantId, f.resized));
         continue;
@@ -3172,14 +3173,14 @@ export class PiAgentEngine {
       effectiveScope,
     );
 
-    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model, this.host.env)) {
+    if (!isMockModel(cfg.model) && !isByok && !hasKnownModelPrice(cfg.model, this.host.env)) {
       return failImmediately(
         "model_price_unknown",
         `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
       );
     }
 
-    if (!cfg.model.startsWith("mock") && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
           ? hints.prefetchedBalanceUsd
@@ -3194,7 +3195,7 @@ export class PiAgentEngine {
       }
     }
 
-    if (!cfg.model.startsWith("mock") && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    if (!isMockModel(cfg.model) && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
           ? hints.prefetchedBalanceUsd
@@ -3213,7 +3214,7 @@ export class PiAgentEngine {
         keyScope: params.keyScope,
         hints: prefetchedProvider ? { ...(hints ?? {}), prefetchedProvider } : hints,
       });
-      if (!cfg.model.startsWith("mock")) {
+      if (!isMockModel(cfg.model)) {
         const ref = parsePiModelRef(cfg.model, this.host.env);
         const providerObj = this.currentModels?.getProvider(ref.provider);
         const resolvedAuth = providerObj?.auth?.apiKey

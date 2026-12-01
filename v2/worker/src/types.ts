@@ -133,6 +133,8 @@ export interface Env {
    */
   COMPAT_ANTHROPIC_API_ORIGIN?: string;
   MEDIA_OPENAI_BASE_URL?: string;
+  /** "1" lets a production-like runtime (Cloudflare camelFS, live Stripe) serve mock/* models: tests only. */
+  ALLOW_MOCK_MODELS?: string;
   VOICE_ELEVENLABS_BASE_URL?: string;
   VOICE_PUBLIC_URL?: string;
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;

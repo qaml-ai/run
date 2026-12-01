@@ -219,7 +219,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     if (options?.azure) {
       return openaiCalls({ baseUrl: options.baseUrl, azure: true });
     }
-    return openaiCalls({ baseUrl: this.env.VOICE_OPENAI_BASE_URL });
+    return openaiCalls({ baseUrl: testOverrideUrl(this.env, this.env.VOICE_OPENAI_BASE_URL) });
   }
 
   private eleven(origin = "") {

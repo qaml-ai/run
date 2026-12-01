@@ -283,12 +283,12 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     const body1 = (await res1.json()) as { language: string | null; durationSeconds: number; costUsd: number };
     assert.equal(body1.language, "fr");
     assert.equal(body1.durationSeconds, 0.2);
-    assert.equal(body1.costUsd, 0.0001);
+    assert.equal(body1.costUsd, Number(((0.2 / 60) * 0.006).toFixed(8)), "per minute of audio, no minimum charge");
     assert.deepEqual(captured[start]!.formFiles![0]!.bytes, BINARY_AUDIO_BYTES);
     assert.equal(captured[start]!.formFiles![0]!.name, "clip.ogg");
     assert.equal(captured[start]!.formFiles![0]!.type, "audio/ogg");
 
-    // Fallback cost 0.0006 when upstream omits duration
+    // No duration reported: on the tenant's own key nothing is billed and nothing is made up
     nextTranscriptionResponse = {
       status: 200,
       body: { text: "no duration" },
@@ -304,8 +304,8 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(res2.status, 200);
     const body2 = (await res2.json()) as { language: string | null; durationSeconds: number; costUsd: number };
     assert.equal(body2.language, null);
-    assert.equal(body2.durationSeconds, 0);
-    assert.equal(body2.costUsd, 0.0006);
+    assert.equal(body2.durationSeconds, null);
+    assert.equal(body2.costUsd, 0);
   });
 
   await t.test("POST /v2/transcriptions supports multipart/form-data with file, model, prompt, language", async () => {
@@ -367,7 +367,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.match(err.error.message, /Rate limit exceeded on Whisper/);
   });
 
-  await t.test("POST /v2/transcriptions keeps mock fallback for mock* models and unconfigured keys", async () => {
+  await t.test("POST /v2/transcriptions: mock/* models are canned; no key is missing_provider_key", async () => {
     const before = captured.length;
     const mockModelRes = await worker.fetch(`${origin}/v2/transcriptions`, {
       method: "POST",
@@ -377,7 +377,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       },
       body: JSON.stringify({
         audioBase64: BINARY_AUDIO_STD_B64,
-        model: "mock-whisper",
+        model: "mock/whisper",
         language: "en",
       }),
     });
@@ -396,11 +396,9 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       },
       body: JSON.stringify({ audioBase64: BINARY_AUDIO_STD_B64, prompt: "hint text" }),
     });
-    assert.equal(noKeyRes.status, 200);
-    const noKeyBody = (await noKeyRes.json()) as { text: string; costUsd: number };
-    assert.equal(noKeyBody.text, "hint text");
-    assert.equal(noKeyBody.costUsd, 0);
-    assert.equal(captured.length, before, "mock fallbacks must not call upstream");
+    assert.equal(noKeyRes.status, 503);
+    assert.equal(((await noKeyRes.json()) as { error: { code: string } }).error.code, "missing_provider_key");
+    assert.equal(captured.length, before, "neither calls upstream");
   });
 
   await t.test("POST /v2/images omits response_format for gpt-image-1, includes it for dall-e-3, and decodes standard base64 cleanly", async () => {
@@ -431,7 +429,8 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(data.url, `/v2/images/${data.id}`);
     assert.equal(data.contentType, "image/png");
     assert.equal(data.sizeBytes, GENERATED_IMAGE_BYTES.byteLength);
-    assert.equal(data.costUsd, 0.04);
+    // gpt-image-1 is served as named on the tenant's key; it has no platform price, so camelRun bills nothing.
+    assert.equal(data.costUsd, 0);
 
     // Verify exact decoded bytes stored in R2 (generated images remain public & immutable)
     const getRes = await worker.fetch(`${origin}/v2/images/${data.id}`);
@@ -568,7 +567,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.equal(singleRes.status, 200, await singleRes.clone().text());
     const singleData = (await singleRes.json()) as { id: string; sizeBytes: number; costUsd: number };
     assert.equal(singleData.sizeBytes, EDITED_IMAGE_BYTES.byteLength);
-    assert.equal(singleData.costUsd, 0.04);
+    assert.equal(singleData.costUsd, 0);
 
     const singleReq = captured[start]!;
     assert.equal(singleReq.path, "/v1/images/edits");
@@ -656,7 +655,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     assert.match(errBody.error.message, /rejected by the safety system/);
   });
 
-  await t.test("POST /v2/images keeps MINIMAL_PNG_BYTES mock fallback for mock* models and unconfigured keys", async () => {
+  await t.test("POST /v2/images: mock/* models are canned; no key is missing_provider_key, never a placeholder", async () => {
     const before = captured.length;
     const mockModelRes = await worker.fetch(`${origin}/v2/images`, {
       method: "POST",
@@ -664,7 +663,7 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
         authorization: `Bearer ${withKey.apiKey}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ prompt: "mock image", model: "mock-image" }),
+      body: JSON.stringify({ prompt: "mock image", model: "mock/image" }),
     });
     assert.equal(mockModelRes.status, 200);
     const mockData = (await mockModelRes.json()) as { id: string; sizeBytes: number; costUsd: number };
@@ -679,11 +678,9 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
       },
       body: JSON.stringify({ prompt: "no key fallback" }),
     });
-    assert.equal(noKeyRes.status, 200);
-    const noKeyData = (await noKeyRes.json()) as { id: string; sizeBytes: number; costUsd: number };
-    assert.equal(noKeyData.sizeBytes, 67);
-    assert.equal(noKeyData.costUsd, 0);
-    assert.equal(captured.length, before, "mock fallbacks must not call upstream");
+    assert.equal(noKeyRes.status, 503);
+    assert.equal(((await noKeyRes.json()) as { error: { code: string } }).error.code, "missing_provider_key");
+    assert.equal(captured.length, before, "neither calls upstream");
   });
 
   await t.test("POST /v2/media and DELETE /v2/media/:id upload once, enforce tenant isolation, and delete cleanly", async () => {
