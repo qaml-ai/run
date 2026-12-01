@@ -634,6 +634,19 @@ const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
   "muse-ember": "openrouter/meta/muse-ember",
 };
 
+/**
+ * An `amazon-bedrock` record with no `apiStyle` whose `baseUrl` is a region's bedrock-runtime root
+ * (`https://bedrock-runtime.<region>.amazonaws.com`, the v1 docs' record): Bedrock's Anthropic Messages API on that
+ * host, `<root>/anthropic` (`POST …/anthropic/v1/messages`, the Bedrock API key as `x-api-key`), which takes Claude's
+ * inference profile ids (`us.anthropic.claude-opus-5-5`). That root has no `/chat/completions`: an OpenAI chat call
+ * there gets a 200 `UnknownOperationException` JSON body, which pi-ai reports as "Stream ended without finish_reason".
+ * Null for any other base URL (a gateway, or a path the tenant chose), which keeps its own API.
+ */
+export function bedrockRuntimeAnthropicBaseUrl(baseUrl: string | null | undefined): string | null {
+  const m = /^https:\/\/bedrock-runtime\.([a-z0-9-]+)\.amazonaws\.com\/*$/.exec(baseUrl?.trim() ?? "");
+  return m ? `https://bedrock-runtime.${m[1]}.amazonaws.com/anthropic` : null;
+}
+
 const OPENAI_COMPAT_DEFAULTS: Record<string, { api: Api; baseUrl: string }> = {
   openai: { api: "openai-responses", baseUrl: "https://api.openai.com/v1" },
   "openai-responses": { api: "openai-responses", baseUrl: "https://api.openai.com/v1" },
@@ -2464,10 +2477,15 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const byok = await getSecret(providerId);
     const defaults = OPENAI_COMPAT_DEFAULTS[providerId];
     if (!byok && !defaults) continue;
+    const bedrockRuntime = providerId === "amazon-bedrock" && !byok?.apiStyle
+      ? bedrockRuntimeAnthropicBaseUrl(byok?.baseUrl)
+      : null;
     const api: Api = byok?.apiStyle
       ? apiForStyle(byok.apiStyle)
-      : (defaults?.api ?? "openai-completions");
-    const baseUrl = (byok?.baseUrl || defaults?.baseUrl || "").replace(/\/+$/, "");
+      : bedrockRuntime
+        ? "anthropic-messages"
+        : (defaults?.api ?? "openai-completions");
+    const baseUrl = bedrockRuntime ?? (byok?.baseUrl || defaults?.baseUrl || "").replace(/\/+$/, "");
     const apiFactory = LAZY_APIS[api] ?? openAICompletionsApi;
 
     const modelIds = new Set<string>();
