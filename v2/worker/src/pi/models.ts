@@ -107,6 +107,42 @@ export function isReasoningModel(rawModel: string): boolean {
   return Boolean(lookupCatalogModel(resolved)?.reasoning);
 }
 
+/** Container (VM) exec time, USD per second. */
+export const VM_USD_PER_SECOND = 0.00005;
+
+/**
+ * Agent time: USD per hour a run spends metering as `running` (see accrueAgentTime), in ms. THE rate: change it here
+ * only; docs/pricing.md quotes it and tests derive their expected amounts from it. Charged for BYOK runs too.
+ */
+export const AGENT_TIME_USD_PER_HOUR = 0.05;
+export const AGENT_TIME_USD_PER_SECOND = AGENT_TIME_USD_PER_HOUR / 3600;
+
+/** Cumulative agent-time cost for `agentMs` milliseconds, rounded to the ledger's 8 decimals. */
+export function calculateAgentTimeCostUsd(agentMs: number): number {
+  if (!Number.isFinite(agentMs) || agentMs <= 0) return 0;
+  return Number(((agentMs / 1000) * AGENT_TIME_USD_PER_SECOND).toFixed(8));
+}
+
+/**
+ * Adds the running segment [segStart, now) to `usage` (agentMs and its cost inside costUsd). Delta cost is the
+ * difference of rounded cumulative costs, so repeated accrual never drifts from calculateAgentTimeCostUsd(total).
+ * Returns the new segment start (`now`), or null when there was no open segment.
+ */
+export function accrueAgentTime(
+  usage: { agentMs?: number; costUsd: number },
+  segStart: number | null,
+  now: number,
+): number | null {
+  if (segStart === null || !Number.isFinite(segStart)) return null;
+  const delta = Math.max(0, Math.round(now - segStart));
+  if (delta === 0) return Math.max(segStart, now);
+  const before = Math.max(0, usage.agentMs ?? 0);
+  const after = before + delta;
+  usage.agentMs = after;
+  usage.costUsd = Number((usage.costUsd + calculateAgentTimeCostUsd(after) - calculateAgentTimeCostUsd(before)).toFixed(8));
+  return now;
+}
+
 /**
  * Pure cost calculation helper (zero `cloudflare:workers` runtime imports) matching
  * CamelRun v2's tiered pricing, cache-read, and cache-write pricing rules.
@@ -121,7 +157,7 @@ export function calculatePiCostUsd(
   cacheReadTokens = 0,
   cacheWriteTokens = 0,
 ): number {
-  const vmCost = (vmMs / 1000) * 0.00005;
+  const vmCost = (vmMs / 1000) * VM_USD_PER_SECOND;
   const resolved = VIRTUAL_MODEL_ALIASES[model] ?? model;
   if (resolved.startsWith("mock/") || resolved === "mock") {
     return Number(vmCost.toFixed(8));

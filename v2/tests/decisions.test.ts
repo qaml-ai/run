@@ -546,13 +546,26 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
     }
     assert.equal(captured.length, 0, "balance gate must block before any upstream LLM call");
 
-    // Configure BYOK key on the $0 tenant -> decisions succeed and balance stays $0
+    // Configure BYOK key on the $0 tenant: BYOK decisions use platform infrastructure, so with no balance and no
+    // infra credit they are refused too; infra credit admits them, and the balance stays $0.
     const byokSet = await worker.fetch(`${origin}/v2/providers/openai`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${zeroTenant.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ apiKey: "sk-zero-byok-decision", baseUrl: mockUrl }),
     });
     assert.equal(byokSet.status, 200);
+    const byokRefused = await postZero({
+      state: "free nitro scam click here",
+      questions: { spam: { type: "noul", instructions: "Is this spam?" } },
+    });
+    assert.equal(byokRefused.status, 402);
+    assert.equal(byokRefused.json.error?.code, "insufficient_credits");
+    const grant = await worker.fetch(`${origin}/v2/admin/ops/account/credits`, {
+      method: "POST",
+      headers: { "X-Admin-Key": adminKey, "X-Ops-Viewer": "ops@test", "Content-Type": "application/json" },
+      body: JSON.stringify({ tenantId: zeroTenant.tenantId, amountUsd: 1, creditType: "infra", refId: "grant:decisions-zero", note: "test" }),
+    });
+    assert.equal(grant.status, 200, await grant.clone().text());
     const byokOk = await postZero({
       state: "free nitro scam click here",
       questions: { spam: { type: "noul", instructions: "Is this spam?" } },

@@ -176,7 +176,7 @@ test("analytics records model error and confirmed quarantine with run context", 
     assert.ok(!summary.includes("private-token-123"));
     assert.ok(!summary.includes("person@example.com"));
     assert.ok(summary.includes("400 Bad Request"));
-    assert.deepEqual(point.doubles, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert.deepEqual(point.doubles, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
   }
 });
 

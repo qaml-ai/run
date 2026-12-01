@@ -832,6 +832,7 @@ export const HumanInputSignalSchema = obj(
     action: opt(str()),
     content: opt(unknown()),
     actor: opt(str()),
+    message: opt(str()),
     at: num(),
   },
   { open: true },
@@ -996,7 +997,9 @@ export function createCamelRunHumanExtension(
         if (approved) {
           return undefined;
         }
-        return { block: `Tool '${call.name}' was denied by human` };
+        // The responder's reason (Managed Agents' `deny_message`) goes to the model with the denial.
+        const reason = typeof sig.value.message === "string" && sig.value.message.trim() ? sig.value.message.trim() : "";
+        return { block: reason ? `Tool '${call.name}' was denied by human: ${reason}` : `Tool '${call.name}' was denied by human` };
       }
 
       // pi re-runs every gate on each wake, registry change and open: memoize the deadline so it is fixed at the

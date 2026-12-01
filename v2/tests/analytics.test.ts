@@ -51,18 +51,19 @@ for (const [event, status] of EVENTS) {
       toolCallCount: 17,
       filesChangedCount: 18,
       imageCount,
+      agentMs: 19,
     });
     assert.equal(points.length, 1);
     const point = points[0]!;
     assert.equal(point.indexes?.length, 1);
     assert.equal(point.blobs?.length, 10);
-    assert.equal(point.doubles?.length, 10);
+    assert.equal(point.doubles?.length, 11);
     assert.deepEqual(point.indexes, ["ten_123"]);
     assert.deepEqual(point.blobs, [
       event, "ten_123", "agt_123", runId, status, "azure/gpt-6-luna", errorCode,
       errorSummary, "assistant", "byok",
     ]);
-    assert.deepEqual(point.doubles, [1234, 11, 12, 13, 14, 0.015, 16, 17, 18, imageCount]);
+    assert.deepEqual(point.doubles, [1234, 11, 12, 13, 14, 0.015, 16, 17, 18, imageCount, 19]);
   });
 }
 
@@ -70,7 +71,7 @@ test("omitted fields default to empty strings and finite zeroes", () => {
   const { analytics, points } = collector();
   recordCamelRunAnalytics(analytics, { event: "agent_created", tenantId: "ten", agentId: "agt" });
   assert.deepEqual(points[0]?.blobs, ["agent_created", "ten", "agt", "", "created", "", "", "", "", ""]);
-  assert.deepEqual(points[0]?.doubles, Array(10).fill(0));
+  assert.deepEqual(points[0]?.doubles, Array(11).fill(0));
 });
 
 test("non-finite values in every numeric column become zero", () => {
@@ -81,7 +82,7 @@ test("non-finite values in every numeric column become zero", () => {
     cacheWriteTokens: NaN, costUsd: -Infinity, vmMs: Infinity, toolCallCount: NaN,
     filesChangedCount: -Infinity, imageCount: NaN,
   });
-  assert.deepEqual(points[0]?.doubles, Array(10).fill(0));
+  assert.deepEqual(points[0]?.doubles, Array(11).fill(0));
 });
 
 test("string columns and the tenant index stay within UTF-8 byte limits", () => {

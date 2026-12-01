@@ -6,7 +6,7 @@ import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import {
   ApiError,
   emptyUsage,
@@ -145,6 +145,7 @@ export async function executeStatelessRun(
     isByok = resolved.isByok;
     assertPlatformModelPriced(model, isByok);
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
+    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
     if (!isByok && !platformCreditReserve(env, tenantId)) {
       const profile = await getTenantStub(env, tenantId).getProfile();
       const balanceUsd = profile?.balanceUsd ?? 0;

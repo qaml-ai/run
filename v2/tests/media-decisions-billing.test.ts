@@ -12,6 +12,7 @@ const hooks = registerHooks({
       return {
         url: `data:text/javascript,${encodeURIComponent(`
           export function getTenantStub(env) { return env.testTenant; }
+          export async function assertByokInfraFunds() {}
           export function platformCreditReserve(env, tenantId) {
             if (tenantId === env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
               return { prefix: "builder-cutover-reserve:", note: "reserve", code: "builder_credit_reserve" };

@@ -1013,7 +1013,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       mcpServers: [
         {
           name: "internal-crm",
-          url: "https://crm.example.com/mcp",
+          url: "https://crm.example.com/mcp?api_key=URL_SECRET_KEY&region=us",
           headers: { Authorization: "Bearer SUPER_SECRET_MCP_TOKEN", "X-Api-Key": "sk-secret-123" },
         },
       ],
@@ -1021,7 +1021,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
         {
           name: "notify_webhook",
           description: "Send notification",
-          url: "https://hooks.example.com/notify",
+          url: "https://hooks.example.com/notify?token=URL_TOOL_TOKEN",
           headers: { "X-Webhook-Secret": "whsec_top_secret" },
         },
       ],
@@ -1035,13 +1035,13 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
     });
     assert.equal(res.status, 200);
     const raw = await res.text();
-    for (const secret of ["SUPER_SECRET_MCP_TOKEN", "sk-secret-123", "whsec_top_secret"]) {
+    for (const secret of ["SUPER_SECRET_MCP_TOKEN", "sk-secret-123", "whsec_top_secret", "URL_SECRET_KEY", "URL_TOOL_TOKEN"]) {
       assert.ok(!raw.includes(secret), `GET /v2/agents/:key leaked ${secret}`);
     }
     const state = JSON.parse(raw);
-    assert.equal(state.mcpServers[0].url, "https://crm.example.com/mcp");
+    assert.equal(state.mcpServers[0].url, "https://crm.example.com/mcp?api_key=***&region=us");
     assert.deepEqual(state.mcpServers[0].headers, { Authorization: "***", "X-Api-Key": "***" });
-    assert.equal(state.tools[0].url, "https://hooks.example.com/notify");
+    assert.equal(state.tools[0].url, "https://hooks.example.com/notify?token=***");
     assert.deepEqual(state.tools[0].headers, { "X-Webhook-Secret": "***" });
   }
 

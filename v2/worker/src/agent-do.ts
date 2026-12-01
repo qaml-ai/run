@@ -24,6 +24,7 @@ import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiH
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import {
   deliverDueSettlements,
+  closeRunAgentSegmentSql,
   ensureRunSettlementColumn,
   flushAllSettlements,
   hasDueSettlement,
@@ -241,9 +242,14 @@ export class AgentDO extends DurableObject<Env> {
             `INSERT OR REPLACE INTO parked_waits (task_id, run_id, kind, until_at, call_id, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
             taskId, runId, kind, untilAt, extra?.callId ?? null, extra?.detail ?? null,
           );
+          // MONEY: a parked run is not metered as agent time.
+          this.piEngine?.syncAgentTimeToParks(runId);
         },
         clearParked: (taskId, answered) => {
           if (!this.parkedWaitsExist()) return;
+          const parkedRunId = this.ctx.storage.sql
+            .exec<{ run_id: string }>(`SELECT run_id FROM parked_waits WHERE task_id = ?1`, taskId)
+            .toArray()[0]?.run_id;
           // An answered tool call keeps a tombstone (`until_at` = minus the time it was answered), so a repeated callback
           // or client result is recognised as a duplicate.
           if (answered) {
@@ -255,6 +261,8 @@ export class AgentDO extends DurableObject<Env> {
           } else {
             this.ctx.storage.sql.exec(`DELETE FROM parked_waits WHERE task_id = ?1`, taskId);
           }
+          // MONEY: the last park of the run waking reopens its agent-time segment.
+          if (parkedRunId) this.piEngine?.syncAgentTimeToParks(parkedRunId);
         },
         runWorkflow: (body) => this.executeWorkflowInternal(body, true),
         failRunsForCrashLoop: (strikes) => this.failRunsForCrashLoop(strikes),
@@ -289,13 +297,14 @@ export class AgentDO extends DurableObject<Env> {
         output_json TEXT,
         tool_calls_json TEXT NOT NULL DEFAULT '[]',
         files_changed_json TEXT NOT NULL DEFAULT '[]',
-        usage_json TEXT NOT NULL DEFAULT '{"inputTokens":0,"outputTokens":0,"costUsd":0,"vmMs":0}',
+        usage_json TEXT NOT NULL DEFAULT '{"inputTokens":0,"outputTokens":0,"costUsd":0,"vmMs":0,"agentMs":0}',
         error_json TEXT,
         max_steps INTEGER NOT NULL DEFAULT 0,
         started_at INTEGER NOT NULL,
         ended_at INTEGER,
         baseline_entry_id INTEGER,
-        pi_progress_json TEXT
+        pi_progress_json TEXT,
+        agent_seg_started_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, started_at ASC);
       CREATE TABLE IF NOT EXISTS run_files (
@@ -398,6 +407,9 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (!runColumns.some((column) => column.name === "output_grade_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
     }
     ensureRunSettlementColumn(this.ctx.storage.sql);
     const metaColumns = this.ctx.storage.sql
@@ -1724,6 +1736,7 @@ export class AgentDO extends DurableObject<Env> {
       const message = apiErr ? apiErr.message : err instanceof Error ? err.message : String(err);
       let didFinish = false;
       this.ctx.storage.transactionSync(() => {
+        closeRunAgentSegmentSql(this.ctx.storage.sql, runId);
         const updated = this.ctx.storage.sql.exec(
           `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
            WHERE id = ?3 AND status IN ('queued', 'running')`,
@@ -2111,6 +2124,8 @@ export class AgentDO extends DurableObject<Env> {
       errorSummary: `${strikes} consecutive recoveries ended with the isolate dying`,
     });
     for (const { id } of runs) {
+      // MONEY: crash-loop failure is a terminal path written as raw SQL: close the open agent-time segment first.
+      closeRunAgentSegmentSql(sql, id);
       const failed = sql.exec(
         `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
         JSON.stringify(error),
@@ -2545,6 +2560,9 @@ export class AgentDO extends DurableObject<Env> {
         ? incoming.toolIdentity ?? undefined
         : existing?.toolIdentity,
       builtins: incoming.builtins ?? existing?.builtins ?? [],
+      ...((incoming.approvalRequired ?? existing?.approvalRequired)?.length
+        ? { approvalRequired: [...(incoming.approvalRequired ?? existing?.approvalRequired ?? [])] }
+        : {}),
       skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
       queue: {
         mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
@@ -2885,6 +2903,7 @@ export class AgentDO extends DurableObject<Env> {
       mcpServers: cfg.mcpServers,
       toolIdentity: cfg.toolIdentity,
       builtins: cfg.builtins,
+      approvalRequired: cfg.approvalRequired ?? [],
       skills: cfg.skills ?? [],
       queue: cfg.queue,
       repoId: cfg.repoId,
@@ -3372,7 +3391,7 @@ export class AgentDO extends DurableObject<Env> {
 
   async respondToInput(
     inputId: string,
-    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string },
+    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string },
     trustedResponder = false,
   ): Promise<RunRecord> {
     if (this.destroying) {

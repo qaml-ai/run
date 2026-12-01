@@ -310,7 +310,7 @@ func TestCowFuseCollectIsNonDestructiveUntilAck(t *testing.T) {
 		return f.Close()
 	}
 
-	withFuseDeadline(t, func() error {
+	withFuseDeadline(t, sess, func() error {
 		if err := appendTo("new.txt", "n1"); err != nil {
 			return err
 		}

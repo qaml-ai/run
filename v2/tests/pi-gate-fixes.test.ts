@@ -28,7 +28,8 @@ async function eventually(check: () => boolean | Promise<boolean>, description: 
 
 interface GateState {
   inputs: Array<{ id: string; status: string; expires_at: number }>;
-  run: { status: string; error_json: string | null } | null;
+  run: { status: string; error_json: string | null; usage_json: string; agent_seg_started_at: number | null } | null;
+  resumedSeg: number | null;
   events: string[];
   kv: Array<{ k: string; v: string }>;
 }
@@ -144,6 +145,12 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     const paused = await agent.run(`Refund [CALL:issueRefund {"amount":5}]`);
     assert.equal(paused.status, "input_required");
     const input = paused.inputs[0]!;
+    // Agent time: input_required closed the segment, so the wait below is never billed.
+    const waiting = (await gate<GateState>(agent.id, "gateState", paused.id)).run!;
+    assert.equal(waiting.agent_seg_started_at, null, "no open agent-time segment while waiting for input");
+    const agentMsAtPause = (JSON.parse(waiting.usage_json) as { agentMs?: number }).agentMs ?? 0;
+    await delay(1_500);
+    const expiredAt = Date.now() + 15 * 24 * HOUR;
 
     // The deadline passes in pi's clock. Both the pi:sleep job and camelRun's own periodic tick fire.
     await gate(agent.id, "advanceClock", 15 * 24 * HOUR);
@@ -161,10 +168,102 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     assert.equal(state.events.filter((e) => e === "run_failed").length, 0);
     assert.equal(state.events.filter((e) => e === "run_resumed").length, 1);
     assert.equal(ran, 0, "an expired approval is never given");
+    // MONEY: pi-owned expiry resumes the run through resumeRunAfterInput, which must reopen the agent-time segment
+    // (the marker was set, at the shifted clock, no earlier than the moment the deadline was moved), and the terminal
+    // path closed it again without billing the 1.5s the run sat waiting.
+    assert.ok(state.resumedSeg !== null && state.resumedSeg >= expiredAt - 5_000, `segment not reopened at resume: ${state.resumedSeg}`);
+    assert.equal(state.run?.agent_seg_started_at, null, "the terminal path closes the segment");
+    const usage = JSON.parse(state.run!.usage_json) as { agentMs?: number };
+    assert.ok((usage.agentMs ?? 0) >= agentMsAtPause, "agent time never goes backwards");
+    assert.ok((usage.agentMs ?? 0) < agentMsAtPause + 1_000, `the pause was billed: ${usage.agentMs} vs ${agentMsAtPause} at pause`);
     const record = await agent.getRun(paused.id);
     assert.equal(record.status, "completed", JSON.stringify(record.error));
     assert.equal(record.inputs[0]?.status, "expired");
     await assert.rejects(() => agent.answerInput(input.id, { approved: true }), /already expired|resolved|409/i, "a late answer is refused");
+  });
+
+  const v2 = async <T>(method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> => {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await res.text();
+    return { status: res.status, body: (text ? JSON.parse(text) : null) as T };
+  };
+  type Run = { id: string; status: string; text: string; inputs: Array<{ id: string; kind: string; prompt: Record<string, unknown>; expiresAt: number }> };
+  const clientTool = { name: "lookup", description: "Look up an order", parameters: { type: "object", properties: { id: { type: "string" } } }, client: true };
+
+  await t.test("a client tool parks on an input whose deadline is fixed at the first park, across a reopen", async () => {
+    const created = await v2<{ id: string }>("PUT", "/v2/agents/client-deadline", { model: "mock/default", builtins: [], tools: [clientTool] });
+    assert.ok(created.status < 300, JSON.stringify(created.body));
+    const agentId = created.body.id;
+    const paused = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Check [CALL:lookup {"id":"42"}]', wait: true });
+    assert.equal(paused.body.status, "input_required", JSON.stringify(paused.body));
+    const input = paused.body.inputs[0]!;
+    assert.equal(input.kind, "question");
+    assert.deepEqual(input.prompt, { clientTool: true, tool: "lookup", args: { id: "42" } });
+    const first = (await gate<GateState>(agentId, "gateState", paused.body.id)).inputs[0]!;
+    await eventually(async () => (await wakeAt(agentId)) !== undefined, "pi never parked on the client tool");
+    assert.equal(await wakeAt(agentId), first.expires_at, "pi sleeps until the inputs row's deadline");
+    await gate(agentId, "advanceClock", HOUR);
+    await control(agentId, "crash");
+    await control(agentId, "fire");
+    await control(agentId, "touch");
+    assert.equal(await wakeAt(agentId), first.expires_at, "the deadline did not move on reopen");
+    assert.equal((await gate<GateState>(agentId, "gateState", paused.body.id)).inputs.length, 1);
+    await gate(agentId, "advanceClock", -HOUR);
+
+    // An oversized answer is refused before it reaches pi (it would live in the parked task record).
+    const big = await v2("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { answer: { content: [{ type: "text", text: "x".repeat(1_100_000) }] }, wait: false });
+    assert.equal(big.status, 413);
+    const answered = await v2<Run>("POST", `/v2/agents/${agentId}/inputs/${input.id}`, {
+      answer: { content: [{ type: "text", text: "order 42 shipped" }] },
+      wait: true,
+    });
+    assert.equal(answered.body.status, "completed", JSON.stringify(answered.body));
+    assert.match(answered.body.text, /order 42 shipped/);
+  });
+
+  await t.test("an expired client tool call continues the run with an error result", async () => {
+    const created = await v2<{ id: string }>("PUT", "/v2/agents/client-expiry", { model: "mock/default", builtins: [], tools: [clientTool] });
+    const agentId = created.body.id;
+    const paused = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Check [CALL:lookup {"id":"7"}]', wait: true });
+    assert.equal(paused.body.status, "input_required");
+    await gate(agentId, "advanceClock", 15 * 24 * HOUR);
+    await control(agentId, "fire");
+    await eventually(async () => (await gate<GateState>(agentId, "gateState", paused.body.id)).run?.status === "completed",
+      "the run did not go on after the client tool expired");
+    await gate(agentId, "advanceClock", -15 * 24 * HOUR);
+    const state = await gate<GateState>(agentId, "gateState", paused.body.id);
+    assert.equal(state.inputs[0]!.status, "expired");
+    assert.equal(state.events.filter((e) => e === "input_resolved").length, 1, "resolved exactly once");
+    const run = await v2<Run>("GET", `/v2/agents/${agentId}/runs/${paused.body.id}`);
+    assert.match(run.body.text, /expired before the client returned a result/);
+  });
+
+  await t.test("approvalRequired gates a builtin; a denial's message reaches the model", async () => {
+    const bad = await v2("PUT", "/v2/agents/approval-bad", { model: "mock/default", approvalRequired: ["not a tool name!"] });
+    assert.equal(bad.status, 400);
+    const created = await v2<{ id: string }>("PUT", "/v2/agents/approval-list", {
+      model: "mock/default",
+      builtins: ["web_fetch", "web_search"],
+      approvalRequired: ["web_*"],
+    });
+    const agentId = created.body.id;
+    const state = await v2<{ approvalRequired: string[] }>("GET", `/v2/agents/${agentId}`);
+    assert.deepEqual(state.body.approvalRequired, ["web_*"]);
+    const paused = await v2<Run>("POST", `/v2/agents/${agentId}/runs`, { prompt: 'Fetch [CALL:web_fetch {"url":"https://example.com"}]', wait: true });
+    assert.equal(paused.body.status, "input_required", JSON.stringify(paused.body));
+    const input = paused.body.inputs[0]!;
+    assert.equal(input.kind, "approval");
+    assert.equal(input.prompt.tool, "web_fetch");
+    const first = (await gate<GateState>(agentId, "gateState", paused.body.id)).inputs[0]!;
+    await eventually(async () => (await wakeAt(agentId)) !== undefined, "pi never parked on the gate");
+    assert.equal(await wakeAt(agentId), first.expires_at);
+    const denied = await v2<Run>("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { approved: false, message: "not on a Friday", wait: true });
+    assert.equal(denied.body.status, "completed", JSON.stringify(denied.body));
+    assert.match(denied.body.text, /denied by human: not on a Friday/);
   });
 
   await t.test("the crash-loop breaker trips after 3 strikes, fails the run, and resets on success", async () => {
@@ -192,6 +291,13 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
       "the third strike did not fail the run", 8_000);
     const state = await gate<GateState>(agent.id, "gateState", queued.id);
     assert.equal(JSON.parse(state.run!.error_json!).code, "recovery_crash_loop");
+    // MONEY: the crash-loop terminal path closes the agent-time segment (the run ran until then, and stops billing).
+    assert.equal(state.run!.agent_seg_started_at, null, "crash-loop failure closes the agent-time segment");
+    const loopAgentMs = (JSON.parse(state.run!.usage_json) as { agentMs?: number }).agentMs ?? 0;
+    assert.ok(loopAgentMs > 0, "the running time before the crash loop is billed");
+    await delay(700);
+    const later = (await gate<GateState>(agent.id, "gateState", queued.id)).run!;
+    assert.equal((JSON.parse(later.usage_json) as { agentMs?: number }).agentMs, loopAgentMs, "a failed run accrues nothing more");
     assert.ok(state.events.includes("run_failed"));
     assert.equal((await strikes(agent.id, queued.id)).sealed, true);
     const jobs = (await (await fetch(`${baseUrl}/test-wake/${agent.id}/state`)).json()) as { jobs: Array<{ id: string }> };

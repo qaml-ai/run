@@ -24,6 +24,7 @@ import {
   type Registry,
   type SubmissionId,
   type TaskId,
+  type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolRegistration,
   type UserInput,
@@ -40,7 +41,7 @@ import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
 import { logSettlementFailure } from "../settlement.ts";
 import { getSkillStore, type SkillRecord } from "../skills.ts";
-import { getTenantStub, platformCreditReserve } from "../tenant-do.ts";
+import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "../tenant-do.ts";
 import {
   ApiError,
   DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS,
@@ -71,9 +72,16 @@ import {
   parseStructuredAnswer,
   type OutputGrade,
 } from "./output-grader.ts";
-import { deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
+import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
-import { executeAsyncWebhookTool, executeWebSocketTool, type ParkMarker } from "./custom-tool-parks.ts";
+import {
+  executeAsyncWebhookTool,
+  executeClientTool,
+  executeWebSocketTool,
+  MAX_PARKED_RESULT_BYTES,
+  type ClientToolInputs,
+  type ParkMarker,
+} from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
 import {
@@ -109,6 +117,7 @@ import {
   assertPlatformModelPriced,
   buildPiModels,
   hasKnownModelPrice,
+  accrueAgentTime,
   calculatePiCostUsd,
   completePiModel,
   createProviderRequestExtension,
@@ -245,6 +254,8 @@ type RunProgressEvent =
 interface ActiveRunTracker {
   runId: string;
   startedAt: number;
+  /** Start of the open `running` segment billed as agent time (null while paused for input / not running). Mirrors runs.agent_seg_started_at. */
+  agentSegStartedAt: number | null;
   actor?: string;
   outputSchema: Record<string, unknown> | null;
   /** Corrective retries for an invalid answer (null: default). See `output-grader.ts`. */
@@ -301,6 +312,7 @@ type ActiveRunRow = {
   spend_limit_usd: number | null;
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
+  agent_seg_started_at: number | null;
 };
 
 function extractAssistantText(msg: AssistantMessage): string {
@@ -324,6 +336,12 @@ function commonPrefixLength(left: string, right: string): number {
 function tryParseStructuredOutput(text: string): unknown {
   const parsed = parseStructuredAnswer(text);
   return parsed.ok ? parsed.value : null;
+}
+
+/** `approvalRequired` entries are exact tool names, or a prefix ending in `*` (`docs__*` covers an MCP server). */
+export function approvalListMatches(list: readonly string[] | undefined, toolName: string): boolean {
+  if (!list?.length) return false;
+  return list.some((entry) => (entry.endsWith("*") ? toolName.startsWith(entry.slice(0, -1)) : entry === toolName));
 }
 
 function formatCustomToolOutput(result: unknown): ToolExecutionResult {
@@ -593,7 +611,7 @@ export class PiAgentEngine {
     if (!this.host.readConfigOrNull()) return null;
 
     const row = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json
+      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -641,6 +659,7 @@ export class PiAgentEngine {
     return {
       runId: row.id,
       startedAt: existingRec.startedAt,
+      agentSegStartedAt: isRunning ? row.agent_seg_started_at : null,
       actor: row.actor ?? undefined,
       outputSchema: row.output_schema_json ? JSON.parse(row.output_schema_json) : null,
       outputSchemaRetries: row.output_schema_retries ?? null,
@@ -905,11 +924,56 @@ export class PiAgentEngine {
     } satisfies PiRunProgress);
   }
 
+  /**
+   * MONEY: adds the elapsed part of the open `running` segment to tracker.usage (agentMs and its cost in costUsd) and
+   * moves the segment start forward. The usage and the new marker are always persisted together (persistTrackerProgress),
+   * so a crash can lose at most the time since the last persist, never count a span twice.
+   */
+  private accrueAgentTime(tracker: ActiveRunTracker, now = Date.now()): void {
+    if (tracker.settled || tracker.pausedForInput) return;
+    tracker.agentSegStartedAt = accrueAgentTime(tracker.usage, tracker.agentSegStartedAt, now);
+  }
+
+  /** Live `parked_waits` rows for a run (tombstones of answered calls have until_at < 0 and do not count). */
+  private runHasParkedWaits(runId: string): boolean {
+    try {
+      return (
+        this.host.ctx.storage.sql
+          .exec(`SELECT 1 FROM parked_waits WHERE run_id = ?1 AND until_at >= 0 LIMIT 1`, runId)
+          .toArray().length > 0
+      );
+    } catch {
+      return false; // table not created yet: nothing has ever parked
+    }
+  }
+
+  /**
+   * MONEY: a run parked on a signal stays `running` but holds no invocation (the DO can hibernate), so it costs us
+   * nothing and is not billed. Called by the host after every `parked_waits` insert/delete/tombstone: the first live
+   * park closes the open segment (accrue, clear the marker, persist), and the wake of the last one reopens it.
+   * A run paused for human input is left alone (its segment reopens in resumeRunAfterInput, only if nothing is parked).
+   */
+  syncAgentTimeToParks(runId: string): void {
+    if (!runId) return;
+    const tracker = this.getOrRehydrateActiveTracker();
+    if (!tracker || tracker.runId !== runId || tracker.settled || tracker.pausedForInput) return;
+    const parked = this.runHasParkedWaits(runId);
+    if (parked && tracker.agentSegStartedAt !== null) {
+      this.accrueAgentTime(tracker);
+      tracker.agentSegStartedAt = null;
+      this.persistTrackerProgress(tracker);
+    } else if (!parked && tracker.agentSegStartedAt === null) {
+      tracker.agentSegStartedAt = Date.now();
+      this.persistTrackerProgress(tracker);
+    }
+  }
+
   private persistTrackerProgress(tracker: ActiveRunTracker): void {
+    this.accrueAgentTime(tracker);
     this.host.ctx.storage.sql.exec(
       `UPDATE runs
        SET text = ?1, tool_calls_json = ?2, files_changed_json = ?3, usage_json = ?4,
-           baseline_entry_id = ?5, pi_progress_json = ?6
+           baseline_entry_id = ?5, pi_progress_json = ?6, agent_seg_started_at = ?8
        WHERE id = ?7 AND status IN ('running', 'input_required')`,
       tracker.accumulatedText,
       JSON.stringify(tracker.toolCalls),
@@ -918,6 +982,7 @@ export class PiAgentEngine {
       tracker.baselineEntryId,
       this.serializeStreamProgress(tracker),
       tracker.runId,
+      tracker.agentSegStartedAt,
     );
   }
 
@@ -1025,6 +1090,16 @@ export class PiAgentEngine {
         }),
       clear: (taskId, answered) => host.clearParked?.(taskId, answered),
     };
+    const clientInputs = (
+      api: ToolExecutionApi<import("@earendil-works/chord/json").JsonValue, import("@earendil-works/chord/json").JsonValue>,
+      context: import("@earendil-works/chord/context").Context,
+    ): ClientToolInputs => ({
+      onInputRequired: (ev) => this.handleInputRequired(ev),
+      onInputExpired: (inputId) => this.handleInputExpired(inputId),
+      readAnswer: (inputId) => api.readSignal(HumanInputSignal, inputId, context),
+      signalKey: (inputId) => HumanInputSignal.key(inputId),
+    });
+    const cancelClientInput = (inputId: string) => this.handleInputCancelled(inputId);
     for (const custom of cfg.tools ?? []) {
       const spec = custom;
       tools.push(
@@ -1088,6 +1163,16 @@ export class PiAgentEngine {
                 dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
                 format: formatCustomToolOutput,
               });
+            } else if (spec.client) {
+              return executeClientTool({
+                name: spec.name,
+                args: (args ?? {}) as Record<string, unknown>,
+                api,
+                context,
+                inputs: clientInputs(api, context),
+                newInputId: () => `inp_${randomId("c", 8)}`,
+                format: formatCustomToolOutput,
+              });
             } else {
               throw new Error(
                 `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
@@ -1095,6 +1180,11 @@ export class PiAgentEngine {
             }
 
             return formatCustomToolOutput(result);
+          },
+          async cancel(_args, api) {
+            // A client-executed call parked on its input: the input goes with it.
+            const inputId = (api.checkpoint as { inputId?: unknown } | undefined)?.inputId;
+            if (typeof inputId === "string" && inputId) cancelClientInput(inputId);
           },
         }) as unknown as ToolRegistration,
       );
@@ -1183,6 +1273,7 @@ export class PiAgentEngine {
           },
           getSpentUsd: () => {
             const tracker = this.getOrRehydrateActiveTracker();
+            if (tracker) this.accrueAgentTime(tracker);
             return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
           },
           onSpendLimitExceeded: (ev) => {
@@ -1209,7 +1300,9 @@ export class PiAgentEngine {
           requiresApproval: (toolName) => {
             const curCfg = this.host.readConfigOrNull();
             const custom = curCfg?.tools?.find((t) => t.name === toolName);
-            return Boolean(custom?.requiresApproval);
+            // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
+            if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
+            return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
           },
           onInputRequired: (ev) => this.handleInputRequired(ev),
           onInputCancelled: (inputId) => this.handleInputCancelled(inputId),
@@ -1475,6 +1568,9 @@ export class PiAgentEngine {
       cfg.keyScope ?? null,
     );
     assertPlatformModelPriced(cfg.model, resolved.isByok);
+    if (!cfg.model.startsWith("mock") && resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+      await assertByokInfraFunds(this.host.env, cfg.tenantId);
+    }
     if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
       if ((profile?.balanceUsd ?? 0) <= 0) {
@@ -1664,6 +1760,15 @@ export class PiAgentEngine {
     );
     if (!inserted.rowsWritten) return;
 
+    // MONEY: close the running segment (agent time stops while waiting on a human) in the same synchronous block as
+    // the status flip: accrue, clear the marker and persist usage first, no await in between.
+    if (tracker) {
+      this.accrueAgentTime(tracker);
+      tracker.agentSegStartedAt = null;
+      this.persistTrackerProgress(tracker);
+    } else {
+      closeRunAgentSegmentSql(this.host.ctx.storage.sql, runId);
+    }
     this.host.ctx.storage.sql.exec(
       `UPDATE runs SET status = 'input_required' WHERE id = ?1`,
       runId,
@@ -2541,12 +2646,15 @@ export class PiAgentEngine {
     const endedAt = Date.now();
     let didFinish = false;
     const billingCfg = this.host.readConfigOrNull();
+    // MONEY: bill the final running segment (a run that ends while paused has no open segment).
+    this.accrueAgentTime(tracker, endedAt);
+    tracker.agentSegStartedAt = null;
     this.host.ctx.storage.transactionSync(() => {
       const updated = this.host.ctx.storage.sql.exec(
         `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
-             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10
+             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10, agent_seg_started_at = NULL
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
         terminal.status,
         completed ? terminal.text : tracker.accumulatedText,
@@ -2574,6 +2682,7 @@ export class PiAgentEngine {
         usage.inputTokens > 0 ||
         usage.outputTokens > 0 ||
         usage.vmMs > 0 ||
+        (usage.agentMs ?? 0) > 0 ||
         usage.costUsd > 0
       ) {
         if (billingCfg) {
@@ -2588,6 +2697,7 @@ export class PiAgentEngine {
               outputTokens: usage.outputTokens,
               cacheReadTokens: usage.cacheReadTokens ?? 0,
               vmMs: usage.vmMs,
+              agentMs: usage.agentMs ?? 0,
               costUsd: usage.costUsd,
               note: `Agent ${billingCfg.key} (${billingCfg.id})`,
               agentId: billingCfg.id,
@@ -2687,6 +2797,7 @@ export class PiAgentEngine {
       }
       let didFinish = false;
       this.host.ctx.storage.transactionSync(() => {
+        closeRunAgentSegmentSql(this.host.ctx.storage.sql, runId);
         const updated = this.host.ctx.storage.sql.exec(
           `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
            WHERE id = ?3 AND status IN ('queued', 'running')`,
@@ -2728,6 +2839,21 @@ export class PiAgentEngine {
         "model_price_unknown",
         `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
       );
+    }
+
+    if (!cfg.model.startsWith("mock") && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+      const balanceUsd =
+        hints?.prefetchedBalanceUsd !== undefined
+          ? hints.prefetchedBalanceUsd
+          : (await tenantStub.getProfile())?.balanceUsd;
+      try {
+        await assertByokInfraFunds(this.host.env, cfg.tenantId, balanceUsd);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "insufficient_credits") {
+          return failImmediately("insufficient_credits", err.message);
+        }
+        throw err;
+      }
     }
 
     if (!cfg.model.startsWith("mock") && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
@@ -2790,6 +2916,7 @@ export class PiAgentEngine {
       const tracker: ActiveRunTracker = {
         runId,
         startedAt: runRow?.started_at ?? Date.now(),
+        agentSegStartedAt: Date.now(),
         actor,
         outputSchema,
         outputSchemaRetries: params.outputSchemaRetries ?? null,
@@ -2831,11 +2958,12 @@ export class PiAgentEngine {
       };
       const started = this.host.ctx.storage.transactionSync(() => {
         const updated = this.host.ctx.storage.sql.exec(
-          `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2
+          `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4
            WHERE id = ?3 AND status = 'queued'`,
           baselineEntryId,
           JSON.stringify(tracker.usage),
           runId,
+          tracker.agentSegStartedAt,
         );
         if (updated.rowsWritten === 0) return false;
         slotAcquired = false; // Ownership transferred to tracker
@@ -3019,7 +3147,7 @@ export class PiAgentEngine {
     let tracker = this.activeTracker;
     if (!tracker || tracker.runId !== runId || tracker.settled) {
       const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json
+        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at
          FROM runs WHERE id = ?1 LIMIT 1`,
         runId,
       ).one();
@@ -3047,7 +3175,13 @@ export class PiAgentEngine {
     }
 
     this.host.setActiveRunId(runId);
-    this.host.ctx.storage.sql.exec(`UPDATE runs SET status = 'running' WHERE id = ?1`, runId);
+    // MONEY: a new running segment opens here (answer or pi-owned expiry) unless a sibling tool is still parked; the marker is durable with the status flip.
+    tracker.agentSegStartedAt = this.runHasParkedWaits(runId) ? null : Date.now();
+    this.host.ctx.storage.sql.exec(
+      `UPDATE runs SET status = 'running', agent_seg_started_at = ?2 WHERE id = ?1`,
+      runId,
+      tracker.agentSegStartedAt,
+    );
     this.host.recordAndBroadcastEvent(runId, "run_resumed", {
       runId: runId,
       inputId: inputId,
@@ -3065,7 +3199,7 @@ export class PiAgentEngine {
       pending_turn_json: string | null;
       expires_at: number;
     },
-    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string },
+    body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string },
     trustedResponder = false,
   ): Promise<RunRecord> {
     const parsedMeta = inputRow.pending_turn_json ? JSON.parse(inputRow.pending_turn_json) : null;
@@ -3080,6 +3214,18 @@ export class PiAgentEngine {
       throw new ApiError(400, "invalid_approval", "Approve or decline the tool explicitly");
     }
     const approved = body?.approved ?? true;
+    if (body?.message !== undefined && (typeof body.message !== "string" || body.message.length > 4_000)) {
+      throw new ApiError(400, "invalid_request", "`message` must be a string of at most 4000 characters");
+    }
+    // The answer lives in the parked task's record (a SQLite cell holds 2 MB): bound it like a parked tool result.
+    const answerBytes = body?.answer === undefined ? 0 : (JSON.stringify(body.answer)?.length ?? 0);
+    if (answerBytes > MAX_PARKED_RESULT_BYTES) {
+      throw new ApiError(
+        413,
+        "input_answer_too_large",
+        `The answer is too large (${answerBytes} bytes; the limit is ${MAX_PARKED_RESULT_BYTES})`,
+      );
+    }
     if (parsedMeta.mcpInput && !trustedResponder) {
       throw new ApiError(403, "forbidden", "A tenant credential must respond to signed tool inputs");
     }
@@ -3124,6 +3270,7 @@ export class PiAgentEngine {
         ...(body?.answer !== undefined ? { answer: body.answer as import("@earendil-works/chord/json").JsonValue } : {}),
         action: approved ? "accept" : "decline",
         ...(body?.actor ? { actor: body.actor } : {}),
+        ...(body?.message ? { message: body.message } : {}),
         at: answeredAt,
       },
     );
@@ -3195,6 +3342,7 @@ export class PiAgentEngine {
           status: inputStatus,
         });
       }
+      closeRunAgentSegmentSql(this.host.ctx.storage.sql, row.id, now);
       const res = this.host.ctx.storage.sql.exec(
         `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
         JSON.stringify(errorObj),
@@ -4006,8 +4154,12 @@ export class PiAgentEngine {
       }
       throw new ApiError(404, "unknown_tool", `Tool '${toolName}' is not registered on this agent`);
     }
-    if (cfg.tools?.find((t) => t.name === toolName)?.requiresApproval) {
+    const customSpec = cfg.tools?.find((t) => t.name === toolName);
+    if (customSpec?.requiresApproval || approvalListMatches(cfg.approvalRequired, toolName)) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive approval`);
+    }
+    if (customSpec?.client && !customSpec.url) {
+      throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
     }
     let standaloneByok: boolean | undefined;
     if (toolName === "bash") {

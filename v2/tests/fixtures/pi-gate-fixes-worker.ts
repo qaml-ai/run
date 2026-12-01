@@ -8,6 +8,22 @@ let clockOffset = 0;
 const realNow = Date.now.bind(Date);
 Date.now = () => realNow() + clockOffset;
 
+// What the agent-time segment marker was the moment each run_resumed event was recorded (after the reopen's UPDATE).
+const resumedSegs = new Map<string, number | null>();
+const proto = BaseAgentDO.prototype as unknown as {
+  recordAndBroadcastEvent: (this: { ctx: DurableObjectState }, runId: string, type: string, ...rest: unknown[]) => unknown;
+};
+const originalRecord = proto.recordAndBroadcastEvent;
+proto.recordAndBroadcastEvent = function (runId, type, ...rest) {
+  if (type === "run_resumed") {
+    const row = this.ctx.storage.sql
+      .exec<{ s: number | null }>("SELECT agent_seg_started_at AS s FROM runs WHERE id = ?", runId)
+      .toArray()[0];
+    resumedSegs.set(runId, row?.s ?? null);
+  }
+  return originalRecord.call(this, runId, type, ...rest);
+};
+
 export class AgentDO extends BaseAgentDO {
   advanceClock(ms: number): void { clockOffset += ms; }
 
@@ -33,9 +49,10 @@ export class AgentDO extends BaseAgentDO {
       inputs: sql.exec<{ id: string; status: string; expires_at: number }>(
         "SELECT id, status, expires_at FROM inputs WHERE run_id = ? ORDER BY rowid", runId,
       ).toArray(),
-      run: sql.exec<{ status: string; error_json: string | null }>(
-        "SELECT status, error_json FROM runs WHERE id = ?", runId,
+      run: sql.exec<{ status: string; error_json: string | null; usage_json: string; agent_seg_started_at: number | null }>(
+        "SELECT status, error_json, usage_json, agent_seg_started_at FROM runs WHERE id = ?", runId,
       ).toArray()[0] ?? null,
+      resumedSeg: resumedSegs.get(runId) ?? null,
       events: sql.exec<{ type: string }>(
         "SELECT type FROM events WHERE run_id = ? ORDER BY seq", runId,
       ).toArray().map((r) => r.type),

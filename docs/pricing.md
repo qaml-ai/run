@@ -10,8 +10,8 @@ rates below as your account is charged them.
 | What | Price |
 | --- | --- |
 | Model calls on the platform's keys | The provider's own reported cost, else the model catalog's price (`GET /v1/models`, `cost` per million tokens). No markup. OpenRouter models add what funding OpenRouter credit costs: ×1.055 |
-| Model calls on your own key (or a key scope's) | Nothing from camelRun: the provider bills you |
-| Agent time | $0.01 per hour an agent spends in a run (model calls and tool execution), metered continuously. An idle agent costs nothing |
+| Model calls on your own key (or a key scope's) | Nothing from camelRun: the provider bills you. Such a run still pays for the infrastructure it uses (agent time and VM compute), so it needs credit or infra credit to start: with a balance and infra credit of $0 it is refused with `insufficient_credits` |
+| Agent time | $0.05 per hour (about $0.0000139 per second) that a run spends in the `running` state, metered continuously to the millisecond, on your own key too. Not billed: time a run is queued, waits for human input (`input_required`), or is parked on a signal (a `delegate` or `wait_agent` call waiting for a child agent, a tool result over a WebSocket, an async webhook tool callback), because a parked run holds no compute; the meter stops when a tool parks and restarts when it wakes. Output-grader retries are extra model calls and bill as normal. An idle agent costs nothing. Itemized as `agentMs` in run usage and usage reports |
 | Storage | $0.10 per GB-month of what your agents and volumes keep (history, files, snapshots), charged daily |
 | `web_search` on the platform's keys | Per search, by the provider that answered: Exa $0.007, Brave $0.005, Parallel $0.001 |
 | `web_fetch` page rendering on the platform's key | $0.00083 per page Firecrawl renders |
