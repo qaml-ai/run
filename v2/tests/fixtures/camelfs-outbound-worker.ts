@@ -3,9 +3,11 @@ import {
   CamelfsContainerDO as RuntimeContainerDO,
 } from "../../worker/src/camelfs/container-do.ts";
 import { CamelfsLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
+import { TenantDO } from "../../worker/src/tenant-do.ts";
 import type { Env } from "../../worker/src/types.ts";
 
-export { CamelfsBlobGateway, CamelfsLineageDO };
+// A lineage admits its storage against its tenant's quota (TenantDO), so the tenant must exist.
+export { CamelfsBlobGateway, CamelfsLineageDO, TenantDO };
 
 /** Exercises the real container start and egress path without mounting FUSE. */
 export class CamelfsContainerDO extends RuntimeContainerDO {
@@ -45,7 +47,11 @@ export default {
     const lineages = env.CAMELFS_LINEAGE_DO as unknown as DurableObjectNamespace<CamelfsLineageDO>;
     const owner = lineages.get(lineages.idFromName(lineage));
     if (match[2] === "seed") {
-      await owner.createLineage({ lineage, tenantId: `tenant-${lineage}` });
+      const tenantId = `tenant-${lineage}`;
+      await env.TENANT_DO.getByName(tenantId).initTenant({
+        tenantId, name: "Outbound fixture", keyId: "key", keyHash: "hash", keyPrefix: "test",
+      });
+      await owner.createLineage({ lineage, tenantId });
       await owner.write({ ref: "refs/heads/main", puts: [{ path: "private.txt", content: `${lineage}-private` }] });
       await owner.outboxStatus({ flush: true });
       return Response.json({ seeded: true });
