@@ -113,5 +113,8 @@ Start here when you pick this repo up on a fresh machine.
   `v2/package.json`. Bump them together and run the v2 suite; `vendor/pi/` and `scripts/vendor-pi.sh` are gone.
 - **Never print a secret**: no tokens, keys or `.env` values in output, logs, tests, commits or PR text.
 - **Durable Object deferred code updates**: every `wrangler*.jsonc` with `durable_objects` MUST set `"code_update_strategy": { "mode": "deferred", "max_delay": 86400 }` so deploys never kill or restart active Durable Objects (or their containers) until they hibernate/sleep.
+- **Settings stay documented**: a change that adds or changes a setting, binding or secret updates
+  `v2/config/settings.json` and `docs/operations/deploy-your-own-cloudflare.md` in the same PR, and its note in
+  `docs/operations/unreleased/` gets a "Config changes" line. `v2/tests/config-docs.test.ts` fails when they drift.
 - **Production changes go through a human**: no applies, restores or writes against production from an agent.
 - Code and docs here are written plainly: short sentences, the facts and the numbers. Match the file you are in.
