@@ -698,12 +698,14 @@ test("ops MCP mutation tools forward operator identity and explicit POST payload
 test("ops MCP cookie mutations require the browser CSRF header while reads still work", async () => {
   const { env, calls } = environment({ ok: true });
   const headers = { Cookie: await sessionCookie("operator@camelai.com"), Origin: "https://run.camelai.com" };
-  const params = { name: "unsuspend_account", arguments: { tenantId: "tnt_reviewed", reason: "Reviewed" } };
-  const refused = await rpc(env, "tools/call", params, headers);
-  assert.equal((await refused.json() as RpcBody).result?.isError, true);
-  assert.equal(calls.length, 0);
-  const allowed = await rpc(env, "tools/call", params, { ...headers, "X-Agent-Runtime-Console": "1" });
-  assert.equal((await allowed.json() as RpcBody).result?.isError ?? false, false);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.headers.get("x-ops-viewer"), "operator@camelai.com");
+  for (const [index, name] of ["unsuspend_account", "suspend_account"].entries()) {
+    const params = { name, arguments: { tenantId: "tnt_reviewed", reason: "Reviewed" } };
+    const refused = await rpc(env, "tools/call", params, headers);
+    assert.equal((await refused.json() as RpcBody).result?.isError, true);
+    assert.equal(calls.length, index);
+    const allowed = await rpc(env, "tools/call", params, { ...headers, "X-Agent-Runtime-Console": "1" });
+    assert.equal((await allowed.json() as RpcBody).result?.isError ?? false, false);
+    assert.equal(calls.length, index + 1);
+    assert.equal(calls[index]!.headers.get("x-ops-viewer"), "operator@camelai.com");
+  }
 });

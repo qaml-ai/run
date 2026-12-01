@@ -102,7 +102,14 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
   });
   assert.equal(initialized.result.serverInfo?.name, "camelrun-ops");
   const listed = await rpc("tools/list");
-  assert.equal(listed.result.tools?.length, 19);
+  assert.equal(listed.result.tools?.length, 20);
+  assert.ok(listed.result.tools?.some((tool) => tool.name === "suspend_account"));
+  // Both suspension actions forward the admin key and the operator identity as an explicit POST.
+  for (const [name, path] of [["suspend_account", "/v2/admin/ops/account/suspend"], ["unsuspend_account", "/v2/admin/ops/account/unsuspend"]]) {
+    const action = await rpc("tools/call", { name, arguments: { tenantId: "tnt_fixture", reason: "Reviewed" } });
+    assert.equal(action.result.isError ?? false, false);
+    assert.deepEqual(action.result.structuredContent, { method: "POST", path, viewer: "workerd-operator", authorized: true });
+  }
   const called = await rpc("tools/call", { name: "revenue", arguments: { days: 7 } });
   assert.equal(called.result.isError ?? false, false);
   assert.deepEqual(called.result.structuredContent, {

@@ -37,6 +37,17 @@ export interface AbuseSuspendResult extends AbuseStatus { vmsStopping:string[]; 
 
 const MANUAL_SUSPENSION_MESSAGE="This account is suspended. Contact support.";
 
+/**
+ * Read-only credential gate. It runs no schema setup or migration, so verifying a credential never creates
+ * tables; a missing table or column means the account was never manually suspended.
+ */
+export function assertNotManuallySuspended(sql:SqlStorage):void {
+  const hasKind=sql.exec<{name:string}>("PRAGMA table_info(abuse_state)").toArray().some(column=>column.name==="suspension_kind");
+  if(!hasKind) return;
+  const row=sql.exec<{reason:string|null;suspension_kind:string|null}>("SELECT reason,suspension_kind FROM abuse_state WHERE id=1").toArray()[0];
+  if(row && row.reason!==null && row.suspension_kind==="manual") throw new ApiError(403,"tenant_suspended",MANUAL_SUSPENSION_MESSAGE);
+}
+
 /** Computed from the reported fields so a status from an older TenantDO still enforces automatic suspension. */
 export function isSuspensionEnforced(status:Pick<AbuseStatus,"suspended"|"suspensionKind"|"anomalyEligible"|"autoSuspendMode">):boolean {
   if(!status.suspended) return false;
@@ -223,12 +234,6 @@ export class TenantAbuseControls {
 
   assertAdmission(status=this.status()): void {
     if (isSuspensionEnforced(status)) throw suspensionError(status);
-  }
-
-  /** Cheap per-request check for credential verification: no usage or eligibility work. */
-  assertNotManuallySuspended(): void {
-    const row=this.storage.sql.exec<{reason:string|null;suspension_kind:string|null}>("SELECT reason,suspension_kind FROM abuse_state WHERE id=1").one();
-    if(row.reason!==null && row.suspension_kind==="manual") throw suspensionError({suspensionKind:"manual",reason:row.reason});
   }
 
   /** Operator suspension. Always enforced, whatever AUTO_SUSPEND_MODE or anomaly eligibility says. */

@@ -5,7 +5,7 @@ import { getTenantStub } from "./tenant-rpc.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
-import { TenantAbuseControls, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
+import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
@@ -961,8 +961,8 @@ export class TenantDO extends DurableObject<Env> {
   async assertAbuseAdmission(): Promise<void> { (await this.ensureAbuseIdentity()).assertAdmission(); }
   /** Credential gate for OAuth callers; API keys and agent tokens check inside verification. */
   async assertAccountAccess(): Promise<void> {
-    if (this.neverInitialized() || !this.readProfileOrNull()) return;
-    this.abuseControls().assertNotManuallySuspended();
+    if (this.neverInitialized()) return;
+    assertNotManuallySuspended(this.ctx.storage.sql);
   }
   async admitAbuseRun(id: string): Promise<void> { (await this.ensureAbuseIdentity()).admitRun(id); }
   async admitAbuseStorage(objects: Array<{key:string;bytes:number}>): Promise<void> {
@@ -1224,7 +1224,7 @@ export class TenantDO extends DurableObject<Env> {
       .toArray()[0];
     if (!row) return null;
     // A valid key of an operator-suspended account is refused (403), never treated as unknown.
-    this.abuseControls().assertNotManuallySuspended();
+    assertNotManuallySuspended(this.ctx.storage.sql);
 
     const now = Date.now();
     const lastTouched = this.lastKeyTouchAt.get(row.id) ?? row.last_used_at ?? 0;
@@ -1284,7 +1284,7 @@ export class TenantDO extends DurableObject<Env> {
       )
       .toArray()[0];
     if (!row) return null;
-    this.abuseControls().assertNotManuallySuspended();
+    assertNotManuallySuspended(this.ctx.storage.sql);
 
     return {
       tenantId: profile.id,
