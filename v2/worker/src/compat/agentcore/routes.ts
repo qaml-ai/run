@@ -7,12 +7,13 @@
  *                           AWS_ENDPOINT_URL_BEDROCK_AGENTCORE_CONTROL=https://run.camelai.com/agentcore/control
  *   /v2/agentcore/access-keys      mint/list/revoke SigV4 access keys (camelRun bearer auth)
  *   /v2/import/agentcore           the migration importer (camelRun bearer auth)
+
  *
  * Every other AgentCore operation is answered by name with an AWS-style `NotImplementedException`.
  * InvokeAgentRuntime is deliberately not emulated: AgentCore Runtime runs the customer's own container, and
  * camelRun runs camelRun agents. See v2/docs/compat/agentcore.md.
  */
-import { assertTenantScope, authenticateRequest } from "../../auth.ts";
+import { authenticateRequest } from "../../auth.ts";
 import { ApiError, errorResponse, extractApiError, type Env } from "../../types.ts";
 import {
   agentCoreStub,
@@ -22,16 +23,20 @@ import {
   requireAgentCoreScope,
   sealAccessKey,
 } from "./caller.ts";
+import { BodyTooLargeError, readBytesLimited } from "./body.ts";
 import { AwsError, awsErrorResponse, toAwsError } from "./errors.ts";
 import { readImportBody, runAgentCoreImport, type InternalFetch } from "./importer.ts";
 import { CONTROL_PLANE_HANDLERS, DATA_PLANE_HANDLERS, type OpContext } from "./memory.ts";
 import { CONTROL_PLANE_OPERATIONS, DATA_PLANE_OPERATIONS } from "./operations.ts";
+import { keyManagerRefusal } from "./policy.ts";
 import { parseSigV4Authorization } from "./sigv4.ts";
 import type { JsonObject } from "./store.ts";
 
 export const DATA_PREFIX = "/agentcore";
 export const CONTROL_PREFIX = "/agentcore/control";
 const MAX_BODY = 2 * 1024 * 1024;
+/** POST /v2/agentcore/access-keys takes `{ name, scopes }`; nothing legitimate is near this. */
+const MAX_ACCESS_KEY_BODY = 8 * 1024;
 
 interface CompiledOp {
   name: string;
@@ -105,26 +110,12 @@ async function accountIdFor(tenantId: string): Promise<string> {
 }
 
 async function readBody(req: Request): Promise<Uint8Array> {
-  const declared = Number(req.headers.get("content-length") ?? 0);
-  if (declared > MAX_BODY) throw new AwsError(413, "ValidationException", `Request body over ${MAX_BODY} bytes`, "FieldValidationFailed");
-  if (!req.body) return new Uint8Array();
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > MAX_BODY) {
-      await reader.cancel().catch(() => {});
-      throw new AwsError(413, "ValidationException", `Request body over ${MAX_BODY} bytes`, "FieldValidationFailed");
-    }
-    chunks.push(value);
+  try {
+    return await readBytesLimited(req, MAX_BODY);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw new AwsError(413, "ValidationException", `Request body over ${MAX_BODY} bytes`, "FieldValidationFailed");
+    throw err;
   }
-  const out = new Uint8Array(size);
-  let o = 0;
-  for (const c of chunks) { out.set(c, o); o += c.byteLength; }
-  return out;
 }
 
 async function handleAws(request: Request, env: Env, plane: "data" | "control", prefix: string): Promise<Response> {
@@ -200,26 +191,61 @@ function camelError(err: unknown): Response {
   return errorResponse(500, "internal_error", "Internal error");
 }
 
+async function accessKeyBody(request: Request): Promise<{ name: string; scopes: string[] }> {
+  let text: string;
+  try {
+    text = new TextDecoder().decode(await readBytesLimited(request, MAX_ACCESS_KEY_BODY));
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw new ApiError(413, "payload_too_large", `Body over ${MAX_ACCESS_KEY_BODY} bytes`);
+    throw err;
+  }
+  let body: Record<string, unknown> = {};
+  if (text.trim()) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+      body = parsed as Record<string, unknown>;
+    } catch {
+      throw new ApiError(400, "invalid_request", "Body must be a JSON object");
+    }
+  }
+  let name = "agentcore-sigv4";
+  if (body.name !== undefined) {
+    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 100 || /[\u0000-\u001f]/.test(body.name)) throw new ApiError(400, "invalid_request", "`name` must be 1 to 100 printable characters");
+    name = body.name.trim();
+  }
+  let scopes = ["agentcore:*"];
+  if (body.scopes !== undefined) {
+    if (!Array.isArray(body.scopes) || body.scopes.length === 0 || body.scopes.length > 32 || !body.scopes.every((x) => typeof x === "string" && /^[a-z*][a-z0-9:*_-]{0,63}$/i.test(x))) {
+      throw new ApiError(400, "invalid_request", "`scopes` must be a list of 1 to 32 scope names");
+    }
+    scopes = body.scopes as string[];
+  }
+  return { name, scopes };
+}
+
 async function handleAccessKeys(request: Request, env: Env, ctx: ExecutionContext, internal: InternalFetch, id: string | null): Promise<Response> {
   try {
     const auth = await authenticateRequest(env, request);
-    if (auth.kind !== "tenant" && auth.kind !== "admin") throw new ApiError(403, "forbidden", "A tenant API key is required");
+    const refuse = (required: readonly string[]) => {
+      const why = keyManagerRefusal(auth, required);
+      if (why) throw new ApiError(403, "forbidden", why);
+    };
     const origin = new URL(request.url).origin;
-    const stub = agentCoreStub(env, auth.tenantId);
     if (request.method === "GET" && !id) {
-      assertTenantScope(auth, ["tokens:read", "tokens:write", "admin"], { disallowOAuth: true });
-      return Response.json({ accessKeys: await stub.listAccessKeys() });
+      refuse(["tokens:read", "tokens:write", "admin"]);
+      return Response.json({ accessKeys: await agentCoreStub(env, auth.tenantId).listAccessKeys() });
     }
     if (request.method === "POST" && !id) {
-      const body = (await request.json().catch(() => ({}))) as { name?: unknown; scopes?: unknown };
-      const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 100) : "agentcore-sigv4";
-      const scopes = body.scopes === undefined ? ["agentcore:*"] : body.scopes;
-      // POST /v2/tokens enforces tokens:write and that the caller may grant these scopes.
+      refuse(["tokens:write", "admin"]);
+      const { name, scopes } = await accessKeyBody(request);
+      // POST /v2/tokens enforces tokens:write and that the caller may grant these scopes (no escalation).
       const token = await internalJson(internal, env, ctx, origin, bearerOf(request), "POST", "/v2/tokens", { name: `agentcore-sigv4:${name}`, scopes });
-      const accessKeyId = mintAccessKeyId(auth.tenantId);
+      const accessKeyId = await mintAccessKeyId(env, auth.tenantId);
       const secretAccessKey = mintSecretAccessKey();
+      const stub = agentCoreStub(env, auth.tenantId);
       try {
-        await stub.putAccessKey({ accessKeyId, name, apiKeyId: String(token.id), sealed: await sealAccessKey(env, secretAccessKey, String(token.token)), createdAt: Date.now(), lastUsedAt: null });
+        await stub.putAccessKey({ accessKeyId, name, apiKeyId: String(token.id), sealed: await sealAccessKey(env, auth.tenantId, accessKeyId, secretAccessKey, String(token.token)), createdAt: Date.now(), lastUsedAt: null });
       } catch (err) {
         await internalJson(internal, env, ctx, origin, bearerOf(request), "DELETE", `/v2/tokens/${encodeURIComponent(String(token.id))}`).catch(() => {});
         if (err instanceof Error && err.message === "access_key_limit") throw new ApiError(409, "access_key_limit", "At most 20 AgentCore access keys per tenant");
@@ -231,8 +257,8 @@ async function handleAccessKeys(request: Request, env: Env, ctx: ExecutionContex
       }, { status: 201 });
     }
     if (request.method === "DELETE" && id) {
-      assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
-      const removed = await stub.deleteAccessKey(id);
+      refuse(["tokens:write", "admin"]);
+      const removed = await agentCoreStub(env, auth.tenantId).deleteAccessKey(id);
       if (!removed) throw new ApiError(404, "not_found", `Access key '${id}' not found`);
       await internalJson(internal, env, ctx, origin, bearerOf(request), "DELETE", `/v2/tokens/${encodeURIComponent(removed.apiKeyId)}`).catch(() => {});
       return Response.json({ deleted: true });
@@ -247,8 +273,8 @@ async function handleImport(request: Request, env: Env, ctx: ExecutionContext, i
   try {
     if (request.method !== "POST") throw new ApiError(405, "method_not_allowed", "Use POST");
     const auth = await authenticateRequest(env, request);
-    if (auth.kind !== "tenant") throw new ApiError(403, "forbidden", "The importer needs a tenant API key");
-    assertTenantScope(auth, ["agentcore:write"]);
+    const why = keyManagerRefusal(auth, ["agentcore:write"]);
+    if (why) throw new ApiError(403, "forbidden", why);
     const body = await readImportBody(request);
     const report = await runAgentCoreImport({ env, exec: ctx, internal, origin: new URL(request.url).origin, bearer: bearerOf(request), tenantId: auth.tenantId }, body);
     return new Response(JSON.stringify(report), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } });

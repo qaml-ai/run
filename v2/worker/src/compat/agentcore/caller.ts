@@ -2,25 +2,36 @@
  * Who is calling the AgentCore facade.
  *
  * Two ways in, both ending in an ordinary camelRun tenant credential:
- *  1. SigV4 with a camelRun-issued access key (`CRAK_<tenantId>_<12 hex>`). This is what an unmodified AWS SDK sends
- *     once its endpoint is overridden. Each access key wraps one camelRun API key, minted through `POST /v2/tokens`
- *     with the caller's own scopes (default `agentcore:*`). We keep the SigV4 secret and that API key sealed with
- *     `VAULT_SECRET` in the tenant's AgentCoreDO, verify the signature ourselves, then authenticate the wrapped key
- *     exactly like a bearer, so deleting either the access key or the API key revokes SigV4 access.
+ *  1. SigV4 with a camelRun-issued access key (`CRAK_<tenantId>_<16 hex random><24 hex tag>`). This is what an
+ *     unmodified AWS SDK sends once its endpoint is overridden. Each access key wraps one camelRun API key, minted
+ *     through `POST /v2/tokens` with the caller's own scopes (default `agentcore:*`). We keep the SigV4 secret and
+ *     that API key sealed with `VAULT_SECRET` in the tenant's AgentCoreDO, verify the signature ourselves, then
+ *     authenticate the wrapped key exactly like a bearer, so deleting either the access key or the API key revokes
+ *     SigV4 access.
  *  2. `Authorization: Bearer cr_live_...` for raw HTTP clients.
+ *
+ * Admission: the tag is an HMAC (vault-derived key) over the tenant id and the random part, so an access-key id we
+ * did not mint is refused before any Durable Object is addressed. Anonymous traffic with made-up ids therefore
+ * creates no storage, and a tenant segment swapped into a real id fails the tag. The record lookup that follows a
+ * valid tag is read-only; `last_used_at` is written only after the signature and the wrapped key both verify.
  *
  * We cannot verify signatures made with real AWS credentials (we do not have the secret); those get
  * `UnrecognizedClientException`.
  */
-import { assertTenantScope, authenticateRequest } from "../../auth.ts";
-import { openSecret, sealSecret } from "../../crypto.ts";
+import { authenticateRequest } from "../../auth.ts";
+import { openSecret, openSecretBound, sealSecretBound, vaultMacHex } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
 import { AwsError } from "./errors.ts";
-import { parseSigV4Authorization, verifySigV4 } from "./sigv4.ts";
+import { assertFacadeCaller } from "./policy.ts";
+import { PRESIGN_PARAMS, parseSigV4Authorization, timingSafeEqualHex, verifySigV4 } from "./sigv4.ts";
 import type { AgentCoreDO } from "./store.ts";
 
 export const SIGNING_SERVICE = "bedrock-agentcore";
-const AKID_RE = /^CRAK_([A-Za-z0-9_-]{1,64})_([0-9a-f]{12})$/;
+const AKID_RE = /^CRAK_([A-Za-z0-9_-]{1,64})_([0-9a-f]{16})([0-9a-f]{24})$/;
+const AKID_MAC_PURPOSE = "agentcore-access-key-id-v1";
+const SEAL_VERSION = 1;
+/** Only touch `last_used_at` once a minute per key. */
+const TOUCH_INTERVAL_MS = 60_000;
 
 type AgentCoreEnv = Env & { AGENTCORE_DO?: DurableObjectNamespace };
 
@@ -46,32 +57,93 @@ function authRequest(origin: string, bearer: string): Request {
   return new Request(`${origin}/v2/me`, { headers: { authorization: `Bearer ${bearer}` } });
 }
 
+const invalidToken = () => new AwsError(403, "UnrecognizedClientException", "The security token included in the request is invalid.");
+
+async function accessKeyTag(env: Env, tenantId: string, random: string): Promise<string> {
+  return (await vaultMacHex(env.VAULT_SECRET, AKID_MAC_PURPOSE, `${tenantId}\n${random}`)).slice(0, 24);
+}
+
+/**
+ * The tenant id of an access-key id we minted, or null for anything else (malformed, made up, tenant swapped).
+ * Touches no Durable Object.
+ */
+export async function verifiedAccessKeyTenant(env: Env, accessKeyId: string): Promise<string | null> {
+  const m = AKID_RE.exec(accessKeyId);
+  if (!m) return null;
+  const expected = await accessKeyTag(env, m[1]!, m[2]!);
+  return timingSafeEqualHex(expected, m[3]!) ? m[1]! : null;
+}
+
+export async function mintAccessKeyId(env: Env, tenantId: string): Promise<string> {
+  const random = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `CRAK_${tenantId}_${random}${await accessKeyTag(env, tenantId, random)}`;
+}
+
+export function mintSecretAccessKey(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(30));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "A").replace(/\//g, "B");
+}
+
+function sealAad(tenantId: string, accessKeyId: string): string {
+  return `camelrun/agentcore-access-key\u0000v${SEAL_VERSION}\u0000${tenantId}\u0000${accessKeyId}`;
+}
+
+/** Seal an access key's secret and wrapped API key, bound (AES-GCM AAD) to this tenant and access-key id. */
+export async function sealAccessKey(env: Env, tenantId: string, accessKeyId: string, secret: string, apiKey: string): Promise<string> {
+  return sealSecretBound(JSON.stringify({ v: SEAL_VERSION, tenantId, accessKeyId, secret, apiKey }), env.VAULT_SECRET, sealAad(tenantId, accessKeyId));
+}
+
+/**
+ * Open a sealed access-key record for exactly this tenant and id. Records sealed before the binding (`v1.`, plain
+ * `sealSecret`) still open; their wrapped API key is checked against the tenant after authentication like any other.
+ */
+export async function openAccessKey(env: Env, tenantId: string, accessKeyId: string, sealed: string): Promise<{ secret: string; apiKey: string }> {
+  if (sealed.startsWith("b1.")) {
+    const v = JSON.parse(await openSecretBound(sealed, env.VAULT_SECRET, sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
+    if (v.v !== SEAL_VERSION || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId || typeof v.secret !== "string" || typeof v.apiKey !== "string") {
+      throw new Error("sealed record identity mismatch");
+    }
+    return { secret: v.secret, apiKey: v.apiKey };
+  }
+  const legacy = JSON.parse(await openSecret(sealed, env.VAULT_SECRET)) as Record<string, unknown>;
+  if (typeof legacy.secret !== "string" || typeof legacy.apiKey !== "string") throw new Error("malformed sealed record");
+  return { secret: legacy.secret, apiKey: legacy.apiKey };
+}
+
 /** Authenticate a facade request whose body has already been read into `body`. */
 export async function identifyCaller(env: Env, req: Request, url: URL, body: Uint8Array): Promise<CallerIdentity> {
+  for (const p of PRESIGN_PARAMS) {
+    if (url.searchParams.has(p)) throw new AwsError(403, "AccessDeniedException", "Presigned (query-string) SigV4 requests are not accepted; sign the Authorization header.");
+  }
   const header = req.headers.get("authorization") ?? "";
   if (header.startsWith("AWS4-HMAC-SHA256 ")) {
     const parsed = parseSigV4Authorization(header);
     if (!parsed) throw new AwsError(400, "InvalidSignatureException", "Malformed SigV4 Authorization header");
-    const m = AKID_RE.exec(parsed.accessKeyId);
-    if (!m) {
+    if (req.headers.has("x-amz-security-token")) {
+      throw new AwsError(403, "UnrecognizedClientException", "X-Amz-Security-Token is not accepted: camelRun access keys have no session token. AWS credentials are not accepted here.");
+    }
+    const tenantId = await verifiedAccessKeyTenant(env, parsed.accessKeyId);
+    if (!tenantId) {
       throw new AwsError(403, "UnrecognizedClientException",
         "The security token included in the request is invalid. Sign with a camelRun-issued access key (POST /v2/agentcore/access-keys); AWS credentials are not accepted here.");
     }
-    const tenantId = m[1]!;
-    const row = await agentCoreStub(env, tenantId).getAccessKey(parsed.accessKeyId);
-    if (!row) throw new AwsError(403, "UnrecognizedClientException", "The security token included in the request is invalid.");
+    const stub = agentCoreStub(env, tenantId);
+    const row = await stub.getAccessKey(parsed.accessKeyId);
+    if (!row) throw invalidToken();
     let sealed: { secret: string; apiKey: string };
     try {
-      sealed = JSON.parse(await openSecret(row.sealed, env.VAULT_SECRET)) as { secret: string; apiKey: string };
+      sealed = await openAccessKey(env, tenantId, parsed.accessKeyId, row.sealed);
     } catch {
-      throw new AwsError(403, "UnrecognizedClientException", "The security token included in the request is invalid.");
+      throw invalidToken();
     }
     const check = await verifySigV4({ method: req.method, url, headers: req.headers, body, parsed, secret: sealed.secret, expectedService: SIGNING_SERVICE });
     if (!check.ok) throw new AwsError(403, "InvalidSignatureException", check.reason);
     const auth = await authenticateRequest(env, authRequest(url.origin, sealed.apiKey)).catch(() => {
       throw new AwsError(403, "UnrecognizedClientException", "The camelRun API key behind this access key was revoked.");
     });
-    if (auth.tenantId !== tenantId) throw new AwsError(403, "UnrecognizedClientException", "The security token included in the request is invalid.");
+    if (auth.tenantId !== tenantId) throw invalidToken();
+    const now = Date.now();
+    if (row.lastUsedAt === null || now - row.lastUsedAt > TOUCH_INTERVAL_MS) await stub.touchAccessKey(parsed.accessKeyId, now);
     return { auth, bearer: sealed.apiKey, via: "sigv4" };
   }
   const bearer = bearerToken(req);
@@ -84,25 +156,7 @@ export async function identifyCaller(env: Env, req: Request, url: URL, body: Uin
   return { auth, bearer, via: "bearer" };
 }
 
-/** Facade operations need a tenant credential (not an agent token) holding the agentcore scope. */
+/** Facade operations need a tenant API key (not an agent, OAuth or admin credential) holding the agentcore scope. */
 export function requireAgentCoreScope(auth: AuthContext, write: boolean): void {
-  try {
-    assertTenantScope(auth, write ? ["agentcore:write"] : ["agentcore:read", "agentcore:write"]);
-  } catch (err) {
-    throw new AwsError(403, "AccessDeniedException", err instanceof Error ? err.message : "Forbidden");
-  }
-}
-
-export async function sealAccessKey(env: Env, secret: string, apiKey: string): Promise<string> {
-  return sealSecret(JSON.stringify({ secret, apiKey }), env.VAULT_SECRET);
-}
-
-export function mintAccessKeyId(tenantId: string): string {
-  const hex = [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return `CRAK_${tenantId}_${hex}`;
-}
-
-export function mintSecretAccessKey(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(30));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "A").replace(/\//g, "B");
+  assertFacadeCaller(auth, write);
 }
