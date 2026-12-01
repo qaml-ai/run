@@ -1,0 +1,290 @@
+"""Typed shapes of the camelRun v2 wire format.
+
+Keys are the API's own camelCase names, so a value can be passed straight back to the API.
+Every shape is a ``TypedDict``: at runtime it is a plain ``dict``, and fields the server adds
+later are kept rather than dropped.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional, TypedDict, Union
+
+RunStatus = Literal["queued", "running", "input_required", "completed", "failed", "cancelled"]
+"""A run's status. ``queued`` and ``running`` are active; the rest are settled."""
+
+WhileRunning = Literal["queue", "steer"]
+
+JSONObject = Dict[str, Any]
+
+
+# ---- Tenant, tokens, models ----------------------------------------------------------------
+
+
+class BusyAgents(TypedDict):
+    active: int
+    limit: int
+
+
+class TenantInfo(TypedDict, total=False):
+    """``GET /v2/me``."""
+
+    tenantId: str
+    name: str
+    balanceUsd: float
+    tier: str
+    busyAgents: BusyAgents
+
+
+class ApiToken(TypedDict, total=False):
+    """An API key. ``token`` (the secret) is present only in the response that created it."""
+
+    id: str
+    name: str
+    token: str
+    prefix: str
+    scopes: List[str]
+    createdAt: int
+    lastUsedAt: Optional[int]
+
+
+class Model(TypedDict, total=False):
+    """One entry of ``GET /v2/models``."""
+
+    id: str
+    provider: str
+    modelId: str
+    name: str
+    reasoning: bool
+    contextWindow: Optional[int]
+    maxTokens: Optional[int]
+    input: List[str]
+    cost: Optional[JSONObject]
+    available: bool
+    unavailableReason: str
+
+
+# ---- Agents ---------------------------------------------------------------------------------
+
+
+class ToolDefinition(TypedDict, total=False):
+    """A custom tool. ``url`` makes it a webhook tool."""
+
+    name: str
+    description: str
+    parameters: JSONObject
+    url: str
+    headers: Dict[str, str]
+    requiresApproval: bool
+    deferred: bool
+    client: bool
+    # ``async`` is a Python keyword, so it cannot be a TypedDict field here; pass it in a plain dict.
+    callbackTimeoutMs: int
+
+
+class McpServerConfig(TypedDict, total=False):
+    name: str
+    url: str
+    headers: Dict[str, str]
+    allowTools: List[str]
+    deferred: bool
+
+
+class AgentConfig(TypedDict, total=False):
+    """The body of ``PUT /v2/agents/:key`` (camelCase, as on the wire)."""
+
+    model: str
+    instructions: str
+    definition: str
+    tools: List[ToolDefinition]
+    mcpServers: List[McpServerConfig]
+    builtins: List[str]
+    skills: List[str]
+    approvalRequired: List[str]
+    queue: JSONObject
+    repoId: Optional[str]
+    branch: str
+    spendLimitUsd: float
+    idleTtlSeconds: int
+    compactThresholdTokens: int
+    compactOnIdle: Optional[JSONObject]
+    dreaming: JSONObject
+    browser: Optional[JSONObject]
+    search: Optional[JSONObject]
+    language: Optional[str]
+
+
+class _AgentSummaryRequired(TypedDict):
+    id: str
+    key: str
+
+
+class AgentSummary(_AgentSummaryRequired, total=False):
+    """An agent as ``PUT``/``GET /v2/agents/...`` and ``GET /v2/agents`` return it."""
+
+    agentToken: str
+    repoId: Optional[str]
+    lineage: Optional[str]
+    branch: str
+    commit: str
+    model: str
+    instructions: str
+    definition: Optional[str]
+    skills: List[str]
+    status: str
+    activeRunId: Optional[str]
+    messageCount: int
+    lastRun: Optional["RunRecord"]
+    created: bool
+    createdAt: int
+    updatedAt: int
+
+
+# ---- Runs -----------------------------------------------------------------------------------
+
+
+class RunError(TypedDict, total=False):
+    code: str
+    message: str
+
+
+class RunUsage(TypedDict, total=False):
+    inputTokens: int
+    outputTokens: int
+    cacheReadTokens: int
+    cacheWriteTokens: int
+    costUsd: float
+    vmMs: int
+    agentMs: int
+    webSearches: int
+    webSearchUsd: float
+    browserCalls: int
+    browserMs: int
+    browserUsd: float
+    byok: bool
+
+
+class RunToolCall(TypedDict, total=False):
+    id: str
+    name: str
+    ok: bool
+
+
+class HumanInput(TypedDict, total=False):
+    """A pending approval or question that paused a run (``status: input_required``)."""
+
+    id: str
+    runId: str
+    toolCallId: str
+    kind: str
+    type: str
+    prompt: Union[JSONObject, str]
+    status: str
+    expiresAt: int
+    approved: bool
+    answer: Any
+
+
+class OutputGrade(TypedDict, total=False):
+    status: Literal["valid", "invalid", "unchecked"]
+    attempts: int
+    retries: int
+    maxRetries: int
+    errors: List[str]
+
+
+class _RunRecordRequired(TypedDict):
+    id: str
+    status: RunStatus
+
+
+class RunRecord(_RunRecordRequired, total=False):
+    """A run (``POST``/``GET /v2/agents/:idOrKey/runs...`` and ``POST /v2/runs``)."""
+
+    agentId: str
+    actor: str
+    idempotencyKey: Optional[str]
+    startedAt: int
+    text: str
+    output: Any
+    outputGrade: OutputGrade
+    batchedInto: Optional[str]
+    inputs: List[HumanInput]
+    toolCalls: List[RunToolCall]
+    filesChanged: List[str]
+    usage: RunUsage
+    error: Union[str, RunError, None]
+
+
+# ---- Events and history ---------------------------------------------------------------------
+
+
+class _AgentEventRequired(TypedDict):
+    seq: int
+    type: str
+
+
+class AgentEvent(_AgentEventRequired, total=False):
+    """One agent event. Text arrives as ``type == "text_delta"`` with ``data["delta"]``."""
+
+    runId: Optional[str]
+    data: Any
+    createdAt: int
+
+
+class EventsPage(TypedDict, total=False):
+    """``GET /v2/agents/:idOrKey/events`` as JSON."""
+
+    events: List[AgentEvent]
+    nextAfter: int
+
+
+class HistoryMessage(TypedDict, total=False):
+    seq: int
+    runId: Optional[str]
+    role: str
+    content: Any
+    tokensEst: int
+    createdAt: int
+
+
+class HistoryPage(TypedDict, total=False):
+    """``GET /v2/agents/:idOrKey/history``."""
+
+    messages: List[HistoryMessage]
+    compaction: Optional[JSONObject]
+    nextAfter: int
+    nextBefore: Optional[int]
+
+
+# ---- Decisions, webhooks --------------------------------------------------------------------
+
+
+class DecisionResult(TypedDict, total=False):
+    """``POST /v2/decisions``."""
+
+    choice: str
+    confidence: float
+    scores: Dict[str, float]
+    costUsd: float
+    model: str
+    host: str
+    fallbackFrom: List[JSONObject]
+
+
+class WebhookEndpoint(TypedDict, total=False):
+    id: str
+    url: str
+    events: List[str]
+    enabled: bool
+    secret: str
+    createdAt: int
+
+
+class WebhookEvent(TypedDict):
+    """The signed envelope camelRun POSTs to a webhook endpoint."""
+
+    id: str
+    type: str
+    tenantId: str
+    createdAt: int
+    data: JSONObject

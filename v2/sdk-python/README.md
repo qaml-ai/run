@@ -1,0 +1,155 @@
+# camelai-run
+
+The Python SDK for the [camelRun](https://run.camelai.com) v2 API: durable keyed agents, runs,
+streamed events, conversation history, decisions and signed webhooks.
+
+```sh
+pip install camelai-run
+```
+
+Python 3.10 or newer. The only dependency is [httpx](https://www.python-httpx.org/).
+
+> **Upgrading from 0.x?** `camelai-run` 0.x (last release 0.18.1) was the client for camelRun's
+> v1 API, which has been retired; 0.x only works against the retired `/v1` endpoints. 2.0 is a new
+> client that speaks only `/v2`, with a different API. Pin `camelai-run<1` only if you still run
+> against a v1 deployment.
+
+## Quickstart
+
+```python
+from camelai_run import CamelRun
+
+client = CamelRun()  # reads CAMELRUN_API_KEY; or CamelRun(api_key="cr_live_...")
+
+# Create or update a keyed agent. Keyword arguments are converted to the API's camelCase
+# (spend_limit_usd -> spendLimitUsd); a dict in the API's own shape works too.
+agent = client.agents.upsert(
+    "support",
+    model="openrouter/meta/muse-ember",
+    instructions="Be concise.",
+    builtins=["web_fetch"],
+    spend_limit_usd=5,
+)
+
+# Run and wait for the result.
+run = agent.run("What is camelRun?")
+print(run["status"], run["text"], run["usage"]["costUsd"])
+
+# Stream a run's events as they happen.
+stream = agent.stream("Write a haiku about durable agents.")
+for event in stream:
+    if event["type"] == "text_delta":
+        print(event["data"]["delta"], end="", flush=True)
+print()
+print(stream.result["status"])  # the settled RunRecord
+
+# Read the conversation back.
+for message in agent.history(limit=20):
+    print(message["seq"], message["role"], message["content"])
+```
+
+`run()` raises `CamelRunError` when the run fails (`err.run` holds the record); pass
+`throw_on_error=False` to get the record back instead. A run that pauses for a human comes back
+with `status == "input_required"`:
+
+```python
+run = agent.run("Delete the staging database")
+if run["status"] == "input_required":
+    pending = run["inputs"][0]
+    agent.answer_input(pending["id"], approved=False, message="Not without a ticket.")
+```
+
+Other run options: `wait=False` (return at once; or use `submit()`), `idempotency_key`,
+`while_running="queue" | "steer"`, `output_schema` with `output_schema_retries`, `max_steps`,
+`spend_limit_usd` and `actor`.
+
+### Async
+
+```python
+import asyncio
+from camelai_run import AsyncCamelRun
+
+async def main() -> None:
+    async with AsyncCamelRun() as client:
+        agent = await client.agents.upsert("support", model="openrouter/meta/muse-ember")
+        stream = agent.stream("Hello")
+        async for event in stream:
+            if event["type"] == "text_delta":
+                print(event["data"]["delta"], end="")
+        print((await stream.final_run())["status"])
+
+asyncio.run(main())
+```
+
+## Stateless runs and decisions
+
+```python
+run = client.runs.create("Summarize: ...", output_schema={"type": "object", "properties": {"summary": {"type": "string"}}})
+print(run["output"])
+
+decision = client.decisions.decide(
+    "I was charged twice this month",
+    choices=["billing", "technical", "spam"],
+)
+print(decision["choice"], decision["confidence"])
+```
+
+## Webhooks
+
+Register an endpoint, then verify each delivery with the endpoint's secret. Pass the raw request
+body, exactly as received, and the `X-CamelRun-Signature` header:
+
+```python
+from camelai_run import verify_webhook, WebhookVerificationError
+
+endpoint = client.webhooks.create("https://example.com/camelrun", events=["run_completed", "run_failed"])
+secret = endpoint["secret"]
+
+# In your web handler (Flask shown):
+@app.post("/camelrun")
+def camelrun_webhook():
+    try:
+        event = verify_webhook(request.get_data(), request.headers.get("X-CamelRun-Signature"), secret)
+    except WebhookVerificationError:
+        return "", 400
+    if event["type"] == "run_completed":
+        print(event["data"])
+    return "", 204
+```
+
+The signature is `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`. Deliveries older (or
+newer) than `tolerance_seconds` (default 300) are rejected. `client.webhooks.verify(...)` is the
+same function.
+
+## Reference
+
+| | |
+|---|---|
+| `client.me()` | tenant, balance, tier |
+| `client.models.list(provider=None, include_unavailable=False)` | `GET /v2/models` |
+| `client.tokens.create(name=None, scopes=None)` / `.list()` / `.delete(id)` | API keys |
+| `client.agents.upsert(key, config=None, **options)` / `.get(id_or_key)` / `.list()` / `.delete(id_or_key)` | keyed agents |
+| `agent.run(prompt, ...)` / `.submit(prompt, ...)` / `.stream(prompt, ...)` / `.get_run(run_id)` | runs |
+| `agent.events(after=0, run_id=None)` / `.events_page(...)` | stored events (JSON) |
+| `agent.history(after=None, before=None, limit=None)` / `.history_page(...)` | conversation messages |
+| `agent.abort(keep_queued=None)` / `.answer_input(input_id, approved=None, answer=None, message=None)` | control |
+| `agent.fork(key=None, at_seq=None)` / `.delete()` | lifecycle |
+| `client.runs.create(input, model=None, instructions=None, output_schema=None, tools=None)` | `POST /v2/runs` |
+| `client.decisions.decide(input, choices, instructions=None, model=None)` | `POST /v2/decisions` |
+| `client.webhooks.create(url, events=None, secret=None)` / `.list()` / `.delete(id)` / `.verify(...)` | webhooks |
+
+Results are plain dicts typed with `TypedDict`s (`RunRecord`, `AgentSummary`, `AgentEvent`,
+`HistoryMessage`, `DecisionResult`, `WebhookEvent`, `Model`, ...) using the API's camelCase keys.
+API errors raise `CamelRunError` with `.code`, `.status` and `.message` from the API's
+`{"error": {"code", "message"}}` body.
+
+The client uses `https://run.camelai.com` unless you pass `base_url`, and a 600 second read
+timeout by default because `run(wait=True)` holds the request open until the run settles. Pass
+`timeout=` or your own `http_client=httpx.Client(...)` to change that.
+
+See the [v2 API reference](https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md) for every
+field.
+
+## License
+
+MIT
