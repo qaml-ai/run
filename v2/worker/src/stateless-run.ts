@@ -4,7 +4,7 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel } from "./pi/models.ts";
+import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import {
@@ -239,6 +239,7 @@ export async function executeStatelessRun(
           const cacheRead = chunk.cacheReadTokens ?? 0;
           addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
           if (cacheRead) onCacheRead?.(cacheRead);
+          if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
           assistantMessage = chunk.message;
         }
       }

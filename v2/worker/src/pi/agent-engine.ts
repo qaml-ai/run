@@ -137,6 +137,7 @@ import {
   calculatePiCostUsd,
   completePiModel,
   createProviderRequestExtension,
+  agentThinkingLevel,
   getModelContextWindow,
   parsePiModelRef,
   PI_COMPACT_RESERVE_TOKENS,
@@ -1854,8 +1855,14 @@ export class PiAgentEngine {
 
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
     const resolvedModel = this.currentModels?.getModel(modelRef.provider, modelRef.modelId);
-    const thinkingLevel: AgentChange["thinkingLevel"] =
-      cfg.thinkingLevel ?? (modelRef.provider === "azure" && resolvedModel?.reasoning ? "low" : null);
+    // A reasoning model with no thinking level gets "low", never "off": pi-ai sends "off" as `reasoning: none` (or
+    // thinking disabled), which about a third of OpenRouter's reasoning models and OpenAI's chat-latest refuse with a
+    // 400 ("Reasoning is mandatory"). An explicit "off" is kept; the provider wrapper retries it once at "low".
+    const thinkingLevel: AgentChange["thinkingLevel"] = agentThinkingLevel(
+      cfg.thinkingLevel,
+      `${modelRef.provider}/${modelRef.modelId}`,
+      resolvedModel?.reasoning,
+    );
 
     return buildAgentChangePayload({
       model: modelRef,
@@ -1944,6 +1951,7 @@ export class PiAgentEngine {
       tracker.usage.cacheWriteTokens = (tracker.usage.cacheWriteTokens ?? 0) + ev.cacheWriteTokens;
     }
     tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
+    if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
 
     if (tracker.actor) {
       this.host.ctx.storage.transactionSync(() => {

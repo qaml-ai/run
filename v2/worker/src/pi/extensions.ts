@@ -90,7 +90,7 @@ import type {
 } from "../types.ts";
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
-import { responseCostUsd } from "./models.ts";
+import { responseCostUsd, wasReasoningRetried } from "./models.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -1076,6 +1076,8 @@ export interface BillingUsageEvent {
   costUsd: number;
   stopReason: string;
   kind?: "response" | "compaction";
+  /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
+  reasoningRetried?: boolean;
 }
 
 const PREFIX_PRESERVING_COMPACTION_PROMPT = `STOP. Do NOT call any tools. Do NOT continue the conversation or answer any pending questions.
@@ -1161,6 +1163,7 @@ export function buildBillingUsageEvent(
     costUsd,
     stopReason: message.stopReason,
     kind,
+    ...(wasReasoningRetried(message) ? { reasoningRetried: true } : {}),
   };
 }
 

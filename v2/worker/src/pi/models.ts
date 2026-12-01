@@ -109,7 +109,55 @@ export function isReasoningModel(rawModel: string): boolean {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
   if (piModel) return Boolean(piModel.reasoning);
-  return Boolean(lookupCatalogModel(resolved)?.reasoning);
+  const cat = lookupCatalogModel(resolved);
+  if (cat) return Boolean(cat.reasoning);
+  return Boolean(lookupDynamicOpenRouter(resolved)?.reasoning);
+}
+
+/**
+ * The thinking level a call gets when none was asked for: "low" for a reasoning model, else none (null). pi-ai
+ * sends an unset level as "off" (`reasoning: {effort: "none"}` on OpenRouter and OpenAI, thinking disabled on
+ * Anthropic and Gemini), and about 31% of OpenRouter's reasoning models (Gemini 4 Carbon, Claude Sonnet 5.5, o3,
+ * gpt-oss-120b...) and OpenAI's chat-latest refuse that with a 400 "Reasoning is mandatory".
+ */
+export function defaultThinkingLevel(reasoning: boolean): "low" | null {
+  return reasoning ? "low" : null;
+}
+
+/**
+ * The thinking level an agent run (and so the Managed Agents and OpenAI facades) uses: the configured one, else
+ * `defaultThinkingLevel` for the model. `reasoning` is the built model's flag when known.
+ */
+export function agentThinkingLevel<T extends string>(
+  configured: T | null | undefined,
+  rawModel: string,
+  reasoning?: boolean,
+): T | "low" | null {
+  return configured ?? defaultThinkingLevel(reasoning ?? isReasoningModel(rawModel));
+}
+
+/**
+ * A provider 400 that says the model cannot run with reasoning off. OpenRouter: "Reasoning is mandatory for this
+ * endpoint and cannot be disabled."; OpenAI: "Unsupported value: 'reasoning.effort' does not support 'none' with
+ * this model."; Anthropic and Gemini word it as thinking being required.
+ */
+/** `AssistantMessage.diagnostics` type of a response that was retried at "low" after a reasoning-off refusal. */
+export const REASONING_RETRY_DIAGNOSTIC = "camelrun_reasoning_retry";
+
+/** Whether a response needed the reasoning retry (see wrapStreamsWithOverrides). */
+export function wasReasoningRetried(message: Pick<AssistantMessage, "diagnostics"> | undefined): boolean {
+  return Boolean(message?.diagnostics?.some((d) => d.type === REASONING_RETRY_DIAGNOSTIC));
+}
+
+export function isReasoningRequiredError(message: string | undefined): boolean {
+  if (!message) return false;
+  return (
+    /reasoning[^.]{0,60}\b(mandatory|required|cannot be disabled|can ?not be turned off)/i.test(message) ||
+    /reasoning[._ ]effort[^.]{0,80}(does not support|not supported|unsupported)[^.]{0,40}none/i.test(message) ||
+    /unsupported value[^.]{0,40}reasoning/i.test(message) ||
+    /thinking[^.]{0,60}\b(mandatory|is required|must be enabled|cannot be disabled)/i.test(message) ||
+    /only works in thinking mode/i.test(message)
+  );
 }
 
 /** Container (VM) exec time, USD per second. */
@@ -1105,7 +1153,7 @@ export function wrapStreamsWithOverrides(
         recordModelAnalytics("model_stream_error", errMsg);
       };
       const recordModelAnalytics = (
-        event: "model_stream_error" | "poisoned_image_quarantined",
+        event: "model_stream_error" | "poisoned_image_quarantined" | "model_reasoning_retry",
         errorSummary: string,
       ) => {
         if (!imageStorage.analytics) return;
@@ -1116,26 +1164,32 @@ export function wrapStreamsWithOverrides(
             tenantId: imageStorage.tenantId,
             agentId: imageStorage.agentId ?? "",
             runId: imageStorage.getRunId?.(),
-            status: event === "model_stream_error" ? "error" : "quarantined",
+            status: event === "poisoned_image_quarantined" ? "quarantined" : "error",
             model: `${model.provider}/${model.id}`,
             errorCode: "model_error",
             errorSummary,
             definitionSlug: imageStorage.definitionSlug,
             billingMode: imageStorage.getBillingMode?.(),
-            imageCount: event === "model_stream_error" ? attemptIncluded.length : included.length,
+            imageCount: event === "poisoned_image_quarantined" ? included.length : attemptIncluded.length,
           });
         } catch {}
       };
 
+      // One retry at "low" when the provider refuses reasoning off (see isReasoningRequiredError). It happens only
+      // before any output streamed, and the refused request carried no usage, so the call is billed once.
+      let reasoningRetried = false;
+      let reasoningRetryError: string | undefined;
+      let attemptModel = model;
+      let attemptOptions = options;
       try {
-        for (let attempt = 0; attempt < 2; attempt++) {
+        for (let attempt = 0; attempt < 2; ) {
           attemptIncluded = attempt === 0 ? included : [];
           let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
           let finalMsg: AssistantMessage | undefined;
           try {
             const adapted = await adapt(
-              model, context, options,
+              attemptModel, context, attemptOptions,
               attempt === 0 ? undefined : new Set(included),
               attemptIncluded,
             );
@@ -1159,7 +1213,8 @@ export function wrapStreamsWithOverrides(
                 emittedOutput = true;
                 flushHeld();
               }
-              if (attempt === 0 && imageStorage.blockedImages && included.length > 0 && !emittedOutput) {
+              // Hold the preamble (start) until output arrives, so a retried request emits it once.
+              if (!emittedOutput) {
                 held.push(ev);
               } else {
                 out.push(ev);
@@ -1179,12 +1234,32 @@ export function wrapStreamsWithOverrides(
             const errMsg = failure.error.errorMessage ?? "";
             const aborted = options?.signal?.aborted || failure.reason === "aborted" ||
               failure.error.stopReason === "aborted";
+            const requested = (attemptOptions as SimpleStreamOptions | undefined)?.reasoning;
+            if (
+              mode === "streamSimple" && !reasoningRetried && !emittedOutput && !aborted &&
+              requested === undefined && isReasoningRequiredError(errMsg)
+            ) {
+              reasoningRetried = true;
+              reasoningRetryError = errMsg;
+              attemptModel = { ...attemptModel, reasoning: true };
+              attemptOptions = { ...(attemptOptions ?? {}), reasoning: "low" } as SimpleStreamOptions;
+              held.length = 0;
+              console.warn(JSON.stringify({
+                event: "model_reasoning_retry",
+                tenantId: imageStorage.tenantId,
+                model: `${model.provider}/${model.id}`,
+                error: errMsg.slice(0, 500),
+              }));
+              recordModelAnalytics("model_reasoning_retry", errMsg);
+              continue;
+            }
             const willRetry = attempt === 0 && Boolean(imageStorage.blockedImages) &&
               included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
             if (!aborted) logError(errMsg, willRetry);
             if (willRetry) {
               retryReason = errMsg;
               held.length = 0;
+              attempt++;
               continue;
             }
             if (attempt === 1 && !aborted) {
@@ -1213,6 +1288,22 @@ export function wrapStreamsWithOverrides(
               error: retryReason.slice(0, 240),
             }));
             recordModelAnalytics("poisoned_image_quarantined", retryReason);
+          }
+          if (reasoningRetried && reasoningRetryError !== undefined) {
+            // Same model, same provider, reasoning raised from off to low: recorded on the response so usage
+            // (RunUsage.reasoningRetries) shows it.
+            for (const msg of new Set([done?.message, finalMsg])) {
+              if (!msg) continue;
+              msg.diagnostics = [
+                ...(msg.diagnostics ?? []),
+                {
+                  type: REASONING_RETRY_DIAGNOSTIC,
+                  timestamp: Date.now(),
+                  error: { message: reasoningRetryError.slice(0, 500) },
+                  details: { from: "off", to: "low" },
+                },
+              ];
+            }
           }
           flushHeld();
           if (done) out.push(done);
@@ -2348,17 +2439,14 @@ export async function* streamPiModel(
     (model.api === "azure-openai-responses" ||
       model.api === "openai-responses" ||
       (model.api === "openai-completions" && model.provider === "openai"));
-  const defaultAzureReasoning =
-    model.provider === "azure" && model.reasoning && model.api === "azure-openai-responses"
-      ? ("low" as const)
-      : undefined;
+  const defaultReasoning = defaultThinkingLevel(model.reasoning) ?? undefined;
 
   const eventStream = models.streamSimple(model, piContext, {
     ...(req.signal ? { signal: req.signal } : {}),
     ...(req.temperature !== undefined && !omitTemperature ? { temperature: req.temperature } : {}),
     ...(req.maxOutputTokens !== undefined ? { maxTokens: req.maxOutputTokens } : {}),
     ...(req.promptCacheKey ? { sessionId: req.promptCacheKey.slice(0, 64) } : {}),
-    ...(defaultAzureReasoning ? { reasoning: defaultAzureReasoning } : {}),
+    ...(defaultReasoning ? { reasoning: defaultReasoning } : {}),
     onPayload: async (payload, payloadModel) => {
       const res = await requestHook(
         { model: payloadModel, payload } as Parameters<typeof requestHook>[0],

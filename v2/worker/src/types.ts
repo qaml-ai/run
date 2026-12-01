@@ -414,6 +414,11 @@ export interface RunUsage {
   browserMs?: number;
   browserUsd?: number;
   byok?: boolean;
+  /**
+   * Responses whose provider refused reasoning off and were retried once at "low" (same model and provider). The
+   * refused request carried no usage, so each counts once in the tokens and cost above.
+   */
+  reasoningRetries?: number;
 }
 
 export interface ToolCallSummary {
