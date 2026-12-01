@@ -45,7 +45,7 @@ and never written. Code: `v2/worker/src/compat/langgraph/` (`import.ts`, `remote
 
 | Deep Agents data | Imported as | Not imported |
 | --- | --- | --- |
-| Assistant `context` / `config.configurable` | Definition: model, `system_prompt`, `mcp_servers` (https), skills, memory note, subagents | Graph code, middleware, custom tools, stdio MCP servers, `interrupt_on` (reported) |
+| Assistant `context` / `config.configurable` | Definition: model, `system_prompt`, `mcp_servers` (https), skills, memory note, subagents, `interrupt_on` as `approvalRequired` | Graph code, middleware, custom tools, stdio MCP servers; `edit`/`respond` decisions, `write_todos` and subagent approvals (reported) |
 | `values.messages` | History (human, ai with `tool_calls`, tool) | System messages, non-text blocks, orphan tool results; an open call gets an error result |
 | `values.files` | Repo files; skill folders also in `.agents/skills/` | Unsafe paths, over 4 MiB per file or 16 MiB / 1,000 files per thread |
 | `values.todos` | `TODOS.md` | |

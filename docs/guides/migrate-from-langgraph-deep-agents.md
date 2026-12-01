@@ -20,7 +20,7 @@ has two parts:
 | `execute` with a sandbox backend | The `bash` builtin: a Linux workspace on the same repo. It has **no egress allowlist**: commands can reach the public internet. Add it with `"builtins": ["bash"]` |
 | `write_todos` and `state["todos"]` | No todo tool. The importer writes the todos to `TODOS.md` and the instructions tell the model to keep its plan there |
 | `task` subagents (`subagents=[...]`, general-purpose by default) | The `delegate` builtin. Each named subagent becomes a definition `lg-<assistant>--<name>`; the instructions list them, and the model passes the slug as `definition`. A child agent has its own repo unless it forks the parent's (`forkRepo`) |
-| `interrupt_on={"tool": True}` (human in the loop) | `"requiresApproval": true` on a custom tool. The run stops `input_required`; answer with `POST /v2/agents/:key/inputs/:inputId` `{ "approved": true }`. Decisions are approve or decline: there is no `edit` or `respond`, and a decline sends a fixed denial, not your message. camelRun's builtin file and bash tools cannot be gated |
+| `interrupt_on={"tool": True}` (human in the loop) | `approvalRequired` on the definition, set by the importer. Builtins map to the camelRun tools that do the work: `ls` and `glob` to `list_files`, `grep` to `grep_files`, `read_file` to `read`, `write_file` and `edit_file` to `write` or `edit` plus `delete_file`, `repo_restore` and `repo_checkpoint`, `delete` to `delete_file`, `execute` to `bash`, `task` to `delegate` and `spawn_agent`. Any other name is kept, so a replacement tool with the same name is gated (an MCP tool is named `server__tool`: rename the entry). The run stops `input_required`; answer with `POST /v2/agents/:key/inputs/:inputId` `{ "approved": true }`. Decisions are approve or decline: there is no `edit` or `respond`. `write_todos` is not mapped (todos are `TODOS.md`), and delegated subagent runs do not stop for approval |
 | `memory=["/AGENTS.md"]` | The file is copied into the repo and the instructions tell the model to read and update it |
 | `skills=["/skills/"]` (`SKILL.md` folders) | camelRun skills. Folders in the thread's files are copied to `.agents/skills/<name>/`, which the `skills` builtin reads. Shared skills go to `PUT /v2/skills/:slug` |
 | MCP tools (`langchain-mcp-adapters`) | `mcpServers` on the definition. Remote (https) servers only; stdio servers must be deployed behind a URL |
@@ -46,6 +46,9 @@ agent = create_deep_agent(
     interrupt_on={"lookup_order": True},
 )
 ```
+
+The importer already puts `lookup_order` in the definition's `approvalRequired`, so the tool that replaces it, under
+the same name, waits for approval. `"requiresApproval": true` on the tool does the same for one tool.
 
 camelRun, as a **webhook tool**: keep the function, serve it over HTTPS, and name its URL on the agent.
 
@@ -110,9 +113,9 @@ curl -X POST https://run.camelai.com/v2/import/langgraph \
 The report lists what was imported (`imported.definitions`, `imported.agents`, `imported.store`,
 `imported.schedules`) and two lists to read:
 
-- `actionRequired`: graph code, custom tools to rewrite, `interrupt_on` entries to set up as approvals, skills to
-  upload, MCP servers without an https URL.
-- `notImported`: graphs whose state has no `messages` (not a Deep Agent), custom state keys, pending interrupts
+- `actionRequired`: graph code, custom tools to rewrite, skills to upload, MCP servers without an https URL.
+- `notImported`: graphs whose state has no `messages` (not a Deep Agent), custom state keys, what an imported
+  `interrupt_on` cannot do (`edit` and `respond` decisions, `write_todos`, subagents), pending interrupts
   (the open tool call gets an error result), dropped system messages and non-text content blocks, files over the
   limits or with unsafe paths, crons whose thread was not imported.
 

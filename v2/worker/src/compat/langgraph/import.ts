@@ -107,8 +107,11 @@ function parseOptions(raw: unknown): ImportOptions {
   };
 }
 
-/** Notes about code and settings that need the customer's hands go to `actionRequired`; the rest to `notImported`. */
-const ACTION_KINDS = new Set<ReportNote["kind"]>(["tool", "approval", "skill", "graph"]);
+/**
+ * Notes about code and settings that need the customer's hands go to `actionRequired`; the rest to `notImported`.
+ * `interrupt_on` is imported as `approvalRequired`, so its notes (what an approval cannot do) are `notImported`.
+ */
+const ACTION_KINDS = new Set<ReportNote["kind"]>(["tool", "skill", "graph"]);
 
 interface Report {
   dryRun: boolean;

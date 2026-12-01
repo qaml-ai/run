@@ -273,6 +273,26 @@ export function todosMarkdown(todos: unknown): string | null {
 /** Tool names Deep Agents provides itself; camelRun's builtins cover them. */
 const DEEP_AGENT_TOOLS = new Set(["write_todos", "ls", "read_file", "write_file", "edit_file", "glob", "grep", "delete", "execute", "task"]);
 
+/**
+ * `interrupt_on` on a Deep Agents builtin -> the camelRun tools that do its work, for `approvalRequired`. A write or
+ * an edit also gates the other `files` tools that write (as the Claude Managed Agents facade does). `write_todos` has
+ * no camelRun tool: todos are TODOS.md, written with `write` and `edit`.
+ */
+const FILES_WRITE_TOOLS = ["delete_file", "repo_restore", "repo_checkpoint"];
+const DEEP_AGENT_APPROVALS: Record<string, string[]> = {
+  ls: ["list_files"],
+  glob: ["list_files"],
+  grep: ["grep_files"],
+  read_file: ["read"],
+  write_file: ["write", ...FILES_WRITE_TOOLS],
+  edit_file: ["edit", ...FILES_WRITE_TOOLS],
+  delete: ["delete_file"],
+  execute: ["bash"],
+  task: ["delegate", "spawn_agent"],
+};
+/** What `approvalRequired` accepts (worker/src/index.ts normalizeApprovalRequired). */
+const APPROVAL_NAME = /^[A-Za-z0-9_.:-]{1,127}\*?$/;
+
 export function slugPart(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "x";
 }
@@ -369,16 +389,25 @@ export function translateAssistant(
     }
   }
 
+  // interrupt_on -> approvalRequired: the run stops `input_required` before the tool runs, as Deep Agents' HITL does.
   const interruptOn = isObj(src.interrupt_on) ? src.interrupt_on : isObj(src.interruptOn) ? src.interruptOn : {};
+  const approvalRequired = new Set<string>();
   for (const [tool, setting] of Object.entries(interruptOn)) {
-    if (setting === false) continue;
-    notes.push({
-      kind: "approval",
-      id: `${id}:${tool}`,
-      reason: DEEP_AGENT_TOOLS.has(tool)
-        ? `interrupt_on '${tool}' cannot be mapped: camelRun approvals apply to custom tools (requiresApproval), not to its builtin file and bash tools`
-        : `interrupt_on '${tool}': set "requiresApproval": true on the camelRun tool that replaces it (edit decisions become approve or decline)`,
-    });
+    if (setting === false || setting === null || setting === undefined) continue;
+    if (tool === "write_todos") {
+      notes.push({ kind: "approval", id: `${id}:${tool}`, reason: "interrupt_on 'write_todos' is not mapped: todos are TODOS.md, written with the write and edit tools; add those to approvalRequired to gate every file write" });
+      continue;
+    }
+    const names = DEEP_AGENT_APPROVALS[tool] ?? [tool];
+    if (!names.every((n) => APPROVAL_NAME.test(n))) {
+      notes.push({ kind: "approval", id: `${id}:${tool}`, reason: `interrupt_on '${tool}' is not mapped: approvalRequired takes tool names of [A-Za-z0-9_.:-]` });
+      continue;
+    }
+    for (const n of names) approvalRequired.add(n);
+    const decisions = isObj(setting) && Array.isArray(setting.allowed_decisions) ? setting.allowed_decisions : null;
+    if (!decisions || decisions.some((d) => d === "edit" || d === "respond")) {
+      notes.push({ kind: "approval", id: `${id}:${tool}`, reason: `interrupt_on '${tool}' is approvalRequired [${names.join(", ")}]: decisions are approve or decline (edit and respond are not supported)` });
+    }
   }
 
   const mcpServers = translateMcpServers(src.mcp_servers ?? src.mcpServers, id, notes);
@@ -427,7 +456,12 @@ export function translateAssistant(
     builtins: [...builtins],
     ...(mcpServers.length ? { mcpServers } : {}),
     ...(skillSelectors.length ? { skills: skillSelectors } : {}),
+    ...(approvalRequired.size ? { approvalRequired: [...approvalRequired].slice(0, 256) } : {}),
   };
+  const subInterrupts = (Array.isArray(src.subagents) ? src.subagents : []).some((x) => isObj(x) && isObj(x.interrupt_on ?? x.interruptOn));
+  if (subagents.length && (approvalRequired.size || subInterrupts)) {
+    notes.push({ kind: "approval", id, reason: "approvals are set on the main definition only: delegated subagent runs do not stop for approval" });
+  }
   return { slug, config, subagents, skillSources, notes };
 }
 

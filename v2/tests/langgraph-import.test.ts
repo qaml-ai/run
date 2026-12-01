@@ -320,9 +320,15 @@ describe("POST /v2/import/langgraph", () => {
     has(r.actionRequired, "tool", `${RESEARCH}:send_email`, /webhook tool, MCP tool or SDK tool/);
     has(r.actionRequired, "tool", `${RESEARCH}:critic:lookup_paper`, /subagent custom tool/);
     has(r.actionRequired, "tool", `${RESEARCH}:mcp:local`, /stdio/);
-    has(r.actionRequired, "approval", `${RESEARCH}:send_email`, /requiresApproval/);
-    has(r.actionRequired, "approval", `${RESEARCH}:write_file`, /cannot be mapped/);
+    // interrupt_on -> approvalRequired on the definition: builtins by their camelRun names, other tools by name.
+    assert.deepEqual(cfg.approvalRequired, ["write", "delete_file", "repo_restore", "repo_checkpoint", "send_email"]);
+    assert.ok(!r.actionRequired.some((n: any) => n.kind === "approval"), "interrupt_on is imported, not left to the customer");
+    has(r.notImported, "approval", `${RESEARCH}:write_file`, /approve or decline/);
+    assert.ok(!r.notImported.some((n: any) => n.id === `${RESEARCH}:send_email` && n.kind === "approval"), "approve/reject decisions map fully");
+    has(r.notImported, "approval", RESEARCH, /subagent runs do not stop/);
+    assert.equal(sub.json.config.approvalRequired, undefined);
     assert.ok(!r.actionRequired.some((n: any) => n.id === `${RESEARCH}:read_file`), "interrupt_on false and builtin tool names are not reported as tools");
+    assert.ok(!r.notImported.some((n: any) => n.id === `${RESEARCH}:read_file`), "interrupt_on false is not an approval");
     has(r.notImported, "state", "sql_graph", /not a Deep Agent/);
     has(r.notImported, "state", "research_agent", /custom_counter/);
     has(r.notImported, "thread", T2, /sql_graph/);
