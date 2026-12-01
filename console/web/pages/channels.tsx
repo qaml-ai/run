@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertTriangle, ArrowUpRight, Check, ChevronRight, Copy, ExternalLink, Globe, ListChecks, Loader2, Mail, MessageSquare,
   Pencil, Plus, Power, RefreshCw, Send, Slack, Trash2, type LucideIcon,
@@ -12,6 +12,7 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/u
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
@@ -33,6 +34,7 @@ import {
   type ChannelPairing, type ChannelScope, type ChannelSummary, type ChannelTestResult, type ChannelUndeliveredPart,
   type Definition,
 } from "@/lib/api";
+import { revealFirstInvalid } from "@/lib/focus";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { runStatus, type StatusDisplay } from "@/lib/status";
@@ -335,6 +337,17 @@ const botFather = (
   </a>
 );
 
+/** The id of the error `Field` shows under the field with this id. */
+const errorId = (id: string) => `${id}-error`;
+
+/**
+ * What marks a field invalid and ties it to its error, which `Field` (or the field itself) shows beside it with the id
+ * `errorId(describedBy)`. A submit that stops goes to the first such field (`revealFirstInvalid`).
+ */
+function invalidProps(invalid: unknown, describedBy: string) {
+  return invalid ? { "aria-invalid": true as const, "aria-describedby": errorId(describedBy) } : {};
+}
+
 function Field({ id, label, optional, help, warning, error, children }: {
   id?: string;
   label: string;
@@ -350,7 +363,7 @@ function Field({ id, label, optional, help, warning, error, children }: {
       <Label htmlFor={id} optional={optional}>{label}</Label>
       {children}
       {error
-        ? <p role="alert" className="text-destructive text-xs/4">{error}</p>
+        ? <p id={id && errorId(id)} role="alert" className="text-destructive text-xs/4">{error}</p>
         : warning
           ? (
             <p className="text-foreground flex items-start gap-1.5 text-xs/4">
@@ -402,7 +415,7 @@ function AccessField({ kind, value, onChange, error, idPrefix }: {
             spellCheck={false}
             placeholder={ALLOW_PLACEHOLDER[kind]}
             value={value.allow}
-            aria-invalid={error && splitEntries(value.allow).length === 0 ? true : undefined}
+            {...invalidProps(error && splitEntries(value.allow).length === 0, `${idPrefix}-allow`)}
             onChange={event => onChange({ ...value, allow: event.target.value })}
           />
         </Field>
@@ -421,11 +434,11 @@ function AccessField({ kind, value, onChange, error, idPrefix }: {
                 className="mt-0.5"
                 checked={value.confirmed}
                 onCheckedChange={checked => onChange({ ...value, confirmed: checked === true })}
-                aria-invalid={error && !value.confirmed ? true : undefined}
+                {...invalidProps(error && !value.confirmed, `${idPrefix}-confirm`)}
               />
               I understand anyone can use it and spend my credit
             </label>
-            {error && !value.confirmed && <p role="alert" className="text-destructive mt-1.5 text-xs/4">{error}</p>}
+            {error && !value.confirmed && <p id={errorId(`${idPrefix}-confirm`)} role="alert" className="text-destructive mt-1.5 text-xs/4">{error}</p>}
           </AlertDescription>
         </Alert>
       )}
@@ -531,10 +544,14 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
   const tokenError = !botToken.trim() ? "Paste the app's bot token. It starts with xoxb-." : undefined;
   const secretError = !signingSecret.trim() ? "Paste the app's signing secret." : undefined;
 
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const form = event.currentTarget;
     setChecked(true);
-    if (tokenError || secretError) return;
+    if (tokenError || secretError) {
+      revealFirstInvalid(form);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -544,6 +561,7 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
       }));
     } catch (caught) {
       setError((caught as Error).message);
+      revealFirstInvalid(form);
     } finally {
       setBusy(false);
     }
@@ -573,7 +591,7 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
               placeholder="xoxb-…"
               className="font-mono"
               value={botToken}
-              aria-invalid={checked && tokenError ? true : undefined}
+              {...invalidProps(checked && tokenError, `slack-token-${channel.id}`)}
               onChange={event => setBotToken(event.target.value)}
             />
           </Field>
@@ -590,7 +608,7 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
               spellCheck={false}
               className="font-mono"
               value={signingSecret}
-              aria-invalid={checked && secretError ? true : undefined}
+              {...invalidProps(checked && secretError, `slack-secret-${channel.id}`)}
               onChange={event => setSigningSecret(event.target.value)}
             />
           </Field>
@@ -602,6 +620,122 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
         </form>
       </Step>
     </Steps>
+  );
+}
+
+// ---- reconnect a channel its platform turned off
+
+/**
+ * A channel Slack or Telegram turned off (the app was uninstalled, its token revoked) comes back with a new bot token.
+ * The API takes a channel's credentials whole, so Slack's signing secret goes with the token.
+ */
+function ReconnectDialog({ channel, onClose, onReconnected }: {
+  channel: Channel;
+  onClose: () => void;
+  onReconnected: (channel: Channel) => void;
+}) {
+  const slack = channel.adapter === "slack";
+  const tokenRef = useRef<HTMLInputElement>(null);
+  const [botToken, setBotToken] = useState("");
+  const [signingSecret, setSigningSecret] = useState("");
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  // What the API said when it refused them, shown beside the field it's about.
+  const [refused, setRefused] = useState<{ field: "token" | "secret"; message: string }>();
+  const tokenId = `reconnect-token-${channel.id}`;
+  const secretId = `reconnect-secret-${channel.id}`;
+  const tokenMissing = !botToken.trim();
+  const secretMissing = slack && !signingSecret.trim();
+  const tokenError = checked && tokenMissing
+    ? slack ? "Paste the new bot token. It starts with xoxb-." : "Paste the new bot token from @BotFather."
+    : refused?.field === "token" ? refused.message : undefined;
+  const secretError = checked && secretMissing ? "Paste the app's signing secret." : refused?.field === "secret" ? refused.message : undefined;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    setChecked(true);
+    setRefused(undefined);
+    if (tokenMissing || secretMissing) {
+      revealFirstInvalid(form);
+      return;
+    }
+    setBusy(true);
+    try {
+      const credentials = slack ? { botToken: botToken.trim(), signingSecret: signingSecret.trim() } : { botToken: botToken.trim() };
+      onReconnected(await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { credentials } }));
+    } catch (caught) {
+      const message = (caught as Error).message;
+      setRefused({ field: /signingSecret|signing secret/i.test(message) ? "secret" : "token", message });
+      revealFirstInvalid(form);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <DialogContent mobile="sheet" initialFocus={tokenRef}>
+        <form onSubmit={submit} noValidate className="grid gap-5">
+          <DialogHeader>
+            <DialogTitle>Reconnect {channel.name} to {slack ? "Slack" : "Telegram"}</DialogTitle>
+            <DialogDescription>
+              {slack
+                ? "Slack stopped accepting this channel's bot token. Reinstall the app in Slack, then paste the new token here."
+                : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
+            </DialogDescription>
+          </DialogHeader>
+          {slack && <div><ExternalButton href={channel.installUrl ?? "https://api.slack.com/apps"} variant="outline">Install the app again</ExternalButton></div>}
+          <Field
+            id={tokenId}
+            label="Bot token"
+            error={tokenError}
+            help={slack
+              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>, after you install it.</>
+              : <>Send <code className="text-foreground font-mono">/token</code> to {botFather} and pick this bot.</>}
+          >
+            <Input
+              ref={tokenRef}
+              id={tokenId}
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={slack ? "xoxb-…" : "123456789:AA…"}
+              className="font-mono"
+              value={botToken}
+              {...invalidProps(tokenError, tokenId)}
+              onChange={event => {
+                setBotToken(event.target.value);
+                if (refused?.field === "token") setRefused(undefined);
+              }}
+            />
+          </Field>
+          {slack && (
+            <Field id={secretId} label="Signing secret" error={secretError} help={<>In the app, under <strong className="font-medium">Basic Information</strong>.</>}>
+              <Input
+                id={secretId}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono"
+                value={signingSecret}
+                {...invalidProps(secretError, secretId)}
+                onChange={event => {
+                  setSigningSecret(event.target.value);
+                  if (refused?.field === "secret") setRefused(undefined);
+                }}
+              />
+            </Field>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={busy}>
+              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Reconnect
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -960,7 +1094,7 @@ type ChannelDetail = Channel & { summary?: ChannelSummary };
  * A channel, top to bottom: its status (with what to do when something's wrong), where people reach it, a few details,
  * then pairing and setup (open until it's ready), a test, its activity, and what it can't do yet (closed).
  */
-function ChannelBody({ channel, summary, created, secret, note, pairing, onPairing, onChanged, onTurnOn, onUpdateCredentials, onNewSlack }: {
+function ChannelBody({ channel, summary, created, secret, note, pairing, onPairing, onChanged, onTurnOn, onReconnect, onNewSlack }: {
   channel: Channel;
   summary?: ChannelSummary;
   /** Just made: setup starts open, and there's no test or activity yet. */
@@ -974,7 +1108,8 @@ function ChannelBody({ channel, summary, created, secret, note, pairing, onPairi
   /** It changed here (Slack connected): the new channel. */
   onChanged: (channel: Channel) => void;
   onTurnOn?: () => void;
-  onUpdateCredentials?: () => void;
+  /** Turned off by its platform: paste a new token. */
+  onReconnect?: () => void;
   onNewSlack?: () => void;
 }) {
   const legacy = isLegacyChannel(channel);
@@ -1016,8 +1151,8 @@ function ChannelBody({ channel, summary, created, secret, note, pairing, onPairi
           ? "Install the app again, then paste its new bot token to turn it back on."
           : "Paste a new bot token to turn it back on."}
       </AlertDescription>
-      {onUpdateCredentials && (
-        <AlertAction><Button size="sm" variant="outline" onClick={onUpdateCredentials}>Update credentials</Button></AlertAction>
+      {onReconnect && (
+        <AlertAction><Button size="sm" variant="outline" onClick={onReconnect}>Reconnect</Button></AlertAction>
       )}
     </Alert>
   ) : channel.status === "disabled" ? (
@@ -1188,7 +1323,7 @@ function sheetDescription(channel: Channel, suffix?: string) {
 function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged }: {
   listed: Channel;
   onClose: () => void;
-  onEdit: (channel: Channel, credentials?: boolean) => void;
+  onEdit: (channel: Channel) => void;
   onDelete: (channel: Channel) => void;
   onNewSlack: () => void;
   /** Something changed here: the list reads again. */
@@ -1200,10 +1335,21 @@ function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged
   const [pairing, setPairing] = useState<ChannelPairing>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [reconnecting, setReconnecting] = useState(false);
   const channel: Channel = local ?? res.data ?? listed;
   const summary = res.data?.summary;
   const legacy = isLegacyChannel(channel);
   const switchable = !legacy && (channel.status === "active" || channel.status === "disabled") && !disconnected(channel);
+  // Slack or Telegram turned it off: a new bot token turns it back on.
+  const reconnectable = disconnected(channel) && (channel.adapter === "slack" || channel.adapter === "telegram");
+
+  /** It changed here (Slack connected, or reconnected): show the new channel, then read it again with its summary. */
+  function changed(updated: Channel) {
+    setLocal(updated);
+    if (updated.pairingCode) setPairing({ code: updated.pairingCode, expiresAt: updated.pairingExpiresAt ?? 0, pairUrl: updated.pairUrl ?? null });
+    void res.reload().then(() => setLocal(undefined));
+    onChanged();
+  }
 
   async function setStatus(status: "active" | "disabled") {
     setBusy(true);
@@ -1235,14 +1381,9 @@ function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged
             summary={summary}
             pairing={pairing}
             onPairing={setPairing}
-            onChanged={updated => {
-              setLocal(updated);
-              if (updated.pairingCode) setPairing({ code: updated.pairingCode, expiresAt: updated.pairingExpiresAt ?? 0, pairUrl: updated.pairUrl ?? null });
-              void res.reload().then(() => setLocal(undefined));
-              onChanged();
-            }}
+            onChanged={changed}
             onTurnOn={() => void setStatus("active")}
-            onUpdateCredentials={() => onEdit(channel, true)}
+            onReconnect={reconnectable ? () => setReconnecting(true) : undefined}
             onNewSlack={onNewSlack}
           />
           <div className="border-t pt-4">
@@ -1259,6 +1400,16 @@ function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged
           <Button variant="outline" onClick={() => onEdit(channel)}><Pencil data-icon="inline-start" />Edit</Button>
           <Button variant="outline" onClick={onClose}>Done</Button>
         </SheetFooter>
+        {reconnecting && (
+          <ReconnectDialog
+            channel={channel}
+            onClose={() => setReconnecting(false)}
+            onReconnected={updated => {
+              setReconnecting(false);
+              changed(updated);
+            }}
+          />
+        )}
       </SheetContent>
     </Sheet>
   );
@@ -1266,11 +1417,9 @@ function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged
 
 // ---- edit a channel
 
-function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved }: {
+function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
   channel: Channel;
   definitions?: Definition[];
-  /** Opened to paste new credentials: Advanced starts open. */
-  credentials?: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -1290,7 +1439,7 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
   });
   const [botToken, setBotToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
-  const [advanced, setAdvanced] = useState(!!credentials);
+  const [advanced, setAdvanced] = useState(false);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -1299,10 +1448,11 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
   const secrets = !legacy && (kind === "telegram" || kind === "slack");
   const nameError = !name.trim() ? "Give the channel a name." : undefined;
   const accessError = hasAccess ? accessProblem(access) : undefined;
-  const limitError = limitFields(kind).some(field => {
-    const value = limits[field.key].trim();
+  const badLimit = (key: keyof ChannelLimits) => {
+    const value = limits[key].trim();
     return value !== "" && !/^[1-9]\d*$/.test(value);
-  }) ? "Limits are whole numbers from 1." : undefined;
+  };
+  const limitError = limitFields(kind).some(field => badLimit(field.key)) ? "Limits are whole numbers from 1." : undefined;
   const credentialError = kind === "slack" && !legacy && !!botToken.trim() !== !!signingSecret.trim()
     ? "Paste both the bot token and the signing secret." : undefined;
   const choices = [...(definitions ?? [])];
@@ -1310,11 +1460,13 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
     choices.unshift({ slug: channel.definition } as Definition);
   }
 
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const form = event.currentTarget;
     setChecked(true);
     if (nameError || accessError || limitError || credentialError) {
       if (limitError || credentialError) setAdvanced(true);
+      revealFirstInvalid(form);
       return;
     }
     const body: Record<string, unknown> = {};
@@ -1350,6 +1502,7 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
       onSaved();
     } catch (caught) {
       setError((caught as Error).message);
+      revealFirstInvalid(form);
     } finally {
       setBusy(false);
     }
@@ -1377,7 +1530,7 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
                 autoComplete="off"
                 spellCheck={false}
                 value={name}
-                aria-invalid={checked && nameError ? true : undefined}
+                {...invalidProps(checked && nameError, "edit-channel-name")}
                 onChange={event => setName(event.target.value)}
               />
             </Field>
@@ -1420,13 +1573,14 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
                             inputMode="numeric"
                             className="font-mono"
                             value={limits[field.key]}
+                            {...invalidProps(checked && badLimit(field.key), "edit-channel-limits")}
                             onChange={event => setLimits(current => ({ ...current, [field.key]: event.target.value }))}
                           />
                         </div>
                       ))}
                     </div>
                     {checked && limitError
-                      ? <p role="alert" className="text-destructive text-xs/4">{limitError}</p>
+                      ? <p id={errorId("edit-channel-limits")} role="alert" className="text-destructive text-xs/4">{limitError}</p>
                       : <p className="text-muted-foreground text-xs/4">Messages a sender can start. Past a limit they're told once, then ignored until it resets.</p>}
                   </fieldset>
                 )}
@@ -1445,6 +1599,7 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
                       className="font-mono"
                       placeholder={kind === "slack" ? "xoxb-…" : "123456789:AA…"}
                       value={botToken}
+                      {...invalidProps(checked && credentialError && !botToken.trim(), "edit-channel-secret")}
                       onChange={event => setBotToken(event.target.value)}
                     />
                   </Field>
@@ -1458,6 +1613,7 @@ function EditChannelSheet({ channel, definitions, credentials, onClose, onSaved 
                       spellCheck={false}
                       className="font-mono"
                       value={signingSecret}
+                      {...invalidProps(checked && credentialError && !signingSecret.trim(), "edit-channel-secret")}
                       onChange={event => setSigningSecret(event.target.value)}
                     />
                   </Field>
@@ -1531,15 +1687,16 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
     setError(undefined);
   }
 
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const form = event.currentTarget;
     if (!kind) return;
     setChecked(true);
-    if (invalid) {
+    if (invalid || takenSlug) {
       if (replyError) setAdvanced(true);
+      revealFirstInvalid(form);
       return;
     }
-    if (takenSlug) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -1584,6 +1741,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
       onCreated();
     } catch (caught) {
       setError((caught as Error).message);
+      revealFirstInvalid(form);
     } finally {
       setBusy(false);
     }
@@ -1646,7 +1804,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
       }
     >
       <Select value={definition} onValueChange={value => setDefinition(String(value))}>
-        <SelectTrigger id="channel-definition" className="w-full" aria-invalid={(checked && answerError) || takenSlug ? true : undefined}>
+        <SelectTrigger id="channel-definition" className="w-full" {...invalidProps((checked && answerError) || takenSlug, "channel-definition")}>
           <SelectValue placeholder="Pick one" />
         </SelectTrigger>
         <SelectContent>
@@ -1712,7 +1870,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
                     spellCheck={false}
                     placeholder={KINDS[kind].placeholder}
                     value={name}
-                    aria-invalid={checked && nameError ? true : undefined}
+                    {...invalidProps(checked && nameError, "channel-name")}
                     onChange={event => setName(event.target.value)}
                   />
                 </Field>
@@ -1731,7 +1889,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
                       placeholder="123456789:AA…"
                       className="font-mono"
                       value={botToken}
-                      aria-invalid={checked && tokenError ? true : undefined}
+                      {...invalidProps(checked && tokenError, "channel-bot-token")}
                       onChange={event => setBotToken(event.target.value)}
                     />
                   </Field>
@@ -1785,7 +1943,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
                           className="font-mono"
                           placeholder="https://example.com/replies"
                           value={replyUrl}
-                          aria-invalid={checked && replyError ? true : undefined}
+                          {...invalidProps(checked && replyError, "channel-reply")}
                           onChange={event => setReplyUrl(event.target.value)}
                         />
                       </Field>
@@ -1839,7 +1997,7 @@ export function ChannelsPage() {
   const agentsRes = useApi<{ agents: AgentSummary[] }>(creating ? "/v2/agents" : undefined);
   const [open, setOpen] = useState<Channel>();
   // Editing, and whether to go back to the channel's sheet after.
-  const [editing, setEditing] = useState<{ channel: Channel; back: boolean; credentials?: boolean }>();
+  const [editing, setEditing] = useState<{ channel: Channel; back: boolean }>();
   const [deleting, setDeleting] = useState<Channel>();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
@@ -1983,9 +2141,9 @@ export function ChannelsPage() {
           key={open.id}
           listed={open}
           onClose={() => setOpen(undefined)}
-          onEdit={(channel, credentials) => {
+          onEdit={channel => {
             setOpen(undefined);
-            setEditing({ channel, back: true, credentials });
+            setEditing({ channel, back: true });
           }}
           onDelete={channel => setDeleting(channel)}
           onNewSlack={() => {
@@ -1999,7 +2157,6 @@ export function ChannelsPage() {
         <EditChannelSheet
           channel={editing.channel}
           definitions={defsRes.data?.definitions}
-          credentials={editing.credentials}
           onClose={() => {
             if (editing.back) setOpen(editing.channel);
             setEditing(undefined);

@@ -131,3 +131,31 @@ it("requires the confirm checkbox before sending access mode anyone", async () =
   expect(requests[0]!.body.access).toEqual({ mode: "anyone", confirm: true });
   expect(await screen.findByText(/nothing to pair/)).toBeTruthy();
 });
+
+it("takes an invalid submit to its first invalid field: scrolled into view, focused, its error beside it", async () => {
+  const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+  const { requests, sheet, create } = await openTelegramForm();
+
+  // Anyone, without its consent: the checkbox sits below the fold of a long sheet.
+  fireEvent.click(sheet.getByRole("button", { name: "Anyone" }));
+  create.focus();
+  fireEvent.click(create);
+  const consent = sheet.getByRole("checkbox", { name: /I understand anyone can use it/ });
+  await waitFor(() => expect(document.activeElement).toBe(consent));
+  expect(scrolled.mock.contexts).toContain(consent);
+  expect(scrolled).toHaveBeenCalledWith(expect.objectContaining({ block: "center" }));
+  expect(consent.getAttribute("aria-invalid")).toBe("true");
+  expect(document.getElementById(consent.getAttribute("aria-describedby")!)!.textContent).toBe("Confirm that anyone can use it.");
+
+  // An empty allowlist: the same, on the list.
+  scrolled.mockClear();
+  fireEvent.click(sheet.getByRole("button", { name: "Allowlist" }));
+  create.focus();
+  fireEvent.click(create);
+  const allowlist = sheet.getByLabelText("Allowlist");
+  await waitFor(() => expect(document.activeElement).toBe(allowlist));
+  expect(scrolled.mock.contexts).toContain(allowlist);
+  expect(document.getElementById(allowlist.getAttribute("aria-describedby")!)!.textContent).toBe("Add at least one person to the allowlist.");
+  expect(requests).toEqual([]);
+  scrolled.mockRestore();
+});

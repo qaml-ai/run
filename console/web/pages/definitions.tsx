@@ -25,6 +25,7 @@ import {
   api, ApiError, useApi,
   type AgentDetail, type AgentSummary, type BuiltinSuite, type Channel, type Definition, type DefinitionConfig, type McpServerSpec,
 } from "@/lib/api";
+import { revealSoon } from "@/lib/focus";
 import { useSearch } from "@/lib/router";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn } from "@/lib/utils";
@@ -198,9 +199,7 @@ export function DefinitionSheet({
   /** Opening Advanced at the foot of a long form scrolls it up, so what opened is in view. */
   function openAdvanced(open: boolean) {
     setAdvanced(open);
-    if (!open) return;
-    const smooth = typeof matchMedia === "function" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
-    requestAnimationFrame(() => advancedRef.current?.scrollIntoView?.({ block: "start", behavior: smooth ? "smooth" : "auto" }));
+    if (open) revealSoon(() => advancedRef.current, "start");
   }
 
   /** Fill the form from an agent's setup ("" starts blank again). */
