@@ -47,3 +47,42 @@ export function useReturnFocus() {
   const finalFocus = useCallback(() => (usable(opener.current) ? opener.current : true), []);
   return { ref, finalFocus };
 }
+
+const smoothScroll = () => !(typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+/** Calls `then` once the collapsible panel `element` sits in (Advanced, opened just now) has grown to its full height. */
+function whenOpened(element: HTMLElement, then: () => void, frames = 30) {
+  const panel = element.closest<HTMLElement>('[data-slot="collapsible-content"]');
+  if (!panel || frames === 0 || panel.offsetHeight >= panel.scrollHeight) return then();
+  requestAnimationFrame(() => whenOpened(element, then, frames - 1));
+}
+
+/**
+ * Scrolls an element into view once React has drawn it (the next frame) and any section it sits in has opened:
+ * smoothly, or at once under reduced motion. Forms use it to show what they just opened (Definitions' Advanced) and what
+ * stopped a submit (`revealFirstInvalid`). `then` runs on the element as soon as it's found.
+ */
+export function revealSoon(find: () => HTMLElement | null | undefined, block: ScrollLogicalPosition = "start", then?: (element: HTMLElement) => void) {
+  requestAnimationFrame(() => {
+    const element = find();
+    if (!element) return;
+    then?.(element);
+    whenOpened(element, () => element.scrollIntoView?.({ block, behavior: smoothScroll() ? "smooth" : "auto" }));
+  });
+}
+
+/**
+ * After a submit that something stopped: the form's first invalid field (`aria-invalid="true"`, with its error beside it)
+ * takes focus and scrolls to the middle of what scrolls, however far down it is, so nothing fails out of sight. With no
+ * invalid field (the server refused it), the form's first alert scrolls into view instead.
+ */
+export function revealFirstInvalid(form: HTMLElement | null | undefined) {
+  if (!form) return;
+  revealSoon(
+    () => form.querySelector<HTMLElement>('[aria-invalid="true"]') ?? form.querySelector<HTMLElement>('[role="alert"]'),
+    "center",
+    element => {
+      if (element.getAttribute("aria-invalid") === "true") element.focus({ preventScroll: true });
+    },
+  );
+}

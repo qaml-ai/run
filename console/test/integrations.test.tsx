@@ -382,3 +382,81 @@ describe("webhooks", () => {
     expect(within(runs).getByRole("cell", { name: "Run finished, Run failed" })).toBeTruthy();
   });
 });
+
+describe("reconnecting a channel its platform turned off", () => {
+  const uninstalled: Channel = {
+    ...slackApp, name: "sales-slack", status: "disabled", statusReason: "app_uninstalled", access: { mode: "workspace", allow: [], approvers: [] },
+    credentials: { botToken: "xoxb-…71d0", signingSecret: "…c3d4" }, account: { team: "Acme" },
+  };
+  const token = "xoxb-1234567890-newtoken";
+  const secret = "0123456789abcdef";
+
+  /** The channel's sheet, with GET answering whatever the channel is now and PATCH answering `patch`. */
+  async function openReconnect(patch: () => Response) {
+    let current = uninstalled;
+    const writes = renderChannels([uninstalled], undefined, {
+      [`GET ${channelsPath}/${uninstalled.id}`]: () => json(current),
+      [`PATCH ${channelsPath}/${uninstalled.id}`]: () => {
+        const response = patch();
+        if (response.ok) current = { ...uninstalled, status: "active", statusReason: undefined, credentials: { botToken: "xoxb-…oken", signingSecret: "…cdef" } };
+        return response;
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Slack: sales-slack" }));
+    const sheet = within(await screen.findByRole("dialog", { name: "sales-slack" }));
+    expect(sheet.getByText("Slack turned it off: the app was uninstalled")).toBeTruthy();
+    fireEvent.click(sheet.getByRole("button", { name: "Reconnect" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Reconnect sales-slack to Slack" }));
+    return { writes, sheet, dialog };
+  }
+
+  it("sends the new bot token with the signing secret, closes, and the sheet reads Ready", async () => {
+    const { writes, sheet, dialog } = await openReconnect(() => json({ ...uninstalled, status: "active", statusReason: undefined }));
+    expect(dialog.getByText("Slack stopped accepting this channel's bot token. Reinstall the app in Slack, then paste the new token here.")).toBeTruthy();
+    expect(dialog.getByRole("link", { name: /Install the app again/ }).getAttribute("href")).toBe(uninstalled.installUrl);
+    await waitFor(() => expect(document.activeElement).toBe(dialog.getByLabelText("Bot token")));
+
+    fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: token } });
+    fireEvent.change(dialog.getByLabelText("Signing secret"), { target: { value: secret } });
+    fireEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Reconnect sales-slack to Slack" })).toBeNull());
+    expect(writes).toEqual([{ method: "PATCH", path: `${channelsPath}/${uninstalled.id}`, body: { credentials: { botToken: token, signingSecret: secret } } }]);
+    expect(await sheet.findByText("Ready")).toBeTruthy();
+    expect(sheet.queryByText("Slack turned it off: the app was uninstalled")).toBeNull();
+  });
+
+  it("keeps the dialog open with Slack's refusal beside the bot token", async () => {
+    const refusal = "Slack rejected the bot token (invalid_auth)";
+    const { writes, dialog } = await openReconnect(() => json({ error: { code: "invalid_credentials", message: refusal } }, 422));
+    fireEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
+    expect(dialog.getByText("Paste the new bot token. It starts with xoxb-.")).toBeTruthy();
+    expect(writes).toEqual([]);
+
+    fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: token } });
+    fireEvent.change(dialog.getByLabelText("Signing secret"), { target: { value: secret } });
+    // A real click leaves focus on the button.
+    dialog.getByRole("button", { name: "Reconnect" }).focus();
+    fireEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
+
+    const field = dialog.getByLabelText("Bot token");
+    await waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
+    expect(document.getElementById(field.getAttribute("aria-describedby")!)!.textContent).toBe(refusal);
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(screen.getByRole("dialog", { name: "Reconnect sales-slack to Slack" })).toBeTruthy();
+    expect(writes).toHaveLength(1);
+  });
+
+  it("asks a Telegram channel for its bot token alone", async () => {
+    const revoked: Channel = { ...telegram, status: "disabled", statusReason: "credential_revoked" };
+    const writes = renderChannels([revoked], undefined, { [`PATCH ${channelsPath}/ch_tg`]: { ...telegram } });
+    fireEvent.click(await screen.findByRole("button", { name: "Telegram: Support bot" }));
+    const sheet = within(await screen.findByRole("dialog", { name: telegram.name }));
+    fireEvent.click(sheet.getByRole("button", { name: "Reconnect" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Reconnect Support bot to Telegram" }));
+    expect(dialog.queryByLabelText("Signing secret")).toBeNull();
+    fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: "123456789:AAnewtoken" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(writes).toEqual([{ method: "PATCH", path: `${channelsPath}/ch_tg`, body: { credentials: { botToken: "123456789:AAnewtoken" } } }]));
+  });
+});
