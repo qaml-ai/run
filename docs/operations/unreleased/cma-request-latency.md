@@ -1,0 +1,3 @@
+# Managed Agents requests make fewer round trips
+
+Creating a session, sending an event and opening the event stream through the Claude Managed Agents API (`/anthropic/v1`) now each make one TenantDO call before they reach the agent, instead of up to six calls one after another. Session creation no longer waits for a new Durable Object to be created: each account keeps one ready for its next session. A custom tool result is answered in one agent call. The stream reads its updates in parallel and sends the end of a turn without waiting out its 250 ms coalescing gap. Keys, scopes and validation are checked as before, on every request, and nothing is cached. These routes return a `Server-Timing` header.

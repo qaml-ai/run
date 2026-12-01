@@ -3110,6 +3110,52 @@ export class AgentDO extends DurableObject<Env> {
     return this.ensurePiEngine().prewarmWorkspace(cfg);
   }
 
+  /**
+   * Makes this object exist before it is configured: the first request to a new name pays for creating the object
+   * (about 0.5 s in production), so a Managed Agents session creates its agent's object ahead of time (a spare id) or
+   * in parallel with its TenantDO reads. `persist` writes the empty schema, so the object exists for later (a spare,
+   * made only after an authenticated session creation); without it nothing is written. A spare holds no config and
+   * no alarm.
+   */
+  async warm(persist = false): Promise<{ configured: boolean }> {
+    if (!persist) return { configured: this.sqlReady && this.readConfigOrNull() !== null };
+    this.ensureSql();
+    return { configured: this.readConfigOrNull() !== null };
+  }
+
+  /**
+   * `startRun` for a Managed Agents session with a cumulative budget: the run's spend limit is what the budget leaves
+   * after the costs of the runs `getRunState` lists, computed here instead of by a separate read first.
+   */
+  async startSessionRun(body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> {
+    this.ensureSql();
+    const { runs } = await this.getRunState();
+    const spent = runs.reduce((acc, r) => acc + (r.usage?.costUsd ?? 0), 0);
+    return this.startRun({ ...body, spendLimitUsd: Math.max(0, sessionBudgetUsd - spent) }, hints);
+  }
+
+  /**
+   * Answers the pending input of tool call `toolCallId` in one call (the Managed Agents facade's custom tool results and
+   * tool confirmations). `expect` says which kind the caller has; a mismatch answers nothing and says why. `refused`
+   * is the caller's own validation failure (an oversized result, a bad confirmation), reported in the order the facade
+   * checked it when these were separate calls: after "not waiting", and for a result after "not a custom tool".
+   */
+  async respondToToolCall(
+    toolCallId: string,
+    expect: "client_result" | "approval",
+    body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null,
+  ): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
+    this.ensureSql();
+    const pending = (await this.getRunsWithPendingInputs()).flatMap((r) => r.inputs ?? []);
+    const input = pending.find((i) => i.toolCallId === toolCallId && i.status === "pending");
+    if (!input) return { ok: false, reason: "not_waiting" };
+    const isClient = (input.prompt as { clientTool?: unknown } | undefined)?.clientTool === true;
+    if (expect === "client_result" && !isClient) return { ok: false, reason: "not_client" };
+    if (!body) return { ok: false, reason: "refused" };
+    if (expect === "approval" && (isClient || input.kind !== "approval")) return { ok: false, reason: "no_confirmation" };
+    return { ok: true, run: await this.respondToInput(input.id, body, true) };
+  }
+
   async startRun(body: StartRunInput, hints?: StartRunHints): Promise<RunRecord> {
     this.ensureSql();
     if (typeof body.prompt !== "string") {

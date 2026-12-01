@@ -389,7 +389,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     const created = await cma(funded.apiKey, "/sessions", { agent: coder.id, environment_id: env.id });
     const session = created.json;
     assert.equal(session.status, "idle");
-    assert.match(created.headers.get("server-timing") ?? "", /^load;dur=\d+, agent;dur=\d+, save;dur=\d+$/);
+    assert.match(created.headers.get("server-timing") ?? "", /^authorize;dur=\d+, prepare;dur=\d+, init;dur=\d+$/);
 
     // No event was sent: the VM boots from the session's creation alone.
     let vms: VmRowView[] = [];
