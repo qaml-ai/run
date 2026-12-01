@@ -25,9 +25,10 @@ In a few minutes you'll have an agent running on camelRun v2 that calls a tool
 in your own process and answers you. The runtime keeps the agent's model loop,
 history and files. Your tools stay in your code, with your credentials.
 
-This page covers the v2 API at `https://run.camelai.com/v2`. The v1 API
-(`/v1`, the `Agents` SDK and the `camelai-run` Python package) was retired on
-2026-11-21 and answers `410 V1_OPERATION_RETIRED`.
+This page covers the v2 API at `https://run.camelai.com/v2` and its clients:
+`@camelai/run` 2.x (npm), `camelai-run` 2.x (PyPI) and the `@camelai/camelrun`
+2.x CLI. The v1 API (`/v1`, and the 0.x releases of those packages) was retired
+on 2026-11-21 and answers `410 V1_OPERATION_RETIRED`.
 
 **Through MCP.** Connect a coding agent to the hosted MCP server. Signing in
 creates your account:
@@ -79,6 +80,8 @@ Install the v2 TypeScript SDK (`CamelRun`) and use Node.js 22.21 or later.
 npm install @camelai/run@^2
 ```
 
+`@camelai/run` 2.x speaks `/v2`. The 0.x releases were the retired v1 client.
+
 Save this as `quickstart.mjs` and run `node quickstart.mjs`.
 
 ```js
@@ -109,6 +112,25 @@ try {
 }
 ```
 
+### The same in Python
+
+```sh
+pip install camelai-run
+```
+
+```python
+from camelai_run import CamelRun
+
+with CamelRun() as client:  # reads CAMELRUN_API_KEY
+    agent = client.agents.upsert("quickstart", model="azure/gpt-6-luna", instructions="You are a concise assistant.")
+    run = agent.run("Write a haiku about durable agents.")
+    print(run["status"], run["text"])
+```
+
+The Python SDK covers agents, runs, streaming, history, decisions and webhook
+verification (`AsyncCamelRun` for asyncio); tools that run in your process are
+TypeScript-only for now. From a terminal: `npx @camelai/camelrun run quickstart "Hello"`.
+
 ## 4. Stream it
 
 `run()` waits for the whole run. To watch it as it happens, read the agent's
@@ -119,7 +141,9 @@ curl -N "$BASE/v2/agents/quickstart/events?after=0" -H "$AUTH" -H "Accept: text/
 ```
 
 ```ts
-for await (const event of agent.eventStream({ after: 0 })) console.log(event.seq, event.type);
+const stream = agent.stream("Now one about forks.");
+for await (const event of stream) if (event.type === "text_delta") process.stdout.write((event.data as { delta: string }).delta);
+console.log((await stream.result).status);
 ```
 
 The run record is the source of truth, and events are for display. Fetch a run
@@ -342,6 +366,11 @@ Standard error envelope:
     host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
     sent as `Authorization: Bearer`; `headers` go on the WebSocket upgrade. Keep tokens in `apiKey` or `headers`
     (sealed), not in `baseUrl` (listed by `GET /v2/providers`).
+  - `PUT /v2/providers/browser-credential-<name>` (or under a key scope): cookies or headers for one exact origin,
+    applied by the browser sessions of agents whose `browser.credentials` names `<name>`. `baseUrl` is the exact origin
+    (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
+    other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
+    (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...] }`
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
@@ -402,7 +431,12 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
     pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
     `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
-    which `provider` and `engine` answered. A definition can set it too.
+    which `provider` and `engine` answered. A definition can set it too. Interactive sessions (`browser_open` and the
+    rest, see `docs/guides/browser.md`) take four more fields: `evaluate` (allow `browser_evaluate`; default off on
+    Browser Run, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
+    (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 600). A session's engine is fixed when it
+    opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
+    the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
     default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
@@ -438,9 +472,14 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     "outputSchema": { ... },
     "outputSchemaRetries": 0,
     "maxSteps": 25,
-    "spendLimitUsd": 0.25
+    "spendLimitUsd": 0.25,
+    "browserCredentials": [{ "origin": "https://app.example.com", "headers": { "Authorization": "Bearer …" }, "cookies": { "session": "…" } }]
   }
   ```
+  The optional `browserCredentials` (at most 10, one per exact https origin) are short-lived tokens for this run's
+  browser sessions: sealed in the agent for the run, applied to their origin only, removed from every session
+  (cookies included) when the run ends, and never logged or returned. Not with `whileRunning: "steer"`, and not on
+  `POST /v2/runs` (400).
   The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
 
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
@@ -472,7 +511,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
   Run reported) and `browserUsd` (Chromium $0.09 per browser-hour from the first millisecond, Kitesurf $0 in beta;
-  included in `costUsd`).
+  included in `costUsd`). A browser session is billed when it closes, on the start and end times Browser Run records
+  for it (wall time while open, idle included): an agent's `browser_close` joins that run's usage; a close outside a
+  run (idle timeout, agent delete) is the agent's own settlement. Sessions persist across runs unless opened with
+  `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
@@ -503,19 +545,14 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent.
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
-  Also accepts `{ state, questions }` and `{ items }` (structured). If `model` is omitted, the default is TypeSafe Jev
-  (`openrouter/typesafe/jev-1.14`), or `azure/gpt-6-luna` for starter-only accounts using platform model credits.
-  An explicit `camelrun/default` selects the account's default model. Jev runs on OpenRouter's System One API and is
-  billed at OpenRouter's reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
+  Also `{ state, questions }` and `{ items }` (structured). `model` is used exactly; without one it is
+  `typesafe/jev-1.14` (canonical `openrouter/typesafe/jev-1.14`), on OpenRouter's System One API, billed OpenRouter's
+  reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
   without a usable answer: `502 decision_answer_missing`. Other hosts are named by the id: `cloudflare/typesafe/jev-1.14.0`,
   `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` (Workers AI binding; `503 decision_model_unavailable`
   without it). `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
   `costUsd` and, after a fallback, `fallbackFrom`. See `docs/guides/decisions.md` ("In v2").
-- `POST /v2/voice/calls` creates a call backed by `VoiceCallDO`. Pass `{ agent, provider, subject?, voice?, sdp? }`.
-  `agent` is the agent ID. Tenant credentials require `subject`. For `provider: "openai"`, send the WebRTC SDP offer
-  in `sdp` and use the returned `connect.sdpAnswer`. For `provider: "elevenlabs"`, use the returned `connect.signedUrl`
-  and `connect.conversationId`. Both return the call record with its `id` and `connect` fields (HTTP 201).
-  Use `GET /v2/voice/calls/:id` to read the call and `POST /v2/voice/calls/:id/end` to end it.
+- `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
 - `POST /v2/channels` / `POST /v2/channels/:id/inbound`: Slack & Email/HTTP inbound routing into keyed channel agents, queuing outbound replies.
   - `POST /channels/webhook/:id` serves migrated external webhook URLs. Both inbound routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200.
   - Channel creation accepts `webhookSettings`: `signatureType` (`hmac-sha256` or `token`), `signatureHeader`, `signaturePrefix`, `signatureEncoding` (`hex` or `base64`), `promptPrefix`, `sender`, `idHeader`, and `conversationKey`. A configured JSON prompt wraps the payload as untrusted input. Secrets beginning with `whsec_` decode the remaining base64 as the HMAC key. Without a custom signature header, `x-camelrun-signature` and `x-slack-signature` remain supported.
@@ -529,7 +566,12 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - `POST /v2/moderations/images`: raw `image/jpeg` or `image/png` body (up to 5 MiB). Wraps OpenAI `omni-moderation-latest` fail-closed and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (plus optional repo-local `.agents/skills/*/SKILL.md` when `files` is enabled), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
-- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue).
+- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default) is `["*"]`, every type except opt-in ones.
+  - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source: "catalog" }`. It never includes a web search's or browser call's cost.
+  - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call and per interactive browser session closed in the run that opened it (its browser time, billed at close) of a run with an `actor`, from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
+    - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
+    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session closed outside the run that opened it (a later run, idle timeout, an ephemeral session at its run's end, agent delete) is settled on its own, with no event.
+    - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
 
 ## v1 account migration
 

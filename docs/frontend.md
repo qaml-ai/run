@@ -1,6 +1,8 @@
 # Frontend guide
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](quickstart.md), [concepts](concepts.md) and the [v2 API reference](../v2/docs/API_V2.md).
+>
+> **Deprecated packages:** `@camelai/run-react`, `-vue`, `-svelte`, `-solid`, `@camelai/create-run-app` and the `/r/*.json` shadcn registry were v1-only and are deprecated, with no v2 version yet. In v2, a browser talks to `/v2/agents/:key/events` (SSE) and `/ws` with the agent's own token (`agentToken`); see the [v2 API](../v2/docs/API_V2.md).
 
 Put a streaming chat with an agent in your app: your users talk to their own agents, the agent's
 replies stream in as they are written, its tool calls show as cards (or as your own components), and
@@ -28,7 +30,7 @@ cd my-app && npm run dev
 It writes the key from `CAMELRUN_API_KEY` to the app's `.env.local`.
 
 A Next.js app with the chat, its route, a tool drawn by its own component, and GitHub/OIDC sign-in recipes to configure. Examples with Vite (React, Vue, Svelte, Solid), the read proxy and the AI SDK are in
-[examples/frontend](../examples/frontend). Get an API key in the [console](https://run.camelai.com/console).
+[examples/frontend](https://github.com/qaml-ai/run/tree/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/frontend). Get an API key in the [console](https://run.camelai.com/console).
 
 ## Add it to an app you have
 

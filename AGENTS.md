@@ -23,7 +23,7 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
 
 - **One file alone**: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts`
   from `v2/`. The E2E suites compile `camelfsd` first (`go build ./cmd/camelfsd`).
-- **Repo root**: `npm run typecheck` (console SPA and `packages/*`), `npm run test:ui`, `npm run build:console`,
+- **Repo root**: `npm run typecheck` (console SPA, `packages/cli`, `plugins/`), `npm run test:ui` (console), `npm run test:sdk` (SDK and CLI against the API stub), `npm run test:smoke` (packed tarballs and wheel), `npm run build:console`,
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
 - **CI** (`.github/workflows/ci.yml`): `checks` (typecheck and UI tests), `v2-build` (gofmt/vet/go test, console
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards) and the `ci` gate that requires

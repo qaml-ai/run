@@ -71,7 +71,33 @@ curl -X PUT $BASE -H "$AUTH" -H "Content-Type: application/json" -d '{"instructi
 curl $BASE/runs -H "$AUTH" -H "Content-Type: application/json" -d '{"prompt": "Say hello", "wait": true}'
 ```
 
+Or with an SDK or the CLI:
+
+```sh
+npm install @camelai/run          # TypeScript: import { CamelRun } from "@camelai/run"
+pip install camelai-run           # Python: from camelai_run import CamelRun
+npx @camelai/camelrun --help      # CLI: agents, run, stream, history, keys, models
+```
+
+```ts
+import { CamelRun } from "@camelai/run";
+
+const client = new CamelRun(); // reads CAMELRUN_API_KEY
+const agent = await client.agents.upsert("hello", { instructions: "Be concise." });
+console.log((await agent.run("Say hello")).text);
+```
+
 Next: the [Quickstart](docs/quickstart.md), then [Concepts](docs/concepts.md).
+
+| Package | Registry | For |
+|---|---|---|
+| [`@camelai/run`](v2/sdk) 2.x | npm | TypeScript SDK for `/v2` |
+| [`camelai-run`](v2/sdk-python) 2.x | PyPI | Python SDK for `/v2` |
+| [`@camelai/camelrun`](packages/cli) 2.x | npm | CLI for `/v2` |
+
+The 0.x releases of these were the v1 clients. The v1 API was retired on 2026-11-21 (`410`), so they no longer work;
+npm keeps them under the `legacy-v1` tag. `@camelai/run-react`, `-vue`, `-svelte`, `-solid` and
+`@camelai/create-run-app` were v1-only and are deprecated.
 
 ## Under the hood
 
@@ -88,13 +114,11 @@ Building on the code? Start with [AGENTS.md](AGENTS.md) and [v2/README.md](v2/RE
 The runtime (`v2/`, `console/`, `shared/`, and everything else not listed below) is licensed under the
 [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
 
-The client SDKs and frontend packages are MIT, so you can use them in any application:
+The client SDKs and the CLI are MIT, so you can use them in any application:
 
-- `clients/` (the v1 TypeScript and Python SDKs) and `sdk/`: [MIT](clients/LICENSE)
-- `v2/sdk/` (the v2 TypeScript SDK): [MIT](v2/sdk/LICENSE)
-- `packages/` (React, Vue, Svelte, Solid, `create-run-app`, the CLI): MIT, each with its own `LICENSE`
-- `shared/client-protocol.ts`, which ships inside the v1 SDK: MIT
-- `examples/`: [MIT](examples/LICENSE)
+- `v2/sdk/` (the TypeScript SDK, `@camelai/run`): [MIT](v2/sdk/LICENSE)
+- `v2/sdk-python/` (the Python SDK, `camelai-run`): [MIT](v2/sdk-python/LICENSE)
+- `packages/cli/` (the CLI, `@camelai/camelrun`): [MIT](packages/cli/LICENSE)
 - `plugins/`: MIT, each plugin with its own `LICENSE`
 
 If the AGPL-3.0 doesn't work for your organization, we offer the runtime under a commercial license too. Contact us

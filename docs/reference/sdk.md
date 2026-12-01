@@ -1,6 +1,8 @@
 # SDKs
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+>
+> **v2 SDKs:** `@camelai/run` 2.x ([v2/sdk](../../v2/sdk/README.md)) and `camelai-run` 2.x ([v2/sdk-python](../../v2/sdk-python/README.md)). The `Agents` API below is the 0.x v1 client (`@camelai/run@legacy-v1`).
 
 The TypeScript SDK (`@camelai/run`) and the Python SDK
 (`camelai-run`). Start with the [Quickstart](../quickstart.md);
@@ -947,16 +949,16 @@ Needs runtime 0.3.0 or later (run.camelai.com has it).
 
 ## Examples
 
-[`examples/`](../../examples) has runnable programs, each of which exits when done:
+[`examples/`](https://github.com/qaml-ai/run/tree/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples) (removed with the v1 clients; this link is the last version) has runnable programs, each of which exits when done:
 
 | | |
 | --- | --- |
-| [`quickstart.ts`](../../examples/quickstart.ts), [`quickstart.py`](../../examples/quickstart.py) | the quickstart |
-| [`stream.ts`](../../examples/stream.ts) | streaming a run to the terminal |
-| [`approval.ts`](../../examples/approval.ts) | a tool that needs approval, answered in code |
-| [`release-board.ts`](../../examples/release-board.ts), [`inventory.py`](../../examples/inventory.py) | an application's tools over its own data |
-| [`team-todos.ts`](../../examples/team-todos.ts) | served tools with the runtime's identity tokens |
-| [`file-report.ts`](../../examples/file-report.ts) | files in and out |
+| [`quickstart.ts`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/quickstart.ts), [`quickstart.py`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/quickstart.py) | the quickstart |
+| [`stream.ts`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/stream.ts) | streaming a run to the terminal |
+| [`approval.ts`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/approval.ts) | a tool that needs approval, answered in code |
+| [`release-board.ts`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/release-board.ts), [`inventory.py`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/inventory.py) | an application's tools over its own data |
+| [`team-todos.ts`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/team-todos.ts) | served tools with the runtime's identity tokens |
+| [`file-report.ts`](https://github.com/qaml-ai/run/blob/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/file-report.ts) | files in and out |
 
 Each reads `CAMELAI_API_KEY` (and `CAMELAI_BASE_URL` for a runtime of your own).
 `npm run demo:clients` runs the release board and inventory examples against a

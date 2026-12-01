@@ -56,6 +56,22 @@ try {
 
 Use `defineTool` for a tool that runs in your process and `agent.stream(prompt)` for streaming. [TypeScript SDK guide](https://camelai.com/docs/camelrun/sdks)
 
+### Python
+
+Install the v2 Python SDK with `pip install "camelai-run>=2"` (Python 3.10 or later). It reads `CAMELRUN_API_KEY`.
+
+```python
+from camelai_run import CamelRun
+
+with CamelRun() as client:
+    agent = client.agents.upsert("quickstart", model="azure/gpt-6-luna", instructions="Answer in one sentence.")
+    run = agent.run("What is a durable agent?")
+    print(run["status"], run["text"])
+```
+
+`AsyncCamelRun` is the asyncio client. Tools that run in your process are TypeScript-only for now. From a terminal:
+`npx @camelai/camelrun@^2 run quickstart "Hello"`.
+
 ### Hosted MCP
 
 1. `upsert_agent({ key: "quickstart", model: "azure/gpt-6-luna", instructions: "Answer in one sentence." })`

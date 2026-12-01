@@ -8,7 +8,7 @@ it trusts any tool source of yours: with a token it signs for each call, naming 
 agent and whom the agent acts for. The Lambda makes the call with its own role.
 
 The server, its Terraform and its tests are in
-[`examples/aws-mcp-proxy`](https://github.com/qaml-ai/run/tree/main/examples/aws-mcp-proxy)
+[`examples/aws-mcp-proxy`](https://github.com/qaml-ai/run/tree/1abca23598a45d0d2ac7a5ed78261a8e44fa5a3c/examples/aws-mcp-proxy)
 (MIT, no dependencies).
 
 ## How a call is trusted
