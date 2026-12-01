@@ -1,0 +1,8 @@
+### Browser tools: billed browser time, and your own browser
+
+- **Billing.** Each browser tool call is billed on the browser time Cloudflare Browser Run reports for it: Chromium at $0.09 per browser-hour (about $0.000025 a second), Kitesurf, the default engine everywhere, $0 while it is in beta. Billing starts from the first millisecond (Cloudflare's 10 free browser-hours a month are not passed on). Run usage shows `browserCalls`, `browserMs` and `browserUsd`. A call with no reported time is not billed.
+- **Choose the browser.** An agent or definition can set `browser: { provider: "cloudflare", engine: "kitesurf" | "chromium" }` (the default engine for its calls) or `browser: { provider: "cdp" }`, which runs the tools on your own browser (Browserbase, Steel, Browserless, a Chrome container) through a `cdp` provider record: `PUT /v2/providers/cdp` with its DevTools WebSocket URL as `baseUrl`. camelRun bills no browser time for it, and never falls back to its own browser when yours fails: without the record the tools fail with `browser_provider_not_configured`. Each result names the `provider` and `engine` that answered.
+
+### Self-hosting without Workers AI or Browser Run
+
+`v2/self-host/` runs camelRun on plain workerd with stand-ins for the two Cloudflare bindings: `AiShim` answers Cloudflare Web Search with a direct provider you map (`SELF_HOST_SEARCH_PROVIDERS`), and `BrowserShim` runs the browser tools over CDP, with a local Kitesurf container (`ghcr.io/cloudflare/kitesurf`) as the default engine and any Chrome DevTools endpoint as `chromium`. Unconfigured, they fail with `search_provider_not_configured` and `browser_not_configured` rather than substituting. See `docs/operations/self-host.md`.

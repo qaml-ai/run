@@ -96,6 +96,8 @@ test("resolveBrowserEngine defaults to kitesurf, respects env default, and valid
   assert.equal(resolveBrowserEngine("kitesurf", { BROWSER_DEFAULT_ENGINE: "chromium" }), "kitesurf");
   assert.equal(resolveBrowserEngine("chromium"), "chromium");
   assert.throws(() => resolveBrowserEngine("firefox"), /Invalid browser engine/);
+  assert.equal(resolveBrowserEngine(undefined, { BROWSER_DEFAULT_ENGINE: "" }), "kitesurf");
+  assert.throws(() => resolveBrowserEngine(undefined, { BROWSER_DEFAULT_ENGINE: "firefox" }), /BROWSER_DEFAULT_ENGINE is 'firefox'/);
 });
 
 test("Workers binding quickAction sends browser: 'kitesurf' by default and omits browser for chromium", async () => {
@@ -170,78 +172,11 @@ test("blocks redirect to private metadata IP reported in meta.finalUrl", async (
   );
 });
 
-test("REST API fallback uses ?browser=kitesurf, Bearer auth, omits browser in body, and refuses redirects", async () => {
-  const requests: Array<{ url: string; method?: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
-  const env: BrowserEnv = {
-    CLOUDFLARE_ACCOUNT_ID: "acct_123",
-    CLOUDFLARE_BROWSER_RUN_TOKEN: "cf_token_test",
-    CLOUDFLARE_BROWSER_RUN_BASE_URL: "https://api.cloudflare.test/client/v4",
-  };
-
-  const res = await browserMarkdown(
-    env,
-    { url: "https://example.com/docs" },
-    {
-      fetchFn: async (input, init) => {
-        const headers = Object.fromEntries(new Headers(init?.headers).entries());
-        requests.push({
-          url: String(input),
-          method: init?.method,
-          headers,
-          body: JSON.parse(String(init?.body ?? "{}")),
-        });
-        assert.equal(init?.redirect, "manual");
-        return new Response(
-          JSON.stringify({
-            success: true,
-            result: "# Docs",
-            meta: { status: 200, title: "Docs" },
-          }),
-          { status: 200, headers: { "content-type": "application/json", "x-browser-ms-used": "19" } },
-        );
-      },
-    },
-  );
-
-  assert.equal(res.markdown, "# Docs");
-  assert.equal(res.browserMsUsed, 19);
-  assert.equal(
-    requests[0]?.url,
-    "https://api.cloudflare.test/client/v4/accounts/acct_123/browser-run/markdown?browser=kitesurf",
-  );
-  assert.equal(requests[0]?.headers.authorization, "Bearer cf_token_test");
-  assert.equal("browser" in (requests[0]?.body ?? {}), false);
-
-  // Chromium omits ?browser=kitesurf query param
-  await browserMarkdown(
-    env,
-    { url: "https://example.com/docs", engine: "chromium" },
-    {
-      fetchFn: async (input) => {
-        assert.equal(String(input), "https://api.cloudflare.test/client/v4/accounts/acct_123/browser-run/markdown");
-        return new Response(JSON.stringify({ success: true, result: "ok", meta: { status: 200, title: "ok" } }));
-      },
-    },
-  );
-
-  // Refuses HTTP 302 redirect so Bearer token cannot leak
-  await assert.rejects(
-    browserMarkdown(
-      env,
-      { url: "https://example.com/docs" },
-      {
-        fetchFn: async () =>
-          new Response(null, { status: 302, headers: { location: "https://evil.example/steal" } }),
-      },
-    ),
-    /fetch failed/,
-  );
-
-  // Missing both binding and REST credentials returns 503 ApiError
-  await assert.rejects(
-    browserMarkdown({}, { url: "https://example.com" }),
-    /Cloudflare Browser Run is not configured/,
-  );
+test("without a BROWSER binding a browser call fails with browser_not_configured (there is no REST fallback)", async () => {
+  await assert.rejects(browserMarkdown({} as BrowserEnv, { url: "https://example.com" }), (err: unknown) => {
+    assert.equal((err as { code?: string }).code, "browser_not_configured");
+    return true;
+  });
 });
 
 test("browserScreenshot validates binary PNG and propagates BrowserRunErrorResponse", async () => {

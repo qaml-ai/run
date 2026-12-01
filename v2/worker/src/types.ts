@@ -8,6 +8,8 @@ import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
+import type { BrowserConfig } from "./browser.ts";
+import type { SearchConfig } from "./pi/web-search.ts";
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
@@ -47,7 +49,18 @@ export interface Env {
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;
-  BROWSER?: BrowserRun;
+  /**
+   * Cloudflare Browser Run. The code assumes it is bound and uses only `quickAction`, all of it in
+   * `worker/src/bindings/browser.ts`; self-hosters bind the CDP shim in `v2/self-host/` in its place.
+   */
+  BROWSER: BrowserRun;
+  /**
+   * Workers AI. The code assumes it is bound and uses only `websearch` (Cloudflare Web Search), all of it in
+   * `worker/src/bindings/ai-search.ts`; self-hosters bind the search shim in `v2/self-host/` in its place.
+   */
+  AI: Pick<Ai, "websearch">;
+  /** The AI Gateway `env.AI.websearch` runs through (optional; unset: `default`, which every Cloudflare account has). */
+  CF_AI_GATEWAY_ID?: string;
   SVG_RENDERER?: Fetcher;
   EVENTS_QUEUE?: Queue<QueueMessagePayload>;
   TENANT_DO: DurableObjectNamespace<TenantDO>;
@@ -91,10 +104,6 @@ export interface Env {
   TOOL_IDENTITY_PRIVATE_JWK?: string;
   DEFAULT_MODEL?: string;
   BROWSER_DEFAULT_ENGINE?: string;
-  CLOUDFLARE_ACCOUNT_ID?: string;
-  CLOUDFLARE_BROWSER_RUN_TOKEN?: string;
-  CLOUDFLARE_API_TOKEN?: string;
-  CLOUDFLARE_BROWSER_RUN_BASE_URL?: string;
   OPENAI_API_KEY?: string;
   AZURE_OPENAI_SOL_ENDPOINT?: string;
   AZURE_OPENAI_SOL_API_KEY?: string;
@@ -106,7 +115,9 @@ export interface Env {
   ANTHROPIC_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
-  /** web_search on the platform's keys, tried in this order (`v2/worker/src/pi/web-search.ts`). */
+  /** web_search's default provider (`v2/worker/src/pi/web-search.ts`); unset: cloudflare-ceramic. */
+  WEB_SEARCH_DEFAULT_PROVIDER?: string;
+  /** Platform keys of the direct web_search providers `exa`, `brave` and `parallel`. */
   EXA_API_KEY?: string;
   BRAVE_SEARCH_API_KEY?: string;
   PARALLEL_API_KEY?: string;
@@ -324,6 +335,10 @@ export interface AgentConfig {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
   dreaming: DreamingConfig;
+  /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine) or the account's own `cdp` browser. */
+  browser?: BrowserConfig;
+  /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
+  search?: SearchConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -350,6 +365,10 @@ export interface AgentUpsertInput {
   compactThresholdTokens?: number;
   compactOnIdle?: Partial<CompactOnIdleConfig> | null;
   dreaming?: Partial<DreamingConfig>;
+  /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
+  browser?: BrowserConfig | null;
+  /** `{ provider?, fallback? }` for web_search; `null` clears it. */
+  search?: SearchConfig | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;
@@ -384,9 +403,16 @@ export interface RunUsage {
   vmMs: number;
   /** Wall-clock ms the run spent in `running` status (not queued / input_required); billed at AGENT_TIME_USD_PER_HOUR (not metered while parked on a signal). */
   agentMs?: number;
-  /** web_search calls a provider answered on the platform's keys, and what they cost (included in `costUsd`). */
+  /** web_search calls a provider answered, and what they cost (included in `costUsd`; $0 on the tenant's own key). */
   webSearches?: number;
   webSearchUsd?: number;
+  /**
+   * Browser tool calls (Browser Run responses), the browser time Cloudflare reported for them, and what it cost at
+   * the engine's per-hour price (included in `costUsd`; Kitesurf is $0 while in beta).
+   */
+  browserCalls?: number;
+  browserMs?: number;
+  browserUsd?: number;
   byok?: boolean;
 }
 

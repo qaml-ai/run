@@ -2674,7 +2674,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search">> & {
+      browser?: AgentConfig["browser"] | null;
+      search?: AgentConfig["search"] | null;
       id: string;
       tenantId: string;
       key: string;
@@ -2752,6 +2754,12 @@ export class AgentDO extends DurableObject<Env> {
         enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
         idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
       },
+      ...((incoming.browser !== undefined ? incoming.browser : existing?.browser)
+        ? { browser: (incoming.browser !== undefined ? incoming.browser : existing?.browser)! }
+        : {}),
+      ...((incoming.search !== undefined ? incoming.search : existing?.search)
+        ? { search: (incoming.search !== undefined ? incoming.search : existing?.search)! }
+        : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
@@ -3079,6 +3087,8 @@ export class AgentDO extends DurableObject<Env> {
         : {}),
       ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
       dreaming: cfg.dreaming,
+      ...(cfg.browser ? { browser: cfg.browser } : {}),
+      ...(cfg.search ? { search: cfg.search } : {}),
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,

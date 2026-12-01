@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+/**
+ * Reports, at deploy time, which optional Cloudflare products a Worker config turns on and what `web_search` and the
+ * browser tools will use, and fails on a config that cannot work (for example a Cloudflare search default without
+ * the AI binding, or an unknown default engine). Secrets are not visible here, so anything that depends on one is reported as
+ * "needs secret X", never assumed.
+ *
+ *   node --experimental-strip-types scripts/check-worker-config.ts worker/wrangler.production.jsonc [more configs...]
+ *
+ * Exit code 1 when any config has an error. Output is one block per config; `--json` prints the reports as JSON.
+ */
+import { readFileSync } from "node:fs";
+import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
+
+export interface ConfigReport {
+  config: string;
+  errors: string[];
+  notes: string[];
+}
+
+/** JSONC to JSON: drops // and /* *\/ comments outside strings, and trailing commas. */
+export function parseJsonc(text: string): Record<string, unknown> {
+  let out = "";
+  let i = 0;
+  let inString = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === "\\") {
+        out += text[i + 1] ?? "";
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1")) as Record<string, unknown>;
+}
+
+function binding(config: Record<string, unknown>, key: string): string | undefined {
+  const raw = config[key] as { binding?: unknown } | undefined;
+  return raw && typeof raw.binding === "string" ? raw.binding : undefined;
+}
+
+/** A service binding named `name` (the self-host shims bind AI and BROWSER this way): its entrypoint, or undefined. */
+function serviceBinding(config: Record<string, unknown>, name: string): string | undefined {
+  const services = Array.isArray(config.services) ? (config.services as Array<{ binding?: unknown; entrypoint?: unknown; service?: unknown }>) : [];
+  const hit = services.find((s) => s.binding === name);
+  return hit ? `${String(hit.service)}${typeof hit.entrypoint === "string" ? `#${hit.entrypoint}` : ""}` : undefined;
+}
+
+export function checkWorkerConfig(name: string, config: Record<string, unknown>): ConfigReport {
+  const report: ConfigReport = { config: name, errors: [], notes: [] };
+  const vars = (config.vars ?? {}) as Record<string, unknown>;
+  const str = (k: string) => (typeof vars[k] === "string" ? (vars[k] as string).trim() : "");
+
+  const aiShim = serviceBinding(config, "AI");
+  const ai = binding(config, "ai") ?? (aiShim ? "AI" : undefined);
+  if (ai && ai !== "AI") report.errors.push(`the ai binding must be named "AI" (it is "${ai}")`);
+  const gatewayVar = str("CF_AI_GATEWAY_ID");
+  const gateway = gatewayVar || "default";
+  const gatewayText = gatewayVar ? `gateway "${gatewayVar}" (CF_AI_GATEWAY_ID; create it in the account before deploying)` : `gateway "default" (every account has it; CF_AI_GATEWAY_ID overrides)`;
+  if (!ai && gatewayVar) report.notes.push("CF_AI_GATEWAY_ID is set but there is no AI binding: it is unused");
+  report.notes.push(
+    aiShim
+      ? `Workers AI: AI is the service ${aiShim} (a stand-in; Cloudflare providers answer by SELF_HOST_SEARCH_PROVIDERS: ${str("SELF_HOST_SEARCH_PROVIDERS") || "none mapped"})`
+      : ai
+      ? `Workers AI: bound as AI, ${gatewayText}`
+      : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
+  );
+  const configured = str("WEB_SEARCH_DEFAULT_PROVIDER");
+  if (configured && !isSearchProviderId(configured)) {
+    report.errors.push(`WEB_SEARCH_DEFAULT_PROVIDER is "${configured}", not one of ${SEARCH_PROVIDERS.join(", ")}`);
+  } else {
+    const provider = (configured || DEFAULT_SEARCH_PROVIDER) as (typeof SEARCH_PROVIDERS)[number];
+    const how = configured ? "WEB_SEARCH_DEFAULT_PROVIDER" : "the built-in default";
+    if (isDirectSearchProvider(provider)) {
+      report.notes.push(`web_search default: ${provider} (${how}); needs secret ${SEARCH_KEY_ENV[provider]}, which this check cannot see`);
+    } else if (ai) {
+      report.notes.push(`web_search default: ${provider} (${how}), Cloudflare Web Search through gateway "${gateway}"`);
+    } else if (configured) {
+      report.errors.push(`WEB_SEARCH_DEFAULT_PROVIDER is ${provider}, which needs the AI binding`);
+    } else {
+      report.notes.push(
+        `web_search default: ${provider} (${how}), but there is no AI binding: searches fail with search_not_configured until AI is bound, or set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel`,
+      );
+    }
+  }
+
+  const browserShim = serviceBinding(config, "BROWSER");
+  const browser = binding(config, "browser") ?? (browserShim ? "BROWSER" : undefined);
+  if (browser && browser !== "BROWSER") report.errors.push(`the browser binding must be named "BROWSER" (it is "${browser}")`);
+  const engine = str("BROWSER_DEFAULT_ENGINE");
+  if (engine && engine !== "kitesurf" && engine !== "chromium") report.errors.push(`BROWSER_DEFAULT_ENGINE must be kitesurf or chromium (it is "${engine}")`);
+  report.notes.push(
+    browserShim
+      ? `Browser: BROWSER is the service ${browserShim} (CDP stand-in: kitesurf ${str("BROWSER_KITESURF_CDP_URL") || "not configured"}, chromium ${str("BROWSER_CDP_URL") || "not configured"}), default engine ${engine || "kitesurf"}`
+      : browser
+      ? `Browser: Cloudflare Browser Run bound as BROWSER, default engine ${engine || "kitesurf"}`
+      : "Browser: not bound. The code assumes BROWSER is bound: browser tools on the cloudflare provider fail with browser_not_configured until it is (bind Browser Run, or the self-host BrowserShim)",
+  );
+  return report;
+}
+
+function main(argv: string[]): number {
+  const json = argv.includes("--json");
+  const files = argv.filter((a) => a !== "--json");
+  if (files.length === 0) {
+    console.error("Usage: node --experimental-strip-types scripts/check-worker-config.ts <wrangler.jsonc>... [--json]");
+    return 2;
+  }
+  const reports = files.map((f) => checkWorkerConfig(f, parseJsonc(readFileSync(f, "utf8"))));
+  if (json) console.log(JSON.stringify(reports, null, 2));
+  else {
+    for (const r of reports) {
+      console.log(`== ${r.config}`);
+      for (const n of r.notes) console.log(`  ${n}`);
+      for (const e of r.errors) console.log(`  ERROR: ${e}`);
+    }
+  }
+  return reports.some((r) => r.errors.length > 0) ? 1 : 0;
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) process.exit(main(process.argv.slice(2)));

@@ -106,11 +106,14 @@ Set `AZURE_OPENAI_SOL_ENDPOINT` to the Azure resource serving the
 selecting `azure/gpt-6.2-sol` as the Worker default. The same route serves
 explicit model requests and uses low reasoning effort.
 
-`web_search` runs on the platform's search keys, tried in order: `EXA_API_KEY`
-(Exa), `BRAVE_SEARCH_API_KEY` (Brave Web Search) and `PARALLEL_API_KEY`
-(Parallel). A provider without a key is skipped and one that fails falls through
-to the next. With none set the tool answers the model that search is not
-configured. Each answered search is billed at its provider's price
+`web_search` asks one named provider: the agent's `search.provider`, else
+`WEB_SEARCH_DEFAULT_PROVIDER` (production: `cloudflare-ceramic`, Cloudflare Web
+Search through the `AI` binding and the account's `default` AI Gateway, or the
+one `CF_AI_GATEWAY_ID` names), else
+`cloudflare-ceramic`. The direct providers `exa`, `brave` and `parallel` use the
+platform's `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` and `PARALLEL_API_KEY`, or a
+tenant's own key. There is no automatic chain: an agent's `search.fallback`
+opts into one. Each answered search is billed at its provider's price
 (`docs/pricing.md`). Set `ANTHROPIC_API_KEY` to send Managed Agents `claude-*`
 models straight to Anthropic; without it they go through OpenRouter.
 

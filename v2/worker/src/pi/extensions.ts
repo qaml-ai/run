@@ -44,6 +44,8 @@ import {
   assertScreenshotPathExtension,
   BROWSER_TOOL_SCHEMAS,
   executeBrowserTool,
+  type BrowserProvider,
+  type BrowserUsage,
 } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret } from "../crypto.ts";
@@ -1903,6 +1905,10 @@ export interface CamelRunBrowserExtensionOptions {
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
+  /** MONEY: each Browser Run response of a tool call (its engine and reported browser time), for billing. */
+  onBrowserUsage?: (usage: BrowserUsage, callId: string) => void;
+  /** The agent's browser provider (its `browser` setting), resolved per call; default Cloudflare Browser Run. */
+  getBrowserProvider?: () => Promise<BrowserProvider>;
 }
 
 export function createCamelRunBrowserExtension(
@@ -1913,13 +1919,16 @@ export function createCamelRunBrowserExtension(
       name: schema.name,
       description: schema.description,
       parameters: schema.parameters,
-      async execute(args, _api, context) {
+      async execute(args, api, context) {
+        const provider = options.getBrowserProvider ? await options.getBrowserProvider() : undefined;
         const result = await executeBrowserTool(
           options.env,
           schema.name as Parameters<typeof executeBrowserTool>[1],
           (args ?? {}) as Record<string, unknown>,
           {
             signal: context.abortSignal,
+            ...(provider ? { provider } : {}),
+            onUsage: (usage) => options.onBrowserUsage?.(usage, api.callId),
             saveScreenshot: async ({ path: rawPath, contentType, base64, url }) => {
               const path = normalizeRepoPath(rawPath);
               assertScreenshotPathExtension(path, contentType);
@@ -1947,7 +1956,7 @@ export function createCamelRunBrowserExtension(
     name: "camelrun-browser",
     namespace: {
       name: "browser",
-      description: "Cloudflare Browser Run navigation, extraction, markdown, and screenshots",
+      description: "Browser navigation, extraction, markdown, and screenshots (Cloudflare Browser Run, or the account's own CDP browser)",
     },
     tools,
   });
@@ -2025,6 +2034,8 @@ async function upsertChildAgent(
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
     tools?: AgentUpsertInput["tools"];
     mcpServers?: AgentUpsertInput["mcpServers"];
+    browser?: AgentConfig["browser"];
+    search?: AgentConfig["search"];
     definitionSlug?: string | null;
     spendLimitUsd?: number;
     repoId: string | null;
@@ -2070,6 +2081,8 @@ async function upsertChildAgent(
     compactOnIdle: opts.compactOnIdle,
     tools: opts.tools,
     mcpServers: opts.mcpServers,
+    ...(opts.browser ? { browser: opts.browser } : {}),
+    ...(opts.search ? { search: opts.search } : {}),
     ...(opts.spendLimitUsd !== undefined ? { spendLimitUsd: opts.spendLimitUsd } : {}),
     repoId: opts.repoId,
     lineage: opts.lineage,
@@ -2262,6 +2275,9 @@ export function createCamelRunDelegateExtension(
           defCfg?.compactOnIdle !== undefined ? defCfg.compactOnIdle : config.compactOnIdle,
         tools: defCfg?.tools,
         mcpServers: defCfg?.mcpServers,
+        // The child searches and browses where its definition says, else where its parent does.
+        browser: (defCfg?.browser ?? undefined) || config.browser,
+        search: (defCfg?.search ?? undefined) || config.search,
         definitionSlug: defEntry?.slug ?? null,
         spendLimitUsd: childSpendLimit,
         repoId: childRepoId,

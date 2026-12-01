@@ -100,10 +100,12 @@ jobs:
         working-directory: v2
         run: |
           npm run typecheck
+          npm run check:config
           npm run build:worker
           npm run build:ingress
           npm run build:svg-renderer
           npm run build:codemode-sandbox
+          npm run build:self-host
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs \
             npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod
           wasm_count=$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l)

@@ -66,6 +66,8 @@ import {
   servePerAgentMcp,
 } from "./hosted-mcp.ts";
 import { listV2Models } from "./models.ts";
+import { normalizeBrowserConfig } from "./browser.ts";
+import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
 import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
@@ -446,7 +448,7 @@ const ALLOWED_API_STYLES = new Set([
   "gemini",
 ]);
 
-function parseProviderUpsertBody(body: {
+function parseProviderUpsertBody(provider: string, body: {
   apiKey?: unknown;
   baseUrl?: unknown;
   modelAliases?: unknown;
@@ -471,7 +473,21 @@ function parseProviderUpsertBody(body: {
       }
     }
   }
-  if (!apiKey && (!headers || Object.keys(headers).length === 0)) {
+  const baseUrlText = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+  if (provider === "exa" || provider === "brave" || provider === "parallel") {
+    // A web_search provider: a key (or headers) and optionally an https endpoint of the tenant's own; nothing model-shaped.
+    if (body.modelAliases !== undefined || body.apiStyle !== undefined) {
+      throw new ApiError(400, "invalid_request", `${provider} is a web_search provider: \`modelAliases\` and \`apiStyle\` do not apply`);
+    }
+    if (baseUrlText && !/^https:\/\//i.test(baseUrlText) && !/^http:\/\/127\.0\.0\.1:\d+/.test(baseUrlText)) {
+      throw new ApiError(400, "invalid_request", `${provider}'s \`baseUrl\` must be an https URL`);
+    }
+  }
+  if (provider === "cdp") {
+    // A tenant's own browser: the DevTools WebSocket URL is the record; a token goes in apiKey (as {apiKey} in the
+    // URL, or Bearer) or headers, both sealed. An unauthenticated endpoint (a private Chrome container) needs neither.
+    if (!baseUrlText) throw new ApiError(400, "invalid_request", "a cdp provider needs `baseUrl`: the browser's DevTools WebSocket URL");
+  } else if (!apiKey && (!headers || Object.keys(headers).length === 0)) {
     throw new ApiError(400, "invalid_request", "`apiKey` or non-empty `headers` is required");
   }
   const aliases = body.modelAliases;
@@ -506,7 +522,7 @@ app.put("/v2/providers/:provider", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth);
   const provider = c.req.param("provider").toLowerCase();
-  const parsed = parseProviderUpsertBody(await c.req.json());
+  const parsed = parseProviderUpsertBody(provider, await c.req.json());
   const out = await getTenantStub(c.env, auth.tenantId).setProviderSecret(
     provider,
     parsed.apiKey,
@@ -542,7 +558,7 @@ app.put("/v2/key-scopes/:scope/providers/:provider", async (c) => {
     throw new ApiError(400, "invalid_request", "Key scope must be 1-100 characters");
   }
   const provider = c.req.param("provider").toLowerCase();
-  const parsed = parseProviderUpsertBody(await c.req.json());
+  const parsed = parseProviderUpsertBody(provider, await c.req.json());
   const out = await getTenantStub(c.env, auth.tenantId).setProviderSecret(
     provider,
     parsed.apiKey,
@@ -665,6 +681,16 @@ app.put("/v2/definitions/:slug", async (c) => {
     } else {
       config.language = normalizedLanguage;
     }
+  }
+  if (config.browser !== undefined) {
+    const normalized = normalizeBrowserConfig(config.browser);
+    if (normalized === null) delete config.browser;
+    else config.browser = normalized;
+  }
+  if (config.search !== undefined) {
+    const normalized = normalizeSearchConfig(config.search);
+    if (normalized === null) delete config.search;
+    else config.search = normalized;
   }
   if (config.compactOnIdle !== undefined) {
     const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
@@ -1231,6 +1257,12 @@ app.put("/v2/agents/:key", async (c) => {
   if (input.approvalRequired !== undefined) {
     input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
   }
+  if (input.browser !== undefined) {
+    input.browser = normalizeBrowserConfig(input.browser);
+  }
+  if (input.search !== undefined) {
+    input.search = normalizeSearchConfig(input.search);
+  }
   if (input.compactThresholdTokens !== undefined) {
     if (
       typeof input.compactThresholdTokens !== "number" ||
@@ -1343,6 +1375,18 @@ app.put("/v2/agents/:key", async (c) => {
               ? normalizeCompactOnIdleConfig(defCfg.compactOnIdle)
               : undefined,
         dreaming: dreamingCfg,
+        browser:
+          input.browser !== undefined
+            ? input.browser
+            : defCfg?.browser !== undefined && defCfg.browser !== null
+              ? normalizeBrowserConfig(defCfg.browser)
+              : undefined,
+        search:
+          input.search !== undefined
+            ? input.search
+            : defCfg?.search !== undefined && defCfg.search !== null
+              ? normalizeSearchConfig(defCfg.search)
+              : undefined,
       },
       hasInitialPrompt
         ? {

@@ -24,6 +24,16 @@ Standard error envelope:
 - `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit } }`
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }` (AES-GCM sealed with `VAULT_SECRET` in D1)
+  - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
+    (or `headers`, and an optional https `baseUrl` of its own) for that `web_search` provider. A search on it uses
+    that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
+    and, without one, fails with `search_provider_key_missing`; an agent without a key scope and with no record uses
+    the platform's key at the platform price. Cloudflare's providers (`cloudflare-*`) always run on camelRun's account.
+  - `PUT /v2/providers/cdp` (or `/v2/key-scopes/:scope/providers/cdp`): the account's own browser, for agents with
+    `browser: { provider: "cdp" }`. `baseUrl` is its DevTools WebSocket URL (`wss://…/devtools/browser`, a public
+    host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
+    sent as `Authorization: Bearer`; `headers` go on the WebSocket upgrade. Keep tokens in `apiKey` or `headers`
+    (sealed), not in `baseUrl` (listed by `GET /v2/providers`).
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, usage: [...] }`
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
@@ -78,6 +88,23 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
+  - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
+    clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
+    can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's
+    own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
+    pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
+    `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
+    which `provider` and `engine` answered. A definition can set it too.
+  - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
+    `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
+    default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
+    A search goes to that provider only; `fallback` (up to 5, opt-in) is tried in order after it fails, and the result
+    then has `fallbackFrom: [{ provider, code, message }]`. With nothing left the tool fails with a coded message:
+    `search_provider_failed` (the provider answered an error or timed out; its message, scrubbed of the query and
+    secrets), `search_provider_not_configured` (no key for a direct provider), `search_not_configured` (Cloudflare
+    Web Search needs the `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider). Cloudflare Web Search
+    runs through the account's `default` AI Gateway unless `CF_AI_GATEWAY_ID` names another. The `cloudflare-*`
+    providers are billed to the platform for every agent, key-scoped ones included (they have no tenant key).
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
@@ -133,7 +160,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
-  A run that searched has `webSearches` and `webSearchUsd` (Exa $0.007, Brave $0.005, Parallel $0.001 a search,
+  A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
+  `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
+  tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
+  Run reported) and `browserUsd` (Chromium $0.09 per browser-hour from the first millisecond, Kitesurf $0 in beta;
   included in `costUsd`).
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`

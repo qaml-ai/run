@@ -35,6 +35,14 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import {
+  browserCostUsd,
+  cdpBrowserProvider,
+  cdpEndpointFromRecord,
+  cloudflareBrowserProvider,
+  type BrowserProvider,
+  type BrowserUsage,
+} from "../browser.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -84,7 +92,14 @@ import {
 } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
-import { webSearch, type SearchProviderId } from "./web-search.ts";
+import {
+  platformSearchCredentials,
+  resolveSearchPlan,
+  webSearch,
+  WebSearchError,
+  type SearchCredentialResolver,
+  type SearchProviderId,
+} from "./web-search.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -407,6 +422,8 @@ export class PiAgentEngine {
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
+  /** The key scope the models were last built for (the run's, else the agent's); undefined until the first build. */
+  private currentKeyScope: string | null | undefined = undefined;
   private activeTracker: ActiveRunTracker | null = null;
   private rootReady = false;
   private historyIndexesReady = false;
@@ -956,10 +973,17 @@ export class PiAgentEngine {
    * still shown in the run's usage). Outside a run it is owed on its own.
    */
   private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
-    if (!Number.isFinite(priceUsd) || priceUsd <= 0) return;
+    if (!Number.isFinite(priceUsd) || priceUsd < 0) return;
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
     const tracker = this.getOrRehydrateActiveTracker();
+    if (priceUsd === 0) {
+      // On the tenant's own key: counted, never billed.
+      if (!tracker) return;
+      tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
+      this.persistTrackerProgress(tracker);
+      return;
+    }
     const owedSeparately = !tracker || tracker.usage.byok === true;
     if (owedSeparately) {
       const owed: OwedSettlement = {
@@ -986,6 +1010,126 @@ export class PiAgentEngine {
     tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
     this.renewConcurrencySlotIfDue(tracker);
     this.persistTrackerProgress(tracker);
+  }
+
+  /**
+   * MONEY: one Browser Run response of a browser tool call, billed by its engine's per-hour price on the browser time
+   * Cloudflare reported (`X-Browser-Ms-Used`). It is a platform cost whatever the run's model billing is, settled the way
+   * a web search is: in a platform-billed run it joins `costUsd`; a BYOK run (or no run) owes it as its own settlement.
+   * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
+   * guessed.
+   */
+  private recordBrowserUsage(usage: BrowserUsage, callId: string): void {
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return;
+    const tracker = this.getOrRehydrateActiveTracker();
+    const ms = usage.browserMsUsed;
+    if (ms === undefined && usage.billing === "platform") {
+      console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
+      recordCamelRunAnalytics(this.host.env.ANALYTICS, {
+        event: "browser_ms_unreported",
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        model: `browser:${usage.engine}`,
+      });
+    }
+    // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed.
+    const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms);
+    if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
+      const owed: OwedSettlement = {
+        refId: `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`,
+        tenantId: cfg.tenantId,
+        kind: "browser",
+        input: {
+          responseCount: 0,
+          model: `browser:${usage.engine}`,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: 0,
+          costUsd: priceUsd,
+          note: `Browser (${usage.engine}, ${ms} ms) ${cfg.key} (${cfg.id})`,
+          agentId: cfg.id,
+          ...(tracker?.actor ? { actor: tracker.actor } : {}),
+        },
+      };
+      this.host.ctx.waitUntil(this.owe(owed));
+    }
+    if (!tracker) return;
+    tracker.usage.browserCalls = (tracker.usage.browserCalls ?? 0) + 1;
+    if (ms !== undefined) tracker.usage.browserMs = (tracker.usage.browserMs ?? 0) + ms;
+    if (priceUsd > 0) {
+      tracker.usage.browserUsd = Number(((tracker.usage.browserUsd ?? 0) + priceUsd).toFixed(8));
+      tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+    }
+    this.renewConcurrencySlotIfDue(tracker);
+    this.persistTrackerProgress(tracker);
+  }
+
+  /**
+   * The agent's browser: Cloudflare Browser Run (default, with its `browser.engine` as the default engine), or with
+   * `browser: { provider: "cdp" }` the tenant's own `cdp` provider record (the key scope's when the run has one). A
+   * missing record is an error, never camelRun's browser in its place.
+   */
+  private async browserProviderFor(cfg: AgentConfig): Promise<BrowserProvider> {
+    const setting = cfg.browser;
+    if (!setting || setting.provider === "cloudflare") {
+      return cloudflareBrowserProvider(this.host.env, setting?.engine ? { defaultEngine: setting.engine } : {});
+    }
+    const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
+    let cred;
+    try {
+      cred = await getTenantStub(this.host.env, cfg.tenantId).getProviderSecret("cdp", scope);
+    } catch (error) {
+      console.error({ message: "cdp provider lookup failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
+      throw new ApiError(503, "browser_provider_lookup_failed", "browser_provider_lookup_failed: could not read this account's cdp browser record; try again");
+    }
+    if (!cred) {
+      const where = scope ? `key scope '${scope}'` : "this account";
+      const route = scope ? `/v2/key-scopes/${scope}/providers/cdp` : "/v2/providers/cdp";
+      throw new ApiError(
+        400,
+        "browser_provider_not_configured",
+        `browser_provider_not_configured: this agent's browser is provider "cdp", but ${where} has no cdp provider record (PUT ${route} with the browser's DevTools WebSocket URL as baseUrl). camelRun's own browser is not used in its place.`,
+      );
+    }
+    return cdpBrowserProvider(cdpEndpointFromRecord(cred, this.host.env));
+  }
+
+  /**
+   * Direct search providers' credentials, decided as model keys are: the tenant's own record for the provider (the
+   * run's key scope's when it has one) is used with $0 billing, and a record never borrows a platform key (headers-only
+   * records send only their headers). With no record, an unscoped agent uses the platform key at the platform price;
+   * a key scope never uses a platform key.
+   */
+  private searchCredentials(cfg: AgentConfig): SearchCredentialResolver {
+    const env = this.host.env;
+    const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
+    const platform = platformSearchCredentials(env);
+    return async (id) => {
+      let rec;
+      try {
+        rec = await getTenantStub(env, cfg.tenantId).getProviderSecret(id, scope);
+      } catch (error) {
+        // Treating a failed lookup as "no tenant key" would silently put a BYOK tenant on the platform's key.
+        console.error({ message: "search provider key lookup failed", provider: id, error: error instanceof Error ? error.message : String(error) });
+        throw new WebSearchError("search_provider_lookup_failed", `could not read the account's ${id} key; try again`, id);
+      }
+      if (rec) {
+        const headers = rec.headers && Object.keys(rec.headers).length > 0 ? rec.headers : undefined;
+        if (!rec.apiKey && !headers) {
+          throw new WebSearchError("search_provider_key_missing", `the ${scope ? `key scope '${scope}'` : "account"}'s ${id} record has no key or headers`, id);
+        }
+        return { source: "tenant", apiKey: rec.apiKey, ...(headers ? { headers } : {}), baseUrl: rec.baseUrl };
+      }
+      if (scope) {
+        throw new WebSearchError(
+          "search_provider_key_missing",
+          `key scope '${scope}' has no ${id} key (PUT /v2/key-scopes/${scope}/providers/${id}); a key scope never uses the platform's key`,
+          id,
+        );
+      }
+      return platform(id);
+    };
   }
 
   private reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
@@ -1130,7 +1274,7 @@ export class PiAgentEngine {
       defineTool({
         name: "web_search",
         description:
-          "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known); read a page further with web_fetch.",
+          "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known) and the provider that answered; read a page further with web_fetch.",
         parameters: obj(
           {
             query: str({ description: "Search query" }),
@@ -1139,14 +1283,27 @@ export class PiAgentEngine {
           { open: true },
         ),
         execute: async (args, api, context) => {
-          // Throws WebSearchError (the model sees its message) when no provider is configured or all of them failed.
-          const outcome = await webSearch(this.host.env, args, { signal: context.abortSignal });
+          // One named provider (the agent's search.provider, else WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic),
+          // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
+          // message) when the listed providers failed.
+          const plan = resolveSearchPlan(this.host.env, this.host.getConfig().search);
+          const outcome = await webSearch(this.host.env, args, plan, {
+            signal: context.abortSignal,
+            credentials: this.searchCredentials(this.host.getConfig()),
+          });
           this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId);
           return {
             output: [
               {
                 type: "text",
-                text: JSON.stringify({ query: outcome.query, provider: outcome.provider, results: outcome.results }),
+                text: JSON.stringify({
+                  query: outcome.query,
+                  provider: outcome.provider,
+                  ...(outcome.billing === "tenant" ? { key: "account" } : {}),
+                  ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
+                  ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
+                  results: outcome.results,
+                }),
               },
             ],
           };
@@ -1433,6 +1590,8 @@ export class PiAgentEngine {
           ensureRepo: () => this.host.ensureAgentRepository(),
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
+          onBrowserUsage: (usage, callId) => this.recordBrowserUsage(usage, callId),
+          getBrowserProvider: () => this.browserProviderFor(this.host.getConfig()),
         }),
       );
     }
@@ -2092,6 +2251,7 @@ export class PiAgentEngine {
     },
   ): Promise<void> {
     const keyScope = opts?.keyScope !== undefined ? opts.keyScope : (cfg.keyScope ?? null);
+    this.currentKeyScope = keyScope;
     const prefetchedCredentials: Record<string, import("../types.ts").ProviderCredentials | null> = {};
     if (opts?.hints?.prefetchedProvider) {
       const ref = parsePiModelRef(opts.hints.prefetchedProvider.model, this.host.env);

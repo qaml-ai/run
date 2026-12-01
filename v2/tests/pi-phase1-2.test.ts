@@ -210,6 +210,8 @@ function makeBaseEnv(overrides?: Partial<Env>): Env {
     CAMELFS_URL: "http://127.0.0.1:8790",
     TENANT_DO: undefined as unknown as Env["TENANT_DO"],
     AGENT_DO: undefined as unknown as Env["AGENT_DO"],
+    BROWSER: undefined as unknown as Env["BROWSER"],
+    AI: undefined as unknown as Env["AI"],
     ...overrides,
   };
 }

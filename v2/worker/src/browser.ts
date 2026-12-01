@@ -1,23 +1,21 @@
 import { Buffer } from "node:buffer";
-import { fetchWithoutRedirects, type Fetcher as RedirectSafeFetcher } from "./lib/no-redirect.ts";
+import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
+import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
 import { FILE_LIMITS } from "./lib/limits.ts";
-import { ApiError, type Env, type LlmToolSchema } from "./types.ts";
+import { ApiError, type Env, type LlmToolSchema, type ProviderCredentials } from "./types.ts";
 
 export type BrowserEngine = "kitesurf" | "chromium";
+/** Who runs the browser: Cloudflare Browser Run (camelRun's, billed by engine), or a tenant's own over CDP. */
+export type BrowserProviderId = "cloudflare" | "cdp";
+export const BROWSER_PROVIDERS: readonly BrowserProviderId[] = ["cloudflare", "cdp"];
+/** The engine a result reports: a Browser Run engine, or `cdp` for a tenant's own browser (whatever it runs). */
+export type BrowserResultEngine = BrowserEngine | "cdp";
 export type BrowserExtractMode = "scrape" | "links" | "content" | "accessibilityTree";
 export type BrowserScreenshotFormat = "png" | "jpeg" | "webp";
 export type BrowserWaitUntil = BrowserRunLifecycleEvent;
 
-export type BrowserEnv = Pick<
-  Env,
-  | "BROWSER"
-  | "BROWSER_DEFAULT_ENGINE"
-  | "CLOUDFLARE_ACCOUNT_ID"
-  | "CLOUDFLARE_BROWSER_RUN_TOKEN"
-  | "CLOUDFLARE_API_TOKEN"
-  | "CLOUDFLARE_BROWSER_RUN_BASE_URL"
->;
+export type BrowserEnv = Pick<Env, "BROWSER" | "BROWSER_DEFAULT_ENGINE"> & { CAMELFS_BACKEND?: string; STRIPE_MODE?: string };
 
 export class BrowserBlockedUrlError extends ApiError {
   constructor(message: string) {
@@ -41,8 +39,6 @@ export const BROWSER_LIMITS = Object.freeze({
   maxLinks: 500,
   maxScreenshotBytes: 15 * 1024 * 1024,
 });
-
-const DEFAULT_CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const VALID_WAIT_UNTIL = new Set<BrowserWaitUntil>([
   "load",
@@ -282,9 +278,11 @@ export function resolveBrowserEngine(
   env?: Pick<BrowserEnv, "BROWSER_DEFAULT_ENGINE">,
 ): BrowserEngine {
   if (requested === undefined || requested === null || requested === "") {
+    // Kitesurf is the default engine everywhere; BROWSER_DEFAULT_ENGINE can change it for a deployment.
     const envDefault = env?.BROWSER_DEFAULT_ENGINE?.trim().toLowerCase();
+    if (!envDefault || envDefault === "kitesurf") return "kitesurf";
     if (envDefault === "chromium") return "chromium";
-    return "kitesurf";
+    throw new ApiError(500, "invalid_browser_engine", `BROWSER_DEFAULT_ENGINE is '${envDefault}': expected "kitesurf" or "chromium"`);
   }
   if (requested === "kitesurf" || requested === "chromium") {
     return requested;
@@ -334,7 +332,8 @@ export interface BrowserMarkdownResult {
   finalUrl?: string;
   title?: string;
   status?: number;
-  engine: BrowserEngine;
+  provider: BrowserProviderId;
+  engine: BrowserResultEngine;
   markdown: string;
   truncated: boolean;
   browserMsUsed?: number;
@@ -342,7 +341,8 @@ export interface BrowserMarkdownResult {
 
 export interface BrowserScreenshotResult {
   url: string;
-  engine: BrowserEngine;
+  provider: BrowserProviderId;
+  engine: BrowserResultEngine;
   contentType: "image/png" | "image/jpeg" | "image/webp";
   width: number;
   height: number;
@@ -356,7 +356,8 @@ export interface BrowserSnapshotResult {
   finalUrl?: string;
   title?: string;
   status?: number;
-  engine: BrowserEngine;
+  provider: BrowserProviderId;
+  engine: BrowserResultEngine;
   formats: BrowserRunSnapshotFormat[];
   markdown?: string;
   markdownTruncated?: boolean;
@@ -378,17 +379,160 @@ export interface BrowserExtractResult {
   finalUrl?: string;
   title?: string;
   status?: number;
-  engine: BrowserEngine;
+  provider: BrowserProviderId;
+  engine: BrowserResultEngine;
   mode: BrowserExtractMode;
   data: unknown;
   truncated?: boolean;
   browserMsUsed?: number;
 }
 
+/**
+ * MONEY: what Browser Run costs us per browser-hour, by engine, billed on each call's `X-Browser-Ms-Used`
+ * (docs/pricing.md). Cloudflare includes 10 browser-hours a month, then charges $0.09 per browser-hour for Chromium.
+ */
+export const BROWSER_PRICE_USD_PER_HOUR: Record<BrowserEngine, number> = {
+  chromium: 0.09,
+  // Kitesurf is in beta and free (behind per-account limits); its price is TBD. Set it here when Cloudflare announces it.
+  kitesurf: 0,
+};
+
+/** The price of `ms` browser milliseconds on `engine`, in USD (8 decimals). A tenant's own (`cdp`) browser is $0. */
+export function browserCostUsd(engine: BrowserResultEngine, ms: number): number {
+  if (engine === "cdp" || !Number.isFinite(ms) || ms <= 0) return 0;
+  return Number(((BROWSER_PRICE_USD_PER_HOUR[engine] * ms) / 3_600_000).toFixed(8));
+}
+
+/**
+ * One browser call as billed: which provider answered, who pays for it, the engine it ran on and the browser time it
+ * reported (undefined: not reported).
+ */
+export interface BrowserUsage {
+  provider: BrowserProviderId;
+  billing: "platform" | "tenant";
+  engine: BrowserResultEngine;
+  browserMsUsed?: number;
+}
+
+/**
+ * Where browser calls go. `cloudflare` is Browser Run through the `BROWSER` binding (camelRun pays, and bills the
+ * engine's price); `cdp` is a tenant's own browser over the DevTools protocol (the tenant pays its vendor; $0 here).
+ * A call is made on the provider it was given and nowhere else: a failing tenant browser never falls back to ours.
+ */
+export interface BrowserProvider {
+  readonly id: BrowserProviderId;
+  readonly billing: "platform" | "tenant";
+  /** The engine a call runs on (the requested one, else the provider's default); throws on an engine it cannot run. */
+  resolveEngine(requested: unknown): BrowserResultEngine;
+  quickAction(action: QuickActionName, payload: Record<string, unknown>, engine: BrowserResultEngine, opts?: { signal?: AbortSignal }): Promise<Response>;
+}
+
+/** Cloudflare Browser Run, through the `BROWSER` binding. `defaultEngine` (an agent's `browser.engine`) beats `BROWSER_DEFAULT_ENGINE`. */
+export function cloudflareBrowserProvider(env: BrowserEnv, options: { defaultEngine?: BrowserEngine } = {}): BrowserProvider {
+  return {
+    id: "cloudflare",
+    billing: "platform",
+    resolveEngine: (requested) =>
+      resolveBrowserEngine(requested === undefined || requested === null || requested === "" ? options.defaultEngine : requested, env),
+    quickAction: (action, payload, engine) =>
+      // Kitesurf is `browser: "kitesurf"`; Chromium leaves `browser` out (Browser Run rejects any other value).
+      browserRunQuickAction(env, action, engine === "kitesurf" ? { ...payload, browser: "kitesurf" } : payload),
+  };
+}
+
+/** A tenant's own browser over CDP (Browserbase, Steel, Browserless, a Chrome or Kitesurf container). */
+export function cdpBrowserProvider(endpoint: CdpEndpoint, options: { openSocket?: CdpSocketOpener } = {}): BrowserProvider {
+  return {
+    id: "cdp",
+    billing: "tenant",
+    resolveEngine: (requested) => {
+      if (requested === undefined || requested === null || requested === "") return "cdp";
+      throw new ApiError(
+        400,
+        "browser_engine_unsupported",
+        `browser_engine_unsupported: this agent's browser is the account's own CDP browser, so engine '${String(requested)}' cannot be chosen; leave engine out`,
+      );
+    },
+    quickAction: (action, payload, _engine, opts) =>
+      cdpQuickAction(endpoint, action, payload, { signal: opts?.signal, ...(options.openSocket ? { openSocket: options.openSocket } : {}) }),
+  };
+}
+
+/** An agent's `browser` setting: which provider, and for Browser Run, the default engine. */
+export interface BrowserConfig {
+  provider: BrowserProviderId;
+  engine?: BrowserEngine;
+}
+
+/** Validates an agent's or definition's `browser` (400 `invalid_request`); `null` clears it. */
+export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_request", "`browser` must be an object like { provider: \"cloudflare\", engine: \"kitesurf\" } or null");
+  }
+  const o = raw as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    if (k !== "provider" && k !== "engine") throw new ApiError(400, "invalid_request", `\`browser.${k}\` is not a setting (provider, engine)`);
+  }
+  if (o.provider !== "cloudflare" && o.provider !== "cdp") {
+    throw new ApiError(400, "invalid_request", "`browser.provider` must be \"cloudflare\" or \"cdp\"");
+  }
+  if (o.engine !== undefined && o.engine !== "kitesurf" && o.engine !== "chromium") {
+    throw new ApiError(400, "invalid_request", "`browser.engine` must be \"kitesurf\" or \"chromium\"");
+  }
+  if (o.provider === "cdp" && o.engine !== undefined) {
+    throw new ApiError(400, "invalid_request", "`browser.engine` applies to Cloudflare Browser Run only; a cdp browser runs what its vendor runs");
+  }
+  return { provider: o.provider, ...(o.engine ? { engine: o.engine as BrowserEngine } : {}) };
+}
+
+/**
+ * The CDP endpoint of a tenant's `cdp` provider record (`PUT /v2/providers/cdp`): `baseUrl` is the DevTools WebSocket
+ * URL; `apiKey`, when set, replaces `{apiKey}` in it (Steel, Browserbase, Browserless take a token in the URL), or is
+ * sent as `Authorization: Bearer` when there is no placeholder; `headers` go on the WebSocket upgrade. The host must be
+ * public, as a page URL must (loopback is allowed only outside production, for tests).
+ */
+export function cdpEndpointFromRecord(cred: ProviderCredentials, env: BrowserEnv): CdpEndpoint {
+  const template = (cred.baseUrl ?? "").trim();
+  if (!template) {
+    throw new ApiError(400, "browser_provider_not_configured", "browser_provider_not_configured: the cdp provider record has no baseUrl (the browser's DevTools WebSocket URL)");
+  }
+  const apiKey = cred.apiKey ?? "";
+  const url = template.includes("{apiKey}") ? template.split("{apiKey}").join(encodeURIComponent(apiKey)) : template;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ApiError(400, "browser_provider_not_configured", "browser_provider_not_configured: the cdp provider record's baseUrl is not a URL");
+  }
+  if (!/^(wss?|https?):$/.test(parsed.protocol)) {
+    throw new ApiError(400, "browser_provider_not_configured", "browser_provider_not_configured: the cdp baseUrl must be ws://, wss://, http:// or https://");
+  }
+  const testOnly = env.CAMELFS_BACKEND !== "cloudflare" && env.STRIPE_MODE !== "live";
+  if (!(testOnly && parsed.hostname === "127.0.0.1")) {
+    const http = new URL(parsed.toString());
+    http.protocol = parsed.protocol === "wss:" || parsed.protocol === "https:" ? "https:" : "http:";
+    http.username = "";
+    http.password = "";
+    assertSafeBrowserUrl(http.toString());
+  }
+  const headers: Record<string, string> = { ...(cred.headers ?? {}) };
+  if (apiKey && !template.includes("{apiKey}")) headers.Authorization = `Bearer ${apiKey}`;
+  return { url, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
+}
+
 export interface BrowserCallOptions {
   signal?: AbortSignal;
-  fetchFn?: RedirectSafeFetcher;
+  /** Where the call goes (default: Cloudflare Browser Run through `env.BROWSER`). */
+  provider?: BrowserProvider;
+  /**
+   * Called once per Browser Run response, failed ones included, with the engine and its `X-Browser-Ms-Used`.
+   * The caller bills it; a missing header is reported as `browserMsUsed: undefined`, never guessed.
+   */
+  onUsage?: (usage: BrowserUsage) => void;
 }
+
+const providerOf = (env: BrowserEnv, opts?: BrowserCallOptions) => opts?.provider ?? cloudflareBrowserProvider(env);
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
@@ -471,6 +615,13 @@ function extractCloudflareErrorMessage(body: unknown, status: number): string {
   return `Cloudflare Browser Run returned HTTP ${status}`;
 }
 
+/** A provider's own error code (`browser_not_configured`, `browser_timeout`...) when it sent one; else `browser_run_failed`. */
+function errorCodeOf(body: unknown): string {
+  const errors = (body as { errors?: Array<{ code?: unknown }> } | undefined)?.errors;
+  const code = Array.isArray(errors) ? errors[0]?.code : undefined;
+  return typeof code === "string" && /^(browser|invalid)_[a-z_]{1,60}$/.test(code) ? code : "browser_run_failed";
+}
+
 async function throwForFailedResponse(response: Response, action: string): Promise<never> {
   const text = await response.text().catch(() => "");
   let parsed: unknown;
@@ -483,7 +634,7 @@ async function throwForFailedResponse(response: Response, action: string): Promi
     ? extractCloudflareErrorMessage(parsed, response.status)
     : text.trim().slice(0, 300) || `Cloudflare Browser Run ${action} failed (HTTP ${response.status})`;
   const status = response.status >= 400 && response.status < 600 ? response.status : 502;
-  throw new ApiError(status, "browser_run_failed", `browser ${action} failed: ${message}`);
+  throw new ApiError(status, errorCodeOf(parsed), `browser ${action} failed: ${message}`);
 }
 
 function checkResponseMetaFinalUrl(meta?: BrowserRunResponseMeta): void {
@@ -528,56 +679,29 @@ function decodeValidatedImage(
 }
 
 /**
- * Low-level dispatcher for Cloudflare Browser Run Quick Actions.
- *
- * Uses the native Workers `env.BROWSER.quickAction()` binding when bound (zero tokens, lowest latency),
- * passing `{ browser: "kitesurf" }` for Kitesurf or omitting `browser` for Chromium.
- * Falls back to the Cloudflare Browser Run REST API (`/accounts/:id/browser-run/:action?browser=kitesurf`)
- * via `fetchWithoutRedirects` when `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_BROWSER_RUN_TOKEN` (or `CLOUDFLARE_API_TOKEN`)
- * are configured.
+ * Sends one Quick Action to the call's provider (Browser Run through `env.BROWSER` unless the caller chose a tenant's
+ * CDP browser), reports its browser time for billing, and refuses a page that ended on a blocked URL.
  */
 async function invokeQuickAction(
   env: BrowserEnv,
-  action: "markdown" | "screenshot" | "snapshot" | "scrape" | "links" | "content" | "accessibilityTree",
+  action: QuickActionName,
   payload: Record<string, unknown>,
-  engine: BrowserEngine,
+  engine: BrowserResultEngine,
   opts?: BrowserCallOptions,
 ): Promise<Response> {
-  // 1. Primary path: Native Cloudflare Workers Browser Run binding
-  if (env.BROWSER && typeof env.BROWSER.quickAction === "function") {
-    const bindingPayload =
-      engine === "kitesurf"
-        ? { ...payload, browser: "kitesurf" as const }
-        : { ...payload };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return env.BROWSER.quickAction(action as any, bindingPayload as any);
+  const provider = providerOf(env, opts);
+  const response = await provider.quickAction(action, payload, engine, { signal: opts?.signal });
+  opts?.onUsage?.({ provider: provider.id, billing: provider.billing, engine, browserMsUsed: parseBrowserMsUsed(response) });
+  const finalUrl = response.headers.get("x-browser-final-url");
+  if (finalUrl) {
+    try {
+      assertSafeBrowserUrl(finalUrl);
+    } catch (err) {
+      await response.body?.cancel().catch(() => {});
+      throw err;
+    }
   }
-
-  // 2. Fallback path: Cloudflare Browser Run REST API (no redirects so Bearer token cannot leak)
-  const accountId = env.CLOUDFLARE_ACCOUNT_ID?.trim();
-  const token = (env.CLOUDFLARE_BROWSER_RUN_TOKEN || env.CLOUDFLARE_API_TOKEN)?.trim();
-  if (!accountId || !token) {
-    throw new ApiError(
-      503,
-      "browser_unavailable",
-      "Cloudflare Browser Run is not configured: attach the `BROWSER` binding in Wrangler or set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_BROWSER_RUN_TOKEN",
-    );
-  }
-
-  const baseUrl = (env.CLOUDFLARE_BROWSER_RUN_BASE_URL?.trim() || DEFAULT_CF_API_BASE).replace(/\/+$/, "");
-  const query = engine === "kitesurf" ? "?browser=kitesurf" : "";
-  const endpoint = `${baseUrl}/accounts/${encodeURIComponent(accountId)}/browser-run/${action}${query}`;
-  const fetcher: RedirectSafeFetcher = opts?.fetchFn ?? ((input, init) => fetch(input, init));
-
-  return fetchWithoutRedirects(fetcher, endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-    signal: opts?.signal,
-  });
+  return response;
 }
 
 async function parseJsonQuickAction<T extends { success: boolean; meta?: BrowserRunResponseMeta }>(
@@ -596,7 +720,7 @@ async function parseJsonQuickAction<T extends { success: boolean; meta?: Browser
   }
   if (!parsed || parsed.success !== true) {
     const msg = extractCloudflareErrorMessage(parsed, response.status);
-    throw new ApiError(502, "browser_run_failed", `browser ${action} failed: ${msg}`);
+    throw new ApiError(502, errorCodeOf(parsed), `browser ${action} failed: ${msg}`);
   }
   checkResponseMetaFinalUrl(parsed.meta);
   return { body: parsed, browserMsUsed };
@@ -608,7 +732,8 @@ export async function browserMarkdown(
   opts?: BrowserCallOptions,
 ): Promise<BrowserMarkdownResult> {
   const safeUrl = assertSafeBrowserUrl(input.url);
-  const engine = resolveBrowserEngine(input.engine, env);
+  const provider = providerOf(env, opts);
+  const engine = provider.resolveEngine(input.engine);
   const maxChars = clampNumber(
     input.maxChars,
     BROWSER_LIMITS.defaultMaxChars,
@@ -627,6 +752,7 @@ export async function browserMarkdown(
     ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
     ...(body.meta?.title ? { title: body.meta.title } : {}),
     ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
+    provider: provider.id,
     engine,
     markdown: text,
     truncated,
@@ -640,7 +766,8 @@ export async function browserScreenshot(
   opts?: BrowserCallOptions,
 ): Promise<BrowserScreenshotResult> {
   const safeUrl = assertSafeBrowserUrl(input.url);
-  const engine = resolveBrowserEngine(input.engine, env);
+  const provider = providerOf(env, opts);
+  const engine = provider.resolveEngine(input.engine);
   const format: BrowserScreenshotFormat =
     input.format === "jpeg" || input.format === "webp" || input.format === "png"
       ? input.format
@@ -680,6 +807,7 @@ export async function browserScreenshot(
 
   return {
     url: safeUrl.toString(),
+    provider: provider.id,
     engine,
     ...image,
     ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
@@ -692,7 +820,8 @@ export async function browserSnapshot(
   opts?: BrowserCallOptions,
 ): Promise<BrowserSnapshotResult> {
   const safeUrl = assertSafeBrowserUrl(input.url);
-  const engine = resolveBrowserEngine(input.engine, env);
+  const provider = providerOf(env, opts);
+  const engine = provider.resolveEngine(input.engine);
   const maxChars = clampNumber(
     input.maxChars,
     BROWSER_LIMITS.defaultMaxChars,
@@ -723,6 +852,7 @@ export async function browserSnapshot(
         ...(md.finalUrl ? { finalUrl: md.finalUrl } : {}),
         ...(md.title ? { title: md.title } : {}),
         ...(md.status !== undefined ? { status: md.status } : {}),
+        provider: md.provider,
         engine: md.engine,
         formats: ["markdown"],
         markdown: md.markdown,
@@ -734,6 +864,7 @@ export async function browserSnapshot(
       const shot = await browserScreenshot(env, input, opts);
       return {
         url: shot.url,
+        provider: shot.provider,
         engine: shot.engine,
         formats: ["screenshot"],
         screenshot: {
@@ -752,6 +883,7 @@ export async function browserSnapshot(
       ...(ext.finalUrl ? { finalUrl: ext.finalUrl } : {}),
       ...(ext.title ? { title: ext.title } : {}),
       ...(ext.status !== undefined ? { status: ext.status } : {}),
+      provider: ext.provider,
       engine: ext.engine,
       formats: [only],
       ...(only === "content" ? { content: String(ext.data ?? ""), contentTruncated: ext.truncated } : {}),
@@ -789,6 +921,7 @@ export async function browserSnapshot(
     ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
     ...(body.meta?.title ? { title: body.meta.title } : {}),
     ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
+    provider: provider.id,
     engine,
     formats: requestedFormats,
     ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
@@ -823,7 +956,8 @@ export async function browserExtract(
   opts?: BrowserCallOptions,
 ): Promise<BrowserExtractResult> {
   const safeUrl = assertSafeBrowserUrl(input.url);
-  const engine = resolveBrowserEngine(input.engine, env);
+  const provider = providerOf(env, opts);
+  const engine = provider.resolveEngine(input.engine);
   const maxChars = clampNumber(
     input.maxChars,
     BROWSER_LIMITS.defaultMaxChars,
@@ -855,6 +989,7 @@ export async function browserExtract(
       ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
       ...(body.meta?.title ? { title: body.meta.title } : {}),
       ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
+      provider: provider.id,
       engine,
       mode: "scrape",
       data: body.result ?? [],
@@ -874,6 +1009,7 @@ export async function browserExtract(
       ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
       ...(body.meta?.title ? { title: body.meta.title } : {}),
       ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
+      provider: provider.id,
       engine,
       mode: "links",
       data: truncated ? links.slice(0, BROWSER_LIMITS.maxLinks) : links,
@@ -891,6 +1027,7 @@ export async function browserExtract(
       ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
       ...(body.meta?.title ? { title: body.meta.title } : {}),
       ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
+      provider: provider.id,
       engine,
       mode: "content",
       data: text,
@@ -912,6 +1049,7 @@ export async function browserExtract(
       ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
       ...(body.meta?.title ? { title: body.meta.title } : {}),
       ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
+      provider: provider.id,
       engine,
       mode: "accessibilityTree",
       data: body.result?.accessibilityTree ?? null,
@@ -948,7 +1086,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Public http:// or https:// URL to render" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
         waitForSelector: { type: "string", description: "Optional CSS selector to wait for before extraction" },
         maxChars: { type: "number", description: "Maximum Markdown characters to return (default: 32000)" },
@@ -966,7 +1104,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
       properties: {
         url: { type: "string", description: "Public http:// or https:// URL to screenshot" },
         path: { type: "string", description: "Optional repository path to save the screenshot (e.g. screenshots/page.png)" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         fullPage: { type: "boolean", description: "Capture the full scrollable page instead of the viewport" },
         selector: { type: "string", description: "Optional CSS selector of a specific element to screenshot" },
         format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Image format (default: png)" },
@@ -999,7 +1137,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
           description: "Page formats to capture (default: ['markdown', 'accessibilityTree'])",
         },
         path: { type: "string", description: "Optional repository path to save the screenshot when 'screenshot' format is included" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         fullPage: { type: "boolean" },
         format: { type: "string", enum: ["png", "jpeg", "webp"] },
         viewport: {
@@ -1039,7 +1177,7 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
         excludeExternalLinks: { type: "boolean", description: "For mode='links': exclude external domains" },
         root: { type: "string", description: "For mode='accessibilityTree': CSS selector scoping the ARIA subtree" },
         interestingOnly: { type: "boolean", description: "For mode='accessibilityTree': prune non-semantic nodes" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser engine (default: kitesurf)" },
+        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
         waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
         waitForSelector: { type: "string" },
         maxChars: { type: "number" },
@@ -1132,9 +1270,9 @@ export async function executeBrowserTool(
     }
 
     const summary = [
-      `Captured ${shot.width}×${shot.height} ${shot.contentType} screenshot of ${shot.url} via ${shot.engine}`,
+      `Captured ${shot.width}×${shot.height} ${shot.contentType} screenshot of ${shot.url} via ${shot.provider === "cdp" ? "the account's CDP browser" : `Browser Run ${shot.engine}`}`,
       savedPath ? `saved to ${savedPath}` : undefined,
-      shot.browserMsUsed !== undefined ? `(${shot.browserMsUsed}ms)` : undefined,
+      shot.browserMsUsed !== undefined ? `(${shot.browserMsUsed} ms of browser time)` : undefined,
     ]
       .filter(Boolean)
       .join(" ");
@@ -1150,6 +1288,7 @@ export async function executeBrowserTool(
 
     return {
       url: shot.url,
+      provider: shot.provider,
       engine: shot.engine,
       contentType: shot.contentType,
       width: shot.width,

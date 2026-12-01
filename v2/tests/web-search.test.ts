@@ -9,15 +9,19 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import {
+  normalizeSearchConfig,
   parseResults,
+  resolveSearchPlan,
+  scrubProviderMessage,
   searchEndpoint,
   SEARCH_PRICE_USD,
   webSearch,
   WebSearchError,
-  WEB_SEARCH_NOT_CONFIGURED,
 } from "../worker/src/pi/web-search.ts";
 
 const ADMIN_SECRET = "test-admin-secret-web-search";
+/** The SDK's agent config, plus the server's `keyScope` (not in the SDK's types). */
+type AgentInput = Parameters<CamelRun["agents"]["upsert"]>[1];
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -66,109 +70,175 @@ const BRAVE_ANSWER = {
 };
 const PARALLEL_ANSWER = { results: [{ title: "Parallel result", url: "https://example.com/parallel", excerpts: ["one", "two"], publish_date: "2026-09-09" }] };
 
-describe("web_search providers (stubbed fetch)", () => {
+/** A stand-in for the AI binding: records each websearch request and answers with `answer`. */
+function fakeAi(answer: (req: Record<string, unknown>) => Response | Promise<Response>) {
+  const calls: Array<Record<string, unknown>> = [];
+  return { calls, AI: { websearch: async (req: Record<string, unknown>) => (calls.push(req), answer(req)) } };
+}
+
+const CF_ANSWER = {
+  items: [
+    { title: "Ceramic &amp; result", url: "https://example.com/ceramic", description: "A <b>long</b> page description", lastModifiedDate: "2026-11-30T04:39:48" },
+    { title: "not a link", url: "ftp://example.com/x", description: "dropped" },
+  ],
+  metadata: { query: "q", requestId: "r", latencyMs: 4 },
+};
+
+const errCode = (code: string, message?: RegExp) => (err: unknown) => {
+  assert.ok(err instanceof WebSearchError, String(err));
+  assert.equal(err.code, code, err.message);
+  if (message) assert.match(err.message, message);
+  return true;
+};
+
+describe("web_search providers (stubbed)", () => {
   const allKeys = { EXA_API_KEY: "exa-k", BRAVE_SEARCH_API_KEY: "brave-k", PARALLEL_API_KEY: "parallel-k" };
 
-  it("asks Exa first, with highlights, and returns title, url, highlight and date", async () => {
+  it("searches Cloudflare Web Search through the AI binding, naming the provider every time", async () => {
+    for (const [id, name, price] of [["cloudflare-ceramic", "ceramic", 0.00025], ["cloudflare-exa", "exa", 0.007], ["cloudflare-linkup", "linkup", 0.005]] as const) {
+      const ai = fakeAi(() => Response.json(CF_ANSWER));
+      const out = await webSearch({ AI: ai.AI, CF_AI_GATEWAY_ID: "gw-1" }, { query: " q ", limit: 3 }, { provider: id });
+      assert.deepEqual(ai.calls, [{ gatewayId: "gw-1", query: "q", provider: name, limit: 3 }], "provider is explicit and byokAlias is never sent");
+      assert.equal(out.provider, id);
+      assert.equal(out.billing, "platform");
+      assert.equal(out.priceUsd, price);
+      assert.deepEqual(out.results, [{ title: "Ceramic & result", url: "https://example.com/ceramic", snippet: "A long page description", published: "2026-11-30" }]);
+      assert.equal(out.fallbackFrom, undefined);
+    }
+  });
+
+  it("defaults to cloudflare-ceramic, else WEB_SEARCH_DEFAULT_PROVIDER, else the agent's own", () => {
+    assert.deepEqual(resolveSearchPlan({}), { provider: "cloudflare-ceramic" });
+    assert.deepEqual(resolveSearchPlan({ WEB_SEARCH_DEFAULT_PROVIDER: "brave" }), { provider: "brave" });
+    assert.deepEqual(resolveSearchPlan({ WEB_SEARCH_DEFAULT_PROVIDER: "brave" }, { provider: "exa", fallback: ["parallel"] }), { provider: "exa", fallback: ["parallel"] });
+    assert.deepEqual(resolveSearchPlan({}, { fallback: ["brave"] }), { provider: "cloudflare-ceramic", fallback: ["brave"] });
+    assert.throws(() => resolveSearchPlan({ WEB_SEARCH_DEFAULT_PROVIDER: "google" }), errCode("search_not_configured", /google/));
+  });
+
+  it("says Cloudflare search is not configured without the AI binding, and never picks another provider", async () => {
     const { calls, fetcher } = stubFetch({ exa: () => json(EXA_ANSWER) });
-    const out = await webSearch(allKeys, { query: "  node lts  ", limit: 2 }, { fetcher });
+    await assert.rejects(webSearch({ ...allKeys, CF_AI_GATEWAY_ID: "gw" }, { query: "q" }, { provider: "cloudflare-ceramic" }, { fetcher }), errCode("search_not_configured", /AI binding/));
+    assert.equal(calls.length, 0, "the platform's Exa key is not used in Ceramic's place");
+  });
+
+  it("runs through the account's default AI Gateway unless CF_AI_GATEWAY_ID names another", async () => {
+    const ai = fakeAi(() => Response.json(CF_ANSWER));
+    await webSearch({ AI: ai.AI }, { query: "q" }, { provider: "cloudflare-ceramic" });
+    await webSearch({ AI: ai.AI, CF_AI_GATEWAY_ID: "  " }, { query: "q" }, { provider: "cloudflare-ceramic" });
+    await webSearch({ AI: ai.AI, CF_AI_GATEWAY_ID: "mine" }, { query: "q" }, { provider: "cloudflare-ceramic" });
+    assert.deepEqual(ai.calls.map((c) => c.gatewayId), ["default", "default", "mine"]);
+  });
+
+  it("names the provider and a scrubbed error when Cloudflare fails; a stand-in's coded error keeps its code", async () => {
+    const down = fakeAi(() => new Response(JSON.stringify({ errors: [{ message: "quota for 'secret query text' hit, token abcdefghijklmnopqrstuvwxyz0123456789" }] }), { status: 429 }));
+    await assert.rejects(
+      webSearch({ AI: down.AI, CF_AI_GATEWAY_ID: "gw" }, { query: "secret query text" }, { provider: "cloudflare-ceramic" }),
+      (err: unknown) => {
+        errCode("search_provider_failed", /^search_provider_failed: cloudflare-ceramic answered HTTP 429 \(quota for '<redacted>' hit, token <redacted>\)$/)(err);
+        return true;
+      },
+    );
+    const shim = fakeAi(() => {
+      throw new Error("search_provider_not_configured: ceramic is not mapped to a provider on this self-hosted deployment");
+    });
+    await assert.rejects(webSearch({ AI: shim.AI, CF_AI_GATEWAY_ID: "gw" }, { query: "q" }, { provider: "cloudflare-ceramic" }), errCode("search_provider_not_configured", /not mapped/));
+    const answered = fakeAi(() => Response.json({ ...CF_ANSWER, metadata: { ...CF_ANSWER.metadata, answeredBy: "brave" } }));
+    assert.equal((await webSearch({ AI: answered.AI, CF_AI_GATEWAY_ID: "gw" }, { query: "q" }, { provider: "cloudflare-ceramic" })).answeredBy, "brave");
+    assert.equal(scrubProviderMessage("bad key exa-k for q", "q", ["exa-k"]), "bad key <redacted> for q");
+  });
+
+  it("asks a direct provider on the platform key: Exa with highlights, Brave, Parallel", async () => {
+    const { calls, fetcher } = stubFetch({ exa: () => json(EXA_ANSWER), brave: () => json(BRAVE_ANSWER), parallel: () => json(PARALLEL_ANSWER) });
+    const out = await webSearch(allKeys, { query: "  node lts  ", limit: 2 }, { provider: "exa" }, { fetcher });
     assert.equal(out.provider, "exa");
     assert.equal(out.priceUsd, 0.007);
-    assert.equal(calls.length, 1);
     assert.equal(calls[0]!.url, "https://api.exa.ai/search");
-    assert.equal(calls[0]!.method, "POST");
     assert.equal(calls[0]!.headers["x-api-key"], "exa-k");
     assert.deepEqual(calls[0]!.body?.contents, { highlights: { maxCharacters: 1000 } });
     assert.equal(calls[0]!.body?.numResults, 2);
-    assert.equal(calls[0]!.body?.query, "node lts");
-    // The javascript: link is dropped and the limit applies to what is left.
     assert.deepEqual(out.results, [
       { title: "Node.js 24 LTS", url: "https://nodejs.org/en/blog/release/v24.0.0", highlight: "Node.js 24 is the active LTS line.", published: "2026-10-28" },
       { title: "Releases", url: "https://nodejs.org/en/about/previous-releases", highlight: "Release schedule." },
     ]);
+    const brave = await webSearch(allKeys, { query: "q" }, { provider: "brave" }, { fetcher });
+    assert.equal(brave.priceUsd, 0.005);
+    assert.equal(new URL(calls[1]!.url).searchParams.get("count"), "5");
+    assert.equal(calls[1]!.headers["x-subscription-token"], "brave-k");
+    assert.deepEqual(brave.results, [{ title: "Brave & result", url: "https://example.com/brave", snippet: "A brave snippet", published: "2026-11-01" }]);
+    const parallel = await webSearch(allKeys, { query: "q", limit: 50 }, { provider: "parallel" }, { fetcher });
+    assert.equal(parallel.priceUsd, 0.001);
+    assert.equal((calls[2]!.body?.advanced_settings as { max_results: number }).max_results, 10, "limit is capped at 10");
+    assert.deepEqual(parallel.results, [{ title: "Parallel result", url: "https://example.com/parallel", highlight: "one … two", published: "2026-09-09" }]);
   });
 
-  it("falls back to Brave, then Parallel, on errors and missing keys", async () => {
+  it("has no implicit chain: a failing provider is an error even when others have keys", async () => {
     const down = stubFetch({ exa: () => json({ error: "boom" }, 500), brave: () => json(BRAVE_ANSWER) });
-    const viaBrave = await webSearch(allKeys, { query: "q" }, { fetcher: down.fetcher });
-    assert.equal(viaBrave.provider, "brave");
-    assert.equal(viaBrave.priceUsd, 0.005);
-    assert.deepEqual(down.calls.map((c) => new URL(c.url).host), ["api.exa.ai", "api.search.brave.com"]);
-    const braveUrl = new URL(down.calls[1]!.url);
-    assert.equal(braveUrl.searchParams.get("q"), "q");
-    assert.equal(braveUrl.searchParams.get("count"), "5");
-    assert.equal(down.calls[1]!.headers["x-subscription-token"], "brave-k");
-    assert.deepEqual(viaBrave.results, [{ title: "Brave & result", url: "https://example.com/brave", snippet: "A brave snippet", published: "2026-11-01" }]);
-
-    // Exa answers 401 (bad key), Brave is not JSON: Parallel answers.
-    const both = stubFetch({
-      exa: () => json({ error: "unauthorized" }, 401),
-      brave: () => new Response("<html>oops</html>", { status: 200 }),
-      parallel: () => json(PARALLEL_ANSWER),
-    });
-    const viaParallel = await webSearch(allKeys, { query: "q", limit: 50 }, { fetcher: both.fetcher });
-    assert.equal(viaParallel.provider, "parallel");
-    assert.equal(viaParallel.priceUsd, 0.001);
-    assert.equal(both.calls[2]!.headers["x-api-key"], "parallel-k");
-    assert.equal((both.calls[2]!.body?.advanced_settings as { max_results: number }).max_results, 10, "limit is capped at 10");
-    assert.deepEqual(viaParallel.results, [{ title: "Parallel result", url: "https://example.com/parallel", highlight: "one … two", published: "2026-09-09" }]);
-
-    // Only a Brave key: Exa is never asked.
-    const braveOnly = stubFetch({ brave: () => json(BRAVE_ANSWER) });
-    assert.equal((await webSearch({ BRAVE_SEARCH_API_KEY: "b" }, { query: "q" }, { fetcher: braveOnly.fetcher })).provider, "brave");
-    assert.equal(braveOnly.calls.length, 1);
+    await assert.rejects(webSearch(allKeys, { query: "q" }, { provider: "exa" }, { fetcher: down.fetcher }), errCode("search_provider_failed", /^search_provider_failed: exa answered HTTP 500 \(boom\)$/));
+    assert.deepEqual(down.calls.map((c) => new URL(c.url).host), ["api.exa.ai"], "Brave is never asked");
+    await assert.rejects(webSearch({ BRAVE_SEARCH_API_KEY: "b" }, { query: "q" }, { provider: "exa" }, { fetcher: down.fetcher }), errCode("search_provider_not_configured", /EXA_API_KEY/));
+    await assert.rejects(webSearch({ EXA_API_KEY: "  " }, { query: "q" }, { provider: "exa" }, { fetcher: down.fetcher }), errCode("search_provider_not_configured"));
+    assert.equal(down.calls.length, 1);
+    await assert.rejects(webSearch(allKeys, { query: "   " }, { provider: "exa" }, { fetcher: down.fetcher }), /non-empty query/);
   });
 
-  it("fails with a clear error when no provider is configured, or when every provider fails", async () => {
-    const none = stubFetch({});
-    await assert.rejects(webSearch({}, { query: "q" }, { fetcher: none.fetcher }), (err: unknown) => {
-      assert.ok(err instanceof WebSearchError);
-      assert.equal(err.configured, false);
-      assert.equal(err.message, WEB_SEARCH_NOT_CONFIGURED);
-      return true;
-    });
-    assert.equal(none.calls.length, 0);
-    await assert.rejects(webSearch({ EXA_API_KEY: "  " }, { query: "q" }, { fetcher: none.fetcher }), /not configured/);
+  it("falls back only to listed providers, in order, and reports what failed first", async () => {
+    const both = stubFetch({ exa: () => json({ error: "unauthorized" }, 401), brave: () => new Response("<html>oops</html>"), parallel: () => json(PARALLEL_ANSWER) });
+    const out = await webSearch(allKeys, { query: "q" }, { provider: "exa", fallback: ["brave", "parallel"] }, { fetcher: both.fetcher });
+    assert.equal(out.provider, "parallel");
+    assert.equal(out.priceUsd, 0.001);
+    assert.deepEqual(out.fallbackFrom, [
+      { provider: "exa", code: "search_provider_failed", message: "exa answered HTTP 401 (unauthorized)" },
+      { provider: "brave", code: "search_provider_failed", message: "brave answered with something other than JSON (or more than 2097152 bytes)" },
+    ]);
+    // Cloudflare fails, and the listed Brave answers.
+    const ai = fakeAi(() => new Response("{}", { status: 503 }));
+    const braveUp = stubFetch({ brave: () => json(BRAVE_ANSWER) });
+    const fromCf = await webSearch({ ...allKeys, AI: ai.AI }, { query: "q" }, { provider: "cloudflare-ceramic", fallback: ["brave"] }, { fetcher: braveUp.fetcher });
+    assert.equal(fromCf.provider, "brave");
+    assert.equal(fromCf.fallbackFrom?.[0]?.provider, "cloudflare-ceramic");
+    assert.equal(fromCf.fallbackFrom?.[0]?.code, "search_provider_failed");
 
     const allDown = stubFetch({ exa: () => json({}, 503), brave: () => json({}, 429), parallel: () => { throw new TypeError("fetch failed"); } });
-    await assert.rejects(webSearch(allKeys, { query: "q" }, { fetcher: allDown.fetcher }), (err: unknown) => {
-      assert.ok(err instanceof WebSearchError && err.configured);
-      assert.match(err.message, /exa answered HTTP 503; brave answered HTTP 429; parallel could not be reached/);
-      assert.ok(!err.message.includes("exa-k") && !err.message.includes("brave-k"), "keys never reach the model");
-      return true;
-    });
-    await assert.rejects(webSearch(allKeys, { query: "   " }, { fetcher: allDown.fetcher }), /non-empty query/);
+    await assert.rejects(
+      webSearch(allKeys, { query: "q" }, { provider: "exa", fallback: ["brave", "parallel"] }, { fetcher: allDown.fetcher }),
+      (err: unknown) => {
+        errCode("search_provider_failed", /every listed provider failed: exa \(search_provider_failed\): exa answered HTTP 503; brave \(search_provider_failed\): brave answered HTTP 429; parallel \(search_provider_failed\): parallel could not be reached/)(err);
+        assert.ok(!(err as Error).message.includes("exa-k") && !(err as Error).message.includes("brave-k"), "keys never reach the model");
+        return true;
+      },
+    );
   });
 
   it("gives up on a slow provider and honours the caller's abort", async () => {
-    const slow = stubFetch({ brave: () => json(BRAVE_ANSWER) });
-    // Exa never answers (until its deadline aborts the request); the search moves on to Brave.
-    const hung = (input: string | URL | Request, init?: RequestInit) =>
-      String(input).includes("exa.ai")
-        ? new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
-        : slow.fetcher(input, init);
+    const hung = (_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
+    const slowAi = { websearch: () => new Promise<Response>(() => {}) };
     // AbortSignal.timeout's timer does not keep Node's event loop alive (Node 22 then ends the test with the
     // provider deadline still pending); hold the loop open while the deadline runs. Workers are unaffected.
     const keepAlive = setInterval(() => {}, 50);
-    let out;
     try {
-      out = await webSearch(allKeys, { query: "q" }, { fetcher: hung, timeoutMs: 100 });
+      await assert.rejects(webSearch(allKeys, { query: "q" }, { provider: "exa" }, { fetcher: hung, timeoutMs: 100 }), errCode("search_provider_failed", /did not answer within 100 ms/));
+      await assert.rejects(webSearch({ AI: slowAi, CF_AI_GATEWAY_ID: "gw" }, { query: "q" }, { provider: "cloudflare-ceramic" }, { timeoutMs: 100 }), errCode("search_provider_failed", /did not answer within 100 ms/));
     } finally {
       clearInterval(keepAlive);
     }
-    assert.equal(out.provider, "brave");
-
     const ctrl = new AbortController();
     ctrl.abort(new Error("run aborted"));
-    await assert.rejects(webSearch(allKeys, { query: "q" }, { fetcher: slow.fetcher, signal: ctrl.signal }), /run aborted/);
+    await assert.rejects(webSearch(allKeys, { query: "q" }, { provider: "exa" }, { fetcher: hung, signal: ctrl.signal }), /run aborted/);
   });
 
-  it("only honours loopback endpoint overrides outside production", () => {
+  it("validates the search setting and only honours loopback endpoint overrides outside production", () => {
+    assert.deepEqual(normalizeSearchConfig({ provider: "brave", fallback: ["exa"] }), { provider: "brave", fallback: ["exa"] });
+    assert.deepEqual(normalizeSearchConfig({ fallback: [] }), {});
+    assert.equal(normalizeSearchConfig(null), null);
+    assert.throws(() => normalizeSearchConfig({ provider: "google" }), /search.provider/);
+    assert.throws(() => normalizeSearchConfig({ provider: "exa", fallback: ["exa"] }), /must not repeat/);
+    assert.throws(() => normalizeSearchConfig({ providers: ["exa"] }), /not a setting/);
     assert.equal(searchEndpoint({ WEB_SEARCH_EXA_URL: "http://127.0.0.1:9999/exa" }, "exa"), "http://127.0.0.1:9999/exa");
     assert.equal(searchEndpoint({ WEB_SEARCH_EXA_URL: "http://127.0.0.1:9999/exa", CAMELFS_BACKEND: "cloudflare" }, "exa"), "https://api.exa.ai/search");
     assert.equal(searchEndpoint({ WEB_SEARCH_BRAVE_URL: "https://evil.example/brave" }, "brave"), "https://api.search.brave.com/res/v1/web/search");
     assert.deepEqual(parseResults("exa", { results: "nope" }), []);
-    assert.deepEqual(SEARCH_PRICE_USD, { exa: 0.007, brave: 0.005, parallel: 0.001 });
+    assert.deepEqual(SEARCH_PRICE_USD, { "cloudflare-ceramic": 0.00025, "cloudflare-exa": 0.007, "cloudflare-linkup": 0.005, exa: 0.007, brave: 0.005, parallel: 0.001 });
   });
 });
 
@@ -179,6 +249,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
   let fake: Server;
   let fakeUrl: string;
   const seen: Array<{ path: string; key: string | undefined; query: string }> = [];
+  const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
 
   before(async () => {
     fake = createServer((req: IncomingMessage, res) => {
@@ -188,6 +259,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
         const url = new URL(req.url ?? "/", "http://fake");
         const raw = Buffer.concat(chunks).toString("utf8");
         const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        seenHeaders.push(req.headers);
         const send = (status: number, payload: unknown, type = "application/json") => {
           res.writeHead(status, { "content-type": type });
           res.end(typeof payload === "string" ? payload : JSON.stringify(payload));
@@ -197,6 +269,10 @@ describe("web_search in a run: billed per search at the provider's price", () =>
           seen.push({ path: "/exa", key: req.headers["x-api-key"] as string | undefined, query });
           if (query.includes("exa-down")) return send(500, { error: "down" });
           return send(200, { results: [{ title: "Exa result title", url: "https://example.com/exa", highlights: ["from exa"] }] });
+        }
+        if (url.pathname === "/tenant-brave") {
+          seen.push({ path: "/tenant-brave", key: req.headers["x-subscription-token"] as string | undefined, query: url.searchParams.get("q") ?? "" });
+          return send(200, { web: { results: [{ title: "Tenant Brave title", url: "https://example.com/tenant-brave", description: "from the tenant's host" }] } });
         }
         if (url.pathname === "/brave") {
           seen.push({ path: "/brave", key: req.headers["x-subscription-token"] as string | undefined, query: url.searchParams.get("q") ?? "" });
@@ -235,7 +311,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
       configPath,
       JSON.stringify({
         name: "camelrun-web-search-test",
-        main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+        main: fileURLToPath(new URL("./fixtures/web-search-worker.ts", import.meta.url)),
         compatibility_date: "2026-03-24",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
@@ -243,11 +319,13 @@ describe("web_search in a run: billed per search at the provider's price", () =>
           VAULT_SECRET,
           CAMELFS_URL: "http://127.0.0.1:9",
           DEFAULT_MODEL: "mock/default",
+          CF_AI_GATEWAY_ID: "gw-test",
           EXA_API_KEY: "exa-platform-key",
           BRAVE_SEARCH_API_KEY: "brave-platform-key",
           WEB_SEARCH_EXA_URL: `${fakeUrl}/exa`,
           WEB_SEARCH_BRAVE_URL: `${fakeUrl}/brave`,
         },
+        services: [{ binding: "AI", service: "camelrun-web-search-test", entrypoint: "FakeAi" }],
         durable_objects: {
           bindings: [
             { name: "TENANT_DO", class_name: "TenantDO" },
@@ -296,7 +374,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
     }
   }
 
-  it("charges a platform-billed run the answering provider's price, with Exa first and Brave as fallback", async () => {
+  it("searches Cloudflare Ceramic by default, and a named provider only when the agent says so", async () => {
     const baseUrl = workerUrl;
     const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search", initialCreditsUsd: 5 });
     const camel = new CamelRun({ baseUrl, apiKey });
@@ -304,21 +382,106 @@ describe("web_search in a run: billed per search at the provider's price", () =>
 
     const run = await agent.run('find it [CALL:web_search {"query":"node lts","limit":3}]');
     assert.equal(run.status, "completed", JSON.stringify(run.error));
-    assert.match(run.text, /Exa result title/);
+    assert.match(run.text, /Cloudflare ceramic result/);
+    assert.match(run.text, /via ceramic on gateway gw-test, limit 3/);
+    assert.match(run.text, /"provider":"cloudflare-ceramic"/);
+    assert.doesNotMatch(run.text, /byok/);
     assert.equal(run.usage.webSearches, 1);
-    assert.equal(run.usage.webSearchUsd, 0.007);
-    assert.ok(run.usage.costUsd >= 0.007 && run.usage.costUsd < 0.0075, `costUsd ${run.usage.costUsd}`);
-    assert.deepEqual(seen.at(-1), { path: "/exa", key: "exa-platform-key", query: "node lts" });
+    assert.equal(run.usage.webSearchUsd, 0.00025);
     const { hit } = await waitForLedger(apiKey, (e) => e.refId === `run:${run.id}`);
-    assert.ok(hit.amountUsd <= -0.007, `ledger ${hit.amountUsd}`);
+    assert.ok(hit.amountUsd <= -0.00025, `ledger ${hit.amountUsd}`);
 
-    const fallback = await agent.run('again [CALL:web_search {"query":"exa-down please"}]');
-    assert.equal(fallback.status, "completed");
-    assert.match(fallback.text, /Brave result title/);
-    assert.equal(fallback.usage.webSearches, 1);
-    assert.equal(fallback.usage.webSearchUsd, 0.005);
+    // Cloudflare fails: the tool fails, naming the provider, without echoing the query; nothing else is asked.
+    const before = seen.length;
+    const down = await agent.run('again [CALL:web_search {"query":"cf-down private words"}]');
+    assert.match(down.text, /search_provider_failed: cloudflare-ceramic answered HTTP 502/);
+    assert.doesNotMatch(down.text, /cf-down private words.*upstream/);
+    assert.equal(down.usage.webSearches, undefined);
+    assert.equal(seen.length, before, "no direct provider was asked");
+
+    const exa = await camel.agents.upsert("exa-searcher", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" } });
+    const viaExa = await exa.run('find it [CALL:web_search {"query":"node lts","limit":3}]');
+    assert.match(viaExa.text, /Exa result title/);
+    assert.equal(viaExa.usage.webSearchUsd, 0.007);
+    assert.deepEqual(seen.at(-1), { path: "/exa", key: "exa-platform-key", query: "node lts" });
+
+    const failing = await exa.run('again [CALL:web_search {"query":"exa-down please"}]');
+    assert.match(failing.text, /search_provider_failed: exa answered HTTP 500/);
+    assert.equal(seen.at(-1)!.path, "/exa", "Brave is not asked without a fallback");
+
+    const withFallback = await camel.agents.upsert("fallback-searcher", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa", fallback: ["brave"] } });
+    const fellBack = await withFallback.run('again [CALL:web_search {"query":"exa-down please"}]');
+    assert.equal(fellBack.status, "completed");
+    assert.match(fellBack.text, /Brave result title/);
+    assert.match(fellBack.text, /"provider":"brave"/);
+    assert.match(fellBack.text, /"fallbackFrom":\[\{"provider":"exa","code":"search_provider_failed"/);
+    assert.equal(fellBack.usage.webSearchUsd, 0.005);
     assert.deepEqual(seen.slice(-2).map((s) => s.path), ["/exa", "/brave"]);
     assert.equal(seen.at(-1)!.key, "brave-platform-key");
+
+    const bad = await fetch(`${baseUrl}/v2/agents/bad-search`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "mock/default", search: { provider: "google" } }),
+    });
+    assert.equal(bad.status, 400);
+    await camel.close();
+  });
+
+  it("uses the tenant's own Exa, Brave or Parallel key at $0, and a key scope never borrows the platform's", async () => {
+    const baseUrl = workerUrl;
+    const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search-tenant-keys", initialCreditsUsd: 5 });
+    const camel = new CamelRun({ baseUrl, apiKey });
+    const put = async (path: string, body: unknown) => {
+      const res = await fetch(`${baseUrl}${path}`, { method: "PUT", headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(res.status, 200, await res.clone().text());
+    };
+
+    // The tenant's own Exa key, on the platform host: used, and the search costs nothing.
+    await put("/v2/providers/exa", { apiKey: "tenant-exa-key" });
+    const exa = await camel.agents.upsert("own-exa", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" } });
+    const own = await exa.run('[CALL:web_search {"query":"own key"}]');
+    assert.equal(own.status, "completed", JSON.stringify(own.error));
+    assert.match(own.text, /Exa result title/);
+    assert.match(own.text, /"key":"account"/);
+    assert.deepEqual(seen.at(-1), { path: "/exa", key: "tenant-exa-key", query: "own key" });
+    assert.equal(own.usage.webSearches, 1);
+    assert.equal(own.usage.webSearchUsd, undefined);
+
+    // A headers-only record on the tenant's own host: only its headers go there, never the platform's Brave key.
+    await put("/v2/providers/brave", { baseUrl: `${fakeUrl}/tenant-brave`, headers: { "x-tenant-auth": "tenant-header" } });
+    const brave = await camel.agents.upsert("own-brave", { model: "mock/default", builtins: ["web_search"], search: { provider: "brave" } });
+    const hdr = await brave.run('[CALL:web_search {"query":"own host"}]');
+    assert.match(hdr.text, /Tenant Brave title/);
+    assert.equal(seen.at(-1)!.path, "/tenant-brave");
+    assert.equal(seenHeaders.at(-1)!["x-tenant-auth"], "tenant-header");
+    assert.equal(seenHeaders.at(-1)!["x-subscription-token"], undefined, "no platform key reaches a tenant host");
+    assert.equal(hdr.usage.webSearchUsd, undefined);
+
+    // A key scope without its own Exa record fails; the platform key is not used and Exa is not asked.
+    const scoped = await camel.agents.upsert("scoped-exa", { model: "mock/default", builtins: ["web_search"], keyScope: "team-a", search: { provider: "exa" } } as AgentInput);
+    const before = seen.length;
+    const missing = await scoped.run('[CALL:web_search {"query":"scoped"}]');
+    assert.match(missing.text, /search_provider_key_missing: key scope 'team-a' has no exa key/);
+    assert.equal(seen.length, before);
+    await put("/v2/key-scopes/team-a/providers/exa", { apiKey: "team-a-exa-key" });
+    const scopedOwn = await scoped.run('[CALL:web_search {"query":"scoped"}]');
+    assert.match(scopedOwn.text, /Exa result title/);
+    assert.equal(seen.at(-1)!.key, "team-a-exa-key");
+
+    // No record and no scope: the platform's key, at the platform price.
+    const platform = await camel.agents.upsert("platform-parallel", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" }, keyScope: null } as AgentInput);
+    await fetch(`${baseUrl}/v2/providers/exa`, { method: "DELETE", headers: { authorization: `Bearer ${apiKey}` } });
+    const plat = await platform.run('[CALL:web_search {"query":"platform"}]');
+    assert.equal(seen.at(-1)!.key, "exa-platform-key");
+    assert.equal(plat.usage.webSearchUsd, 0.007);
+
+    const bad = await fetch(`${baseUrl}/v2/providers/parallel`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ apiKey: "k", baseUrl: "http://example.com/search" }),
+    });
+    assert.equal(bad.status, 400);
     await camel.close();
   });
 
@@ -327,7 +490,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
     const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search-byok", initialCreditsUsd: 5 });
     const camel = new CamelRun({ baseUrl, apiKey });
     await camel.providers.set("anthropic", { apiKey: "sk-ant-tenant-own", baseUrl: `${fakeUrl}/anthropic` });
-    const agent = await camel.agents.upsert("byok-searcher", { model: "anthropic/claude-sonnet-4-5", builtins: ["web_search"] });
+    const agent = await camel.agents.upsert("byok-searcher", { model: "anthropic/claude-sonnet-4-5", builtins: ["web_search"], search: { provider: "exa" } });
     const run = await agent.run("search for me");
     assert.equal(run.status, "completed", JSON.stringify(run.error));
     assert.equal(run.usage.byok, true);

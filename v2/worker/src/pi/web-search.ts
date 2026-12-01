@@ -1,32 +1,54 @@
 /**
- * The `web_search` builtin: a query to a web search API on the platform's keys, answered with a few results (title,
- * url, snippet or highlight, published date) for the model to read further with `web_fetch`.
+ * The `web_search` builtin: one query to one named search provider, answered with a few results (title, url, snippet
+ * or highlight, published date) for the model to read further with `web_fetch`.
  *
- * Providers are tried in order, Exa, then Brave, then Parallel (the order v1 settled on after its benchmark). A
- * provider without a key is skipped. Any failure (a timeout, a network error, an HTTP error, an answer that is not
- * JSON or is too large) moves on to the next one. With no key at all the tool fails with a message that
- * says search is not configured, never with empty results.
+ * Providers:
+ * - `cloudflare-ceramic` (the platform default), `cloudflare-exa`, `cloudflare-linkup`: Cloudflare Web Search through
+ *   the `AI` binding (`worker/src/bindings/ai-search.ts`), always with the provider named explicitly, on camelRun's
+ *   AI Gateway credits (gateway `CF_AI_GATEWAY_ID`, else `default`). Billed to the platform for every agent, key-scoped
+ *   ones included: there is no tenant key for them.
+ * - `exa`, `brave`, `parallel`: the providers' own APIs, on the platform's key (`EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`,
+ *   `PARALLEL_API_KEY`) or on a tenant's own key (BYOK, see `SearchCredentialResolver`).
  *
- * Each answered search is billed at its provider's price (docs/pricing.md): the caller gets `priceUsd` and charges
- * it. Keys are the platform's only (`EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`, `PARALLEL_API_KEY`); there is no BYOK.
+ * Which provider: the agent's `search.provider`, else `WEB_SEARCH_DEFAULT_PROVIDER`, else `cloudflare-ceramic`. A search
+ * goes to that provider only. `search.fallback` lists providers to try, in order, after it fails; there is no implicit
+ * chain. The outcome names the provider that answered and, after a fallback, what failed first (`fallbackFrom`). With
+ * no fallback left the tool fails with a `WebSearchError` naming the provider and its scrubbed error
+ * (`search_provider_failed`, `search_provider_not_configured`, `search_not_configured`...), never with empty results.
  *
- * The hosts are fixed. The `WEB_SEARCH_*_URL` overrides exist for tests: they are honoured only for
+ * Each answered search is billed at its provider's price (docs/pricing.md) unless it ran on the tenant's own key.
+ *
+ * The platform hosts are fixed. The `WEB_SEARCH_*_URL` overrides exist for tests: they are honoured only for
  * `http://127.0.0.1:<port>` outside production (neither `CAMELFS_BACKEND=cloudflare` nor `STRIPE_MODE=live`), as
  * `COMPAT_ANTHROPIC_API_ORIGIN` is. Redirects are refused, so a key never leaves for another host.
  */
+import { cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, type CloudflareSearchProviderId } from "../bindings/ai-search.ts";
+import { assertSafeBrowserUrl } from "../browser.ts";
 import { readResponseBytesBounded, withDeadline } from "../lib/egress.ts";
 import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
+import { ApiError } from "../types.ts";
 
-export const SEARCH_PROVIDERS = ["exa", "brave", "parallel"] as const;
+export const DIRECT_SEARCH_PROVIDERS = ["exa", "brave", "parallel"] as const;
+export type DirectSearchProviderId = (typeof DIRECT_SEARCH_PROVIDERS)[number];
+export const SEARCH_PROVIDERS = ["cloudflare-ceramic", "cloudflare-exa", "cloudflare-linkup", ...DIRECT_SEARCH_PROVIDERS] as const;
 export type SearchProviderId = (typeof SEARCH_PROVIDERS)[number];
 
-/** USD per search on the platform's key, by the provider that answered (docs/pricing.md). */
-export const SEARCH_PRICE_USD: Record<SearchProviderId, number> = { exa: 0.007, brave: 0.005, parallel: 0.001 };
+export const DEFAULT_SEARCH_PROVIDER: SearchProviderId = "cloudflare-ceramic";
+
+/** USD per search on the platform's account or key, by the provider that answered (docs/pricing.md). */
+export const SEARCH_PRICE_USD: Record<SearchProviderId, number> = {
+  "cloudflare-ceramic": 0.00025,
+  "cloudflare-exa": 0.007,
+  "cloudflare-linkup": 0.005,
+  exa: 0.007,
+  brave: 0.005,
+  parallel: 0.001,
+};
 
 export const SEARCH_LIMITS = {
   defaultCount: 5,
   maxCount: 10,
-  /** Each provider's deadline: a slower one is given up on for the next. */
+  /** Each provider's deadline. */
   timeoutMs: 8_000,
   /** The most of one provider answer we read. */
   maxBytes: 2 * 1024 * 1024,
@@ -36,9 +58,21 @@ export const SEARCH_LIMITS = {
   /** A highlight or excerpt per result, and all of them together in one search. */
   content: 1_000,
   contentTotal: 6_000,
+  /** At most this many fallback providers. */
+  maxFallback: 5,
+};
+
+/** The platform key env var of each direct provider. */
+export const SEARCH_KEY_ENV: Record<DirectSearchProviderId, "EXA_API_KEY" | "BRAVE_SEARCH_API_KEY" | "PARALLEL_API_KEY"> = {
+  exa: "EXA_API_KEY",
+  brave: "BRAVE_SEARCH_API_KEY",
+  parallel: "PARALLEL_API_KEY",
 };
 
 export interface SearchEnv {
+  AI?: unknown;
+  CF_AI_GATEWAY_ID?: string;
+  WEB_SEARCH_DEFAULT_PROVIDER?: string;
   EXA_API_KEY?: string;
   BRAVE_SEARCH_API_KEY?: string;
   PARALLEL_API_KEY?: string;
@@ -57,48 +91,152 @@ export interface SearchHit {
   published?: string;
 }
 
+/** A provider that failed before the one that answered. */
+export interface SearchFailure {
+  provider: SearchProviderId;
+  code: string;
+  message: string;
+}
+
 export interface SearchOutcome {
   query: string;
   provider: SearchProviderId;
+  /** `platform`: billed at `priceUsd`; `tenant`: the tenant's own key answered, `priceUsd` is 0. */
+  billing: "platform" | "tenant";
   priceUsd: number;
   results: SearchHit[];
+  /** Present when a fallback answered: the providers that failed first, in order. */
+  fallbackFrom?: SearchFailure[];
+  /** What a stand-in for Cloudflare Web Search (the self-host AiShim) says answered, when it says. */
+  answeredBy?: string;
 }
 
-/** The tool's error: the model sees `message`. `configured: false` means no provider has a key. */
+/** Which provider a search goes to, and which (if any) it may fall back to, in order. */
+export interface SearchPlan {
+  provider: SearchProviderId;
+  fallback?: SearchProviderId[];
+}
+
+/** An agent's `search` setting. */
+export interface SearchConfig {
+  provider?: SearchProviderId;
+  fallback?: SearchProviderId[];
+}
+
+/** The tool's error: the model sees `message` (it starts with `code`). */
 export class WebSearchError extends Error {
-  readonly configured: boolean;
-  constructor(message: string, configured = true) {
-    super(message);
+  readonly code: string;
+  readonly provider?: SearchProviderId;
+  constructor(code: string, message: string, provider?: SearchProviderId) {
+    super(message.startsWith(`${code}:`) ? message : `${code}: ${message}`);
     this.name = "WebSearchError";
-    this.configured = configured;
+    this.code = code;
+    if (provider) this.provider = provider;
   }
 }
 
-export const WEB_SEARCH_NOT_CONFIGURED =
-  "web_search is not configured on this camelRun deployment (no Exa, Brave or Parallel key), so it cannot search. Answer from what you know or use web_fetch on a URL.";
+/** A direct provider's credentials for one search. A tenant's own record never borrows a platform key. */
+export interface SearchCredential {
+  source: "platform" | "tenant";
+  apiKey: string;
+  headers?: Record<string, string>;
+  /** A tenant's own endpoint for the provider (https, public host). */
+  baseUrl?: string | null;
+}
 
-const DEFAULT_ENDPOINTS: Record<SearchProviderId, string> = {
+/** Resolves a direct provider's credentials, or throws a `WebSearchError` saying why there are none. */
+export type SearchCredentialResolver = (id: DirectSearchProviderId) => Promise<SearchCredential>;
+
+export function isSearchProviderId(v: unknown): v is SearchProviderId {
+  return typeof v === "string" && (SEARCH_PROVIDERS as readonly string[]).includes(v);
+}
+
+export function isDirectSearchProvider(v: SearchProviderId): v is DirectSearchProviderId {
+  return (DIRECT_SEARCH_PROVIDERS as readonly string[]).includes(v);
+}
+
+/** Validates an agent's or definition's `search` (400 `invalid_request`); `null` clears it. */
+export function normalizeSearchConfig(raw: unknown): SearchConfig | null {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_request", '`search` must be an object like { provider: "cloudflare-ceramic", fallback: ["brave"] } or null');
+  }
+  const o = raw as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    if (k !== "provider" && k !== "fallback") throw new ApiError(400, "invalid_request", `\`search.${k}\` is not a setting (provider, fallback)`);
+  }
+  const list = SEARCH_PROVIDERS.join(", ");
+  if (o.provider !== undefined && !isSearchProviderId(o.provider)) {
+    throw new ApiError(400, "invalid_request", `\`search.provider\` must be one of ${list}`);
+  }
+  let fallback: SearchProviderId[] | undefined;
+  if (o.fallback !== undefined) {
+    if (!Array.isArray(o.fallback) || o.fallback.length > SEARCH_LIMITS.maxFallback || !o.fallback.every(isSearchProviderId)) {
+      throw new ApiError(400, "invalid_request", `\`search.fallback\` must be a list of at most ${SEARCH_LIMITS.maxFallback} of ${list}`);
+    }
+    if (new Set(o.fallback).size !== o.fallback.length || (o.provider !== undefined && o.fallback.includes(o.provider))) {
+      throw new ApiError(400, "invalid_request", "`search.fallback` must not repeat a provider or name `search.provider`");
+    }
+    fallback = o.fallback as SearchProviderId[];
+  }
+  return { ...(o.provider !== undefined ? { provider: o.provider as SearchProviderId } : {}), ...(fallback?.length ? { fallback } : {}) };
+}
+
+/** The provider a search uses: the agent's, else `WEB_SEARCH_DEFAULT_PROVIDER`, else `cloudflare-ceramic`. */
+export function resolveSearchPlan(env: SearchEnv, config?: SearchConfig | null): SearchPlan {
+  let provider = config?.provider;
+  if (!provider) {
+    const configured = env.WEB_SEARCH_DEFAULT_PROVIDER?.trim();
+    if (configured && !isSearchProviderId(configured)) {
+      throw new WebSearchError("search_not_configured", `WEB_SEARCH_DEFAULT_PROVIDER is '${configured}', which is not a search provider (${SEARCH_PROVIDERS.join(", ")})`);
+    }
+    provider = (configured as SearchProviderId | undefined) || DEFAULT_SEARCH_PROVIDER;
+  }
+  const fallback = (config?.fallback ?? []).filter((p) => p !== provider);
+  return { provider, ...(fallback.length ? { fallback } : {}) };
+}
+
+/** Credentials from the platform's keys only. */
+export function platformSearchCredentials(env: SearchEnv): SearchCredentialResolver {
+  return async (id) => {
+    const raw = env[SEARCH_KEY_ENV[id]];
+    const apiKey = typeof raw === "string" ? raw.trim() : "";
+    if (!apiKey) {
+      throw new WebSearchError("search_provider_not_configured", `${id} has no key on this deployment (${SEARCH_KEY_ENV[id]} is not set)`, id);
+    }
+    return { source: "platform", apiKey };
+  };
+}
+
+const DEFAULT_ENDPOINTS: Record<DirectSearchProviderId, string> = {
   exa: "https://api.exa.ai/search",
   brave: "https://api.search.brave.com/res/v1/web/search",
   parallel: "https://api.parallel.ai/v1/search",
 };
 
-function keyFor(env: SearchEnv, id: SearchProviderId): string {
-  const raw = id === "exa" ? env.EXA_API_KEY : id === "brave" ? env.BRAVE_SEARCH_API_KEY : env.PARALLEL_API_KEY;
-  return typeof raw === "string" ? raw.trim() : "";
-}
+const testOnly = (env: SearchEnv) => env.CAMELFS_BACKEND !== "cloudflare" && env.STRIPE_MODE !== "live";
+const LOOPBACK = /^http:\/\/127\.0\.0\.1:\d{1,5}(\/[A-Za-z0-9/_-]*)?$/;
 
-/** The endpoint for a provider: the fixed host, or a loopback test override outside production. */
-export function searchEndpoint(env: SearchEnv, id: SearchProviderId): string {
+/** The platform endpoint for a direct provider: the fixed host, or a loopback test override outside production. */
+export function searchEndpoint(env: SearchEnv, id: DirectSearchProviderId): string {
   const override = id === "exa" ? env.WEB_SEARCH_EXA_URL : id === "brave" ? env.WEB_SEARCH_BRAVE_URL : env.WEB_SEARCH_PARALLEL_URL;
-  const testOnly = env.CAMELFS_BACKEND !== "cloudflare" && env.STRIPE_MODE !== "live";
-  if (override && testOnly && /^http:\/\/127\.0\.0\.1:\d{1,5}(\/[A-Za-z0-9/_-]*)?$/.test(override.trim())) return override.trim();
+  if (override && testOnly(env) && LOOPBACK.test(override.trim())) return override.trim();
   return DEFAULT_ENDPOINTS[id];
 }
 
-/** Which providers have a key, in the order a search tries them. */
-export function configuredSearchProviders(env: SearchEnv): SearchProviderId[] {
-  return SEARCH_PROVIDERS.filter((id) => keyFor(env, id).length > 0);
+/** A tenant's own endpoint for a provider: https on a public host (loopback only outside production, for tests). */
+function tenantEndpoint(env: SearchEnv, id: DirectSearchProviderId, baseUrl: string): string {
+  const url = baseUrl.trim();
+  if (testOnly(env) && LOOPBACK.test(url)) return url;
+  let ok = false;
+  try {
+    ok = new URL(url).protocol === "https:";
+    if (ok) assertSafeBrowserUrl(url);
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new WebSearchError("search_provider_not_configured", `the account's ${id} baseUrl must be a public https URL`, id);
+  return url;
 }
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " " };
@@ -127,11 +265,13 @@ interface ProviderRequest {
   init: RequestInit;
 }
 
-function request(env: SearchEnv, id: SearchProviderId, query: string, count: number, key: string): ProviderRequest {
-  const endpoint = searchEndpoint(env, id);
+function request(endpoint: string, id: DirectSearchProviderId, query: string, count: number, cred: SearchCredential): ProviderRequest {
+  // A record that authenticates with its own headers sends no key header at all.
+  const keyHeader = (name: string): Record<string, string> => (cred.apiKey ? { [name]: cred.apiKey } : {});
+  const extra = cred.headers ?? {};
   const json = (body: unknown, auth: Record<string, string>): RequestInit => ({
     method: "POST",
-    headers: { accept: "application/json", "content-type": "application/json", ...auth },
+    headers: { accept: "application/json", "content-type": "application/json", ...auth, ...extra },
     body: JSON.stringify(body),
   });
   if (id === "brave") {
@@ -139,15 +279,12 @@ function request(env: SearchEnv, id: SearchProviderId, query: string, count: num
     url.searchParams.set("q", query);
     url.searchParams.set("count", String(count));
     url.searchParams.set("text_decorations", "false");
-    return { url: url.toString(), init: { method: "GET", headers: { accept: "application/json", "x-subscription-token": key } } };
+    return { url: url.toString(), init: { method: "GET", headers: { accept: "application/json", ...keyHeader("x-subscription-token"), ...extra } } };
   }
   if (id === "exa") {
     return {
       url: endpoint,
-      init: json(
-        { query, type: "auto", numResults: count, contents: { highlights: { maxCharacters: SEARCH_LIMITS.content } } },
-        { "x-api-key": key },
-      ),
+      init: json({ query, type: "auto", numResults: count, contents: { highlights: { maxCharacters: SEARCH_LIMITS.content } } }, keyHeader("x-api-key")),
     };
   }
   return {
@@ -160,7 +297,7 @@ function request(env: SearchEnv, id: SearchProviderId, query: string, count: num
         max_chars_total: count * SEARCH_LIMITS.content,
         advanced_settings: { max_results: count, excerpt_settings: { max_chars_per_result: SEARCH_LIMITS.content } },
       },
-      { "x-api-key": key },
+      keyHeader("x-api-key"),
     ),
   };
 }
@@ -169,10 +306,11 @@ function strings(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
-/** A provider's answer as hits, best first. Only http(s) links are kept. */
+/** A provider's answer as hits, best first. Only http(s) links are kept. Cloudflare's `description` is the snippet. */
 export function parseResults(id: SearchProviderId, body: unknown): SearchHit[] {
   const b = (body ?? {}) as Record<string, unknown>;
-  const rows = (id === "brave" ? (b.web as Record<string, unknown> | undefined)?.results : b.results) as unknown;
+  const cloudflare = id in CLOUDFLARE_SEARCH_PROVIDER;
+  const rows = (cloudflare ? b.items : id === "brave" ? (b.web as Record<string, unknown> | undefined)?.results : b.results) as unknown;
   if (!Array.isArray(rows)) return [];
   const out: SearchHit[] = [];
   for (const raw of rows) {
@@ -181,10 +319,10 @@ export function parseResults(id: SearchProviderId, body: unknown): SearchHit[] {
     const url = typeof r.url === "string" ? r.url : "";
     if (!/^https?:\/\//i.test(url)) continue;
     const hit: SearchHit = { title: plain(r.title, SEARCH_LIMITS.title), url };
-    if (id === "brave") {
+    if (cloudflare || id === "brave") {
       const snippet = plain(r.description, SEARCH_LIMITS.snippet);
       if (snippet) hit.snippet = snippet;
-      const published = day(r.page_age) ?? (typeof r.age === "string" ? r.age.slice(0, 40) : undefined);
+      const published = cloudflare ? day(r.lastModifiedDate) : (day(r.page_age) ?? (typeof r.age === "string" ? r.age.slice(0, 40) : undefined));
       if (published) hit.published = published;
     } else {
       const parts = id === "exa" ? strings(r.highlights) : strings(r.excerpts);
@@ -214,67 +352,176 @@ function withinBudget(hits: SearchHit[]): SearchHit[] {
   });
 }
 
-class Attempt extends Error {}
+/** A provider's error text, safe for the model: no query echo, no secrets, no long tokens, at most 200 characters. */
+export function scrubProviderMessage(text: string, query: string, secrets: string[] = []): string {
+  let out = text;
+  for (const s of [query, ...secrets]) if (s && s.length >= 4) out = out.split(s).join("<redacted>");
+  return out
+    .replace(/[A-Za-z0-9_\-.]{32,}/g, "<redacted>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
 
-async function attempt(
+/** What a failed provider said: a Cloudflare-style `errors[].message`, an `error`/`message` field, or nothing. */
+function errorText(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { errors?: Array<{ message?: unknown }>; error?: unknown; message?: unknown };
+    const first = Array.isArray(parsed.errors) ? parsed.errors.find((e) => typeof e?.message === "string")?.message : undefined;
+    const err = parsed.error;
+    const text =
+      first ??
+      (typeof err === "string" ? err : typeof (err as { message?: unknown } | undefined)?.message === "string" ? (err as { message: string }).message : undefined) ??
+      parsed.message;
+    return typeof text === "string" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
+class Attempt extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+async function readJson(res: Response, id: SearchProviderId, signal: AbortSignal | undefined): Promise<unknown> {
+  try {
+    return JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, SEARCH_LIMITS.maxBytes)));
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+  }
+}
+
+async function failedStatus(res: Response, id: SearchProviderId, query: string, secrets: string[]): Promise<Attempt> {
+  const body = await res.text().catch(() => "");
+  const detail = scrubProviderMessage(errorText(body), query, secrets);
+  return new Attempt("search_provider_failed", `${id} answered HTTP ${res.status}${detail ? ` (${detail})` : ""}`);
+}
+
+/** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
+function bounded<T>(p: Promise<T>, id: SearchProviderId, timeoutMs: number, signal: AbortSignal | undefined): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Attempt("search_provider_failed", `${id} did not answer within ${timeoutMs} ms`)), timeoutMs);
+    const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    p.then(resolve, reject).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
+interface AttemptResult {
+  hits: SearchHit[];
+  billing: "platform" | "tenant";
+  answeredBy?: string;
+}
+
+async function attemptCloudflare(
   env: SearchEnv,
-  id: SearchProviderId,
+  id: CloudflareSearchProviderId,
   query: string,
   count: number,
-  key: string,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<AttemptResult> {
+  let res: Response;
+  try {
+    res = await bounded(Promise.resolve().then(() => cloudflareWebSearch(env, id, query, count)), id, timeoutMs, signal);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (err instanceof Attempt) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    // A stand-in (the self-host AiShim) or the guard names its error code first: keep it.
+    const coded = /^(search_[a-z_]{1,60}): ([\s\S]*)$/.exec(message);
+    if (coded) throw new Attempt(coded[1]!, scrubProviderMessage(coded[2]!, query));
+    throw new Attempt("search_provider_failed", `${id} failed (${scrubProviderMessage(message, query)})`);
+  }
+  if (!res.ok) throw await failedStatus(res, id, query, []);
+  const body = (await readJson(res, id, signal)) as { metadata?: { answeredBy?: unknown } } | null;
+  const answeredBy = typeof body?.metadata?.answeredBy === "string" ? body.metadata.answeredBy.slice(0, 80) : undefined;
+  return { hits: parseResults(id, body), billing: "platform", ...(answeredBy ? { answeredBy } : {}) };
+}
+
+async function attemptDirect(
+  env: SearchEnv,
+  id: DirectSearchProviderId,
+  query: string,
+  count: number,
+  credentials: SearchCredentialResolver,
   fetcher: Fetcher,
   signal: AbortSignal | undefined,
   timeoutMs: number,
-): Promise<SearchHit[]> {
-  const req = request(env, id, query, count, key);
+): Promise<AttemptResult> {
+  let cred: SearchCredential;
+  try {
+    cred = await credentials(id);
+  } catch (err) {
+    if (err instanceof WebSearchError) throw new Attempt(err.code, err.message.replace(/^[a-z_]+: /, ""));
+    throw err;
+  }
+  const endpoint = cred.source === "tenant" && cred.baseUrl ? tenantEndpoint(env, id, cred.baseUrl) : searchEndpoint(env, id);
+  const req = request(endpoint, id, query, count, cred);
+  const secrets = [cred.apiKey, ...Object.values(cred.headers ?? {})];
   let res: Response;
   try {
     res = await fetchWithoutRedirects(fetcher, req.url, { ...req.init, signal: withDeadline(timeoutMs, signal) });
   } catch (err) {
     if (signal?.aborted) throw err;
     const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-    throw new Attempt(timedOut ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
+    throw new Attempt("search_provider_failed", timedOut ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
   }
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Attempt(`${id} answered HTTP ${res.status}`);
-  }
-  let body: unknown;
-  try {
-    body = JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, SEARCH_LIMITS.maxBytes)));
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw new Attempt(`${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
-  }
-  return parseResults(id, body);
+  if (!res.ok) throw await failedStatus(res, id, query, secrets);
+  return { hits: parseResults(id, await readJson(res, id, signal)), billing: cred.source };
 }
 
 /**
- * Runs one search: the first configured provider that answers. Throws `WebSearchError` when none is configured, when
- * all configured ones fail, or when the query is empty; rethrows an abort.
+ * Runs one search on `plan.provider`, then on each of `plan.fallback` in order while they fail. Throws `WebSearchError`
+ * when the query is empty or no listed provider answered; rethrows an abort.
  */
 export async function webSearch(
   env: SearchEnv,
   args: { query?: unknown; limit?: unknown },
-  opts: { fetcher?: Fetcher; signal?: AbortSignal; timeoutMs?: number } = {},
+  plan: SearchPlan,
+  opts: { credentials?: SearchCredentialResolver; fetcher?: Fetcher; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<SearchOutcome> {
   const query = typeof args.query === "string" ? args.query.trim().slice(0, SEARCH_LIMITS.query) : "";
-  if (!query) throw new WebSearchError("web_search needs a non-empty query");
+  if (!query) throw new WebSearchError("invalid_request", "web_search needs a non-empty query");
   const n = Math.trunc(Number(args.limit ?? SEARCH_LIMITS.defaultCount));
   const count = Math.min(SEARCH_LIMITS.maxCount, Math.max(1, Number.isFinite(n) && n > 0 ? n : SEARCH_LIMITS.defaultCount));
-  const providers = configuredSearchProviders(env);
-  if (providers.length === 0) throw new WebSearchError(WEB_SEARCH_NOT_CONFIGURED, false);
   const fetcher: Fetcher = opts.fetcher ?? ((input, init) => fetch(input, init));
-  const failures: string[] = [];
-  for (const id of providers) {
+  const credentials = opts.credentials ?? platformSearchCredentials(env);
+  const timeoutMs = opts.timeoutMs ?? SEARCH_LIMITS.timeoutMs;
+  const order = [plan.provider, ...(plan.fallback ?? []).filter((p) => p !== plan.provider)];
+  const failures: SearchFailure[] = [];
+  for (const id of order) {
     if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
     try {
-      const hits = await attempt(env, id, query, count, keyFor(env, id), fetcher, opts.signal, opts.timeoutMs ?? SEARCH_LIMITS.timeoutMs);
-      return { query, provider: id, priceUsd: SEARCH_PRICE_USD[id], results: withinBudget(hits.slice(0, count)) };
+      const got = isDirectSearchProvider(id)
+        ? await attemptDirect(env, id, query, count, credentials, fetcher, opts.signal, timeoutMs)
+        : await attemptCloudflare(env, id, query, count, opts.signal, timeoutMs);
+      return {
+        query,
+        provider: id,
+        billing: got.billing,
+        priceUsd: got.billing === "tenant" ? 0 : SEARCH_PRICE_USD[id],
+        results: withinBudget(got.hits.slice(0, count)),
+        ...(failures.length ? { fallbackFrom: failures } : {}),
+        ...(got.answeredBy ? { answeredBy: got.answeredBy } : {}),
+      };
     } catch (err) {
       if (!(err instanceof Attempt)) throw err;
-      failures.push(err.message);
+      failures.push({ provider: id, code: err.code, message: err.message });
     }
   }
-  throw new WebSearchError(`Web search failed: ${failures.join("; ")}`);
+  if (failures.length === 1) throw new WebSearchError(failures[0]!.code, failures[0]!.message, failures[0]!.provider);
+  throw new WebSearchError(
+    "search_provider_failed",
+    `every listed provider failed: ${failures.map((f) => `${f.provider} (${f.code}): ${f.message}`).join("; ")}`,
+    plan.provider,
+  );
 }

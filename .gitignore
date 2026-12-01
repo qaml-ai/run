@@ -21,3 +21,6 @@ sim-mcp/
 test-timings/
 .contract-artifacts/
 backends/workers/measurements/runs/
+
+# Local Worker secrets (wrangler dev), e.g. v2/self-host/.dev.vars
+.dev.vars*
