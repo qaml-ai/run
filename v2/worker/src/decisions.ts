@@ -868,7 +868,7 @@ async function resolveProviderContext(
     return { isByok: false };
   }
   const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
-  assertPlatformModelPriced(model, resolved.isByok);
+  assertPlatformModelPriced(model, resolved.isByok, env);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
   if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
     const profile = await getTenantStub(env, tenantId).getProfile();

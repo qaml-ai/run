@@ -2912,6 +2912,7 @@ export class TenantDO extends DurableObject<Env> {
         defCfg?.model ??
         existing?.model ??
         params.defaultModel ??
+        this.env.DEFAULT_MODEL ??
         DEFAULT_MODEL_ID;
       const keyScope =
         params.input.keyScope !== undefined

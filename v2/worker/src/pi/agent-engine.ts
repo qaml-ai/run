@@ -1803,7 +1803,7 @@ export class PiAgentEngine {
       undefined,
       cfg.keyScope ?? null,
     );
-    assertPlatformModelPriced(cfg.model, resolved.isByok);
+    assertPlatformModelPriced(cfg.model, resolved.isByok, this.host.env);
     if (!cfg.model.startsWith("mock") && resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       await assertByokInfraFunds(this.host.env, cfg.tenantId);
     }
@@ -3089,7 +3089,7 @@ export class PiAgentEngine {
       effectiveScope,
     );
 
-    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model)) {
+    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model, this.host.env)) {
       return failImmediately(
         "model_price_unknown",
         `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,

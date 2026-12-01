@@ -71,7 +71,8 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
       vars: {
         ADMIN_SECRET: adminKey,
         VAULT_SECRET: "fixture-text-runs-vault-32-bytes!",
-        DEFAULT_MODEL: "azure/gpt-6.1-terra",
+        // Not DEFAULT_MODEL_ID (azure/gpt-6.1-terra): a text run with no model must take the configured default.
+        DEFAULT_MODEL: "azure/gpt-6.2-sol",
         AZURE_OPENAI_SOL_ENDPOINT: mockUrl,
         AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
         BUILDER_CUTOVER_CREDIT_TENANT_ID: "tnt_0000000000000001",
@@ -121,7 +122,7 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
       body: JSON.stringify(body),
     });
 
-  await t.test("attaches images natively to default azure/gpt-6.1-terra Responses request", async () => {
+  await t.test("attaches images natively to the default (env.DEFAULT_MODEL azure/gpt-6.2-sol) Responses request", async () => {
     const before = captured.length;
     const res = await postText({
       input: "Describe these images",
@@ -141,7 +142,7 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
     assert.equal(captured.length, before + 1);
     const req = captured[before]!;
     assert.equal(req.path, "/openai/v1/responses");
-    assert.equal(req.body.model, "gpt-6.1-terra");
+    assert.equal(req.body.model, "gpt-6.2-sol");
     assert.deepEqual(req.body.input, [
       { role: "developer", content: "Return JSON." },
       {
@@ -159,14 +160,14 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
     const start = captured.length;
 
     const solRes = await postText({
-      input: "Check sol",
+      input: "Check terra",
       timeoutMs: 5000,
-      model: "azure/gpt-6.2-sol",
+      model: "azure/gpt-6.1-terra",
       images: [{ mediaType: "image/png", data: PNG_1X1 }],
     });
     assert.equal(solRes.status, 200, await solRes.clone().text());
     assert.equal(captured[start]!.path, "/openai/v1/responses");
-    assert.equal(captured[start]!.body.model, "gpt-6.2-sol");
+    assert.equal(captured[start]!.body.model, "gpt-6.1-terra");
 
     const chatRes = await postText({
       input: "Check chat",
@@ -219,7 +220,7 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
     const start = captured.length;
     const omitted = await postText({ input: "Plain text", timeoutMs: 5000 });
     assert.equal(omitted.status, 200);
-    assert.equal(captured[start]!.body.model, "gpt-6.1-terra");
+    assert.equal(captured[start]!.body.model, "gpt-6.2-sol");
     assert.deepEqual(captured[start]!.body.input, [{ role: "user", content: [{ type: "input_text", text: "Plain text" }] }]);
 
     const empty = await postText({ input: "Empty images", timeoutMs: 5000, images: [] });

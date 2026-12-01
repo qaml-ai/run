@@ -1810,7 +1810,7 @@ app.post("/v2/runs/text", async (c) => {
       instructions,
       ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
       outputSchema,
-      model: trimmedModel ?? DEFAULT_MODEL_ID,
+      model: trimmedModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
       ...(validatedImages
         ? { images: validatedImages.map(({ contentType, base64 }) => ({ mediaType: contentType, data: base64 })) }
         : {}),

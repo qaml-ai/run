@@ -297,8 +297,9 @@ export function modelPriceStatus(rawModel: string): ModelPriceStatus {
   return "cost_reported";
 }
 
-export function hasKnownModelPrice(rawModel: string): boolean {
-  return modelPriceStatus(rawModel) !== "unknown";
+/** With `env`, `camelrun/default` is priced as the model it runs on (env.DEFAULT_MODEL); see expandModelAlias. */
+export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MODEL">): boolean {
+  return modelPriceStatus(env ? expandModelAlias(rawModel, env) : rawModel) !== "unknown";
 }
 
 /**
@@ -341,8 +342,8 @@ export function responseCostUsd(rawModel: string, message: AssistantMessage): nu
  * Fail closed before a platform-billed (non-BYOK) model call when the model has no known price, so a model that
  * pi-ai renamed or dropped is never silently billed at the default rate. BYOK runs are billed $0 and skip this.
  */
-export function assertPlatformModelPriced(rawModel: string, isByok: boolean): void {
-  if (isByok || hasKnownModelPrice(rawModel)) return;
+export function assertPlatformModelPriced(rawModel: string, isByok: boolean, env?: Pick<Env, "DEFAULT_MODEL">): void {
+  if (isByok || hasKnownModelPrice(rawModel, env)) return;
   throw new ApiError(
     400,
     "model_price_unknown",
@@ -418,7 +419,7 @@ export function getProviderLookupCandidates(
   candidates: string[];
 } {
   const candidateModel = (rawModel || env.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
-  const model = VIRTUAL_MODEL_ALIASES[candidateModel] ?? candidateModel;
+  const model = expandModelAlias(candidateModel, env);
 
   if (model === "mock" || model.startsWith("mock/")) {
     return { isMock: true, modelId: model, explicitProvider: null, candidates: [] };
@@ -556,6 +557,19 @@ async function resolveTenantByokProviderInner(
   };
 }
 
+/**
+ * A virtual model's real id. `camelrun/default` is the runtime's configured default (env.DEFAULT_MODEL, else
+ * DEFAULT_MODEL_ID), the same model an agent that names none gets; the others are fixed.
+ */
+export function expandModelAlias(rawModel: string, env?: Pick<Env, "DEFAULT_MODEL">): string {
+  if (rawModel === "camelrun/default") {
+    const configured = env?.DEFAULT_MODEL?.trim();
+    const target = configured && configured !== "camelrun/default" ? configured : DEFAULT_MODEL_ID;
+    return VIRTUAL_MODEL_ALIASES[target] ?? target;
+  }
+  return VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
+}
+
 const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
   "camelrun/default": DEFAULT_MODEL_ID,
   "camelrun/fast": "openrouter/meta/muse-ember",
@@ -621,7 +635,7 @@ export function parsePiModelRef(
   env?: Pick<Env, "DEFAULT_MODEL">,
 ): ModelRef {
   const candidate = (rawModel || env?.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
-  const expanded = VIRTUAL_MODEL_ALIASES[candidate] ?? candidate;
+  const expanded = expandModelAlias(candidate, env);
 
   if (expanded === "mock" || expanded.startsWith("mock/")) {
     return {
@@ -2516,7 +2530,7 @@ export async function* streamPiModel(
     outputTokens,
     cacheReadTokens,
     stopReason: finalMessage.stopReason,
-    costUsd: responseCostUsd(req.model, finalMessage),
+    costUsd: responseCostUsd(`${ref.provider}/${ref.modelId}`, finalMessage),
     message: finalMessage,
   };
 }

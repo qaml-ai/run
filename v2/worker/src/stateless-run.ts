@@ -143,7 +143,7 @@ export async function executeStatelessRun(
   if (ref.provider !== "mock") {
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
-    assertPlatformModelPriced(model, isByok);
+    assertPlatformModelPriced(model, isByok, env);
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
     if (!isByok && !platformCreditReserve(env, tenantId)) {
