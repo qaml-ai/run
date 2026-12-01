@@ -66,6 +66,8 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
       VAULT_SECRET: "fixture-byok-vault-32-bytes-minimum",
       DEFAULT_MODEL: "mock/default",
       ANTHROPIC_API_KEY: "env-anthropic-should-not-leak",
+      OPENROUTER_API_KEY: "env-openrouter-should-not-leak",
+      OPENAI_API_KEY: "env-openai-should-not-leak",
     },
     durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
@@ -191,4 +193,40 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
   );
   assert.equal(captured.at(-1)?.headers["x-codex-proxy"], "proxy-ok");
   assert.equal(captured.at(-1)?.body.store, false);
+
+  // Run 6-7: an UNSCOPED tenant-wide record with headers and its own baseUrl but no apiKey must never get a
+  // platform key filled in: the platform key would be sent to the tenant's host (and billed as BYOK).
+  const leaked = (h: Record<string, string | string[] | undefined> | undefined) =>
+    JSON.stringify(h ?? {}).includes("should-not-leak");
+  assert.equal((await req("/v2/providers/openrouter", "PUT", {
+    baseUrl: `${upstreamBase}/tenant-or/v1`,
+    headers: { "x-tenant-gateway": "or-gw" },
+  })).status, 200);
+  const a6 = await (await req("/v2/agents/headers-only-openrouter", "PUT", {
+    model: "openrouter/openai/gpt-6-luna",
+    builtins: [],
+  })).json() as { id: string };
+  const run6 = await (await req(`/v2/agents/${a6.id}/runs`, "POST", { prompt: "hi", wait: true })).json() as { status: string };
+  assert.equal(run6.status, "completed");
+  assert.ok(captured.at(-1)?.url.startsWith("/tenant-or/v1"));
+  assert.equal(captured.at(-1)?.headers["x-tenant-gateway"], "or-gw");
+  assert.equal(leaked(captured.at(-1)?.headers), false, "the platform OpenRouter key reached the tenant's host");
+  assert.equal(captured.at(-1)?.headers.authorization, undefined);
+
+  assert.equal((await req("/v2/providers/anthropic", "PUT", {
+    baseUrl: `${upstreamBase}/tenant-ant`,
+    headers: { "x-tenant-gateway": "ant-gw" },
+  })).status, 200);
+  const a7 = await (await req("/v2/agents/headers-only-anthropic", "PUT", {
+    model: "anthropic/claude-sonnet-4-0",
+    builtins: [],
+  })).json() as { id: string };
+  const run7 = await (await req(`/v2/agents/${a7.id}/runs`, "POST", { prompt: "hi", wait: true })).json() as { status: string };
+  assert.equal(run7.status, "completed");
+  assert.ok(captured.at(-1)?.url.startsWith("/tenant-ant"));
+  assert.equal(leaked(captured.at(-1)?.headers), false, "the platform Anthropic key reached the tenant's host");
+  for (const entry of captured) {
+    assert.equal(leaked(entry.headers), false, `platform key sent to ${entry.url}`);
+    assert.equal(JSON.stringify(entry.headers).includes("camelrun-header-auth"), false, `placeholder key sent to ${entry.url}`);
+  }
 });
