@@ -1,11 +1,17 @@
 package cfcontainer
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // requireFuse skips a test that needs a real FUSE mount unless this process can actually use
@@ -31,41 +37,93 @@ func requireFuse(t *testing.T) {
 	t.Skip("FUSE unusable: not root and neither fusermount3 nor fusermount is on PATH")
 }
 
-// fuseTestDeadline is how long one FUSE-backed test may take. A FUSE request the kernel never
-// completes blocks its syscall uninterruptibly; on this deadline the test fails with the
-// stacks of every goroutine, which names the stuck call. (-timeout on go test is the outer net.)
-const fuseTestDeadline = 90 * time.Second
+// fuseTestDeadline is how long one FUSE-backed test may take; they take milliseconds.
+const fuseTestDeadline = 30 * time.Second
 
-// withFuseDeadline runs body on its own goroutine and fails the test with all goroutine stacks
-// if it is not done in time. body reports failures by returning an error (t.Fatal must not be
-// called off the test goroutine); a panic in body is re-raised on the test goroutine.
-func withFuseDeadline(t *testing.T, body func() error) {
+// guardFuse fails the test if it is still running fuseTestDeadline after the call, and then
+// aborts sess's FUSE connection. A FUSE request this process never answers leaves its caller in
+// an uninterruptible kernel wait: no signal ends it, and the process cannot exit while that thread
+// waits, so go test's -timeout cannot end the binary either (CI's v2-build then hung for its full
+// 15 min). Aborting the connection makes the blocked call return ENOTCONN, so the test fails with
+// the goroutine stacks (which name the stuck call) and the binary can exit.
+func guardFuse(t *testing.T, sess *MountSession) {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				done <- panicked{r}
-			}
-		}()
-		done <- body()
-	}()
-	select {
-	case err := <-done:
-		if p, ok := err.(panicked); ok {
-			panic(p.v)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(fuseTestDeadline):
+	target := sess.MountDir
+	if sess.overlayMode {
+		target = sess.lowerDir
+	}
+	// Read now: at the deadline, anything that touches the mount may block too.
+	connID, connErr := fuseConnID(target)
+	var mu sync.Mutex
+	done := false
+	timer := time.AfterFunc(fuseTestDeadline, func() {
 		buf := make([]byte, 1<<20)
-		n := runtime.Stack(buf, true)
-		t.Fatalf("FUSE test did not finish within %s (a kernel request may never have been answered); goroutines:\n%s",
-			fuseTestDeadline, buf[:n])
+		buf = buf[:runtime.Stack(buf, true)]
+		abortErr := connErr
+		if abortErr == nil {
+			abortErr = abortFuseConn(connID, target)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		t.Errorf("FUSE test did not finish within %s: a request to the mount at %s was never answered. "+
+			"Aborted the FUSE connection so the blocked call fails (abort error: %v). Goroutines:\n%s",
+			fuseTestDeadline, target, abortErr, buf)
+	})
+	t.Cleanup(func() {
+		mu.Lock()
+		done = true
+		mu.Unlock()
+		timer.Stop()
+	})
+}
+
+// withFuseDeadline runs body under guardFuse and fails the test if body returns an error.
+func withFuseDeadline(t *testing.T, sess *MountSession, body func() error) {
+	t.Helper()
+	guardFuse(t, sess)
+	if err := body(); err != nil {
+		t.Fatal(err)
 	}
 }
 
-type panicked struct{ v any }
+// fuseConnID returns the fusectl connection id (the device minor) of the FUSE mount at dir, from
+// /proc/self/mountinfo, without touching the mount.
+func fuseConnID(dir string) (string, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return "", err
+	}
+	id := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 || f[4] != dir {
+			continue
+		}
+		if _, minor, ok := strings.Cut(f[2], ":"); ok {
+			id = minor // the last mount on dir is the visible one
+		}
+	}
+	if id == "" {
+		return "", fmt.Errorf("no mount at %s in /proc/self/mountinfo", dir)
+	}
+	return id, nil
+}
 
-func (p panicked) Error() string { return "test body panicked" }
+// abortFuseConn aborts a FUSE connection through fusectl (the abort file belongs to the mount's
+// owner) or, as root, through a forced unmount (FUSE's umount_begin aborts the connection).
+func abortFuseConn(connID, dir string) error {
+	err := os.WriteFile(filepath.Join("/sys/fs/fuse/connections", connID, "abort"), []byte("1"), 0)
+	if err == nil {
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("fusectl: %w", err)
+	}
+	if uErr := unix.Unmount(dir, unix.MNT_FORCE|unix.MNT_DETACH); uErr != nil {
+		return fmt.Errorf("fusectl: %v; umount -f: %v", err, uErr)
+	}
+	return nil
+}
