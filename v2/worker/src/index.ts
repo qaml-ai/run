@@ -474,6 +474,15 @@ function parseProviderUpsertBody(provider: string, body: {
     }
   }
   const baseUrlText = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+  if (provider === "exa" || provider === "brave" || provider === "parallel") {
+    // A web_search provider: a key (or headers) and optionally an https endpoint of the tenant's own; nothing model-shaped.
+    if (body.modelAliases !== undefined || body.apiStyle !== undefined) {
+      throw new ApiError(400, "invalid_request", `${provider} is a web_search provider: \`modelAliases\` and \`apiStyle\` do not apply`);
+    }
+    if (baseUrlText && !/^https:\/\//i.test(baseUrlText) && !/^http:\/\/127\.0\.0\.1:\d+/.test(baseUrlText)) {
+      throw new ApiError(400, "invalid_request", `${provider}'s \`baseUrl\` must be an https URL`);
+    }
+  }
   if (provider === "cdp") {
     // A tenant's own browser: the DevTools WebSocket URL is the record; a token goes in apiKey (as {apiKey} in the
     // URL, or Bearer) or headers, both sealed. An unauthenticated endpoint (a private Chrome container) needs neither.

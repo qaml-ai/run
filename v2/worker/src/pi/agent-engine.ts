@@ -92,7 +92,14 @@ import {
 } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
-import { resolveSearchPlan, webSearch, type SearchProviderId } from "./web-search.ts";
+import {
+  platformSearchCredentials,
+  resolveSearchPlan,
+  webSearch,
+  WebSearchError,
+  type SearchCredentialResolver,
+  type SearchProviderId,
+} from "./web-search.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -966,10 +973,17 @@ export class PiAgentEngine {
    * still shown in the run's usage). Outside a run it is owed on its own.
    */
   private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
-    if (!Number.isFinite(priceUsd) || priceUsd <= 0) return;
+    if (!Number.isFinite(priceUsd) || priceUsd < 0) return;
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
     const tracker = this.getOrRehydrateActiveTracker();
+    if (priceUsd === 0) {
+      // On the tenant's own key: counted, never billed.
+      if (!tracker) return;
+      tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
+      this.persistTrackerProgress(tracker);
+      return;
+    }
     const owedSeparately = !tracker || tracker.usage.byok === true;
     if (owedSeparately) {
       const owed: OwedSettlement = {
@@ -1079,6 +1093,43 @@ export class PiAgentEngine {
       );
     }
     return cdpBrowserProvider(cdpEndpointFromRecord(cred, this.host.env));
+  }
+
+  /**
+   * Direct search providers' credentials, decided as model keys are: the tenant's own record for the provider (the
+   * run's key scope's when it has one) is used with $0 billing, and a record never borrows a platform key (headers-only
+   * records send only their headers). With no record, an unscoped agent uses the platform key at the platform price;
+   * a key scope never uses a platform key.
+   */
+  private searchCredentials(cfg: AgentConfig): SearchCredentialResolver {
+    const env = this.host.env;
+    const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
+    const platform = platformSearchCredentials(env);
+    return async (id) => {
+      let rec;
+      try {
+        rec = await getTenantStub(env, cfg.tenantId).getProviderSecret(id, scope);
+      } catch (error) {
+        // Treating a failed lookup as "no tenant key" would silently put a BYOK tenant on the platform's key.
+        console.error({ message: "search provider key lookup failed", provider: id, error: error instanceof Error ? error.message : String(error) });
+        throw new WebSearchError("search_provider_lookup_failed", `could not read the account's ${id} key; try again`, id);
+      }
+      if (rec) {
+        const headers = rec.headers && Object.keys(rec.headers).length > 0 ? rec.headers : undefined;
+        if (!rec.apiKey && !headers) {
+          throw new WebSearchError("search_provider_key_missing", `the ${scope ? `key scope '${scope}'` : "account"}'s ${id} record has no key or headers`, id);
+        }
+        return { source: "tenant", apiKey: rec.apiKey, ...(headers ? { headers } : {}), baseUrl: rec.baseUrl };
+      }
+      if (scope) {
+        throw new WebSearchError(
+          "search_provider_key_missing",
+          `key scope '${scope}' has no ${id} key (PUT /v2/key-scopes/${scope}/providers/${id}); a key scope never uses the platform's key`,
+          id,
+        );
+      }
+      return platform(id);
+    };
   }
 
   private reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
@@ -1236,7 +1287,10 @@ export class PiAgentEngine {
           // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
           // message) when the listed providers failed.
           const plan = resolveSearchPlan(this.host.env, this.host.getConfig().search);
-          const outcome = await webSearch(this.host.env, args, plan, { signal: context.abortSignal });
+          const outcome = await webSearch(this.host.env, args, plan, {
+            signal: context.abortSignal,
+            credentials: this.searchCredentials(this.host.getConfig()),
+          });
           this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId);
           return {
             output: [
@@ -1245,6 +1299,7 @@ export class PiAgentEngine {
                 text: JSON.stringify({
                   query: outcome.query,
                   provider: outcome.provider,
+                  ...(outcome.billing === "tenant" ? { key: "account" } : {}),
                   ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
                   ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
                   results: outcome.results,

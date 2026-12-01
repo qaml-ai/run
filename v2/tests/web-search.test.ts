@@ -20,6 +20,8 @@ import {
 } from "../worker/src/pi/web-search.ts";
 
 const ADMIN_SECRET = "test-admin-secret-web-search";
+/** The SDK's agent config, plus the server's `keyScope` (not in the SDK's types). */
+type AgentInput = Parameters<CamelRun["agents"]["upsert"]>[1];
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -242,6 +244,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
   let fake: Server;
   let fakeUrl: string;
   const seen: Array<{ path: string; key: string | undefined; query: string }> = [];
+  const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
 
   before(async () => {
     fake = createServer((req: IncomingMessage, res) => {
@@ -251,6 +254,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
         const url = new URL(req.url ?? "/", "http://fake");
         const raw = Buffer.concat(chunks).toString("utf8");
         const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        seenHeaders.push(req.headers);
         const send = (status: number, payload: unknown, type = "application/json") => {
           res.writeHead(status, { "content-type": type });
           res.end(typeof payload === "string" ? payload : JSON.stringify(payload));
@@ -260,6 +264,10 @@ describe("web_search in a run: billed per search at the provider's price", () =>
           seen.push({ path: "/exa", key: req.headers["x-api-key"] as string | undefined, query });
           if (query.includes("exa-down")) return send(500, { error: "down" });
           return send(200, { results: [{ title: "Exa result title", url: "https://example.com/exa", highlights: ["from exa"] }] });
+        }
+        if (url.pathname === "/tenant-brave") {
+          seen.push({ path: "/tenant-brave", key: req.headers["x-subscription-token"] as string | undefined, query: url.searchParams.get("q") ?? "" });
+          return send(200, { web: { results: [{ title: "Tenant Brave title", url: "https://example.com/tenant-brave", description: "from the tenant's host" }] } });
         }
         if (url.pathname === "/brave") {
           seen.push({ path: "/brave", key: req.headers["x-subscription-token"] as string | undefined, query: url.searchParams.get("q") ?? "" });
@@ -410,6 +418,63 @@ describe("web_search in a run: billed per search at the provider's price", () =>
       method: "PUT",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({ model: "mock/default", search: { provider: "google" } }),
+    });
+    assert.equal(bad.status, 400);
+    await camel.close();
+  });
+
+  it("uses the tenant's own Exa, Brave or Parallel key at $0, and a key scope never borrows the platform's", async () => {
+    const baseUrl = workerUrl;
+    const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search-tenant-keys", initialCreditsUsd: 5 });
+    const camel = new CamelRun({ baseUrl, apiKey });
+    const put = async (path: string, body: unknown) => {
+      const res = await fetch(`${baseUrl}${path}`, { method: "PUT", headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(res.status, 200, await res.clone().text());
+    };
+
+    // The tenant's own Exa key, on the platform host: used, and the search costs nothing.
+    await put("/v2/providers/exa", { apiKey: "tenant-exa-key" });
+    const exa = await camel.agents.upsert("own-exa", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" } });
+    const own = await exa.run('[CALL:web_search {"query":"own key"}]');
+    assert.equal(own.status, "completed", JSON.stringify(own.error));
+    assert.match(own.text, /Exa result title/);
+    assert.match(own.text, /"key":"account"/);
+    assert.deepEqual(seen.at(-1), { path: "/exa", key: "tenant-exa-key", query: "own key" });
+    assert.equal(own.usage.webSearches, 1);
+    assert.equal(own.usage.webSearchUsd, undefined);
+
+    // A headers-only record on the tenant's own host: only its headers go there, never the platform's Brave key.
+    await put("/v2/providers/brave", { baseUrl: `${fakeUrl}/tenant-brave`, headers: { "x-tenant-auth": "tenant-header" } });
+    const brave = await camel.agents.upsert("own-brave", { model: "mock/default", builtins: ["web_search"], search: { provider: "brave" } });
+    const hdr = await brave.run('[CALL:web_search {"query":"own host"}]');
+    assert.match(hdr.text, /Tenant Brave title/);
+    assert.equal(seen.at(-1)!.path, "/tenant-brave");
+    assert.equal(seenHeaders.at(-1)!["x-tenant-auth"], "tenant-header");
+    assert.equal(seenHeaders.at(-1)!["x-subscription-token"], undefined, "no platform key reaches a tenant host");
+    assert.equal(hdr.usage.webSearchUsd, undefined);
+
+    // A key scope without its own Exa record fails; the platform key is not used and Exa is not asked.
+    const scoped = await camel.agents.upsert("scoped-exa", { model: "mock/default", builtins: ["web_search"], keyScope: "team-a", search: { provider: "exa" } } as AgentInput);
+    const before = seen.length;
+    const missing = await scoped.run('[CALL:web_search {"query":"scoped"}]');
+    assert.match(missing.text, /search_provider_key_missing: key scope 'team-a' has no exa key/);
+    assert.equal(seen.length, before);
+    await put("/v2/key-scopes/team-a/providers/exa", { apiKey: "team-a-exa-key" });
+    const scopedOwn = await scoped.run('[CALL:web_search {"query":"scoped"}]');
+    assert.match(scopedOwn.text, /Exa result title/);
+    assert.equal(seen.at(-1)!.key, "team-a-exa-key");
+
+    // No record and no scope: the platform's key, at the platform price.
+    const platform = await camel.agents.upsert("platform-parallel", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" }, keyScope: null } as AgentInput);
+    await fetch(`${baseUrl}/v2/providers/exa`, { method: "DELETE", headers: { authorization: `Bearer ${apiKey}` } });
+    const plat = await platform.run('[CALL:web_search {"query":"platform"}]');
+    assert.equal(seen.at(-1)!.key, "exa-platform-key");
+    assert.equal(plat.usage.webSearchUsd, 0.007);
+
+    const bad = await fetch(`${baseUrl}/v2/providers/parallel`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ apiKey: "k", baseUrl: "http://example.com/search" }),
     });
     assert.equal(bad.status, 400);
     await camel.close();

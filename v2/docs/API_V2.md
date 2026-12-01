@@ -24,6 +24,11 @@ Standard error envelope:
 - `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit } }`
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }` (AES-GCM sealed with `VAULT_SECRET` in D1)
+  - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
+    (or `headers`, and an optional https `baseUrl` of its own) for that `web_search` provider. A search on it uses
+    that record only, never the platform's key, and costs nothing. An agent with a key scope uses the scope's record
+    and, without one, fails with `search_provider_key_missing`; an agent without a key scope and with no record uses
+    the platform's key at the platform price. Cloudflare's providers (`cloudflare-*`) always run on camelRun's account.
   - `PUT /v2/providers/cdp` (or `/v2/key-scopes/:scope/providers/cdp`): the account's own browser, for agents with
     `browser: { provider: "cdp" }`. `baseUrl` is its DevTools WebSocket URL (`wss://…/devtools/browser`, a public
     host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
