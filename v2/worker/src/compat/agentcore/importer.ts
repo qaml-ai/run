@@ -86,13 +86,24 @@ export function assertAwsUrl(url: URL): void {
 }
 
 class AwsCallError extends Error {
-  constructor(readonly status: number, readonly type: string, message: string) {
+  readonly status: number;
+  readonly type: string;
+  constructor(status: number, type: string, message: string) {
     super(message);
+    this.status = status;
+    this.type = type;
   }
 }
 
 class AwsClient {
-  constructor(private creds: AwsCredentials, private readonly region: string, private readonly scrub: Scrubber) {}
+  private creds: AwsCredentials;
+  private readonly region: string;
+  private readonly scrub: Scrubber;
+  constructor(creds: AwsCredentials, region: string, scrub: Scrubber) {
+    this.creds = creds;
+    this.region = region;
+    this.scrub = scrub;
+  }
 
   setCredentials(creds: AwsCredentials) {
     this.creds = creds;

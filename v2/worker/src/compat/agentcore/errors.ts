@@ -21,13 +21,14 @@ export type AwsErrorType =
   | "PayloadTooLargeException";
 
 export class AwsError extends Error {
-  constructor(
-    readonly status: number,
-    readonly type: AwsErrorType,
-    message: string,
-    readonly reason?: string,
-  ) {
+  readonly status: number;
+  readonly type: AwsErrorType;
+  readonly reason?: string;
+  constructor(status: number, type: AwsErrorType, message: string, reason?: string) {
     super(message);
+    this.status = status;
+    this.type = type;
+    this.reason = reason;
   }
 }
 
