@@ -8,6 +8,7 @@
  * share one run, and nothing calls them on ordinary requests. The ops Health tab shows the same report as checks.
  */
 import { missingWorkerConfig } from "./config-manifest.ts";
+import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
 import type { Env } from "./types.ts";
 
 export type ProbeStatus = "ok" | "failed" | "not_configured";
@@ -47,6 +48,8 @@ interface ProbeSpec {
   label: string;
   /** null: not configured. */
   request: () => { url: string; init: RequestInit; okStatuses?: number[] } | null;
+  /** A failure found in a 2xx body, or null. */
+  checkBody?: (body: unknown) => string | null;
 }
 
 const key = (value: string | undefined) => value?.trim() || "";
@@ -78,8 +81,24 @@ function bearerGet(url: string, token: string): { url: string; init: RequestInit
   return { url, init: { headers: { authorization: `Bearer ${token}` } } };
 }
 
+const SEARCH_LABELS: Record<DirectSearchProviderId, string> = { exa: "Exa search", brave: "Brave search", parallel: "Parallel search" };
+
+/** One real one-result search per provider (about $0.001–0.007 each): no provider has a free key check. */
+function searchProbe(env: Env, id: DirectSearchProviderId): ProbeSpec {
+  return {
+    family: `search_${id}`,
+    label: SEARCH_LABELS[id],
+    request: () => {
+      const apiKey = key(env[SEARCH_KEY_ENV[id]] as string | undefined);
+      return apiKey ? searchRequest(env, id, "Cloudflare Workers", 1, apiKey) : null;
+    },
+    checkBody: (body) => (parseResults(id, body).length ? null : "no results"),
+  };
+}
+
 export function providerProbes(env: Env): ProbeSpec[] {
   return [
+    ...DIRECT_SEARCH_PROVIDERS.map((id) => searchProbe(env, id)),
     azureProbe("azure_sol", "Azure Sol (default model)", env.AZURE_OPENAI_SOL_ENDPOINT, env.AZURE_OPENAI_SOL_API_KEY, "gpt-6.1-terra"),
     azureProbe("azure_luna", "Azure Luna (decisions)", env.AZURE_OPENAI_LUNA_ENDPOINT, env.AZURE_OPENAI_LUNA_API_KEY, "gpt-6-luna"),
     {
@@ -150,17 +169,17 @@ async function runProbe(spec: ProbeSpec, fetchImpl: typeof fetch): Promise<Provi
   try {
     const res = await fetchImpl(request.url, { ...request.init, redirect: "manual", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
     const latencyMs = Date.now() - started;
-    const ok = res.ok || Boolean(request.okStatuses?.includes(res.status));
-    const body = ok ? "" : (await res.text().catch(() => "")).slice(0, 4096);
-    if (ok) await res.body?.cancel().catch(() => {});
-    return {
-      ...base,
-      configured: true,
-      status: ok ? "ok" : "failed",
-      httpStatus: res.status,
-      latencyMs,
-      ...(ok ? {} : { detail: failureDetail(res.status, body) }),
-    };
+    let ok = res.ok || Boolean(request.okStatuses?.includes(res.status));
+    let detail: string | undefined;
+    if (ok && res.ok && spec.checkBody) {
+      detail = spec.checkBody(await res.json().catch(() => null)) ?? undefined;
+      ok = !detail;
+    } else if (ok) {
+      await res.body?.cancel().catch(() => {});
+    } else {
+      detail = failureDetail(res.status, (await res.text().catch(() => "")).slice(0, 4096));
+    }
+    return { ...base, configured: true, status: ok ? "ok" : "failed", httpStatus: res.status, latencyMs, ...(detail ? { detail } : {}) };
   } catch (error) {
     const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
     return { ...base, configured: true, status: "failed", latencyMs: Date.now() - started, detail: timedOut ? "timed out" : "unreachable" };

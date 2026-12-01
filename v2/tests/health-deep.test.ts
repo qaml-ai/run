@@ -18,6 +18,7 @@ function env(overrides: Partial<Env> = {}): Env {
     OPENROUTER_API_KEY: SECRET,
     ELEVENLABS_API_KEY: SECRET,
     STRIPE_SECRET_KEY: SECRET,
+    BRAVE_SEARCH_API_KEY: SECRET,
     TENANT_DO: {} as Env["TENANT_DO"],
     AGENT_DO: {} as Env["AGENT_DO"],
     BROWSER: {} as Env["BROWSER"],
@@ -49,11 +50,18 @@ test("deep health probes each configured family once, cheaply, and reports statu
     "openrouter.ai": ok,
     "api.elevenlabs.io": ok,
     "api.stripe.com": () => Response.json({ error: { type: "invalid_request_error" } }, { status: 403 }),
+    "api.search.brave.com": () => Response.json({ web: { results: [] } }),
   });
   const report = await buildDeepHealth(env(), fetchImpl);
   const by = Object.fromEntries(report.providers.map((p) => [p.family, p]));
 
-  assert.equal(seen.length, 8 - 1, "every configured family once; Gemini has no key");
+  assert.equal(seen.length, 8, "every configured family once; Gemini, Exa and Parallel have no key");
+  assert.equal(by.search_brave!.status, "failed");
+  assert.equal(by.search_brave!.detail, "no results", "a search that answers nothing is a failure");
+  assert.equal(by.search_exa!.status, "not_configured");
+  const brave = new URL(seen.find((s) => s.url.includes("brave"))!.url);
+  assert.equal(brave.searchParams.get("count"), "1");
+  assert.equal(seen.find((s) => s.url.includes("brave"))!.headers.get("x-subscription-token"), SECRET);
   assert.deepEqual(by.gemini, { family: "gemini", label: "Gemini", configured: false, status: "not_configured" });
   assert.equal(by.azure_sol!.status, "ok");
   assert.equal(by.azure_luna!.status, "failed");
@@ -67,7 +75,7 @@ test("deep health probes each configured family once, cheaply, and reports statu
   assert.equal(sol.url, "https://sol.openai.azure.com/openai/v1/responses");
   assert.deepEqual(JSON.parse(sol.body!), { model: "gpt-6.1-terra", input: "ping", max_output_tokens: 16, store: false });
   assert.equal(seen.find((s) => s.url.startsWith("https://luna."))!.url, "https://luna.openai.azure.com/openai/v1/responses");
-  for (const s of seen.filter((s) => !s.url.includes("azure.com"))) assert.equal(s.method, "GET", `${s.url} is a read`);
+  for (const s of seen.filter((s) => !s.url.includes("azure.com") && !s.url.includes("search"))) assert.equal(s.method, "GET", `${s.url} is a read`);
   assert.equal(seen.find((s) => s.url.includes("openrouter"))!.url, "https://openrouter.ai/api/v1/key");
 
   const text = JSON.stringify(report);
@@ -100,7 +108,7 @@ test("deep health is cached for 10 minutes, shared by concurrent callers, and a 
   const e = env();
   const [a, b] = await Promise.all([deepHealth(e, { fetchImpl }), deepHealth(e, { fetchImpl })]);
   const perRun = calls;
-  assert.equal(perRun, 7);
+  assert.equal(perRun, 8);
   assert.equal(a.checkedAt, b.checkedAt);
   await deepHealth(e, { fetchImpl });
   await deepHealth(e, { fetchImpl, refresh: true });
