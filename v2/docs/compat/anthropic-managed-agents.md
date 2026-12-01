@@ -134,7 +134,8 @@ Anthropic prebuilt skills, multiagent configs, MCP servers).
   URL (`base_url` is refused with a 400). Redirects are refused, so it cannot be forwarded. The operator setting
   `COMPAT_ANTHROPIC_API_ORIGIN` exists for tests: it is honoured only for `http://127.0.0.1:<port>` and only where
   the Worker allows loopback webhooks (neither `CAMELFS_BACKEND=cloudflare` nor `STRIPE_MODE=live`).
-- Each page has a 30 s deadline and a 16 MB bound; at most 200 pages per collection. The request body is at most
+- Each page has a 30 s deadline and a 16 MB bound; a collection (the session list, or one session's events) is at
+  most 200 pages and 32 MB. A larger account imports in parts with `session_ids`. The request body is at most
   64 KB.
 
 ## Security properties

@@ -60,13 +60,23 @@ export function scrubber(apiKey: string): (text: string) => string {
   return (text) => text.split(apiKey).join("sk-ant-***").replace(/sk-ant-[A-Za-z0-9_-]{4,}/g, "sk-ant-***");
 }
 
+/** The most one collection (an account's sessions, or one session's events) may total, so an import fits in memory. */
+const MAX_COLLECTION_BYTES = 32 * 1024 * 1024;
+
+type Get = (path: string) => Promise<{ body: Json; bytes: number }>;
+
 /** Lists every page of a Managed Agents collection (`{ data, next_page }`, cursor in `page`). */
-async function listAll(get: (path: string) => Promise<Json>, path: string): Promise<Json[]> {
+async function listAll(get: Get, path: string): Promise<Json[]> {
   const out: Json[] = [];
   let page: string | null = null;
+  let total = 0;
   for (let i = 0; i < MAX_PAGES; i++) {
     const sep = path.includes("?") ? "&" : "?";
-    const body = await get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
+    const { body, bytes } = await get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
+    total += bytes;
+    if (total > MAX_COLLECTION_BYTES) {
+      throw new CompatError(413, "request_too_large", `Anthropic ${path.split("?")[0]} is larger than ${MAX_COLLECTION_BYTES} bytes; import it in parts with session_ids`);
+    }
     for (const item of Array.isArray(body.data) ? (body.data as Json[]) : []) {
       if (item && typeof item === "object") out.push(item);
     }
@@ -271,7 +281,7 @@ export async function importFromAnthropic(
   const origin = opts.origin ?? ANTHROPIC_API_ORIGIN;
   const fetchImpl: Fetch = opts.fetchImpl ?? ((input, init) => fetch(input, init));
 
-  const get = async (path: string): Promise<Json> => {
+  const get: Get = async (path) => {
     let res: Response;
     try {
       res = await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, {
@@ -284,8 +294,11 @@ export async function importFromAnthropic(
       throw new CompatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
     }
     let parsed: Json | null = null;
+    let bytes = 0;
     try {
-      parsed = JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, PAGE_BYTES))) as Json;
+      const raw = await readResponseBytesBounded(res, PAGE_BYTES);
+      bytes = raw.byteLength;
+      parsed = JSON.parse(new TextDecoder().decode(raw)) as Json;
     } catch {
       parsed = null;
     }
@@ -296,9 +309,9 @@ export async function importFromAnthropic(
       throw new CompatError(502, "api_error", msg);
     }
     if (!parsed || typeof parsed !== "object") {
-      throw new CompatError(502, "api_error", `Anthropic ${path.split("?")[0]}: response was not JSON`);
+      throw new CompatError(502, "api_error", `Anthropic ${path.split("?")[0]}: response was not JSON or larger than ${PAGE_BYTES} bytes`);
     }
-    return parsed;
+    return { body: parsed, bytes };
   };
 
   const report: ImportReport = {
