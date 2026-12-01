@@ -926,7 +926,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
       body: JSON.stringify({ model: "mock/echo", builtins: ["bash", "web_fetch"], network: { allowedHosts: ["example.com"], packageManagers: true } }),
     });
-    assert.equal(bashLimited.status, 200, await bashLimited.clone().text());
+    assert.equal(bashLimited.status, 201, await bashLimited.clone().text());
     const badHost = await fetch(`${workerUrl}/v2/agents/net-bad`, {
       method: "PUT",
       headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
