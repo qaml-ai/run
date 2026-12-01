@@ -16,19 +16,41 @@ export interface PlatformBilling {
   starterCreditUsd: number;
   monthlyCapUsd: number;
   monthSpendUsd: number;
+  /** `internal`: one of camelAI's own products. Absent: prepaid. */
+  billingMode?: "prepaid" | "internal";
+  /** Internal tenants only: the cap refuses work (an operator set it with confirm) instead of only alerting. */
+  hardMonthlyCap?: boolean;
 }
 
-/** Only call for platform-billed work. Media and voice omit model to require cash. */
-export function assertPlatformFunds(billing: PlatformBilling | null, model?: string, hasCreditReserve = false): number {
+/**
+ * Internal billing: the tenant's own `billingMode`, or one of the configured first-party reserve tenants
+ * (`BUILDER_CUTOVER_CREDIT_TENANT_ID`, `APP_RUNTIME_CREDIT_TENANT_IDS`). Both are explicit; nothing is inferred.
+ */
+export function isInternalBilling(billing: PlatformBilling | null | undefined, configuredFirstParty = false): boolean {
+  return configuredFirstParty || billing?.billingMode === "internal";
+}
+
+/** Whether the monthly cap refuses work: always for prepaid tenants, only with a hard cap for internal ones. */
+export function monthlyCapEnforced(billing: PlatformBilling | null | undefined, configuredFirstParty = false): boolean {
+  if ((billing?.monthlyCapUsd ?? 0) <= 0) return false;
+  return !isInternalBilling(billing, configuredFirstParty) || billing?.hardMonthlyCap === true;
+}
+
+/**
+ * Only call for platform-billed work. Media and voice omit model to require cash.
+ *
+ * Prepaid tenants need cash (or Luna starter credit) and headroom under their monthly cap. Internal tenants
+ * (`isInternalBilling`) are never refused for balance, and their cap only alerts unless an operator made it hard.
+ */
+export function assertPlatformFunds(billing: PlatformBilling | null, model?: string, configuredFirstParty = false): number {
   const cap = billing?.monthlyCapUsd ?? 0;
-  const monthlyRemaining = cap > 0
+  const monthlyRemaining = monthlyCapEnforced(billing, configuredFirstParty)
     ? Math.max(0, cap - (billing?.monthSpendUsd ?? 0))
     : Infinity;
   if (monthlyRemaining === 0) {
     throw new ApiError(402, "monthly_cap_exceeded", `Monthly spending cap of $${cap} reached.`);
   }
-  // Reserve-backed accounts have a funding source even at zero prepaid cash.
-  if (hasCreditReserve) return monthlyRemaining;
+  if (isInternalBilling(billing, configuredFirstParty)) return monthlyRemaining;
   const cash = Math.max(0, billing?.balanceUsd ?? 0);
   const starter = billing?.starterCreditUsd ?? 0;
   const available = cash + (isStarterCreditModel(model) ? starter : 0);

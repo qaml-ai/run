@@ -1,4 +1,5 @@
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
+import { withFundingReport } from "./funding-guard.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/egress.ts";
@@ -150,7 +151,9 @@ export async function executeStatelessRun(
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
     if (!isByok) {
-      admittedBalanceUsd = assertPlatformFunds(profile ?? await tenant.getProfile(), model, Boolean(platformCreditReserve(env, tenantId)));
+      const billing = profile ?? await tenant.getProfile();
+      admittedBalanceUsd = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
+        () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId))));
     }
     assertPlatformModelPriced(model, isByok, env);
     await assertModelCostResolved(env, tenantId, model, isByok);

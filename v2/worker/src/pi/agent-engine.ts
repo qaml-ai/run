@@ -1,4 +1,5 @@
-import { assertPlatformFunds, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
+import { assertPlatformFunds, isInternalBilling, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
+import { reportFundingBlocked, withFundingReport } from "../funding-guard.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { createChannelToolExtension } from "../channels/agent-tool.ts";
 import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
@@ -1250,11 +1251,14 @@ export class PiAgentEngine {
     const cfg = this.host.getConfig();
     const tracker = this.toolTracker();
     const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
-    const available = assertPlatformFunds(profile, tracker?.usage.byok ? undefined : tracker?.billingModel, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
-    const incurred = tracker && !tracker.usage.byok ? tracker.usage.costUsd : 0;
-    if (incurred >= available || priceUsd > available - incurred) {
-      throw new ApiError(402, "insufficient_credits", "Insufficient platform credit or monthly headroom for this tool");
-    }
+    const billingModel = tracker?.usage.byok ? undefined : tracker?.billingModel;
+    await withFundingReport(this.host.env, { tenantId: cfg.tenantId, model: billingModel, billing: tracker?.usage.byok ? "byok" : "platform", surface: "tool" }, () => {
+      const available = assertPlatformFunds(profile, billingModel, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
+      const incurred = tracker && !tracker.usage.byok ? tracker.usage.costUsd : 0;
+      if (incurred >= available || priceUsd > available - incurred) {
+        throw new ApiError(402, "insufficient_credits", "Insufficient platform credit or monthly headroom for this tool");
+      }
+    });
   }
 
   /**
@@ -2109,7 +2113,11 @@ export class PiAgentEngine {
     } catch (error) {
       // A scoped or tenant key moves this run onto BYOK billing.
       const provider = await resolveTenantByokProvider(this.host.env, cfg.tenantId, cfg.model, hints?.prefetchedProvider, keyScope);
-      if (!provider.isByok) throw error;
+      if (!provider.isByok) {
+        // Refused before any run row exists: this point is the only record of it.
+        await reportFundingBlocked(this.host.env, error, { tenantId: cfg.tenantId, model: cfg.model, billing: "platform", surface: "run" });
+        throw error;
+      }
     }
   }
 
@@ -2128,7 +2136,8 @@ export class PiAgentEngine {
     }
     if (!isMockModel(cfg.model) && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
-      assertPlatformFunds(profile, cfg.model);
+      await withFundingReport(this.host.env, { tenantId: cfg.tenantId, model: cfg.model, billing: "platform", surface: "run" },
+        () => assertPlatformFunds(profile, cfg.model));
     }
     return resolved;
   }
@@ -2147,11 +2156,12 @@ export class PiAgentEngine {
     }
     const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
     const profile = await tenantStub.getProfile();
+    const report = { tenantId: cfg.tenantId, model: cfg.model, billing: isByok ? "byok" : "platform", surface: "vm" } as const;
     if (!isByok && !isMockModel(cfg.model)) {
-      assertPlatformFunds(profile, cfg.model);
+      await withFundingReport(this.host.env, report, () => assertPlatformFunds(profile, cfg.model));
       return { isByok };
     }
-    if ((profile?.balanceUsd ?? 0) > 0) {
+    if ((profile?.balanceUsd ?? 0) > 0 || isInternalBilling(profile)) {
       return { isByok };
     }
     if (isByok) {
@@ -2160,11 +2170,13 @@ export class PiAgentEngine {
         return { isByok };
       }
     }
-    throw new ApiError(
+    const error = new ApiError(
       402,
       "insufficient_credits",
       "Tenant balance is exhausted. Top up credits or add infra credit before running VM compute.",
     );
+    await reportFundingBlocked(this.host.env, error, report);
+    throw error;
   }
 
   private buildAgentChange(
@@ -3472,6 +3484,7 @@ export class PiAgentEngine {
           spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
         }
       } catch (err) {
+        await reportFundingBlocked(this.host.env, err, { tenantId: cfg.tenantId, model: cfg.model, billing: "platform", surface: "run" });
         if (err instanceof ApiError) return failImmediately(err.code, err.message);
         throw err;
       }

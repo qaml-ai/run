@@ -2,12 +2,14 @@
  * `GET /v2/health/deep` (X-Admin-Key): per provider family, whether the platform key is configured and whether a
  * cheap live call with it works (a models list, or a 16-token Azure response so a missing deployment shows), with
  * status and latency; the bindings present; the production Worker's missing config names
- * (`production`, in `config/settings.json`). Names and statuses only: no key, no upstream body.
+ * (`production`, in `config/settings.json`); each operator tenant's funding headroom (`funding-guard.ts`). Names and
+ * statuses only: no key, no upstream body.
  *
  * The probes run at most once per 10 minutes per isolate (a forced refresh at most once a minute), concurrent callers
  * share one run, and nothing calls them on ordinary requests. The ops Health tab shows the same report as checks.
  */
 import { missingWorkerConfig } from "./production-config.ts";
+import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
 import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
 import type { Env } from "./types.ts";
 
@@ -30,6 +32,11 @@ export interface DeepHealthReport {
   providers: ProviderProbe[];
   bindings: Record<string, boolean>;
   config: { missingRequired: string[]; missingPending: string[] };
+  /**
+   * Funding headroom of each operator tenant (configured first-party and registered kind operator): billing, balance
+   * days (prepaid only), cap headroom and its days at the trailing 7-day rate. A `blocked` one makes `ok` false.
+   */
+  funding: FundingHeadroom[];
 }
 
 export const DEEP_HEALTH_TTL_MS = 10 * 60_000;
@@ -187,12 +194,16 @@ async function runProbe(spec: ProbeSpec, fetchImpl: typeof fetch): Promise<Provi
 }
 
 export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<DeepHealthReport> {
-  const providers = await Promise.all(providerProbes(env).map((spec) => runProbe(spec, fetchImpl)));
+  const [providers, funding] = await Promise.all([
+    Promise.all(providerProbes(env).map((spec) => runProbe(spec, fetchImpl))),
+    env.TENANT_DO ? operatorFundingHeadroom(env, now).catch(() => [] as FundingHeadroom[]) : Promise.resolve([] as FundingHeadroom[]),
+  ]);
   const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean((env as unknown as Record<string, unknown>)[name])]));
   const missing = missingWorkerConfig(env);
   const ok = providers.every((p) => p.status !== "failed") &&
     missing.required.length === 0 &&
-    [...REQUIRED_BINDINGS].every((name) => bindings[name]);
+    [...REQUIRED_BINDINGS].every((name) => bindings[name]) &&
+    funding.every((f) => f.status !== "blocked");
   return {
     ok,
     checkedAt: new Date(now).toISOString(),
@@ -200,6 +211,7 @@ export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch,
     providers,
     bindings,
     config: { missingRequired: missing.required, missingPending: missing.optional },
+    funding,
   };
 }
 

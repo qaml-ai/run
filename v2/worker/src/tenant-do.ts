@@ -11,10 +11,12 @@ import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, rand
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
-import { STARTER_CREDIT_MODEL, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
+import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { expandModelAlias, getProviderLookupCandidates } from "./pi/models.ts";
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
+import { sendOpsAlert } from "./canary.ts";
+import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, reportFundingBlocked, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
 import {
   compareSlug,
@@ -46,6 +48,28 @@ export interface TenantProfile {
   concurrencyLimit: number;
   rateLimitRpm: number;
   createdAt: number;
+  /**
+   * `prepaid` (every self-serve and operator_made tenant): funding is checked before work starts. `internal`: one of
+   * camelAI's own products (an operator tenant). Usage is metered and settled the same way, but funding never refuses
+   * work. Set explicitly (tenant creation with kind operator, register-tenant, the ops account PATCH), never inferred.
+   */
+  billingMode: BillingMode;
+  /** For an internal tenant: whether `monthlyCapUsd` refuses work (an operator set it with confirm) or only alerts. */
+  hardMonthlyCap: boolean;
+}
+
+export type BillingMode = "prepaid" | "internal";
+
+/** One operator change to a tenant's billing, cap, limits or credit (`ops_audit`). Values are as stored, as text. */
+export interface OpsAuditEntry {
+  id: number;
+  at: number;
+  actor: string;
+  action: string;
+  field: string;
+  oldValue: string | null;
+  newValue: string | null;
+  reason: string | null;
 }
 
 export interface ApiKeyView {
@@ -374,11 +398,15 @@ export async function assertByokInfraFunds(env: Env, tenantId: string, balanceUs
   if (balance > 0) return;
   const infra = await stub.getInfraCredit().catch(() => null);
   if ((infra?.remainingUsd ?? 0) > 0) return;
-  throw new ApiError(
+  // Internal (operator) tenants are never refused for funding; the profile is read only on this refusal path.
+  if (isInternalBilling(await stub.getProfile(), !!platformCreditReserve(env, tenantId))) return;
+  const error = new ApiError(
     402,
     "insufficient_credits",
     "Tenant balance and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.",
   );
+  await reportFundingBlocked(env, error, { tenantId, billing: "byok", surface: "byok_infra" });
+  throw error;
 }
 
 function roundUsd(value: number): number {
@@ -744,6 +772,33 @@ export class TenantDO extends DurableObject<Env> {
     if (!usageColumns.some(({ name }) => name === "agent_ms")) {
       this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN agent_ms INTEGER NOT NULL DEFAULT 0");
     }
+    const profileColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(tenant_profile)").toArray();
+    // Internal billing (2026-12-01): existing tenants stay prepaid until an operator marks them.
+    if (!profileColumns.some(({ name }) => name === "billing_mode")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'prepaid'");
+    }
+    if (!profileColumns.some(({ name }) => name === "hard_monthly_cap")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN hard_monthly_cap INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!profileColumns.some(({ name }) => name === "limits_updated_at")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN limits_updated_at INTEGER");
+    }
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS ops_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        field TEXT NOT NULL,
+        old_value TEXT,
+        new_value TEXT,
+        reason TEXT
+      );
+      CREATE TABLE IF NOT EXISTS funding_alerts (
+        key TEXT PRIMARY KEY,
+        last_at INTEGER NOT NULL
+      );
+    `);
     this.ensureOpsAggregates();
     this.schemaReady = true;
   }
@@ -887,6 +942,8 @@ export class TenantDO extends DurableObject<Env> {
         concurrency_limit: number;
         rate_limit_rpm: number;
         created_at: number;
+        billing_mode: string | null;
+        hard_monthly_cap: number | null;
       }>(`SELECT * FROM tenant_profile WHERE id = 1`)
       .toArray()[0];
     if (!row) return null;
@@ -900,6 +957,8 @@ export class TenantDO extends DurableObject<Env> {
       concurrencyLimit: Number(row.concurrency_limit),
       rateLimitRpm: Number(row.rate_limit_rpm),
       createdAt: Number(row.created_at),
+      billingMode: row.billing_mode === "internal" ? "internal" : "prepaid",
+      hardMonthlyCap: Number(row.hard_monthly_cap ?? 0) === 1,
     };
   }
 
@@ -941,6 +1000,8 @@ export class TenantDO extends DurableObject<Env> {
     keyPrefix: string;
     keyHash: string;
     consoleSession?: boolean;
+    /** `internal` only for a tenant created as kind operator (one of camelAI's own products). */
+    billingMode?: BillingMode;
   }): Promise<TenantProfile> {
     this.ensureSql();
     const now = Date.now();
@@ -956,8 +1017,8 @@ export class TenantDO extends DurableObject<Env> {
 
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO tenant_profile (id, tenant_id, name, tier, balance_usd, monthly_cap_usd, concurrency_limit, rate_limit_rpm, created_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+        `INSERT INTO tenant_profile (id, tenant_id, name, tier, balance_usd, monthly_cap_usd, concurrency_limit, rate_limit_rpm, created_at, billing_mode)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
         input.tenantId,
         input.name,
         input.tier ?? "pro",
@@ -966,6 +1027,7 @@ export class TenantDO extends DurableObject<Env> {
         input.concurrencyLimit ?? 250,
         input.rateLimitRpm ?? 6000,
         now,
+        input.billingMode === "internal" ? "internal" : "prepaid",
       );
       this.ctx.storage.sql.exec(
         `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at)
@@ -1032,7 +1094,7 @@ export class TenantDO extends DurableObject<Env> {
     const starter = this.readStarterCredit();
     const starterCreditUsd = starter?.remainingUsd ?? 0;
     const starterCreditModel = starter?.allowedModel ?? STARTER_CREDIT_MODEL;
-    const defaultModel = profile.balanceUsd <= 0 && starterCreditUsd > 0 && !platformCreditReserve(this.env, profile.id)
+    const defaultModel = profile.balanceUsd <= 0 && starterCreditUsd > 0 && profile.billingMode !== "internal" && !platformCreditReserve(this.env, profile.id)
       ? starterCreditModel : expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
     return { starterCreditUsd, starterCreditModel, defaultModel };
   }
@@ -2188,6 +2250,8 @@ export class TenantDO extends DurableObject<Env> {
     refId: string;
     note?: string;
     kind?: "topup" | "grant";
+    /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
+    audit?: { actor: string; reason?: string | null };
   }): Promise<{ balanceUsd: number }> {
     const profile = this.requireProfile();
     const refId = input.refId.trim();
@@ -2221,6 +2285,11 @@ export class TenantDO extends DurableObject<Env> {
           `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
           input.amountUsd,
         );
+        if (input.audit) {
+          this.recordOpsAuditSync([{
+            action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
+          }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
+        }
       }
     });
     return { balanceUsd: this.requireProfile().balanceUsd };
@@ -2443,6 +2512,7 @@ export class TenantDO extends DurableObject<Env> {
     amountUsd: number;
     refId: string;
     note?: string | null;
+    audit?: { actor: string; reason?: string | null };
   }): Promise<InfraCreditRecord> {
     const profile = this.requireProfile();
     const amountUsd = roundUsd(Number(input.amountUsd));
@@ -2456,7 +2526,13 @@ export class TenantDO extends DurableObject<Env> {
     await this.ensureInfraCreditImported(profile.id);
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
+      const before = this.readInfraCreditSync()?.remainingUsd ?? 0;
       this.applyInfraCreditGrantSync(amountUsd, refId, input.note ?? null, now);
+      const after = this.readInfraCreditSync()?.remainingUsd ?? 0;
+      if (input.audit && after !== before) {
+        this.recordOpsAuditSync([{ action: "infra_credit_grant", field: "infra_credit_usd", oldValue: before, newValue: after }],
+          input.audit.actor, input.audit.reason ?? `${amountUsd} USD (${refId})`, now);
+      }
     });
     return this.readInfraCreditSync()!;
   }
@@ -3620,6 +3696,7 @@ export class TenantDO extends DurableObject<Env> {
       balanceUsd: profile.balanceUsd,
       ...(typeof params.input.prompt === "string" ? { billing: {
         balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
+        billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
         starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: this.getMonthSpendUsd(),
       } } : {}),
       created: txResult.created,
@@ -3758,6 +3835,7 @@ export class TenantDO extends DurableObject<Env> {
       balanceUsd: profile.balanceUsd,
       ...(params.operation === "run" ? { billing: {
         balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
+        billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
         starterCreditUsd: this.readStarterCredit()?.remainingUsd ?? 0, monthSpendUsd: this.getMonthSpendUsd(),
       } } : {}),
       slotAcquired,
@@ -6125,12 +6203,20 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
+  /**
+   * An operator change to billing, cap or limits, with an `ops_audit` row per changed field (who, when, old, new,
+   * why) in the same transaction. Validation of what the change would refuse is the ops route's
+   * (`capChangeEffect`); this only applies it.
+   */
   async updateTenantLimits(input: {
     tier?: string;
     monthlyCapUsd?: number;
     concurrencyLimit?: number;
     rateLimitRpm?: number;
     name?: string;
+    billingMode?: BillingMode;
+    hardMonthlyCap?: boolean;
+    audit?: { actor: string; reason?: string | null };
   }): Promise<TenantProfile> {
     const profile = this.requireProfile();
     const nextTier = typeof input.tier === "string" && input.tier.trim() ? input.tier.trim().slice(0, 64) : profile.tier;
@@ -6144,18 +6230,165 @@ export class TenantDO extends DurableObject<Env> {
       ? input.rateLimitRpm
       : profile.rateLimitRpm;
     const nextName = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : profile.name;
+    const nextBilling: BillingMode = input.billingMode === "internal" || input.billingMode === "prepaid" ? input.billingMode : profile.billingMode;
+    const nextHard = typeof input.hardMonthlyCap === "boolean" ? input.hardMonthlyCap : profile.hardMonthlyCap;
 
-    this.ctx.storage.sql.exec(
-      `UPDATE tenant_profile
-       SET name = ?1, tier = ?2, monthly_cap_usd = ?3, concurrency_limit = ?4, rate_limit_rpm = ?5
-       WHERE id = 1`,
-      nextName,
-      nextTier,
-      nextCap,
-      nextConcurrency,
-      nextRpm,
-    );
+    const changes: Array<[field: string, oldValue: unknown, newValue: unknown]> = (
+      [
+        ["name", profile.name, nextName],
+        ["tier", profile.tier, nextTier],
+        ["monthly_cap_usd", profile.monthlyCapUsd, nextCap],
+        ["concurrency_limit", profile.concurrencyLimit, nextConcurrency],
+        ["rate_limit_rpm", profile.rateLimitRpm, nextRpm],
+        ["billing_mode", profile.billingMode, nextBilling],
+        ["hard_monthly_cap", profile.hardMonthlyCap, nextHard],
+      ] as Array<[string, unknown, unknown]>
+    ).filter(([, before, after]) => before !== after);
+    if (!changes.length) return profile;
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE tenant_profile
+         SET name = ?1, tier = ?2, monthly_cap_usd = ?3, concurrency_limit = ?4, rate_limit_rpm = ?5,
+             billing_mode = ?6, hard_monthly_cap = ?7, limits_updated_at = ?8
+         WHERE id = 1`,
+        nextName,
+        nextTier,
+        nextCap,
+        nextConcurrency,
+        nextRpm,
+        nextBilling,
+        nextHard ? 1 : 0,
+        now,
+      );
+      this.recordOpsAuditSync(changes.map(([field, oldValue, newValue]) => ({
+        action: "update_limits", field, oldValue, newValue,
+      })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
+    });
+    console.info(JSON.stringify({
+      event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
+      changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
+    }));
     return this.requireProfile();
+  }
+
+  private recordOpsAuditSync(
+    rows: Array<{ action: string; field: string; oldValue: unknown; newValue: unknown }>,
+    actor: string,
+    reason: string | null,
+    at = Date.now(),
+  ): void {
+    const text = (v: unknown) => v === null || v === undefined ? null : typeof v === "string" ? v : JSON.stringify(v);
+    for (const row of rows) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO ops_audit (at, actor, action, field, old_value, new_value, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+        at, actor.slice(0, 200), row.action, row.field, text(row.oldValue), text(row.newValue), reason?.slice(0, 500) ?? null,
+      );
+    }
+  }
+
+  /** The newest operator changes to this tenant's billing, cap, limits and credit. */
+  async listOpsAudit(limit = 50): Promise<OpsAuditEntry[]> {
+    this.ensureSql();
+    return this.ctx.storage.sql
+      .exec<{ id: number; at: number; actor: string; action: string; field: string; old_value: string | null; new_value: string | null; reason: string | null }>(
+        `SELECT * FROM ops_audit ORDER BY id DESC LIMIT ?1`, Math.max(1, Math.min(500, Math.floor(limit))),
+      )
+      .toArray()
+      .map((r) => ({ id: Number(r.id), at: Number(r.at), actor: r.actor, action: r.action, field: r.field, oldValue: r.old_value, newValue: r.new_value, reason: r.reason }));
+  }
+
+  // ---- Funding guard (`funding-guard.ts`) ----
+
+  private isOperatorTenantSync(profile: TenantProfile, operatorHint = false): boolean {
+    if (operatorHint || profile.billingMode === "internal" || isConfiguredFirstPartyTenant(this.env, profile.id)) return true;
+    try {
+      return this.abuseControls().identityKind() === "operator";
+    } catch {
+      return false;
+    }
+  }
+
+  private fundingHeadroomSync(operatorHint = false, now = Date.now()): FundingHeadroom {
+    const profile = this.requireProfile();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const weekAgo = new Date(now - 7 * 86_400_000).toISOString().slice(0, 10);
+    const spend = this.ctx.storage.sql.exec<{ today: number; week: number }>(
+      `SELECT COALESCE(SUM(CASE WHEN day = ?1 THEN cost_usd END), 0) AS today,
+              COALESCE(SUM(CASE WHEN day >= ?2 AND day < ?1 THEN cost_usd END), 0) AS week
+       FROM usage_daily WHERE day >= ?2`, today, weekAgo,
+    ).one();
+    return computeFundingHeadroom({
+      tenantId: profile.id,
+      billingMode: profile.billingMode,
+      configuredFirstParty: isConfiguredFirstPartyTenant(this.env, profile.id),
+      operator: this.isOperatorTenantSync(profile, operatorHint),
+      hardMonthlyCap: profile.hardMonthlyCap,
+      balanceUsd: profile.balanceUsd,
+      monthlyCapUsd: profile.monthlyCapUsd,
+      monthSpendUsd: this.getMonthSpendUsd(now),
+      todaySpendUsd: Number(spend.today),
+      trailingDailyUsd: Number(spend.week) / 7,
+      now,
+    });
+  }
+
+  /** Balance, cap and spend headroom at the trailing 7-day rate; null for a tenant that was never created. */
+  async getFundingHeadroom(options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
+    if (this.neverInitialized() || !this.readProfileOrNull()) return null;
+    return this.fundingHeadroomSync(options.operator, options.now);
+  }
+
+  /** True once per `key` per interval (or ever, for intervalMs Infinity): the alert dedupe. */
+  private claimFundingAlertSync(key: string, now: number, intervalMs: number): boolean {
+    const last = this.ctx.storage.sql.exec<{ last_at: number }>(`SELECT last_at FROM funding_alerts WHERE key = ?1`, key).toArray()[0];
+    if (last && now - Number(last.last_at) < intervalMs) return false;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO funding_alerts (key, last_at) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET last_at = excluded.last_at`, key, now,
+    );
+    // Keys carry their day or month; anything older than 40 days is dead.
+    this.ctx.storage.sql.exec(`DELETE FROM funding_alerts WHERE last_at < ?1`, now - 40 * 86_400_000);
+    return true;
+  }
+
+  /** The monitor's check: warnings for an operator tenant, each sent once (per month or day, by its key). */
+  async checkFundingAlerts(options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
+    if (this.neverInitialized() || !this.readProfileOrNull()) return null;
+    const now = options.now ?? Date.now();
+    const headroom = this.fundingHeadroomSync(options.operator, now);
+    const due = fundingWarnings(headroom, now).filter((w) => this.claimFundingAlertSync(w.key, now, Infinity));
+    if (due.length) {
+      await sendOpsAlert(this.env, "ops.funding_warning", `funding_warning:${headroom.tenantId}:${due.map((w) => w.key).join(",")}`, {
+        tenantId: headroom.tenantId, warnings: due.map(({ kind, detail }) => ({ kind, detail })), headroom,
+      });
+    }
+    return headroom;
+  }
+
+  /**
+   * One funding refusal (402 monthly_cap_exceeded or insufficient_credits): a `funding_blocked` analytics point
+   * always, and for an operator tenant an `ops.funding_blocked` alert at most once an hour.
+   */
+  async noteFundingBlocked(input: { tenantId: string; code: string; message: string; model?: string; billing: "platform" | "byok"; surface: string }): Promise<{ alerted: boolean }> {
+    recordCamelRunAnalytics(this.env.ANALYTICS, {
+      event: "funding_blocked",
+      tenantId: input.tenantId,
+      agentId: `funding:${input.surface}`,
+      model: input.model ?? "",
+      errorCode: input.code,
+      errorSummary: input.message,
+      billingMode: input.billing,
+    });
+    console.warn(JSON.stringify({ event: "funding_blocked", tenantId: input.tenantId, code: input.code, model: input.model ?? null, billing: input.billing, surface: input.surface }));
+    if (this.neverInitialized() || !this.readProfileOrNull()) return { alerted: false };
+    const now = Date.now();
+    const headroom = this.fundingHeadroomSync(false, now);
+    if (!headroom.operator || !this.claimFundingAlertSync("blocked", now, BLOCK_ALERT_INTERVAL_MS)) return { alerted: false };
+    await sendOpsAlert(this.env, "ops.funding_blocked", `funding_blocked:${input.tenantId}:${Math.floor(now / BLOCK_ALERT_INTERVAL_MS)}`, {
+      tenantId: input.tenantId, code: input.code, message: input.message, model: input.model ?? null, billing: input.billing,
+      surface: input.surface, headroom,
+    });
+    return { alerted: true };
   }
 }
 

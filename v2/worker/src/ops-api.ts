@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
+import { capChangeEffect, CAP_WARN_FRACTION, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import {
   ADMIN_ACCOUNT_AGENTS,
   ADMIN_COHORT_WEEKS,
@@ -105,11 +106,7 @@ function isStaffEmail(email: string | null | undefined, domains: Set<string>): b
 }
 
 function isOperatorReserveTenant(env: Env, tenantId: string): boolean {
-  if (env.BUILDER_CUTOVER_CREDIT_TENANT_ID && tenantId === env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
-    return true;
-  }
-  const appIds = (env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  return appIds.includes(tenantId);
+  return isConfiguredFirstPartyTenant(env, tenantId);
 }
 
 function toMicros(usdAmount: number): number {
@@ -260,8 +257,10 @@ async function mapWithConcurrency<T, R>(
 function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getStaffDomains(env)): HydratedTenant {
   const { reg, snapshot } = tenant;
   const staff = isStaffEmail(reg.email, staffDomains) || STAFF_LOGINS.has((reg.login ?? "").trim().toLowerCase());
+  // Internal billing is one of our own products: never customer revenue, whatever the registry row says.
   const kind: AdminAccountKind =
-    reg.kind === "operator" || (reg.kind !== "self_serve" && isOperatorReserveTenant(env, reg.tenantId))
+    reg.kind === "operator" || snapshot.profile.billingMode === "internal" ||
+    (reg.kind !== "self_serve" && isOperatorReserveTenant(env, reg.tenantId))
       ? "operator"
       : reg.kind;
   return {
@@ -1261,6 +1260,24 @@ async function probeCamelfsHealth(env: Env): Promise<AdminCheck> {
   }
 }
 
+const inDays = (n: number | null) => n === null ? "no recent spend" : `${n} days`;
+const dollars = (n: number) => `$${n.toFixed(2)}`;
+
+/** One operator tenant's funding as a Health check: billing, cap headroom and (prepaid) balance days. */
+function fundingCheck(f: FundingHeadroom): AdminCheck {
+  const cap = f.monthlyCapUsd > 0
+    ? `cap ${dollars(f.monthlyCapUsd)} (${f.capEnforced ? "enforced" : "alert only"}): ${dollars(f.capHeadroomUsd ?? 0)} left, ${inDays(f.capHeadroomDays)}`
+    : "no monthly cap";
+  const balance = f.effectiveBilling === "internal" ? "internal billing (never refused for balance)" : `balance ${dollars(f.balanceUsd)}, ${inDays(f.balanceDays)}`;
+  return {
+    key: `funding_${f.tenantId}`,
+    label: `Funding: ${f.tenantId}`,
+    status: f.status === "blocked" ? "bad" : f.status === "warn" ? "warn" : "ok",
+    value: f.capHeadroomDays !== null ? `${f.capHeadroomDays} days of cap` : f.balanceDays !== null ? `${f.balanceDays} days of balance` : f.effectiveBilling,
+    detail: `${balance}; ${cap}; month to date ${dollars(f.monthSpendUsd)}, ${dollars(f.trailingDailyUsd)}/day over 7 days.${f.reasons.length ? ` ${f.reasons.join("; ")}.` : ""}`,
+  };
+}
+
 /** `GET /v2/health/deep` as Health tab checks: one per provider family, plus config and bindings. */
 function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
   const age = `checked ${Math.round(deep.ageMs / 60_000)} min ago`;
@@ -1281,6 +1298,7 @@ function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
       ? `Missing: ${[...missingRequired, ...missingPending].join(", ")} (production, in v2/config/settings.json).`
       : "Every secret and var config/settings.json marks required or pending for production is set.",
   });
+  for (const f of deep.funding ?? []) checks.push(fundingCheck(f));
   const absent = Object.entries(deep.bindings).filter(([, present]) => !present).map(([name]) => name);
   checks.push({
     key: "bindings",
@@ -1290,6 +1308,55 @@ function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
     detail: absent.length ? `Absent: ${absent.join(", ")}.` : `${Object.keys(deep.bindings).length} bindings present.`,
   });
   return checks;
+}
+
+export interface CapPressure {
+  tenantId: string;
+  monthlyCapUsd: number;
+  monthSpendUsd: number;
+  trailingDailyUsd: number;
+  enforced: boolean;
+  /** at_or_over: spend has reached the cap; within_day: under a day of headroom; near: at 80% or more. */
+  state: "at_or_over" | "within_day" | "near";
+}
+
+/**
+ * A tenant whose stored monthly cap is at or below its month-to-date spend, within a day of it at the trailing 7-day
+ * rate, or at 80% of it. Run before enforcing or lowering caps: the 2026-12-01 outage was a dormant $5 cap that
+ * enforcement turned into a block.
+ */
+export function capPressure(env: Env, t: HydratedTenant, monthStartStr: string, last7StartStr: string, todayStr: string): CapPressure | null {
+  const cap = t.snapshot.profile.monthlyCapUsd;
+  if (!(cap > 0)) return null;
+  let month = 0;
+  let week = 0;
+  for (const u of t.snapshot.usageDaily) {
+    if (u.day >= monthStartStr) month += u.costUsd;
+    if (u.day >= last7StartStr && u.day < todayStr) week += u.costUsd;
+  }
+  const daily = week / 7;
+  const internal = t.snapshot.profile.billingMode === "internal" || isOperatorReserveTenant(env, t.reg.tenantId);
+  const enforced = !internal || t.snapshot.profile.hardMonthlyCap === true;
+  const state = month >= cap ? "at_or_over" : daily > 0 && cap - month < daily ? "within_day" : month >= CAP_WARN_FRACTION * cap ? "near" : null;
+  if (!state) return null;
+  return { tenantId: t.reg.tenantId, monthlyCapUsd: cap, monthSpendUsd: Number(month.toFixed(6)), trailingDailyUsd: Number(daily.toFixed(6)), enforced, state };
+}
+
+function capPressureCheck(rows: CapPressure[]): AdminCheck {
+  const blocking = rows.filter((r) => r.enforced && r.state !== "near");
+  const list = rows
+    .sort((a, b) => b.monthSpendUsd / b.monthlyCapUsd - a.monthSpendUsd / a.monthlyCapUsd)
+    .slice(0, 10)
+    .map((r) => `${r.tenantId} ${dollars(r.monthSpendUsd)} of ${dollars(r.monthlyCapUsd)} (${r.state.replace(/_/g, " ")}${r.enforced ? "" : ", alert only"})`);
+  return {
+    key: "monthly_caps",
+    label: "Tenants at or near their monthly cap",
+    status: blocking.length ? "bad" : rows.length ? "warn" : "ok",
+    value: blocking.length ? `${blocking.length} blocked or within a day` : rows.length ? `${rows.length} near` : "None",
+    detail: rows.length
+      ? `${list.join("; ")}${rows.length > 10 ? `; and ${rows.length - 10} more` : ""}.`
+      : "No tenant's month-to-date spend is at 80% of its monthly cap.",
+  };
 }
 
 export async function buildHealth(
@@ -1346,6 +1413,7 @@ export async function buildHealth(
   let totalAgents = 0;
   let totalBusyAgents = 0;
   let lowBalanceActiveTenants = 0;
+  const nearCap: CapPressure[] = [];
 
   for (const t of tenants) {
     totalAgents += t.snapshot.totalAgents;
@@ -1414,6 +1482,10 @@ export async function buildHealth(
     if (!t.historicalOnly && tResponsesCur > 0 && t.snapshot.profile.balanceUsd <= 0 && (t.snapshot.starterCredit?.remainingUsd ?? 0) <= 0 && t.snapshot.providers.length === 0) {
       lowBalanceActiveTenants++;
     }
+    if (!t.historicalOnly) {
+      const pressure = capPressure(env, t, monthStartStr, last7StartStr, todayStr);
+      if (pressure) nearCap.push(pressure);
+    }
   }
 
   topAccounts.sort((a, b) => b.cost - a.cost || b.responses - a.responses);
@@ -1448,6 +1520,7 @@ export async function buildHealth(
         ? `${lowBalanceActiveTenants} active tenant(s) have $0 or negative balance without BYOK provider keys.`
         : "No active tenants are blocked on zero credit balance.",
     },
+    capPressureCheck(nearCap),
     ...deepHealthChecks(deep),
   ];
 
@@ -1633,6 +1706,13 @@ export async function buildAccountDetail(
         getTenantStub(env, tenantId).getInfraCredit(),
       ]);
   const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
+  // Older TenantDO code (a deferred update) lacks these: show the account without them.
+  const [funding, audit] = live
+    ? await Promise.all([
+        Promise.resolve().then(() => getTenantStub(env, tenantId).getFundingHeadroom({})).catch(() => null),
+        Promise.resolve().then(() => getTenantStub(env, tenantId).listOpsAudit(100)).catch(() => []),
+      ])
+    : [null, []];
   let accountTenant: OpsHistoryTenant | undefined;
   if (live) {
     reg ??= historical?.reg ?? {
@@ -1787,7 +1867,10 @@ export async function buildAccountDetail(
       signed_up_at: createdAt > 0 ? new Date(createdAt).toISOString() : null,
       staff,
       deleted: false,
-      billing: "prepaid",
+      billing: snapshot.profile.billingMode === "internal" || isOperatorReserveTenant(env, tenantId) ? "internal" : "prepaid",
+      billing_mode: snapshot.profile.billingMode === "internal" ? "internal" : "prepaid",
+      ...(isOperatorReserveTenant(env, tenantId) ? { configured_first_party: true } : {}),
+      hard_monthly_cap: snapshot.profile.hardMonthlyCap === true,
       balance: toMicros(snapshot.profile.balanceUsd + (snapshot.starterCredit?.remainingUsd ?? 0)),
       purchased: toMicros(netPurchased),
       granted: toMicros(Math.max(0, ledgerTotals.grantedUsd) + (snapshot.starterCredit?.grantedUsd ?? 0)),
@@ -1798,7 +1881,9 @@ export async function buildAccountDetail(
       rate_limit_rpm: snapshot.profile.rateLimitRpm,
       busy_agents: snapshot.busyAgents,
       ...(abuse ? { abuse } : {}),
+      ...(funding ? { funding } : {}),
     },
+    audit: audit.map((a) => ({ at: new Date(a.at).toISOString(), actor: a.actor, action: a.action, field: a.field, old_value: a.oldValue, new_value: a.newValue, reason: a.reason })),
     usage: {
       responses,
       cost,
@@ -2236,6 +2321,12 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       if(profile && (kind==="operator" || kind==="operator_made")) {
         await getTenantStub(c.env,tenantId).markAbuseOperator(kind,c.req.header("x-ops-viewer")?.trim()||"operator");
       }
+      // Registering a tenant as one of our own products is the explicit switch to internal billing.
+      if (profile && kind === "operator" && profile.billingMode !== "internal") {
+        await getTenantStub(c.env, tenantId).updateTenantLimits({
+          billingMode: "internal", audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: "registered as kind operator" },
+        });
+      }
       registered.push(saved);
     }
 
@@ -2362,8 +2453,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
         ? `${body.note.trim()} (by ${viewer})`
         : `Operator adjustment by ${viewer}`;
 
+    const audit = { actor: viewer, reason: typeof body.note === "string" && body.note.trim() ? body.note.trim() : null };
     if (creditType === "infra") {
-      const rec = await getTenantStub(c.env, tenantId).grantInfraCredit({ amountUsd, refId, note });
+      const rec = await getTenantStub(c.env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit });
       return c.json(
         {
           ok: true,
@@ -2383,19 +2475,31 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       refId,
       note,
       kind,
+      audit,
     });
     return c.json({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId }, 200, { "Cache-Control": "no-store" });
   });
 
+  /**
+   * Billing, cap and limits of one tenant. Only the fields sent change, and each change is audited (`ops_audit`).
+   * A change that would refuse the tenant's work at once or within a day at its trailing rate (a cap at or below its
+   * month-to-date spend, a hard cap, leaving internal billing) answers 409 `confirmation_required` with what it
+   * would block, unless the body has `confirm: true` and a `reason`. `dryRun: true` answers the effect only.
+   */
   app.patch("/v2/admin/ops/account", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const body = (await c.req.json().catch(() => ({}))) as {
       tenantId?: unknown;
       tier?: unknown;
       monthlyCapUsd?: unknown;
+      hardMonthlyCap?: unknown;
+      billingMode?: unknown;
       concurrencyLimit?: unknown;
       rateLimitRpm?: unknown;
       name?: unknown;
+      confirm?: unknown;
+      dryRun?: unknown;
+      reason?: unknown;
     };
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
@@ -2413,15 +2517,76 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     if (rateLimitRpm !== undefined && (!Number.isInteger(rateLimitRpm) || rateLimitRpm < 1)) {
       throw new ApiError(400, "invalid_request", "`rateLimitRpm` must be a positive integer");
     }
+    if (body.hardMonthlyCap !== undefined && typeof body.hardMonthlyCap !== "boolean") {
+      throw new ApiError(400, "invalid_request", "`hardMonthlyCap` must be a boolean");
+    }
+    if (body.billingMode !== undefined && body.billingMode !== "prepaid" && body.billingMode !== "internal") {
+      throw new ApiError(400, "invalid_request", "`billingMode` must be prepaid or internal");
+    }
+    const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 500) : null;
+    const confirm = body.confirm === true;
+    if (confirm && !reason) {
+      throw new ApiError(400, "invalid_request", "`reason` is required with `confirm`");
+    }
+    const tenant = getTenantStub(c.env, tenantId);
+    const profile = await tenant.getProfile();
+    if (!profile) throw new ApiError(404, "account_not_found", "Account not found");
+    const billingMode = body.billingMode as "prepaid" | "internal" | undefined;
+    const hardMonthlyCap = body.hardMonthlyCap as boolean | undefined;
+    const fundingChange = monthlyCapUsd !== undefined || hardMonthlyCap !== undefined || billingMode !== undefined;
+    let effect: ReturnType<typeof capChangeEffect> | null = null;
+    if (fundingChange) {
+      const headroom = await tenant.getFundingHeadroom({});
+      if (!headroom) throw new ApiError(404, "account_not_found", "Account not found");
+      effect = capChangeEffect(headroom, { monthlyCapUsd, hardMonthlyCap, billingMode },
+        isOperatorReserveTenant(c.env, tenantId), profile.hardMonthlyCap === true, Date.now());
+      if (body.dryRun === true) {
+        return c.json({ ok: true, dryRun: true, effect, headroom }, 200, { "Cache-Control": "no-store" });
+      }
+      if (effect.requiresConfirmation && !confirm) {
+        return c.json({ error: { code: "confirmation_required", message: effect.message }, effect, headroom }, 409, { "Cache-Control": "no-store" });
+      }
+    } else if (body.dryRun === true) {
+      return c.json({ ok: true, dryRun: true, effect: null }, 200, { "Cache-Control": "no-store" });
+    }
 
-    const profile = await getTenantStub(c.env, tenantId).updateTenantLimits({
+    const updated = await tenant.updateTenantLimits({
       tier: typeof body.tier === "string" ? body.tier : undefined,
       monthlyCapUsd,
       concurrencyLimit,
       rateLimitRpm,
       name: typeof body.name === "string" ? body.name : undefined,
+      billingMode,
+      hardMonthlyCap,
+      audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: confirm && effect?.requiresConfirmation ? `confirmed: ${reason}` : reason },
     });
-    return c.json({ ok: true, profile }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, profile: updated, ...(effect ? { effect } : {}) }, 200, { "Cache-Control": "no-store" });
+  });
+
+  /**
+   * Marks every registered kind-operator tenant (and every configured first-party tenant) internal. The registry's
+   * kind is an explicit record, so this infers nothing. `apply: true` writes; without it the answer is the plan.
+   */
+  app.post("/v2/admin/ops/internal-billing/backfill", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = (await c.req.json().catch(() => ({}))) as { apply?: unknown };
+    const actor = c.req.header("x-ops-viewer")?.trim() || "operator";
+    const registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+    const ids = new Set(registered.filter((t) => t.kind === "operator").map((t) => t.tenantId));
+    for (const id of [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID?.trim() ?? "", ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((v) => v.trim())]) {
+      if (id) ids.add(id);
+    }
+    const plan: Array<{ tenantId: string; from: string; changed: boolean }> = [];
+    for (const id of ids) {
+      const profile = await getTenantStub(c.env, id).getProfile().catch(() => null);
+      if (!profile) continue;
+      const from = profile.billingMode ?? "prepaid";
+      if (from !== "internal" && body.apply === true) {
+        await getTenantStub(c.env, id).updateTenantLimits({ billingMode: "internal", audit: { actor, reason: "internal billing backfill: registered kind operator" } });
+      }
+      plan.push({ tenantId: id, from, changed: from !== "internal" && body.apply === true });
+    }
+    return c.json({ ok: true, applied: body.apply === true, tenants: plan }, 200, { "Cache-Control": "no-store" });
   });
 
   app.get("/v2/admin/ops/product-signals", async (c) => {

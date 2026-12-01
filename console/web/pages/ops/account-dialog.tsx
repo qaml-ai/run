@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type FormEvent, type ReactNode, type WheelEvent } from "react";
 import { ChevronRight, XIcon } from "lucide-react";
-import type { AdminAccountAgent, AdminAccountDetail, AdminVmRecovery } from "../../../../shared/ops-types";
+import type { AdminAccountAgent, AdminAccountDetail, AdminAuditEntry, AdminCapChangeEffect, AdminVmRecovery } from "../../../../shared/ops-types";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -79,7 +79,7 @@ function Block({ title, children, className }: { title: ReactNode; children: Rea
 
 function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () => void }) {
   const { account, usage } = data;
-  const billing = account.billing === "prepaid" ? undefined : account.billing === "none" ? "Not charged" : undefined;
+  const billing = account.billing === "internal" ? "Internal billing" : account.billing === "none" ? "Not charged" : undefined;
   return (
     <div className="grid gap-6">
       <dl className="bg-card grid grid-cols-2 gap-x-6 gap-y-4 border px-4 py-3.5 sm:grid-cols-4">
@@ -120,14 +120,15 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
             <dd>{[plural(data.counts.api_keys, "API key"), plural(data.counts.definitions, "definition"), plural(data.counts.volumes, "volume"), plural(data.counts.schedules, "schedule")]
               .map((text, index) => <Fragment key={text}>{index ? " · " : ""}<span className="whitespace-nowrap">{text}</span></Fragment>)}</dd>
             {account.tier && <>
-              <dt className="text-muted-foreground">Tier &amp; cap</dt>
-              <dd className="font-mono">{account.tier}{account.monthly_cap_usd !== undefined ? ` · ${usd(account.monthly_cap_usd)}/mo` : ""}</dd>
+              <dt className="text-muted-foreground">Tier &amp; tenant cap</dt>
+              <dd className="font-mono">{account.tier}{account.monthly_cap_usd ? ` · ${usd(account.monthly_cap_usd)}/mo for the whole tenant${account.funding && !account.funding.capEnforced ? " (alert only)" : ""}` : " · no monthly cap"}</dd>
             </>}
           </dl>
         </Block>
       </div>
 
       <OperatorControls account={account} onMutated={onMutated} />
+      {data.audit && <AuditTrail entries={data.audit} />}
       {account.abuse && <AbuseControls account={account} onMutated={onMutated} />}
 
       <Block title={<>Agents <span className="font-mono">{count(data.live_agents)}</span> live{data.live_agents > data.agents.length ? `, the ${data.agents.length} most used shown` : ""}</>}>
@@ -228,19 +229,40 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
   </Block>;
 }
 
+/**
+ * Credit and limits. The cap is the tenant-wide monthly spend cap: it covers every user of the tenant (for an app
+ * tenant, all of the app's end users together), never one person. The 2026-12-01 outage was a $5 cap saved here that
+ * went unnoticed until enforcement shipped, so the form shows month-to-date spend and what a cap would refuse, sends
+ * only the fields that changed, and asks the server what a funding change would block before saving it.
+ */
 function OperatorControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
   const [amount, setAmount] = useState("");
   const [note, setNote] = useState("");
+  const savedCap = account.monthly_cap_usd !== undefined ? String(account.monthly_cap_usd) : "";
+  const savedBilling = account.billing_mode ?? "prepaid";
+  const savedHard = account.hard_monthly_cap === true;
   const [tier, setTier] = useState(account.tier ?? "pro");
-  const [monthlyCap, setMonthlyCap] = useState(account.monthly_cap_usd !== undefined ? String(account.monthly_cap_usd) : "");
+  const [monthlyCap, setMonthlyCap] = useState(savedCap);
+  const [billingMode, setBillingMode] = useState(savedBilling);
+  const [hardCap, setHardCap] = useState(savedHard);
+  const [reason, setReason] = useState("");
+  const [pending, setPending] = useState<{ payload: Record<string, unknown>; effect: AdminCapChangeEffect } | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState<"credits" | "limits" | null>(null);
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
     setTier(account.tier ?? "pro");
-    setMonthlyCap(account.monthly_cap_usd !== undefined ? String(account.monthly_cap_usd) : "");
+    setMonthlyCap(savedCap);
+    setBillingMode(savedBilling);
+    setHardCap(savedHard);
+    setPending(null);
+    setAcknowledged(false);
     setStatus(null);
-  }, [account.tenant, account.tier, account.monthly_cap_usd]);
+  }, [account.tenant, account.tier, savedCap, savedBilling, savedHard]);
+
+  const funding = account.funding;
+  const internal = billingMode === "internal" || account.configured_first_party === true;
 
   const submitCredits = async (event: FormEvent) => {
     event.preventDefault();
@@ -268,23 +290,29 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     }
   };
 
-  const submitLimits = async (event: FormEvent) => {
-    event.preventDefault();
-    const payload: Record<string, unknown> = { tenantId: account.tenant };
-    if (tier.trim()) payload.tier = tier.trim();
-    if (monthlyCap.trim() !== "") {
+  /** Only what differs from the saved account: editing the tier never rewrites the cap. */
+  const changedFields = (): Record<string, unknown> | string => {
+    const payload: Record<string, unknown> = {};
+    if (tier.trim() && tier.trim() !== (account.tier ?? "pro")) payload.tier = tier.trim();
+    if (monthlyCap.trim() !== savedCap) {
       const parsedCap = Number(monthlyCap);
-      if (!Number.isFinite(parsedCap) || parsedCap < 0) {
-        setStatus({ kind: "error", text: "Monthly spend cap must be 0 or greater." });
-        return;
-      }
+      if (monthlyCap.trim() === "" || !Number.isFinite(parsedCap) || parsedCap < 0) return "Monthly cap must be 0 (no cap) or a positive USD amount.";
       payload.monthlyCapUsd = parsedCap;
     }
+    if (billingMode !== savedBilling) payload.billingMode = billingMode;
+    if (hardCap !== savedHard) payload.hardMonthlyCap = hardCap;
+    return payload;
+  };
+
+  const save = async (payload: Record<string, unknown>, confirm: boolean) => {
     setBusy("limits");
     setStatus(null);
     try {
-      await opsMutate("/api/account", payload, "PATCH");
-      setStatus({ kind: "ok", text: "Saved tenant plan and limits." });
+      await opsMutate("/api/account", { tenantId: account.tenant, ...payload, ...(reason.trim() ? { reason: reason.trim() } : {}), ...(confirm ? { confirm: true } : {}) }, "PATCH");
+      setPending(null);
+      setAcknowledged(false);
+      setReason("");
+      setStatus({ kind: "ok", text: "Saved." });
       onMutated?.();
     } catch (caught) {
       setStatus({ kind: "error", text: caught instanceof Error ? caught.message : "Could not update account." });
@@ -293,58 +321,136 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     }
   };
 
+  const submitLimits = async (event: FormEvent) => {
+    event.preventDefault();
+    const payload = changedFields();
+    if (typeof payload === "string") { setStatus({ kind: "error", text: payload }); return; }
+    if (!Object.keys(payload).length) { setStatus({ kind: "error", text: "Nothing changed." }); return; }
+    const fundingChange = "monthlyCapUsd" in payload || "billingMode" in payload || "hardMonthlyCap" in payload;
+    if (!fundingChange) { await save(payload, false); return; }
+    setBusy("limits");
+    setStatus(null);
+    try {
+      // Ask what the change would refuse before writing it.
+      const preview = await opsMutate<{ effect: AdminCapChangeEffect }>("/api/account", { tenantId: account.tenant, ...payload, dryRun: true }, "PATCH");
+      if (preview.effect.requiresConfirmation) {
+        setPending({ payload, effect: preview.effect });
+        setBusy(null);
+        return;
+      }
+    } catch (caught) {
+      setStatus({ kind: "error", text: caught instanceof Error ? caught.message : "Could not check the change." });
+      setBusy(null);
+      return;
+    }
+    setBusy(null);
+    await save(payload, false);
+  };
+
+  const noWheel = (event: WheelEvent<HTMLInputElement>) => event.currentTarget.blur();
+
   return (
     <Block title="Operator controls">
       <div className="bg-card grid gap-3 border p-3.5 text-xs">
-        <form onSubmit={submitCredits} className="grid gap-2 sm:grid-cols-[7rem_minmax(0,1fr)_auto] sm:items-center">
-          <Input
-            type="number"
-            step="0.01"
-            value={amount}
-            onChange={e => setAmount(e.target.value)}
-            placeholder="+25.00"
-            aria-label="Credit adjustment (USD)"
-            className="h-8 font-mono text-xs"
-            disabled={busy !== null}
-          />
-          <Input
-            type="text"
-            value={note}
-            onChange={e => setNote(e.target.value)}
-            placeholder="Reason / note (optional)"
-            aria-label="Credit adjustment note"
-            className="h-8 text-xs"
-            disabled={busy !== null}
-          />
-          <Button type="submit" variant="outline" size="sm" disabled={busy !== null}>
-            {busy === "credits" ? "Applying…" : "Adjust credits"}
-          </Button>
+        <form onSubmit={submitCredits} className="grid gap-2">
+          <p className="font-medium">Adjust prepaid credit</p>
+          <div className="grid gap-2 sm:grid-cols-[7rem_minmax(0,1fr)_auto] sm:items-center">
+            <Input
+              type="number"
+              step="0.01"
+              value={amount}
+              onChange={e => setAmount(e.target.value)}
+              onWheel={noWheel}
+              placeholder="+25.00"
+              aria-label="Credit adjustment (USD)"
+              className="h-8 font-mono text-xs"
+              disabled={busy !== null}
+            />
+            <Input
+              type="text"
+              value={note}
+              onChange={e => setNote(e.target.value)}
+              placeholder="Reason (recorded in the audit trail)"
+              aria-label="Credit adjustment note"
+              className="h-8 text-xs"
+              disabled={busy !== null}
+            />
+            <Button type="submit" variant="outline" size="sm" disabled={busy !== null}>
+              {busy === "credits" ? "Applying…" : "Adjust credits"}
+            </Button>
+          </div>
         </form>
-        <form onSubmit={submitLimits} className="grid gap-2 border-t pt-3 sm:grid-cols-[8rem_8rem_minmax(0,1fr)_auto] sm:items-center">
-          <Input
-            type="text"
-            value={tier}
-            onChange={e => setTier(e.target.value)}
-            placeholder="pro"
-            aria-label="Tenant tier"
-            className="h-8 font-mono text-xs"
-            disabled={busy !== null}
-          />
-          <Input
-            type="number"
-            step="1"
-            min="0"
-            value={monthlyCap}
-            onChange={e => setMonthlyCap(e.target.value)}
-            placeholder="Cap USD"
-            aria-label="Monthly spend cap (USD)"
-            className="h-8 font-mono text-xs"
-            disabled={busy !== null}
-          />
-          <span className="text-muted-foreground hidden sm:inline">Tier &amp; monthly spend cap (USD)</span>
-          <Button type="submit" variant="outline" size="sm" disabled={busy !== null}>
-            {busy === "limits" ? "Saving…" : "Save limits"}
-          </Button>
+
+        <form onSubmit={submitLimits} className="grid gap-2 border-t pt-3">
+          <p className="font-medium">Billing, tier and tenant-wide monthly cap</p>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1">
+            <dt className="text-muted-foreground">Billing</dt>
+            <dd>{account.billing === "internal" ? "Internal: usage is recorded, funding never refuses work" : "Prepaid: work is refused when the balance is spent"}{account.configured_first_party ? " (configured first-party tenant)" : ""}</dd>
+            {funding && <>
+              <dt className="text-muted-foreground">Spend this month</dt>
+              <dd className="font-mono">{usd(funding.monthSpendUsd)} · {usd(funding.trailingDailyUsd)}/day over 7 days · {usd(funding.todaySpendUsd)} today</dd>
+              <dt className="text-muted-foreground">Cap now</dt>
+              <dd>{funding.monthlyCapUsd > 0
+                ? `${usd(funding.monthlyCapUsd)} (${funding.capEnforced ? "refuses work when reached" : "alert only"}), ${usd(funding.capHeadroomUsd ?? 0)} left${funding.capHeadroomDays !== null ? `, about ${funding.capHeadroomDays} days` : ""}`
+                : "No cap"}</dd>
+              {funding.reasons.length > 0 && <><dt className="text-muted-foreground">Attention</dt><dd className={funding.status === "blocked" ? "text-destructive" : undefined}>{funding.reasons.join("; ")}</dd></>}
+            </>}
+          </dl>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="grid gap-1">
+              Tier
+              <Input type="text" value={tier} onChange={e => setTier(e.target.value)} placeholder="pro" aria-label="Tenant tier" className="h-8 font-mono text-xs" disabled={busy !== null} />
+            </label>
+            <label className="grid gap-1">
+              Tenant-wide monthly cap, USD (0 = no cap)
+              <Input
+                type="number"
+                step="1"
+                min="0"
+                value={monthlyCap}
+                onChange={e => { setMonthlyCap(e.target.value); setPending(null); }}
+                onWheel={noWheel}
+                aria-label="Tenant-wide monthly spend cap (USD)"
+                aria-describedby="cap-help"
+                className="h-8 font-mono text-xs"
+                disabled={busy !== null}
+              />
+            </label>
+            <label className="grid gap-1">
+              Billing mode
+              <select value={billingMode} onChange={e => { setBillingMode(e.target.value as "prepaid" | "internal"); setPending(null); }}
+                className="border-input h-8 rounded-md border bg-transparent px-2 text-xs" aria-label="Billing mode" disabled={busy !== null}>
+                <option value="prepaid">Prepaid (customers)</option>
+                <option value="internal">Internal (our own products)</option>
+              </select>
+            </label>
+            {internal && <label className="flex items-center gap-2 self-end">
+              <input type="checkbox" checked={hardCap} onChange={e => { setHardCap(e.target.checked); setPending(null); }} disabled={busy !== null} />
+              Cap refuses work when reached (otherwise it only alerts)
+            </label>}
+          </div>
+          <p id="cap-help" className="text-muted-foreground">
+            The cap covers all of this tenant's usage together, every user of the app, not a limit per end user. Per-user limits belong to the app.
+          </p>
+          <Input type="text" value={reason} onChange={e => setReason(e.target.value)} placeholder="Reason (recorded in the audit trail; required to confirm)"
+            aria-label="Reason for the change" className="h-8 text-xs" disabled={busy !== null} />
+          {pending && (
+            <div role="alert" className="border-destructive grid gap-2 border p-2.5">
+              <p className="text-destructive">{pending.effect.message}</p>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} disabled={busy !== null} />
+                I understand what this refuses and want to apply it.
+              </label>
+              <div className="flex gap-2">
+                <Button type="button" variant="destructive" size="sm" disabled={busy !== null || !acknowledged || !reason.trim()}
+                  onClick={() => void save(pending.payload, true)}>Apply anyway</Button>
+                <Button type="button" variant="outline" size="sm" disabled={busy !== null} onClick={() => { setPending(null); setAcknowledged(false); }}>Cancel</Button>
+              </div>
+            </div>
+          )}
+          {!pending && <Button type="submit" variant="outline" size="sm" className="justify-self-start" disabled={busy !== null}>
+            {busy === "limits" ? "Checking…" : "Save changes"}
+          </Button>}
         </form>
         {status && (
           <p role="status" className={cn("text-xs", status.kind === "error" ? "text-destructive" : "text-muted-foreground")}>
@@ -352,6 +458,24 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
           </p>
         )}
       </div>
+    </Block>
+  );
+}
+
+/** Who changed this tenant's billing, cap, limits or credit, when, from what to what, and why. */
+function AuditTrail({ entries }: { entries: AdminAuditEntry[] }) {
+  return (
+    <Block title="Billing and limits changes">
+      {entries.length ? (
+        <ul className="grid border text-xs">
+          {entries.map((entry, index) => (
+            <li key={`${entry.at}-${entry.field}-${index}`} className="grid gap-0.5 border-b px-3 py-2 last:border-b-0">
+              <span><span className="font-mono">{entry.field}</span>: {entry.old_value ?? "unset"} → <span className="font-medium">{entry.new_value ?? "unset"}</span></span>
+              <span className="text-muted-foreground">{when(entry.at)} · {entry.actor} · {entry.action.replaceAll("_", " ")}{entry.reason ? ` · ${entry.reason}` : ""}</span>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="text-muted-foreground text-xs">No recorded changes. Changes before 2026-12-01 were not recorded.</p>}
     </Block>
   );
 }

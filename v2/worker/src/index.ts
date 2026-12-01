@@ -392,6 +392,8 @@ const createTenantHandler = async (c: { env: Env; req: { raw: Request; json: () 
     keyId: minted.id,
     keyPrefix: minted.prefix,
     keyHash: minted.keyHash,
+    // An operator tenant is one of our own products: internal billing, never prepaid (funding-guard.ts).
+    billingMode: body.kind === "operator" ? "internal" : "prepaid",
   });
 
   await recordOpsTenantRegistration(c.env, {

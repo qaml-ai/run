@@ -1,4 +1,5 @@
 import { assertPlatformFunds } from "./starter-credit.ts";
+import { withFundingReport } from "./funding-guard.ts";
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, ResponseTooLargeError, withDeadline } from "./lib/egress.ts";
@@ -12,7 +13,7 @@ import { ApiError, jsonResponse, type Env } from "./types.ts";
 async function assertPlatformBalance(env: Env, tenantId: string): Promise<void> {
   if (platformCreditReserve(env, tenantId)) return;
   const profile = await getTenantStub(env, tenantId).getProfile();
-  assertPlatformFunds(profile);
+  await withFundingReport(env, { tenantId, billing: "platform", surface: "media" }, () => assertPlatformFunds(profile));
 }
 
 // Minimal valid 1x1 transparent PNG: the canned output of a mock image model (refused in production)

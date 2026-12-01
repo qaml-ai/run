@@ -68,6 +68,64 @@ The v1 route is retired. Register the v2 URL before enabling purchases in the
 production console. Deployment, secret provisioning and Stripe account changes
 are operator actions.
 
+## v2 funding: prepaid and internal billing
+
+Every v2 tenant has a billing mode in its `TenantDO` (`tenant_profile.billing_mode`):
+
+- **prepaid** (every self-serve and `operator_made` tenant, and the default): platform-billed work needs a positive
+  balance (or Luna starter credit for `azure/gpt-6-luna`) and headroom under the monthly cap. Otherwise it is refused
+  with 402 `insufficient_credits` or `monthly_cap_exceeded`. Nothing about this changed, and nothing falls back.
+- **internal** (camelAI's own products: camelAI, Camel Bots and its canary and cohorts): usage is metered and settled
+  exactly as for prepaid tenants (the ledger, `usage_daily`, ops cost reports and the per-run `spendLimitUsd` callers
+  pass), but funding never refuses work. There is no balance check and no `insufficient_credits`. The monthly cap is
+  an alert threshold, not a block, unless an operator makes it hard (`hardMonthlyCap: true`, with confirmation).
+
+This mirrors v1, where an admin tenant was `"billing": "none"`: metered, never refused for credit, and outside
+revenue. Internal tenants count as `operator` in the ops reports, so their usage is cost, never customer revenue.
+
+The mode is explicit, never inferred:
+
+- `POST /v2/admin/tenants` with `kind: "operator"` creates an internal tenant.
+- `POST /v2/admin/ops/register-tenant` with `kind: "operator"` marks an existing tenant internal (audited).
+- `PATCH /v2/admin/ops/account` with `billingMode` sets it either way (leaving internal needs confirmation).
+- A tenant in `BUILDER_CUTOVER_CREDIT_TENANT_ID` or `APP_RUNTIME_CREDIT_TENANT_IDS` is billed as internal whatever
+  its stored mode. Its $25 reserve top-up still runs, so its balance stays readable.
+- `POST /v2/admin/ops/internal-billing/backfill` lists every registered kind-operator tenant and configured
+  first-party tenant with its stored mode; `{"apply": true}` marks them internal, one audit row each.
+
+### Monthly caps and their confirmation
+
+`monthly_cap_usd` is tenant-wide: it covers all of a tenant's usage, every end user of an app together. It is not a
+per-user limit; per-user limits belong to the app (camelAI's own `spend_limit`). 0 means no cap. The cap was stored
+but not checked until 2026-12-01 (`b22dfbe55`); enforcing it turned a dormant $5 cap on camelAI's tenant into a
+two-hour outage.
+
+`PATCH /v2/admin/ops/account` changes only the fields it is sent. A change that would refuse work answers 409
+`confirmation_required` with `effect` (what it would block, month-to-date spend, the trailing 7-day daily rate) and
+changes nothing:
+
+- an enforced cap at or below month-to-date spend, or one leaving under a day at the trailing rate;
+- turning on a hard cap for an internal tenant;
+- moving a tenant from internal to prepaid billing.
+
+Send the same body with `confirm: true` and a `reason` to apply it. `dryRun: true` returns the effect without
+writing. The ops account dialog asks for the effect first, shows it, and needs a ticked acknowledgement and a reason.
+
+### Audit trail
+
+Every operator change to name, tier, cap, hard cap, billing mode, concurrency, rate limit, credit or infra credit
+writes an `ops_audit` row in the tenant's `TenantDO`: when, who (`X-Ops-Viewer`, the ops sign-in identity the ingress
+sets), the field, the old and new values, and the reason. `tenant_profile.limits_updated_at` holds the last change.
+The ops account view (`GET /v2/admin/ops/account`, `audit`) lists the newest 100. Changes before 2026-12-01 were not
+recorded.
+
+### Funding alerts
+
+See `v2/docs/MONITORING.md` (Funding). Every funding 402 writes a `funding_blocked` point to Analytics Engine; an
+operator tenant's 402 alerts at once (at most once an hour per tenant); the 15-minute cron warns at 80% and 100% of
+an operator tenant's cap and on a day's spend above 3x its trailing rate. The ops Health tab lists every tenant at
+or near its cap.
+
 ## Retired v1 billing
 
 The rest of this page describes the Node/Postgres runtime removed on

@@ -121,11 +121,14 @@ models straight to Anthropic; without it they go through OpenRouter.
 
 Set `BUILDER_CUTOVER_CREDIT_TENANT_ID` to the shared Camel Bots tenant and
 `APP_RUNTIME_CREDIT_TENANT_IDS` to the comma-separated IDs of the other
-first-party app runtime tenants in the production Worker. The Worker admits
-turns on those authenticated service tenants regardless of the platform
-balance. It meters usage at the normal rate and restores the balance to $25
-when settlement leaves less than $15. Customer entitlements and credit limits
-remain enforced by each app. Verify both bindings on every production version.
+first-party app runtime tenants in the production Worker. Those tenants, and
+every tenant whose stored billing mode is `internal` (created or registered
+with kind `operator`), are billed as internal: usage is metered at the normal
+rate, but funding never refuses their work and their monthly cap only alerts
+unless an operator made it hard (`docs/operations/billing.md`). The reserve
+tenants' balance is still restored to $25 when settlement leaves less than $15.
+Customer entitlements and credit limits remain enforced by each app. Verify
+both bindings on every production version.
 
 To deploy into your own Cloudflare account, follow `docs/operations/deploy-your-own-cloudflare.md`.
 

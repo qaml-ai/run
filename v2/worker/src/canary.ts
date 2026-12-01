@@ -9,6 +9,7 @@
  * - Analytics alerts. With `CF_ANALYTICS_API_TOKEN`, a query of the last 15 minutes of `camelrun_runs_prod` for
  *   platform-key failures: missing_provider_key, model_price_unknown, provider 401 and 402, Azure DeploymentNotFound.
  *   A class at or over its threshold sends one `ops.analytics_alert`.
+ * - The funding monitor (`funding-guard.ts`): each operator tenant's cap and spend, `ops.funding_warning`.
  *
  * Alerts go where abuse alerts go: the webhooks of the `OPS_ABUSE_ALERT_TENANT_ID` tenant, through the events queue.
  * Every alert is also a structured `console.error` line (`event: "ops_alert"`), so a Workers Logs alert or a
@@ -17,6 +18,7 @@
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { randomId } from "./crypto.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
+import { runFundingMonitor } from "./funding-guard.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
 
 /** One per alias and provider family: the default (Azure Sol), the OpenRouter aliases, Claude direct and via OpenRouter, Azure Luna. */
@@ -364,5 +366,8 @@ export async function runScheduledMonitoring(env: Env, call: Call, scheduledTime
       console.error(JSON.stringify({ event: "canary_crashed", error: error instanceof Error ? error.message : String(error) }));
     }),
     checkAnalyticsAlerts(env, scheduledTime),
+    runFundingMonitor(env, scheduledTime).catch((error: unknown) => {
+      console.error(JSON.stringify({ event: "funding_monitor_crashed", error: error instanceof Error ? error.message : String(error) }));
+    }),
   ]);
 }
