@@ -5,8 +5,8 @@ Before you ship an application on the runtime, check each of these.
 ## Keys and access
 
 - [ ] Your API key is only on your servers, in a secret store, never in a
-      browser, a mobile app or a repository. Browsers get [browser
-      tokens](guides/browser.md), minted per user after your own access checks.
+      browser, a mobile app or a repository. Browsers get browser
+      tokens (v1, retired), minted per user after your own access checks.
 - [ ] An agent's token (`agent.session.token`) is secret too. You rarely need it:
       upsert by key instead. The SDKs keep it out of logs and JSON; do not print it
       yourself.

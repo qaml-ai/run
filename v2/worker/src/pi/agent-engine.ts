@@ -44,6 +44,8 @@ import {
   type BrowserProvider,
   type BrowserUsage,
 } from "../browser.ts";
+import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
+import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -1039,10 +1041,13 @@ export class PiAgentEngine {
    * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
    * guessed.
    */
-  private recordBrowserUsage(usage: BrowserUsage, callId: string): void {
+  private recordBrowserUsage(usage: BrowserUsage, callId: string, opts?: { runId: string | null }): void {
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
-    const tracker = this.getOrRehydrateActiveTracker();
+    const active = this.getOrRehydrateActiveTracker();
+    // A browser session's time (opts given) joins only the run it was closed in; closed outside a run (idle reaper,
+    // run end, agent delete) it is the agent's own settlement, never charged to whatever run is active then.
+    const tracker = opts ? (opts.runId !== null && active?.runId === opts.runId ? active : null) : active;
     const ms = usage.browserMsUsed;
     if (ms === undefined && usage.billing === "platform") {
       console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
@@ -1095,6 +1100,11 @@ export class PiAgentEngine {
     if (!setting || setting.provider === "cloudflare") {
       return cloudflareBrowserProvider(this.host.env, setting?.engine ? { defaultEngine: setting.engine } : {});
     }
+    return cdpBrowserProvider(await this.cdpEndpointFor(cfg));
+  }
+
+  /** The tenant's `cdp` provider record as an endpoint (the key scope's when the run has one), or a specific error. */
+  private async cdpEndpointFor(cfg: AgentConfig): Promise<ReturnType<typeof cdpEndpointFromRecord>> {
     const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
     let cred;
     try {
@@ -1112,7 +1122,26 @@ export class PiAgentEngine {
         `browser_provider_not_configured: this agent's browser is provider "cdp", but ${where} has no cdp provider record (PUT ${route} with the browser's DevTools WebSocket URL as baseUrl). camelRun's own browser is not used in its place.`,
       );
     }
-    return cdpBrowserProvider(cdpEndpointFromRecord(cred, this.host.env));
+    return cdpEndpointFromRecord(cred, this.host.env);
+  }
+
+  private browserSessionManager: BrowserSessionManager | null = null;
+
+  /** This agent's interactive browser sessions (`browser-session/`): one manager per object. */
+  browserSessions(): BrowserSessionManager {
+    this.browserSessionManager ??= createBrowserSessionManager({
+      env: this.host.env,
+      sql: this.host.ctx.storage.sql,
+      alarmJobs: this.host.alarmJobs,
+      getConfig: () => this.host.getConfig(),
+      keyScope: () => (this.currentKeyScope !== undefined ? this.currentKeyScope : (this.host.getConfig().keyScope ?? null)),
+      cdpEndpoint: () => this.cdpEndpointFor(this.host.getConfig()),
+      onUsage: (usage, ref, runId) => this.recordBrowserUsage(usage, ref, { runId }),
+      ensureRepo: () => this.host.ensureAgentRepository(),
+      onFilesChanged: (files) => this.recordFilesChanged(files),
+      onRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),
+    });
+    return this.browserSessionManager;
   }
 
   /**
@@ -1612,6 +1641,10 @@ export class PiAgentEngine {
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
           onBrowserUsage: (usage, callId) => this.recordBrowserUsage(usage, callId),
           getBrowserProvider: () => this.browserProviderFor(this.host.getConfig()),
+          sessions: {
+            getManager: () => this.browserSessions(),
+            getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? null,
+          },
         }),
       );
     }
@@ -1745,6 +1778,11 @@ export class PiAgentEngine {
           models: false,
           globals: this.buildCodemodeFsGlobals(),
         }),
+      );
+    }
+    if (this.host.env.CODEMODE_SANDBOX && !snap.extension("camelrun-codemode-attachments")) {
+      this.registry.install(
+        createCodemodeAttachmentsExtension({ tenantId: cfg.tenantId, bucket: this.host.env.MEDIA_BUCKET, store: sqlAttachmentStore(this.host.ctx.storage.sql) }),
       );
     }
 

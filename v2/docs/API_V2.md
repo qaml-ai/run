@@ -34,6 +34,11 @@ Standard error envelope:
     host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
     sent as `Authorization: Bearer`; `headers` go on the WebSocket upgrade. Keep tokens in `apiKey` or `headers`
     (sealed), not in `baseUrl` (listed by `GET /v2/providers`).
+  - `PUT /v2/providers/browser-credential-<name>` (or under a key scope): cookies or headers for one exact origin,
+    applied by the browser sessions of agents whose `browser.credentials` names `<name>`. `baseUrl` is the exact origin
+    (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
+    other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
+    (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, usage: [...] }`
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
@@ -94,7 +99,12 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
     pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
     `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
-    which `provider` and `engine` answered. A definition can set it too.
+    which `provider` and `engine` answered. A definition can set it too. Interactive sessions (`browser_open` and the
+    rest, see `docs/guides/browser.md`) take four more fields: `evaluate` (allow `browser_evaluate`; default off on
+    Browser Run, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
+    (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 600). A session's engine is fixed when it
+    opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
+    the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
     `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
     default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
@@ -130,9 +140,14 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     "outputSchema": { ... },
     "outputSchemaRetries": 0,
     "maxSteps": 25,
-    "spendLimitUsd": 0.25
+    "spendLimitUsd": 0.25,
+    "browserCredentials": [{ "origin": "https://app.example.com", "headers": { "Authorization": "Bearer …" }, "cookies": { "session": "…" } }]
   }
   ```
+  The optional `browserCredentials` (at most 10, one per exact https origin) are short-lived tokens for this run's
+  browser sessions: sealed in the agent for the run, applied to their origin only, removed from every session
+  (cookies included) when the run ends, and never logged or returned. Not with `whileRunning: "steer"`, and not on
+  `POST /v2/runs` (400).
   The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
 
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
@@ -164,7 +179,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
   Run reported) and `browserUsd` (Chromium $0.09 per browser-hour from the first millisecond, Kitesurf $0 in beta;
-  included in `costUsd`).
+  included in `costUsd`). A browser session is billed when it closes, on the start and end times Browser Run records
+  for it (wall time while open, idle included): an agent's `browser_close` joins that run's usage; a close outside a
+  run (idle timeout, agent delete) is the agent's own settlement. Sessions persist across runs unless opened with
+  `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)

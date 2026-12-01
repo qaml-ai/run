@@ -26,7 +26,7 @@ model-written code in a sandbox, and wakes agents when there is work.
    - [Migrating from LangGraph Deep Agents](guides/migrate-from-langgraph-deep-agents.md): what maps, rewriting Python tools, the importer
    - [Human input](guides/human-input.md): approvals, questions and forms; answering
    - [Structured output](guides/structured-output.md): a run's answer as an object in your schema (zod, pydantic, JSON Schema)
-   - [Showing an agent in a browser](guides/browser.md): browser tokens and the watcher
+   - [Browser sessions](guides/browser.md): agents driving a real browser across tool calls: snapshots with refs, clicks, forms, logins, screenshots, Live View
    - [Files](guides/files.md): attachments, what the model sees, files out, volumes, signed links
    - [Voice and audio](guides/voice.md): audio in messages, transcribed for the model; transcribing on its own
    - [Voice calls](guides/voice-calls.md): Discord voice calls camelRun listens to for your bot, utterances to webhooks or an agent

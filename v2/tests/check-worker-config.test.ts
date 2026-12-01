@@ -27,6 +27,10 @@ describe("check-worker-config", () => {
     assert.match(checkWorkerConfig("x", { vars: { WEB_SEARCH_DEFAULT_PROVIDER: "google" } }).errors.join(";"), /not one of/);
     assert.match(checkWorkerConfig("x", { vars: { WEB_SEARCH_DEFAULT_PROVIDER: "cloudflare-exa" } }).errors.join(";"), /needs the AI binding/);
     assert.match(checkWorkerConfig("x", { browser: { binding: "BROWSER" }, vars: { BROWSER_DEFAULT_ENGINE: "firefox" } }).errors.join(";"), /BROWSER_DEFAULT_ENGINE/);
+    const sessions = checkWorkerConfig("x", { account_id: "acct1", browser: { binding: "BROWSER" } });
+    assert.ok(sessions.notes.some((n) => /Kitesurf sessions require BROWSER_RUN_ACCOUNT_ID .* and secret BROWSER_RUN_API_TOKEN/.test(n)), sessions.notes.join("\n"));
+    assert.match(checkWorkerConfig("x", { browser: { binding: "BROWSER" }, vars: { BROWSER_RUN_API_TOKEN: "t" } }).errors.join(";"), /set it as a secret/);
+    assert.match(checkWorkerConfig("x", { account_id: "acct1", browser: { binding: "BROWSER" }, vars: { BROWSER_RUN_ACCOUNT_ID: "other" } }).errors.join(";"), /another account/);
     assert.ok(checkWorkerConfig("x", { vars: { WEB_SEARCH_DEFAULT_PROVIDER: "brave" } }).notes.some((n) => /needs secret BRAVE_SEARCH_API_KEY/.test(n)));
   });
 

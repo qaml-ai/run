@@ -65,7 +65,7 @@ follows its stream read-only, so any number of instances run agents at once.
 ## Showing each user their agent
 
 Mint a browser token per user and let the browser read the agent directly; send
-messages through your server. See [Showing an agent in a browser](browser.md).
+messages through your server. (The v1 browser-token watcher was retired with v1.)
 
 ## Spend: limits and keys per user
 

@@ -1,0 +1,329 @@
+/**
+ * Browser session state in the AgentDO's SQLite: one row per session (open or recently closed), sealed named profiles,
+ * the per-run credentials a caller supplied, and session bills waiting for Browser Run's recorded times. Tables are
+ * created here (`CREATE TABLE IF NOT EXISTS`), so the AgentDO only hands over its `SqlStorage`.
+ */
+
+export interface BrowserViewport {
+  width: number;
+  height: number;
+}
+
+export interface BrowserEmulation {
+  viewport: BrowserViewport;
+  deviceScaleFactor: number;
+  mobile: boolean;
+  userAgent?: string;
+  colorScheme?: "light" | "dark";
+}
+
+export type SessionStatus = "open" | "closed";
+
+export interface SessionRow {
+  id: string;
+  provider: "cloudflare" | "cdp";
+  engine: "kitesurf" | "chromium" | "cdp";
+  remoteId: string | null;
+  status: SessionStatus;
+  ephemeral: boolean;
+  runId: string | null;
+  profile: string | null;
+  emulation: BrowserEmulation;
+  targetId: string | null;
+  url: string | null;
+  title: string | null;
+  idleMs: number;
+  createdAt: number;
+  acquiredAt: number;
+  lastUsedAt: number;
+  closedAt: number | null;
+  closeReason: string | null;
+  /** Sealed `{cookies, storage, url}` for engines whose state ends with the connection (Kitesurf, a cdp browser). */
+  sealedState: string | null;
+  /** The last snapshot's lines, for the diff each action returns. */
+  snapshot: string[] | null;
+  /** Cookies (name, url) a run put in this browser that must be removed before the next use (its run ended). */
+  cleanup: Array<{ name: string; url: string; runId?: string | null }>;
+  /** The highest element ref number issued in this session (new documents number after it). */
+  refFloor: number;
+}
+
+type Row = {
+  id: string;
+  provider: string;
+  engine: string;
+  remote_id: string | null;
+  status: string;
+  ephemeral: number;
+  run_id: string | null;
+  profile: string | null;
+  emulation_json: string;
+  target_id: string | null;
+  url: string | null;
+  title: string | null;
+  idle_ms: number;
+  created_at: number;
+  acquired_at: number;
+  last_used_at: number;
+  closed_at: number | null;
+  close_reason: string | null;
+  sealed_state: string | null;
+  snapshot_json: string | null;
+  cleanup_json: string | null;
+  ref_floor: number | null;
+};
+
+/** Closed rows are kept this long (for `browser_sessions` and late billing), then deleted. */
+export const CLOSED_SESSION_RETENTION_MS = 24 * 60 * 60_000;
+
+export class BrowserSessionStore {
+  private ready = false;
+  private readonly sql: SqlStorage;
+  constructor(sql: SqlStorage) {
+    this.sql = sql;
+  }
+
+  private ensure(): void {
+    if (this.ready) return;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS browser_sessions (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        remote_id TEXT,
+        status TEXT NOT NULL,
+        ephemeral INTEGER NOT NULL DEFAULT 1,
+        run_id TEXT,
+        profile TEXT,
+        emulation_json TEXT NOT NULL,
+        target_id TEXT,
+        url TEXT,
+        title TEXT,
+        idle_ms INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        acquired_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL,
+        closed_at INTEGER,
+        close_reason TEXT,
+        sealed_state TEXT,
+        snapshot_json TEXT,
+        cleanup_json TEXT,
+        ref_floor INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS browser_sessions_status ON browser_sessions (status, last_used_at);
+      CREATE TABLE IF NOT EXISTS browser_profiles (
+        name TEXT PRIMARY KEY,
+        sealed TEXT NOT NULL,
+        origins_json TEXT NOT NULL,
+        cookie_count INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS browser_run_credentials (
+        run_id TEXT PRIMARY KEY,
+        sealed TEXT NOT NULL,
+        origins_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS browser_pending_bills (
+        session_id TEXT PRIMARY KEY,
+        input_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        due_at INTEGER NOT NULL
+      );
+    `);
+    this.ready = true;
+  }
+
+  private fromRow(r: Row): SessionRow {
+    return {
+      id: r.id,
+      provider: r.provider as SessionRow["provider"],
+      engine: r.engine as SessionRow["engine"],
+      remoteId: r.remote_id,
+      status: r.status as SessionStatus,
+      ephemeral: r.ephemeral === 1,
+      runId: r.run_id,
+      profile: r.profile,
+      emulation: JSON.parse(r.emulation_json) as BrowserEmulation,
+      targetId: r.target_id,
+      url: r.url,
+      title: r.title,
+      idleMs: r.idle_ms,
+      createdAt: r.created_at,
+      acquiredAt: r.acquired_at,
+      lastUsedAt: r.last_used_at,
+      closedAt: r.closed_at,
+      closeReason: r.close_reason,
+      sealedState: r.sealed_state,
+      snapshot: r.snapshot_json ? (JSON.parse(r.snapshot_json) as string[]) : null,
+      cleanup: r.cleanup_json ? (JSON.parse(r.cleanup_json) as SessionRow["cleanup"]) : [],
+      refFloor: r.ref_floor ?? 0,
+    };
+  }
+
+  insert(s: SessionRow): void {
+    this.ensure();
+    this.sql.exec(
+      `INSERT INTO browser_sessions (id, provider, engine, remote_id, status, ephemeral, run_id, profile, emulation_json, target_id, url, title,
+        idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
+      s.id, s.provider, s.engine, s.remoteId, s.status, s.ephemeral ? 1 : 0, s.runId, s.profile, JSON.stringify(s.emulation),
+      s.targetId, s.url, s.title, s.idleMs, s.createdAt, s.acquiredAt, s.lastUsedAt, s.closedAt, s.closeReason, s.sealedState,
+      s.snapshot ? JSON.stringify(s.snapshot) : null, s.cleanup.length ? JSON.stringify(s.cleanup) : null, s.refFloor,
+    );
+  }
+
+  get(id: string): SessionRow | null {
+    this.ensure();
+    const r = this.sql.exec<Row>(`SELECT * FROM browser_sessions WHERE id = ?1`, id).toArray()[0];
+    return r ? this.fromRow(r) : null;
+  }
+
+  listOpen(): SessionRow[] {
+    this.ensure();
+    return this.sql.exec<Row>(`SELECT * FROM browser_sessions WHERE status = 'open' ORDER BY created_at`).toArray().map((r) => this.fromRow(r));
+  }
+
+  listRecent(limit = 20): SessionRow[] {
+    this.ensure();
+    return this.sql
+      .exec<Row>(`SELECT * FROM browser_sessions ORDER BY (status = 'open') DESC, last_used_at DESC LIMIT ?1`, limit)
+      .toArray()
+      .map((r) => this.fromRow(r));
+  }
+
+  /** Updates the given fields of a session. */
+  update(id: string, patch: Partial<Omit<SessionRow, "id">>): void {
+    this.ensure();
+    const cols: string[] = [];
+    const vals: unknown[] = [];
+    const set = (col: string, v: unknown) => {
+      vals.push(v);
+      cols.push(`${col} = ?${vals.length}`);
+    };
+    if (patch.remoteId !== undefined) set("remote_id", patch.remoteId);
+    if (patch.status !== undefined) set("status", patch.status);
+    if (patch.runId !== undefined) set("run_id", patch.runId);
+    if (patch.emulation !== undefined) set("emulation_json", JSON.stringify(patch.emulation));
+    if (patch.targetId !== undefined) set("target_id", patch.targetId);
+    if (patch.url !== undefined) set("url", patch.url);
+    if (patch.title !== undefined) set("title", patch.title);
+    if (patch.lastUsedAt !== undefined) set("last_used_at", patch.lastUsedAt);
+    if (patch.acquiredAt !== undefined) set("acquired_at", patch.acquiredAt);
+    if (patch.closedAt !== undefined) set("closed_at", patch.closedAt);
+    if (patch.closeReason !== undefined) set("close_reason", patch.closeReason);
+    if (patch.sealedState !== undefined) set("sealed_state", patch.sealedState);
+    if (patch.snapshot !== undefined) set("snapshot_json", patch.snapshot ? JSON.stringify(patch.snapshot) : null);
+    if (patch.cleanup !== undefined) set("cleanup_json", patch.cleanup.length ? JSON.stringify(patch.cleanup) : null);
+    if (patch.refFloor !== undefined) set("ref_floor", patch.refFloor);
+    if (cols.length === 0) return;
+    vals.push(id);
+    this.sql.exec(`UPDATE browser_sessions SET ${cols.join(", ")} WHERE id = ?${vals.length}`, ...vals);
+  }
+
+  /** The earliest time an open session goes idle, a pending bill is due, or a closed row expires. */
+  nextDueAt(): number | null {
+    this.ensure();
+    const idle = this.sql
+      .exec<{ due: number | null }>(`SELECT MIN(last_used_at + idle_ms) AS due FROM browser_sessions WHERE status = 'open'`)
+      .one().due;
+    const bill = this.sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM browser_pending_bills`).one().due;
+    const expire = this.sql
+      .exec<{ due: number | null }>(`SELECT MIN(closed_at) AS due FROM browser_sessions WHERE status = 'closed'`)
+      .one().due;
+    const all = [idle, bill, expire === null ? null : expire + CLOSED_SESSION_RETENTION_MS].filter((v): v is number => typeof v === "number");
+    return all.length ? Math.min(...all) : null;
+  }
+
+  deleteExpiredClosed(now: number): void {
+    this.ensure();
+    this.sql.exec(`DELETE FROM browser_sessions WHERE status = 'closed' AND closed_at < ?1`, now - CLOSED_SESSION_RETENTION_MS);
+  }
+
+  // ---- profiles ----
+
+  getProfile(name: string): { sealed: string; origins: string[]; cookieCount: number; updatedAt: number } | null {
+    this.ensure();
+    const r = this.sql
+      .exec<{ sealed: string; origins_json: string; cookie_count: number; updated_at: number }>(`SELECT sealed, origins_json, cookie_count, updated_at FROM browser_profiles WHERE name = ?1`, name)
+      .toArray()[0];
+    return r ? { sealed: r.sealed, origins: JSON.parse(r.origins_json) as string[], cookieCount: r.cookie_count, updatedAt: r.updated_at } : null;
+  }
+
+  putProfile(name: string, sealed: string, origins: string[], cookieCount: number, now: number): void {
+    this.ensure();
+    this.sql.exec(
+      `INSERT INTO browser_profiles (name, sealed, origins_json, cookie_count, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(name) DO UPDATE SET sealed = excluded.sealed, origins_json = excluded.origins_json, cookie_count = excluded.cookie_count, updated_at = excluded.updated_at`,
+      name, sealed, JSON.stringify(origins), cookieCount, now,
+    );
+  }
+
+  listProfiles(): Array<{ name: string; origins: string[]; cookieCount: number; updatedAt: number }> {
+    this.ensure();
+    return this.sql
+      .exec<{ name: string; origins_json: string; cookie_count: number; updated_at: number }>(`SELECT name, origins_json, cookie_count, updated_at FROM browser_profiles ORDER BY name`)
+      .toArray()
+      .map((r) => ({ name: r.name, origins: JSON.parse(r.origins_json) as string[], cookieCount: r.cookie_count, updatedAt: r.updated_at }));
+  }
+
+  deleteProfile(name: string): boolean {
+    this.ensure();
+    return this.sql.exec(`DELETE FROM browser_profiles WHERE name = ?1`, name).rowsWritten > 0;
+  }
+
+  // ---- per-run credentials ----
+
+  putRunCredentials(runId: string, sealed: string, origins: string[], now: number): void {
+    this.ensure();
+    this.sql.exec(
+      `INSERT OR REPLACE INTO browser_run_credentials (run_id, sealed, origins_json, created_at) VALUES (?1, ?2, ?3, ?4)`,
+      runId, sealed, JSON.stringify(origins), now,
+    );
+  }
+
+  getRunCredentials(runId: string): { sealed: string; origins: string[] } | null {
+    this.ensure();
+    const r = this.sql
+      .exec<{ sealed: string; origins_json: string }>(`SELECT sealed, origins_json FROM browser_run_credentials WHERE run_id = ?1`, runId)
+      .toArray()[0];
+    return r ? { sealed: r.sealed, origins: JSON.parse(r.origins_json) as string[] } : null;
+  }
+
+  deleteRunCredentials(runId: string): void {
+    this.ensure();
+    this.sql.exec(`DELETE FROM browser_run_credentials WHERE run_id = ?1`, runId);
+  }
+
+  /** Credentials of runs that ended without being cleaned (an eviction between run end and cleanup). */
+  staleRunCredentials(olderThan: number): string[] {
+    this.ensure();
+    return this.sql
+      .exec<{ run_id: string }>(`SELECT run_id FROM browser_run_credentials WHERE created_at < ?1`, olderThan)
+      .toArray()
+      .map((r) => r.run_id);
+  }
+
+  // ---- pending bills ----
+
+  putPendingBill(sessionId: string, input: unknown, dueAt: number, attempts: number): void {
+    this.ensure();
+    this.sql.exec(
+      `INSERT OR REPLACE INTO browser_pending_bills (session_id, input_json, attempts, due_at) VALUES (?1, ?2, ?3, ?4)`,
+      sessionId, JSON.stringify(input), attempts, dueAt,
+    );
+  }
+
+  duePendingBills(now: number): Array<{ sessionId: string; input: unknown; attempts: number }> {
+    this.ensure();
+    return this.sql
+      .exec<{ session_id: string; input_json: string; attempts: number }>(`SELECT session_id, input_json, attempts FROM browser_pending_bills WHERE due_at <= ?1`, now)
+      .toArray()
+      .map((r) => ({ sessionId: r.session_id, input: JSON.parse(r.input_json), attempts: r.attempts }));
+  }
+
+  deletePendingBill(sessionId: string): void {
+    this.ensure();
+    this.sql.exec(`DELETE FROM browser_pending_bills WHERE session_id = ?1`, sessionId);
+  }
+}

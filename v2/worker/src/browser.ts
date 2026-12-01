@@ -458,11 +458,21 @@ export function cdpBrowserProvider(endpoint: CdpEndpoint, options: { openSocket?
   };
 }
 
-/** An agent's `browser` setting: which provider, and for Browser Run, the default engine. */
+/**
+ * An agent's `browser` setting: which provider, for Browser Run the default engine, and for interactive sessions
+ * whether `browser_evaluate` is allowed, which tenant credential records (`browser-credential-<name>`) the agent's
+ * sessions use, how many sessions it may keep open and their default idle timeout.
+ */
 export interface BrowserConfig {
   provider: BrowserProviderId;
   engine?: BrowserEngine;
+  evaluate?: boolean;
+  credentials?: string[];
+  maxSessions?: number;
+  idleTimeoutSeconds?: number;
 }
+
+const BROWSER_CONFIG_KEYS = ["provider", "engine", "evaluate", "credentials", "maxSessions", "idleTimeoutSeconds"];
 
 /** Validates an agent's or definition's `browser` (400 `invalid_request`); `null` clears it. */
 export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
@@ -472,7 +482,7 @@ export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
   }
   const o = raw as Record<string, unknown>;
   for (const k of Object.keys(o)) {
-    if (k !== "provider" && k !== "engine") throw new ApiError(400, "invalid_request", `\`browser.${k}\` is not a setting (provider, engine)`);
+    if (!BROWSER_CONFIG_KEYS.includes(k)) throw new ApiError(400, "invalid_request", `\`browser.${k}\` is not a setting (${BROWSER_CONFIG_KEYS.join(", ")})`);
   }
   if (o.provider !== "cloudflare" && o.provider !== "cdp") {
     throw new ApiError(400, "invalid_request", "`browser.provider` must be \"cloudflare\" or \"cdp\"");
@@ -483,7 +493,26 @@ export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
   if (o.provider === "cdp" && o.engine !== undefined) {
     throw new ApiError(400, "invalid_request", "`browser.engine` applies to Cloudflare Browser Run only; a cdp browser runs what its vendor runs");
   }
-  return { provider: o.provider, ...(o.engine ? { engine: o.engine as BrowserEngine } : {}) };
+  if (o.evaluate !== undefined && typeof o.evaluate !== "boolean") throw new ApiError(400, "invalid_request", "`browser.evaluate` must be a boolean");
+  if (o.credentials !== undefined) {
+    if (!Array.isArray(o.credentials) || o.credentials.length > 20 || o.credentials.some((c) => typeof c !== "string" || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(c))) {
+      throw new ApiError(400, "invalid_request", "`browser.credentials` must list up to 20 credential names (the part after `browser-credential-` of a provider record)");
+    }
+  }
+  if (o.maxSessions !== undefined && (typeof o.maxSessions !== "number" || !Number.isInteger(o.maxSessions) || o.maxSessions < 1 || o.maxSessions > 10)) {
+    throw new ApiError(400, "invalid_request", "`browser.maxSessions` must be an integer from 1 to 10");
+  }
+  if (o.idleTimeoutSeconds !== undefined && (typeof o.idleTimeoutSeconds !== "number" || o.idleTimeoutSeconds < 30 || o.idleTimeoutSeconds > 1200)) {
+    throw new ApiError(400, "invalid_request", "`browser.idleTimeoutSeconds` must be from 30 to 1200 (Browser Run closes a session idle for 20 minutes)");
+  }
+  return {
+    provider: o.provider,
+    ...(o.engine ? { engine: o.engine as BrowserEngine } : {}),
+    ...(typeof o.evaluate === "boolean" ? { evaluate: o.evaluate } : {}),
+    ...(Array.isArray(o.credentials) ? { credentials: [...new Set(o.credentials as string[])] } : {}),
+    ...(typeof o.maxSessions === "number" ? { maxSessions: o.maxSessions } : {}),
+    ...(typeof o.idleTimeoutSeconds === "number" ? { idleTimeoutSeconds: Math.round(o.idleTimeoutSeconds) } : {}),
+  };
 }
 
 /**
