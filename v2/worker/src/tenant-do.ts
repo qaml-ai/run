@@ -175,6 +175,7 @@ export interface TenantOpsSnapshot {
     inputTokens: number;
     outputTokens: number;
     vmMs: number;
+    agentMs?: number;
     costUsd: number;
   }>;
   ledger: Array<{
@@ -272,6 +273,25 @@ export function platformCreditReserve(env: Env, tenantId: string) {
   return null;
 }
 
+/**
+ * MONEY: admission for a run on the tenant's own provider key (BYOK). Tokens cost $0 but the run still burns platform
+ * infrastructure (agent time and VM), so it needs platform balance or infra credit above zero, like a platform-paid run
+ * needs balance. Pass `balanceUsd` when the caller already has it. Throws `insufficient_credits` (402) otherwise. The
+ * settlement clamp in settleUsage stays as the backstop for a run that outlasts its funds.
+ */
+export async function assertByokInfraFunds(env: Env, tenantId: string, balanceUsd?: number): Promise<void> {
+  const stub = getTenantStub(env, tenantId);
+  const balance = balanceUsd ?? (await stub.getProfile())?.balanceUsd ?? 0;
+  if (balance > 0) return;
+  const infra = await stub.getInfraCredit().catch(() => null);
+  if ((infra?.remainingUsd ?? 0) > 0) return;
+  throw new ApiError(
+    402,
+    "insufficient_credits",
+    "Tenant balance and infra credit are exhausted. Runs on your own provider key still pay for agent time and VM compute: top up credits.",
+  );
+}
+
 function roundUsd(value: number): number {
   return Number(value.toFixed(8));
 }
@@ -363,6 +383,7 @@ export class TenantDO extends DurableObject<Env> {
         output_tokens INTEGER NOT NULL DEFAULT 0,
         cache_read_tokens INTEGER NOT NULL DEFAULT 0,
         vm_ms INTEGER NOT NULL DEFAULT 0,
+        agent_ms INTEGER NOT NULL DEFAULT 0,
         cost_usd REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (day, model)
       );
@@ -502,6 +523,9 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (!usageColumns.some(({ name }) => name === "own_key_runs")) {
       this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN own_key_runs INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!usageColumns.some(({ name }) => name === "agent_ms")) {
+      this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN agent_ms INTEGER NOT NULL DEFAULT 0");
     }
     this.ensureOpsAggregates();
     this.schemaReady = true;
@@ -1412,6 +1436,7 @@ export class TenantDO extends DurableObject<Env> {
       outputTokens: number;
       cacheReadTokens: number;
       vmMs: number;
+      agentMs: number;
       costUsd: number;
     }>;
     recent: Array<{
@@ -1438,6 +1463,7 @@ export class TenantDO extends DurableObject<Env> {
         output_tokens: number;
         cache_read_tokens: number;
         vm_ms: number;
+        agent_ms: number;
         cost_usd: number;
       }>(`SELECT * FROM usage_daily ORDER BY day DESC, model ASC LIMIT 90`)
       .toArray();
@@ -1468,6 +1494,7 @@ export class TenantDO extends DurableObject<Env> {
         outputTokens: u.output_tokens,
         cacheReadTokens: Number(u.cache_read_tokens ?? 0),
         vmMs: u.vm_ms,
+        agentMs: Number(u.agent_ms ?? 0),
         costUsd: u.cost_usd,
       })),
       recent: ledgerRows.map((l) => ({
@@ -1492,6 +1519,7 @@ export class TenantDO extends DurableObject<Env> {
       input: number;
       output: number;
       vmMs: number;
+      agentMs: number;
     }>
   > {
     this.requireProfile();
@@ -1505,8 +1533,9 @@ export class TenantDO extends DurableObject<Env> {
         input_tokens: number;
         output_tokens: number;
         vm_ms: number;
+        agent_ms: number;
         cost_usd: number;
-      }>(`SELECT day, model, runs_count, input_tokens, output_tokens, vm_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
+      }>(`SELECT day, model, runs_count, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
       .toArray();
     return rows.map((u) => ({
       day: u.day,
@@ -1518,6 +1547,7 @@ export class TenantDO extends DurableObject<Env> {
       input: Number(u.input_tokens),
       output: Number(u.output_tokens),
       vmMs: Number(u.vm_ms),
+      agentMs: Number(u.agent_ms ?? 0),
     }));
   }
 
@@ -1758,6 +1788,8 @@ export class TenantDO extends DurableObject<Env> {
     outputTokens: number;
     cacheReadTokens?: number;
     vmMs: number;
+    /** Wall-clock ms a run spent in `running` status; already priced into `costUsd` (and for BYOK, into the infra charge). */
+    agentMs?: number;
     /**
      * Platform-paid amount. For a BYOK settlement this is the infra (VM) cost: infra credit covers it first, and
      * only the uncovered remainder is charged to the balance (never below zero).
@@ -1797,15 +1829,16 @@ export class TenantDO extends DurableObject<Env> {
     if (input.skipLedger && Math.abs(input.costUsd) === 0) {
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
-          `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, cost_usd)
-           VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7, 0)
+          `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd)
+           VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7, ?9, 0)
            ON CONFLICT(day, model) DO UPDATE SET
              runs_count = usage_daily.runs_count + excluded.runs_count,
              own_key_runs = usage_daily.own_key_runs + excluded.own_key_runs,
              input_tokens = usage_daily.input_tokens + excluded.input_tokens,
              output_tokens = usage_daily.output_tokens + excluded.output_tokens,
              cache_read_tokens = usage_daily.cache_read_tokens + excluded.cache_read_tokens,
-             vm_ms = usage_daily.vm_ms + excluded.vm_ms`,
+             vm_ms = usage_daily.vm_ms + excluded.vm_ms,
+             agent_ms = usage_daily.agent_ms + excluded.agent_ms`,
           day,
           input.model,
           isByok ? responseCount : 0,
@@ -1814,6 +1847,7 @@ export class TenantDO extends DurableObject<Env> {
           input.cacheReadTokens ?? 0,
           input.vmMs,
           responseCount,
+          input.agentMs ?? 0,
         );
       });
       return { settled: true };
@@ -1875,8 +1909,8 @@ export class TenantDO extends DurableObject<Env> {
           now,
         );
         this.ctx.storage.sql.exec(
-          `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, cost_usd)
-           VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?8)
+          `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd)
+           VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?10, ?8)
            ON CONFLICT(day, model) DO UPDATE SET
              runs_count = usage_daily.runs_count + excluded.runs_count,
              own_key_runs = usage_daily.own_key_runs + excluded.own_key_runs,
@@ -1884,6 +1918,7 @@ export class TenantDO extends DurableObject<Env> {
              output_tokens = usage_daily.output_tokens + excluded.output_tokens,
              cache_read_tokens = usage_daily.cache_read_tokens + excluded.cache_read_tokens,
              vm_ms = usage_daily.vm_ms + excluded.vm_ms,
+             agent_ms = usage_daily.agent_ms + excluded.agent_ms,
              cost_usd = usage_daily.cost_usd + excluded.cost_usd`,
           day,
           input.model,
@@ -1894,6 +1929,7 @@ export class TenantDO extends DurableObject<Env> {
           input.vmMs,
           charge,
           responseCount,
+          input.agentMs ?? 0,
         );
         if (input.agentId && input.actor && input.actor.trim()) {
           this.ctx.storage.sql.exec(
@@ -4720,8 +4756,9 @@ export class TenantDO extends DurableObject<Env> {
         input_tokens: number;
         output_tokens: number;
         vm_ms: number;
+        agent_ms: number;
         cost_usd: number;
-      }>(`SELECT day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
+      }>(`SELECT day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
       .toArray();
 
     // Filter to funding/refund ledger rows so high-volume `usage` and reserve `grant` rows never crowd out topups/purchases/refunds
@@ -4948,6 +4985,7 @@ export class TenantDO extends DurableObject<Env> {
         inputTokens: Number(u.input_tokens),
         outputTokens: Number(u.output_tokens),
         vmMs: Number(u.vm_ms),
+        agentMs: Number(u.agent_ms ?? 0),
         costUsd: Number(u.cost_usd),
       })),
       ledger: ledgerRows.map((l) => ({

@@ -43,7 +43,7 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
     assert.deepEqual(result.points[0]!.blobs, [
       "agent_created", "tenant", "agent", "", "created", "azure/gpt-6-luna", "", "", "test-definition", "",
     ]);
-    assert.deepEqual(result.points[0]!.doubles, Array(10).fill(0));
+    assert.deepEqual(result.points[0]!.doubles, Array(11).fill(0));
   });
 
   for (const status of ["completed", "failed", "cancelled"]) {
@@ -62,7 +62,7 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
       assert.ok(!point.blobs[7]!.includes("person@example.com"));
       assert.equal(point.doubles[0], result.row.ended_at! - result.row.started_at);
       assert.ok(point.doubles[0]! >= 1_500);
-      assert.deepEqual(point.doubles.slice(1), [101, 52, 23, 17, 0.123, 3_000, 2, 2, 0]);
+      assert.deepEqual(point.doubles.slice(1), [101, 52, 23, 17, 0.123, 3_000, 2, 2, 0, 0]);
     });
   }
 
@@ -119,7 +119,7 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
     assert.equal(point.blobs[3], "run");
     assert.equal(point.blobs[6], "missing_provider_key");
     assert.deepEqual(point.doubles, [
-      result.row.ended_at! - result.row.started_at, 101, 52, 23, 17, 0.123, 3_000, 2, 2, 0,
+      result.row.ended_at! - result.row.started_at, 101, 52, 23, 17, 0.123, 3_000, 2, 2, 0, 0,
     ]);
   });
 });

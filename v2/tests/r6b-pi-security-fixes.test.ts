@@ -1242,6 +1242,7 @@ export default {
   );
   // Verify no double-billing: parent billed $0.04 + child billed $0.08 = $0.12 total (NOT $0.20)
   const balanceAfter = (await reqJson("/v2/me", { headers: auth })).json.balanceUsd as number;
+  // Tokens are exactly $0.12; agent time (AGENT_TIME_USD_PER_HOUR of running wall clock for parent and child) adds a few millionths.
   const totalDeducted = Number((balanceBefore - balanceAfter).toFixed(6));
-  assert.equal(totalDeducted, 0.12, `Expected exact combined charge $0.12 without double-billing, got ${totalDeducted}`);
+  assert.ok(totalDeducted >= 0.12 && totalDeducted < 0.13, `Expected combined charge $0.12 (+ agent time) without double-billing, got ${totalDeducted}`);
 });

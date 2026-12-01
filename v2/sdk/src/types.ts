@@ -73,6 +73,7 @@ export interface BillingUsageEntry {
   inputTokens?: number;
   outputTokens?: number;
   vmMs?: number;
+  agentMs?: number;
   costUsd?: number;
   amountUsd?: number;
   [key: string]: unknown;
@@ -260,7 +261,7 @@ export interface HumanInput {
   answer?: unknown;
 }
 export interface RunToolCall { id: string; name: string; ok: boolean; }
-export interface RunUsage { inputTokens: number; outputTokens: number; cacheReadTokens?: number; costUsd: number; vmMs: number; }
+export interface RunUsage { inputTokens: number; outputTokens: number; cacheReadTokens?: number; costUsd: number; vmMs: number; agentMs?: number; byok?: boolean; }
 
 export interface OutputGrade {
   /** `valid`, `invalid` (still not matching after all retries), or `unchecked` (the schema could not be compiled). */

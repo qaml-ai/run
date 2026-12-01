@@ -1,7 +1,7 @@
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
-import { calculatePiCostUsd } from "./models.ts";
+import { accrueAgentTime, calculateAgentTimeCostUsd, calculatePiCostUsd } from "./models.ts";
 
 /**
  * AgentDO settlement outbox.
@@ -58,6 +58,30 @@ export const SETTLEMENT_STUCK_ATTEMPTS = 12;
 
 export function settlementBackoffMs(attempts: number): number {
   return Math.min(SETTLEMENT_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), SETTLEMENT_MAX_BACKOFF_EXPONENT));
+}
+
+/**
+ * MONEY: close a run's open `running` segment straight in SQLite (agent time up to `now` goes into usage_json and
+ * the segment marker is cleared), for terminal transitions written as raw UPDATEs rather than via the tracker.
+ * Call it immediately before such an UPDATE; a no-op when no segment is open (queued, input_required, already closed).
+ */
+export function closeRunAgentSegmentSql(sql: SqlStorage, runId: string, now = Date.now()): void {
+  const row = sql
+    .exec<{ usage_json: string; agent_seg_started_at: number | null }>(
+      "SELECT usage_json, agent_seg_started_at FROM runs WHERE id = ?1 AND status = 'running' AND agent_seg_started_at IS NOT NULL",
+      runId,
+    )
+    .toArray()[0];
+  if (!row || row.agent_seg_started_at === null) return;
+  let usage: { agentMs?: number; costUsd: number };
+  try {
+    usage = JSON.parse(row.usage_json) as typeof usage;
+  } catch {
+    usage = { costUsd: 0 };
+  }
+  usage.costUsd = Number(usage.costUsd ?? 0);
+  accrueAgentTime(usage, row.agent_seg_started_at, now);
+  sql.exec("UPDATE runs SET usage_json = ?1, agent_seg_started_at = NULL WHERE id = ?2", JSON.stringify(usage), runId);
 }
 
 /** Write a charge-owed row. Call it inside the transaction that commits the terminal state it bills. */
@@ -143,7 +167,7 @@ export function reconcileUnsettledRuns(
     .toArray();
   const enqueued: string[] = [];
   for (const row of rows) {
-    let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; vmMs?: number; costUsd?: number; byok?: boolean } = {};
+    let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; vmMs?: number; agentMs?: number; costUsd?: number; byok?: boolean } = {};
     try {
       usage = JSON.parse(row.usage_json) as typeof usage;
     } catch {
@@ -152,8 +176,9 @@ export function reconcileUnsettledRuns(
     const inputTokens = Number(usage.inputTokens ?? 0);
     const outputTokens = Number(usage.outputTokens ?? 0);
     const vmMs = Number(usage.vmMs ?? 0);
+    const agentMs = Number(usage.agentMs ?? 0);
     const costUsd = Number(usage.costUsd ?? 0);
-    const billable = row.batched_into === null && (inputTokens > 0 || outputTokens > 0 || vmMs > 0 || costUsd > 0);
+    const billable = row.batched_into === null && (inputTokens > 0 || outputTokens > 0 || vmMs > 0 || agentMs > 0 || costUsd > 0);
     const refId = `run:${row.id}`;
     if (billable) {
       enqueueSettlement(sql, {
@@ -166,6 +191,7 @@ export function reconcileUnsettledRuns(
           outputTokens,
           cacheReadTokens: Number(usage.cacheReadTokens ?? 0),
           vmMs,
+          agentMs,
           costUsd,
           note: `Agent ${billing.agentKey} (${billing.agentId})`,
           agentId: billing.agentId,
@@ -202,7 +228,7 @@ export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
  * Settle one owed row with TenantDO. Throws when anything fails so the caller keeps the row and retries; nothing
  * here is swallowed.
  *
- * MONEY: a BYOK run pays its provider itself, so the platform bills only VM time. That infra cost is sent as the
+ * MONEY: a BYOK run pays its provider itself, so the platform bills only VM and agent time. That infra cost is sent as the
  * settlement's `costUsd` with `byok: true`; TenantDO draws it from the tenant's infra credit and clamps the remainder
  * to the balance, all in the one transaction that writes the ledger row (no separate credit read, no balance read).
  */
@@ -210,7 +236,7 @@ export async function deliverSettlement(env: Env, owed: OwedSettlement): Promise
   const tenantStub = getTenantStub(env, owed.tenantId);
   let costUsd = owed.input.costUsd;
   if (owed.kind === "run" && owed.input.byok === true) {
-    costUsd = calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0);
+    costUsd = Number((calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0) + calculateAgentTimeCostUsd(owed.input.agentMs ?? 0)).toFixed(8));
   }
   await tenantStub.settleUsage({ ...owed.input, refId: owed.refId, costUsd });
 }

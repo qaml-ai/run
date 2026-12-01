@@ -346,6 +346,8 @@ export interface RunUsage {
   cacheWriteTokens?: number;
   costUsd: number;
   vmMs: number;
+  /** Wall-clock ms the run spent in `running` status (not queued / input_required); billed at AGENT_TIME_USD_PER_HOUR (not metered while parked on a signal). */
+  agentMs?: number;
   byok?: boolean;
 }
 
@@ -599,5 +601,5 @@ export function estimateTokens(text: string): number {
 }
 
 export function emptyUsage(): RunUsage {
-  return { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 };
+  return { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 };
 }

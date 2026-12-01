@@ -149,11 +149,15 @@ test("WebSocket tool results ride a signal: delivered after eviction, failed on 
     await reset();
     await eventually(() => client.ws.readyState === 3, "the reset did not close the socket");
     assert.equal((await peek()).parked.length, 1, "the park survives eviction");
+    // MONEY: a run parked on a client's tool result costs nothing, so the wait is not billed as agent time.
+    await delay(2_500);
     const second = new Client(wsUrl);
     t.after(() => second.ws.close());
     await second.open();
     second.ws.send(JSON.stringify({ type: "tool_result", callId: call.callId, result: { value: "PAYLOAD" } }));
     await eventually(async () => (await agent.getRun(queued.id)).status === "completed", "the run did not complete after the result");
+    const billed = (await agent.getRun(queued.id)).usage.agentMs ?? 0;
+    assert.ok(billed > 0 && billed < 2_000, `the parked WebSocket wait was billed: agentMs ${billed}`);
     assert.equal((await agent.getRun(queued.id)).text, "done:PAYLOAD");
     assert.match(toolTexts.get("evict")!, /PAYLOAD/);
     assert.equal(modelRequests.evict, 2);

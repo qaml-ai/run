@@ -2,6 +2,14 @@
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 
+## Your own keys and credit
+
+A run on your own provider key (BYOK) costs nothing in model tokens from camelRun, but it still uses
+camelRun's infrastructure: agent time ($0.05 per running hour) and VM compute. That is paid from your
+balance, or from infra credit first when you have it. A BYOK run therefore needs a balance or infra credit above
+$0 to start, like a run on the platform's keys; with neither, it is refused with `insufficient_credits`.
+See [pricing](../pricing.md).
+
 ## Choosing a model
 
 Agents name a model as `provider/model-id` from the catalog: `GET /v1/models`

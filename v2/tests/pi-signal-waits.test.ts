@@ -18,7 +18,7 @@ const ADMIN_SECRET = "test-admin-secret-signal-waits";
 interface Peek {
   parked: Array<{ task_id: number; run_id: string; kind: string }>;
   notifications: Array<{ run_id: string; parent_task_id: number; parent_agent_id: string; attempts: number }>;
-  runs: Array<{ id: string; status: string }>;
+  runs: Array<{ id: string; status: string; agent_seg_started_at: number | null }>;
   jobs: string[];
   jobTimes: Record<string, number>;
   alarm: number | null;
@@ -177,9 +177,17 @@ test("a delegating parent parks, its DO can be evicted, and the child's answer w
     assert.equal((await peek(parentAgent.id)).parked.length, 1, "the park survives eviction");
     assert.equal(parentRequests.get("alpha"), 1, "the parent did not resume by itself");
 
+    // MONEY: a parked run stays `running` but costs nothing, so its agent-time segment is closed for the whole wait
+    // (and stays closed across the eviction): the 2.5s below must not be billed.
+    assert.equal((await peek(parentAgent.id)).runs.find((r) => r.id === queued.id)?.agent_seg_started_at, null, "no open segment while parked");
+    await delay(2_500);
+
     release("alpha");
     await eventually(async () => (await parentAgent.getRun(queued.id)).status === "completed", "the parent did not complete after the child answered");
     const record = await parentAgent.getRun(queued.id);
+    assert.ok((record.usage.agentMs ?? 0) > 0, "the parent's running time before and after the park is billed");
+    assert.ok((record.usage.agentMs ?? 0) < 2_000, `the parked wait was billed: agentMs ${record.usage.agentMs}`);
+    assert.equal((await peek(parentAgent.id)).runs.find((r) => r.id === queued.id)?.agent_seg_started_at, null, "closed at the terminal");
     assert.equal(record.text, "parent saw child-answer-alpha");
     assert.equal(parentRequests.get("alpha"), 2);
     assert.match(parentSaw.get("alpha")!, /child-answer-alpha/);
