@@ -13,6 +13,7 @@ model-written code in a sandbox, and wakes agents when there is work.
    run, processes, people in the loop, idempotency. **[Pricing](pricing.md)**:
    what usage costs, and credit.
 3. **Guides**
+   - [Moving from OpenAI's Agents API](guides/migrate-from-openai-agents.md): the `openai` SDK against camelRun, and importing agents and sessions
    - [Incoming webhook triggers](guides/triggers.md)
    - [Monitors](guides/monitors.md)
    - [Scheduled agents and email reports](guides/schedules.md)
@@ -22,6 +23,7 @@ model-written code in a sandbox, and wakes agents when there is work.
    - [Computers](guides/computers.md): native Linux computers, remote browsers and Cloudflare Tunnel; forking a computer into sub-agents
    - [Workflows](guides/workflows.md): a script that runs many sub-agents durably under a budget, outliving the turn; editing, rerunning, the API and the agent builtin
    - [Tools](guides/tools.md): writing tools, attached and served tools, identity, MCP and OpenAPI sources, built-ins
+   - [Migrating from LangGraph Deep Agents](guides/migrate-from-langgraph-deep-agents.md): what maps, rewriting Python tools, the importer
    - [Human input](guides/human-input.md): approvals, questions and forms; answering
    - [Structured output](guides/structured-output.md): a run's answer as an object in your schema (zod, pydantic, JSON Schema)
    - [Showing an agent in a browser](guides/browser.md): browser tokens and the watcher

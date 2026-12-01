@@ -86,7 +86,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     call parks on a pending `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The run reads
     `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`
     `{ answer }`, where `answer` is `{ content: [{ type: "text", text } | { type: "image", data, mimeType }], is_error? }`
-    or any JSON value; it becomes the tool result. `{ approved: false }` declines the call. The input expires after
+    or any JSON value; it becomes the tool result. `{ is_error: true, error: "message" }` fails the call with that
+    message as its text. `{ approved: false }` declines the call. The input expires after
     14 days (pi owns the expiry: the model gets an error result and the run goes on).
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](compat/anthropic-managed-agents.md).
@@ -147,6 +148,7 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   - The webhook URL goes through the same SSRF guard, no-redirect fetch, deadline and 1 MiB response bound as every webhook tool. A runtime without `TOOL_IDENTITY_*` configured fails an async tool's call (`503 tool_identity_unavailable`) instead of sending it without a callback. Stateless runs have no durable waits: `async` is ignored there.
 - **Delegation parks**: the `delegate` and `wait_agent` tools start or watch the child run without waiting and sleep on pi signal `camelrun.child_run_settled` (keyed by the child run id). The child's AgentDO keeps a durable outbox row per waiting parent task (`parent_notifications`) and, when its run settles or needs input, calls the parent's `deliverChildRunSettled`, which accepts it only for its own tenant and a child it created and delivers it with `harness.signal`. `delegate` gives up after 6 hours (and aborts the child), `wait_agent` after 30 seconds, as before; aborting the parent aborts the child.
 - `GET /v2/agents/:idOrKey/history?after=0&limit=50`
+- `POST /v2/import/langgraph` (tenant API key): `{ url, apiKey, dryRun?, threads?: { limit, offset }, include?, modelMap?, defaultModel?, builtins?, prefix? }` -> import report. Copies a LangGraph Agent Server / Deep Agents deployment into definitions, keyed agents (history, repo files, `TODOS.md`), a `langgraph-store` repo and schedules. The source key is never stored; the URL goes through the outbound SSRF guard and redirects are refused. See [compat/langgraph.md](compat/langgraph.md).
 - `POST /v2/agents/:idOrKey/compact` & `POST /v2/agents/:idOrKey/reset-context`: `{ summary?: string, keepLast?: number }`
 - `POST /v2/agents/:idOrKey/fork`: `{ key?: string, atSeq?: number }` -> creates forked agent + forked `camelfs` repo/lineage!
 - `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown, message?: string }` -> resumes paused `input_required` run!

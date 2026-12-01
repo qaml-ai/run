@@ -2217,17 +2217,18 @@ export class TenantDO extends DurableObject<Env> {
     return true;
   }
 
-  // ---- 4a. Compatibility-layer documents (the `/anthropic/v1/*` facade's agents, environments, sessions) ----
+  // ---- 4a. Compatibility-layer documents (the `/anthropic/v1/*` and `/openai/v1/*` facades' objects) ----
   //
-  // Each tenant's documents live in its own TenantDO, so one tenant can never name another's. Nothing secret is
-  // stored here: the facade drops credentials before it writes (see worker/src/compat/anthropic/).
+  // Each tenant's documents live in its own TenantDO, so one tenant can never name another's. A facade owns its
+  // namespaces (`cma.*` for worker/src/compat/anthropic/, `oai.*` for worker/src/compat/openai/). The Anthropic facade
+  // drops credentials before it writes; the OpenAI facade seals MCP credentials with VAULT_SECRET (AES-GCM) first.
 
   async compatPut(
     namespace: string,
     id: string,
     doc: Record<string, unknown>,
     parent?: string | null,
-    opts?: { ifAbsent?: boolean },
+    opts?: { ifAbsent?: boolean; createdAt?: number },
   ): Promise<{ createdAt: number; updatedAt: number; written: boolean }> {
     this.requireProfile();
     const json = JSON.stringify(doc);
@@ -2246,18 +2247,21 @@ export class TenantDO extends DurableObject<Env> {
       }
     }
     const now = Date.now();
+    // `createdAt` sets the list order of a new document (an imported object keeps its source's); an update keeps it.
+    const createdAt = existing?.created_at ?? opts?.createdAt ?? now;
     sql.exec(
       `INSERT INTO compat_docs (namespace, id, parent, doc_json, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
        ON CONFLICT(namespace, id) DO UPDATE SET doc_json = excluded.doc_json, parent = excluded.parent,
          updated_at = excluded.updated_at`,
       namespace,
       id,
       parent ?? null,
       json,
+      createdAt,
       now,
     );
-    return { createdAt: existing?.created_at ?? now, updatedAt: now, written: true };
+    return { createdAt, updatedAt: now, written: true };
   }
 
   async compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> {
@@ -2272,17 +2276,35 @@ export class TenantDO extends DurableObject<Env> {
     return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
   }
 
-  /** Lists by creation order; `after` is an opaque `${createdAt}:${id}` cursor from a previous page. */
+  /**
+   * Lists by creation order. `after` is an opaque `${createdAt}:${id}` cursor from a previous page; `afterId` is the id
+   * of the last document of the previous page (OpenAI's cursor pages), and an unknown one is an empty page.
+   */
   async compatList(
     namespace: string,
-    opts?: { parent?: string; limit?: number; after?: string; order?: "asc" | "desc" },
+    opts?: { parent?: string | null; limit?: number; after?: string; afterId?: string | null; order?: "asc" | "desc" },
   ): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }> {
     this.requireProfile();
     const limit = Math.min(Math.max(Math.floor(opts?.limit ?? 20), 1), 1000);
     const desc = opts?.order === "desc";
-    const sep = opts?.after ? opts.after.indexOf(":") : -1;
-    const afterTs = sep > 0 ? Number(opts!.after!.slice(0, sep)) : NaN;
-    const afterId = sep > 0 ? opts!.after!.slice(sep + 1) : "";
+    let afterTs = NaN;
+    let afterId = "";
+    if (opts?.afterId) {
+      const row = this.ctx.storage.sql
+        .exec<{ created_at: number }>(
+          `SELECT created_at FROM compat_docs WHERE namespace = ?1 AND id = ?2`,
+          namespace,
+          opts.afterId,
+        )
+        .toArray()[0];
+      if (!row) return { docs: [], next: null };
+      afterTs = row.created_at;
+      afterId = opts.afterId;
+    } else {
+      const sep = opts?.after ? opts.after.indexOf(":") : -1;
+      afterTs = sep > 0 ? Number(opts!.after!.slice(0, sep)) : NaN;
+      afterId = sep > 0 ? opts!.after!.slice(sep + 1) : "";
+    }
     const hasAfter = Number.isFinite(afterTs);
     const cmp = desc ? "<" : ">";
     const rows = this.ctx.storage.sql

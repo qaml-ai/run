@@ -79,11 +79,13 @@ import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } 
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
+import { createOpenAICompatApp } from "./compat/openai/routes.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
+import { handleLanggraphImport } from "./compat/langgraph/import.ts";
 import {
   handleAdminElevenLabsDiagnostics,
   handleAdminElevenLabsReset,
@@ -1530,6 +1532,12 @@ app.get("/v2/agents/:idOrKey/history", async (c) => {
   return c.json(await stub.getHistory({ after, limit, before }));
 });
 
+// LangGraph Agent Server / Deep Agents importer (compat/langgraph). It writes through these same /v2 routes with the
+// caller's own key, so it gets their auth, scopes and quotas.
+app.post("/v2/import/langgraph", (c) =>
+  handleLanggraphImport(c.req.raw, c.env, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))),
+);
+
 app.post("/v2/agents/:idOrKey/import-history", async (c) => {
   const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
   const body = (await c.req.json().catch(() => null)) as {
@@ -2547,6 +2555,8 @@ registerOpsRoutes(app);
 
 // Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.
 app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
+// OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
+app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {

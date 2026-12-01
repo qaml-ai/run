@@ -99,6 +99,10 @@ export default {
     if (hostname === "run.camelai.com" && pathname.startsWith("/anthropic/v1/")) {
       return env.V2.fetch(request);
     }
+    // OpenAI Agents API compatibility (the `openai` SDK with baseURL "https://run.camelai.com/openai/v1").
+    if (hostname === "run.camelai.com" && pathname.startsWith("/openai/v1/")) {
+      return env.V2.fetch(request);
+    }
     // V2-L1: keep existing external webhook URLs usable after migration.
     if (isApiHost(hostname) && request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname)) {
       return env.V2.fetch(request);
