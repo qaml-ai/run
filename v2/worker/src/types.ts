@@ -440,6 +440,11 @@ export interface PendingInputView {
 export interface RunErrorShape {
   code: string;
   message: string;
+  /**
+   * With code `model_error`: what the provider's error was, when recognisable (`rate_limited`, `context_length`,
+   * `content_filter`, `model_not_found`, `reasoning_required`, `auth`). See pi/provider-errors.ts.
+   */
+  providerError?: string;
 }
 
 export interface RunRecord {
@@ -607,12 +612,15 @@ export type QueueMessagePayload =
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** With code `model_error`: the provider error's subtype, when known (RunErrorShape.providerError). */
+  readonly providerError?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, extra?: { providerError?: string }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    if (extra?.providerError) this.providerError = extra.providerError;
   }
 }
 
@@ -622,12 +630,17 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string } | null {
+): { status: number; code: string; message: string; providerError?: string } | null {
   if (err instanceof ApiError) {
-    return { status: err.status, code: err.code, message: err.message };
+    return {
+      status: err.status,
+      code: err.code,
+      message: err.message,
+      ...(err.providerError ? { providerError: err.providerError } : {}),
+    };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -636,6 +649,7 @@ export function extractApiError(
           typeof record.message === "string" && record.message.length > 0
             ? record.message
             : record.code,
+        ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),
       };
     }
   }
@@ -652,14 +666,14 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<
   });
 }
 
-export function errorResponse(status: number, code: string, message: string): Response {
-  return jsonResponse({ error: { code, message } }, status);
+export function errorResponse(status: number, code: string, message: string, providerError?: string): Response {
+  return jsonResponse({ error: { code, message, ...(providerError ? { providerError } : {}) } }, status);
 }
 
 export function toApiErrorResponse(err: unknown): Response {
   const apiErr = extractApiError(err);
   if (apiErr) {
-    return errorResponse(apiErr.status, apiErr.code, apiErr.message);
+    return errorResponse(apiErr.status, apiErr.code, apiErr.message, apiErr.providerError);
   }
   const message = err instanceof Error ? err.message : String(err);
   return errorResponse(500, "internal_error", message);

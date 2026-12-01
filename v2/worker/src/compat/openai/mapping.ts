@@ -525,6 +525,16 @@ const ERROR_CODES: Record<string, string> = {
   cancelled: "internal_error",
 };
 
+/** A `model_error` run's provider subtype (RunErrorShape.providerError) as the OpenAI error code. */
+const PROVIDER_ERROR_CODES: Record<string, string> = {
+  rate_limited: "rate_limit_exceeded",
+  context_length: "context_length_exceeded",
+  content_filter: "content_filter",
+  model_not_found: "model_not_found",
+  reasoning_required: "invalid_request",
+  auth: "invalid_api_key",
+};
+
 export function turnFromRun(run: RunRecord, sessionId: string, agentId: string): Json {
   const status = TURN_STATUS[run.status] ?? "in_progress";
   return {
@@ -538,7 +548,13 @@ export function turnFromRun(run: RunRecord, sessionId: string, agentId: string):
     completed_at: isTerminalTurn(status) && run.endedAt ? nowSec(run.endedAt) : null,
     error:
       run.status === "failed" && run.error
-        ? { code: ERROR_CODES[run.error.code] ?? "server_error", message: run.error.message }
+        ? {
+            code:
+              ERROR_CODES[run.error.code] ??
+              (run.error.providerError ? PROVIDER_ERROR_CODES[run.error.providerError] : undefined) ??
+              "server_error",
+            message: run.error.message,
+          }
         : null,
     subagent_id: null,
     usage: tokenUsage(run.usage),

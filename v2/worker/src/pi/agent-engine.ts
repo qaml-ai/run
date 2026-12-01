@@ -58,6 +58,7 @@ import {
   type AgentConfig,
   type AgentEventRecord,
   type Env,
+  type RunErrorShape,
   type RunFile,
   type RunRecord,
   type RunUsage,
@@ -144,6 +145,7 @@ import {
   resolveTenantByokProvider,
   type BlockedImagesStore,
 } from "./models.ts";
+import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 
 // Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
 const SLOT_LEASE_TTL_MS = 600_000;
@@ -2737,7 +2739,15 @@ export class PiAgentEngine {
               ? { code: "cancelled", message: "Cancelled via abort" }
               : (() => {
                   const code = (result.status !== "done" ? result.reason : null) || "run_failed";
-                  return { code, message: `Run ended unanswered (${code})` };
+                  const detail = result.status !== "done" ? result.detail : undefined;
+                  // The provider's own message (scrubbed, truncated), not just the reason.
+                  if (code === "model_error") return modelErrorFromProvider(detail);
+                  return {
+                    code,
+                    message: detail
+                      ? `Run ended unanswered (${code}): ${scrubProviderError(detail)}`
+                      : `Run ended unanswered (${code})`,
+                  };
                 })();
           this.finishTrackedRun(tracker, { status: isCancelled ? "cancelled" : "failed", error });
         }
@@ -2748,7 +2758,10 @@ export class PiAgentEngine {
         const apiErr = extractApiError(err);
         const code = apiErr?.code ?? "run_failed";
         const message = apiErr?.message ?? (err instanceof Error ? err.message : String(err));
-        this.finishTrackedRun(tracker, { status: "failed", error: { code, message } });
+        this.finishTrackedRun(tracker, {
+          status: "failed",
+          error: { code, message, ...(apiErr?.providerError ? { providerError: apiErr.providerError } : {}) },
+        });
         tracker.settled = true;
       } finally {
         if (tracker.watchHandle) {
@@ -2882,7 +2895,7 @@ export class PiAgentEngine {
   private finishTrackedRun(
     tracker: ActiveRunTracker,
     terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } |
-      { status: "failed" | "cancelled"; error: { code: string; message: string } },
+      { status: "failed" | "cancelled"; error: RunErrorShape },
   ): void {
     const completed = terminal.status === "completed";
     const endedAt = Date.now();

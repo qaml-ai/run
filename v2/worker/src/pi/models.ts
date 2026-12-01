@@ -72,6 +72,7 @@ import {
 } from "./openrouter-prices.ts";
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
+import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -1148,7 +1149,7 @@ export function wrapStreamsWithOverrides(
           model: `${model.provider}/${model.id}`,
           includedImages: included.length,
           willRetry,
-          error: errMsg.slice(0, 500),
+          error: scrubProviderError(errMsg),
         }));
         recordModelAnalytics("model_stream_error", errMsg);
       };
@@ -1248,7 +1249,7 @@ export function wrapStreamsWithOverrides(
                 event: "model_reasoning_retry",
                 tenantId: imageStorage.tenantId,
                 model: `${model.provider}/${model.id}`,
-                error: errMsg.slice(0, 500),
+                error: scrubProviderError(errMsg),
               }));
               recordModelAnalytics("model_reasoning_retry", errMsg);
               continue;
@@ -1268,7 +1269,7 @@ export function wrapStreamsWithOverrides(
                 tenantId: imageStorage.tenantId,
                 model: `${model.provider}/${model.id}`,
                 includedImages: included.length,
-                error: errMsg.slice(0, 500),
+                error: scrubProviderError(errMsg),
               }));
             }
             flushHeld();
@@ -1285,7 +1286,7 @@ export function wrapStreamsWithOverrides(
               tenantId: imageStorage.tenantId,
               model: `${model.provider}/${model.id}`,
               count: included.length,
-              error: retryReason.slice(0, 240),
+              error: scrubProviderError(retryReason, 240),
             }));
             recordModelAnalytics("poisoned_image_quarantined", retryReason);
           }
@@ -2382,6 +2383,12 @@ export type PiModelStreamChunk =
       message: AssistantMessage;
     };
 
+/** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
+function modelApiError(raw: string | undefined): ApiError {
+  const shape = modelErrorFromProvider(raw);
+  return new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
+}
+
 export async function* streamPiModel(
   req: StreamPiModelRequest,
 ): AsyncGenerator<PiModelStreamChunk, void, unknown> {
@@ -2481,11 +2488,7 @@ export async function* streamPiModel(
           ? req.signal.reason
           : new DOMException("Request was aborted", "AbortError");
       }
-      throw new ApiError(
-        502,
-        "provider_error",
-        ev.error.errorMessage || "Model provider returned an error",
-      );
+      throw modelApiError(ev.error.errorMessage);
     }
   }
 
@@ -2498,11 +2501,7 @@ export async function* streamPiModel(
         ? req.signal.reason
         : new DOMException("Request was aborted", "AbortError");
     }
-    throw new ApiError(
-      502,
-      "provider_error",
-      finalMessage.errorMessage || "Model provider returned an error",
-    );
+    throw modelApiError(finalMessage.errorMessage);
   }
 
   const uncachedInput = finalMessage.usage?.input ?? 0;
@@ -2542,7 +2541,7 @@ export async function completePiModel(
     }
   }
   if (!doneChunk) {
-    throw new ApiError(502, "provider_error", "Model stream ended without a terminal message");
+    throw new ApiError(502, "model_error", "Model stream ended without a terminal message");
   }
   return {
     text,
