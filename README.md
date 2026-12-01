@@ -47,7 +47,7 @@ Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migr
 | **Fork anything** | Fork an agent with its full history and files, then try another approach without losing the first. |
 | **A real computer** | Every agent gets a shell, a versioned workspace and a fast code sandbox. |
 | **Your tools stay yours** | Tools defined in your code run in your process. The agent calls them; your data never leaves your server. |
-| **Open source, run it anywhere** | Read every line. Use our hosted service, deploy to your own Cloudflare account, or self-host on your own machines with [celld](https://github.com/denoland/celld) (experimental). |
+| **Open source, run it anywhere** | Read every line. Use our hosted service, deploy to your own Cloudflare account, or [self-host on your own machines](docs/operations/self-host.md) with workerd and Docker (experimental). |
 | **Pay for what runs** | Model usage plus $0.05 per running hour. Idle agents are free. Bring your own keys any time. |
 
 ## More than chat
@@ -76,9 +76,9 @@ Next: the [Quickstart](docs/quickstart.md), then [Concepts](docs/concepts.md).
 ## Under the hood
 
 camelRun is built entirely on Cloudflare: Workers, SQLite Durable Objects, R2, Queues and Containers, with
-[pi](https://github.com/earendil-works/pi) as the agent loop. No Postgres, no servers to babysit. The same code runs
-on your own machines with [celld](https://github.com/denoland/celld), which provides Durable Objects, R2, Queues and
-Containers outside Cloudflare. Read the [architecture](docs/operations/architecture.md), or
+[pi](https://github.com/earendil-works/pi) as the agent loop. No Postgres, no servers to babysit. The full product,
+sandbox included, also runs on your own machines on workerd with Docker (experimental).
+[celld](https://github.com/denoland/celld) runs the API today; the sandbox there is still in progress. Read the [architecture](docs/operations/architecture.md), or
 [deploy your own copy](docs/operations/self-host.md).
 
 Building on the code? Start with [AGENTS.md](AGENTS.md) and [v2/README.md](v2/README.md).

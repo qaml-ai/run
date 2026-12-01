@@ -1,7 +1,9 @@
 # Running your own copy
 
-camelRun v2 only runs on Cloudflare. To run your own copy, deploy the v2
-Workers to your own Cloudflare account. There's no Docker image and no
+The supported way to run your own copy of camelRun v2 is to deploy the v2
+Workers to your own Cloudflare account. Running it on your own machines, on
+plain workerd with Docker or on celld, is experimental: see
+[Outside Cloudflare](#outside-cloudflare-experimental). There's no Docker image and no
 Postgres: the Docker/Postgres self-host of v1 was deleted along with v1 on
 2026-11-21.
 
@@ -15,7 +17,7 @@ camelAI's own account and domains, so expect to edit them.
   of these are bound in `v2/worker/wrangler.production.jsonc`. Web Search runs
   through the account's `default` AI Gateway (every account has one; set
   `CF_AI_GATEWAY_ID` to use another) and is paid with AI Gateway credits. Without Workers AI or Browser Run, see
-  [the self-host shims](#plain-workerd-with-the-self-host-shims).
+  [the self-host shims](#the-ai-and-browser-shims).
 - Node 22+ and Go 1.24+, to build and test (see [AGENTS.md](../../AGENTS.md)).
 - Model provider keys. Set them per tenant through `PUT /v2/providers/:provider`,
   or as Worker secrets for platform-provided models.
@@ -91,18 +93,40 @@ implements that part can be bound in their place.
 | `web_search` on `exa`, `brave`, `parallel` | Nothing: a direct API call with `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` or `PARALLEL_API_KEY` (or a tenant's own key) | Works the same |
 | Browser tools, engines `kitesurf` (default) and `chromium` | Browser Run (`"browser": {"binding": "BROWSER"}`) | Bind the browser shim, with a Kitesurf or Chrome DevTools endpoint |
 | Browser tools on a tenant's own browser (`browser: {provider: "cdp"}`) | Nothing: the Worker speaks CDP to the tenant's endpoint | Works the same |
-| `bash` and workspace files | Containers (`CamelfsContainerDO`) | Run `v2/camelfsd` yourself and point `CAMELFS_URL` at it |
+| `bash` and workspace files | Containers (`CamelfsContainerDO`) | workerd's own Containers on Docker, or a `v2/camelfsd` you run yourself with `CAMELFS_URL` pointing at it |
 | Agents, runs, history, billing | Durable Objects (SQLite) | workerd runs them locally (`durableObjectStorage`) |
+| Media, camelFS blobs | R2 | The R2 shim on plain workerd; wrangler dev and celld have R2 |
 
 `v2/scripts/check-worker-config.ts` (`npm run check:config`) prints what a
 config turns on and fails on one that cannot work.
 
-## Plain workerd, with the self-host shims
+## Outside Cloudflare (experimental)
 
-`v2/self-host/` runs camelRun without Workers AI or Browser Run. Its entry
-(`v2/self-host/index.ts`) is the Worker plus two stand-ins from
-`v2/self-host/shims.ts`, bound to the Worker's own entrypoints
-(`v2/self-host/wrangler.jsonc`):
+`v2/self-host/` runs camelRun on your own machines. Its entry,
+`v2/self-host/index.ts`, is the Worker plus the stand-ins a runtime outside
+Cloudflare may lack: the AI and BROWSER shims, and an R2 shim for plain
+workerd. One bundle (`npm run build:self-host`) serves every runtime below.
+
+These were tested on 2026-12-01 with workerd 1.20261103.1 (the one the repo
+pins), wrangler 4.157.0, celld 0.6.3 and Docker 29, on the mock model
+(`DEFAULT_MODEL=mock/default`). `v2/self-host/smoke.ts` runs the checks: an
+agent run, an R2 write and read through `/v2/media`, a `bash` command, a
+one-shot schedule (an alarm) and the agent WebSocket.
+
+| | plain workerd + Docker | `wrangler dev` + Docker | celld |
+| --- | --- | --- | --- |
+| SQLite Durable Objects, alarms, hibernating WebSockets | works | works | works |
+| R2 | works with the R2 shim | works | works |
+| Queues | not bound; webhooks deliver inline | bound, not exercised | bound, not exercised |
+| `bash` in the camelFS container (FUSE + overlayfs) | works | works with FUSE privileges | blocked |
+| `bash` through an external camelfsd (no container) | works | works | works |
+| Web search, browser | the AI and BROWSER shims | the shims | the shims |
+| Images, Analytics Engine | not bound | not bound | not available |
+
+### The AI and BROWSER shims
+
+Two stand-ins from `v2/self-host/shims.ts` replace Workers AI and Browser Run.
+Each runtime binds them to the Worker's own entrypoints, as `AI` and `BROWSER`:
 
 - **`AiShim`** answers `websearch({provider, query, limit})` with the direct
   provider you mapped that Cloudflare provider to in
@@ -139,44 +163,90 @@ HTTP status, no accessibility tree scoped by `root` (that fails with
 `browser_cdp_unsupported`), and the browser time is the wall time the shim held
 the browser.
 
-Run it with Wrangler's local runtime (workerd), from `v2/`, with
-`ADMIN_SECRET`, `VAULT_SECRET` and your search key in `self-host/.dev.vars`:
+### Plain workerd with Docker
+
+workerd runs Containers itself, without wrangler or miniflare, through
+`containerEngine = (localDocker = ...)` and a `container` entry on the Durable
+Object namespace. It needs the `cloudflare/proxy-everything` egress sidecar
+image; camelFS needs it too, because the container reads its blobs through
+`interceptOutboundHttp`. workerd has no R2 of its own, so the entry fills
+`MEDIA_BUCKET` and `CAMELFS_BUCKET` with a bucket stored in a SQLite Durable
+Object (`v2/self-host/r2-shim.ts`).
+
+`npm run build:self-host:workerd` bundles the entry and the codemode sandbox
+and writes `dist/self-host-workerd/camelrun.capnp`, which wires the AI and
+BROWSER shims, the R2 shim, every Durable Object and the camelFS container:
 
 ```sh
-npx wrangler dev -c self-host/wrangler.jsonc
+cd v2 && npm ci
+docker build -f camelfsd/Dockerfile.cf-container -t camelfs:selfhost camelfsd
+npm run build:self-host:workerd
+cd dist/self-host-workerd
+ADMIN_SECRET=... VAULT_SECRET=... TOOL_IDENTITY_PRIVATE_JWK=... \
+TOOL_IDENTITY_ISSUER=http://127.0.0.1:8787/v2 DEFAULT_MODEL=mock/default \
+BRAVE_SEARCH_API_KEY=... \
+  ../../node_modules/.bin/workerd serve camelrun.capnp --experimental
 ```
 
-Or bundle it (`npm run build:self-host`, written to `dist/self-host/`) and
-write a workerd config of your own. The part that wires the shims is two service
-bindings back into the same Worker:
+`v2/self-host/workerd/build.mjs` lists the options: the port, the storage
+directory, the image names, and the search and browser settings. The API
+listens on 8787, so the config expects Kitesurf on 9222
+(`docker run -p 127.0.0.1:9222:8787 ghcr.io/cloudflare/kitesurf`).
 
-```capnp
-const camelrun :Workerd.Worker = (
-  modules = [ (name = "index.js", esModule = embed "dist/self-host/index.js") ],
-  compatibilityDate = "2026-03-24",
-  compatibilityFlags = ["nodejs_compat"],
-  bindings = [
-    (name = "AI", service = (name = "camelrun", entrypoint = "AiShim")),
-    (name = "BROWSER", service = (name = "camelrun", entrypoint = "BrowserShim")),
-    (name = "WEB_SEARCH_DEFAULT_PROVIDER", text = "brave"),
-    (name = "SELF_HOST_SEARCH_PROVIDERS", text = "{\"ceramic\":\"brave\"}"),
-    (name = "BRAVE_SEARCH_API_KEY", fromEnvironment = "BRAVE_SEARCH_API_KEY"),
-    (name = "BROWSER_KITESURF_CDP_URL", text = "ws://127.0.0.1:8787/devtools/browser"),
-    (name = "TENANT_DO", durableObjectNamespace = "TenantDO"),
-    (name = "AGENT_DO", durableObjectNamespace = "AgentDO"),
-    # ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL and the rest as in self-host/wrangler.jsonc
-  ],
-  durableObjectNamespaces = [
-    (className = "TenantDO", uniqueKey = "camelrun-tenant", enableSql = true),
-    (className = "AgentDO", uniqueKey = "camelrun-agent", enableSql = true),
-  ],
-  durableObjectStorage = (localDisk = "camelrun-do"),
-);
+The config grants the camelFS container `SYS_ADMIN`, `/dev/fuse` and
+`apparmor=unconfined`, which is what FUSE and overlayfs need, and which gives a
+process in the container root-equivalent access on a rootful Docker host. Run it
+on a host you would trust with that, or under rootless Docker.
+
+Two host requirements, and the images in `v2/self-host/docker/` for hosts that
+lack them (Fly.io sprites lack both):
+
+- The sidecar's iptables rules use the `socket` match
+  (`CONFIG_NETFILTER_XT_MATCH_SOCKET`). Without it the sidecar exits with
+  `Extension socket revision 0 not supported` and every start fails with
+  `Container failed to start`. `Dockerfile.egress-no-xt-socket` rewrites that
+  rule into the nftables `socket` expression; pass it as `EGRESS_IMAGE`.
+- `camelfs-cf-containerd` makes PID 1 non-dumpable, so `docker exec` (the
+  startup probe) needs `CAP_SYS_PTRACE` on the host. Without it the probe fails
+  with `Container startup probe exited with 128`. `Dockerfile.camelfs-no-ptrace`
+  is a test-only image that keeps a shell as PID 1.
+
+### wrangler dev
+
+From `v2/`, with `ADMIN_SECRET`, `VAULT_SECRET` and your search key in
+`self-host/.dev.vars`:
+
+```sh
+npx wrangler dev -c self-host/wrangler.jsonc         # bash through a camelfsd at CAMELFS_URL
+npx wrangler dev -c self-host/wrangler.celld.jsonc   # bash in the camelFS container on Docker
 ```
+
+On Linux, wrangler grants the container FUSE privileges only under rootless
+Docker (or WSL and macOS); under rootful Docker the mount fails with
+`fusermount3: fuse device not found`. wrangler always pulls the egress image,
+so a custom one must come from a registry (`MINIFLARE_CONTAINER_EGRESS_IMAGE`).
+
+### celld
+
+`celld dev self-host/wrangler.celld.jsonc` runs everything except the camelFS
+container. celld rejects these keys of `worker/wrangler.production.jsonc`:
+`account_id`, `analytics_engine_datasets`, `browser`, `images`, `keep_vars`,
+`minify`, `observability`, `preview_urls`, `routes`, `workers_dev`, and
+`containers[0].images`; `self-host/wrangler.celld.jsonc` leaves them out.
+
+The container is blocked twice:
+
+- `interceptOutboundHttp()` is not implemented in celld, so the container
+  cannot read its blobs.
+- celld starts every container with `CapDrop: ALL`, `no-new-privileges` and no
+  devices, whatever `CELLD_CONTAINER_RUNTIME` names, so FUSE and overlayfs
+  cannot mount (`mount: permission denied`, no `/dev/fuse`).
+
+Until celld supports both, set `CAMELFS_BACKEND=http`, `CAMELFS_URL` and
+`CAMELFS_SIGNING_KEY` to an external `camelfsd --backend local --vm-driver local`,
+as the e2e tests do. Commands then run on that host with no isolation, and the
+repositories live in camelfsd's data directory rather than R2.
 
 ## Not covered
 
-- A packaged plain-workerd deployment. The shims above cover search and the
-  browser, but `bash` and the workspace need a `camelfsd` you run yourself; the
-  Go tree's `--backend=aws` and Firecracker VM driver are unused.
 - Backups. State lives in DO SQLite and R2; there's no export tool.
