@@ -12,10 +12,11 @@ import {
   type CodemodeRemote,
 } from "@earendil-works/pi-codemode/portable";
 import {
+  CODEMODE_TOOL_NAME,
   createCodemodeExtension,
   type CodemodeGlobal,
 } from "@earendil-works/pi-durable/codemode";
-import type { Extension } from "@earendil-works/pi-durable";
+import type { Extension, PromptInput, PromptSection } from "@earendil-works/pi-durable";
 import type { Env } from "../types.ts";
 
 export const DEFAULT_CODEMODE_INTERRUPT_BUDGET = 500_000;
@@ -78,10 +79,40 @@ export function createCamelRunCodemodeExtension(
   options: CamelRunCodemodeOptions,
 ): Extension {
   const sandbox = createCamelRunCodemodeSandbox(options);
-  return createCodemodeExtension({
+  const extension = createCodemodeExtension({
     sandbox,
     models: options.models ?? false,
     ...(options.inlineBudget !== undefined ? { inlineBudget: options.inlineBudget } : {}),
     ...(options.globals ? { globals: options.globals } : {}),
   });
+  return {
+    ...extension,
+    sections: extension.sections?.map((s) => (s.key === CODEMODE_TOOL_NAME ? gateCodemodeSection(s) : s)),
+  };
+}
+
+/**
+ * The model is told only about tools it has. pi's `codemode` section renders whenever the extension is selected, and
+ * lists every selected extension's namespace "also before it has any tools" (pi-durable `Extension.namespace`). Every
+ * camelRun agent selects every installed extension, so an agent without the codemode tool, or with no tools at all,
+ * read "Tools scripts can call (`await tools.<name>(args)`)" followed by `## coding` ("run bash commands"), `## repo`,
+ * `## browser`, `## delegate` and `## skills`, and models answered with made-up `await tools.coding({cmd: ...})` calls.
+ *
+ * Gated: the section renders only when the request offers the codemode tool, and then names only the namespaces with
+ * at least one tool a script can call (deferred ones included: `searchTools()` finds those).
+ */
+export function gateCodemodeSection<T extends PromptSection>(section: T): T {
+  return {
+    ...section,
+    render(input: PromptInput, context: Parameters<PromptSection["render"]>[1]) {
+      if (!input.agent.tools.some((tool) => tool.name === CODEMODE_TOOL_NAME)) return undefined;
+      const callable = new Set(input.agent.callable.map((tool) => tool.name));
+      const extensions = input.agent.extensions.map((ext) =>
+        ext.namespace !== undefined && !(ext.tools ?? []).some((tool) => callable.has(tool.name))
+          ? { ...ext, namespace: undefined }
+          : ext,
+      );
+      return section.render({ ...input, agent: { ...input.agent, extensions } }, context);
+    },
+  };
 }

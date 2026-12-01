@@ -77,6 +77,8 @@ import {
 import {
   agentChangeFingerprint as computeAgentChangeFingerprint,
   buildAgentChangePayload,
+  sendsInstructionsVerbatim,
+  systemPromptExtension,
 } from "./agent-change.ts";
 import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScratchEntry } from "./camelfs-env.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
@@ -1999,6 +2001,10 @@ export class PiAgentEngine {
     if (!snap.extension("camelrun-image-storage")) {
       this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(this.host.env, "MEDIA_BUCKET", this.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET!) : undefined));
     }
+    // Last, so a facade agent's verbatim system prompt keeps the place pi gives `instructions`: after every other section.
+    if (!snap.extension("camelrun-system-prompt")) {
+      this.registry.install(systemPromptExtension(() => this.host.readConfigOrNull()));
+    }
   }
 
   /** T5: an image the model did not get is a visible run event, not only text in the request. */
@@ -2170,6 +2176,7 @@ export class PiAgentEngine {
       language: cfg.language,
       tools: enabledTools,
       maxTurns,
+      verbatimInstructions: sendsInstructionsVerbatim(cfg),
     });
   }
 

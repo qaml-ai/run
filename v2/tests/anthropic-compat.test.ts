@@ -928,10 +928,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(call.apiKey, "sk-ant-tenant-own-key");
     assert.equal(call.body.model, "claude-haiku-5-5");
     assert.match(JSON.stringify(call.body), /"cache_control":\{"type":"ephemeral"/, "prompt caching is on for the direct path");
-    // The model gets the agent's system prompt (in the runtime's <instructions> section) and the user's text, and
+    // The model gets the agent's system prompt as written (no <instructions> tag, as Anthropic sends it) and the user's text, and
     // nothing else of the facade's: a session without resources has no mount paths to explain.
     const system = (call.body.system as Array<{ type: string; text: string }>).map((b) => b.text);
-    assert.deepEqual(system, ["<instructions>\nBe brief.\n</instructions>"]);
+    assert.deepEqual(system, ["Be brief."]);
     assert.deepEqual((call.body.messages as Array<{ role: string; content: Array<{ text: string }> }>).map((m) => [m.role, m.content.map((c) => c.text)]), [["user", ["hi"]]]);
 
     // Session usage: Anthropic's input_tokens is the uncached input; cache reads and writes are reported apart.
