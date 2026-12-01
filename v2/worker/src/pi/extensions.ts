@@ -3,8 +3,8 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import {
+  AgentDoc,
   CompactionTask,
-  DEFAULT_COMPACTION_POLICY,
   defineExtension,
   defineSignal,
   defineTool,
@@ -31,6 +31,13 @@ import {
   type Tx,
 } from "@earendil-works/pi-durable";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import {
+  capOversizedToolResults,
+  estimateRequestTokens,
+  fitsSingleSummaryRequest,
+  summarizeBounded,
+  summaryMaxOutputTokens,
+} from "./bounded-compaction.ts";
 import {
   McpClient,
   normalizeMcpInputSchema,
@@ -1261,9 +1268,16 @@ export function createCamelRunBillingExtension(
     name: "camelrun-billing",
     hooks: [
       hook(GenerationTask, {
-        async beforeRequest(_request, api, context) {
+        async beforeRequest(request, api, context) {
           const check = await checkSpendExceeded(api, context);
-          if (!check.exceeded) return undefined;
+          if (!check.exceeded) {
+            // One giant tool output (a dump, a huge file read) must not make the request larger than the window:
+            // cut it, head and tail kept, with a marker. Unchanged requests are sent as they are.
+            const ref = (await api.snapshot(AgentDoc, api.conversationId, context))?.model;
+            const model = ref ? api.models.getModel(ref.provider, ref.modelId) : undefined;
+            const capped = model ? capOversizedToolResults(request.messages, model.contextWindow) : undefined;
+            return capped ? { messages: capped } : undefined;
+          }
 
           await options.onSpendLimitExceeded?.({
             conversationId: api.conversationId,
@@ -1295,30 +1309,16 @@ export function createCamelRunBillingExtension(
             return { kind: "decline" };
           }
 
-          // Overflow means the full live prefix already exceeded the model's context window.
-          // Let pi-durable's default serialized CompactionTask (with 2k tool-result truncation) handle it.
-          if (compaction.reason === "overflow") {
-            return undefined;
-          }
-
           const rt = api as CompactionHookRuntime;
-          if (typeof rt.context !== "function" || typeof rt.agent !== "function") {
-            return undefined;
-          }
-
-          const view = await rt.context(api.conversationId, context);
-          if (!view.messages || view.messages.length === 0) {
-            return undefined;
-          }
-
-          const agent = await rt.agent(context);
-          const ref = agent.model;
+          const agentState = await api.snapshot(AgentDoc, api.conversationId, context);
+          const ref = agentState?.model;
           const models = api.models;
           const model = ref ? models.getModel(ref.provider, ref.modelId) : undefined;
           if (!ref || !model) {
             return undefined;
           }
-
+          const thinkingLevel = agentState?.thinkingLevel ?? "off";
+          const signal = rt.signal ?? context.abortSignal;
           const standaloneCompaction = await options.standaloneCompactionBilling?.(ref.provider, ref.modelId);
 
           // Reuse the EXACT same provider sessionId as GenerationTask (OpenAI/Azure prompt_cache_key).
@@ -1330,26 +1330,110 @@ export function createCamelRunBillingExtension(
             }, context);
           }
 
-          const modelKey = `${ref.provider}/${ref.modelId}`;
-          const reserveTokens =
-            agent.compaction?.modelOverrides?.[modelKey]?.reserveTokens ??
-            rt.settings?.compaction?.modelOverrides?.[modelKey]?.reserveTokens ??
-            agent.compaction?.reserveTokens ??
-            rt.settings?.compaction?.reserveTokens ??
-            DEFAULT_COMPACTION_POLICY.reserveTokens;
-          const maxTokens = Math.min(
-            Math.floor(0.8 * reserveTokens),
-            model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-          );
+          // Record a compaction response's usage ONCE into pi.usage and the CamelRun billing ledger.
+          const recordCompactionUsage = async (message: AssistantMessage) => {
+            const billingEvent = buildBillingUsageEvent(message, api, "compaction");
+            billingEvent.standaloneCompaction = standaloneCompaction;
+            const hasUsage =
+              billingEvent.inputTokens > 0 ||
+              billingEvent.outputTokens > 0 ||
+              billingEvent.costUsd > 0;
+            if (!hasUsage) return;
+            if (typeof rt.commit === "function" && message.usage) {
+              const u = message.usage;
+              const usageKey = `${message.provider}/${message.model}`;
+              await rt.commit(async (tx) => {
+                const totals = (await tx.doc(UsageDoc, api.conversationId)).models;
+                const existing = Object.hasOwn(totals, usageKey) ? totals[usageKey] : undefined;
+                if (!existing) {
+                  totals[usageKey] = JSON.parse(JSON.stringify(u));
+                } else {
+                  existing.input += u.input;
+                  existing.output += u.output;
+                  existing.cacheRead += u.cacheRead;
+                  existing.cacheWrite += u.cacheWrite;
+                  existing.totalTokens += u.totalTokens;
+                  if (u.cacheWrite1h !== undefined) {
+                    existing.cacheWrite1h = (existing.cacheWrite1h ?? 0) + u.cacheWrite1h;
+                  }
+                  if (u.reasoning !== undefined) {
+                    existing.reasoning = (existing.reasoning ?? 0) + u.reasoning;
+                  }
+                  existing.cost.input += u.cost.input;
+                  existing.cost.output += u.cost.output;
+                  existing.cost.cacheRead += u.cost.cacheRead;
+                  existing.cost.cacheWrite += u.cost.cacheWrite;
+                  existing.cost.total += u.cost.total;
+                }
+                return undefined;
+              }, context);
+            }
+            await options.onUsageRecorded?.(billingEvent);
+          };
+
+          // pi-durable's own summarizer sends everything before the cut in one request. When that request could be
+          // larger than the window (a long or imported thread, huge messages or tool-call arguments), summarize in
+          // bounded chunks instead, on the same model; otherwise leave it to pi (undefined).
+          const fitsDefault = fitsSingleSummaryRequest(compaction.messages, model);
+          const bounded = async () => {
+            if (fitsDefault) return undefined;
+            try {
+              const { summary } = await summarizeBounded({
+                models,
+                model,
+                messages: compaction.messages,
+                instructions: compaction.instructions,
+                reasoning: thinkingLevel,
+                sessionId,
+                signal,
+                now: () => api.now(),
+                onResponse: recordCompactionUsage,
+              });
+              return { kind: "summary" as const, summary };
+            } catch (err) {
+              if (signal?.aborted) throw err;
+              console.warn("Bounded compaction failed", {
+                conversationId: api.conversationId,
+                taskId: api.taskId,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return undefined;
+            }
+          };
+
+          // Overflow means the full live prefix already exceeded the model's context window: no prefix attempt.
+          if (compaction.reason === "overflow") {
+            return bounded();
+          }
+
+          if (typeof rt.context !== "function") {
+            return bounded();
+          }
+
+          const view = await rt.context(api.conversationId, context);
+          if (!view.messages || view.messages.length === 0) {
+            return bounded();
+          }
+
+          const maxTokens = summaryMaxOutputTokens(model);
+          // The live context as the generation sends it (giant tool results cut the same way, so the prefix matches).
+          const liveMessages = capOversizedToolResults(view.messages, model.contextWindow) ?? view.messages;
+          const prompt = buildPrefixPreservingCompactionPrompt(compaction.instructions);
+          // The prefix-preserving request is the whole live context plus the prompt: only when that fits the window
+          // (the newest response's real usage plus estimates of what follows it).
+          const prefixTokens = estimateRequestTokens(liveMessages) + Math.ceil(prompt.length / 3) + maxTokens;
+          if (prefixTokens > Math.floor(model.contextWindow * 0.95)) {
+            return bounded();
+          }
 
           const messages = [
-            ...view.messages,
+            ...liveMessages,
             {
               role: "user" as const,
               content: [
                 {
                   type: "text" as const,
-                  text: buildPrefixPreservingCompactionPrompt(compaction.instructions),
+                  text: prompt,
                 },
               ],
               timestamp: api.now(),
@@ -1357,7 +1441,6 @@ export function createCamelRunBillingExtension(
           ];
 
           const { deferred: _deferred, ...forwarded } = rt.settings?.stream ?? {};
-          const signal = rt.signal ?? context.abortSignal;
 
           let message: AssistantMessage;
           try {
@@ -1370,7 +1453,7 @@ export function createCamelRunBillingExtension(
                 ...(signal ? { signal } : {}),
                 ...(context.telemetry ? { telemetry: context.telemetry } : {}),
                 ...(sessionId !== undefined ? { sessionId } : {}),
-                ...(agent.thinkingLevel !== "off" ? { reasoning: agent.thinkingLevel } : {}),
+                ...(thinkingLevel !== "off" ? { reasoning: thinkingLevel } : {}),
                 ...(model.provider === "openrouter"
                   ? {
                       onPayload: (payload: unknown) => {
@@ -1403,56 +1486,17 @@ export function createCamelRunBillingExtension(
                 error: err instanceof Error ? err.message : String(err),
               },
             );
-            return undefined;
+            return bounded();
           }
 
           signal?.throwIfAborted();
-
-          // Record compaction usage ONCE into pi.usage and CamelRun billing ledger.
-          const billingEvent = buildBillingUsageEvent(message, api, "compaction");
-          billingEvent.standaloneCompaction = standaloneCompaction;
-          const hasUsage =
-            billingEvent.inputTokens > 0 ||
-            billingEvent.outputTokens > 0 ||
-            billingEvent.costUsd > 0;
-          if (hasUsage) {
-            if (typeof rt.commit === "function" && message.usage) {
-              const u = message.usage;
-              const usageKey = `${message.provider}/${message.model}`;
-              await rt.commit(async (tx) => {
-                const totals = (await tx.doc(UsageDoc, api.conversationId)).models;
-                const existing = Object.hasOwn(totals, usageKey) ? totals[usageKey] : undefined;
-                if (!existing) {
-                  totals[usageKey] = JSON.parse(JSON.stringify(u));
-                } else {
-                  existing.input += u.input;
-                  existing.output += u.output;
-                  existing.cacheRead += u.cacheRead;
-                  existing.cacheWrite += u.cacheWrite;
-                  existing.totalTokens += u.totalTokens;
-                  if (u.cacheWrite1h !== undefined) {
-                    existing.cacheWrite1h = (existing.cacheWrite1h ?? 0) + u.cacheWrite1h;
-                  }
-                  if (u.reasoning !== undefined) {
-                    existing.reasoning = (existing.reasoning ?? 0) + u.reasoning;
-                  }
-                  existing.cost.input += u.cost.input;
-                  existing.cost.output += u.cost.output;
-                  existing.cost.cacheRead += u.cost.cacheRead;
-                  existing.cost.cacheWrite += u.cost.cacheWrite;
-                  existing.cost.total += u.cost.total;
-                }
-                return undefined;
-              }, context);
-            }
-            await options.onUsageRecorded?.(billingEvent);
-          }
+          await recordCompactionUsage(message);
 
           if (
             message.stopReason !== "stop" ||
             message.content.some((block) => block.type === "toolCall")
           ) {
-            return undefined;
+            return bounded();
           }
 
           const summary = message.content
@@ -1464,7 +1508,7 @@ export function createCamelRunBillingExtension(
             .join("\n")
             .trim();
           if (!summary) {
-            return undefined;
+            return bounded();
           }
 
           return { kind: "summary", summary };

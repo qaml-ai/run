@@ -151,6 +151,7 @@ import {
   getModelContextWindow,
   parsePiModelRef,
   PI_COMPACT_RESERVE_TOKENS,
+  compactReserveTokens,
   resolveTenantByokProvider,
   type BlockedImagesStore,
 } from "./models.ts";
@@ -565,8 +566,23 @@ export class PiAgentEngine {
                   restartLimit: 25,
                 };
               }
+              // Compact at 85% of the window, not at window - 16k: a thread with no real usage yet (an imported
+              // history, a long tool round) is only estimated, and dense text tokenizes past pi's estimate.
+              const modelStr = cur?.model ?? cfg.model;
+              let contextWindow: number | undefined;
+              try {
+                const ref = parsePiModelRef(modelStr, this.host.env);
+                contextWindow = this.currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow;
+              } catch {
+                contextWindow = undefined;
+              }
               return {
-                compaction: { enabled: true },
+                compaction: {
+                  enabled: true,
+                  ...(contextWindow && contextWindow > 0
+                    ? { reserveTokens: compactReserveTokens(contextWindow) }
+                    : {}),
+                },
                 progress: { partialIntervalMs: 250, outputIntervalMs: 250, persistWithinMs: 30_000 },
                 afterFailedRun: "keep",
                 restartLimit: 25,

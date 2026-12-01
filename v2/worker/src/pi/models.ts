@@ -2016,6 +2016,14 @@ export type ProviderCredentialLookup = (
 
 export const PI_COMPACT_RESERVE_TOKENS = 16_384;
 
+/** Share of a model's window kept free before a turn: compaction starts at 85% of the window. */
+export const PI_COMPACT_RESERVE_FRACTION = 0.15;
+
+/** pi-durable `reserveTokens` for a model's window: 15% of it, at least pi's 16,384 default. */
+export function compactReserveTokens(contextWindow: number): number {
+  return Math.max(PI_COMPACT_RESERVE_TOKENS, Math.floor(contextWindow * PI_COMPACT_RESERVE_FRACTION));
+}
+
 export interface BuildPiModelsOptions {
   /** A request left images out: agent runs record a visible run_warning. */
   onImagesOmitted?: (reasons: string[]) => void;
