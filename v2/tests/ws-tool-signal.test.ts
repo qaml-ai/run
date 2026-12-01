@@ -113,7 +113,7 @@ test("WebSocket tool results ride a signal: delivered after eviction, failed on 
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
-  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "WS tool signal" });
+  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "WS tool signal", initialCreditsUsd: 5 });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });

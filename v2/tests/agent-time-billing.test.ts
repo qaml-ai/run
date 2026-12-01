@@ -145,10 +145,11 @@ describe("agent time billing through TenantDO", () => {
     assert.equal(res.status, 200, await res.text());
   };
   /** The error code of a run the platform refused to admit (as a failed run or a thrown API error). */
-  const refusalCode = async (start: () => Promise<{ status: string; error?: { code?: string } | null }>): Promise<string | undefined> => {
+  const refusalCode = async (start: () => Promise<{ status: string; error?: unknown }>): Promise<string | undefined> => {
     try {
       const run = await start();
-      return run.status === "completed" ? undefined : run.error?.code;
+      const error = run.error as { code?: string } | string | null | undefined;
+      return run.status === "completed" ? undefined : typeof error === "object" && error ? error.code : undefined;
     } catch (err) {
       return (err as { code?: string }).code;
     }
@@ -168,7 +169,7 @@ describe("agent time billing through TenantDO", () => {
     assert.fail(`tenant was charged ${spent}, expected ${expectedSpend}`);
   };
 
-  it("a running run is charged duration x rate, as usage.agentMs inside costUsd, settled once", async () => {
+  it("a run is charged its running time x rate as usage.agentMs inside costUsd, settled once; a client tool's wait is parked and free", async () => {
     const camel = await newTenant("agent-time-running");
     try {
       const slow = defineTool({
@@ -179,15 +180,13 @@ describe("agent time billing through TenantDO", () => {
       });
       const agent = await camel.agents.upsert("agent-time-slow", { model: "mock/default", tools: [slow], builtins: [] });
       const before = (await camel.billing.get()) as Billing;
-      const t0 = Date.now();
       const run = await agent.run(`go [CALL:slowTool {}]`);
-      const wall = Date.now() - t0;
       assert.equal(run.status, "completed", JSON.stringify(run.error));
       const agentMs = run.usage.agentMs ?? 0;
-      assert.ok(agentMs >= 1_400 && agentMs <= wall, `agentMs ${agentMs} must cover the 1.5s tool and not exceed wall ${wall}`);
+      // The tool runs in the client over the WebSocket: the call parks on a signal for its 1.5s, which is not metered.
+      assert.ok(agentMs > 0 && agentMs < 1_000, `agentMs ${agentMs} must exclude the parked 1.5s client tool`);
       assert.equal(run.usage.vmMs, 0);
       assert.equal(run.usage.costUsd, calculateAgentTimeCostUsd(agentMs), "mock model: the whole cost is agent time");
-      assert.ok(run.usage.costUsd >= 1_400 / 1000 * AGENT_TIME_USD_PER_SECOND);
 
       const billing = await eventuallySpent(camel, before, run.usage.costUsd);
       const row = billing.usage.find((u) => u.model === "mock/default") as { agentMs?: number } | undefined;

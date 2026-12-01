@@ -2613,7 +2613,7 @@ export class PiAgentEngine {
         `UPDATE runs
          SET status = ?1, text = ?2, output_json = ?3, tool_calls_json = ?4,
              files_changed_json = ?5, usage_json = ?6, error_json = ?7, ended_at = ?8,
-             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10
+             pi_progress_json = NULL, settlement_enqueued_at = ?8, output_grade_json = ?10, agent_seg_started_at = NULL
          WHERE id = ?9 AND status IN ('running', 'input_required')`,
         terminal.status,
         completed ? terminal.text : tracker.accumulatedText,

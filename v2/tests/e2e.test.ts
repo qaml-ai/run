@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -1527,7 +1528,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(run.status, "completed");
     assert.match(run.text, /SSE upstream \(deployment-flash\) saw/);
     assert.equal(agent.model, model);
-    assert.equal(run.usage.costUsd, 0.0000174);
+    // Tokens $0.0000174 plus agent time (AGENT_TIME_USD_PER_HOUR of running wall clock).
+    assert.equal(run.usage.costUsd, Number((0.0000174 + calculateAgentTimeCostUsd(run.usage.agentMs ?? 0)).toFixed(8)));
 
     await camel.providers.set("azure", { apiKey: "rotated-key", baseUrl, modelAliases: {} });
     const unaliased = await agent.run("Use the upstream model name directly.");
@@ -1573,7 +1575,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(sseRun.usage.inputTokens, 18);
     assert.equal(sseRun.usage.outputTokens, 10);
     // 18 * $0.10/1M + 10 * $0.50/1M = $0.0000068
-    assert.equal(sseRun.usage.costUsd, 0.0000068);
+    assert.equal(sseRun.usage.costUsd, Number((0.0000068 + calculateAgentTimeCostUsd(sseRun.usage.agentMs ?? 0)).toFixed(8)));
     assert.deepEqual(lastProviderOptions, { data_collection: "deny" });
 
     const assets = await camel.repos.create({ name: "attachments" });
