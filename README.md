@@ -1,115 +1,85 @@
+<div align="center">
+
 # camelRun
 
-A hosted runtime for durable agents, built entirely on Cloudflare. Each agent
-is a SQLite Durable Object that runs its own model loop and keeps its history,
-runs, events, schedules and human inputs. Its files live in a versioned,
-forkable repo (camelFS, on Durable Objects and R2). Model-written JavaScript
-runs in a QuickJS sandbox, and shell commands run in a Cloudflare Container.
-Agents sleep when idle and wake on a prompt, a schedule, a channel message or
-a webhook.
+**The open-source runtime for durable AI agents.**
+Claude Managed Agents compatible. Any model. Runs on Cloudflare, or in your own account.
 
-Live at <https://run.camelai.com>: the REST API is under `/v2` (described in
-[`v2/docs/API_V2.md`](v2/docs/API_V2.md)), the console is at `/console`, and
-the hosted MCP server is at `/mcp` (also served as `/v2/mcp`). The legacy
-`/v1` API was retired on 2026-11-21 and answers `410 V1_OPERATION_RETIRED`.
+[Website](https://run.camelai.com) · [Quickstart](docs/quickstart.md) · [Concepts](docs/concepts.md) · [API](v2/docs/API_V2.md) · [Pricing](docs/pricing.md)
 
-## Use it
+</div>
 
-Create an account and an API key in the console at
-<https://run.camelai.com/console>. Keys look like `cr_live_<tenant>.<id>_<secret>`.
-Keep the key on your server.
+---
 
-curl:
+camelRun gives every agent its own durable home: a database for its memory, a workspace for its files, and a
+computer for its work. Agents sleep when idle, cost nothing while they wait, and wake on a message, a schedule or a
+webhook, exactly where they left off.
 
-```sh
-BASE=https://run.camelai.com; AUTH="Authorization: Bearer $CAMELRUN_API_KEY"
-# PUT upserts by key: the same key is the same agent, with its history.
-curl -s -X PUT $BASE/v2/agents/support-triage -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"instructions": "Be concise."}'
-curl -s $BASE/v2/agents/support-triage/runs -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"prompt": "Which tickets look urgent?", "wait": true}' | jq -r .text
-```
+## Already using Claude Managed Agents? Change two lines.
 
-TypeScript, with the v2 SDK in [`v2/sdk`](v2/sdk) (`CamelRun`). It isn't
-published to npm yet. The `@camelai/run` 0.23.x package on npm is the retired
-v1 client and won't work against `/v2`.
+Point the official Anthropic SDK at camelRun. Your agents, sessions and event streams keep working, and now they can
+run on any model.
 
 ```ts
-import { CamelRun, defineTool } from "./v2/sdk/src/index.ts";
+import Anthropic from "@anthropic-ai/sdk";
 
-const client = new CamelRun({ baseUrl: "https://run.camelai.com", apiKey: process.env.CAMELRUN_API_KEY! });
-
-// A local tool runs in this process; the SDK serves it over the agent's WebSocket.
-const weather = defineTool({
-  name: "weather",
-  description: "Today's weather in a city",
-  parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
-  execute: ({ city }: { city: string }) => ({ city, forecast: "sunny", highC: 24 }),
+const client = new Anthropic({
+  baseURL: "https://run.camelai.com/anthropic",
+  apiKey: process.env.CAMELRUN_API_KEY,
 });
 
-const agent = await client.agents.upsert("support-triage", { instructions: "Be concise.", tools: [weather] });
-console.log((await agent.run("Should I bring an umbrella in Lisbon today?")).text);
-client.close();
+const agent = await client.beta.agents.create({
+  name: "researcher",
+  model: "gemini/gemini-3.8-flash", // or claude-…, openai/…, openrouter/…, your own endpoint
+});
 ```
 
-## Architecture
+Moving from somewhere else? Import from the [OpenAI Agents API](docs/guides/migrate-from-openai-agents.md),
+[LangGraph and Deep Agents](docs/guides/migrate-from-langgraph-deep-agents.md) or
+[Bedrock AgentCore](docs/guides/migrate-from-bedrock-agentcore.md).
 
-All of it runs on Cloudflare: Workers, SQLite Durable Objects, R2, Queues and
-Containers. There is no Postgres and no D1. See
-[docs/operations/architecture.md](docs/operations/architecture.md) and
-[v2/README.md](v2/README.md).
+## Why camelRun
 
-- **Ingress Worker** (`v2/ingress`), on `run.camelai.com/*` and
-  `agents.camelai.dev/*`. It serves the console and `/ops`, forwards `/v2` and
-  `/mcp` to the API Worker, and retires `/v1`.
-- **API Worker** `camelrun-v2-prod` (`v2/worker`). It's one Hono app plus these
-  Durable Objects:
-  - `TenantDO`: keys, credit, definitions, skills, the agent index and repos.
-  - `AgentDO`: one per agent, running the pi-durable agent loop.
-  - `VoiceCallDO`: voice calls.
-  - `CamelfsLineageDO`: repo storage.
-  - `CamelfsContainerDO`: one Cloudflare Container per workspace VM.
-  - `SignupGuardDO`: signup abuse controls.
-- **Codemode sandbox Worker** (`v2/codemode-sandbox`). It's the
-  `CodemodeSandbox` Durable Object, running QuickJS with a 32 MiB heap and a
-  30 s limit.
-- **SVG renderer Worker** (`v2/svg-renderer`), which renders SVG to PNG.
-- **camelfsd** (`v2/camelfsd`), in Go:
-  - the in-container workspace daemon (`cmd/camelfs-cf-containerd`), which
-    gives shells a lazy FUSE + overlayfs workspace;
-  - the standalone service used by local development and the end-to-end tests.
+| | |
+|---|---|
+| **Any model** | Claude, GPT, Gemini and hundreds more through OpenRouter, or your own endpoint. Swap models without rewriting your agent. |
+| **Durable by default** | Each agent is its own database. Its history, runs and state survive restarts, deploys and long waits. |
+| **Fork anything** | Fork an agent with its full history and files, then try another approach without losing the first. |
+| **A real computer** | Every agent gets a shell, a versioned workspace and a fast code sandbox. |
+| **Your tools stay yours** | Tools defined in your code run in your process. The agent calls them; your data never leaves your server. |
+| **Open source** | AGPL-3.0. Read every line, self-host it, or run it in your own Cloudflare account. |
+| **No silent fallbacks** | You get the model and provider you asked for, or a clear error. Never a quiet substitute. |
+| **Pay for what runs** | Model usage plus $0.05 per running hour. Idle agents are free. Bring your own keys any time. |
 
-## Documentation
+## More than chat
 
-- [Quickstart](docs/quickstart.md) and [Concepts](docs/concepts.md), both for v2
-- [v2 API reference](v2/docs/API_V2.md) and [camelFS contract](v2/docs/CAMELFS_CONTRACT.md)
-- [Known v2 limitations](v2/docs/LIMITATIONS.md)
-- Operations: [architecture](docs/operations/architecture.md),
-  [deploying your own copy](docs/operations/self-host.md),
-  [sandbox](docs/operations/sandbox.md), [tenant isolation](docs/operations/isolation.md)
+- **Voice:** realtime voice calls, speech and transcription.
+- **Decisions:** calibrated yes/no, choice and score answers in a few hundred milliseconds.
+- **Everywhere your users are:** channels, webhooks, schedules and human approval steps.
+- **Teams of agents:** delegation and durable multi-agent workflows.
+- **Memory that improves:** agents consolidate what they learn while they sleep.
+- **In the tools you already use:** connect ChatGPT, Claude, Codex or any MCP client to the hosted MCP server.
+- **Built for your customers:** per-customer API keys and per-customer provider keys.
 
-Most guides under `docs/guides/` and `docs/reference/` still describe the
-retired v1 API. Each one says so in a banner at the top.
+## Get started
 
-## Repository
+Create an account and an API key at [run.camelai.com/console](https://run.camelai.com/console), then:
 
-- `v2/`: the runtime.
-  - `worker/`: the API Worker and its Durable Objects.
-  - `ingress/`: the edge router, console and `/ops`.
-  - `codemode-sandbox/`, `svg-renderer/`, `scan-login-edge/`: the other Workers.
-  - `camelfsd/`: the Go workspace daemon and container image.
-  - `sdk/`: the v2 TypeScript client.
-  - `tests/`: the end-to-end suite in workerd against a compiled camelfsd.
-  - `docs/`: the v2 API and camelFS contracts.
-- `console/`: the tenant console SPA, served by ingress.
-- `clients/`, `sdk/`: the v1 TypeScript and Python SDKs (`@camelai/run` 0.23.x, `camelai-run`). They target the retired `/v1` API.
-- `packages/`: the CLI (`packages/cli`, still v1), `create-run-app`, and the React, Vue, Svelte and Solid bindings.
-- `plugins/chatgpt/`: the camelRun plugin for ChatGPT and Codex.
-- `examples/`: v1-era examples.
-- `docs/`: documentation (see above).
-- `shared/`, `scripts/`, `third-party/`.
+```sh
+BASE=https://run.camelai.com/v2/agents/hello; AUTH="Authorization: Bearer $CAMELRUN_API_KEY"
+curl -X PUT $BASE -H "$AUTH" -H "Content-Type: application/json" -d '{"instructions": "Be concise."}'
+curl $BASE/runs -H "$AUTH" -H "Content-Type: application/json" -d '{"prompt": "Say hello", "wait": true}'
+```
 
-See [AGENTS.md](AGENTS.md) for how to build, test and deploy.
+Next: the [Quickstart](docs/quickstart.md), then [Concepts](docs/concepts.md).
+
+## Under the hood
+
+camelRun is built entirely on Cloudflare: Workers, SQLite Durable Objects, R2, Queues and Containers, with
+[pi](https://github.com/earendil-works/pi) as the agent loop. No Postgres, no servers to babysit. Read the
+[architecture](docs/operations/architecture.md), or [deploy your own copy](docs/operations/self-host.md).
+
+Building on the code? Start with [AGENTS.md](AGENTS.md) and [v2/README.md](v2/README.md).
 
 ## License
 
@@ -124,8 +94,7 @@ The client SDKs and frontend packages are MIT, so you can use them in any applic
 - `examples/`: [MIT](examples/LICENSE)
 - `plugins/`: MIT, each plugin with its own `LICENSE`
 
-### Commercial licensing
-
-If the AGPL-3.0 doesn't work for your organization, we offer the runtime under a commercial license too. Contact us through [camelai.com](https://camelai.com).
+If the AGPL-3.0 doesn't work for your organization, we offer the runtime under a commercial license too. Contact us
+through [camelai.com](https://camelai.com).
 
 Contributions are accepted under our [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
