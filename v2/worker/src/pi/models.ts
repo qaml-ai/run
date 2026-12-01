@@ -52,7 +52,7 @@ import { recordCamelRunAnalytics } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
-import { lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
+import { catalogThinkingLevelMap, lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import {
   ApiError,
@@ -856,6 +856,7 @@ function buildFallbackModel(
   }
   if (cat) {
     const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
+    const thinkingLevelMap = catalogThinkingLevelMap(cat.id);
     return {
       id: modelId,
       name: modelId,
@@ -863,6 +864,7 @@ function buildFallbackModel(
       provider,
       baseUrl,
       reasoning: cat.reasoning,
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: inputModalities.length > 0 ? inputModalities : ["text"],
       cost: {
         input: cat.cost.input,

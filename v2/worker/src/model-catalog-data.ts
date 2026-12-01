@@ -493,12 +493,26 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["openrouter","z-ai/glm-5v-turbo",1,202752,131072,1,1.2,4,0.24],
 ];
 
+/**
+ * pi-ai's per-model thinking-level map (e.g. `off: null` for Claude 5.5, which takes no `thinking: {type:
+ * "disabled"}`), by catalog id. Models built from the catalog (buildFallbackModel: Bedrock and the other BYOK
+ * providers) carry it, so an unset level sends what pi-ai's own model would: no thinking field where off is null.
+ */
+const THINKING_LEVEL_MAPS = new Map<string, NonNullable<Model<Api>["thinkingLevelMap"]>>();
+
+export function catalogThinkingLevelMap(id: string): Model<Api>["thinkingLevelMap"] | undefined {
+  return THINKING_LEVEL_MAPS.get(id.toLowerCase());
+}
+
 function fromPiAiModels(
   provider: string,
   models: Record<string, Model<Api>>,
 ): V2ModelCatalogEntry[] {
   const out: V2ModelCatalogEntry[] = [];
   for (const m of Object.values(models)) {
+    if (m.thinkingLevelMap && !THINKING_LEVEL_MAPS.has(`${provider}/${m.id}`.toLowerCase())) {
+      THINKING_LEVEL_MAPS.set(`${provider}/${m.id}`.toLowerCase(), m.thinkingLevelMap);
+    }
     const cost: ModelCostSpec = {
       input: m.cost.input,
       output: m.cost.output,

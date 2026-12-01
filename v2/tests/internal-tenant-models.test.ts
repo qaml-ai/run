@@ -15,6 +15,7 @@ import {
   parsePiModelRef,
 } from "../worker/src/pi/models.ts";
 import type { Env, ProviderCredentials } from "../worker/src/types.ts";
+import { normalizeContext } from "@earendil-works/pi-ai";
 
 const PLATFORM = [
   "azure/gpt-6-luna",
@@ -61,7 +62,11 @@ function record(provider: string): ProviderCredentials {
     case "amazon-bedrock":
       return { provider, apiKey: "bedrock-api-key", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com", apiStyle: "anthropic" };
     case "openai-codex":
-      return { provider, apiKey: "eyJhbGciOiJSUzI1NiJ9.e30.sig" };
+      // A ChatGPT sign-in token carries the account id pi-ai sends as chatgpt-account-id.
+      return {
+        provider,
+        apiKey: `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_internal" } })).toString("base64url")}.sig`,
+      };
     default:
       return { provider, apiKey: `${provider}-tenant-key` };
   }
@@ -87,7 +92,34 @@ async function check(id: string, byok: boolean) {
   // The Managed Agents facade passes provider/ ids through untouched.
   assert.equal(camelModelFor(id, false), id);
   const level = agentThinkingLevel(null, `${ref.provider}/${ref.modelId}`, model.reasoning);
-  return { id, mode: byok ? "byok" : "platform", provider: ref.provider, contextWindow: model.contextWindow, reasoning: model.reasoning, level };
+  // The request body pi-ai actually builds with that level (what pi-durable passes: no `reasoning` when unset).
+  const ctl = new AbortController();
+  let body: Record<string, unknown> | undefined;
+  const stream = models.streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }), {
+    signal: ctl.signal,
+    ...(level ? { reasoning: level as "low" } : {}),
+    onPayload: (payload: unknown) => {
+      body = payload as Record<string, unknown>;
+      ctl.abort();
+      return undefined;
+    },
+    fetch: (async () => new Response("{}", { status: 400 })) as typeof fetch,
+  });
+  for await (const _ of stream) {
+    // drain: the call is aborted as soon as its body is built
+  }
+  assert.ok(body, `${id}: no request body was built`);
+  return { id, mode: byok ? "byok" : "platform", provider: ref.provider, api: model.api, contextWindow: model.contextWindow, reasoning: model.reasoning, level, body };
+}
+
+/** The reasoning-related fields of a request body, for the report and the assertions. */
+function reasoningFields(body: Record<string, unknown>) {
+  return {
+    thinking: body.thinking,
+    reasoning: body.reasoning,
+    reasoning_effort: body.reasoning_effort,
+    output_config: body.output_config,
+  };
 }
 
 test("every model our internal tenants ran last week resolves, has limits, is priced and gets a reasoning level", async () => {
@@ -102,7 +134,24 @@ test("every model our internal tenants ran last week resolves, has limits, is pr
       }
     }
   }
-  for (const r of results) console.log(`MODEL ${r.mode} ${r.id} window=${r.contextWindow} reasoning=${r.reasoning} level=${r.level}`);
+  for (const r of results) {
+    console.log(`MODEL ${r.mode} ${r.id} api=${r.api} level=${r.level} model=${String(r.body.model)} ${JSON.stringify(reasoningFields(r.body))}`);
+  }
+  // With no level, never thinking.type "disabled" to a model that rejects it (Claude Opus/Sonnet 5.5: 400
+  // "thinking.type.disabled is not supported"; pi-ai marks their off as null). Bedrock sends no thinking field at all,
+  // exactly as before its catalog entries existed; Anthropic direct sends pi-ai's own default (adaptive), unchanged.
+  for (const id of ["amazon-bedrock/anthropic.claude-opus-5-5", "amazon-bedrock/anthropic.claude-sonnet-5-5"]) {
+    const r = results.find((x) => x.id === id)!;
+    assert.equal(r.body.thinking, undefined, `${id} sent ${JSON.stringify(r.body.thinking)}`);
+  }
+  for (const id of ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"]) {
+    const r = results.find((x) => x.id === id)!;
+    assert.notEqual((r.body.thinking as { type?: string } | undefined)?.type, "disabled", id);
+  }
+  for (const r of results.filter((x) => x.provider === "amazon-bedrock")) {
+    assert.equal(r.body.model, r.id.slice("amazon-bedrock/".length), "the Bedrock model id is sent as named");
+    assert.equal(JSON.stringify(r.body).includes('"disabled"'), false, r.id);
+  }
   const level = (id: string) => results.find((r) => r.id === id)!.level;
   // Azure already ran reasoning models at "low" before this branch; that is unchanged.
   for (const id of ["azure/gpt-6-luna", "azure/gpt-6.1-terra", "azure/gpt-6.2-sol"]) {
