@@ -53,6 +53,20 @@ async function readUntilIdle(
   return events;
 }
 
+/**
+ * Stream equals history: the persisted events a stream sent (previews and pings aside) are, in the same order and with
+ * the same ids and types, a contiguous run of the event list; with `whole`, the whole list.
+ */
+function assertStreamIsHistory(streamed: StreamEvent[], listed: StreamEvent[], whole = false): void {
+  const key = (e: StreamEvent) => `${e.type} ${String(e.id)}`;
+  const sent = streamed.filter((e) => e.type !== "event_start" && e.type !== "event_delta" && e.type !== "ping").map(key);
+  const all = listed.map(key);
+  if (whole) return assert.deepEqual(sent, all, "the stream sent exactly the event list");
+  const at = all.indexOf(sent[0]!);
+  assert.ok(at >= 0, `the list has the stream's first event ${sent[0]}`);
+  assert.deepEqual(all.slice(at, at + sent.length), sent, "the stream is a contiguous run of the event list, in its order");
+}
+
 describe("Managed Agents facade hot paths: one TenantDO call, no stale reads", () => {
   let tempDir: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
@@ -357,5 +371,8 @@ describe("Managed Agents facade hot paths: one TenantDO call, no stale reads", (
     assert.match(res.headers.get("server-timing") ?? "", /^authorize;dur=\d+, input;dur=\d+$/);
     const end = await readUntilIdle(stream2 as never, (e) => e.stop_reason?.type === "end_turn");
     assert.ok(end.some((e) => e.type === "agent.message"));
+    const listed: StreamEvent[] = [];
+    for await (const e of client.beta.sessions.events.list(session.id)) listed.push(e as StreamEvent);
+    assertStreamIsHistory([...turn, ...end], listed, true);
   });
 });

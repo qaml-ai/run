@@ -50,6 +50,20 @@ async function readUntilIdle(stream: AsyncIterable<StreamEvent> & { controller: 
   return events;
 }
 
+/**
+ * Stream equals history: the persisted events a stream sent (previews and pings aside) are, in the same order and with
+ * the same ids and types, a contiguous run of the event list; with `whole`, the whole list.
+ */
+function assertStreamIsHistory(streamed: StreamEvent[], listed: StreamEvent[], whole = false): void {
+  const key = (e: StreamEvent) => `${e.type} ${String(e.id)}`;
+  const sent = streamed.filter((e) => e.type !== "event_start" && e.type !== "event_delta" && e.type !== "ping").map(key);
+  const all = listed.map(key);
+  if (whole) return assert.deepEqual(sent, all, "the stream sent exactly the event list");
+  const at = all.indexOf(sent[0]!);
+  assert.ok(at >= 0, `the list has the stream's first event ${sent[0]}`);
+  assert.deepEqual(all.slice(at, at + sent.length), sent, "the stream is a contiguous run of the event list, in its order");
+}
+
 describe("Managed Agents compatibility: files, session resources and images", () => {
   let tempDir: string;
   let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
@@ -288,6 +302,7 @@ describe("Managed Agents compatibility: files, session resources and images", ()
     // The event list shows the images as file sources: the inline ones were stored as session-scoped files.
     const listed: StreamEvent[] = [];
     for await (const e of client.beta.sessions.events.list(session.id)) listed.push(e as StreamEvent);
+    assertStreamIsHistory(turn, listed, true);
     const echo = listed.find((e) => e.type === "user.message") as unknown as { content: Array<{ type: string; text?: string; source?: { type: string; file_id: string } }> };
     assert.deepEqual(echo.content[0], { text: "What colour?", type: "text" });
     assert.deepEqual(echo.content.slice(1).map((b) => [b.type, b.source?.type]), [["image", "file"], ["image", "file"], ["image", "file"]]);

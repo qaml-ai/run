@@ -51,6 +51,20 @@ async function readUntilIdle(
   return events;
 }
 
+/**
+ * Stream equals history: the persisted events a stream sent (previews and pings aside) are, in the same order and with
+ * the same ids and types, a contiguous run of the event list; with `whole`, the whole list.
+ */
+function assertStreamIsHistory(streamed: StreamEvent[], listed: StreamEvent[], whole = false): void {
+  const key = (e: StreamEvent) => `${e.type} ${String(e.id)}`;
+  const sent = streamed.filter((e) => e.type !== "event_start" && e.type !== "event_delta" && e.type !== "ping").map(key);
+  const all = listed.map(key);
+  if (whole) return assert.deepEqual(sent, all, "the stream sent exactly the event list");
+  const at = all.indexOf(sent[0]!);
+  assert.ok(at >= 0, `the list has the stream's first event ${sent[0]}`);
+  assert.deepEqual(all.slice(at, at + sent.length), sent, "the stream is a contiguous run of the event list, in its order");
+}
+
 const stopReason = (ev: StreamEvent) => (ev.stop_reason as { type: string; event_ids?: string[] }).type;
 
 /** One text turn as Anthropic streams it. */
@@ -470,6 +484,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const ids = all.map((e) => e.id);
     for (const ev of [...turn1, ...turn2a, ...turn2b, ...turn3a, ...turn3b]) assert.ok(ids.includes(ev.id), `listed events include ${ev.type} ${ev.id}`);
     assert.equal(new Set(ids).size, ids.length, "no duplicate ids");
+    // Every turn was streamed from before its send to its stop: together they are the whole list, in its order.
+    assertStreamIsHistory([...turn1, ...turn2a, ...turn2b, ...turn3a, ...turn3b], all, true);
     assert.deepEqual(all.slice(0, TEXT_TURN.length).map((e) => e.type), TEXT_TURN, "the list has the stream's sequence");
     assert.deepEqual(all.slice(0, TEXT_TURN.length).map((e) => e.id), turn1.map((e) => e.id), "and the same ids");
     assert.equal(all.at(-1)!.type, "session.status_idle");
@@ -500,6 +516,73 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal((await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).status, 404);
   });
 
+  it("streams two tool calls in one turn exactly as the event list has them, on one stream and on a stream per stage", async () => {
+    // The "Node.js migration review" shape: the model calls a client tool, then after its result calls it again.
+    const prompt = 'review [CALL:lookup_order {"id":"node-upgrade-entry"}] [CALL:lookup_order {"id":"release-rwg-schedule-rev6"}]';
+    const result = (id: string, text: string) => ({ type: "user.custom_tool_result" as const, custom_tool_use_id: id, content: [{ type: "text" as const, text }] });
+    const waitTool = async (stream: unknown, n = 1) => {
+      const events = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
+      const uses = events.filter((e) => e.type === "agent.custom_tool_use");
+      assert.equal(uses.length, n, `the stream sent the tool use its stop names: ${JSON.stringify(events.map((e) => e.type))}`);
+      assert.deepEqual((events.at(-1)!.stop_reason as { event_ids: string[] }).event_ids, [uses.at(-1)!.id]);
+      return { events, use: uses.at(-1)! };
+    };
+    const list = async (id: string) => {
+      const out: StreamEvent[] = [];
+      for await (const ev of client.beta.sessions.events.list(id)) out.push(ev as StreamEvent);
+      return out;
+    };
+
+    // One stream, kept open across both stops (the SDK's loop when it answers tools inline).
+    const one = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    const stream = await client.beta.sessions.events.stream(one.id);
+    const iter = (stream as unknown as AsyncIterable<StreamEvent>)[Symbol.asyncIterator]();
+    const timer = setTimeout(() => stream.controller.abort(), 30_000);
+    const until = async (stop: string) => {
+      const out: StreamEvent[] = [];
+      for (;;) {
+        const { value, done } = await iter.next();
+        assert.ok(!done, `stream ended before ${stop}: ${JSON.stringify(out.map((e) => e.type))}`);
+        out.push(value);
+        if (value.type === "session.status_idle" && stopReason(value) === stop) return out;
+      }
+    };
+    const toolStage = async () => {
+      const events = await until("requires_action");
+      const use = events.filter((e) => e.type === "agent.custom_tool_use").at(-1);
+      assert.ok(use, `the stream sent the tool use its stop names: ${JSON.stringify(events.map((e) => e.type))}`);
+      assert.deepEqual((events.at(-1)!.stop_reason as { event_ids: string[] }).event_ids, [use.id]);
+      return { events, use };
+    };
+    await client.beta.sessions.events.send(one.id, { events: [{ type: "user.message", content: [{ type: "text", text: prompt }] }] });
+    const first = await toolStage();
+    await client.beta.sessions.events.send(one.id, { events: [result(first.use.id!, "entry")] });
+    const second = await toolStage();
+    await client.beta.sessions.events.send(one.id, { events: [result(second.use.id!, "schedule")] });
+    const end = await until("end_turn");
+    clearTimeout(timer);
+    stream.controller.abort();
+    assertStreamIsHistory([...first.events, ...second.events, ...end], await list(one.id), true);
+
+    // A new stream per stage, opened before each send (the benchmark client).
+    const per = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    let s = await client.beta.sessions.events.stream(per.id);
+    await client.beta.sessions.events.send(per.id, { events: [{ type: "user.message", content: [{ type: "text", text: prompt }] }] });
+    const a = await waitTool(s);
+    s = await client.beta.sessions.events.stream(per.id);
+    await client.beta.sessions.events.send(per.id, { events: [result(a.use.id!, "entry")] });
+    const b = await waitTool(s);
+    s = await client.beta.sessions.events.stream(per.id);
+    await client.beta.sessions.events.send(per.id, { events: [result(b.use.id!, "schedule")] });
+    const c = await readUntilIdle(s as never, (ev) => stopReason(ev) === "end_turn");
+    assert.deepEqual(b.events.map((e) => e.type), [
+      "user.custom_tool_result", "session.status_running", "session.thread_status_running",
+      "span.model_request_start", "span.model_request_end", "agent.custom_tool_use",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
+    assertStreamIsHistory([...a.events, ...b.events, ...c], await list(per.id), true);
+  });
+
   it("interrupts a running turn", async () => {
     const session = await client.beta.sessions.create({ agent: { type: "agent", id: agentId, version: 1 }, environment_id: envId });
     assert.equal(session.agent.version, 1);
@@ -514,6 +597,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const listed: StreamEvent[] = [];
     for await (const ev of client.beta.sessions.events.list(session.id)) listed.push(ev as StreamEvent);
     assert.ok(listed.some((e) => e.type === "user.interrupt"));
+    assertStreamIsHistory(waiting, listed);
     assert.equal((await client.beta.sessions.retrieve(session.id)).status, "idle");
     await assert.rejects(
       client.beta.sessions.events.send(session.id, { events: [{ type: "user.custom_tool_result", custom_tool_use_id: (waiting.find((e) => e.type === "agent.custom_tool_use")!).id!, content: [] }] }),
@@ -557,6 +641,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     for await (const ev of client.beta.sessions.events.list(session.id)) listed.push(ev as StreamEvent);
     assert.ok(!listed.some((e) => e.type === "event_start" || e.type === "event_delta"));
     assert.deepEqual(listed.map((e) => e.id), b.map((e) => e.id));
+    assertStreamIsHistory(a, listed, true);
+    assertStreamIsHistory(b, listed, true);
     assert.deepEqual(listed.find((e) => e.type === "agent.message"), message);
 
     // The thread stream takes the same parameter; only agent.message and agent.thinking are accepted.
@@ -634,6 +720,9 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "again" }] }] });
     const turn = await readUntilIdle(threadStream as never);
     assert.ok(turn.some((e) => e.type === "event_delta"));
+    const threadListed: StreamEvent[] = [];
+    for await (const e of client.beta.sessions.threads.events.list(thread.id, { session_id: session.id })) threadListed.push(e as StreamEvent);
+    assertStreamIsHistory(turn, threadListed);
     await assert.rejects(client.beta.sessions.threads.retrieve("sthr_other", { session_id: session.id }), (err: unknown) => err instanceof Anthropic.NotFoundError);
     await assert.rejects(client.beta.sessions.threads.archive(thread.id, { session_id: session.id }), (err: unknown) => err instanceof Anthropic.BadRequestError);
   });
@@ -748,6 +837,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     await client.beta.sessions.events.send(SRC_SESSION.id, { events: [{ type: "user.message", content: [{ type: "text", text: "thanks" }] }] });
     const turn = await readUntilIdle(stream as never);
     assert.deepEqual(turn.map((e) => e.type), TEXT_TURN);
+    const afterTurn: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(SRC_SESSION.id)) afterTurn.push(ev as StreamEvent);
+    assertStreamIsHistory(turn, afterTurn);
+    assert.deepEqual(afterTurn.slice(-turn.length).map((e) => e.id), turn.map((e) => e.id), "the streamed turn ends the list");
 
     // Importing again skips what already exists.
     const again = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
@@ -816,6 +909,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(call.apiKey, "sk-ant-tenant-own-key");
     assert.equal(call.body.model, "claude-haiku-5-5");
     assert.match(JSON.stringify(call.body), /"cache_control":\{"type":"ephemeral"/, "prompt caching is on for the direct path");
+    // The model gets the agent's system prompt (in the runtime's <instructions> section) and the user's text, and
+    // nothing else of the facade's: a session without resources has no mount paths to explain.
+    const system = (call.body.system as Array<{ type: string; text: string }>).map((b) => b.text);
+    assert.deepEqual(system, ["<instructions>\nBe brief.\n</instructions>"]);
+    assert.deepEqual((call.body.messages as Array<{ role: string; content: Array<{ text: string }> }>).map((m) => [m.role, m.content.map((c) => c.text)]), [["user", ["hi"]]]);
 
     // Session usage: Anthropic's input_tokens is the uncached input; cache reads and writes are reported apart.
     const after = await ownClient.beta.sessions.retrieve(session.id);

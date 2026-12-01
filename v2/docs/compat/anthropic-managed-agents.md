@@ -240,8 +240,12 @@ no alarm. These routes return `Server-Timing` with one entry per Durable Object 
 
 The stream subscribes to the agent's own event WebSocket, the hibernatable socket `/v2/agents/:id/events` bridges.
 A frame that can change the session's events (run, tool and input events, compaction, grading) triggers a rebuild.
-Each rebuild reads the history written since the last one (a cursor), the run list and the pending inputs: one
-TenantDO read and three AgentDO reads, all in parallel. Reads are coalesced to at most one per 250 ms, plus one settle
+Each rebuild reads the session document and the run list with the pending inputs (one TenantDO and two AgentDO reads,
+in parallel), then the history written since the last rebuild (a cursor). Runs are read before history, as the event
+list reads them: the agent commits a tool call or an answer before the run reads `input_required` or `completed`, so
+the stream never sends a stop ahead of the tool use or message it follows. A stop whose `event_ids` name a tool use
+the stream has not sent (and that was not in history when it opened) is held for one more rebuild, read at once from
+the same cursor. Reads are coalesced to at most one per 250 ms, plus one settle
 read 600 ms after a wake for writes that land just after the event; a run's end and a stop for input are read at once.
 The socket opens alongside the stream's first reads, and the first rebuild runs once it is up. Buffered events are
 whole messages built from persisted history; the socket's text deltas feed only the previews below. A preview costs
