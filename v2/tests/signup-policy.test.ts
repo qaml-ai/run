@@ -155,8 +155,9 @@ test("signup defaults open while preserving OAuth-only, invite and abuse control
     assert.equal(me.status, 200);
     assert.equal((await me.json() as { tenantId: string }).tenantId, account.tenantId);
     const billing = await worker.fetch("https://signup.test/v2/billing", { headers: { Authorization: `Bearer ${account.apiKey}` } });
-    const credits = await billing.json() as { balanceUsd: number; infraCreditUsd: number };
-    assert.equal(credits.balanceUsd, 5, "concurrent signup grants platform credit once");
+    const credits = await billing.json() as { balanceUsd: number; infraCreditUsd: number; starterCreditUsd: number };
+    assert.equal(credits.balanceUsd, 0);
+    assert.equal(credits.starterCreditUsd, 1, "concurrent signup grants starter credit once");
     assert.equal(credits.infraCreditUsd, 5, "concurrent signup grants infrastructure credit once");
   }
   const changedEmailResponses = await Promise.all(["first", "second"].map(label => oauth(`${label}-provider-race@example.com`, { externalId: "same-provider-changed-email" })));
@@ -169,8 +170,9 @@ test("signup defaults open while preserving OAuth-only, invite and abuse control
   assert.equal(changedEmailAccounts[0].apiKey, changedEmailAccounts[1].apiKey, "both callbacks return the committed console key");
   const changedEmailBilling = await worker.fetch("https://signup.test/v2/billing", { headers: { Authorization: `Bearer ${changedEmailAccounts[0].apiKey}` } });
   assert.equal(changedEmailBilling.status, 200);
-  const changedEmailCredits = await changedEmailBilling.json() as { balanceUsd: number; infraCreditUsd: number };
-  assert.equal(changedEmailCredits.balanceUsd, 5);
+  const changedEmailCredits = await changedEmailBilling.json() as { balanceUsd: number; infraCreditUsd: number; starterCreditUsd: number };
+  assert.equal(changedEmailCredits.balanceUsd, 0);
+  assert.equal(changedEmailCredits.starterCreditUsd, 1);
   assert.equal(changedEmailCredits.infraCreditUsd, 5);
   const passwordInvite = await (await worker.fetch("https://signup.test/_test/invite")).json() as { id: string; code: string };
   assert.equal((await signup("invited-password@example.com", "invite", { inviteCode: passwordInvite.code })).status, 201);

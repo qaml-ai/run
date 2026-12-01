@@ -1,3 +1,4 @@
+import { assertPlatformFunds } from "./starter-credit.ts";
 import { DurableObject } from "cloudflare:workers";
 import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { timingSafeEqual } from "node:crypto";
@@ -365,7 +366,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         );
       }
 
-      const spendLimitUsd = options.spendLimitUsd;
+      let spendLimitUsd = options.spendLimitUsd;
       if (spendLimitUsd !== undefined && (!Number.isFinite(spendLimitUsd) || spendLimitUsd <= 0)) {
         throw new ApiError(402, "insufficient_credits", "Voice call spend limit is exhausted");
       }
@@ -388,15 +389,10 @@ export class VoiceCallDO extends DurableObject<Env> {
         );
       }
 
-      if (key.platform && !platformCreditReserve(this.env, tenant)) {
+      if (key.platform) {
         const profile = await getTenantStub(this.env, tenant).getProfile();
-        if ((profile?.balanceUsd ?? 0) <= 0) {
-          throw new ApiError(
-            402,
-            "insufficient_credits",
-            "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-          );
-        }
+        const available = assertPlatformFunds(profile, undefined, Boolean(platformCreditReserve(this.env, tenant)));
+        if (profile && profile.monthlyCapUsd > 0) spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
       }
 
       const maxMinutes = eleven

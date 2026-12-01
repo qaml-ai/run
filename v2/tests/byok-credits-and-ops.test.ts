@@ -105,7 +105,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
         return;
       }
 
-      // Platform Azure endpoint (should NEVER be reached by $0 Google tenant!)
+      // Mock Azure Responses endpoint for the Luna starter run
       if (url.includes("/openai/v1/responses")) {
         res.setHeader("Content-Type", "text/event-stream");
         res.end(
@@ -145,8 +145,11 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
         CAMELFS_URL: upstreamUrl,
         CAMELFS_DEV_TOKEN: "dev-token",
         DEFAULT_MODEL: "azure/gpt-6.1-terra",
+        AZURE_OPENAI_LUNA_ENDPOINT: upstreamUrl,
+        AZURE_OPENAI_LUNA_API_KEY: "test-luna-key",
         AZURE_OPENAI_SOL_ENDPOINT: upstreamUrl,
         AZURE_OPENAI_SOL_API_KEY: "platform-azure-key",
+        OPENAI_API_KEY: "platform-openai-test",
         ANTHROPIC_API_KEY: "platform-anthropic-key",
       },
       r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "test-media-bucket" }],
@@ -196,7 +199,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
     });
 
   // 1. Provision self-serve tenants across all 3 auth methods with distinct signup sources:
-  //    a) Google self-serve user -> $0 platform LLM credit, $5 BYOK infra-only credit, ref=run-slack
+  //    a) Google self-serve user -> $1 Luna credit, $5 BYOK infra-only credit, ref=run-slack
   const googleRes = await adminReq("/v2/admin/console/oauth-login", {
     method: "POST",
     body: {
@@ -211,7 +214,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const googleUser = (await googleRes.json()) as { tenantId: string; apiKey: string; created: boolean };
   assert.equal(googleUser.created, true);
 
-  //    b) GitHub self-serve user -> $5 platform LLM grant + $5 BYOK infra credit, referrer=news.ycombinator.com
+  //    b) GitHub self-serve user -> $1 Luna credit + $5 BYOK infra credit, referrer=news.ycombinator.com
   const githubRes = await adminReq("/v2/admin/console/oauth-login", {
     method: "POST",
     body: {
@@ -227,7 +230,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const githubUser = (await githubRes.json()) as { tenantId: string; apiKey: string; created: boolean };
   assert.equal(githubUser.created, true);
 
-  //    c) Email self-serve user -> $0 platform LLM credit, $5 BYOK infra credit, direct {}
+  //    c) Email self-serve user -> $1 Luna credit, $5 BYOK infra credit, direct {}
   const emailRes = await adminReq("/v2/admin/console/password-signup", {
     method: "POST",
     body: {
@@ -286,31 +289,21 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
     200,
   );
 
-  // Verify initial balances + infra credits for all 3 self-serve signup types
-  const googleBilling0 = (await (await tenantReq(googleUser.apiKey, "/v2/billing")).json()) as {
-    balanceUsd: number;
-    infraCreditUsd?: number;
-  };
-  assert.equal(googleBilling0.balanceUsd, 0, "Google signup must start at $0 platform LLM credit");
-  assert.equal(googleBilling0.infraCreditUsd, 5, "Google signup must start with $5 BYOK infra credit");
+  for (const user of [googleUser, githubUser, emailUser]) {
+    for (const path of ["/v2/me", "/v2/billing"]) {
+      const response = await tenantReq(user.apiKey, path);
+      assert.equal(response.status, 200);
+      const account = await response.json() as {
+        balanceUsd: number; starterCreditUsd: number; starterCreditModel: string; defaultModel: string; infraCreditUsd?: number;
+      };
+      assert.equal(account.balanceUsd, 0);
+      assert.equal(account.starterCreditUsd, 1);
+      assert.equal(account.starterCreditModel, "azure/gpt-6-luna");
+      assert.equal(account.defaultModel, "azure/gpt-6-luna");
+      if (path === "/v2/billing") assert.equal(account.infraCreditUsd, 5);
+    }
+  }
 
-  const emailBilling0 = (await (await tenantReq(emailUser.apiKey, "/v2/billing")).json()) as {
-    balanceUsd: number;
-    infraCreditUsd?: number;
-  };
-  assert.equal(emailBilling0.balanceUsd, 0, "Email signup must start at $0 platform LLM credit");
-  assert.equal(emailBilling0.infraCreditUsd, 5, "Email signup must start with $5 BYOK infra credit");
-
-  const githubBilling0 = (await (await tenantReq(githubUser.apiKey, "/v2/billing")).json()) as {
-    balanceUsd: number;
-    infraCreditUsd?: number;
-    recent: Array<{ kind: string; amountUsd: number }>;
-  };
-  assert.equal(githubBilling0.balanceUsd, 5, "GitHub signup must receive $5 platform starter grant");
-  assert.equal(githubBilling0.infraCreditUsd, 5, "GitHub signup must also receive $5 BYOK infra credit");
-  assert.equal(githubBilling0.recent[0]?.kind, "grant", "GitHub starter credit must be recorded as kind=grant");
-
-  // 2. $0 Google tenant trying a PLATFORM LLM MUST still get insufficient_credits (cannot use infraCreditUsd!)
   const platAgentRes = await tenantReq(googleUser.apiKey, "/v2/agents/platform-blocked", {
     method: "PUT",
     body: {
@@ -320,13 +313,10 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
       wait: true,
     },
   });
-  assert.equal(platAgentRes.status, 201);
-  const platAgent = (await platAgentRes.json()) as {
-    id: string;
-    run: { status: string; error: { code: string } | null };
-  };
-  assert.equal(platAgent.run.status, "failed");
-  assert.equal(platAgent.run.error?.code, "insufficient_credits");
+  assert.equal(platAgentRes.status, 402);
+  const refused = await platAgentRes.json() as { error: { code: string; message: string } };
+  assert.equal(refused.error.code, "insufficient_credits");
+  assert.match(refused.error.message, /azure\/gpt-6-luna/);
 
   // Verify AgentDO.getOpsRunStats does NOT miscount insufficient_credits failure as a response
   const acctBeforeByok = (await (
@@ -381,8 +371,10 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const googleBilling1 = (await (await tenantReq(googleUser.apiKey, "/v2/billing")).json()) as {
     balanceUsd: number;
     infraCreditUsd?: number;
+    starterCreditUsd: number;
     usage: Array<{ model: string; runsCount: number; costUsd: number }>;
   };
+  assert.equal(googleBilling1.starterCreditUsd, 1);
   assert.equal(googleBilling1.balanceUsd, 0, "BYOK run must NOT debit balanceUsd or drive it negative");
   // ...plus agent time (AGENT_TIME_USD_PER_HOUR of running wall clock, BYOK included): millionths of a dollar for this short run.
   assert.ok(
@@ -422,8 +414,8 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   assert.equal(revenue.tiles.paying_accounts, 0, "Operator/operator_made tenants must NOT count as paying accounts");
   assert.equal(revenue.tiles.buyers.current, 0);
   assert.equal(revenue.spend.paying_charged, 0);
-  assert.equal(revenue.free_credit.accounts, 2, "GitHub starter grant + starter_grant backfill = 2 free credit accounts");
-  assert.equal(revenue.free_credit.given, 10 * 1_000_000);
+  assert.equal(revenue.free_credit.accounts, 4);
+  assert.equal(revenue.free_credit.given, 9 * 1_000_000);
 
   // 6. Verify Acquisition endpoint reads R2 signup_source and populates ref / referrer / direct / not_captured + recorded_since
   const acq = (await (await adminReq("/v2/admin/ops/acquisition?days=30")).json()) as AdminAcquisition;
@@ -440,4 +432,43 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   assert.equal(byKind.get("direct")?.signups, 1);
   assert.equal(byKind.get("not_captured")?.source, "Not captured");
   assert.equal(byKind.get("not_captured")?.signups, 1);
+  let lunaAgentId = "";
+  for (const [key, model] of [["starter-default", undefined], ["starter-alias", "camelrun/default"]] as const) {
+    const response = await tenantReq(githubUser.apiKey, `/v2/agents/${key}`, {
+      method: "PUT", body: { model, prompt: "Say hello", wait: true, builtins: [] },
+    });
+    assert.equal(response.status, 201);
+    const agent = await response.json() as { id: string; model: string; run: { status: string; usage: { costUsd: number } } };
+    lunaAgentId = agent.id;
+    assert.equal(agent.model, "azure/gpt-6-luna");
+    assert.equal(agent.run.status, "completed");
+    assert.ok(agent.run.usage.costUsd > 0);
+  }
+  const afterLuna = await (await tenantReq(githubUser.apiKey, "/v2/billing")).json() as { balanceUsd: number; starterCreditUsd: number; monthSpendUsd: number };
+  assert.equal(afterLuna.balanceUsd, 0);
+  assert.ok(afterLuna.starterCreditUsd < 1 && afterLuna.starterCreditUsd > 0);
+  assert.ok(Math.abs(1 - afterLuna.starterCreditUsd - afterLuna.monthSpendUsd) < 1e-8);
+
+  const freeReport = await (await adminReq("/v2/admin/ops/revenue?days=30")).json() as AdminRevenue;
+  assert.equal(freeReport.free_credit.used, Math.round(afterLuna.monthSpendUsd * 1e6));
+  const speech = { input: "hello", model: "gpt-4o-mini-tts" };
+  const voice = { agent: lunaAgentId, provider: "openai", model: "gpt-realtime-2.1", subject: "test", sdp: "v=0\r\ns=offer\r\n" };
+  const expectBillingError = async (path: string, body: unknown, code: string) => {
+    const response = await tenantReq(githubUser.apiKey, path, { method: "POST", body });
+    assert.equal(response.status, 402);
+    assert.equal((await response.json() as { error: { code: string } }).error.code, code);
+  };
+  await expectBillingError("/v2/speech", speech, "insufficient_credits");
+  await expectBillingError("/v2/voice/calls", voice, "insufficient_credits");
+
+  assert.equal((await adminReq("/v2/admin/ops/account/credits", {
+    method: "POST", body: { tenantId: githubUser.tenantId, amountUsd: 2, refId: "test-funds" },
+  })).status, 200);
+  assert.equal((await adminReq("/v2/admin/ops/account", {
+    method: "PATCH", body: { tenantId: githubUser.tenantId, monthlyCapUsd: afterLuna.monthSpendUsd },
+  })).status, 200);
+  await expectBillingError(`/v2/agents/${lunaAgentId}/runs`, { prompt: "hello", wait: false }, "monthly_cap_exceeded");
+  await expectBillingError("/v2/speech", speech, "monthly_cap_exceeded");
+  await expectBillingError("/v2/voice/calls", voice, "monthly_cap_exceeded");
+
 });

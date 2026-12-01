@@ -25,7 +25,8 @@ export interface BrowserSessionEngineDeps {
   getConfig: () => AgentConfig;
   keyScope: () => string | null;
   cdpEndpoint: () => Promise<CdpEndpoint>;
-  onUsage: (usage: BrowserUsage, ref: string, runId: string | null) => void;
+  admitPaidBrowser: () => Promise<void>;
+  onUsage: (usage: BrowserUsage, ref: string, runId: string | null, ownerRunId: string | null) => void;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   onFilesChanged: (files: string[]) => void;
   onRepoCommit: (tenantId: string, repoId: string, commit: string) => void | Promise<void>;
@@ -60,6 +61,7 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
       }
       return rec ? credentialFromRecord(name, rec, allowLoopback) : null;
     },
+    admitPaidBrowser: d.admitPaidBrowser,
     onUsage: d.onUsage,
     async scheduleReap(at) {
       const existing = d.alarmJobs.get(BROWSER_REAP_JOB);

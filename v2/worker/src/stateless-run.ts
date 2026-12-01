@@ -1,3 +1,4 @@
+import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/egress.ts";
@@ -109,8 +110,11 @@ export async function executeStatelessRun(
   const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
 
   const runId = randomId("run", 8);
-  await getTenantStub(env, tenantId).admitAbuseRun(runId);
-  const model = (body.model || env.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
+  const tenant = getTenantStub(env, tenantId);
+  await tenant.admitAbuseRun(runId);
+  const useDefault = requestsDefaultModel(body.model);
+  const profile = useDefault ? await tenant.getProfile() : undefined;
+  const model = useDefault ? profile?.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : body.model!.trim();
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)
@@ -143,22 +147,13 @@ export async function executeStatelessRun(
   if (ref.provider !== "mock") {
     const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
+    prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
+    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
+    if (!isByok) {
+      admittedBalanceUsd = assertPlatformFunds(profile ?? await tenant.getProfile(), model, Boolean(platformCreditReserve(env, tenantId)));
+    }
     assertPlatformModelPriced(model, isByok, env);
     await assertModelCostResolved(env, tenantId, model, isByok);
-    prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
-    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
-    if (!isByok && !platformCreditReserve(env, tenantId)) {
-      const profile = await getTenantStub(env, tenantId).getProfile();
-      const balanceUsd = profile?.balanceUsd ?? 0;
-      if (balanceUsd <= 0) {
-        throw new ApiError(
-          402,
-          "insufficient_credits",
-          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-        );
-      }
-      admittedBalanceUsd = balanceUsd;
-    }
   }
 
   const toolSchemas: LlmToolSchema[] = customTools.map((t) => ({

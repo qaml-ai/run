@@ -105,6 +105,9 @@ export interface Me {
   tenant: string;
   name: string;
   balanceUsd: number;
+  starterCreditUsd?: number;
+  starterCreditModel?: string;
+  defaultModel?: string;
   tier: string;
   busyAgents: { active: number; limit: number };
   email?: string;
@@ -114,11 +117,18 @@ export interface Me {
 
 export const accountLabel = (tenant: string) => (/^tnt_[0-9a-f]{16}$/.test(tenant) ? undefined : tenant);
 
+/** Use the canonical origin for the public alias and the console origin on other hosts. */
+export function canonicalApiOrigin(): string {
+  if (typeof location === "undefined" || location.hostname === "agents.camelai.dev") return "https://run.camelai.com";
+  return location.origin;
+}
+
 export interface ApiToken {
   id: string;
   name: string;
   prefix: string;
   scopes: string[];
+  current?: boolean;
   createdAt: number;
   lastUsedAt: number | null;
 }
@@ -392,7 +402,12 @@ export interface LedgerEntry {
 
 export interface Billing {
   balanceUsd: number;
+  starterCreditUsd?: number;
+  starterCreditModel?: string;
+  defaultModel?: string;
+  infraCreditUsd?: number;
   monthlyCapUsd: number;
+  monthSpendUsd?: number;
   tier?: string;
   rateLimitRpm?: number;
   busyAgents: { busy: number; limit: number | null };

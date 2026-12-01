@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmButton, CopyButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
-import { api, formatTime, useApi, type Channel, type Definition } from "@/lib/api";
+import { api, canonicalApiOrigin, formatTime, useApi, type Channel, type Definition } from "@/lib/api";
 
 const NONE = "__none__";
 
@@ -166,7 +166,7 @@ export function ChannelsPage() {
             </TableHeader>
             <TableBody>
               {channels.map(channel => {
-                const inboundUrl = `${location.origin}/v2/channels/${channel.id}/inbound`;
+                const inboundUrl = `${canonicalApiOrigin()}/v2/channels/${channel.id}/inbound`;
                 return (
                   <TableRow key={channel.id}>
                     <TableCell>

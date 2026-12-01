@@ -128,7 +128,7 @@ const isParentWaitSettled = (status: string): boolean =>
   status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const EXPECTED_RUN_FAILURES = new Set([
-  "insufficient_credits", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
+  "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
 ]);
 
@@ -138,7 +138,6 @@ export class AgentDO extends DurableObject<Env> {
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
   private preRunHints = new Map<string, StartRunHints>();
-  private runKeyScopes = new Map<string, string | null>();
   private activeRunId: string | null = null;
   private queueDrain: Promise<void> | null = null;
   private inputResumeWork: Promise<RunRecord> | null = null;
@@ -316,7 +315,9 @@ export class AgentDO extends DurableObject<Env> {
         ended_at INTEGER,
         baseline_entry_id INTEGER,
         pi_progress_json TEXT,
-        agent_seg_started_at INTEGER
+        agent_seg_started_at INTEGER,
+        billing_model TEXT,
+        billing_key_scope TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, started_at ASC);
       CREATE TABLE IF NOT EXISTS run_files (
@@ -419,6 +420,14 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (!runColumns.some((column) => column.name === "output_grade_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "billing_model")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_model TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "billing_key_scope")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_key_scope TEXT");
+      this.ctx.storage.sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)
+        WHERE status IN ('queued', 'running', 'input_required')`);
     }
     if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
@@ -1503,12 +1512,21 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(400, "invalid_attachments", "Attachments require a queued turn and a configured repository");
     }
 
-    // Mid-turn steer into an active running Pi turn
     const engine = this.ensurePiEngine();
+    const keyScope = (body.keyScope !== undefined ? body.keyScope : cfg.keyScope)?.trim() || null;
+    try {
+      await engine.assertRunAdmission(cfg, keyScope, hints);
+    } catch (error) {
+      this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+      throw error;
+    }
+
+    // Mid-turn steer into an active running Pi turn
     if (
       whileRunning === "steer" &&
       this.activeRunId &&
       engine.hasActiveRunningTurn() &&
+      keyScope === engine.getActiveKeyScope() &&
       actor === engine.getActiveActor()
     ) {
       this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
@@ -1577,15 +1595,12 @@ export class AgentDO extends DurableObject<Env> {
     ) {
       this.preRunHints.set(runId, hints);
     }
-    if (body.keyScope !== undefined) {
-      this.runKeyScopes.set(runId, body.keyScope);
-    }
 
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)`,
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
         runId,
         idempotencyKey,
         whileRunning,
@@ -1597,6 +1612,7 @@ export class AgentDO extends DurableObject<Env> {
         spendLimitUsd ?? null,
         actor ?? null,
         outputSchemaRetries,
+        keyScope,
       );
       if (files.length > 0) {
         this.ctx.storage.sql.exec(
@@ -1647,10 +1663,11 @@ export class AgentDO extends DurableObject<Env> {
               prompt: string;
               output_schema_json: string | null;
               max_steps: number;
+              billing_key_scope: string | null;
               spend_limit_usd: number | null;
               actor: string | null;
             }>(
-              `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
+              `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
             )
             .toArray();
         let queued = readQueued();
@@ -1666,7 +1683,7 @@ export class AgentDO extends DurableObject<Env> {
         }
 
         const primary = queued[0]!;
-        const firstIndividual = queued.findIndex((run) => !canBatch(run));
+        const firstIndividual = queued.findIndex((run) => !canBatch(run) || run.billing_key_scope !== primary.billing_key_scope);
         const followers =
           cfg.queue.mode === "batch" && firstIndividual !== 0
             ? queued.slice(1, firstIndividual === -1 ? undefined : firstIndividual)
@@ -1684,7 +1701,6 @@ export class AgentDO extends DurableObject<Env> {
               this.preRunHints.delete(f.id);
               this.releaseUnusedPreacquiredHint(cfg.tenantId, followerHints);
             }
-            this.runKeyScopes.delete(f.id);
             this.ctx.storage.sql.exec(
               `UPDATE runs SET status = 'running', batched_into = ?1 WHERE id = ?2`,
               primary.id,
@@ -1700,6 +1716,7 @@ export class AgentDO extends DurableObject<Env> {
             ? (JSON.parse(primary.output_schema_json) as Record<string, unknown>)
             : null,
           primary.max_steps,
+          primary.billing_key_scope,
           followers.map((f) => f.id),
         );
       }
@@ -1720,6 +1737,7 @@ export class AgentDO extends DurableObject<Env> {
     prompt: string,
     outputSchema: Record<string, unknown> | null,
     maxSteps: number,
+    keyScope: string | null,
     batchedFollowerIds: string[],
   ): Promise<void> {
     const cfg = this.requireConfig();
@@ -1729,8 +1747,6 @@ export class AgentDO extends DurableObject<Env> {
     this.activeRunId = runId;
     const hints = this.preRunHints.get(runId);
     this.preRunHints.delete(runId);
-    const keyScope = this.runKeyScopes.get(runId);
-    this.runKeyScopes.delete(runId);
 
     try {
       if (hints?.preacquiredSlot) {
@@ -3889,7 +3905,7 @@ export class AgentDO extends DurableObject<Env> {
         },
         runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
         runCommitStep: (msg) => engine.executeCommitStep(msg),
-        runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6)),
+        runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun),
       },
       {
         env: this.env,
@@ -3995,7 +4011,6 @@ export class AgentDO extends DurableObject<Env> {
       this.storageGeneration++;
       this.cachedConfig = null;
       this.preRunHints.clear();
-      this.runKeyScopes.clear();
       this.lastDreamedSeq = 0;
       this.lastIdleCompactedSeq = 0;
       this.dreamFailures = 0;

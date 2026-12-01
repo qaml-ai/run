@@ -1,41 +1,19 @@
 ---
 name: create-first-agent
-description: Create a first camelRun agent from a plain-language description, try it with a message, and explain how to keep using it. Use when someone wants to build, set up or try an AI agent on camelRun, or asks how to get started with camelRun.
+description: Create a durable camelRun v2 agent from a plain-language description, send its first message, and show the reply. Use when someone wants to build, set up, or try an agent on camelRun.
 ---
 
-Help the person create a working camelRun agent and see it answer, in a few steps. Their explicit instructions
-take priority over this workflow: skip or change steps when they ask.
+1. Call `whoami({})` to verify the connected account and see its model and balance. If authentication is required, ask the person to connect camelRun. Use `get_billing({})` only when the connection uses an API key with billing access. OAuth connections can use `whoami` and the [console](https://run.camelai.com/console) for account information.
+2. If the job is unclear, ask what the agent should do. Choose a short key, such as `news-digest`, and a few sentences of `instructions` that describe the job, tone, and limits. Use `list_agents({ prefix: key })` and check for an exact match, following `cursor` if needed. Reuse an existing key when the person wants to update that agent and choose a fresh key when they want a new one. Keys can be up to 80 characters.
+3. Call `upsert_agent({ key, instructions })` to use the account default for a new agent. To choose a different `model`, use `list_models({ available: true })` for model IDs. Add the `builtins` the job needs, such as `web_search` for searching, `web_fetch` for fetching pages, or `human` for asking the person a question or requesting approval.
+4. Call `send_message({ agent: key, message })` with a prompt that shows the agent doing its job. The tool waits for the turn by default. Pass `wait: false` when you want to follow it asynchronously.
+   - `queued` or `running`: use `get_run({ agent: key, runId })` with the returned `runId`. You can also pass `wait: true` to wait for the run to settle.
+   - `input_required`: show the returned `inputs` to the person. After they respond, call `answer_input({ agent: key, inputId, answer })` for a question, or `answer_input({ agent: key, inputId, approved })` for an approval. Use the input's `id` as `inputId`.
+   - `completed`: show the agent's returned `text` as written. For a failed or cancelled run, show the available status and error.
+5. Tell the person the agent's key and where to find it in the [console](https://run.camelai.com/console). `send_message` with that key continues its conversation. Use `configure_agent({ agent: key, instructions })` to change its instructions while keeping history.
 
-1. Call `whoami` to confirm which camelRun account is connected and its default model. If the call fails because
-   the account is not connected, ask them to connect camelRun and stop.
-2. Work out what the agent is for. If the request doesn't say, ask one short question, such as "What should the
-   agent do, and who will talk to it?". Don't ask for anything else up front.
-3. Choose, and tell them in one line:
-   - a key: 1 to 80 lowercase letters, digits and hyphens that name the agent (for example `news-digest`). The same
-     key is the same agent, so check `list_agents` first and pick another key if it is taken, unless they want to
-     change that agent.
-   - built-in tools, only the ones the job needs: `web_search` and `web_fetch` to look things up on the web,
-     `schedule` to wake itself later, `ask_user` to ask a person before acting.
-   - a system prompt of a few sentences: the agent's job, its audience, its tone and what it must not do.
-   Use the account's default model unless they ask for another; `list_models` shows the choices.
-4. Call `create_agent` with the key, system prompt and built-ins.
-5. Call `run_agent` with a first message that shows the agent doing its job, and show the reply as the agent wrote
-   it. Never write or improve the agent's reply yourself.
-   - `running`: call `get_run` with the `requestId` until it ends.
-   - `input_required`: show the person the agent's question or approval, and call `answer_input` only with what
-     they decided.
-   - `failed`: show the error and suggest a fix, such as another model.
-6. Finish with how to keep going: message it again by its key, change it with `configure_agent`, schedule it with
-   `add_schedule`, and see it in the console at https://run.camelai.com/console. It keeps its history until
-   deleted.
+For a reusable template, call `upsert_definition({ slug, instructions })` with any requested `model` or `builtins`. Create an agent from it with `upsert_agent({ key, definition: slug })`. Use `read_docs({ topic: "agents" })` for details.
 
-When they want the same configuration for several agents, or kept in a repository, write an agent.yaml manifest and
-deploy it with `deploy` (call `read_docs` with `guides/definitions.md` for its fields), using `dryRun` first.
+When the person asks for a schedule, use `add_schedule({ agent: key, prompt, cron, timeZone })` for a five-field cron expression, or pass `intervalSeconds` or `runAt` instead of `cron`. Cron defaults to UTC. Use `read_docs({ topic: "schedules" })` for details.
 
-Rules:
-
-- Never ask for, repeat or put credentials (API keys, tokens, passwords) in a manifest or a message. If the agent
-  needs a tool server that takes a secret, explain that it is deployed with the camelrun CLI (`camelrun deploy`),
-  which reads secrets from its environment, and point to https://run.camelai.com/docs/reference/cli.md.
-- Delete agents, definitions or schedules only when the person asks, one at a time, after they confirm.
-- Only act on the connected account. You can't see or change anyone else's agents.
+Use `read_docs({ topic: "mcp" })` for the tool reference, or call `read_docs({})` for the topic index. Keep credentials out of chat and tool arguments. Act only in the connected account and confirm destructive changes with the person.

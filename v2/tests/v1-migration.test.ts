@@ -72,7 +72,7 @@ const index: V1ExportIndex = {
     "github:4242": ["bob-gh"], "github_login:bob-gh": ["bob-gh"], "email:bob@example.com": ["bob-email"],
     "email:carol@example.com": ["carol-email"], "github_login:carol-login": ["carol-email"],
     "github:777": ["dave-gh"], "github:555": ["race"], "github:600": ["fay-gh"], "email:fay@example.com": ["fay-email"], "github:888": ["erin-gh"],
-    "email:farm@example.com": [FARM],
+    "email:farm@example.com": [FARM], "email:excluded-password@example.com": [FARM],
     "google:g-farm": [FARM], [`v1_tenant:${FARM}`]: [FARM], "google:g-hand": [HAND], [`v1_tenant:${HAND}`]: [HAND],
   },
   tenants: Object.fromEntries(records.map(r => [r.v1Tenant, { status: r.status, ...(r.premigratedTo ? { premigratedTo: r.premigratedTo } : {}), paidUsd: r.credit.paidRemainingUsd, freeUsd: r.credit.freeRemainingUsd }])),
@@ -119,8 +119,8 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     assert.equal(first.created, true);
     assert.equal(first.v1Migrated, true);
     const s = await state(first.tenantId);
-    // $12 paid in full + $3.50 free grant (Google sign-ups get no v2 starter credit).
-    assert.equal(s.balanceUsd, 15.5);
+    // The $12 paid balance transfers. The v2 starter bucket prevents a second free grant.
+    assert.equal(s.balanceUsd, 12);
     assert.deepEqual(s.definitions.map(d => d.slug).sort(), ["old-model", "researcher"]);
     const old = s.definitions.find(d => d.slug === "old-model")!;
     assert.equal(old.config.modelNeedsChoosing, "openrouter/apodex/apodex-1.1-mini:free");
@@ -134,7 +134,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
 
     const n = await notice(first.apiKey);
     assert.equal(n?.entries.length, 1);
-    assert.equal(n!.entries[0].creditUsd, 15.5);
+    assert.equal(n!.entries[0].creditUsd, 12);
     assert.ok((n!.entries[0].modelsToChoose as string[]).some(m => m.includes("old-model")));
     assert.ok((n!.entries[0].secretsToReenter as string[]).some(m => m.includes("Inbound")));
     assert.ok((n!.entries[0].secretsToReenter as string[]).includes("Webhook to hooks.example.com: recreate it in v2"));
@@ -153,7 +153,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     const rerun = await json<{ outcomes: Array<{ result: string }> }>(await admin(`/v2/admin/ops/v1-migration/${ALICE}`, { v2TenantId: first.tenantId }));
     assert.deepEqual(rerun.outcomes.map(o => o.result), ["already"]);
     const after = await state(first.tenantId);
-    assert.equal(after.balanceUsd, 15.5);
+    assert.equal(after.balanceUsd, 12);
     assert.equal(after.agents.length, 2);
     assert.equal(after.webhooks.length, 0);
 
@@ -167,13 +167,13 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     // The person already made an agent in v2 with a key the v1 account also used.
     await json(await call("/v2/agents/taken", { method: "PUT", body: { instructions: "mine" }, headers: { Authorization: `Bearer ${existing.apiKey}` } }), 201);
     const before = await state(existing.tenantId);
-    assert.equal(before.balanceUsd, 5, "GitHub starter credit");
+    assert.equal(before.balanceUsd, 0, "the Luna grant is separate from cash");
     const mine = before.agents.find(a => a.key === "taken")!;
     const merged = await json<Login>(await login({ provider: "github", externalId: "777", email: "dave@example.com", login: "dave-gh" }));
     assert.equal(merged.tenantId, existing.tenantId);
     assert.equal(merged.v1Migrated, true);
     const s = await state(existing.tenantId);
-    assert.equal(s.balanceUsd, 5 + 9, "paid moves in full; the free grant does not stack on the v2 starter credit");
+    assert.equal(s.balanceUsd, 9, "paid moves in full; the free grant does not stack on the v2 starter credit");
     assert.deepEqual(s.agents.map(a => a.key).sort(), ["fresh", "taken"]);
     assert.equal(s.agents.find(a => a.key === "taken")!.id, mine.id, "the person's own v2 agent is kept, not overwritten");
   });
@@ -184,7 +184,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     const linked = await json<Login>(await login({ provider: "github", externalId: "4242", email: "bob@example.com", login: "bob-gh" }));
     assert.equal(linked.tenantId, bob.tenantId);
     // Starter credit already received: no v1 grants, but $2 paid from bob-email.
-    assert.equal((await state(bob.tenantId)).balanceUsd, 5 + 2);
+    assert.equal((await state(bob.tenantId)).balanceUsd, 2);
 
     // Another account cannot take what bob's account already claimed.
     const other = await json<Login>(await login({ provider: "google", externalId: "g-new-bob", email: "bob2@example.com", login: "bob2@example.com" }));
@@ -192,13 +192,12 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     assert.deepEqual(taken.results, ["elsewhere", "elsewhere"]);
     assert.equal((await state(other.tenantId)).balanceUsd, 0);
 
-    // A Google account (no starter credit) signed in with another email links its GitHub identity: two v1
-    // accounts' unused grants (4 + 3) together stay within the $5 cap.
+    // Both v1 accounts link, and the existing Google starter grant prevents a second grant.
     const fay = await json<Login>(await login({ provider: "google", externalId: "g-fay", email: "fay-google@example.com", login: "fay-google@example.com" }));
     assert.equal((await state(fay.tenantId)).balanceUsd, 0);
     const viaLink = await json<{ matched: number; results: string[] }>(await admin("/v2/admin/console/v1-link", { tenantId: fay.tenantId, provider: "github", externalId: "600", verifiedEmails: ["fay@example.com"] }));
     assert.deepEqual(viaLink.results, ["migrated", "migrated"]);
-    assert.equal((await state(fay.tenantId)).balanceUsd, 5);
+    assert.equal((await state(fay.tenantId)).balanceUsd, 0);
 
     const carolV2 = await json<Login>(await login({ provider: "google", externalId: "g-carol", email: "carol-other@example.com", login: "carol-other@example.com" }));
     // A matching GitHub username alone, or an unverified email, never merges.
@@ -206,7 +205,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     assert.equal(byLogin.matched, 0);
     const proven = await json<{ matched: number; results: string[] }>(await admin("/v2/admin/console/v1-link", { tenantId: carolV2.tenantId, provider: "github", externalId: "999", verifiedEmails: ["carol@example.com"] }));
     assert.deepEqual(proven.results, ["migrated"]);
-    assert.equal((await state(carolV2.tenantId)).balanceUsd, 2);
+    assert.equal((await state(carolV2.tenantId)).balanceUsd, 0);
   });
 
   await t.test("excluded accounts get nothing, no starter or infra credit, no banner", async () => {
@@ -215,6 +214,16 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     const s = await state(farm.tenantId);
     assert.equal(s.balanceUsd, 0);
     assert.equal(s.infraCreditUsd, 0);
+    const billing = async (apiKey: string) => json<{ starterCreditUsd: number; infraCreditUsd?: number }>(
+      await call("/v2/billing", { headers: { Authorization: `Bearer ${apiKey}` } }),
+    );
+    assert.equal((await billing(farm.apiKey)).starterCreditUsd, 0);
+    const excludedPassword = await json<Login>(await admin("/v2/admin/console/password-signup", {
+      email: "excluded-password@example.com", password: "excluded-test-password",
+    }), 201);
+    const passwordBilling = await billing(excludedPassword.apiKey);
+    assert.equal(passwordBilling.starterCreditUsd, 0);
+    assert.equal(passwordBilling.infraCreditUsd ?? 0, 0);
     assert.equal(await notice(farm.apiKey), null);
     assert.equal((await json<{ state: string; v2Tenant: string | null }>(await call(`/_test/claim/${FARM}`))).state, "excluded");
     const github = await json<Login>(await login({ provider: "github", externalId: "31337", email: "farm@example.com", login: "farm-gh" }));
@@ -226,6 +235,11 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
   await t.test("already-migrated accounts are recorded as claimed and not re-granted", async () => {
     const hand = await json<Login>(await login({ provider: "google", externalId: "g-hand", email: "hand@example.com", login: "hand@example.com" }));
     assert.equal((await state(hand.tenantId)).balanceUsd, 0);
+    const billing = await json<{ starterCreditUsd: number; infraCreditUsd?: number }>(
+      await call("/v2/billing", { headers: { Authorization: `Bearer ${hand.apiKey}` } }),
+    );
+    assert.equal(billing.starterCreditUsd, 0);
+    assert.equal(billing.infraCreditUsd ?? 0, 0);
     const claim = await json<{ state: string; v2Tenant: string }>(await call(`/_test/claim/${HAND}`));
     assert.deepEqual([claim.state, claim.v2Tenant], ["manual", "tnt_handdone00000000"]);
   });
@@ -245,7 +259,7 @@ test("v1 account migration: claims once at sign-in, merges, links, caps grants, 
     const migrated = results.flatMap(r => r.outcomes).filter(o => o.result === "migrated");
     assert.equal(migrated.length, 1, JSON.stringify(results));
     const balances = [await state(a.tenantId), await state(b.tenantId)].map(s => s.balanceUsd);
-    assert.deepEqual(balances.sort(), [0, 8], "paid 7 + free 1 once, in one tenant");
+    assert.deepEqual(balances.sort(), [0, 7], "the paid balance transfers once");
   });
 
   await t.test("operator claim for a person who has not signed up links their identity", async () => {

@@ -78,7 +78,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           </h1>
           {shown === "signin" && (
             <p className="text-muted-foreground text-sm text-balance">
-              Sign in to manage your agents, model keys and API keys.
+              Sign in or create an account to host durable agents.
             </p>
           )}
         </div>
@@ -123,7 +123,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               </PixelButton>
             )}
             <p className="text-muted-foreground text-center text-xs text-balance">
-              {needsInvite ? "New accounts require an operator-issued invite code." : "Signup with GitHub or Google requires a verified email address."}
+              {needsInvite
+                ? "New accounts require an operator-issued invite code."
+                : <>New accounts include <span className="font-mono">$1</span> starter credit — no card required.</>}
             </p>
           </div>
         )}
@@ -132,7 +134,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           <>
             {providers && (
               <div className="text-muted-foreground flex items-center gap-3 text-xs">
-                <Separator className="flex-1" />or<Separator className="flex-1" />
+                <Separator className="flex-1" />or email<Separator className="flex-1" />
               </div>
             )}
             {shown === "signup" && methods.data?.signup ? (
@@ -144,7 +146,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               <p className="text-muted-foreground text-center text-sm">
                 {shown === "signin" ? (
                   <>
-                    New to camelRun?{" "}
+                    Prefer email?{" "}
                     <button
                       type="button"
                       className="text-foreground underline underline-offset-4"

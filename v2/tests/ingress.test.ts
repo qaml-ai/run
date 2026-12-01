@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 import worker from "../ingress/index.ts";
 
-test("dispatches v2 API, voice, webhook, channel, and WebSocket requests directly to V2", async t => {
+test("dispatches native, compatibility, and Hosted MCP requests directly to V2 on both API hosts", async t => {
   const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
   const nativeResponse = new Response(JSON.stringify({ ok: true }), { status: 200 });
   const native = t.mock.fn(async (_request: Request) => nativeResponse);
@@ -11,7 +13,7 @@ test("dispatches v2 API, voice, webhook, channel, and WebSocket requests directl
   const cases: Array<[string, RequestInit?]> = [
     ["/v2"],
     ["/v2/health"],
-    ["/v2/agents/example/runs", { method: "POST", body: "{\"text\":\"test\"}" }],
+    ["/v2/agents/example/runs", { method: "POST", body: "{\"prompt\":\"test\"}" }],
     ["/v2/agents/example/ws", { headers: { upgrade: "websocket" } }],
     ["/v2/webhooks", { method: "POST", body: "{}" }],
     ["/v2/channels/ch_123/inbound", { method: "POST", body: "{}" }],
@@ -19,14 +21,24 @@ test("dispatches v2 API, voice, webhook, channel, and WebSocket requests directl
     ["/v2/voice/calls", { method: "POST", body: "{}" }],
     ["/v2/voice/providers/elevenlabs/post-call", { method: "POST", body: "{}" }],
     ["/v2/voice/providers/elevenlabs/tools/ask_agent", { method: "POST", body: "{}" }],
+    ["/anthropic/v1"],
+    ["/anthropic/v1/agents"],
+    ["/openai/v1"],
+    ["/openai/v1/agents"],
+    ["/agentcore"],
+    ["/agentcore/memories/fixture/actors?maxResults=2", { method: "POST", body: "{}" }],
+    ["/mcp", { method: "POST", body: "{}" }],
   ];
 
-  for (const [path, init] of cases) {
-    const request = new Request("https://run.camelai.com" + path, init);
-    assert.equal(await worker.fetch(request, env), nativeResponse, path);
-    assert.equal(native.mock.calls.at(-1)?.arguments[0], request);
+  const hosts = ["run.camelai.com", "agents.camelai.dev"];
+  for (const host of hosts) {
+    for (const [path, init] of cases) {
+      const request = new Request(`https://${host}${path}`, init);
+      assert.equal(await worker.fetch(request, env), nativeResponse, request.url);
+      assert.equal(native.mock.calls.at(-1)?.arguments[0], request);
+    }
   }
-  assert.equal(native.mock.callCount(), cases.length);
+  assert.equal(native.mock.callCount(), cases.length * hosts.length);
   assert.equal(origin.mock.callCount(), 0);
 });
 
@@ -53,7 +65,54 @@ test("returns HTTP 410 V1_OPERATION_RETIRED for retired legacy API paths on API 
       const response = await worker.fetch(new Request(`https://${host}${path}`), env);
       assert.equal(response.status, 410, `${host}${path}`);
       assert.equal(response.headers.get("cache-control"), "no-store");
-      assert.equal(((await response.json()) as { code: string }).code, "V1_OPERATION_RETIRED");
+      const { error, ...body } = await response.json() as Record<string, string>;
+      assert.deepEqual(body, {
+        code: "V1_OPERATION_RETIRED",
+        migration_guide: "https://camelai.com/docs/camelrun/v1-to-v2",
+        docs: "https://camelai.com/docs/camelrun/overview",
+        api: "https://run.camelai.com/v2",
+        skill: "https://run.camelai.com/SKILL.md",
+      });
+      assert.ok(error.includes(body.migration_guide));
+    }
+  }
+  assert.equal(native.mock.callCount(), 0);
+  assert.equal(origin.mock.callCount(), 0);
+});
+
+test("serves the bundled v2 onboarding documents on both API hosts", async (t) => {
+  const docs = [
+    { path: "/SKILL.md", type: "text/markdown" },
+    { path: "/llms-full.txt", type: "text/plain" },
+  ];
+  const sources = new Map(docs.map(({ path }) => {
+    const file = new URL(`../../docs${path}`, import.meta.url);
+    return [file.href, readFileSync(file, "utf8")];
+  }));
+  // Wrangler handles these text imports in the deployed Worker.
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      const content = sources.get(url);
+      if (content === undefined) return nextLoad(url, context);
+      return { format: "module", shortCircuit: true, source: `export default ${JSON.stringify(content)};` };
+    },
+  });
+  t.after(() => hooks.deregister());
+
+  const origin = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 599 }));
+  const native = t.mock.fn(async (_request: Request) => new Response(null));
+  const env = { V2: { fetch: native } };
+  for (const host of ["run.camelai.com", "agents.camelai.dev"]) {
+    for (const { path, type } of docs) {
+      for (const method of ["GET", "HEAD"]) {
+        const response = await worker.fetch(new Request(`https://${host}${path}`, { method }), env);
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("content-type"), `${type}; charset=utf-8`);
+        assert.equal(response.headers.get("cache-control"), "public, max-age=300");
+        const source = sources.get(new URL(`../../docs${path}`, import.meta.url).href);
+        assert.equal(await response.text(), method === "GET" ? source : "");
+      }
+      assert.equal((await worker.fetch(new Request(`https://${host}${path}`, { method: "POST" }), env)).status, 404);
     }
   }
   assert.equal(native.mock.callCount(), 0);
@@ -73,7 +132,17 @@ test("handles API-host root/docs redirects, health, and 404 without hitting dead
   assert.equal(health.status, 200);
   assert.equal(native.mock.callCount(), 1);
 
-  for (const url of ["https://run.camelai.com/v20", "https://agents.camelai.dev/unknown"]) {
+  const llms = await worker.fetch(new Request("https://run.camelai.com/llms.txt"), env);
+  assert.equal(llms.status, 302);
+  assert.equal(llms.headers.get("location"), "https://camelai.com/docs/llms.txt");
+
+  for (const url of [
+    "https://run.camelai.com/v20",
+    "https://agents.camelai.dev/unknown",
+    "https://agents.camelai.dev/anthropic/v10",
+    "https://agents.camelai.dev/openai/v10",
+    "https://agents.camelai.dev/agentcore-example",
+  ]) {
     const response = await worker.fetch(new Request(url), env);
     assert.equal(response.status, 404, url);
   }

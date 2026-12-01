@@ -8,8 +8,8 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { CodeBlock, CopyButton, ErrorAlert, LearnMore } from "@/components/common";
-import { api, type AgentSummary, type RunRecord } from "@/lib/api";
-import { PLAYGROUND_KEY, type Step, type useOnboarding } from "@/lib/onboarding";
+import { api, canonicalApiOrigin, formatUsd, type AgentSummary, type Billing, type RunRecord } from "@/lib/api";
+import { PLAYGROUND_KEY, userTokens, type Step, type useOnboarding } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -83,7 +83,7 @@ export function StepCard({
 
 /** Quickstart snippets targeting CamelRun v2 (`/v2/*`) and `cr_live_*` keys. */
 export function snippets(url: string, key?: string) {
-  const env = `export CAMELAI_API_KEY=${key ?? "cr_live_...   # create a key in step 2"}`;
+  const env = `export CAMELRUN_API_KEY=${key ?? "cr_live_...   # create a key in step 2"}`;
   return {
     install: {
       typescript: env,
@@ -93,68 +93,106 @@ export function snippets(url: string, key?: string) {
     typescript: `// agent.mjs: run with node agent.mjs
 const BASE = "${url}";
 const headers = {
-  Authorization: \`Bearer \${process.env.CAMELAI_API_KEY}\`,
+  Authorization: \`Bearer \${process.env.CAMELRUN_API_KEY}\`,
   "Content-Type": "application/json",
 };
 
-// Upsert a keyed durable agent (same key = same agent & history)
-const agent = await fetch(\`\${BASE}/v2/agents/quickstart\`, {
+// Upsert a keyed durable agent (uses azure/gpt-6-luna automatically on starter credit)
+const agentRes = await fetch(\`\${BASE}/v2/agents/quickstart\`, {
   method: "PUT",
   headers,
   body: JSON.stringify({
     instructions: "You are a concise assistant.",
     builtins: ["files", "web_fetch"],
   }),
-}).then(r => r.json());
+});
+const agent = await agentRes.json();
+if (!agentRes.ok) throw new Error(agent.error?.message ?? \`HTTP \${agentRes.status}\`);
 
 // Run a turn and wait for the completed result
-const run = await fetch(\`\${BASE}/v2/agents/\${agent.id}/runs\`, {
+const runRes = await fetch(\`\${BASE}/v2/agents/\${agent.id}/runs\`, {
   method: "POST",
   headers,
   body: JSON.stringify({
     prompt: "Write a haiku about durable agents.",
     wait: true,
   }),
-}).then(r => r.json());
+});
+const run = await runRes.json();
+if (!runRes.ok || run.error) throw new Error(run.error?.message ?? \`HTTP \${runRes.status}\`);
 
 console.log(run.text);`,
     python: `# agent.py: run with python agent.py
 import os, httpx
 
 BASE = "${url}"
-headers = {"Authorization": f"Bearer {os.environ['CAMELAI_API_KEY']}"}
+headers = {"Authorization": f"Bearer {os.environ['CAMELRUN_API_KEY']}"}
 
 with httpx.Client(base_url=BASE, headers=headers, timeout=120) as client:
-    agent = client.put("/v2/agents/quickstart", json={
+    agent_res = client.put("/v2/agents/quickstart", json={
         "instructions": "You are a concise assistant.",
         "builtins": ["files", "web_fetch"],
-    }).json()
+    })
+    agent_res.raise_for_status()
+    agent = agent_res.json()
 
-    run = client.post(f"/v2/agents/{agent['id']}/runs", json={
+    run_res = client.post(f"/v2/agents/{agent['id']}/runs", json={
         "prompt": "Write a haiku about durable agents.",
         "wait": True,
-    }).json()
+    })
+    run_res.raise_for_status()
+    run = run_res.json()
+    if run.get("error"):
+        raise SystemExit(run["error"]["message"])
     print(run["text"])`,
-    rest: `BASE=${url}; AUTH="Authorization: Bearer $CAMELAI_API_KEY"
+    rest: `BASE=${url}; AUTH="Authorization: Bearer $CAMELRUN_API_KEY"
 
-# Upsert a keyed durable agent
-curl -s -X PUT $BASE/v2/agents/quickstart -H "$AUTH" -H "Content-Type: application/json" \\
-  -d '{"instructions": "You are a concise assistant."}' | jq .
+# Upsert a keyed durable agent (uses azure/gpt-6-luna automatically on starter credit)
+curl -sS -X PUT $BASE/v2/agents/quickstart -H "$AUTH" -H "Content-Type: application/json" \\
+  -d '{"instructions": "You are a concise assistant.", "builtins": ["files", "web_fetch"]}' | jq .
 
 # Send a prompt and wait for completion
-curl -s -X POST $BASE/v2/agents/quickstart/runs -H "$AUTH" -H "Content-Type: application/json" \\
+curl -sS -X POST $BASE/v2/agents/quickstart/runs -H "$AUTH" -H "Content-Type: application/json" \\
   -d '{"prompt": "Write a haiku about durable agents.", "wait": true}' | jq -r '.text // .error.message'`,
   };
 }
 
 export const PLAYGROUND_PROMPT = "In three short sentences, explain what a durable agent is. Then write a haiku about one.";
 
-export function Playground({ agents, onRan }: { agents?: AgentSummary[]; onRan: () => void }) {
+export function playgroundDescription(billing?: Billing): ReactNode {
+  const starterOnly = !!billing && billing.balanceUsd <= 0 && (billing.starterCreditUsd ?? 0) > 0;
+  if (starterOnly) {
+    const model = billing.starterCreditModel ?? "azure/gpt-6-luna";
+    return (
+      <>
+        No code: runs on <span className="font-mono">{model}</span> with your{" "}
+        <span className="font-mono">{formatUsd(billing.starterCreditUsd ?? 0)}</span> starter credit (hundreds of runs, no card needed).
+      </>
+    );
+  }
+  return (
+    <>
+      No code: runs your prompt on a durable agent keyed <span className="font-mono">playground</span> on your account&apos;s default model.
+    </>
+  );
+}
+
+export function Playground({
+  billing,
+  agents,
+  onRan,
+}: {
+  billing?: Billing;
+  agents?: AgentSummary[];
+  onRan: () => void;
+}) {
   const [draft, setDraft] = useState(PLAYGROUND_PROMPT);
   const [busy, setBusy] = useState(false);
   const [reply, setReply] = useState<string>();
   const [agentId, setAgentId] = useState<string>();
   const [error, setError] = useState<string>();
+  const starterOnly = !!billing && billing.balanceUsd <= 0 && (billing.starterCreditUsd ?? 0) > 0;
+  const starterModel = billing?.starterCreditModel ?? "azure/gpt-6-luna";
 
   async function run(event: FormEvent) {
     event.preventDefault();
@@ -167,6 +205,7 @@ export function Playground({ agents, onRan }: { agents?: AgentSummary[]; onRan: 
         const created = await api<{ id: string }>(`/v2/agents/${PLAYGROUND_KEY}`, {
           method: "PUT",
           body: {
+            ...(starterOnly ? { model: starterModel } : {}),
             instructions: "You are a friendly, concise assistant answering in the camelRun console's playground.",
             builtins: [],
           },
@@ -270,14 +309,23 @@ function CreateKey({ count, created, onCreated }: { count: number; created?: str
   );
 }
 
-export function CodePath({ onboarding }: { onboarding: ReturnType<typeof useOnboarding> }) {
+export function CodePath({
+  billing,
+  onboarding,
+  onBillingChange,
+}: {
+  billing?: Billing;
+  onboarding: ReturnType<typeof useOnboarding>;
+  onBillingChange?: () => void;
+}) {
   const [key, setKey] = useState<string>();
-  const url = location.origin;
+  const url = canonicalApiOrigin();
   const code = snippets(url, key);
   const [tryStep, keyStep, codeStep] = onboarding.code;
   const reload = () => {
     void onboarding.agents.reload();
     void onboarding.usage.reload();
+    onBillingChange?.();
   };
 
   return (
@@ -287,9 +335,9 @@ export function CodePath({ onboarding }: { onboarding: ReturnType<typeof useOnbo
         n={1}
         title={tryStep.label}
         done={tryStep.done}
-        description="No code: this creates an agent keyed playground on your account's default model and runs your prompt."
+        description={playgroundDescription(billing)}
       >
-        <Playground agents={onboarding.agentList} onRan={reload} />
+        <Playground billing={billing} agents={onboarding.agentList} onRan={reload} />
       </StepCard>
       <StepCard
         n={2}
@@ -298,7 +346,7 @@ export function CodePath({ onboarding }: { onboarding: ReturnType<typeof useOnbo
         description={<>Your application uses a <span className="font-mono">cr_live_*</span> key to create and run agents. <LearnMore page="authentication" /></>}
       >
         <CreateKey
-          count={onboarding.tokenList?.length ?? 0}
+          count={userTokens(onboarding.tokenList).length}
           created={key}
           onCreated={token => {
             setKey(token);
@@ -343,7 +391,7 @@ export function NextSteps({ children }: { children?: ReactNode }) {
       <CardHeader>
         <CardTitle>What&apos;s next</CardTitle>
         <CardDescription>
-          Explore the rest of the CamelRun v2 documentation, or read it in Markdown at <a className="underline underline-offset-4" href="/llms.txt">/llms.txt</a>.
+          Explore the rest of the camelRun v2 documentation, or read it in Markdown at <a className="underline underline-offset-4" href="/llms.txt">/llms.txt</a>.
         </CardDescription>
       </CardHeader>
       <CardContent>

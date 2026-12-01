@@ -1077,6 +1077,7 @@ export interface BillingUsageEvent {
   costUsd: number;
   stopReason: string;
   kind?: "response" | "compaction";
+  standaloneCompaction?: { isByok: boolean };
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
   reasoningRetried?: boolean;
   /** The cost is read from OpenRouter afterwards (responseCost `pending`); `costUsd` is 0 until then. */
@@ -1196,6 +1197,7 @@ export interface CamelRunBillingExtensionOptions {
    * cleanly and prevents `GenerationTask` from issuing another provider request.
    */
   abortTask?: (taskId: number) => Promise<unknown> | void;
+  standaloneCompactionBilling?: (provider: string, modelId: string) => Promise<{ isByok: boolean } | undefined>;
   /** Called in `afterResponse` for every terminal provider response. */
   onUsageRecorded?: (event: BillingUsageEvent) => void | Promise<void>;
 }
@@ -1311,10 +1313,13 @@ export function createCamelRunBillingExtension(
 
           const agent = await rt.agent(context);
           const ref = agent.model;
-          const model = ref ? api.models.getModel(ref.provider, ref.modelId) : undefined;
+          const models = api.models;
+          const model = ref ? models.getModel(ref.provider, ref.modelId) : undefined;
           if (!ref || !model) {
             return undefined;
           }
+
+          const standaloneCompaction = await options.standaloneCompactionBilling?.(ref.provider, ref.modelId);
 
           // Reuse the EXACT same provider sessionId as GenerationTask (OpenAI/Azure prompt_cache_key).
           let sessionId = (await api.snapshot(ProviderDoc, api.conversationId, context))?.sessionId;
@@ -1356,7 +1361,7 @@ export function createCamelRunBillingExtension(
 
           let message: AssistantMessage;
           try {
-            message = await api.models.completeSimple(
+            message = await models.completeSimple(
               model,
               { messages },
               {
@@ -1405,6 +1410,7 @@ export function createCamelRunBillingExtension(
 
           // Record compaction usage ONCE into pi.usage and CamelRun billing ledger.
           const billingEvent = buildBillingUsageEvent(message, api, "compaction");
+          billingEvent.standaloneCompaction = standaloneCompaction;
           const hasUsage =
             billingEvent.inputTokens > 0 ||
             billingEvent.outputTokens > 0 ||

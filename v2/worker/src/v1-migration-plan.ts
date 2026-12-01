@@ -290,9 +290,9 @@ export async function planV1Migration(record: V1ExportTenant, env: Env): Promise
   return plan;
 }
 
-/** True when a sign-in matches an excluded v1 account: a new tenant for it gets no starter or infra grant. */
+/** Excluded and previously migrated accounts cannot receive another self-serve grant at sign-in. */
 export function v1MatchesExcluded(matches: V1Match[]): boolean {
-  return matches.some(match => match.status === "excluded");
+  return matches.some(match => match.status === "excluded" || match.status === "premigrated");
 }
 
 /**

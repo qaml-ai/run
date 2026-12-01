@@ -1,18 +1,22 @@
 # camelRun documentation
 
-> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](quickstart.md), [concepts](concepts.md) and the [v2 API reference](../v2/docs/API_V2.md).
-
 The hosted runtime for durable agents: you define tools in your code, and the
 runtime runs the model loop, keeps each agent's history and files, runs
 model-written code in a sandbox, and wakes agents when there is work.
 <https://run.camelai.com>
 
 1. **[Quickstart](quickstart.md)**: an agent answering you in five minutes, in
-   TypeScript, Python or curl.
+   TypeScript, curl, or Hosted MCP.
 2. **[Concepts](concepts.md)**: durable keyed agents, runs, events, where tools
-   run, processes, people in the loop, idempotency. **[Pricing](pricing.md)**:
-   what usage costs, and credit.
-3. **Guides**
+   run, and people in the loop.
+3. **[v2 API reference](../v2/docs/API_V2.md)** and **[TypeScript SDK](../v2/sdk/README.md)**.
+4. **[Published v2 documentation](https://camelai.com/docs/camelrun/overview)**, including [pricing](https://camelai.com/docs/camelrun/pricing) and the [v1-to-v2 migration guide](https://camelai.com/docs/camelrun/v1-to-v2).
+
+## Additional repository guides
+
+Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
+
+1. **Guides**
    - [Moving from OpenAI's Agents API](guides/migrate-from-openai-agents.md): the `openai` SDK against camelRun, and importing agents and sessions
    - [Incoming webhook triggers](guides/triggers.md)
    - [Monitors](guides/monitors.md)
@@ -47,14 +51,13 @@ model-written code in a sandbox, and wakes agents when there is work.
    - [Dreaming](guides/dreaming.md): nightly consolidation into a memory volume
    - [Session transcripts](guides/session-transcripts.md): time-filtered pages from an agent and its descendants
    - [Exporting your data](guides/export.md): the account export, and moving to a self-hosted runtime
-4. **[Production checklist](production.md)**
-5. **Reference**
+2. **[Production checklist](production.md)**
+3. **Reference**
    - [Provision an application](reference/apply.md): volumes, definitions and agents in one transaction
    - [Events](reference/events.md): every event on an agent's stream, and a run's outcome
    - [Limits](reference/limits.md)
    - [Errors](reference/errors.md)
    - [SDKs](reference/sdk.md): TypeScript and Python, the simple and the lower-level API
    - [CLI and MCP server](reference/cli.md): deploy and manage agents from a terminal, or from a coding agent over the hosted MCP server
-   - REST API: [`openapi.json`](../openapi.json), also served at <https://run.camelai.com/v1/openapi.json>
 
 Running or developing the runtime itself? See [Operations](operations/README.md).

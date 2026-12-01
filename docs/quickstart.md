@@ -36,15 +36,15 @@ BASE=https://run.camelai.com; AUTH="Authorization: Bearer $CAMELRUN_API_KEY"
 
 # PUT upserts by key: the same key is the same agent, with its history, every time.
 curl -s -X PUT $BASE/v2/agents/quickstart -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"instructions": "You are a concise assistant."}'
+  -d '{"model":"azure/gpt-6-luna","instructions":"You are a concise assistant."}'
 
-# wait: true returns the finished run.
+# The request waits by default.
 curl -s $BASE/v2/agents/quickstart/runs -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"prompt": "Write a haiku about durable agents.", "wait": true}' | jq -r .text
+  -d '{"prompt":"Write a haiku about durable agents."}' | jq -r .text
 ```
 
-The agent names no model, so it uses the platform default. To choose one, list
-the models and pass an `id` as `model` in the upsert:
+The example uses the starter-credit model. To choose another model, list the
+models and pass an `id` as `model` in the upsert:
 
 ```sh
 curl -s "$BASE/v2/models?available=true" -H "$AUTH" | jq -r '.[].id'
@@ -52,37 +52,40 @@ curl -s "$BASE/v2/models?available=true" -H "$AUTH" | jq -r '.[].id'
 
 ## 3. Add a tool in your process (TypeScript)
 
-The v2 TypeScript SDK is in [`v2/sdk`](../v2/sdk) (`CamelRun`). It hasn't been
-published to npm yet; the `@camelai/run` 0.23.x package on npm is the retired
-v1 client. Run it from a checkout with Node 22.21+:
+Install the v2 TypeScript SDK (`CamelRun`) and use Node.js 22.21 or later.
 
-```ts
-// quickstart.ts
-import { CamelRun, defineTool } from "./v2/sdk/src/index.ts";
+```sh
+npm install @camelai/run@^2
+```
 
-const client = new CamelRun({ baseUrl: "https://run.camelai.com", apiKey: process.env.CAMELRUN_API_KEY! });
+Save this as `quickstart.mjs` and run `node quickstart.mjs`.
+
+```js
+import { CamelRun, defineTool } from "@camelai/run";
+
+const apiKey = process.env.CAMELRUN_API_KEY;
+if (!apiKey) throw new Error("Set CAMELRUN_API_KEY");
+const client = new CamelRun({ apiKey });
 
 // A local tool runs here, in your process. The SDK serves it over the agent's WebSocket.
 const weather = defineTool({
   name: "weather",
   description: "Today's weather in a city",
   parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
-  execute: ({ city }: { city: string }) => ({ city, forecast: "sunny", highC: 24 }),
+  execute: ({ city }) => ({ city, forecast: "sunny", highC: 24 }),
 });
 
-const agent = await client.agents.upsert("quickstart", {
-  instructions: "You are a concise assistant.",
-  tools: [weather],
-});
-
-const run = await agent.run("Should I bring an umbrella in Lisbon today?");
-console.log(run.status, run.text);
-
-client.close();
-```
-
-```sh
-node --experimental-strip-types quickstart.ts
+try {
+  const agent = await client.agents.upsert("quickstart-weather", {
+    model: "azure/gpt-6-luna",
+    instructions: "Use the weather tool to answer questions about the weather.",
+    tools: [weather],
+  });
+  const run = await agent.run("Should I bring an umbrella in Lisbon today?");
+  console.log(run.status, run.text);
+} finally {
+  client.close();
+}
 ```
 
 ## 4. Stream it

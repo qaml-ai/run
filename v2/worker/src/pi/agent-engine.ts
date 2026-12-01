@@ -1,5 +1,7 @@
+import { assertPlatformFunds, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Buffer } from "node:buffer";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
@@ -37,6 +39,7 @@ import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import {
+  BROWSER_PRICE_USD_PER_HOUR,
   browserCostUsd,
   cdpBrowserProvider,
   cdpEndpointFromRecord,
@@ -84,7 +87,7 @@ import {
   parseStructuredAnswer,
   type OutputGrade,
 } from "./output-grader.ts";
-import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, type OwedSettlement } from "./settlement-outbox.ts";
+import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import {
   executeAsyncWebhookTool,
@@ -136,6 +139,7 @@ import {
 import {
   assertPlatformModelPriced,
   buildPiModels,
+  DEFAULT_MODEL_ID,
   hasKnownModelPrice,
   accrueAgentTime,
   calculatePiCostUsd,
@@ -276,6 +280,8 @@ type RunProgressEvent =
 
 interface ActiveRunTracker {
   runId: string;
+  billingModel: string;
+  billingKeyScope: string | null;
   startedAt: number;
   /** Start of the open `running` segment billed as agent time (null while paused for input / not running). Mirrors runs.agent_seg_started_at. */
   agentSegStartedAt: number | null;
@@ -336,6 +342,8 @@ type ActiveRunRow = {
   baseline_entry_id: number | null;
   pi_progress_json: string | null;
   agent_seg_started_at: number | null;
+  billing_model: string | null;
+  billing_key_scope: string | null;
 };
 
 function extractAssistantText(msg: AssistantMessage): string {
@@ -429,8 +437,8 @@ export class PiAgentEngine {
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
-  /** The key scope the models were last built for (the run's, else the agent's); undefined until the first build. */
-  private currentKeyScope: string | null | undefined = undefined;
+  // Workflow tool steps may run while this agent also has a parked or running model turn.
+  private readonly standaloneTool = new AsyncLocalStorage<boolean>();
   private activeTracker: ActiveRunTracker | null = null;
   private rootReady = false;
   private historyIndexesReady = false;
@@ -510,20 +518,7 @@ export class PiAgentEngine {
       open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
         if (!this.currentModels) {
-          this.currentModels = await buildPiModels({
-            env: this.host.env,
-            tenantId: cfg.tenantId,
-            analytics: this.host.env.ANALYTICS,
-            agentId: cfg.id,
-            definitionSlug: cfg.definition ?? "",
-            getRunId: () => this.activeTracker?.runId,
-            getBillingMode: () => this.activeTracker ? (this.activeTracker.usage.byok ? "byok" : "platform") : "",
-            keyScope: cfg.keyScope ?? null,
-            rawModel: cfg.model,
-            getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
-            blockedImages: this.getBlockedImagesStore(),
-            onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
-          });
+          await this.refreshModels(cfg);
         }
 
         await this.ensureExtensionsInstalled(cfg);
@@ -597,6 +592,10 @@ export class PiAgentEngine {
     return pi.conversation(ROOT_CONVERSATION_ID, BG);
   }
 
+  getActiveKeyScope(): string | null {
+    return this.getOrRehydrateActiveTracker()?.billingKeyScope ?? null;
+  }
+
   getActiveActor(): string | undefined {
     if (this.activeTracker && !this.activeTracker.settled && !this.activeTracker.pausedForInput) {
       return this.activeTracker.actor;
@@ -639,12 +638,20 @@ export class PiAgentEngine {
 
   private getOrRehydrateActiveTracker(): ActiveRunTracker | null {
     if (this.activeTracker && !this.activeTracker.settled) {
+      if (
+        this.activeTracker.recovered &&
+        !this.activeTracker.pausedForInput &&
+        !this.activeTracker.watchPromise &&
+        this.harness.isOpen()
+      ) {
+        this.trackSubmissionSettlement(this.activeTracker, this.host.hasEventSubscribers());
+      }
       return this.activeTracker;
     }
     if (!this.host.readConfigOrNull()) return null;
 
     const row = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at
+      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -691,6 +698,8 @@ export class PiAgentEngine {
     }
     return {
       runId: row.id,
+      billingKeyScope: row.billing_key_scope,
+      billingModel: row.billing_model ?? this.host.getConfig().model,
       startedAt: existingRec.startedAt,
       agentSegStartedAt: isRunning ? row.agent_seg_started_at : null,
       actor: row.actor ?? undefined,
@@ -1018,7 +1027,7 @@ export class PiAgentEngine {
    * spend limit); a BYOK run's settlement bills only VM and agent time, so there it is owed as its own settlement (and
    * still shown in the run's usage). Outside a run it is owed on its own.
    */
-  private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
+  private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string, tracker: ActiveRunTracker | null): void {
     const cfg = this.host.readConfigOrNull();
     // $0 is a search on the tenant's own key (counted below, never billed); anything else not billable is logged.
     if (!Number.isFinite(priceUsd) || priceUsd < 0 || !cfg) {
@@ -1033,7 +1042,6 @@ export class PiAgentEngine {
       }));
       return;
     }
-    const tracker = this.getOrRehydrateActiveTracker();
     if (priceUsd === 0) {
       // On the tenant's own key: counted, never billed.
       if (!tracker) return;
@@ -1076,13 +1084,13 @@ export class PiAgentEngine {
    * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
    * guessed.
    */
-  private recordBrowserUsage(usage: BrowserUsage, callId: string, opts?: { runId: string | null }): void {
+  private recordBrowserUsage(usage: BrowserUsage, callId: string, opts?: { runId: string | null; ownerRunId: string | null }): void {
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
-    const active = this.getOrRehydrateActiveTracker();
-    // A browser session's time (opts given) joins only the run it was closed in; closed outside a run (idle reaper,
-    // run end, agent delete) it is the agent's own settlement, never charged to whatever run is active then.
-    const tracker = opts ? (opts.runId !== null && active?.runId === opts.runId ? active : null) : active;
+    const active = this.toolTracker();
+    // Fold session time into its owning run when it closes there. A later close settles separately
+    // using the opening run's durable funding identity.
+    const tracker = opts ? (opts.runId !== null && opts.ownerRunId === opts.runId && active?.runId === opts.runId ? active : null) : active;
     const ms = usage.browserMsUsed;
     if (ms === undefined && usage.billing === "platform") {
       console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
@@ -1096,13 +1104,14 @@ export class PiAgentEngine {
     // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed.
     const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms);
     if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
+      const owner = opts?.ownerRunId ? readRunBilling(this.host.ctx.storage.sql, opts.ownerRunId) : null;
       const owed: OwedSettlement = {
         refId: `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`,
         tenantId: cfg.tenantId,
         kind: "browser",
         input: {
           responseCount: 0,
-          model: `browser:${usage.engine}`,
+          model: owner?.model && !owner.byok && isStarterCreditModel(owner.model) ? owner.model : `browser:${usage.engine}`,
           inputTokens: 0,
           outputTokens: 0,
           vmMs: 0,
@@ -1125,6 +1134,26 @@ export class PiAgentEngine {
     this.persistTrackerProgress(tracker);
   }
 
+  private toolTracker(): ActiveRunTracker | null {
+    return this.standaloneTool.getStore() ? null : this.getOrRehydrateActiveTracker();
+  }
+
+  private toolKeyScope(cfg: AgentConfig): string | null {
+    const tracker = this.toolTracker();
+    return tracker ? tracker.billingKeyScope : cfg.keyScope ?? null;
+  }
+
+  private async admitPaidTool(priceUsd = 0): Promise<void> {
+    const cfg = this.host.getConfig();
+    const tracker = this.toolTracker();
+    const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
+    const available = assertPlatformFunds(profile, tracker?.usage.byok ? undefined : tracker?.billingModel, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
+    const incurred = tracker && !tracker.usage.byok ? tracker.usage.costUsd : 0;
+    if (incurred >= available || priceUsd > available - incurred) {
+      throw new ApiError(402, "insufficient_credits", "Insufficient platform credit or monthly headroom for this tool");
+    }
+  }
+
   /**
    * The agent's browser: Cloudflare Browser Run (default, with its `browser.engine` as the default engine), or with
    * `browser: { provider: "cdp" }` the tenant's own `cdp` provider record (the key scope's when the run has one). A
@@ -1133,14 +1162,21 @@ export class PiAgentEngine {
   private async browserProviderFor(cfg: AgentConfig): Promise<BrowserProvider> {
     const setting = cfg.browser;
     if (!setting || setting.provider === "cloudflare") {
-      return cloudflareBrowserProvider(this.host.env, setting?.engine ? { defaultEngine: setting.engine } : {});
+      const provider = cloudflareBrowserProvider(this.host.env, setting?.engine ? { defaultEngine: setting.engine } : {});
+      return {
+        ...provider,
+        quickAction: async (action, payload, engine, opts) => {
+          if (engine !== "cdp" && BROWSER_PRICE_USD_PER_HOUR[engine] > 0) await this.admitPaidTool();
+          return provider.quickAction(action, payload, engine, opts);
+        },
+      };
     }
     return cdpBrowserProvider(await this.cdpEndpointFor(cfg));
   }
 
   /** The tenant's `cdp` provider record as an endpoint (the key scope's when the run has one), or a specific error. */
   private async cdpEndpointFor(cfg: AgentConfig): Promise<ReturnType<typeof cdpEndpointFromRecord>> {
-    const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
+    const scope = this.toolKeyScope(cfg);
     let cred;
     try {
       cred = await getTenantStub(this.host.env, cfg.tenantId).getProviderSecret("cdp", scope);
@@ -1169,9 +1205,10 @@ export class PiAgentEngine {
       sql: this.host.ctx.storage.sql,
       alarmJobs: this.host.alarmJobs,
       getConfig: () => this.host.getConfig(),
-      keyScope: () => (this.currentKeyScope !== undefined ? this.currentKeyScope : (this.host.getConfig().keyScope ?? null)),
+      keyScope: () => this.toolKeyScope(this.host.getConfig()),
+      admitPaidBrowser: () => this.admitPaidTool(),
       cdpEndpoint: () => this.cdpEndpointFor(this.host.getConfig()),
-      onUsage: (usage, ref, runId) => this.recordBrowserUsage(usage, ref, { runId }),
+      onUsage: (usage, ref, runId, ownerRunId) => this.recordBrowserUsage(usage, ref, { runId, ownerRunId }),
       ensureRepo: () => this.host.ensureAgentRepository(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),
@@ -1187,7 +1224,7 @@ export class PiAgentEngine {
    */
   private searchCredentials(cfg: AgentConfig): SearchCredentialResolver {
     const env = this.host.env;
-    const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
+    const scope = this.toolKeyScope(cfg);
     const platform = platformSearchCredentials(env);
     return async (id) => {
       let rec;
@@ -1371,11 +1408,13 @@ export class PiAgentEngine {
           // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
           // message) when the listed providers failed.
           const plan = resolveSearchPlan(this.host.env, this.host.getConfig().search);
+          const tracker = this.toolTracker();
           const outcome = await webSearch(this.host.env, args, plan, {
             signal: context.abortSignal,
+            admitPlatform: price => this.admitPaidTool(price),
             credentials: this.searchCredentials(this.host.getConfig()),
           });
-          this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId);
+          this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId, tracker);
           return {
             output: [
               {
@@ -1604,6 +1643,10 @@ export class PiAgentEngine {
             const pi = await this.harness.pi();
             await pi.abortTask(taskId as TaskId, BG).catch(() => {});
           },
+          standaloneCompactionBilling: async (provider, modelId) => {
+            if (this.getOrRehydrateActiveTracker()) return undefined;
+            return { isByok: await this.currentModels!.usesTenantKey(provider, modelId) };
+          },
           onUsageRecorded: (ev) => this.trackBillingWork(this.handleBillingUsage(ev)),
         }),
       );
@@ -1678,7 +1721,7 @@ export class PiAgentEngine {
           getBrowserProvider: () => this.browserProviderFor(this.host.getConfig()),
           sessions: {
             getManager: () => this.browserSessions(),
-            getRunId: () => this.getOrRehydrateActiveTracker()?.runId ?? null,
+            getRunId: () => this.toolTracker()?.runId ?? null,
           },
         }),
       );
@@ -1915,6 +1958,25 @@ export class PiAgentEngine {
     });
   }
 
+  private async resolveDefaultConfig(cfg: AgentConfig): Promise<AgentConfig> {
+    if (!requestsDefaultModel(cfg.model)) return cfg;
+    const me = await getTenantStub(this.host.env, cfg.tenantId).getMe();
+    return { ...cfg, model: me.defaultModel ?? this.host.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID };
+  }
+
+  async assertRunAdmission(cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {
+    cfg = await this.resolveDefaultConfig(cfg);
+    if (isMockModel(cfg.model)) return;
+    const billing = hints?.prefetchedBilling ?? await getTenantStub(this.host.env, cfg.tenantId).getProfile();
+    try {
+      assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
+    } catch (error) {
+      // A scoped or tenant key moves this run onto BYOK billing.
+      const provider = await resolveTenantByokProvider(this.host.env, cfg.tenantId, cfg.model, hints?.prefetchedProvider, keyScope);
+      if (!provider.isByok) throw error;
+    }
+  }
+
   private async assertPlatformLlmCredits(cfg: AgentConfig) {
     const resolved = await resolveTenantByokProvider(
       this.host.env,
@@ -1930,18 +1992,13 @@ export class PiAgentEngine {
     }
     if (!isMockModel(cfg.model) && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
-      if ((profile?.balanceUsd ?? 0) <= 0) {
-        throw new ApiError(
-          402,
-          "insufficient_credits",
-          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-        );
-      }
+      assertPlatformFunds(profile, cfg.model);
     }
     return resolved;
   }
 
   private async assertVmComputeCredits(cfg: AgentConfig): Promise<{ isByok: boolean }> {
+    cfg = await this.resolveDefaultConfig(cfg);
     const { isByok } = await resolveTenantByokProvider(
       this.host.env,
       cfg.tenantId,
@@ -1954,6 +2011,10 @@ export class PiAgentEngine {
     }
     const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
     const profile = await tenantStub.getProfile();
+    if (!isByok && !isMockModel(cfg.model)) {
+      assertPlatformFunds(profile, cfg.model);
+      return { isByok };
+    }
     if ((profile?.balanceUsd ?? 0) > 0) {
       return { isByok };
     }
@@ -2055,19 +2116,12 @@ export class PiAgentEngine {
   }
 
   private async handleBillingUsage(ev: BillingUsageEvent): Promise<void> {
-    const tracker = this.getOrRehydrateActiveTracker();
+    const tracker = ev.standaloneCompaction ? null : this.getOrRehydrateActiveTracker();
     if (!tracker) {
-      if (ev.kind !== "compaction") return;
+      if (!ev.standaloneCompaction) return;
       if (ev.inputTokens <= 0 && ev.outputTokens <= 0 && ev.costUsd <= 0) return;
-      const cfg = this.host.readConfigOrNull();
-      if (!cfg) return;
-      const { isByok } = await resolveTenantByokProvider(
-        this.host.env,
-        cfg.tenantId,
-        cfg.model,
-        undefined,
-        cfg.keyScope ?? null,
-      );
+      const cfg = this.host.getConfig();
+      const { isByok } = ev.standaloneCompaction;
       const costUsd = isByok ? 0 : ev.costUsd;
       if ((ev.costPending || ev.costUnknown) && !isByok) await this.owePendingCost(cfg, ev, `compaction:${ev.taskId}`);
       // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
@@ -2077,7 +2131,7 @@ export class PiAgentEngine {
         kind: "compaction",
         input: {
           responseCount: 0,
-          model: cfg.model,
+          model: `${ev.provider}/${ev.model}`,
           inputTokens: ev.inputTokens,
           outputTokens: ev.outputTokens,
           cacheReadTokens: ev.cacheReadTokens,
@@ -2409,8 +2463,14 @@ export class PiAgentEngine {
       hints?: StartRunHints;
     },
   ): Promise<void> {
+    const tracker = this.getOrRehydrateActiveTracker();
+    if (tracker && !opts) cfg = { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope };
     const keyScope = opts?.keyScope !== undefined ? opts.keyScope : (cfg.keyScope ?? null);
-    this.currentKeyScope = keyScope;
+    if (tracker?.usage.byok && !opts) {
+      const resolved = await resolveTenantByokProvider(this.host.env, cfg.tenantId, cfg.model, undefined, keyScope);
+      if (!resolved.isByok) throw new ApiError(409, "missing_provider_key", "The original run's BYOK credentials are unavailable");
+      opts = { hints: { prefetchedProvider: resolved.prefetchedProvider } };
+    }
     const prefetchedCredentials: Record<string, import("../types.ts").ProviderCredentials | null> = {};
     if (opts?.hints?.prefetchedProvider) {
       const ref = parsePiModelRef(opts.hints.prefetchedProvider.model, this.host.env);
@@ -3104,7 +3164,7 @@ export class PiAgentEngine {
             kind: "run",
             input: {
               responseCount,
-              model: billingCfg.model,
+              model: tracker.billingModel,
               inputTokens: usage.inputTokens,
               outputTokens: usage.outputTokens,
               cacheReadTokens: usage.cacheReadTokens ?? 0,
@@ -3195,9 +3255,10 @@ export class PiAgentEngine {
     hints?: StartRunHints;
     slotAcquired: boolean;
   }): Promise<RunRecord> {
-    const cfg = this.host.getConfig();
+    const cfg = await this.resolveDefaultConfig(this.host.getConfig());
     const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
-    const { runId, prompt, actor, outputSchema, maxSteps, spendLimitUsd, hints } = params;
+    const { runId, prompt, actor, outputSchema, maxSteps, hints } = params;
+    let { spendLimitUsd } = params;
     let slotAcquired = params.slotAcquired;
 
     const failImmediately = (code: string, message: string): RunRecord => {
@@ -3234,10 +3295,7 @@ export class PiAgentEngine {
       );
     }
 
-    const effectiveScope =
-      hints?.prefetchedProvider?.keyScope !== undefined
-        ? (hints.prefetchedProvider.keyScope ?? null)
-        : (params.keyScope ?? cfg.keyScope ?? null);
+    const effectiveScope = params.keyScope !== undefined ? params.keyScope : cfg.keyScope ?? null;
     const { isByok, prefetchedProvider } = await resolveTenantByokProvider(
       this.host.env,
       cfg.tenantId,
@@ -3268,23 +3326,24 @@ export class PiAgentEngine {
       }
     }
 
-    if (!isMockModel(cfg.model) && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
-      const balanceUsd =
-        hints?.prefetchedBalanceUsd !== undefined
-          ? hints.prefetchedBalanceUsd
-          : (await tenantStub.getProfile())?.balanceUsd;
-      if (balanceUsd !== undefined && balanceUsd <= 0) {
-        return failImmediately(
-          "insufficient_credits",
-          "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-        );
+    if (!isMockModel(cfg.model) && !isByok) {
+      try {
+        // Queued and scheduled runs can start after other usage has settled.
+        const billing = await tenantStub.getProfile();
+        const available = assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
+        if (billing && Number.isFinite(available) && (billing.balanceUsd <= 0 || billing.monthlyCapUsd > 0)) {
+          spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
+        }
+      } catch (err) {
+        if (err instanceof ApiError) return failImmediately(err.code, err.message);
+        throw err;
       }
     }
 
     try {
       await this.ensureStarted();
       await this.refreshModels(cfg, {
-        keyScope: params.keyScope,
+        keyScope: effectiveScope,
         hints: prefetchedProvider ? { ...(hints ?? {}), prefetchedProvider } : hints,
       });
       if (!isMockModel(cfg.model)) {
@@ -3327,6 +3386,8 @@ export class PiAgentEngine {
       const baselineEntryId = this.latestRootEntryId();
       const tracker: ActiveRunTracker = {
         runId,
+        billingModel: cfg.model,
+        billingKeyScope: effectiveScope,
         startedAt: runRow?.started_at ?? Date.now(),
         agentSegStartedAt: Date.now(),
         actor,
@@ -3370,12 +3431,16 @@ export class PiAgentEngine {
       };
       const started = this.host.ctx.storage.transactionSync(() => {
         const updated = this.host.ctx.storage.sql.exec(
-          `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4
+          `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
+               billing_model = ?5, spend_limit_usd = ?6, billing_key_scope = ?7
            WHERE id = ?3 AND status = 'queued'`,
           baselineEntryId,
           JSON.stringify(tracker.usage),
           runId,
           tracker.agentSegStartedAt,
+          tracker.billingModel,
+          tracker.spendLimitUsd,
+          tracker.billingKeyScope,
         );
         if (updated.rowsWritten === 0) return false;
         slotAcquired = false; // Ownership transferred to tracker
@@ -3485,7 +3550,12 @@ export class PiAgentEngine {
     key: string,
     value: T,
   ): Promise<import("@earendil-works/pi-durable").SignalResult> {
-    return this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
+    const result = await this.harness.signal(taskId as import("@earendil-works/pi-durable").TaskId, token, key, value);
+    // Opening the harness inside signal() may have rehydrated activeTracker before isOpen() became true.
+    if (this.harness.isOpen()) {
+      this.getOrRehydrateActiveTracker();
+    }
+    return result;
   }
 
   async supersedePendingInputRuns(actor?: string): Promise<string[]> {
@@ -3561,7 +3631,7 @@ export class PiAgentEngine {
     let tracker = this.activeTracker;
     if (!tracker || tracker.runId !== runId || tracker.settled) {
       const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at
+        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
          FROM runs WHERE id = ?1 LIMIT 1`,
         runId,
       ).one();
@@ -3651,24 +3721,27 @@ export class PiAgentEngine {
       throw new ApiError(400, "invalid_approval", "Answer the tool form with an object");
     }
 
+    await this.ensureStarted();
+    const tracker = this.getOrRehydrateActiveTracker();
+    if (tracker?.runId !== inputRow.run_id) throw new ApiError(409, "run_changed", "The run owning this input is no longer active");
+    const cfg = { ...this.host.getConfig(), model: tracker.billingModel, keyScope: tracker.billingKeyScope };
+    await this.refreshModels(cfg);
+    await this.ensureRoot(cfg);
+    await this.ensureMcpExtensionReady(cfg);
+
     const answeredAt = Date.now();
     const newStatus = approved ? "answered" : "denied";
-    this.host.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = ?1, answer_json = ?2, pending_turn_json = NULL WHERE id = ?3`,
+    const updated = this.host.ctx.storage.sql.exec(
+      `UPDATE inputs SET status = ?1, answer_json = ?2, pending_turn_json = NULL WHERE id = ?3 AND status = 'pending'`,
       newStatus,
       JSON.stringify(body?.answer ?? approved),
       inputRow.id,
     );
+    if (!updated.rowsWritten) throw new ApiError(409, "input_already_resolved", "This input is no longer pending");
     this.host.recordAndBroadcastEvent(inputRow.run_id, "input_resolved", {
       id: inputRow.id,
       status: newStatus,
     });
-
-    await this.ensureStarted();
-    const cfg = this.host.getConfig();
-    await this.refreshModels(cfg);
-    await this.ensureRoot(cfg);
-    await this.ensureMcpExtensionReady(cfg);
 
     await this.resumeRunAfterInput(inputRow.run_id, inputRow.id, cfg);
 
@@ -3836,6 +3909,7 @@ export class PiAgentEngine {
   async runIdleCompaction(cfg: AgentConfig, latestAt: number): Promise<boolean> {
     const idleCfg = cfg.compactOnIdle;
     if (!idleCfg?.enabled) return false;
+    cfg = await this.resolveDefaultConfig(cfg);
 
     await this.ensureStarted();
     await this.refreshModels(cfg);
@@ -3947,7 +4021,7 @@ export class PiAgentEngine {
     summary?: string;
     keepLast?: number;
   }): Promise<{ summary: string; upToSeq: number; compactedCount: number }> {
-    const cfg = this.host.getConfig();
+    const cfg = await this.resolveDefaultConfig(this.host.getConfig());
     await this.refreshModels(cfg);
     await this.ensureRoot(cfg);
 
@@ -4556,6 +4630,7 @@ export class PiAgentEngine {
     toolName: string,
     args: Record<string, unknown>,
     callId = randomId("tool", 6),
+    insideActiveRun = false,
   ): Promise<unknown> {
     const cfg = this.host.getConfig();
     await this.ensureExtensionsInstalled(cfg);
@@ -4600,7 +4675,7 @@ export class PiAgentEngine {
       snapshot: async () => undefined,
     };
     try {
-      const out = await entry.tool.execute(args as never, fakeApi as never, BG);
+      const out = await this.standaloneTool.run(!insideActiveRun, () => entry.tool.execute(args as never, fakeApi as never, BG));
       if (out && typeof out === "object" && "kind" in out && (out.kind === "sleep" || out.kind === "wait")) {
         throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' requires interactive input`);
       }
@@ -4630,7 +4705,7 @@ export class PiAgentEngine {
     commit: string;
     summary: string;
   }> {
-    const cfg = this.host.getConfig();
+    const cfg = await this.resolveDefaultConfig(this.host.getConfig());
     const { isByok, prefetchedProvider } = await this.assertPlatformLlmCredits(cfg);
     const { repoId, lineage, branch } = await this.host.ensureAgentRepository();
     const cfs = new CamelFsClient(this.host.env, cfg.tenantId);

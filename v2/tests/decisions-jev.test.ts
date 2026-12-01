@@ -28,11 +28,11 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-function mockEnv(opts: { providers?: Record<string, ProviderCredentials>; extraEnv?: Record<string, unknown> } = {}) {
+function mockEnv(opts: { starterOnly?: boolean; providers?: Record<string, ProviderCredentials>; extraEnv?: Record<string, unknown> } = {}) {
   const settlements: Array<Record<string, unknown>> = [];
   const testTenant = {
     async getProfile() {
-      return { id: "t_test", balanceUsd: 5 };
+      return opts.starterOnly ? { id: "t_test", balanceUsd: 0, starterCreditUsd: 1, defaultModel: "azure/gpt-6-luna" } : { id: "t_test", balanceUsd: 5 };
     },
     async getProviderSecret(provider: string) {
       return opts.providers?.[provider] ?? null;
@@ -254,4 +254,16 @@ test("fallbackModels: only when asked, reported in fallbackFrom; the OpenRouter 
     () => runDecisionClassifier(env, "t_test", { state: "x", questions: {}, fallbackModels: ["cloudflare/clef-flash"] }),
     (e: unknown) => e instanceof ApiError && e.code === "invalid_request",
   );
+});
+
+test("omitted decision models preserve scoped and tenant-wide Jev keys on starter accounts", async () => {
+  for (const keyScope of [undefined, "team"]) {
+    const { env } = mockEnv({ starterOnly: true, providers: { openrouter: { provider: "openrouter", apiKey: "own-key" } as ProviderCredentials } });
+    const calls = stubSystemOne(() => Response.json({
+      answers: { spam: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 100, output_tokens: 0 },
+    }));
+    const response = await runDecisionClassifier(env, "t_test", { keyScope, state: "hi", questions: { spam: { type: "noul", instructions: "Spam?" } } });
+    assert.equal(response.model, DEFAULT_DECISION_MODEL_ID);
+    assert.equal(calls[0]?.auth, "Bearer own-key");
+  }
 });

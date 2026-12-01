@@ -510,6 +510,7 @@ export interface StartRunHints {
   preacquiredSlot?: boolean;
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   prefetchedBalanceUsd?: number;
+  prefetchedBilling?: import("./starter-credit.ts").PlatformBilling;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

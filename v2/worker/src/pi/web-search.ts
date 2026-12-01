@@ -487,20 +487,27 @@ export async function webSearch(
   env: SearchEnv,
   args: { query?: unknown; limit?: unknown },
   plan: SearchPlan,
-  opts: { credentials?: SearchCredentialResolver; fetcher?: Fetcher; signal?: AbortSignal; timeoutMs?: number } = {},
+  opts: { credentials?: SearchCredentialResolver; admitPlatform?: (priceUsd: number) => Promise<void>; fetcher?: Fetcher; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<SearchOutcome> {
   const query = typeof args.query === "string" ? args.query.trim().slice(0, SEARCH_LIMITS.query) : "";
   if (!query) throw new WebSearchError("invalid_request", "web_search needs a non-empty query");
   const n = Math.trunc(Number(args.limit ?? SEARCH_LIMITS.defaultCount));
   const count = Math.min(SEARCH_LIMITS.maxCount, Math.max(1, Number.isFinite(n) && n > 0 ? n : SEARCH_LIMITS.defaultCount));
   const fetcher: Fetcher = opts.fetcher ?? ((input, init) => fetch(input, init));
-  const credentials = opts.credentials ?? platformSearchCredentials(env);
+  const resolveCredential = opts.credentials ?? platformSearchCredentials(env);
+  const credentials: SearchCredentialResolver = async id => {
+    const credential = await resolveCredential(id);
+    if (credential.source === "platform" && SEARCH_PRICE_USD[id] > 0) await opts.admitPlatform?.(SEARCH_PRICE_USD[id]);
+    return credential;
+  };
   const timeoutMs = opts.timeoutMs ?? SEARCH_LIMITS.timeoutMs;
   const order = [plan.provider, ...(plan.fallback ?? []).filter((p) => p !== plan.provider)];
   const failures: SearchFailure[] = [];
+  let fundingError: ApiError | undefined;
   for (const id of order) {
     if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
     try {
+      if (!isDirectSearchProvider(id) && SEARCH_PRICE_USD[id] > 0) await opts.admitPlatform?.(SEARCH_PRICE_USD[id]);
       const got = isDirectSearchProvider(id)
         ? await attemptDirect(env, id, query, count, credentials, fetcher, opts.signal, timeoutMs)
         : await attemptCloudflare(env, id, query, count, opts.signal, timeoutMs);
@@ -514,10 +521,17 @@ export async function webSearch(
         ...(got.answeredBy ? { answeredBy: got.answeredBy } : {}),
       };
     } catch (err) {
+      // A listed fallback may use a tenant key even when the platform provider cannot be funded.
+      if (err instanceof ApiError && err.status === 402) {
+        fundingError = err;
+        failures.push({ provider: id, code: err.code, message: err.message });
+        continue;
+      }
       if (!(err instanceof Attempt)) throw err;
       failures.push({ provider: id, code: err.code, message: err.message });
     }
   }
+  if (fundingError) throw fundingError;
   if (failures.length === 1) throw new WebSearchError(failures[0]!.code, failures[0]!.message, failures[0]!.provider);
   throw new WebSearchError(
     "search_provider_failed",

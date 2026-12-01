@@ -43,6 +43,7 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
   const ingressBundle = join(dir, "ingress.js");
   execFileSync(join(root, "node_modules/.bin/esbuild"), [
     join(root, "ingress/worker.ts"), "--bundle", "--format=esm", "--platform=browser",
+    "--loader:.md=text", "--loader:.txt=text",
     "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${ingressBundle}`,
   ], { cwd: root, stdio: "pipe" });
   const ingressConfig = JSON.parse(readFileSync(join(root, "ingress/wrangler.jsonc"), "utf8")) as {

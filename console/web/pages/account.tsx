@@ -3,13 +3,13 @@ import { Loader2, LogOut } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
-import { api, formatUsd, type Me } from "@/lib/api";
+import { api, canonicalApiOrigin, formatUsd, type Me } from "@/lib/api";
 import { LinkPreviousAccount } from "@/components/v1-migration";
 
 export function AccountPage({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const apiBase = `${location.origin}/v2`;
+  const apiBase = `${canonicalApiOrigin()}/v2`;
 
   return (
     <>
@@ -37,6 +37,15 @@ export function AccountPage({ me }: { me: Me }) {
           <dd><Badge variant="secondary">{me.tier}</Badge></dd>
           <dt className="text-muted-foreground">Balance</dt>
           <dd className="font-mono">{formatUsd(me.balanceUsd)}</dd>
+          {(me.starterCreditUsd ?? 0) > 0 && (
+            <>
+              <dt className="text-muted-foreground">Starter credit</dt>
+              <dd className="font-mono">
+                {formatUsd(me.starterCreditUsd ?? 0)}
+                <span className="text-muted-foreground text-xs"> ({me.starterCreditModel ?? "azure/gpt-6-luna"})</span>
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">Concurrency</dt>
           <dd className="font-mono">{me.busyAgents.active} / {me.busyAgents.limit} busy agents</dd>
           <dt className="text-muted-foreground">v2 API endpoint</dt>

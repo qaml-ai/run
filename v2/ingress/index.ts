@@ -9,6 +9,12 @@ export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv {
 }
 
 const isApiHost = (hostname: string) => hostname === "run.camelai.com" || hostname === "agents.camelai.dev";
+const migrationGuide = "https://camelai.com/docs/camelrun/v1-to-v2";
+const v2PathPrefixes = ["/v2", "/anthropic/v1", "/openai/v1", "/agentcore"];
+
+function isV2Path(pathname: string): boolean {
+  return v2PathPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(prefix + "/"));
+}
 
 function parseTenantIdFromApiKey(apiKey: string | undefined): string | undefined {
   if (!apiKey || !apiKey.startsWith("cr_live_")) return undefined;
@@ -40,9 +46,32 @@ function isRetiredApiPath(path: string): boolean {
 
 function legacyRetired(): Response {
   return Response.json(
-    { error: "This operation is unavailable on the legacy API. Use CamelRun v2.", code: "V1_OPERATION_RETIRED" },
+    {
+      error: `The legacy API is retired. Migrate to camelRun v2 using ${migrationGuide}.`,
+      code: "V1_OPERATION_RETIRED",
+      migration_guide: migrationGuide,
+      docs: "https://camelai.com/docs/camelrun/overview",
+      api: "https://run.camelai.com/v2",
+      skill: "https://run.camelai.com/SKILL.md",
+    },
     { status: 410, headers: { "Cache-Control": "no-store" } },
   );
+}
+
+// V2-L8: Wrangler packages the repository documents as Worker text modules.
+async function onboardingDocument(pathname: string, method: string): Promise<Response> {
+  const skill = pathname === "/SKILL.md";
+  let body = null;
+  if (method === "GET") {
+    const document = skill ? await import("../../docs/SKILL.md") : await import("../../docs/llms-full.txt");
+    body = document.default;
+  }
+  return new Response(body, {
+    headers: {
+      "Content-Type": skill ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
 }
 
 async function forwardOAuthToV2(request: Request, env: Env, pathname: string): Promise<Response> {
@@ -92,19 +121,8 @@ export default {
     if (hostname === SCAN_LOGIN_HOST && pathname === SCAN_LOGIN_MCP_PATH) {
       return handleScanLoginMcpRequest(request, env);
     }
-    if (hostname === "run.camelai.com" && (pathname === "/v2" || pathname.startsWith("/v2/"))) {
-      return env.V2.fetch(request);
-    }
-    // Claude Managed Agents compatibility API (the Anthropic SDK with baseURL "https://run.camelai.com/anthropic").
-    if (hostname === "run.camelai.com" && pathname.startsWith("/anthropic/v1/")) {
-      return env.V2.fetch(request);
-    }
-    // OpenAI Agents API compatibility (the `openai` SDK with baseURL "https://run.camelai.com/openai/v1").
-    if (hostname === "run.camelai.com" && pathname.startsWith("/openai/v1/")) {
-      return env.V2.fetch(request);
-    }
-    // AWS Bedrock AgentCore compatibility (SigV4-signed: forward the request unchanged, host and path included).
-    if (hostname === "run.camelai.com" && (pathname === "/agentcore" || pathname.startsWith("/agentcore/"))) {
+    // Forward unchanged, including the host and path of SigV4-signed AgentCore requests.
+    if (isApiHost(hostname) && isV2Path(pathname)) {
       return env.V2.fetch(request);
     }
     // V2-L1: keep existing external webhook URLs usable after migration.
@@ -140,6 +158,7 @@ export default {
         if (pathname === "/") return Response.redirect("https://camelai.com/run", 302);
         if (pathname === "/docs" || pathname.startsWith("/docs/")) return Response.redirect("https://camelai.com/docs/camelrun/overview", 302);
         if (pathname === "/llms.txt") return Response.redirect("https://camelai.com/docs/llms.txt", 302);
+        if (pathname === "/SKILL.md" || pathname === "/llms-full.txt") return onboardingDocument(pathname, request.method);
         if (pathname === "/robots.txt") return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
         if (pathname === "/health" || pathname === "/healthz") {
           return env.V2.fetch(new Request(new URL("/v2/health", request.url), request));

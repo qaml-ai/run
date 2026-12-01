@@ -27,7 +27,8 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   `npm run test:v2` (= the v2 suite; root `npm test` runs the same).
 - **CI** (`.github/workflows/ci.yml`): `checks` (typecheck and UI tests), `v2-build` (gofmt/vet/go test, console
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards) and the `ci` gate that requires
-  all of them. Docs-only changes skip the heavy jobs.
+  all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
+  (`docs/SKILL.md` or `docs/llms-full.txt`).
 - **CI costs money; spend it once.** Run the files your change touches locally first, plus `npm run typecheck`.
   Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once rather
   than on every main commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
@@ -62,8 +63,9 @@ Start here when you pick this repo up on a fresh machine.
 
 **Where it stands (2026-11-28)**
 
-- `run.camelai.com/*` and `agents.camelai.dev/*` hit the ingress Worker (`v2/ingress`), which serves `/v2` from the
-  production Worker, the console and `/ops`, and answers `410 V1_OPERATION_RETIRED` on `/v1`, `/clients` and `/mcp`.
+- `run.camelai.com/*` and `agents.camelai.dev/*` hit the ingress Worker (`v2/ingress`), which forwards `/v2`, the
+  compatibility APIs and `/mcp` (v2 Hosted MCP) to the production Worker. Ingress serves the console and `/ops`
+  and answers `410 V1_OPERATION_RETIRED` on `/v1` and `/clients`.
   The production default model is `azure/gpt-6.1-terra`.
 - The agent engine is pi-durable only (Phase 5 and 6, 2026-11-24): the legacy turn loop, tools, providers and the
   QuickJS-wasi sandbox are gone. Codemode runs in its own Worker (`v2/codemode-sandbox`) on

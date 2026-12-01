@@ -176,7 +176,7 @@ jobs:
             worker=true
           fi
           if [[ "$deploy_all" == "true" || "$FORCE_INGRESS" == "true" ]] \
-            || grep -Eq '^(v2/ingress/|console/|packages/|v2/package(-lock)?\.json$|package(-lock)?\.json$)' <<< "$files"; then
+            || grep -Eq '^(v2/ingress/|console/|packages/|(v2/)?package(-lock)?\.json$|docs/(SKILL\.md|llms-full\.txt)$)' <<< "$files"; then
             ingress=true
           fi
           if [[ "$worker" == "true" || "$containers" == "true" || "$ingress" == "true" || "$svg_renderer" == "true" || "$codemode_sandbox" == "true" ]]; then

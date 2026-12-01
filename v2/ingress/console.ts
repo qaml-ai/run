@@ -1048,6 +1048,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
     const outHeaders = new Headers(upstream.headers);
     outHeaders.set("Cache-Control", "no-store");
+    if (session && request.method === "GET" && targetPath === "/v2/me" && upstream.status === 401) {
+      for (const cookie of clearSessionCookies(url)) outHeaders.append("Set-Cookie", cookie);
+    }
     return new Response(upstream.body, {
       status: upstream.status,
       statusText: upstream.statusText,

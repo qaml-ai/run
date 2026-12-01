@@ -1,6 +1,5 @@
 import type { Env } from "./types.ts";
 
-export const GITHUB_STARTER_PLATFORM_CREDIT_USD = 5;
 export const SELF_SERVE_INFRA_CREDIT_USD = 5;
 
 export interface SignupSource {

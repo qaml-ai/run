@@ -1,5 +1,6 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { canonicalApiOrigin } from "../web/lib/api";
 import { BillingPage } from "../web/pages/billing";
 import { ChannelsPage } from "../web/pages/channels";
 import { DefinitionsPage } from "../web/pages/definitions";
@@ -16,18 +17,64 @@ afterEach(() => {
 });
 
 describe("v2 console resource pages", () => {
-  it("renders TokensPage from /console/v2/tokens", async () => {
+  it("renders TokensPage from /console/v2/tokens and hides internal console session keys", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
         json({
-          tokens: [{ id: "key_1", name: "Backend", prefix: "cr_live_tnt_1.abc_1234...", scopes: ["*"], createdAt: Date.now(), lastUsedAt: null }],
+          tokens: [
+            { id: "key_sess", name: "console-session", prefix: "cr_live_tnt_1.sess_0000...", scopes: ["*"], current: true, createdAt: Date.now(), lastUsedAt: Date.now() },
+            { id: "key_1", name: "Backend", prefix: "cr_live_tnt_1.abc_1234...", scopes: ["*"], current: false, createdAt: Date.now(), lastUsedAt: null },
+          ],
         }),
       ),
     );
     render(<TokensPage tenant="tnt_1234567890abcdef" />);
     expect(await screen.findByText("Backend")).toBeTruthy();
     expect(screen.getByText("cr_live_tnt_1.abc_1234...")).toBeTruthy();
+    expect(screen.queryByText("console-session")).toBeNull();
+  });
+
+  it.each(["default", "console-session"])("shows and revokes a user key named %s while hiding the current key", async (name) => {
+    const session = { id: "key_sess", name: "console-session", prefix: "cr_live_tnt_1.sess_0000...", scopes: ["*"], current: true, createdAt: 1, lastUsedAt: 2 };
+    const userKey = { id: "key_user", name, prefix: "cr_live_tnt_1.user_1234...", scopes: ["*"], current: false, createdAt: 1, lastUsedAt: null };
+    let tokens = [session, userKey];
+    const fetchMock = vi.fn(async (path: string, init: RequestInit) => {
+      if (path === "/console/v2/tokens/key_user" && init.method === "DELETE") {
+        tokens = [session];
+        return json({ ok: true });
+      }
+      return json({ tokens });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TokensPage tenant="tnt_1234567890abcdef" />);
+    const row = await screen.findByRole("row", { name: /cr_live_tnt_1\.user_1234/ });
+    expect(within(row).getByText(name)).toBeTruthy();
+    expect(screen.queryByText(session.prefix)).toBeNull();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Revoke" }));
+    const dialog = screen.getByRole("alertdialog", { name: `Revoke “${name}”?` });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke key" }));
+
+    expect(await screen.findByText("No API keys")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith("/console/v2/tokens/key_user", expect.objectContaining({ method: "DELETE" }));
+  });
+
+  it("shows the No API keys empty state when only the console session token exists", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          tokens: [
+            { id: "key_sess", name: "console-session", prefix: "cr_live_tnt_1.sess_0000...", scopes: ["*"], current: true, createdAt: Date.now(), lastUsedAt: Date.now() },
+          ],
+        }),
+      ),
+    );
+    render(<TokensPage tenant="tnt_1234567890abcdef" />);
+    expect(await screen.findByText("No API keys")).toBeTruthy();
+    expect(screen.queryByText("console-session")).toBeNull();
   });
 
   it("renders ModelsPage from /console/v2/providers and /console/v2/models", async () => {
@@ -105,5 +152,20 @@ describe("v2 console resource pages", () => {
     );
     expect(screen.getByText("$25.00")).toBeTruthy();
     expect(screen.getByText("Initial credits")).toBeTruthy();
+  });
+});
+
+describe("canonicalApiOrigin", () => {
+  it.each([
+    ["https://agents.camelai.dev", "https://run.camelai.com"],
+    ["https://run.camelai.com", "https://run.camelai.com"],
+    ["https://run-v2-pilot.camelai.dev", "https://run-v2-pilot.camelai.dev"],
+    ["https://run.example.com:8443", "https://run.example.com:8443"],
+    ["http://localhost:5173", "http://localhost:5173"],
+    ["http://127.0.0.1:5173", "http://127.0.0.1:5173"],
+    ["http://[::1]:5173", "http://[::1]:5173"],
+  ])("maps %s to %s", (origin, expected) => {
+    vi.stubGlobal("location", new URL(origin));
+    expect(canonicalApiOrigin()).toBe(expected);
   });
 });

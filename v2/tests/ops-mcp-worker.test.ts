@@ -16,6 +16,7 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
   const bundle = join(dir, "ingress.js");
   execFileSync(join(ROOT, "node_modules/.bin/esbuild"), [
     join(ROOT, "ingress/worker.ts"), "--bundle", "--format=esm", "--platform=browser",
+    "--loader:.md=text", "--loader:.txt=text",
     "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${bundle}`,
   ], { cwd: ROOT, stdio: "pipe" });
 

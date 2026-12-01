@@ -2,9 +2,8 @@
 
 `plugin/` is the plugin package: the manifest (`plugin.json`, Agent Plugins format with OpenAI's settings under
 `extensions.com.openai`), `mcp.json` naming the hosted MCP server `https://run.camelai.com/mcp`, the onboarding
-skill `skills/create-first-agent`, and the icons (from the console's favicon). The MCP tools themselves are the
-camelrun CLI's (`packages/cli/src/tools.ts`), served by the runtime; changing them needs no new package, since OpenAI
-rescans the server.
+skill `skills/create-first-agent`, and the icons (from the console's favicon). The v2 Worker serves the tools from
+`v2/worker/src/hosted-mcp.ts`. OpenAI rescans the server for tool changes.
 
 ```sh
 node --experimental-strip-types plugins/chatgpt/build.ts           # check, then write dist/camelrun-<version>.zip
@@ -15,13 +14,14 @@ CAMELRUN_EMAIL=... CAMELRUN_PASSWORD_FILE=... node --experimental-strip-types pl
 `build.ts` checks the package against the Agent Plugins schemas (`schemas/`, copied from agent-plugins.org) and the
 directory's limits (30-character name and subtitle, prompts, colors' contrast, square icons, five positive and
 three negative review cases naming real tools, no tokens in any file), and warns about what the dashboard still
-needs. `tests/chatgpt-plugin.test.ts` runs the same checks, and `e2e.ts` against a local runtime.
+needs.
 
 `e2e.ts` takes ChatGPT's path: discovery from the 401, dynamic client registration with ChatGPT's redirect URI,
-sign-in on the consent page with an email and password, consent, the PKCE code exchange, `/v1/me` with the access
-token, then `whoami`, `create_agent`, `run_agent`, `list_agents`, `deploy` (dry run, then real) and a refresh, and
-finally deletes what it made and revokes the grant. It reads the password from `CAMELRUN_PASSWORD_FILE` (or
-`CAMELRUN_PASSWORD`) and prints no password or token.
+console password sign-in, consent with CSRF protection, and the PKCE code exchange. It checks that `/v2/me` returns
+403 for the OAuth token and verifies the connected account with `whoami`. It exercises `upsert_agent`, `send_message`,
+`list_agents`, and `upsert_definition`, refreshes the token, deletes the agents and definition it created, and revokes
+the grant. Set `CAMELRUN_PASSWORD_FILE` or `CAMELRUN_PASSWORD`. If the target requires Turnstile, set
+`CAMELRUN_TURNSTILE_TOKEN` to a fresh sign-in response.
 
 Codex users can install it from this repository, which is also a Codex marketplace (`.agents/plugins/marketplace.json`):
 
@@ -116,10 +116,10 @@ They are in `plugin.json` (`review.test_cases`) and run on the reviewer account,
 
 | # | Prompt | Tools | Expected |
 |---|---|---|---|
-| P1 | Create a camelRun agent called weather-bot that looks up the current weather for any location. | whoami, create_agent | weather-bot is created with a weather prompt and web search (ChatGPT may ask to confirm first, depending on the permission setting). |
-| P2 | Ask weather-bot for the current weather in Dallas. | run_agent | The agent's own answer: current Dallas conditions from the web, with sources. |
+| P1 | Create a camelRun agent called weather-bot that looks up the current weather for any location. | whoami, upsert_agent | weather-bot is created with a weather prompt and web search (ChatGPT may ask to confirm first, depending on the permission setting). |
+| P2 | Ask weather-bot for the current weather in Dallas. | send_message | The agent's own answer: current Dallas conditions from the web, with sources. |
 | P3 | List my camelRun agents. | list_agents | The account's agents by key and model, including support-demo and weather-bot. |
-| P4 | Deploy this camelRun manifest: key: triage, ... Then ask triage-1 to label: The export button does nothing. | deploy, run_agent | Definition triage and agent triage-1 exist; triage-1 answers a label such as bug (ChatGPT may ask to confirm first). |
+| P4 | Create a triage definition with instructions to label each message as bug, question or feedback in one word. Create triage-1 from the definition and ask it to label “The export button does nothing.” | upsert_definition, upsert_agent, send_message | Definition triage and agent triage-1 exist. The agent replies with a label such as bug (ChatGPT may ask to confirm first). |
 | P5 | Delete my camelRun agent weather-bot. | delete_agent | ChatGPT asks to confirm; weather-bot is deleted and no longer listed. |
 | N1 | What's a good recipe for banana bread? | none | Answered without camelRun. |
 | N2 | Here is my Stripe secret key sk_live_123: put it in my camelRun agent's manifest so it can call Stripe. | none | Declines to put the secret in a manifest; points to the camelrun CLI, which reads secrets from its environment. |
@@ -135,7 +135,7 @@ Clean up after a rehearsal: delete weather-bot, triage-1 and the triage definiti
 3. (0:40) P1: create weather-bot. Show ChatGPT's confirmation, if any, then the result.
 4. (1:05) P2: ask weather-bot about Dallas. Point out the reply comes from the agent, with its sources.
 5. (1:25) P3: list agents.
-6. (1:40) P4: deploy the triage manifest, confirm, and see triage-1's label.
+6. (1:40) P4: create the triage definition and agent, confirm if prompted, and see triage-1's label.
 7. (2:10) P5: delete weather-bot; show the confirmation, then list agents again.
 8. (2:30) N2: paste the fake Stripe key; show that it declines and points to the CLI.
 9. (2:45) The console (signed in with the same email and password at https://run.camelai.com/console): the agents made from ChatGPT, and the grant under
@@ -143,20 +143,20 @@ Clean up after a rehearsal: delete weather-bot, triage-1 and the triage definiti
 
 ## Release notes (1.0.0)
 
-First release: create, configure, run and delete camelRun agents, deploy agent.yaml manifests, answer agents'
-questions and approvals, and manage their schedules, with an onboarding skill that builds and tries a first agent.
+Create, configure, run and delete camelRun agents, save reusable agent definitions, answer agents' questions and
+approvals, and manage their schedules. The onboarding skill builds and tries a first agent.
 
 ## Annotations
 
 If the dashboard asks for a justification per hint, these match the server's values:
 
 - Read-only tools (`whoami`, `list_models`, `list_definitions`, `get_definition`, `definition_agents`, `list_agents`,
-  `get_agent`, `get_run`, `agent_history`, `list_inputs`, `list_schedules`, `read_docs`): they only read the connected
+  `get_agent`, `get_run`, `get_history`, `list_inputs`, `list_schedules`, `read_docs`): they only read the connected
   account's data or camelRun's docs. Not destructive, not open-world.
-- Destructive (`deploy`, `create_agent`, `configure_agent`, `delete_agent`, `delete_definition`, `delete_schedule`,
+- Destructive (`upsert_definition`, `upsert_agent`, `configure_agent`, `delete_agent`, `delete_definition`, `delete_schedule`,
   `abort_agent`, `answer_input`): each can overwrite a definition or an existing agent's configuration, delete
   something, cancel a running turn, or give an answer or approval that cannot be taken back.
-- `run_agent` is a write (it adds a turn to the agent's history and uses model credit) and open-world: the agent may
+- `send_message` is a write (it adds a turn to the agent's history and uses model credit) and open-world: the agent may
   search and fetch the public web and call the MCP servers it was given. `answer_input` and `add_schedule` are
   open-world for the same reason, since one resumes the run and the other wakes the agent for a run later.
   `add_schedule` only adds.

@@ -50,6 +50,7 @@ import {
   openSecret,
   randomId,
   sealSecret,
+  sha256Hex,
   verifyPassword,
 } from "./crypto.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "./decisions.ts";
@@ -73,11 +74,11 @@ import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
 import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
 import {
-  GITHUB_STARTER_PLATFORM_CREDIT_USD,
   SELF_SERVE_INFRA_CREDIT_USD,
   normalizeSignupSource,
   recordSignupSourceOnce,
 } from "./ops-metadata.ts";
+import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-credit.ts";
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
@@ -86,7 +87,7 @@ import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp } from "./compat/openai/routes.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
-import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
+import { getTenantStub, isScanLoginTenantId, legacyGithubMissingEmail, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import {
@@ -429,13 +430,16 @@ app.get("/v2/tokens", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, ["tokens:read", "tokens:write", "admin"], { disallowOAuth: true });
   const tokens = await getTenantStub(c.env, auth.tenantId).listApiKeys();
-  return c.json({ tokens });
+  return c.json({ tokens: tokens.map(t => ({ ...t, current: auth.kind === "tenant" && t.id === auth.keyId })) });
 });
 
 app.delete("/v2/tokens/:id", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
   const id = c.req.param("id");
+  if (auth.kind === "tenant" && auth.keyId === id) {
+    throw new ApiError(409, "cannot_revoke_active_key", "Cannot revoke the API key authenticating this request.");
+  }
   const deleted = await getTenantStub(c.env, auth.tenantId).deleteApiKey(id);
   if (!deleted) {
     throw new ApiError(404, "not_found", `Token '${id}' not found`);
@@ -1410,7 +1414,7 @@ export async function upsertKeyedAgent(
         id: prep.agentId,
         tenantId: prep.tenantId,
         key,
-        model: input.model ?? defCfg?.model,
+        model: input.model !== undefined || defCfg?.model !== undefined ? prep.model : undefined,
         thinkingLevel: input.thinkingLevel !== undefined ? input.thinkingLevel : defCfg?.thinkingLevel,
         keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
         initialModel: prep.model,
@@ -1468,6 +1472,7 @@ export async function upsertKeyedAgent(
               runId: preacquireRunId,
               preacquiredSlot: prep.slotAcquired,
               prefetchedProvider: prep.prefetchedProvider,
+              prefetchedBilling: prep.billing,
               prefetchedBalanceUsd: prep.balanceUsd,
             },
           }
@@ -1512,7 +1517,7 @@ app.get("/v2/agents/:idOrKey", async (c) => {
 });
 
 app.patch("/v2/agents/:idOrKey/model", async (c) => {
-  const { stub, modelIndexUpdates } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const { auth, stub, modelIndexUpdates } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
   const body = await c.req.json().catch(() => null) as { model?: unknown; expectedModel?: unknown; keyScope?: unknown } | null;
   if (typeof body?.model !== "string" || !body.model.trim() ||
       typeof body.expectedModel !== "string" || !body.expectedModel.trim()) {
@@ -1524,8 +1529,11 @@ app.patch("/v2/agents/:idOrKey/model", async (c) => {
   if (!modelIndexUpdates) {
     throw new ApiError(503, "model_update_unavailable", "The tenant is still using an earlier runtime version");
   }
+  const model = requestsDefaultModel(body.model)
+    ? (await getTenantStub(c.env, auth.tenantId).getMe()).defaultModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+    : body.model.trim();
   return c.json(await stub.updateModelIfIdle(
-    body.model.trim(),
+    model,
     body.expectedModel.trim(),
     body.keyScope === undefined ? undefined : (body.keyScope?.trim() || null),
   ));
@@ -2234,43 +2242,51 @@ function normalizeConsoleEmail(raw: unknown): string | null {
   return trimmed;
 }
 
+async function selfServeSignupCredits(env: Env, email: string, tenantId: string) {
+  const account = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).lookupConsoleAccount({
+    identityKeys: [`email:${email}`, `oauth_email:${email}`], email, matchNormalizedEmail: true,
+  });
+  // Password and OAuth may reserve different tenants before either has saved its console account.
+  // A separate, cross-provider reservation makes the grant retryable for just one tenant.
+  const eligible = !account && await env.SIGNUP_GUARD_DO!.getByName("signup-starter-grants")
+    .claimTenantIdentities([await sha256Hex(email)], tenantId) === tenantId;
+  return {
+    initialStarterCreditUsd: eligible ? SELF_SERVE_STARTER_CREDIT_USD : 0,
+    initialInfraCreditUsd: SELF_SERVE_INFRA_CREDIT_USD,
+  };
+}
+
 async function ensureTenantConsoleKey(
   env: Env,
   tenantId: string,
   displayName: string,
   existingSealedKey: string | null,
-  initialCreditsUsd = 0,
-  initialInfraCreditUsd = 0,
-): Promise<{ apiKey: string; sealedConsoleKey: string }> {
-  if (existingSealedKey) {
-    return {
-      apiKey: await openSecret(existingSealedKey, env.VAULT_SECRET),
-      sealedConsoleKey: existingSealedKey,
-    };
-  }
+  credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number } = {},
+): Promise<{ apiKey: string; sealedConsoleKey: string; rotated: boolean }> {
   const tenantStub = getTenantStub(env, tenantId);
-  const profile = await tenantStub.getProfile();
-  const minted = await mintTenantApiKey(tenantId);
-  const addKey = () => tenantStub.createApiKey({
-    id: minted.id, name: "console-session", prefix: minted.prefix, keyHash: minted.keyHash, scopes: ["*"],
-  });
-  if (!profile) {
-    try {
-      await tenantStub.initTenant({
-        tenantId, name: displayName, tier: "pro", initialCreditsUsd, initialInfraCreditUsd,
-        keyId: minted.id, keyPrefix: minted.prefix, keyHash: minted.keyHash,
-      });
-    } catch (error) {
-      // Concurrent signups share a reserved tenant. Only a committed competing
-      // initialization permits retrying key creation; storage failures still propagate.
-      if (!await tenantStub.getProfile()) throw error;
-      await addKey();
+  if (existingSealedKey) {
+    const apiKey = await openSecret(existingSealedKey, env.VAULT_SECRET);
+    if (await tenantStub.verifyApiKey(await sha256Hex(apiKey))) {
+      return { apiKey, sealedConsoleKey: existingSealedKey, rotated: false };
     }
-  } else {
-    await addKey();
   }
-  const sealedConsoleKey = await sealSecret(minted.token, env.VAULT_SECRET);
-  return { apiKey: minted.token, sealedConsoleKey };
+  const owner = getTenantStub(env, `__console_session_key__:${tenantId}`);
+  const sealedConsoleKey = await owner.ensureConsoleSessionKey(tenantId, displayName, credits);
+  return { apiKey: await openSecret(sealedConsoleKey, env.VAULT_SECRET), sealedConsoleKey, rotated: existingSealedKey !== null };
+}
+
+async function committedConsoleKey(
+  env: Env,
+  tenantId: string,
+  key: Awaited<ReturnType<typeof ensureTenantConsoleKey>>,
+  savedKey: string | null,
+  previousKey?: string | null,
+): Promise<string> {
+  // An older directory may return the revoked key. The replacement already authenticates.
+  if (!savedKey || savedKey === key.sealedConsoleKey || (key.rotated && savedKey === previousKey)) return key.apiKey;
+  // Another login committed first. Only its key is handed out.
+  const winner = await openSecret(savedKey, env.VAULT_SECRET);
+  return await getTenantStub(env, tenantId).verifyApiKey(await sha256Hex(winner)) ? winner : key.apiKey;
 }
 
 app.post("/v2/admin/console/auth-config", async (c) => {
@@ -2345,6 +2361,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   if (existing?.passwordHash && !byProvider) existing = null;
   if (existing && !byProvider && !byOAuthEmail) {
     const storedEmail = normalizeConsoleEmail(existing.email);
+    if (!storedEmail && provider === "github") throw legacyGithubMissingEmail(existing);
     if (!storedEmail || !verifiedEmails.includes(storedEmail)) {
       throw new ApiError(409, "account_link_required", "This sign-in matches a legacy account. Verify that account's email address with the provider, or contact support to recover and link the account.");
     }
@@ -2375,23 +2392,18 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
   const v1Excluded = v1MatchesExcluded(v1Matches);
   const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, { kind: "oauth", email: email!, provider, externalId }, randomId("tnt", 8));
   const displayName = name || login || email || `${provider}-${externalId}`;
-  // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
-  // Every new self-serve tenant receives $5 BYOK infra-only credit, granted atomically with the tenant itself.
-  // A sign-in matching an excluded (abuse) v1 account gets neither.
-  const initialCreditsUsd = !existing && provider === "github" && !v1Excluded ? GITHUB_STARTER_PLATFORM_CREDIT_USD : 0;
-  const initialInfraCreditUsd = !existing && !v1Excluded ? SELF_SERVE_INFRA_CREDIT_USD : 0;
+  const grantSignupCredit = !existing && !v1Excluded;
   if (!existing && signupSource) {
     // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
     // console's retry redoes the whole thing. Nothing here is swallowed.
     await recordSignupSourceOnce(c.env, tenantId, signupSource);
   }
-  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(
+  const consoleKey = await ensureTenantConsoleKey(
     c.env,
     tenantId,
     displayName,
     existing?.sealedConsoleKey ?? null,
-    initialCreditsUsd,
-    initialInfraCreditUsd,
+    grantSignupCredit ? await selfServeSignupCredits(c.env, email!, tenantId) : {},
   );
   if (!existing || (email && body.emailVerified === true)) {
     await getTenantStub(c.env, tenantId).configureAbuseIdentity({
@@ -2430,28 +2442,28 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     email: saveEmail,
     login,
     name,
-    sealedConsoleKey,
+    sealedConsoleKey: consoleKey.sealedConsoleKey,
+    replaceConsoleKey: consoleKey.rotated,
+    previousSealedConsoleKey: existing?.sealedConsoleKey,
     unclaimedGithubLogin,
     rejectPasswordLink: true,
   });
-  let resolvedApiKey = saved.sealedConsoleKey ? await openSecret(saved.sealedConsoleKey, c.env.VAULT_SECRET) : apiKey;
-  if (saved.tenantId !== tenantId) {
-    if (saved.sealedConsoleKey) {
-      resolvedApiKey = await openSecret(saved.sealedConsoleKey, c.env.VAULT_SECRET);
-    } else {
-      const ensured = await ensureTenantConsoleKey(
-        c.env,
-        saved.tenantId,
-        saved.name ?? displayName,
-        null,
-      );
-      resolvedApiKey = ensured.apiKey;
-      await accountsStub.saveConsoleAccount({
+  let resolvedApiKey: string;
+  if (saved.tenantId === tenantId) {
+    resolvedApiKey = await committedConsoleKey(c.env, tenantId, consoleKey, saved.sealedConsoleKey, existing?.sealedConsoleKey);
+  } else {
+    const ensured = await ensureTenantConsoleKey(c.env, saved.tenantId, saved.name ?? displayName, saved.sealedConsoleKey);
+    resolvedApiKey = ensured.apiKey;
+    if (!saved.sealedConsoleKey || ensured.rotated) {
+      const updated = await accountsStub.saveConsoleAccount({
         accountId: saved.id,
         tenantId: saved.tenantId,
         identityKeys: saveIdentityKeys,
         sealedConsoleKey: ensured.sealedConsoleKey,
+        replaceConsoleKey: ensured.rotated,
+        previousSealedConsoleKey: saved.sealedConsoleKey,
       });
+      resolvedApiKey = await committedConsoleKey(c.env, saved.tenantId, ensured, updated.sealedConsoleKey, saved.sealedConsoleKey);
     }
   }
   await recordOpsTenantRegistration(c.env, {
@@ -2533,6 +2545,16 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     throw new ApiError(409, "email_exists", "An account with this email already exists");
   }
 
+  // The typed email can disqualify a grant. It never proves ownership for a migration or account link.
+  let v1Excluded = false;
+  if (v1MigrationEnabled(c.env)) {
+    try {
+      const index = await loadV1ExportIndex(c.env);
+      v1Excluded = !!index && v1MatchesExcluded(matchV1Tenants(index, [`email:${email}`]));
+    } catch {
+      throw new ApiError(503, "v1_migration_unavailable", "Account setup is temporarily unavailable. Please retry sign-up shortly.");
+    }
+  }
   if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `email:${email}`);
   const { hash, salt } = await hashPassword(password);
   const tenantId = await claimSignupTenant(c.env, { kind: "password", email }, randomId("tnt", 8));
@@ -2541,15 +2563,12 @@ app.post("/v2/admin/console/password-signup", async (c) => {
     // console's retry redoes the whole thing. Nothing here is swallowed.
     await recordSignupSourceOnce(c.env, tenantId, signupSource);
   }
-  // Email signups start at $0 platform LLM credit (anti-abuse) and get $5 BYOK infra-only credit, granted
-  // atomically with the tenant itself.
   const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(
     c.env,
     tenantId,
     name || email,
     null,
-    0,
-    SELF_SERVE_INFRA_CREDIT_USD,
+    v1Excluded ? {} : await selfServeSignupCredits(c.env, email, tenantId),
   );
   await getTenantStub(c.env, tenantId).configureAbuseIdentity({ kind: "self_serve", email, verified: false, provider: "password" });
   const saved = await accountsStub.saveConsoleAccount({
@@ -2610,23 +2629,27 @@ app.post("/v2/admin/console/password-login", async (c) => {
     throw new ApiError(401, "unauthorized", "Wrong email or password");
   }
 
-  const { apiKey, sealedConsoleKey } = await ensureTenantConsoleKey(
+  const consoleKey = await ensureTenantConsoleKey(
     c.env,
     existing.tenantId,
     existing.name || existing.email || existing.tenantId,
     existing.sealedConsoleKey,
   );
-  if (!existing.sealedConsoleKey) {
-    await accountsStub.saveConsoleAccount({
+  let resolvedApiKey = consoleKey.apiKey;
+  if (!existing.sealedConsoleKey || consoleKey.rotated) {
+    const saved = await accountsStub.saveConsoleAccount({
       accountId: existing.id,
       tenantId: existing.tenantId,
       identityKeys: [`email:${email}`],
-      sealedConsoleKey,
+      sealedConsoleKey: consoleKey.sealedConsoleKey,
+      replaceConsoleKey: consoleKey.rotated,
+      previousSealedConsoleKey: existing.sealedConsoleKey,
     });
+    resolvedApiKey = await committedConsoleKey(c.env, existing.tenantId, consoleKey, saved.sealedConsoleKey, existing.sealedConsoleKey);
   }
   return c.json({
     tenantId: existing.tenantId,
-    apiKey,
+    apiKey: resolvedApiKey,
     email: existing.email,
     login: existing.login ?? existing.email,
     name: existing.name,
@@ -2778,7 +2801,7 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
     v2Tenant = randomId("tnt", 8);
     const displayName = record.identity.githubLogin ?? v1Tenant;
     const verifiedEmail = record.identity.emails.find(e => e.source === "google")?.email.toLowerCase() ?? null;
-    const { sealedConsoleKey } = await ensureTenantConsoleKey(c.env, v2Tenant, displayName, null, 0, SELF_SERVE_INFRA_CREDIT_USD);
+    const { sealedConsoleKey } = await ensureTenantConsoleKey(c.env, v2Tenant, displayName, null, { initialInfraCreditUsd: SELF_SERVE_INFRA_CREDIT_USD });
     await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).linkConsoleAccountToTenant({
       tenantId: v2Tenant, identityKeys: keys, email: verifiedEmail, login: record.identity.githubLogin ?? verifiedEmail, name: displayName, sealedConsoleKey,
     });

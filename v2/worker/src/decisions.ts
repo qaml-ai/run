@@ -1,3 +1,4 @@
+import { assertPlatformFunds, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
@@ -884,34 +885,33 @@ async function resolveProviderContext(
   tenantId: string,
   model: string,
   keyScope: string | null,
+  billing?: PlatformBilling | null,
+  maxUsd?: number,
 ): Promise<{
   isByok: boolean;
+  budgetUsd?: number;
   prefetchedCredentials?: Record<string, ProviderCredentials | null>;
 }> {
   const ref = parsePiModelRef(model, env);
   if (ref.provider === "mock") {
     await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-    return { isByok: false };
+    return { isByok: false, budgetUsd: maxUsd };
   }
   // A Cloudflare-hosted decision model runs on the platform's Workers AI binding: there is no tenant key for it.
   const resolved = decisionModelSpec(model)?.host === "cloudflare"
     ? { isByok: false, prefetchedProvider: undefined }
     : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
+  if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
+  let budgetUsd = maxUsd;
+  if (!resolved.isByok) {
+    const available = assertPlatformFunds(billing ?? await getTenantStub(env, tenantId).getProfile(), model, Boolean(platformCreditReserve(env, tenantId)));
+    if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
+  }
   assertPlatformModelPriced(model, resolved.isByok, env);
   await assertModelCostResolved(env, tenantId, model, resolved.isByok);
-  if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
-  if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
-    const profile = await getTenantStub(env, tenantId).getProfile();
-    if ((profile?.balanceUsd ?? 0) <= 0) {
-      throw new ApiError(
-        402,
-        "insufficient_credits",
-        "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-      );
-    }
-  }
   return {
     isByok: resolved.isByok,
+    budgetUsd,
     prefetchedCredentials: {
       [ref.provider]: resolved.prefetchedProvider?.credentials ?? null,
     },
@@ -955,6 +955,7 @@ async function runLegacyDecisionClassifier(
   tenantId: string,
   req: DecisionRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<DecisionResponse> {
   if (typeof req.input !== "string" || !req.input.trim()) {
     throw new ApiError(400, "invalid_request", "`input` must be a non-empty string");
@@ -974,14 +975,13 @@ async function runLegacyDecisionClassifier(
   let outputTokens = 16;
   let cacheReadTokens = 0;
 
-  if (maxUsd !== undefined) {
+  const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
+  if (budgetUsd !== undefined) {
     const estimated = calculateCostUsd(model, inputTokens, outputTokens);
-    if (estimated > maxUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds `maxUsd`");
+    if (estimated > budgetUsd) {
+      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds available budget");
     }
   }
-
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
 
   let gotUsage = false;
   let succeeded = false;
@@ -1132,21 +1132,21 @@ async function runStructuredDecision(
   tenantId: string,
   req: StructuredDecisionRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<StructuredDecisionResponse> {
   const startedAt = Date.now();
   const { keyScope, actor, maxUsd } = validateCommonOptions(req);
   const model = resolveDecisionModel(env, req.model);
   const item = validateDecisionItem(req);
 
-  if (maxUsd !== undefined) {
+  const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
+  if (budgetUsd !== undefined) {
     const est = estimateStructuredItemTokens(item);
     const estimated = calculateCostUsd(model, est.inputTokens, est.outputTokens);
-    if (estimated > maxUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds `maxUsd`");
+    if (estimated > budgetUsd) {
+      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds available budget");
     }
   }
-
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
   const usageRef: { current: DecisionItemUsage | null } = { current: null };
   let succeeded = false;
   let out!: Awaited<ReturnType<typeof evaluateStructuredItem>>;
@@ -1201,6 +1201,7 @@ async function runStructuredBatchDecision(
   tenantId: string,
   req: StructuredDecisionBatchRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<StructuredDecisionBatchResponse> {
   const startedAt = Date.now();
   if ("state" in req || "questions" in req) {
@@ -1224,7 +1225,8 @@ async function runStructuredBatchDecision(
   const { keyScope, actor, maxUsd } = validateCommonOptions(req);
   const model = resolveDecisionModel(env, req.model);
 
-  if (maxUsd !== undefined) {
+  const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
+  if (budgetUsd !== undefined) {
     let estInput = 0;
     let estOutput = 0;
     for (const rawItem of req.items) {
@@ -1238,12 +1240,10 @@ async function runStructuredBatchDecision(
       }
     }
     const estimated = calculateCostUsd(model, estInput, estOutput);
-    if (estimated > maxUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision batch cost exceeds `maxUsd`");
+    if (estimated > budgetUsd) {
+      throw new ApiError(402, "spend_limit", "Estimated decision batch cost exceeds available budget");
     }
   }
-
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope);
 
   const results = new Array<StructuredBatchItemResult>(req.items.length);
   let totalInputTokens = 0;
@@ -1344,10 +1344,19 @@ export async function runDecisionClassifier(
   const fallbacks = parseFallbackModels(req as DecisionCommonOptions);
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
-    const attemptReq = (attempt === 0 ? req : { ...req, model: fallbacks[attempt - 1] }) as DecisionEndpointRequest;
-    const model = resolveDecisionModel(env, (attemptReq as DecisionCommonOptions).model);
+    const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
+    const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
+    const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
+    const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !platformCreditReserve(env, tenantId);
+    let model = resolveDecisionModel(env, raw);
+    if (wantsDefault && raw !== undefined) {
+      model = profile?.defaultModel ?? model;
+    } else if (starterOnly && !validateCommonOptions(req).keyScope) {
+      const byok = decisionModelSpec(model)?.host !== "cloudflare" && (await resolveTenantByokProvider(env, tenantId, model)).isByok;
+      if (!byok) model = profile.defaultModel;
+    }
     try {
-      const out = await runDecisionOnce(env, tenantId, attemptReq, signal);
+      const out = await runDecisionOnce(env, tenantId, { ...req, model } as DecisionEndpointRequest, signal, profile);
       return {
         ...out,
         model,
@@ -1385,12 +1394,13 @@ function runDecisionOnce(
   tenantId: string,
   req: DecisionEndpointRequest,
   signal?: AbortSignal,
+  billing?: PlatformBilling | null,
 ): Promise<DecisionEndpointResponse> {
   if ("items" in req && req.items !== undefined) {
-    return runStructuredBatchDecision(env, tenantId, req as StructuredDecisionBatchRequest, signal);
+    return runStructuredBatchDecision(env, tenantId, req as StructuredDecisionBatchRequest, signal, billing);
   }
   if (("state" in req && req.state !== undefined) || ("questions" in req && req.questions !== undefined)) {
-    return runStructuredDecision(env, tenantId, req as StructuredDecisionRequest, signal);
+    return runStructuredDecision(env, tenantId, req as StructuredDecisionRequest, signal, billing);
   }
-  return runLegacyDecisionClassifier(env, tenantId, req as DecisionRequest, signal);
+  return runLegacyDecisionClassifier(env, tenantId, req as DecisionRequest, signal, billing);
 }

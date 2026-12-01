@@ -24,6 +24,14 @@ export interface Step {
   done: boolean;
 }
 
+export function isSessionToken(token: ApiToken): boolean {
+  return Boolean(token.current);
+}
+
+export function userTokens(tokens?: ApiToken[]): ApiToken[] {
+  return (tokens ?? []).filter(token => !isSessionToken(token));
+}
+
 export function codeSteps({
   tokens,
   agents,
@@ -36,7 +44,7 @@ export function codeSteps({
   const ran = (usage?.days ?? []).some(row => (!row.kind || row.kind === "turn") && row.responses > 0);
   return [
     { id: "try", label: "Try an agent right here", done: !!agents?.length && ran },
-    { id: "key", label: "Create an API key", done: !!tokens?.length },
+    { id: "key", label: "Create an API key", done: userTokens(tokens).length > 0 },
     { id: "code", label: "Run an agent from code", done: ran && !!agents?.some(agent => agent.key !== PLAYGROUND_KEY) },
   ];
 }

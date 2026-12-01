@@ -261,7 +261,7 @@ export class CamelRun {
   };
 
   constructor(options: CamelRunOptions) {
-    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = (options.baseUrl ?? "https://run.camelai.com").replace(/\/+$/, "");
     this.apiKey = options.apiKey;
     this.customFetch = Boolean(options.fetch);
     this.fetchImpl = options.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);

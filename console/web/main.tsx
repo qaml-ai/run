@@ -134,7 +134,7 @@ function Console({ me }: { me: Me }) {
   }
 
   const page = starting ? (
-    <GetStartedPage billing={billing.data} onboarding={onboarding} />
+    <GetStartedPage billing={billing.data} onboarding={onboarding} onBillingChange={() => void billing.reload()} />
   ) : section === "agents" && rest[0] ? (
     <AgentPage id={rest[0]} />
   ) : section === "repos" ? (

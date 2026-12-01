@@ -10,7 +10,8 @@ import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, rand
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
-import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
+import { STARTER_CREDIT_MODEL, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
+import { expandModelAlias, getProviderLookupCandidates } from "./pi/models.ts";
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
@@ -177,6 +178,7 @@ export interface OpsRegisteredTenant {
 }
 
 export interface TenantOpsSnapshot {
+  starterCredit?: { grantedUsd: number; usedUsd: number; remainingUsd: number; allowedModel: string } | null;
   profile: TenantProfile;
   busyAgents: number;
   activeLeaseAgentIds: string[];
@@ -310,6 +312,11 @@ function parseAgentUsageNote(note: string): { agentKey: string; agentId: string 
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
   if (!match) return null;
   return { agentKey: match[1]!, agentId: match[2]! };
+}
+
+export function legacyGithubMissingEmail(account: { id: string; tenantId: string }): ApiError {
+  console.warn({ code: "legacy_github_missing_email", accountId: account.id, tenantId: account.tenantId });
+  return new ApiError(409, "account_link_required", "This legacy GitHub account has no email on file. Email support@camelai.com for one-time account linking.");
 }
 
 export function platformCreditReserve(env: Env, tenantId: string) {
@@ -537,6 +544,21 @@ export class TenantDO extends DurableObject<Env> {
         sealed_headers_json TEXT,
         api_style TEXT,
         PRIMARY KEY (scope, provider)
+      );
+      CREATE TABLE IF NOT EXISTS starter_credit (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        granted_usd REAL NOT NULL DEFAULT 0,
+        used_usd REAL NOT NULL DEFAULT 0,
+        allowed_model TEXT NOT NULL DEFAULT '${STARTER_CREDIT_MODEL}',
+        note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS starter_credit_refs (
+        ref_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        amount_usd REAL NOT NULL,
+        created_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS infra_credit (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -784,6 +806,8 @@ export class TenantDO extends DurableObject<Env> {
     name: string;
     tier?: string;
     initialCreditsUsd?: number;
+    initialStarterCreditUsd?: number;
+    starterCreditModel?: string;
     /** BYOK infra (VM time) starter credit, granted in the same transaction that creates the tenant. */
     initialInfraCreditUsd?: number;
     monthlyCapUsd?: number;
@@ -792,10 +816,15 @@ export class TenantDO extends DurableObject<Env> {
     keyId: string;
     keyPrefix: string;
     keyHash: string;
+    consoleSession?: boolean;
   }): Promise<TenantProfile> {
     this.ensureSql();
     const now = Date.now();
     const initialCredits = Number(input.initialCreditsUsd ?? 0);
+    const initialStarterCredit = roundUsd(Number(input.initialStarterCreditUsd ?? 0));
+    if (!Number.isFinite(initialStarterCredit) || initialStarterCredit < 0 || !isStarterCreditModel(input.starterCreditModel ?? STARTER_CREDIT_MODEL)) {
+      throw new ApiError(400, "invalid_request", `Starter credit requires a non-negative amount and model ${STARTER_CREDIT_MODEL}`);
+    }
     const initialInfraCredit = roundUsd(Number(input.initialInfraCreditUsd ?? 0));
     if (!Number.isFinite(initialInfraCredit) || initialInfraCredit < 0) {
       throw new ApiError(400, "invalid_request", "`initialInfraCreditUsd` must be a non-negative number");
@@ -816,11 +845,12 @@ export class TenantDO extends DurableObject<Env> {
       );
       this.ctx.storage.sql.exec(
         `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at)
-         VALUES (?1, 'default', ?2, ?3, '["*"]', ?4)`,
+         VALUES (?1, ?5, ?2, ?3, '["*"]', ?4)`,
         input.keyId,
         input.keyPrefix,
         input.keyHash,
         now,
+        input.consoleSession ? "console-session" : "default",
       );
       if (initialCredits !== 0) {
         this.ctx.storage.sql.exec(
@@ -831,8 +861,17 @@ export class TenantDO extends DurableObject<Env> {
           now,
         );
       }
-      // MONEY: a self-serve tenant exists iff its starter infra credit exists; this used to be a separate RPC whose
-      // failure was swallowed, leaving accounts that signed in fine with no credit and nothing to retry.
+      // Commit both signup grants with the tenant so concurrent attempts cannot miss or repeat them.
+      if (initialStarterCredit > 0) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO starter_credit (id, granted_usd, allowed_model, note, created_at, updated_at)
+           VALUES (1, ?1, ?2, 'Self-serve starter credit', ?3, ?3)`, initialStarterCredit, STARTER_CREDIT_MODEL, now,
+        );
+        this.ctx.storage.sql.exec(
+          `INSERT INTO starter_credit_refs (ref_id, kind, amount_usd, created_at) VALUES ('initial_starter_grant', 'grant', ?1, ?2)`,
+          initialStarterCredit, now,
+        );
+      }
       if (initialInfraCredit > 0) {
         this.applyInfraCreditGrantSync(initialInfraCredit, "initial_infra_grant", "Initial BYOK infra credit", now);
       }
@@ -847,7 +886,37 @@ export class TenantDO extends DurableObject<Env> {
     return this.requireProfile();
   }
 
+  private readStarterCredit() {
+    const row = this.ctx.storage.sql.exec<{ granted_usd: number; used_usd: number; allowed_model: string }>(
+      "SELECT granted_usd, used_usd, allowed_model FROM starter_credit WHERE id = 1",
+    ).toArray()[0];
+    return row ? {
+      grantedUsd: row.granted_usd, usedUsd: row.used_usd,
+      remainingUsd: roundUsd(Math.max(0, row.granted_usd - row.used_usd)), allowedModel: row.allowed_model,
+    } : null;
+  }
+
+  getMonthSpendUsd(now = Date.now()): number {
+    this.ensureSql();
+    const firstDay = new Date(now).toISOString().slice(0, 7) + "-01";
+    return roundUsd(this.ctx.storage.sql.exec<{ total: number }>(
+      "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM usage_daily WHERE day >= ?1", firstDay,
+    ).one().total);
+  }
+
+  private starterModelSettings(profile: TenantProfile, workerDefault = this.env.DEFAULT_MODEL) {
+    const starter = this.readStarterCredit();
+    const starterCreditUsd = starter?.remainingUsd ?? 0;
+    const starterCreditModel = starter?.allowedModel ?? STARTER_CREDIT_MODEL;
+    const defaultModel = profile.balanceUsd <= 0 && starterCreditUsd > 0 && !platformCreditReserve(this.env, profile.id)
+      ? starterCreditModel : expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
+    return { starterCreditUsd, starterCreditModel, defaultModel };
+  }
+
   async getMe(): Promise<{
+    starterCreditUsd: number;
+    starterCreditModel: string;
+    defaultModel: string;
     tenantId: string;
     tenant: string;
     name: string;
@@ -859,6 +928,7 @@ export class TenantDO extends DurableObject<Env> {
     return {
       tenantId: p.id,
       tenant: p.id,
+      ...this.starterModelSettings(p),
       name: p.name,
       balanceUsd: p.balanceUsd,
       tier: p.tier,
@@ -869,9 +939,10 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
-  async getProfile(): Promise<TenantProfile | null> {
+  async getProfile() {
     if (this.neverInitialized()) return null;
-    return this.readProfileOrNull();
+    const profile = this.readProfileOrNull();
+    return profile && { ...profile, ...this.starterModelSettings(profile), monthSpendUsd: this.getMonthSpendUsd() };
   }
 
   private abuseControls(): TenantAbuseControls {
@@ -1573,6 +1644,41 @@ export class TenantDO extends DurableObject<Env> {
     return key;
   }
 
+  /** A dedicated object per tenant serializes signups and rotations while both the account
+   * directory and the tenant holding api_keys can still be serving the previous version. */
+  async ensureConsoleSessionKey(
+    tenantId: string,
+    name: string,
+    credits: { initialStarterCreditUsd?: number; initialInfraCreditUsd?: number },
+  ): Promise<string> {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const tenant = getTenantStub(this.env, tenantId);
+      const profile = await tenant.getProfile();
+      const saved = this.ctx.storage.kv.get<{ id: string; sealed: string }>("console_session_key");
+      if (profile) {
+        const keys = await tenant.listApiKeys();
+        const active = saved && keys.some(key => key.id === saved.id);
+        for (const key of keys) {
+          if (key.name === "console-session" && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
+        }
+        if (saved && active) return saved.sealed;
+      }
+      const key = await mintTenantApiKey(tenantId);
+      const sealed = await sealSecret(key.token, this.env.VAULT_SECRET);
+      // Save first. After interruption, membership in api_keys decides whether this key was issued.
+      this.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
+      if (profile) {
+        await tenant.createApiKey({ id: key.id, name: "console-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      } else {
+        await tenant.initTenant({
+          tenantId, name, tier: "pro", initialCreditsUsd: 0, ...credits, starterCreditModel: STARTER_CREDIT_MODEL,
+          keyId: key.id, keyPrefix: key.prefix, keyHash: key.keyHash, consoleSession: true,
+        });
+      }
+      return sealed;
+    });
+  }
+
   async listApiKeys(): Promise<ApiKeyView[]> {
     this.requireProfile();
     const rows = this.ctx.storage.sql
@@ -1778,6 +1884,10 @@ export class TenantDO extends DurableObject<Env> {
   // ---- 3. Billing, Credits, Concurrency Slots & Rate Limits ----
 
   async getBillingSummary(): Promise<{
+    starterCreditUsd: number;
+    starterCreditModel: string;
+    defaultModel: string;
+    monthSpendUsd: number;
     balanceUsd: number;
     monthlyCapUsd: number;
     tier: string;
@@ -1820,7 +1930,7 @@ export class TenantDO extends DurableObject<Env> {
         vm_ms: number;
         agent_ms: number;
         cost_usd: number;
-      }>(`SELECT * FROM usage_daily ORDER BY day DESC, model ASC LIMIT 90`)
+      }>(`SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, new Date(now - 30 * 86_400_000).toISOString().slice(0, 10))
       .toArray();
     const ledgerRows = this.ctx.storage.sql
       .exec<{
@@ -1835,6 +1945,8 @@ export class TenantDO extends DurableObject<Env> {
     return {
       balanceUsd: p.balanceUsd,
       monthlyCapUsd: p.monthlyCapUsd,
+      monthSpendUsd: this.getMonthSpendUsd(now),
+      ...this.starterModelSettings(p),
       tier: p.tier,
       rateLimitRpm: p.rateLimitRpm,
       busyAgents: {
@@ -1993,7 +2105,7 @@ export class TenantDO extends DurableObject<Env> {
   /**
    * v1 migration credit, once per v1 tenant (refIds `v1-migrate:<v1>:paid` and `:grant`), in one transaction so
    * concurrent claims into this tenant cannot exceed the cap. Unused paid credit moves in full. The unused free grant
-   * moves only when this tenant never received the v2 starter credit (`initial_grant`), and all v1 grants into this
+   * moves only when this tenant never received a v2 starter grant (cash or Luna), and all v1 grants into this
    * tenant together stay within `grantCapUsd`. A retry returns what the first call recorded.
    */
   async applyV1MigrationCredits(input: { v1Tenant: string; paidUsd: number; grantUsd: number; grantCapUsd: number }): Promise<{
@@ -2030,7 +2142,8 @@ export class TenantDO extends DurableObject<Env> {
       let grantUsd = Number(priorGrant?.amount_usd ?? 0);
       let grantSkipped = (decision(grantRef) as "v2_starter_credit" | "cap_reached" | null) ?? null;
       if (!priorGrant && !grantSkipped && money(input.grantUsd) > 0) {
-        const starter = sql.exec(`SELECT 1 FROM credit_ledger WHERE ref_id = 'initial_grant' AND amount_usd > 0 LIMIT 1`).toArray().length > 0;
+        const starter = sql.exec(`SELECT 1 FROM credit_ledger WHERE (ref_id = 'initial_grant' OR ref_id GLOB 'starter_grant:*') AND amount_usd > 0
+          UNION ALL SELECT 1 FROM starter_credit WHERE granted_usd > 0 LIMIT 1`).toArray().length > 0;
         const granted = Number(sql.exec<{ total: number | null }>(
           `SELECT SUM(amount_usd) AS total FROM credit_ledger WHERE ref_id LIKE 'v1-migrate:%:grant'`,
         ).toArray()[0]?.total ?? 0);
@@ -2308,7 +2421,8 @@ export class TenantDO extends DurableObject<Env> {
     let infraCoveredUsd = 0;
     this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, input.refId)
+        .exec(`SELECT 1 FROM credit_ledger WHERE ref_id = ?1
+               UNION ALL SELECT 1 FROM starter_credit_refs WHERE kind = 'usage' AND ref_id = ?1 LIMIT 1`, input.refId)
         .toArray();
       if (existing.length === 0) {
         const currentProfile = this.readProfileOrNull();
@@ -2318,6 +2432,22 @@ export class TenantDO extends DurableObject<Env> {
         // A BYOK settlement's costUsd is infra (VM) cost: infra credit covers it first, then the remainder is
         // clamped to the balance so BYOK never drives platform balanceUsd negative.
         let platformDue = rawCharge;
+        let starterCoveredUsd = 0;
+        if (!isByok && rawCharge > 0 && isStarterCreditModel(input.model)) {
+          const starter = this.readStarterCredit();
+          if (starter) {
+            starterCoveredUsd = roundUsd(Math.min(starter.remainingUsd, rawCharge));
+            if (starterCoveredUsd > 0) {
+              this.ctx.storage.sql.exec(
+                "INSERT INTO starter_credit_refs (ref_id, kind, amount_usd, created_at) VALUES (?1, 'usage', ?2, ?3)",
+                input.refId, starterCoveredUsd, now,
+              );
+              this.ctx.storage.sql.exec("UPDATE starter_credit SET used_usd = used_usd + ?1, updated_at = ?2 WHERE id = 1", starterCoveredUsd, now);
+            }
+            // Waive only the spillover on the draw that exhausts starter funds at zero cash.
+            platformDue = starterCoveredUsd > 0 && currentBalance <= 0 ? 0 : roundUsd(Math.max(0, rawCharge - starterCoveredUsd));
+          }
+        }
         if (isByok && rawCharge > 0) {
           const alreadyDrawn = this.ctx.storage.sql
             .exec(`SELECT 1 FROM infra_credit_refs WHERE ref_id = ?1 LIMIT 1`, input.refId)
@@ -2342,7 +2472,7 @@ export class TenantDO extends DurableObject<Env> {
         }
         const charge = isByok
           ? Math.min(Math.max(0, currentBalance), roundUsd(platformDue))
-          : rawCharge;
+          : platformDue;
         const remaining = currentBalance - charge;
         this.ctx.storage.sql.exec(
           `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
@@ -2372,7 +2502,9 @@ export class TenantDO extends DurableObject<Env> {
           input.outputTokens,
           input.cacheReadTokens ?? 0,
           input.vmMs,
-          charge,
+          // BYOK usage_daily records cash charge only ($0 when infra credit covers VM/agent time);
+          // platform runs meter full incurred cost including starter-covered and waived usage.
+          isByok ? charge : rawCharge,
           responseCount,
           input.agentMs ?? 0,
         );
@@ -3155,6 +3287,7 @@ export class TenantDO extends DurableObject<Env> {
   }): Promise<{
     tenantId: string;
     balanceUsd: number;
+    billing?: PlatformBilling;
     created: boolean;
     agentId: string;
     canReceiveAgentToken: boolean;
@@ -3208,6 +3341,7 @@ export class TenantDO extends DurableObject<Env> {
       allowAgentToken = canReceiveAgentToken(callerAuth);
     }
 
+    const settings = this.starterModelSettings(profile, params.defaultModel);
     const txResult = this.ctx.storage.transactionSync(() => {
       let defCfg: AgentUpsertInput | null = null;
       if (params.input.definition) {
@@ -3240,13 +3374,8 @@ export class TenantDO extends DurableObject<Env> {
       const tokenHash = existing?.tokenHash ?? params.candidateTokenHash;
       const sealedToken = existing?.sealedToken ?? params.candidateSealedToken;
 
-      const model =
-        params.input.model ??
-        defCfg?.model ??
-        existing?.model ??
-        params.defaultModel ??
-        this.env.DEFAULT_MODEL ??
-        DEFAULT_MODEL_ID;
+      const requestedModel = params.input.model ?? defCfg?.model ?? existing?.model;
+      const model = requestsDefaultModel(requestedModel) ? settings.defaultModel : requestedModel!;
       const keyScope =
         params.input.keyScope !== undefined
           ? (params.input.keyScope?.trim() || null)
@@ -3365,6 +3494,10 @@ export class TenantDO extends DurableObject<Env> {
     return {
       tenantId: profile.id,
       balanceUsd: profile.balanceUsd,
+      ...(typeof params.input.prompt === "string" ? { billing: {
+        balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
+        starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: this.getMonthSpendUsd(),
+      } } : {}),
       created: txResult.created,
       agentId: txResult.agentId,
       canReceiveAgentToken: allowAgentToken,
@@ -3400,6 +3533,7 @@ export class TenantDO extends DurableObject<Env> {
     auth: AuthContext;
     agentId: string;
     balanceUsd: number;
+    billing?: PlatformBilling;
     slotAcquired: boolean;
     prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
     modelIndexUpdates?: true;
@@ -3471,6 +3605,7 @@ export class TenantDO extends DurableObject<Env> {
       model = row.model;
       keyScope = row.keyScope ?? null;
     }
+    if (requestsDefaultModel(model)) model = this.starterModelSettings(profile, params.defaultModel).defaultModel;
     if (params.keyScopeOverride !== undefined) {
       keyScope = params.keyScopeOverride?.trim() || null;
     }
@@ -3497,6 +3632,10 @@ export class TenantDO extends DurableObject<Env> {
       auth,
       agentId,
       balanceUsd: profile.balanceUsd,
+      ...(params.operation === "run" ? { billing: {
+        balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
+        starterCreditUsd: this.readStarterCredit()?.remainingUsd ?? 0, monthSpendUsd: this.getMonthSpendUsd(),
+      } } : {}),
       slotAcquired,
       prefetchedProvider,
       ...(params.operation === "admin" ? { modelIndexUpdates: true } : {}),
@@ -4674,6 +4813,7 @@ export class TenantDO extends DurableObject<Env> {
       DROP INDEX IF EXISTS idx_console_accounts_email;
       CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_console_accounts_normalized_email ON console_accounts(lower(trim(email))) WHERE email IS NOT NULL;
       CREATE TABLE IF NOT EXISTS console_identities (
         identity_key TEXT PRIMARY KEY,
         account_id TEXT NOT NULL,
@@ -4939,7 +5079,8 @@ export class TenantDO extends DurableObject<Env> {
         if (bound) continue;
         const account = this.readConsoleAccountById(row.account_id);
         if (!account) continue;
-        if (!account.email || !verifiedEmails.includes(account.email.trim().toLowerCase())) {
+        if (!account.email) throw legacyGithubMissingEmail(account);
+        if (!verifiedEmails.includes(account.email.trim().toLowerCase())) {
           throw new ApiError(409, "account_link_required", "This GitHub username belongs to a legacy account. Verify that account's email address on GitHub, or contact support to recover and link the account.");
         }
         this.assertConsoleOAuthLink(account, keys);
@@ -4965,6 +5106,7 @@ export class TenantDO extends DurableObject<Env> {
   async lookupConsoleAccount(input: {
     identityKeys: string[];
     email?: string | null;
+    matchNormalizedEmail?: boolean;
     verifiedEmails?: string[];
     unclaimedGithubLogin?: string | null;
     rejectPasswordLink?: boolean;
@@ -4989,8 +5131,12 @@ export class TenantDO extends DurableObject<Env> {
       return { ...byIdent, ...(proof ? { providerVerifiedEmails: JSON.parse(proof.verified_emails) as string[] } : {}) };
     }
     if (input.email) {
+      // Grant eligibility also checks historical directory rows saved before email normalization.
+      const emailColumn = input.matchNormalizedEmail ? "lower(trim(email))" : "email";
+      const email = input.matchNormalizedEmail ? input.email.trim().toLowerCase() : input.email;
       const row = this.ctx.storage.sql
-        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
+        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email IS NOT NULL AND ${emailColumn} = ?1
+          AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, email, input.rejectPasswordLink ? 1 : 0)
         .toArray()[0];
       if (row) {
         const account = this.readConsoleAccountById(row.id);
@@ -5011,6 +5157,8 @@ export class TenantDO extends DurableObject<Env> {
     passwordHash?: string | null;
     passwordSalt?: string | null;
     sealedConsoleKey?: string | null;
+    replaceConsoleKey?: boolean;
+    previousSealedConsoleKey?: string | null;
     requireNewEmail?: boolean;
     verifiedEmails?: string[];
     unclaimedGithubLogin?: string | null;
@@ -5073,9 +5221,11 @@ export class TenantDO extends DurableObject<Env> {
         const nextName = input.name ?? existing.name ?? null;
         const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
         const nextPasswordSalt = input.passwordSalt ?? existing.passwordSalt ?? null;
-        const nextKey =
-          existing.sealedConsoleKey ??
-          (existing.tenantId === input.tenantId ? (input.sealedConsoleKey ?? null) : null);
+        // If concurrent sign-ins repaired the same key, keep the first committed replacement.
+        const replaceKey = input.replaceConsoleKey && (input.previousSealedConsoleKey === undefined ||
+          input.previousSealedConsoleKey === existing.sealedConsoleKey);
+        const nextKey = replaceKey && input.sealedConsoleKey
+          ? input.sealedConsoleKey : existing.sealedConsoleKey ?? input.sealedConsoleKey ?? null;
         this.ctx.storage.sql.exec(
           `UPDATE console_accounts
            SET email = ?1, login = ?2, name = ?3, password_hash = ?4, password_salt = ?5,
@@ -5711,6 +5861,7 @@ export class TenantDO extends DurableObject<Env> {
 
     return {
       profile,
+      starterCredit: this.readStarterCredit(),
       busyAgents: activeLeaseAgentIds.length,
       activeLeaseAgentIds,
       totalAgents: Number(totalAgentsRow.cnt ?? 0),

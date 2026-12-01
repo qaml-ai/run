@@ -1,5 +1,5 @@
 import type { V2ModelCatalogEntry } from "./model-catalog-data.ts";
-import { modelPriceStatus, PLATFORM_AZURE_MODELS } from "./pi/models.ts";
+import { isUnscopedPlatformAzureModel, modelPriceStatus, PLATFORM_AZURE_MODELS } from "./pi/models.ts";
 import { getOpenRouterListing } from "./pi/openrouter-prices.ts";
 import type { Env } from "./types.ts";
 
@@ -103,10 +103,11 @@ export function modelUnavailableReason(
   if (m.provider === "openrouter" && m.modelId.endsWith(":batch")) return "batch_only";
   if (RETIRED_MODEL_IDS.has(m.id)) return "retired";
   if (m.provider === "openrouter" && getOpenRouterListing(m.modelId) === null) return "not_offered_by_provider";
-  if (tenantHas(m.provider)) return undefined;
+  const platformAzure = m.provider === "azure" && isUnscopedPlatformAzureModel(m.modelId, keyScope);
+  if (!platformAzure && tenantHas(m.provider)) return undefined;
   const platform = platformKey(m.provider, m.modelId);
   if (platform === null) return "no_tenant_key";
-  if (keyScope) return "scope_excludes_platform";
+  if (keyScope?.trim()) return "scope_excludes_platform";
   if (!platform) return "platform_key_missing";
   if (PLATFORM_KEY_REFUSED_IDS.has(m.id)) return "not_offered_by_provider";
   if (modelPriceStatus(m.id) === "unknown") return "unpriced";

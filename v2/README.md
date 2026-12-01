@@ -88,10 +88,10 @@ pass now. `GET
 ## Production v2 route
 
 `worker/wrangler.production.jsonc` deploys `camelrun-v2-prod`. The ingress Worker
-(`ingress/`, on `run.camelai.com/*` and `agents.camelai.dev/*`) serves `/v2` from it,
-serves the console and `/ops`, and answers `410 V1_OPERATION_RETIRED` on `/v1`,
-`/clients` and `/mcp`. There is no other origin: the Node/Postgres/ECS v1 backend and
-its AWS load balancer were deleted on 2026-11-21.
+(`ingress/`, on `run.camelai.com/*` and `agents.camelai.dev/*`) forwards `/v2`, the
+compatibility APIs, and `/mcp` (v2 Hosted MCP) to that Worker. Ingress serves the
+console and `/ops` and answers `410 V1_OPERATION_RETIRED` on `/v1` and `/clients`.
+The Node/Postgres/ECS v1 backend and its AWS load balancer were deleted on 2026-11-21.
 
 Create the production R2 buckets (`camelrun-v2-prod-media`,
 `camelrun-v2-prod-camelfs`) and queue named in the configuration. Provide

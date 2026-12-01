@@ -578,6 +578,13 @@ test("account route falls back to historical tenants and keeps unknown accounts 
   assert.equal(unknown.status, 404);
 });
 
+test("account credit left includes remaining Luna credit in the same units as outstanding free credit", async () => {
+  const live = tenant("starter");
+  live.snapshot.starterCredit = { grantedUsd: 1, usedUsd: 0.25, remainingUsd: 0.75, allowedModel: "azure/gpt-6-luna" };
+  const detail = await ops.buildAccountDetail(environment([live]).env, "starter", "30", NOW);
+  assert.equal(detail!.account.balance, 5_750_000);
+});
+
 test("account registry outages preserve live balances and agent counts for archived identities", async (t) => {
   t.mock.method(Date, "now", () => NOW);
   const live = tenant("registry-outage", 3);

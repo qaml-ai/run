@@ -570,7 +570,8 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
   assert.equal(solCfg.baseUrl, "https://sol-resource.openai.azure.com/openai/v1");
   assert.equal(solCfg.apiKey, "sol-secret-key");
 
-  // BYOK override beats platform endpoint + supports deployment alias
+  // Scoped BYOK override beats platform endpoint + supports deployment alias,
+  // while unscoped tenant Azure keys never hijack platform Azure deployments.
   const byokCreds: ProviderCredentials = {
     provider: "azure",
     apiKey: "tenant-byok-key",
@@ -578,7 +579,13 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
     headers: { "x-tenant-trace": "abc" },
     modelAliases: { "gpt-6.1-terra": "custom-terra-deploy" },
   };
-  const byokCfg = resolveAzurePlatformConfig(env, "gpt-6.1-terra", { byok: byokCreds });
+  const unscopedTerraCfg = resolveAzurePlatformConfig(env, "gpt-6.1-terra", { byok: byokCreds });
+  assert.ok(unscopedTerraCfg);
+  assert.equal(unscopedTerraCfg.endpointKind, "sol");
+  assert.equal(unscopedTerraCfg.baseUrl, "https://sol-resource.openai.azure.com/openai/v1");
+  assert.equal(unscopedTerraCfg.apiKey, "sol-secret-key");
+
+  const byokCfg = resolveAzurePlatformConfig(env, "gpt-6.1-terra", { byok: byokCreds, keyScope: "org-a" });
   assert.ok(byokCfg);
   assert.equal(byokCfg.endpointKind, "byok");
   assert.equal(byokCfg.baseUrl, "https://tenant-azure.openai.azure.com/openai/v1");

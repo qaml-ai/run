@@ -1,3 +1,4 @@
+import { assertPlatformFunds } from "./starter-credit.ts";
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, ResponseTooLargeError, withDeadline } from "./lib/egress.ts";
@@ -11,13 +12,7 @@ import { ApiError, jsonResponse, type Env } from "./types.ts";
 async function assertPlatformBalance(env: Env, tenantId: string): Promise<void> {
   if (platformCreditReserve(env, tenantId)) return;
   const profile = await getTenantStub(env, tenantId).getProfile();
-  if ((profile?.balanceUsd ?? 0) <= 0) {
-    throw new ApiError(
-      402,
-      "insufficient_credits",
-      "Tenant balance is exhausted. Top up credits or add a BYOK provider key.",
-    );
-  }
+  assertPlatformFunds(profile);
 }
 
 // Minimal valid 1x1 transparent PNG: the canned output of a mock image model (refused in production)
