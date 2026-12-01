@@ -98,7 +98,12 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
     },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
   }));
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  // An OS-assigned port and no inspector: with wrangler's defaults (8787, 9229) concurrent test files contend for the
+  // same ports, and under load unstable_startWorker never resolves (then dispose hangs too, and the file never exits).
+  const worker = await unstable_startWorker({
+    config,
+    dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
+  });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
   const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Write amp", initialCreditsUsd: 5 });
