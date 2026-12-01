@@ -358,6 +358,9 @@ export interface AdminAbuseStatus {
   exemption: string | null;
   anomalyEligible?: boolean;
   suspended: boolean;
+  /** "manual" is an operator suspension and is always enforced. */
+  suspensionKind?: "manual" | "automatic" | null;
+  suspensionEnforced?: boolean;
   reason: string | null;
     suspendedAt: number | null;
     autoSuspendMode?: "log" | "enforce";

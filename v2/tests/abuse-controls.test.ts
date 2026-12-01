@@ -392,6 +392,68 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     await call("vms","vm",{id:"restored"});
   });
 
+  await t.test("operator suspension is enforced in log mode, stops tracked VMs, and is lifted by unsuspend",async()=>{
+    const tenant="manual-log";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"config",{config:{AUTO_SUSPEND_MODE:"log"}});
+    await call(tenant,"raise",{vmMinutesPerDay:20});
+    await call(tenant,"vm",{id:"manual-log-vm"});
+    await call(tenant,"manual-suspend",{reason:"  "},400);
+    const suspended=await call<AbuseStatus&{vmsStopping:string[];vmLookupFailures:number}>(tenant,"manual-suspend",{reason:"Confirmed abuse report"});
+    assert.equal(suspended.autoSuspendMode,"log");
+    assert.equal(suspended.anomalyEligible,true);
+    assert.equal(suspended.suspended,true);
+    assert.equal(suspended.suspensionKind,"manual");
+    assert.equal(suspended.suspensionEnforced,true);
+    assert.equal(suspended.reason,"Confirmed abuse report");
+    assert.equal(typeof suspended.suspendedAt,"number");
+    assert.deepEqual(suspended.vmsStopping,["manual-log-vm"]);
+    assert.ok(suspended.alerts.some(event=>event.kind==="operator_suspended" && event.operator==="operator@example.com" && event.reason==="Confirmed abuse report"));
+    const denied=await worker.fetch(`https://test/${tenant}/run`,{method:"POST",body:JSON.stringify({id:"blocked"})});
+    assert.equal(denied.status,403);
+    const deniedError=((await denied.json()) as {error:{code:string;message:string}}).error;
+    assert.equal(deniedError.code,"tenant_suspended");
+    assert.equal(deniedError.message,"This account is suspended. Contact support.","the operator's reason is not shown to the customer");
+    await call(tenant,"vm",{id:"manual-log-new"},403);
+    await call(tenant,"storage",{objects:[{key:"blocked",bytes:1}]},403);
+    await call(tenant,"alarm");
+    assert.deepEqual(await call(tenant,"vm-stopped",{id:"manual-log-vm"}),{stopped:true});
+    assert.ok((await call<{calls:number}>(tenant,"vm-stop-calls",{id:"manual-log-vm"})).calls>=1);
+    const restored=await call(tenant,"unsuspend");
+    assert.equal(restored.suspended,false);
+    assert.equal(restored.suspensionKind,null);
+    assert.equal(restored.suspensionEnforced,false);
+    assert.ok(restored.alerts.some(event=>event.kind==="unsuspended" && event.operator==="operator@example.com"));
+    await call(tenant,"run",{id:"after-restore"});
+    await call(tenant,"vm",{id:"manual-log-after"});
+  });
+
+  await t.test("operator suspension blocks exempt accounts and stops VMs they never registered",async()=>{
+    const tenant="manual-exempt";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"config",{config:{AUTO_SUSPEND_MODE:"log"}});
+    const paid=await call(tenant,"purchase");
+    assert.equal(paid.exemption,"purchase");
+    assert.equal(paid.anomalyEligible,false);
+    await call(tenant,"vm",{id:"exempt-vm"});
+    assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,0,"exempt VMs are not registered at admission");
+    await call(tenant,"add-repo",{id:"repo_exempt",lineage:"lineage"});
+    await call(tenant,"vm-running",{ids:["exempt-vm"]});
+    const suspended=await call<AbuseStatus&{vmsStopping:string[];vmLookupFailures:number}>(tenant,"manual-suspend",{reason:"Chargeback fraud"});
+    assert.equal(suspended.suspensionEnforced,true);
+    assert.deepEqual(suspended.vmsStopping,["exempt-vm"]);
+    assert.equal(suspended.vmLookupFailures,0);
+    await call(tenant,"run",{id:"exempt-blocked"},403);
+    await call(tenant,"vm",{id:"exempt-new"},403);
+    await call(tenant,"alarm");
+    assert.deepEqual(await call(tenant,"vm-stopped",{id:"exempt-vm"}),{stopped:true});
+    assert.equal((await call<{vms:number}>(tenant,"state-counts")).vms,0);
+    await call(tenant,"vm-running",{ids:[]});
+    await call(tenant,"unsuspend");
+    await call(tenant,"run",{id:"exempt-restored"});
+    await call(tenant,"vm",{id:"exempt-restored-vm"});
+  });
+
   await t.test("egress requires sustained aggregate VM traffic, not one spike",async()=>{
     await call("egress","init",{id:"egress"});
     await call("egress","raise",{vmMinutesPerDay:100});

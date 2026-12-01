@@ -74,8 +74,30 @@ export function App() {
       </div>
     );
   }
+  // A suspended account still signs in, so its owner sees why nothing else works.
+  if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
   if (!me.data) return <SignIn onSignedIn={() => void me.reload()} />;
   return <Console me={me.data} />;
+}
+
+function Suspended({ message }: { message: string }) {
+  return (
+    <main className="flex h-dvh flex-col items-center justify-center gap-4 p-6 text-center">
+      <RunLogo />
+      <h1 className="text-lg font-medium">Account suspended</h1>
+      <p role="alert" className="text-muted-foreground max-w-md text-sm">{message}</p>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={async () => {
+          await api("/console/auth/logout", { method: "POST", body: {} });
+          location.assign("/console/");
+        }}
+      >
+        <LogOut /> Sign out
+      </Button>
+    </main>
+  );
 }
 
 function Console({ me }: { me: Me }) {

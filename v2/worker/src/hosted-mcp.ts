@@ -920,7 +920,8 @@ export async function serveHostedTenantMcp(
     if (!oauth) {
       return mcpUnauthorized(request, resourceOrigin);
     }
-    const profile = await getTenantStub(env, oauth.tenantId).getProfile();
+    const oauthTenant = getTenantStub(env, oauth.tenantId);
+    const [profile] = await Promise.all([oauthTenant.getProfile(), oauthTenant.assertAccountAccess()]);
     if (!profile) {
       return mcpUnauthorized(request, resourceOrigin);
     }
@@ -2375,7 +2376,7 @@ export async function servePerAgentMcp(
       return mcpUnauthorized(request, resourceOrigin, idOrKey);
     }
     const tenantStub = getTenantStub(env, oauth.tenantId);
-    const profile = await tenantStub.getProfile();
+    const [profile] = await Promise.all([tenantStub.getProfile(), tenantStub.assertAccountAccess()]);
     if (!profile) {
       return mcpUnauthorized(request, resourceOrigin, idOrKey);
     }

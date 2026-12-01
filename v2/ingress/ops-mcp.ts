@@ -95,6 +95,9 @@ function createOpsMcpServer(env: OpsEnv, origin: string, viewer: string, canMuta
   report("invites", "Signup invites with expiry, remaining uses and revocation state. Secret codes are returned only when minted.", z.strictObject({}));
   report("legacy-github-inventory", "Read-only count of legacy GitHub accounts that have a username alias but no immutable provider ID.", z.strictObject({}));
   const tenantId = z.string().regex(/^[A-Za-z0-9_.:@-]{1,200}$/);
+  action("suspend_account", "account/suspend", "Suspend an account immediately: blocks its API keys, agent tokens, OAuth and MCP access, runs, schedules, channel and webhook runs, and VM starts at once, whatever automatic-suspension mode says. Running VMs stop after a final checkpoint; stored data is kept. Console sign-in still works and shows the suspension. Requires a reason; records the operator. Lift it with unsuspend_account.", z.strictObject({
+    tenantId, reason: z.string().trim().min(1),
+  }), true);
   action("unsuspend_account", "account/unsuspend", "Restore new runs and VMs for a suspended account, preserving its data. Records the operator and reason.", z.strictObject({
     tenantId, reason: z.string().trim().min(1),
   }), true);

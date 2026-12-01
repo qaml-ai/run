@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { getTenantStub } from "../tenant-do.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
+import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
@@ -2105,7 +2106,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const status=await getTenantStub(this.env,this.requireLineage().tenant_id).getAbuseStatus();
-    if(status.suspended && status.autoSuspendMode==="enforce" && status.anomalyEligible===true) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}`);
+    if(isSuspensionEnforced(status)) throw suspensionError(status,false);
     if(status.eligible && status.usage.vmMinutes>=status.quotas.vmMinutesPerDay) throw new ApiError(429,"new_tenant_vm_quota","New-account daily VM quota reached. Purchase credits or contact support.");
     const inProgressStop = this.stopping.get(vmId);
     if (inProgressStop) await inProgressStop.catch(() => {});

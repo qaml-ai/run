@@ -18,6 +18,10 @@ export interface AbuseStatus {
   /** Anomaly observation is independent of quota admission and account age. */
   anomalyEligible: boolean;
   suspended: boolean;
+  /** "manual" is an operator suspension, enforced regardless of AUTO_SUSPEND_MODE or anomaly eligibility. */
+  suspensionKind?: "manual" | "automatic" | null;
+  /** Whether the current suspension blocks admission. Older TenantDOs omit it; use isSuspensionEnforced. */
+  suspensionEnforced?: boolean;
   reason: string | null;
   suspendedAt: number | null;
   autoSuspendMode: "log" | "enforce";
@@ -28,7 +32,22 @@ export interface AbuseStatus {
   alerts: Array<{ id: string; at: number; kind: string; reason: string; operator?: string }>;
 }
 interface Profile { id: string; createdAt: number }
-type StateRow = { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null; eligibility: string | null };
+type StateRow = { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null; eligibility: string | null; suspension_kind: string | null };
+export interface AbuseSuspendResult extends AbuseStatus { vmsStopping:string[]; vmLookupFailures:number }
+
+const MANUAL_SUSPENSION_MESSAGE="This account is suspended. Contact support.";
+
+/** Computed from the reported fields so a status from an older TenantDO still enforces automatic suspension. */
+export function isSuspensionEnforced(status:Pick<AbuseStatus,"suspended"|"suspensionKind"|"anomalyEligible"|"autoSuspendMode">):boolean {
+  if(!status.suspended) return false;
+  return status.suspensionKind==="manual" || (status.anomalyEligible===true && status.autoSuspendMode==="enforce");
+}
+
+/** Manual suspension reasons are operator notes; the customer sees only the generic message. */
+export function suspensionError(status:Pick<AbuseStatus,"suspensionKind"|"reason">,withSupport=true):ApiError {
+  if(status.suspensionKind==="manual") return new ApiError(403,"tenant_suspended",MANUAL_SUSPENSION_MESSAGE);
+  return new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}${withSupport?". Contact support.":""}`);
+}
 
 function positive(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
@@ -79,6 +98,8 @@ export class TenantAbuseControls {
     `);
     const columns=new Set(storage.sql.exec<{name:string}>("PRAGMA table_info(abuse_state)").toArray().map(row=>row.name));
     if(!columns.has("eligibility")) storage.sql.exec("ALTER TABLE abuse_state ADD COLUMN eligibility TEXT");
+    // NULL with a reason is an automatic suspension; 'manual' is an operator suspension.
+    if(!columns.has("suspension_kind")) storage.sql.exec("ALTER TABLE abuse_state ADD COLUMN suspension_kind TEXT");
     const writeColumns=new Set(storage.sql.exec<{name:string}>("PRAGMA table_info(abuse_storage_writes)").toArray().map(row=>row.name));
     if(!writeColumns.has("expires_at")) {
       storage.sql.exec("ALTER TABLE abuse_storage_writes ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0");
@@ -156,7 +177,7 @@ export class TenantAbuseControls {
 
   status(now = Date.now()): AbuseStatus {
     const profile = this.profile();
-    const row = this.storage.sql.exec<StateRow>("SELECT identity,overrides,reason,suspended_at,eligibility FROM abuse_state WHERE id=1").one();
+    const row = this.storage.sql.exec<StateRow>("SELECT identity,overrides,reason,suspended_at,eligibility,suspension_kind FROM abuse_state WHERE id=1").one();
     const identity = row.identity ? JSON.parse(row.identity) as AbuseIdentity : null;
     const overrides = row.overrides ? JSON.parse(row.overrides) as Partial<AbuseQuotas> : null;
     const config = abuseConfig(this.env);
@@ -184,10 +205,14 @@ export class TenantAbuseControls {
     const day = new Date(now).toISOString().slice(0,10);
     const daily = this.storage.sql.exec<{ runs: number; vm_ms: number }>("SELECT runs,vm_ms FROM abuse_daily WHERE day=?", day).toArray()[0];
     const bytes = this.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes;
+    const suspended=row.reason !== null;
+    const suspensionKind=!suspended?null:row.suspension_kind==="manual"?"manual" as const:"automatic" as const;
+    const anomalyEligible=config.autoSuspend && cached.exemption === null;
     return {
       verified: identity?.verified ?? null, provider: identity?.provider ?? null,
-      eligible: exemption === null, exemption, suspended: row.reason !== null,
-      anomalyEligible: config.autoSuspend && cached.exemption === null,
+      eligible: exemption === null, exemption, suspended, suspensionKind,
+      suspensionEnforced: isSuspensionEnforced({suspended,suspensionKind,anomalyEligible,autoSuspendMode:config.autoSuspendMode}),
+      anomalyEligible,
       reason: row.reason, suspendedAt: row.suspended_at,autoSuspendMode:config.autoSuspendMode,
       usage: { day, runs: daily?.runs ?? 0, vmMinutes: (daily?.vm_ms ?? 0)/60_000, r2Bytes: bytes },
       quotas: {...config.quotas,...overrides}, overrides,
@@ -197,7 +222,28 @@ export class TenantAbuseControls {
   }
 
   assertAdmission(status=this.status()): void {
-    if (status.anomalyEligible && status.autoSuspendMode === "enforce" && status.suspended) throw new ApiError(403,"tenant_suspended",`This account is suspended: ${status.reason}. Contact support.`);
+    if (isSuspensionEnforced(status)) throw suspensionError(status);
+  }
+
+  /** Cheap per-request check for credential verification: no usage or eligibility work. */
+  assertNotManuallySuspended(): void {
+    const row=this.storage.sql.exec<{reason:string|null;suspension_kind:string|null}>("SELECT reason,suspension_kind FROM abuse_state WHERE id=1").one();
+    if(row.reason!==null && row.suspension_kind==="manual") throw suspensionError({suspensionKind:"manual",reason:row.reason});
+  }
+
+  /** Operator suspension. Always enforced, whatever AUTO_SUSPEND_MODE or anomaly eligibility says. */
+  suspendManually(reason:string,operator?:string):void {
+    const now=Date.now();
+    this.storage.transactionSync(()=>{
+      this.storage.sql.exec("UPDATE abuse_state SET reason=?,suspended_at=?,suspension_kind='manual' WHERE id=1",reason,now);
+      this.event("operator_suspended",reason,operator,now);
+    });
+    console.error(JSON.stringify({event:"tenant_operator_suspended",tenantId:this.profile().id}));
+  }
+
+  /** Registers a running VM for the alarm's suspension stop. Exempt accounts never register VMs at admission. */
+  trackVm(id:string,lineage:string):void {
+    this.storage.sql.exec("INSERT INTO abuse_vms(id,lineage,accounted_at,reserved_until) VALUES(?,?,?,0) ON CONFLICT(id) DO NOTHING",id,lineage,Date.now());
   }
 
   admitRun(id: string): void {
@@ -436,7 +482,7 @@ export class TenantAbuseControls {
   }
   unsuspend(reason="Operator restored access",operator?:string):AbuseStatus {
     this.storage.transactionSync(()=>{
-      this.storage.sql.exec("UPDATE abuse_state SET reason=NULL,suspended_at=NULL WHERE id=1");
+      this.storage.sql.exec("UPDATE abuse_state SET reason=NULL,suspended_at=NULL,suspension_kind=NULL WHERE id=1");
       this.resetUsageState();
       this.event("unsuspended",reason,operator);
     });

@@ -94,7 +94,8 @@ export async function authenticateRequest(
       if (!oauth) {
         throw new ApiError(401, "unauthorized", "Invalid or expired OAuth token");
       }
-      const profile = await getTenantStub(env, oauth.tenantId).getProfile();
+      const tenant = getTenantStub(env, oauth.tenantId);
+      const [profile] = await Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]);
       if (!profile) {
         throw new ApiError(401, "unauthorized", "Account no longer exists");
       }

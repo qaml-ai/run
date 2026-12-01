@@ -48,6 +48,22 @@ describe("console sign-in routing", () => {
     expect(fetchMock.mock.calls.some(([path]) => path === "/console/v2/agents")).toBe(false);
   });
 
+  it("shows a suspended account's message instead of the sign-in page", async () => {
+    history.replaceState(null, "", "/console/");
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path === "/console/v2/me") {
+        return json({ error: { code: "tenant_suspended", message: "This account is suspended. Contact support." } }, 403);
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+
+    render(<App />);
+
+    expect((await screen.findByRole("alert")).textContent).toBe("This account is suspended. Contact support.");
+    expect(screen.getByRole("button", { name: /Sign out/ })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: /Continue with/ })).toBeNull();
+  });
+
   it("keeps the return path while the session loads and when loading fails", async () => {
     history.replaceState(null, "", `/console/sign-in?next=${encodeURIComponent(next)}`);
     let finishLoading!: (response: Response) => void;

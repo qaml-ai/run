@@ -191,7 +191,8 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
     <div className="grid gap-3 border p-3.5 text-xs">
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
         <dt className="text-muted-foreground">Email verification</dt><dd>{abuse.verified === null ? "Not recorded" : abuse.verified ? "Verified" : "Unverified"}{abuse.provider ? ` (${abuse.provider})` : ""}</dd>
-        <dt className="text-muted-foreground">Access</dt><dd>{abuse.suspended ? `Suspended: ${abuse.reason ?? "reason not recorded"}` : "Active"}</dd>
+        <dt className="text-muted-foreground">Access</dt><dd>{abuse.suspended ? `Suspended${abuse.suspensionKind === "manual" ? " by an operator" : abuse.suspensionKind === "automatic" ? " automatically" : ""}: ${abuse.reason ?? "reason not recorded"}` : "Active"}</dd>
+        {abuse.suspended && abuse.suspendedAt ? <><dt className="text-muted-foreground">Suspended at</dt><dd>{new Date(abuse.suspendedAt).toISOString()}</dd></> : null}
         <dt className="text-muted-foreground">Automatic suspension</dt><dd>{abuse.autoSuspendMode === "enforce" ? "Enforce" : "Observe only"}</dd>
         <dt className="text-muted-foreground">New-account quotas</dt><dd>{abuse.eligible ? "Enforced" : abuse.exemption ?? "Not applicable"}</dd>
         <dt className="text-muted-foreground">Usage on {abuse.usage.day} (UTC)</dt>
