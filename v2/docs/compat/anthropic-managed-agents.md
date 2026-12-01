@@ -459,8 +459,10 @@ As on Anthropic it covers the sandbox and the web tools:
   (port 80) and HTTPS (port 443) request goes to `CamelfsEgressGateway` (`interceptAllOutboundHttp` and
   `interceptOutboundHttps("*")`), which forwards a request only when the host of its URL is allowed, and answers
   `403` naming the host otherwise. Nothing else leaves: no other port or protocol (ssh, raw TCP, UDP), no raw IP
-  address, and DNS never reaches a public resolver (Cloudflare Containers answers only intercepted names, with a
-  placeholder). The gateway checks the URL it forwards to (from the Host header), not the TLS server name, and
+  address, and DNS never reaches a public resolver: the platform answers every DNS query itself (UDP port 53 to any
+  server included) with a placeholder address, so a name that does not exist still resolves, and TCP port 53 has no
+  route. A TCP connection to port 80 or 443 of any address is accepted by the platform's interceptor, never by that
+  address, and goes nowhere unless the gateway allows its host. Verified on the pilot on 2026-12-01. The gateway checks the URL it forwards to (from the Host header), not the TLS server name, and
   returns redirects to the container, whose next request is checked again. HTTPS works because the platform
   re-signs it with an interception CA that the container trusts: it is added to the system store before the first
   command, and `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `GIT_SSL_CAINFO`,

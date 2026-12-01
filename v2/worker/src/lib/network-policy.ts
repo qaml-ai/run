@@ -4,7 +4,7 @@
  * - the workspace sandbox (bash) reaches only `allowedHosts`, plus the package-manager hosts below when
  *   `packageManagers` is true. The container starts with its internet off and every HTTP and HTTPS request goes
  *   through `CamelfsEgressGateway`, which forwards only allowed hosts. Nothing else leaves the container: no other
- *   protocol, no raw IP, and DNS answers only for intercepted names (Cloudflare Containers outbound traffic).
+ *   protocol, no raw IP, and DNS never reaches a public resolver: the platform answers every query with a placeholder.
  * - `web_fetch` fetches only `allowedHosts` (each redirect hop too) and `web_search` returns only results on them.
  *   The package-manager hosts do not apply to these tools, as in Claude Managed Agents.
  *

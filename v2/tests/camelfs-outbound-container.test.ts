@@ -150,8 +150,9 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
         curl("https://1.1.1.1/"),
         curl("http://example.com:8080/"),
         "timeout 10 bash -c 'echo > /dev/tcp/1.1.1.1/53' && echo open",
-        // A DNS query straight to a public resolver: no answer comes back.
-        `timeout 10 python3 -c "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(5);s.sendto(bytes.fromhex('abcd01000001000000000000076578616d706c65036f72670000010001'),('8.8.8.8',53));print(len(s.recv(512)))"`,
+        // A DNS query straight to a public resolver for a name that does not exist: the platform answers it with a
+        // placeholder (a public resolver would say NXDOMAIN with no answer), so it never left the container.
+        `timeout 10 python3 -c "import socket,os;n=('nx'+os.urandom(6).hex()+'.example.org').encode();q=bytes.fromhex('abcd01000001000000000000')+b''.join(bytes([len(p)])+p for p in n.split(b'.'))+bytes.fromhex('0000010001');s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(5);s.sendto(q,('8.8.8.8',53));r=s.recv(512);print('rcode',r[3]&15,'answers',int.from_bytes(r[6:8],'big'))"`,
         "timeout 10 bash -c 'echo > /dev/tcp/github.com/22' && echo open",
         // The TLS name is allowed but the Host header (what the gateway forwards to) is not.
         `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --connect-to example.org:443:example.com:443 https://example.org/`,
@@ -165,7 +166,8 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
   assert.notEqual(httpsIp!.exitCode, 0, "HTTPS to an IP address has no route");
   assert.notEqual(otherPort!.stdout, "200", "other ports have no route");
   assert.ok(!rawTcp!.stdout.includes("open"), "raw TCP has no route");
-  assert.notEqual(udpDns!.exitCode, 0, `DNS to a public resolver gets no answer: ${udpDns!.stdout}`);
+  // Either no answer at all, or the platform's synthetic one: never the public resolver's NXDOMAIN.
+  assert.ok(udpDns!.exitCode !== 0 || !/rcode 3 answers 0/.test(udpDns!.stdout), `DNS reached a public resolver: ${udpDns!.stdout}`);
   assert.ok(!sshPort!.stdout.includes("open"), "ssh (git over ssh) has no route");
   assert.equal(hostSpoof!.stdout, "403", "the forwarded host is checked, not the TLS server name");
 
