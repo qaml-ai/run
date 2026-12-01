@@ -174,7 +174,7 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     try {

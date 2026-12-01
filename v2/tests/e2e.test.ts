@@ -696,7 +696,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey: created.apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     const me = await camel.me();
@@ -723,7 +723,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const scopedClient = new CamelRun({
       baseUrl: workerUrl,
       apiKey: agent.agentToken!,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
     const scopedAgent = await scopedClient.agents.get(agent.id);
     const run = await scopedAgent.run("hello from scoped token");
@@ -947,7 +947,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     const repo = await camel.repos.create({ name: "app-repo" });
@@ -1048,7 +1048,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     const seenOrders: string[] = [];
@@ -1105,7 +1105,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     let refunded = false;
@@ -1304,7 +1304,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     const agent = await camel.agents.upsert("lead-agent", {
@@ -1369,7 +1369,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     const coordinator = await camel.agents.upsert("coordinator", {
@@ -1420,7 +1420,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     // Register webhook
@@ -1559,7 +1559,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({
       baseUrl: workerUrl,
       apiKey,
-      WebSocket: globalThis.WebSocket as unknown as NonNullable<ConstructorParameters<typeof CamelRun>[0]["WebSocket"]>,
+      WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
     // Store encrypted upstream OpenRouter provider pointing at our local SSE server

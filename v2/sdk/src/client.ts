@@ -1,17 +1,26 @@
 import { AgentHandle, type AgentTransport } from "./agent.ts";
 import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
+import { verifyWebhook } from "./webhooks.ts";
 import {
   CamelRunError, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentSummary,
   type ApiToken, type BillingInfo, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
-  type GenerateImageInput, type ImageRecord, type ListSkillsOptions, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
+  type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
   type SpeechResult, type StatelessRunOptions, type TenantInfo, type TranscribeInput,
   type TranscriptionResult, type WebhookEndpoint, type WebSocketConstructorLike,
 } from "./types.ts";
+
+export const DEFAULT_BASE_URL = "https://run.camelai.com";
+
+/** `process.env` where there is one (Node, Bun, Deno); nothing in browsers and Workers. */
+function readEnv(): Record<string, string | undefined> {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+  return proc?.env ?? {};
+}
 
 function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
   const qs = new URLSearchParams();
@@ -106,6 +115,11 @@ export class CamelRun {
     create: (input?: CreateTokenInput): Promise<ApiToken> => this.requestJson("POST", "/v2/tokens", input ?? {}),
     list: async (): Promise<ApiToken[]> => unwrapList<ApiToken>(await this.requestJson("GET", "/v2/tokens"), "tokens"),
     delete: (id: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/tokens/${encodeURIComponent(id)}`),
+  };
+
+  readonly models = {
+    list: async (options?: ListModelsOptions): Promise<ModelInfo[]> =>
+      unwrapList<ModelInfo>(await this.requestJson("GET", `/v2/models${buildQuery({ provider: options?.provider, include: options?.includeUnavailable ? "unavailable" : undefined, keyScope: options?.keyScope })}`), "models"),
   };
 
   readonly providers = {
@@ -224,6 +238,8 @@ export class CamelRun {
     create: (input: { url: string; events?: string[]; secret?: string }): Promise<WebhookEndpoint> => this.requestJson("POST", "/v2/webhooks", input),
     list: async (): Promise<WebhookEndpoint[]> => unwrapList<WebhookEndpoint>(await this.requestJson("GET", "/v2/webhooks"), "webhooks"),
     delete: (id: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/webhooks/${encodeURIComponent(id)}`),
+    /** Check a delivery's `X-CamelRun-Signature` and return its envelope (see `verifyWebhook`). */
+    verify: verifyWebhook,
   };
 
   readonly media = {
@@ -258,9 +274,14 @@ export class CamelRun {
       this.requestJson("POST", "/v2/images/render", { svg, files: options?.files }),
   };
 
-  constructor(options: CamelRunOptions) {
-    this.baseUrl = (options.baseUrl ?? "https://run.camelai.com").replace(/\/+$/, "");
-    this.apiKey = options.apiKey;
+  constructor(options: CamelRunOptions = {}) {
+    const env = readEnv();
+    const apiKey = options.apiKey ?? env.CAMELRUN_API_KEY;
+    if (apiKey === undefined) {
+      throw new CamelRunError("No API key: pass apiKey, or set CAMELRUN_API_KEY", { code: "missing_api_key" });
+    }
+    this.baseUrl = (options.baseUrl ?? env.CAMELRUN_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.apiKey = apiKey;
     this.customFetch = Boolean(options.fetch);
     this.fetchImpl = options.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
     this.wsImpl = options.WebSocket;

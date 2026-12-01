@@ -32,7 +32,9 @@ export interface WebSocketLike {
 export type WebSocketConstructorLike = new (url: string) => WebSocketLike;
 
 export interface CamelRunOptions {
-  apiKey: string;
+  /** A tenant API key (`cr_live_…`) or an agent token (`agt_tok_…`). Defaults to the `CAMELRUN_API_KEY` environment variable. */
+  apiKey?: string;
+  /** Defaults to `CAMELRUN_URL`, else `https://run.camelai.com`. */
   baseUrl?: string;
   fetch?: FetchLike;
   WebSocket?: WebSocketConstructorLike;
@@ -424,6 +426,15 @@ export interface ChannelConfig {
   [key: string]: unknown;
 }
 export interface ChannelInfo extends ChannelConfig { id: string; createdAt?: number; }
+export interface ModelInfo {
+  id: string;
+  provider: string;
+  available: boolean;
+  unavailableReason?: string;
+  [key: string]: unknown;
+}
+export interface ListModelsOptions { provider?: string; includeUnavailable?: boolean; keyScope?: string; }
+
 export interface WebhookEndpoint { id: string; url: string; events: string[]; enabled?: boolean; secret?: string; createdAt?: number; }
 
 export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
