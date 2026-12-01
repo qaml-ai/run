@@ -1,388 +1,202 @@
 # Channels
 
-> **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
+A channel lets people talk to an agent from Telegram, Slack or email, or lets your own product send its users'
+messages to agents over HTTP. You choose who may write (access), where the conversation lives (scope) and which agent
+answers (a definition). camelRun owns the rest: webhooks, signatures, retries, rate limits, typing, streaming and
+splitting replies.
 
-A channel lets people talk to agents from a messaging service (Telegram, Slack
-or email), or has agents answer activity on GitHub. A `webhook` channel lets any service that sends webhooks (Sentry,
-Linear, Stripe, your own) start agents; see [Generic webhooks](#generic-webhooks). Tenants manage channels with `/v1/channels` or the console's Channels page:
-
-```sh
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"type":"telegram","credentials":{"botToken":"<from @BotFather>"},
-       "definition":"def_…","access":{"allow":["@ada","123456789"]}}' \
-  https://run.camelai.com/v1/channels
-```
-
-Each conversation's agent is made from the channel's `definition`. A channel
-created without one gets an empty definition of its own, which is deleted with
-the channel.
-
-| Service | Credentials | Messages arrive | A conversation (one agent) is |
+| Kind | You give | Messages arrive | Default conversation (one agent) |
 | --- | --- | --- | --- |
-| `telegram` | `botToken` | webhook, registered for you | a chat |
-| `slack` | `botToken` (`xoxb-…`), `signingSecret` | webhook, pasted into the app | a thread started by an @mention, or a DM |
-| `github` | `appId`, `privateKey`, `webhookSecret`, or `app` (a [stored GitHub App](github-apps.md)) | webhook, pasted into the GitHub App | a pull request or issue |
-| `webhook` | `secret`, optional `replyUrl` | webhook, pasted into the sending service | whatever the `key` template names (one agent by default) |
-| `email` | none | SES, on the runtime's domain | an email thread |
+| `telegram` | `credentials.botToken` from @BotFather | a webhook camelRun registers for you | a chat, or a forum topic |
+| `slack` | a Slack app made from a manifest link, then `credentials.botToken` and `credentials.signingSecret` | the app's Events API and interactivity URL | a thread opened by an @mention, or a DM |
+| `email` | nothing (an address is made for you) | Cloudflare Email Routing to camelRun | an email thread |
+| `http` | optionally a `secret` and `webhookSettings` | your server POSTs to the channel | a `threadId`, or one agent per end user with `scope: "user"` |
 
-Discord is not a channel type. Discord bots live in [camelBots](https://bots.camelai.com): creating a `discord` or
-`discord-managed` channel answers 400 `CHANNEL_TYPE_RETIRED`. A Discord channel made before then is kept as it was:
-`GET /v1/channels` lists it with `disabled: true`, it answers nothing, it cannot be changed, and `DELETE` removes it.
+Channels are managed with `/v2/channels` (below), the SDK (`camel.channels`) or the console's **Channels** page.
 
-Creating a channel checks its credentials with the service. Credentials and a
-random webhook secret are stored encrypted; the API returns only masked values.
-
-- **Telegram.** `https://run.camelai.com/channels/telegram/<id>` is registered as the
-  bot's webhook with the random secret, which each delivery must echo (compared
-  in constant time). Deleting the channel removes the webhook. `/start` gets the
-  channel's `greeting` without a model call.
-- **Slack.** Create an app with the bot scopes `app_mentions:read`, `chat:write`,
-  `im:history`, `channels:history` (and `groups:history` for private channels),
-  `files:read` (attachments in) and `files:write` (files out), and install it. Slack has no API to set an app's event URL,
-  so paste the channel's `webhookUrl` into Event Subscriptions and subscribe to
-  `app_mention`, `message.im` and `message.channels`. Deliveries must carry a
-  valid `X-Slack-Signature` from the signing secret, at most five minutes old; the
-  URL check is answered once it verifies. A mention starts a thread and replies go
-  there; later messages in that thread reach its agent without a mention. The
-  same message sent as both `app_mention` and `message` is handled once. Slack has
-  no typing indicator for bots.
-
-  With `"settings": {"conversation": "channel"}` a Slack channel is **one
-  conversation**, and so one agent, which every thread in it reaches. This suits
-  a team's always-on agent for a project.
-  - A mention, in any thread or at the top level, brings the agent in.
-  - Later replies in that thread reach it without a mention, for 7 days after
-    the thread's latest message.
-  - Each message carries its thread in the sender block (`from.thread`, a
-    thread's `ts`). Its turn's reply goes to that thread.
-  - A sub-agent's notice is answered in the thread whose message started the
-    sub-agent.
-  - `send_message` takes `thread`: a thread the agent saw, or `"new"` for a
-    message of its own at the top level, such as a daily summary. Left out, it
-    writes in the thread being answered.
-  - DMs stay conversations of their own.
-
-  A turn not started by a message or a sub-agent (a schedule) replies at the
-  channel's top level.
-
-  A channel agent that can also message agents (the `agents` builtin, or a
-  sub-agent with a parent) has one `send_message`. With `to` (a sub-agent's
-  name or id, or `"parent"`) it goes to that agent; without `to` it goes to the
-  conversation, and takes `files` and `thread`.
-- **GitHub.** Create a GitHub App with the repository permissions Pull requests
-  (read and write), Issues (read and write), Contents (read) and Metadata (read),
-  subscribe it to Pull request, Issue comment, Pull request review comment (and
-  Issues, if you choose `issues.opened`), generate a private key, set a webhook
-  secret, and install it on the repositories it should see. Create the channel
-  with the App ID, the private key (PEM) and the secret, which the runtime checks
-  by calling `GET /app` with a JWT the key signs; then paste the channel's
-  `webhookUrl` into the app's Webhook URL. If the App is already one of your
-  [GitHub Apps](github-apps.md) with a webhook secret, give `credentials:
-  {"app": "<its name or id>"}` instead: the channel keeps only the reference,
-  uses the App's key and secret as they are now (a rotated key included), and
-  the App cannot be deleted while the channel uses it. Deliveries must carry a valid
-  `X-Hub-Signature-256` and are deduplicated by `X-GitHub-Delivery`; pings are
-  answered. Each pull request or issue gets its own agent. The prompt describes
-  the event (marked `[From GitHub]`) and a pull request's current diff is
-  attached as `pr-<n>.diff`. The reply is a comment on the pull request or issue,
-  posted with an installation token scoped to the app's installation; files are
-  sent as links. Nothing the app does itself (its comments, pushes by its token)
-  starts a turn. The channel's `settings` choose what does:
-
-  | Setting | Default | Meaning |
-  | --- | --- | --- |
-  | `events` | all but `issues.opened` | Some of `pull_request.opened`, `pull_request.reopened`, `pull_request.ready_for_review`, `pull_request.synchronize` (new commits), `issue_comment` and `pull_request_review_comment` (comments that @mention the app), `issues.opened` |
-  | `repos` | every repository the app is installed on | `owner/repo` or `owner/*` |
-  | `ignoreDrafts` | `true` | Draft pull requests start nothing until marked ready |
-  | `reply` | `comment` | `none`: replies and `send_message` are not posted; the agent acts through its tools (a GitHub MCP server in its definition, say) |
-  | `authors` | `allowlist` | `members`: repository owners, members and collaborators need no allowlist entry |
-  | `debounceSeconds` | `30` | New commits wait this long for more; a burst of pushes starts one turn, on the latest |
-
-  The allowlist takes GitHub logins. Pull requests, issues and comments are
-  written by whoever can open them, which on a public repository is anyone: treat
-  them as untrusted input (prompt injection), keep `access.public` off, and give
-  the agent's tools no more than the conversation needs.
-
-## Shared channel behavior
-
-What they all share:
-
-- Each external conversation gets its own agent, made on first contact from
-  the channel's definition, at its revision then.
-- Senders must be on the allowlist unless the channel sets `access.public`:
-  Telegram user ids or @usernames, Slack member ids (`U0123ABCD`), GitHub logins.
-  Each sender is rate limited (`limits.perSenderPerMinute`, default 10) and the
-  channel has a daily turn cap (`limits.turnsPerDay`, default 1000).
-- Each message carries its sender as `from` (see [Who sent a message](multi-user.md#one-agent-per-user-or-conversation)), and tool calls carry a runtime-set `origin`
-  (`{channel, conversationId, sender}`, `context.origin` in the SDKs) that
-  tools can authorize against.
-- Attachments of any type (Telegram photos, documents, audio, voice notes,
-  videos and animations; Slack files; email attachments) are streamed into the
-  agent's workspace at `uploads/<requestId>/<name>` and the prompt refers to
-  them by path (`files: [{path}]`), as in [Attaching files](files.md#attaching-files-to-a-message).
-  Up to 10 files and 25 MiB each (20 MB on Telegram, the most a bot may
-  download), 100 MiB per message. Downloads go only to the service's file host
-  (Slack's with the bot token, Telegram's file API), never follow
-  redirects, and have 60 seconds each. A file too large or that fails to
-  download is left out, and the prompt says so: `(file big.zip too large, not
-  attached)`. A message with only files reads `(sent a file)`. Audio (voice
-  notes, audio files) is transcribed for the model as it arrives: see
-  [Voice and audio](voice.md).
-- The turn's final answer is sent back when the turn ends, split to the
-  service's limit (4,096 characters on Telegram, 4,000 on Slack), with a typing indicator meanwhile where the service has one. Channel
-  agents also get a `send_message` tool for updates mid-turn, which takes
-  `files` too: paths in the agent's mounts, each checked and pinned to its
-  current version when the tool is called.
-- Files the turn presents (`present_file`, the run's `result.presented`) follow
-  the reply's text, each with its caption: on Telegram images (JPEG, PNG, WebP,
-  up to 10 MB) as photos and anything else as documents (up to 50 MB); on Slack
-  through the external upload (`files.getUploadURLExternal`, the bytes, then
-  `files.completeUploadExternal` into the thread; up to 100 MiB). A
-  file over the service's limit is sent as a [signed link](files.md#signed-links) that
-  works for 24 hours, the longest a link may last.
-- A message is recorded durably before it is acknowledged, and duplicates
-  (provider retries) are dropped by message id for seven days.
-  Replies go through a durable outbox: a failed send is retried with backoff,
-  each message is sent once, and a permanent failure
-  (the bot was removed from the chat) is not retried. Each part of the text and
-  each file is a step recorded as it is sent, so a retry resumes after the last
-  one sent rather than sending the reply again.
-
-## Filtering messages
-
-A channel's `filter` asks a [decision model](decisions.md) one yes/no question about each message before it
-starts a turn. It works on every channel type. For an agent that answers customer email:
+## Telegram in two minutes
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"type":"email","settings":{"address":"support"},"definition":"def_…","access":{"public":true},
-       "filter":{"instructions":"This email is from a customer who needs a reply",
-                 "criteria":{"true":"A question or a problem","false":"Newsletters, receipts, spam, out-of-office"},
-                 "threshold":0.7}}' \
-  https://run.camelai.com/v1/channels
+curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"kind":"telegram","credentials":{"botToken":"<from @BotFather>"},"definition":"support"}' \
+  https://run.camelai.com/v2/channels
 ```
 
-- **`instructions`** is a statement that should be true of the messages you want. **`criteria`** (optional) says
-  what counts as yes and as no. **`threshold`** (default 0.5) is the probability a message needs. `PATCH` with
-  `"filter": null` removes it.
-- **What the model sees:** the channel's type, the sender, the title (an email's subject), the message as the agent
-  would get it, up to 16,000 characters, and attachments' names. Not their content.
-- **Below the threshold** no agent is made and no run starts. The message is kept for 14 days.
-- **If the model cannot answer** (an outage, spent credit, 15 seconds without an answer), the message goes on, so a
-  customer's email is not lost to an outage. The event says so.
-- **Not asked about:** a reply in an email or Slack thread that already has an agent, an answer to a question the
-  agent is waiting on, and a message with no text (only files).
-- **Cost:** a [decision](decisions.md), billed the same way, on your OpenRouter key if you have one. A definition's
-  `dataCollection: "deny"` holds for it too. It does not count as a run; the turn it lets through does.
-  In `usage.recorded` its `actor` is `channel:<id>`.
+camelRun checks the token (`getMe`), registers the channel's webhook with a random `secret_token`, and answers with a
+masked token, the `webhookUrl` and a `pairUrl` like `https://t.me/<bot>?start=<code>`. Open the link (or scan it as a QR
+code) and tap **Start**: you are now the bot's owner, and only your messages reach the agent.
 
-A filter is a convenience, not a security control. It keeps noise away from the agent and saves what the noise would
-cost. A message's text is written by its sender, and an email's body can argue its way past the question, so keep
-`access` and the agent's tools as tight as you would without a filter.
+- Replies are Telegram HTML, split at 4,096 characters without breaking code blocks.
+- In a DM the reply streams as a draft (`sendMessageDraft`); in a group camelRun posts once and edits about once a
+  second. Typing shows while the agent works.
+- In a group the bot answers mentions (`@yourbot`) and replies to its own messages. Turn off privacy mode in
+  @BotFather if you want it to see other messages as context.
+- Photos, documents, voice notes and videos up to 20 MB are saved to the agent's workspace under `channel-files/`.
+- Telegram allows about one message a second per chat and 20 a minute per group; camelRun queues to stay under that and
+  waits out any `retry_after`.
 
-`GET /v1/channels/:id/events` (and **Activity** on the console's Channels page) answers what it filtered and why,
-newest first, for 14 days. `?outcome=filtered` narrows it to what it left out, `limit` is up to 200, and `next`
-goes back as `before`:
+## Slack (your own app, one workspace)
 
-```json
-{"events": [{"id": "in_…", "conversationId": "…", "at": 1790000000000, "outcome": "filtered", "reason": "score",
-             "score": 0.04, "threshold": 0.7, "model": "typesafe/jev-1.14", "costUsd": 0.00002, "ms": 180,
-             "deliverableUntil": 1791209600000,
-             "message": {"from": {"id": "news@example.com"}, "title": "October deals", "text": "…", "files": []}}]}
-```
+1. Create the channel without credentials. The response's `installUrl` opens Slack's "Create app from manifest" with
+   the bot scopes, events and both request URLs filled in.
 
-`reason` is `score`, `decision_failed` (with `error`), `no_text`, `answers_input` or `follow_up`. Only a filtered
-message not yet delivered has `message`; a passed one's `id` is its run's id, and its `agent` the conversation's.
-Logs have the outcome and reason, never the message or the score.
+   ```sh
+   curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
+     -d '{"kind":"slack","definition":"support","access":{"mode":"owner"}}' \
+     https://run.camelai.com/v2/channels
+   ```
 
-`POST /v1/channels/:id/events/:event/deliver` sends a filtered message on, as if it had passed. It asks nothing
-again, and calling it twice starts one run. A large email's stored copy lasts 7 days, so delivered later than that it
-goes without the attachments that were only there, and the prompt says so.
+   The channel is `pending_credentials`: it answers Slack's URL check and nothing else.
+2. In Slack, create the app from the link and install it to your workspace.
+3. Paste the **Bot User OAuth Token** (`xoxb-…`) and the **Signing Secret** (Basic Information):
 
-Deleting the channel or the account deletes its filtered messages and records at once.
+   ```sh
+   curl -X PATCH -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
+     -d '{"credentials":{"botToken":"xoxb-…","signingSecret":"…"}}' \
+     https://run.camelai.com/v2/channels/$CHANNEL
+   ```
 
-A provider's retry of a message is dropped as usual, so it is asked about once and starts one run. If a node is lost
-during the question, the next one asks again and that second answer is billed too.
+   The response has a `pairingCode`. DM the bot `pair <code>` to become its owner, or set `access.mode` to
+   `"workspace"` so everyone in your workspace can use it.
 
-## Generic webhooks
+How it behaves:
 
-A `webhook` channel turns each delivery from any service into a prompt. Give it
-the secret the service signs with (or make one up and give it to the service),
-then point the service at the channel's `webhookUrl`:
+- Every request is checked with Slack's v0 signature over the raw body (5-minute window) before anything reads it, and
+  acknowledged at once; the turn runs after, so Slack's 3-second limit is never hit.
+- An @mention in a channel opens a thread, and that thread stays with one agent. Later messages in the thread without a
+  mention reach the agent as context, not as turns.
+- Progress shows with `assistant.threads.setStatus`; replies stream with `chat.startStream`, `chat.appendStream` and
+  `chat.stopStream`.
+- Files people share are downloaded with the bot token, only from `files.slack.com`.
+- Uninstalling the app, or a revoked token, disables the channel (`status: "disabled"`, `statusReason` says why).
 
-```sh
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"type":"webhook","credentials":{"secret":"<the signing secret>"},"definition":"def_…",
-       "settings":{"signature":{"type":"hmac-sha256","header":"Sentry-Hook-Signature"},
-                   "key":"sentry-{{data.issue.id}}",
-                   "filter":[{"path":"action","in":["created"]}],
-                   "prompt":"Sentry issue {{data.issue.title}} ({{data.issue.web_url}}) was created. Triage it."}}' \
-  https://run.camelai.com/v1/channels
-```
-
-- **`signature`** is how a delivery proves itself; unsigned or wrongly signed
-  ones get 401:
-  - `{"type":"standard"}` (the default): [Standard Webhooks](https://www.standardwebhooks.com/)
-    `webhook-id`, `webhook-timestamp` (at most five minutes old) and
-    `webhook-signature` (any of several). A `whsec_` secret is base64 after the
-    prefix, as the spec says; any other secret is used as it is.
-  - `{"type":"hmac-sha256","header":"X-Hub-Signature-256","prefix":"sha256="}`: the
-    header holds the HMAC-SHA256 of the raw body, in hex (or `"encoding":"base64"`),
-    after the optional prefix. This covers GitHub, Sentry, Linear
-    (`Linear-Signature`), Shopify (`X-Shopify-Hmac-Sha256`, base64) and most others.
-  - `{"type":"token","header":"X-Gitlab-Token"}`: the header must equal the secret.
-- **`key`** picks the conversation, and so the agent: deliveries that render to the
-  same key go to the same agent, which keeps its history. Without a key the
-  channel has one agent. A key that has characters other than letters, digits,
-  `_`, `.` and `-`, or is longer than 64, is cleaned up and given a hash suffix.
-- **`prompt`** is what the agent is told. By default it is the payload itself,
-  pretty-printed (cut off past 8,000 characters). Either way the whole payload is
-  attached as `payload.json` in the agent's workspace.
-- **`sender`** names who a delivery is from, for the message's `from` and the
-  per-sender rate limit (default `webhook`); for example `{{actor.email}}`.
-- **`filter`** is a list of conditions that must all hold, or the delivery is
-  acknowledged and ignored. Each has a `path` and one or more of `in` (a list of
-  values), `equals` (a value) and `exists` (`true` or `false`). Values are compared as text.
-- **`idPath`** or **`idHeader`** names where a delivery's id is, so a retry is
-  dropped. Without either, the id is the first of the headers `webhook-id`,
-  `X-Request-Id`, `X-Delivery-Id`, `X-GitHub-Delivery`, `Linear-Delivery` and
-  `Idempotency-Key`, else a hash of the body.
-
-Templates are `{{path}}`: a dotted path into the JSON payload (`data.items.0.id`
-reaches into arrays), `{{headers.<name>}}` for a request header, and
-`{{body.<path>}}` for a payload field named `headers`. A missing value renders as
-nothing; an object renders as JSON. Bodies must be JSON, up to 1 MiB.
-
-A webhook channel is public (`access.public: true`) and allows 60 deliveries a
-minute per sender: the signature is what keeps others out. It still has the daily
-turn cap, and `access` and `limits` can be set as for any channel.
-
-There is no conversation to answer, so the agent acts through its tools, and the
-turn's end reaches you as a [`run.completed`](webhooks.md) event. To have the
-reply too, give `credentials.replyUrl`: each reply (and each `send_message`) is
-POSTed there as `{"type":"message","conversationId","text"}`, signed per Standard
-Webhooks with the channel's secret, and retried like any channel's messages.
-Files are sent there as a link.
+The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `channels:history`,
+`groups:history`, `files:read`, `files:write`, `assistant:write`, `users:read`. The events: `app_mention`,
+`message.im`, `message.channels`, `message.groups`, `app_uninstalled`, `tokens_revoked`. A published camelRun Slack
+app (one-click install across workspaces) comes later.
 
 ## Email
 
-An email channel is an address on the runtime's own domain, which it receives
-mail for through Amazon SES (on a runtime with `AGENT_EMAIL_DOMAIN`; see
-[Configuration](../operations/configuration.md)). It takes no credentials:
-
 ```sh
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"type":"email","settings":{"address":"support","fromName":"Acme Support"},
-       "definition":"def_…","access":{"allow":["ada@example.com","@acme.com"]}}' \
-  https://run.camelai.com/v1/channels
+curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"kind":"email","definition":"support","access":{"allow":["me@example.com"]},"settings":{"fromName":"Support"}}' \
+  https://run.camelai.com/v2/channels
 ```
 
-- **Address.** `settings.address` is the part before the `@` (or the whole
-  address on the domain), unique across the runtime and case-insensitive; the
-  channel's id is its address until one is chosen. Taken addresses answer 409;
-  role addresses (`postmaster`, `abuse`, `noreply`…) and `ch_…` are reserved.
-  Changing it frees the old one, and mail to it is then dropped. Replies come
-  from the same address, under `settings.fromName` if set.
-- **Who may write.** The allowlist holds addresses and `@domain` entries for
-  everyone at a domain. A sender counts only when SES proves the From address:
-  DMARC passed, or SPF passed for the From domain (or one above it). DKIM alone
-  does not count, since SES does not say which domain signed. Mail that fails
-  DMARC, is spam or carries a virus is dropped, as is mail an agent should not
-  answer: `Auto-Submitted` other than `no`, `Precedence: bulk`, `list` or `junk`,
-  bounces (`mailer-daemon`, `postmaster`), and mail from the runtime's own domain.
-  Drops are logged (`email_inbound`, with a reason), never answered.
-- **Threads.** A conversation is a thread: its root Message-ID (the first in
-  `References`, else `In-Reply-To`), or the thread of any message of ours a reply
-  names, so a client that keeps only `In-Reply-To` stays in its thread. A new
-  message without either starts a new conversation. The agent is named after
-  the subject, and gets `Subject: …` and the new text of each message, with
-  quoted history (`On … wrote:` and what follows, `>` lines, `Original Message`
-  blocks) left out; an HTML-only message is read as text. Attachments are saved
-  like other channels' (images an HTML body shows inline are not).
-- **Replies** go to whoever wrote last in the thread, with `Re: <subject>`,
-  `In-Reply-To` the last message and `References` the thread's root and recent
-  messages, so mail clients thread them, and `Auto-Submitted: auto-replied`, so
-  other systems do not answer them. Each `send_message` and presented file is an
-  email of its own; files up to 10 MiB are attached, larger ones sent as links.
-- **Who replies go to** is `settings.replies`, read each time a message is
-  about to be sent, so a change holds for mail already queued:
-  - `"sender"` (the default): whoever wrote last, as above.
-  - `"none"`: nobody is mailed. A turn's reply is in the agent's history
-    (`GET /v1/agents/:id/messages`; a [`run.completed`](webhooks.md) event's
-    `replyIndex` says where), which is how an agent drafts an answer for a
-    person to send. `send_message`, presented files, the questions an agent
-    asks ([human input](human-input.md)) and the runtime's own notices (a failed
-    turn, a rate limit) are not sent anywhere: have the agent put what matters
-    in its reply or its files.
-  - `{"to": "triage@acme.com"}`: every message goes to that one address
-    instead, opening with whose message it answers (`Reply for
-    ada@example.com, subject "…". Sent only to triage@acme.com, not to them.`)
-    and carrying `X-Original-From`. The address must prove itself first, so the
-    runtime never mails someone who did not ask: send one message from it to
-    the channel's address (it need not be on the allowlist). Until SES has
-    proven such a message's From, nothing is sent, and the channel shows no
-    `account.verifiedReplyTo`; a different address starts unproven again. It
-    may not be on the runtime's own domain.
+The response's `address` (for example `agent-1a2b3c4d@<camelRun mail domain>`; choose one with `settings.address`)
+receives mail through Cloudflare Email Routing. Replies go out through Cloudflare Email Service from that address, with
+`In-Reply-To` and `References` set, so they thread in the sender's mail client. A reply to any message of the thread
+(sent or received) joins the same conversation.
 
-  In `none` and `to` nothing reaches the person who wrote: not replies, files,
-  links, questions or notices. (Mail the runtime drops is never answered in any
-  mode.)
-- **Forwarders.** `settings.forwarders` lists mailboxes (`support@acme.com`) or
-  whole domains (`@acme.com`) whose forwards the channel takes, so a support
-  inbox can pass its mail on:
+- **Who sent it.** Cloudflare checks SPF, DKIM and DMARC before camelRun sees the message. camelRun reads only the first
+  `Authentication-Results` field, and only when Cloudflare (`mx.cloudflare.net`) wrote it. A sender is verified when
+  DMARC passed, or when SPF and DKIM both passed for the From domain. Anything else is `verified: false`.
+- **Access.** Email is a public source: anyone can write to an address. Access defaults to an allowlist, and an
+  unverified sender can only ever reach an `"anyone"` channel. Every email turn carries a warning to the agent that its
+  content is untrusted.
+- **Limits.** Email channels default to 3 messages a minute and 50 a day per sender.
+- **Automatic mail** (auto-replies, bulk and list mail, bounces, mail from camelRun's own domain) is dropped.
+- **Attachments** are saved to the agent's workspace; the agent attaches files with `send_channel_message`.
+- **Your own domain.** Forward mail from your domain to the channel address (an Email Routing rule "Send to an email",
+  or your mail provider's forwarding). Replies come from the channel address. On a camelRun deployment in your own
+  Cloudflare account, add your domain to `CHANNEL_EMAIL_DOMAIN` and route it to the Worker instead.
 
-  ```json
-  {"type": "email", "definition": "def_…",
-   "settings": {"address": "intake", "forwarders": ["support@acme.com"], "replies": "none"},
-   "access": {"allow": ["support@acme.com"]}}
-  ```
+## HTTP and the SDK (embedding)
 
-  A forward keeps the customer's From, which then fails the sender check. It is
-  accepted on proof of the *forwarder* instead: SES's SPF verdict passed for the
-  envelope sender (the SMTP `MAIL FROM`, `mail.source` in SES's notification),
-  and that address is at a listed domain. SPF passing means the server that
-  handed over the message is one the domain's SPF record authorizes, so only
-  the forwarder's own mail system can produce it. Forwarders that rewrite the
-  envelope sender to their own domain qualify: Google's automatic forwarding and
-  groups (`support+caf_=…@acme.com`), Microsoft 365 (SRS). One that keeps the
-  customer's envelope sender proves nothing and is dropped. `X-Forwarded-For`,
-  `X-Forwarded-To`, `Delivered-To`, `ARC-*` and `Authentication-Results` headers
-  are never read: whoever sends a message writes them. An address entry matches
-  the envelope sender without its `+tag`; a forwarder whose envelope sender does
-  not name the mailbox (SRS) needs the `@domain` entry. The proof is as strong
-  as the domain's SPF record and mail system: `@gmail.com` would trust every
-  Gmail user's forwards, and SPF proves the domain, not the mailbox within it.
+An `http` channel is for your own product: your server sends your end users' messages, with your own ids.
 
-  For such a message:
-  - `access.allow` is asked about the forwarder (`support@acme.com`), not the
-    original sender: allow the forwarder, and it brings anyone's mail. Allowing
-    a customer does not let a forward of theirs in.
-  - The conversation's sender is the original From, marked unproven: the text
-    opens `From (forwarded by support@acme.com, unverified): Ada <ada@example.com>`,
-    `from.id` is `email:unverified:ada@example.com`, and a tool's
-    `origin.sender` has `unverified: true`. Such a message never answers an
-    input the agent waits on. Treat its content as untrusted, like any stranger's.
-  - Threads work as usual: a customer's follow-up, forwarded, joins the thread
-    its `References` name.
-  - Mail from the forwarder's own domain is not a forward: its From is proven,
-    and is who must be allowed.
-  - Every drop above still applies. Google Groups marks what it passes on
-    `Precedence: list`, so a group's mail is dropped as bulk: forward from a
-    mailbox instead.
+```ts
+const channel = await camel.channels.create({ kind: "http", definition: "support", scope: "user" });
+const reply = await camel.channels.http(channel.id).send({ endUser: "user-123", text: "Where is my order?" });
+for await (const event of camel.channels.http(channel.id).stream({ endUser: "user-123", text: "And now?" })) {
+  if (event.type === "text_delta") process.stdout.write(String(event.data.delta));
+}
+```
 
-  Replying to a forwarded message would mail an address nobody proved, so a
-  channel with forwarders must set `replies` to `"none"` or `{"to": …}`; the
-  default is refused (400). `settings.replyToForwarded: true` opts in to
-  replying to such senders with `replies: "sender"`. Without it a thread a
-  forwarder last wrote into is never replied to, even after the forwarders are
-  removed. Clear a list with `"forwarders": []`.
-  Decisions are logged as `email_inbound` (`accepted: "direct"` or
-  `"forwarded"`, `dropped` with a reason, `verified: "reply_to"`) and
-  `email_outbound` (`skipped` with a reason), with ids only: no addresses,
-  subjects or bodies.
-- **Receiving.** SES stores each message in S3 and notifies an SNS topic, whose
-  HTTPS subscription is `/channels/email/inbound` for every channel. The runtime
-  accepts only messages SNS signed (the certificate from SNS's own host) for its
-  configured topics, less than a day old, confirms the subscription itself, and
-  hands a message to each channel it is addressed to (To, Cc or Bcc). SNS
-  retries what fails; a message is recorded once by Message-ID.
+- With `scope: "user"`, each `endUser` gets an agent of its own, keyed `ch_<channel>_u_<endUser>`, so you can also reach
+  it with the agents API.
+- `POST /v2/channels/:id/inbound` with `{ "text", "endUser"?, "threadId"? }` waits for the run and returns
+  `{ runId, agentKey, status, reply }`. With `?stream=1` (or `Accept: text/event-stream`) it returns the run's events as
+  SSE instead.
+- Send `Idempotency-Key` (or your `webhookSettings.idHeader`) and a retry starts no second run for seven days.
+- A channel with an `outboundUrl` also POSTs each reply there, signed with `X-CamelRun-Signature`.
+- Every existing `webhookSettings` option (custom signatures, tokens, `whsec_` keys, prompt prefixes, delivery-id
+  headers, `conversationKey`) works as before, and so does the legacy `/channels/webhook/:id` URL.
+
+## Access
+
+| `access.mode` | Who may start turns | Notes |
+| --- | --- | --- |
+| `owner` (default) | only the owner | the owner pairs with the `pairUrl` or `pair <code>`; `POST /v2/channels/:id/pair` makes a new code (24 hours, single use) |
+| `allowlist` | the owner and `access.allow`: platform ids, `@handles`, email addresses or `@domain` | sending `allow` alone picks this mode |
+| `workspace` | everyone in the owner's Slack workspace, or at the owner's email domain | not for Telegram or HTTP |
+| `anyone` | anyone who finds the bot | needs `access.confirm: true`: it lets strangers spend your credit |
+
+`access.approvers` may answer an agent's questions and approvals besides the person who asked. People who are not
+allowed get no answer; the event log records `access_denied`.
+
+## Scope: which agent answers
+
+| `scope` | One agent per |
+| --- | --- |
+| `thread` (default) | thread (Slack thread, Telegram forum topic, email thread); a chat without threads is one thread |
+| `chat` | chat or channel |
+| `user` | sender, across chats |
+| `shared` | the whole channel: one agent, replying in the right thread |
+| `key` | your `keyTemplate`, with `{conversation}`, `{thread}`, `{sender}` and `{channel}` |
+
+Agent keys are deterministic: `ch_<channel>_<conversation key>_<hash>` for Telegram, Slack and email.
+
+## Approvals and questions
+
+When the agent asks (`ask_human`, a tool that needs approval, an MCP elicitation), the channel shows it as buttons:
+**Approve** / **Deny**, or one button per option. Only the person whose message started the turn, the owner, or an
+`access.approvers` entry can answer; anyone else's tap is refused. A text reply works too (`yes` / `no`, or the
+answer), which is also how email answers. The answer goes through the same path as
+`POST /v2/agents/:id/inputs/:inputId`, and the card is edited to say who answered.
+
+## Proactive messages: `send_channel_message`
+
+Every agent of a Telegram, Slack or email channel has the tool `send_channel_message`
+(`{ text?, files?, to?: "this" | "new", conversation?, thread? }`). It posts to this thread (or the agent's latest
+conversation when a schedule runs it), to a conversation the channel already knows, or as a new thread. Files are
+workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) such messages a day. It is not called
+`send_message` because that is the delegate suite's tool for talking to child agents.
+
+## Delivery, limits and the event log
+
+- **Record, then acknowledge, then run.** Each platform event is verified, deduplicated by its platform id for seven
+  days, and written to disk before camelRun acknowledges it. A retried webhook starts no second turn; the run also
+  carries an idempotency key.
+- **Outbound** is ordered per conversation, one step per message part, with rate buckets per chat and per bot that
+  honour the platform's `retry_after`. A send that may or may not have reached the platform (a timeout, a dropped
+  connection) is marked `uncertain`: it is re-sent only where the platform deduplicates (HTTP), never on Telegram,
+  Slack or email, and the turn is never run again. Uncertain and failed parts show in the event log.
+- **Inbound limits** (`limits`): `perSenderPerMinute` (default 10), `perSenderPerDay` (200), `perChannelPerDay`
+  (1,000), `proactivePerDay` (100). Past a limit the sender is told once per window, then dropped.
+- **Event log**: `GET /v2/channels/:id/events` keeps 14 days of event ids and outcomes (`received`, `duplicate`,
+  `access_denied`, `rate_limited`, `run_started`, `sent`, `retry`, `uncertain`, `failed`…), never message bodies.
+- **Test panel**: `POST /v2/channels/:id/test` with `{ "text" }` runs the channel's definition on a private test
+  conversation and returns the reply; nothing reaches the platform.
+
+## Security
+
+- Signatures are checked on the raw body before parsing: Telegram's `secret_token`, Slack's v0 HMAC, and your
+  `webhookSettings` for HTTP. Only Cloudflare's own email handler can deliver email.
+- Bot tokens and signing secrets are sealed with the vault key, shown masked, and replaced by credentials you PATCH.
+  Adapters never hold them: their requests go through an egress gateway that allows only the platform's hosts, follows
+  no redirects, and fills the token in only for the hosts it belongs to.
+- Files are downloaded only from the platform's own file host.
+- Every channel turn starts with a line saying it came from the channel, who sent it and whether the sender is verified.
+  Tools receive the same as `origin` (in the signed tool identity for MCP servers, in the body for webhook tools),
+  including `from.verified`.
+
+## The API
+
+See [API_V2.md](../../v2/docs/API_V2.md#channels) for every field. In short: `POST /v2/channels`, `GET /v2/channels`,
+`GET|PATCH|DELETE /v2/channels/:id`, `POST /v2/channels/:id/pair`, `GET /v2/channels/:id/events`,
+`POST /v2/channels/:id/test`, and the inbound URL `POST /v2/channels/:id/inbound`.
+
+Legacy kinds: `slack-webhook` and `email-webhook` are v2's earlier JSON-posting channels (a bare `kind: "slack"` or
+`"email"` with no adapter field still makes one, and the response says so). Discord is not a channel kind; Discord bots
+live in [camelBots](https://bots.camelai.com).

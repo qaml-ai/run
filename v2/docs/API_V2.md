@@ -221,11 +221,7 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   without it). `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
   `costUsd` and, after a fallback, `fallbackFrom`. See `docs/guides/decisions.md` ("In v2").
 - `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
-- `POST /v2/channels` / `POST /v2/channels/:id/inbound`: Slack & Email/HTTP inbound routing into keyed channel agents, queuing outbound replies.
-  - `POST /channels/webhook/:id` serves migrated external webhook URLs. Both inbound routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200.
-  - Channel creation accepts `webhookSettings`: `signatureType` (`hmac-sha256` or `token`), `signatureHeader`, `signaturePrefix`, `signatureEncoding` (`hex` or `base64`), `promptPrefix`, `sender`, `idHeader`, and `conversationKey`. A configured JSON prompt wraps the payload as untrusted input. Secrets beginning with `whsec_` decode the remaining base64 as the HMAC key. Without a custom signature header, `x-camelrun-signature` and `x-slack-signature` remain supported.
-  - Non-empty delivery IDs from the configured header, `idempotency-key`, or `webhook-id` are deduplicated per channel for seven days.
-  - Admins may preserve an `id` matching `ch_<20 lowercase hex characters>`. Custom IDs are forbidden for tenant tokens. Channel management, definition and agent upserts, and schedule creation accept `X-Admin-Key` with an explicit `X-Tenant-Id`.
+- Channels: see [Channels](#channels) below.
 - `POST /v2/transcriptions`, `POST /v2/speech`, `POST /v2/images`, `GET /v2/images/:id` (backed by R2).
 - `POST /v2/media`: upload a raster image once (raw `image/png`, `image/jpeg`, `image/webp`, or `image/gif`, or JSON `{ data: "<base64>", contentType?: string }`, up to 10 MiB and 4096×4096 px; WebP and GIF first frames are converted to PNG). Returns `{ id, url: "/v2/images/:id?exp=...&sig=...", expiresAt, contentType, width, height, sizeBytes }` where `id` (`img_...`) can be referenced in `POST /v2/images/render` `files`. Uploaded media requires either the owning tenant's bearer token or the short-lived HMAC-signed URL (`Cache-Control: private`; unauthenticated requests return `401` and cross-tenant requests return `404`).
 - `GET /v2/media/:id` / `GET /v2/images/:id`: serves tenant media; generated images from `POST /v2/images` remain publicly cacheable, while `POST /v2/media` uploads require tenant bearer auth or a valid signed `?exp=...&sig=...` link.
@@ -235,6 +231,83 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (plus optional repo-local `.agents/skills/*/SKILL.md` when `files` is enabled), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue).
+
+## Channels
+
+Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) and HTTP channels on the channel core
+(`ChannelDO`, one per channel). Guide: `docs/guides/channels.md`. Every route takes a tenant bearer token, or
+`X-Admin-Key` with `X-Tenant-Id`.
+
+- `POST /v2/channels` -> `201` channel. Body:
+  - `kind`: `telegram`, `slack`, `email`, `http`, or the legacy `slack-webhook` / `email-webhook`. A bare `slack` or
+    `email` (no adapter field) is still the legacy JSON channel, with `legacy: true` and a `deprecation` note.
+  - `name?`, `definition?`, `agentConfig?` (merged over the definition, as before).
+  - `credentials`: Telegram `{ botToken }` (checked with `getMe`; the webhook is registered with a random
+    `secret_token`); Slack `{ botToken, signingSecret }` (checked with `auth.test`; may come later by `PATCH`, the
+    channel is `pending_credentials` until then). `400 invalid_credentials` for a malformed value, `422
+    invalid_credentials` when the platform refuses it.
+  - `scope?`: `thread` (default), `chat`, `user`, `shared`, or `key` with `keyTemplate` (`{conversation}`, `{thread}`,
+    `{sender}`, `{channel}`). Telegram and Slack take all five; email and http take `thread`, `user`, `shared`, `key`.
+  - `access?`: `{ mode?: "owner" | "allowlist" | "workspace" | "anyone", allow?: string[], approvers?: string[],
+    owner?: string | null, confirm?: true }`. Default `owner` ("only me", set by pairing); `allow` alone means
+    `allowlist`; `anyone` needs `confirm: true` (`400 confirmation_required`); `workspace` is Slack and email only.
+    `http` takes no `access`.
+  - `limits?`: `{ perSenderPerMinute, perSenderPerDay, perChannelPerDay, proactivePerDay }` (defaults 10, 200, 1000,
+    100; email 3, 50, 500, 100).
+  - `settings?` (email only): `{ address?: "<local>" | "<local>@<domain>", fromName? }`. `409 email_address_taken`.
+  - `http` and legacy kinds keep `outboundUrl`, `secret` and `webhookSettings` (below).
+  - `503 channels_unavailable` without the `CHANNEL_DO` binding; `503 email_not_configured` without
+    `CHANNEL_EMAIL_DOMAIN` or the `CHANNEL_EMAIL` binding.
+- The channel object: `{ id, kind, name, definition, createdAt, webhookUrl, adapter?, scope?, keyTemplate?, access?,
+  limits?, settings?, account?, status?: "active" | "pending_credentials" | "disabled", statusReason?, credentials?
+  (masked: "1234:…abcd", "xoxb-…abcd"), installUrl? (Slack manifest link), address? (email), outboundUrl,
+  webhookSettings?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also returns
+  `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
+  `pairingExpiresAt` unless access is `anyone`.
+- `GET /v2/channels` -> `{ channels }`. `GET /v2/channels/:id` -> the channel plus `summary: { owner, paired, pairing,
+  conversations, uncertain, failed, pending }`.
+- `PATCH /v2/channels/:id`: `name`, `definition`, `agentConfig`, `credentials` (re-checked; Telegram's webhook is
+  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`.
+  `kind`, `outboundUrl`, `secret`, `webhookSettings` and an email `address` can't change.
+- `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
+  address is released).
+- `POST /v2/channels/:id/pair` -> `201 { code, expiresAt, pairUrl }`: a new single-use code for 24 hours. The first
+  sender to send `/start <code>` (Telegram) or `pair <code>` (a Slack DM, an email subject from a verified sender)
+  becomes `access.owner`.
+- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail
+  }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed", attempts, error, createdAt }] }`. 14
+  days, never message bodies.
+- `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms }`: the channel's definition
+  on a private test conversation; nothing is posted to the platform.
+- `POST /v2/channels/:id/inbound`: the platform's URL. Telegram, Slack: verified on the raw body (Telegram
+  `X-Telegram-Bot-Api-Secret-Token`, Slack v0 signature within 5 minutes), recorded, answered `200` at once (Slack's
+  `url_verification` gets its `{ challenge }`), and run after. `401 invalid_signature`, `409
+  channel_pending_credentials`, `410 channel_disabled`. Email channels refuse HTTP: their mail comes through the
+  Worker's `email()` handler (Cloudflare Email Routing).
+- `http` channels: `POST /v2/channels/:id/inbound` `{ text | prompt | message, threadId?, endUser? }` (tenant bearer, or
+  the channel's signature) -> `202 { ok, accepted, channelId, threadId, agentId, agentKey, runId, status, reply,
+  endUser? }`, waiting for the run. With `scope: "user"` each `endUser` (1-128 of `A-Za-z0-9._:@+-`) gets the agent
+  `ch_<channel>_u_<endUser>`. `?stream=1` or `Accept: text/event-stream` returns the run's events as SSE (headers
+  `X-CamelRun-Run`, `X-CamelRun-Agent-Key`). An `outboundUrl` gets each reply, signed `X-CamelRun-Signature`.
+  - `POST /channels/webhook/:id` serves migrated external webhook URLs and answers `202` without waiting. Both inbound
+    routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200. A legacy
+    `slack-webhook` row still waits for the run, as before; the Slack app channel acknowledges first.
+  - `webhookSettings`: `signatureType` (`hmac-sha256` or `token`), `signatureHeader`, `signaturePrefix`,
+    `signatureEncoding` (`hex` or `base64`), `promptPrefix`, `sender`, `idHeader`, and `conversationKey`. A configured
+    JSON prompt wraps the payload as untrusted input. Secrets beginning with `whsec_` decode the remaining base64 as
+    the HMAC key. Without a custom signature header, `x-camelrun-signature` and `x-slack-signature` remain supported.
+  - Non-empty delivery IDs from the configured header, `idempotency-key`, or `webhook-id` are deduplicated per channel
+    for seven days.
+  - Admins may preserve an `id` matching `ch_<20 lowercase hex characters>`. Custom IDs are forbidden for tenant
+    tokens.
+- Delivery: platform events are deduplicated by their platform id for 7 days and each starts its run with the
+  idempotency key `channel:<channel>:<event id>`. Replies go through an ordered outbox per conversation with rate
+  buckets that honour `retry_after`. A send whose outcome is unknown is `uncertain` and is re-sent only where the
+  platform deduplicates; the turn is never re-run.
+- Agents of Telegram, Slack and email channels get the tool `send_channel_message` (`{ text?, files?, to?: "this" |
+  "new", conversation?, thread? }`). Channel turns carry `origin` (`{ channel, conversation, from: { id, handle?, name?,
+  verified }, public }`) to tools: an `origin` claim in the signed tool identity (MCP `auth: runtime`) and an `origin`
+  field in webhook tool bodies.
 
 ## v1 account migration
 
