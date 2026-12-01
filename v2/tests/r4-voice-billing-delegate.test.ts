@@ -770,12 +770,14 @@ export default {
       headers,
       body: { reason: "requested" },
     });
-    // Backdate past base deadline + ELEVENLABS_MAX_POLL_WINDOW_MS (e.g. 3 hours)
+    // Backdate past base deadline + ELEVENLABS_MAX_POLL_WINDOW_MS (e.g. 3 hours).
+    // One clock read, so the call is exactly 30s long (two reads can straddle a millisecond: 30.001s).
+    const stuckNowMs = Date.now();
     await json(`/_test/backdate?callId=${elStuck.id}`, {
       method: "POST",
       body: {
-        startedAt: Date.now() - 3 * 60 * 60_000 - 30_000,
-        endedAt: Date.now() - 3 * 60 * 60_000,
+        startedAt: stuckNowMs - 3 * 60 * 60_000 - 30_000,
+        endedAt: stuckNowMs - 3 * 60 * 60_000,
       },
     });
     conversationResponses.set(elStuck.connect.conversationId, {

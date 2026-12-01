@@ -64,6 +64,7 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
         },
         exports: {
           CamelfsBlobGateway: { type: "worker" },
+          TenantDO: { type: "durable-object", storage: "sqlite" },
           CamelfsLineageDO: { type: "durable-object", storage: "sqlite" },
           CamelfsContainerDO: {
             type: "durable-object", storage: "sqlite",
@@ -75,6 +76,7 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
           ALLOW_MOCK_MODELS: { type: "text", value: "1" },
           VAULT_SECRET: { type: "text", value: "fixture-vault" },
           CAMELFS_BUCKET: { type: "r2", name: "camelfs-real-outbound" },
+          TENANT_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "TenantDO" },
           CAMELFS_LINEAGE_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "CamelfsLineageDO" },
           CAMELFS_CONTAINER_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "CamelfsContainerDO" },
         },
