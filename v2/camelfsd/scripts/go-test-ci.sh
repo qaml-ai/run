@@ -37,9 +37,11 @@ if kill -0 "$gopid" 2>/dev/null; then
   echo "=== Tests started but not finished:"
   jq -Rr 'fromjson? | select(.Test != null and .Action != "output") | [.Package, .Test, .Action] | @tsv' "$json" |
     awk -F'\t' '{ last[$1 " " $2] = $3 } END { for (k in last) if (last[k] == "run" || last[k] == "cont" || last[k] == "pause") print "  " k }'
-  testpids=$(pgrep -f '\.test -test\.' || true)
+  # The test binaries are go's children. A binary that is exiting has an empty cmdline, so
+  # match by parent, not by command line.
+  testpids=$(pgrep -P "$gopid" || true)
   for pid in $testpids; do
-    echo "=== Test binary pid $pid: $(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null | cut -c1-200)"
+    echo "=== Test binary pid $pid ($(cat /proc/"$pid"/comm 2>/dev/null), state $(awk '{print $3}' /proc/"$pid"/stat 2>/dev/null)): $(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null | cut -c1-200)"
     for task in /proc/"$pid"/task/*; do
       tid=${task##*/}
       state=$(awk '{print $3}' "$task"/stat 2>/dev/null)
