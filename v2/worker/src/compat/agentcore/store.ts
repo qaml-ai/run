@@ -6,6 +6,19 @@
  *
  * The object name is the authenticated tenant id, so one tenant can never address another tenant's rows; nothing in
  * a request body or path can choose the object.
+ *
+ * Provisioning: the constructor creates nothing. The schema is created by the first write, and every write happens
+ * after authentication. The one call made before authentication, `getAccessKey`, is a read that creates no tables
+ * (and the caller only makes it for access-key ids whose vault MAC verifies, i.e. ids minted for this tenant).
+ *
+ * Reads are bounded in SQL: filters, ordering and keyset pagination run in SQLite, payload columns are only selected
+ * when returned, and retrieval uses an FTS5 index (BM25) rather than tokenizing records in JavaScript. A page holds at
+ * most 100 items, so a request materializes at most 100 rows plus a few small lookups. Nothing is dropped past a
+ * window: every list paginates over all matching rows, and retrieval ranks every record that matches a query term.
+ *
+ * Expiry: events expire `eventExpiryDuration` days after insertion, records at `expiresAt`. Reads, quotas and
+ * deduplication ignore expired rows; writes prune a bounded batch first; the object's own alarm deletes the rest in
+ * bounded batches (this is not AgentDO, so it does not go through AlarmJobs).
  */
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../../types.ts";
@@ -13,16 +26,27 @@ import type { Env } from "../../types.ts";
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 export type JsonObject = { [k: string]: Json };
 
-/** Caps per tenant. Measured nothing yet; chosen so a full scan stays well inside one request. */
+/** Caps per tenant. Measured in tests/agentcore-security.test.ts (rows read and bytes materialized per request). */
 export const LIMITS = {
   memoriesPerTenant: 100,
   eventsPerSession: 20_000,
   eventsPerMemory: 500_000,
   recordsPerMemory: 100_000,
+  /** Serialized payload + metadata + branch of one event, UTF-8 bytes. */
   eventPayloadBytes: 256 * 1024,
-  scanRows: 20_000,
+  /** Serialized text + metadata + namespace + strategy of one record, UTF-8 bytes (checked again after updates). */
+  recordBytes: 48 * 1024,
+  /** Serialized memory resource (description, strategies), UTF-8 bytes. */
+  memoryResourceBytes: 64 * 1024,
   accessKeysPerTenant: 20,
+  pageMax: 100,
 } as const;
+
+/** How often the cleanup alarm runs while the object holds data, and how much one run (or one write) deletes. */
+const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const CLEANUP_RETRY_MS = 30_000;
+const CLEANUP_BATCH = 2_000;
+const WRITE_PRUNE_BATCH = 500;
 
 export interface AccessKeyRow {
   accessKeyId: string;
@@ -69,10 +93,11 @@ export interface StoredRecord {
   score?: number;
 }
 
+/** A validated filter (see memory.ts `validateFilters`): one metadata key, an operator and, unless (NOT_)EXISTS, one value member. */
 export interface MetadataFilter {
-  left?: { metadataKey?: string };
-  operator?: string;
-  right?: { metadataValue?: JsonObject };
+  key: string;
+  operator: string;
+  value?: { member: "stringValue" | "numberValue" | "dateTimeValue" | "stringListValue"; value: string | number | string[] };
 }
 
 function randomAlnum(n: number): string {
@@ -99,7 +124,43 @@ export function newEventId(tsMs: number): string {
   return `${tsMs}#${hexId(8)}`;
 }
 
-function encodeToken(offset: number): string {
+const utf8 = new TextEncoder();
+const jsonBytes = (v: unknown) => utf8.encode(JSON.stringify(v) ?? "").byteLength;
+
+function b64(s: string): string {
+  let bin = "";
+  for (const b of utf8.encode(s)) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function unb64(s: string): string {
+  const bin = atob(s);
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+
+type Pos = Array<string | number>;
+
+/** Keyset cursors: the sort key of the last row returned, tagged with the listing it belongs to. */
+export function encodeCursor(kind: string, pos: Pos): string {
+  return b64(JSON.stringify({ k: kind, p: pos }));
+}
+
+export function decodeCursor(kind: string, token: string | undefined, shape: Array<"s" | "n">): Pos | null {
+  if (!token) return null;
+  try {
+    const parsed = JSON.parse(unb64(token)) as { k?: unknown; p?: unknown };
+    if (parsed.k === kind && Array.isArray(parsed.p) && parsed.p.length === shape.length &&
+        parsed.p.every((v, i) => (shape[i] === "n" ? typeof v === "number" && Number.isSafeInteger(v) : typeof v === "string" && v.length <= 1024))) {
+      return parsed.p as Pos;
+    }
+  } catch {
+    // fall through
+  }
+  throw new Error("invalid_token");
+}
+
+/** Offset tokens, for listings that are small by construction (memories, a top-K result). */
+export function encodeOffset(offset: number): string {
   return btoa(JSON.stringify({ o: offset }));
 }
 
@@ -114,120 +175,93 @@ export function decodeToken(token: string | undefined | null): number {
   throw new Error("invalid_token");
 }
 
-function page<T>(rows: T[], offset: number, max: number): { items: T[]; nextToken?: string } {
-  const items = rows.slice(offset, offset + max);
-  return offset + max < rows.length ? { items, nextToken: encodeToken(offset + max) } : { items };
-}
-
-function metadataValueEquals(stored: Json | undefined, wanted: JsonObject | undefined): boolean {
-  if (!stored || typeof stored !== "object" || Array.isArray(stored) || !wanted) return false;
-  const s = stored as JsonObject;
-  if (wanted.stringValue !== undefined) return s.stringValue === wanted.stringValue;
-  if (wanted.numberValue !== undefined) return s.numberValue === wanted.numberValue;
-  if (wanted.dateTimeValue !== undefined) return s.dateTimeValue === wanted.dateTimeValue;
-  if (Array.isArray(wanted.stringListValue)) return JSON.stringify(s.stringListValue) === JSON.stringify(wanted.stringListValue);
-  return false;
-}
-
-function scalar(v: Json | undefined): number | string | null {
-  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-  const o = v as JsonObject;
-  if (typeof o.numberValue === "number") return o.numberValue;
-  if (typeof o.dateTimeValue === "number") return o.dateTimeValue;
-  if (typeof o.stringValue === "string") return o.stringValue;
-  return null;
-}
-
-export function matchesMetadata(metadata: JsonObject | undefined, filters: MetadataFilter[] | undefined): boolean {
-  if (!filters || filters.length === 0) return true;
-  for (const f of filters) {
-    const key = f.left?.metadataKey;
-    if (!key) return false;
-    const stored = metadata?.[key];
-    const op = f.operator;
-    if (op === "EXISTS") { if (stored === undefined) return false; continue; }
-    if (op === "NOT_EXISTS") { if (stored !== undefined) return false; continue; }
-    if (stored === undefined) return false;
-    const wanted = f.right?.metadataValue;
-    if (op === "EQUALS_TO") { if (!metadataValueEquals(stored, wanted)) return false; continue; }
-    if (op === "CONTAINS") {
-      const s = stored as JsonObject;
-      const w = wanted?.stringValue;
-      if (typeof w !== "string") return false;
-      const ok = Array.isArray(s.stringListValue) ? s.stringListValue.includes(w) : typeof s.stringValue === "string" && s.stringValue.includes(w);
-      if (!ok) return false;
-      continue;
-    }
-    const a = scalar(stored);
-    const b = scalar(wanted);
-    if (a === null || b === null || typeof a !== typeof b) return false;
-    if ((op === "GREATER_THAN" || op === "AFTER") && !(a > b)) return false;
-    if ((op === "LESS_THAN" || op === "BEFORE") && !(a < b)) return false;
-    if (op === "GREATER_THAN_OR_EQUALS" && !(a >= b)) return false;
-    if (op === "LESS_THAN_OR_EQUALS" && !(a <= b)) return false;
-    if (!["GREATER_THAN", "AFTER", "LESS_THAN", "BEFORE", "GREATER_THAN_OR_EQUALS", "LESS_THAN_OR_EQUALS"].includes(op ?? "")) return false;
-  }
-  return true;
-}
-
 const STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "is", "are", "was", "for", "on", "with", "what", "who", "does", "do", "i", "my", "me", "you", "it", "that", "this"]);
-export function tokenize(text: string): string[] {
-  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => !STOP.has(t)).map((t) => (t.length > 4 && t.endsWith("s") ? t.slice(0, -1) : t));
+export function queryTerms(text: string): string[] {
+  return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((t) => !STOP.has(t)))].slice(0, 32);
 }
 
-/** Lexical relevance (BM25, k1=1.2 b=0.75) normalized into (0, 1]. There are no embeddings in camelRun. */
-export function rankRecords(records: StoredRecord[], query: string): StoredRecord[] {
-  const q = [...new Set(tokenize(query))];
-  if (q.length === 0) return [];
-  const docs = records.map((r) => tokenize(r.content.text));
-  const avg = docs.reduce((s, d) => s + d.length, 0) / Math.max(1, docs.length);
-  const df = new Map<string, number>();
-  for (const d of docs) for (const t of new Set(d)) df.set(t, (df.get(t) ?? 0) + 1);
-  const scored: StoredRecord[] = [];
-  let max = 0;
-  docs.forEach((d, i) => {
-    let s = 0;
-    for (const t of q) {
-      const tf = d.filter((x) => x === t).length;
-      if (!tf) continue;
-      const n = df.get(t) ?? 0;
-      const idf = Math.log(1 + (docs.length - n + 0.5) / (n + 0.5));
-      s += idf * ((tf * 2.2) / (tf + 1.2 * (1 - 0.75 + (0.75 * d.length) / (avg || 1))));
-    }
-    if (s > 0) {
-      max = Math.max(max, s);
-      scored.push({ ...records[i]!, score: s });
-    }
-  });
-  return scored
-    .map((r) => ({ ...r, score: Math.round((r.score! / max) * 1e6) / 1e6 }))
-    .sort((a, b) => b.score! - a.score! || b.createdAt - a.createdAt);
-}
-
-export function namespaceMatches(stored: string[], namespace?: string, namespacePath?: string): boolean {
-  if (namespace === undefined && namespacePath === undefined) return true;
-  return stored.some((ns) => {
-    if (namespace !== undefined) {
-      if (ns === namespace) return true;
-      // Default AgentCore namespaces end in "/"; treat such a query as the prefix it reads as.
-      if (namespace.endsWith("/") && ns.startsWith(namespace)) return true;
-    }
-    if (namespacePath !== undefined) {
-      const p = namespacePath.endsWith("/") ? namespacePath : `${namespacePath}/`;
-      if (namespacePath === "/" || ns === namespacePath || ns.startsWith(p)) return true;
-    }
-    return false;
-  });
+/** An FTS5 MATCH expression: any of the query terms, each quoted (terms are letters and digits only). */
+export function ftsQuery(text: string): string | null {
+  const terms = queryTerms(text);
+  return terms.length ? terms.map((t) => `"${t}"`).join(" OR ") : null;
 }
 
 type Row = Record<string, SqlStorageValue>;
 
+/** Compile validated metadata filters to SQL over a JSON metadata column. Keys are validated (no quotes), values are bound. */
+export function metadataSql(filters: MetadataFilter[] | undefined, col: string): { where: string[]; binds: SqlStorageValue[] } {
+  const where: string[] = [];
+  const binds: SqlStorageValue[] = [];
+  for (const f of filters ?? []) {
+    const key = `$."${f.key}"`;
+    if (f.operator === "EXISTS") { where.push(`json_type(${col}, ?) IS NOT NULL`); binds.push(key); continue; }
+    if (f.operator === "NOT_EXISTS") { where.push(`(${col} IS NULL OR json_type(${col}, ?) IS NULL)`); binds.push(key); continue; }
+    const v = f.value!;
+    if (f.operator === "CONTAINS") {
+      where.push(`(EXISTS (SELECT 1 FROM json_each(${col}, ?) WHERE value = ?) OR instr(json_extract(${col}, ?), ?) > 0)`);
+      binds.push(`${key}.stringListValue`, String(v.value), `${key}.stringValue`, String(v.value));
+      continue;
+    }
+    const path = `${key}.${v.member}`;
+    if (f.operator === "EQUALS_TO") {
+      if (v.member === "stringListValue") { where.push(`json_extract(${col}, ?) = json(?)`); binds.push(path, JSON.stringify(v.value)); }
+      else { where.push(`json_extract(${col}, ?) = ?`); binds.push(path, v.value as string | number); }
+      continue;
+    }
+    const op = { GREATER_THAN: ">", AFTER: ">", LESS_THAN: "<", BEFORE: "<", GREATER_THAN_OR_EQUALS: ">=", LESS_THAN_OR_EQUALS: "<=" }[f.operator];
+    if (!op) throw new Error("invalid_filter");
+    where.push(`json_extract(${col}, ?) ${op} ?`);
+    binds.push(path, v.value as string | number);
+  }
+  return { where, binds };
+}
+
+/** Namespace scoping in SQL, same rules as AgentCore: exact, a trailing-"/" namespace as a prefix, or a path. */
+export function namespaceSql(namespace: string | undefined, namespacePath: string | undefined, col: string): { where: string; binds: SqlStorageValue[] } | null {
+  if (namespace === undefined && namespacePath === undefined) return null;
+  const parts: string[] = [];
+  const binds: SqlStorageValue[] = [];
+  if (namespace !== undefined) {
+    parts.push(`${col} = ?`);
+    binds.push(namespace);
+    if (namespace.endsWith("/")) { parts.push(`substr(${col}, 1, ?) = ?`); binds.push(namespace.length, namespace); }
+  }
+  if (namespacePath !== undefined) {
+    if (namespacePath === "/") parts.push("1");
+    else {
+      const p = namespacePath.endsWith("/") ? namespacePath : `${namespacePath}/`;
+      parts.push(`${col} = ?`, `substr(${col}, 1, ?) = ?`);
+      binds.push(namespacePath, p.length, p);
+    }
+  }
+  return { where: `(${parts.join(" OR ")})`, binds };
+}
+
+const EVENT_COLS = "seq, memory_id, actor_id, session_id, event_id, event_ts, branch_name, branch_root, metadata";
+const RECORD_COLS = "r.seq, r.record_id, r.strategy_id, r.namespace, r.text, r.metadata, r.created_at, r.ts, r.expires_at";
+
+interface QueryStats { rowsRead: number; rowsReturned: number; bytes: number }
+
 export class AgentCoreDO extends DurableObject<Env> {
   private readonly sql: SqlStorage;
+  private schemaReady = false;
+  private alarmArmed = false;
+  private stats: QueryStats = { rowsRead: 0, rowsReturned: 0, bytes: 0 };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+  }
+
+  private hasSchema(): boolean {
+    if (this.schemaReady) return true;
+    const found = this.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ac_memories'`).toArray().length > 0;
+    if (found) this.schemaReady = true;
+    return found;
+  }
+
+  private schema(): void {
+    if (this.schemaReady) return;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS ac_access_keys (access_key_id TEXT PRIMARY KEY, name TEXT NOT NULL, api_key_id TEXT NOT NULL, sealed TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER);
       CREATE TABLE IF NOT EXISTS ac_memories (memory_id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -239,17 +273,96 @@ export class AgentCoreDO extends DurableObject<Env> {
         UNIQUE(memory_id, event_id)
       );
       CREATE INDEX IF NOT EXISTS ac_events_session ON ac_events(memory_id, actor_id, session_id, event_ts);
+      CREATE INDEX IF NOT EXISTS ac_events_expiry ON ac_events(memory_id, created_at);
+      CREATE INDEX IF NOT EXISTS ac_events_token ON ac_events(memory_id, client_token) WHERE client_token IS NOT NULL;
       CREATE TABLE IF NOT EXISTS ac_records (
-        record_id TEXT PRIMARY KEY, memory_id TEXT NOT NULL, strategy_id TEXT NOT NULL, namespaces TEXT NOT NULL,
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        record_id TEXT NOT NULL UNIQUE, memory_id TEXT NOT NULL, strategy_id TEXT NOT NULL, namespace TEXT NOT NULL,
         text TEXT NOT NULL, metadata TEXT, created_at INTEGER NOT NULL, ts INTEGER, expires_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS ac_records_memory ON ac_records(memory_id, created_at);
+      CREATE INDEX IF NOT EXISTS ac_records_expiry ON ac_records(expires_at) WHERE expires_at IS NOT NULL;
+      CREATE VIRTUAL TABLE IF NOT EXISTS ac_records_fts USING fts5(text, content='ac_records', content_rowid='seq', tokenize='porter unicode61');
+      CREATE TRIGGER IF NOT EXISTS ac_records_ai AFTER INSERT ON ac_records BEGIN
+        INSERT INTO ac_records_fts(rowid, text) VALUES (new.seq, new.text);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ac_records_ad AFTER DELETE ON ac_records BEGIN
+        INSERT INTO ac_records_fts(ac_records_fts, rowid, text) VALUES ('delete', old.seq, old.text);
+      END;
+      CREATE TRIGGER IF NOT EXISTS ac_records_au AFTER UPDATE OF text ON ac_records BEGIN
+        INSERT INTO ac_records_fts(ac_records_fts, rowid, text) VALUES ('delete', old.seq, old.text);
+        INSERT INTO ac_records_fts(rowid, text) VALUES (new.seq, new.text);
+      END;
     `);
+    this.schemaReady = true;
+  }
+
+  /** Run a read and account for the work it did (SQLite rows read, rows and bytes pulled into JavaScript). */
+  private q(query: string, ...binds: SqlStorageValue[]): Row[] {
+    const cursor = this.sql.exec<Row>(query, ...binds);
+    const rows = cursor.toArray();
+    this.stats.rowsRead += cursor.rowsRead;
+    this.stats.rowsReturned += rows.length;
+    for (const r of rows) {
+      for (const v of Object.values(r)) {
+        if (typeof v === "string") this.stats.bytes += v.length;
+        else if (v instanceof ArrayBuffer) this.stats.bytes += v.byteLength;
+        else this.stats.bytes += 8;
+      }
+    }
+    return rows;
+  }
+
+  /** Emit per-operation work when AGENTCORE_QUERY_STATS=1 (tests measure with it; off in deployed configs). */
+  private report(op: string): void {
+    if (this.env.AGENTCORE_QUERY_STATS === "1") {
+      console.log(JSON.stringify({ agentcoreQuery: op, ...this.stats }));
+    }
+    this.stats = { rowsRead: 0, rowsReturned: 0, bytes: 0 };
+  }
+
+  private async armCleanup(): Promise<void> {
+    if (this.alarmArmed) return;
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + CLEANUP_INTERVAL_MS);
+    this.alarmArmed = true;
+  }
+
+  async alarm(): Promise<void> {
+    this.alarmArmed = false;
+    if (!this.hasSchema()) return;
+    const more = this.pruneExpired(CLEANUP_BATCH);
+    const hasData = this.sql.exec(`SELECT EXISTS(SELECT 1 FROM ac_events) OR EXISTS(SELECT 1 FROM ac_records) AS x`).one().x === 1;
+    if (more || hasData) {
+      await this.ctx.storage.setAlarm(Date.now() + (more ? CLEANUP_RETRY_MS : CLEANUP_INTERVAL_MS));
+      this.alarmArmed = true;
+    }
+  }
+
+  /** Delete up to `budget` expired events and records across all memories. Returns true if more may remain. */
+  private pruneExpired(budget: number): boolean {
+    let left = budget;
+    for (const m of this.sql.exec<Row>(`SELECT memory_id, json FROM ac_memories`).toArray()) {
+      if (left <= 0) return true;
+      const cutoff = Date.now() - (JSON.parse(String(m.json)) as MemoryResource).eventExpiryDuration * 86_400_000;
+      left -= this.pruneEvents(String(m.memory_id), cutoff, left);
+    }
+    if (left <= 0) return true;
+    const seqs = this.sql.exec<{ seq: number }>(`SELECT seq FROM ac_records WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?`, Date.now(), left).toArray().map((r) => r.seq);
+    if (seqs.length) this.sql.exec(`DELETE FROM ac_records WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
+    left -= seqs.length;
+    return left <= 0;
+  }
+
+  private pruneEvents(memoryId: string, cutoff: number, limit: number): number {
+    const seqs = this.sql.exec<{ seq: number }>(`SELECT seq FROM ac_events WHERE memory_id = ? AND created_at < ? LIMIT ?`, memoryId, cutoff, limit).toArray().map((r) => r.seq);
+    if (seqs.length) this.sql.exec(`DELETE FROM ac_events WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
+    return seqs.length;
   }
 
   // ---- access keys ----
 
   async putAccessKey(row: AccessKeyRow): Promise<void> {
+    this.schema();
     const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_access_keys`).one().n;
     if (n >= LIMITS.accessKeysPerTenant) throw new Error("access_key_limit");
     this.sql.exec(
@@ -258,23 +371,29 @@ export class AgentCoreDO extends DurableObject<Env> {
     );
   }
 
+  /** Read-only: creates no schema and writes nothing (it runs before the request is authenticated). */
   async getAccessKey(accessKeyId: string): Promise<AccessKeyRow | null> {
+    if (!this.hasSchema()) return null;
     const r = this.sql.exec<Row>(`SELECT * FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId).toArray()[0];
     if (!r) return null;
-    const now = Date.now();
-    if (!r.last_used_at || now - Number(r.last_used_at) > 60_000) {
-      this.sql.exec(`UPDATE ac_access_keys SET last_used_at = ? WHERE access_key_id = ?`, now, accessKeyId);
-    }
     return { accessKeyId, name: String(r.name), apiKeyId: String(r.api_key_id), sealed: String(r.sealed), createdAt: Number(r.created_at), lastUsedAt: r.last_used_at === null ? null : Number(r.last_used_at) };
   }
 
+  /** Record use of an access key. Called only after its signature and wrapped API key verified. */
+  async touchAccessKey(accessKeyId: string, at: number): Promise<void> {
+    if (!this.hasSchema()) return;
+    this.sql.exec(`UPDATE ac_access_keys SET last_used_at = ? WHERE access_key_id = ?`, at, accessKeyId);
+  }
+
   async listAccessKeys(): Promise<Array<Omit<AccessKeyRow, "sealed">>> {
+    if (!this.hasSchema()) return [];
     return this.sql.exec<Row>(`SELECT access_key_id, name, api_key_id, created_at, last_used_at FROM ac_access_keys ORDER BY created_at`).toArray().map((r) => ({
       accessKeyId: String(r.access_key_id), name: String(r.name), apiKeyId: String(r.api_key_id), createdAt: Number(r.created_at), lastUsedAt: r.last_used_at === null ? null : Number(r.last_used_at),
     }));
   }
 
   async deleteAccessKey(accessKeyId: string): Promise<{ apiKeyId: string } | null> {
+    if (!this.hasSchema()) return null;
     const r = this.sql.exec<Row>(`SELECT api_key_id FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId).toArray()[0];
     if (!r) return null;
     this.sql.exec(`DELETE FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId);
@@ -284,11 +403,14 @@ export class AgentCoreDO extends DurableObject<Env> {
   // ---- memory resources ----
 
   async createMemory(mem: MemoryResource): Promise<{ memory: MemoryResource; created: boolean }> {
+    this.schema();
     const existing = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id).toArray()[0];
     if (existing) return { memory: JSON.parse(String(existing.json)) as MemoryResource, created: false };
     const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
     if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
+    if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
     this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at) VALUES (?, ?, ?)`, mem.id, JSON.stringify(mem), mem.createdAt);
+    await this.armCleanup();
     return { memory: mem, created: true };
   }
 
@@ -298,19 +420,24 @@ export class AgentCoreDO extends DurableObject<Env> {
   }
 
   async updateMemory(mem: MemoryResource): Promise<void> {
+    this.schema();
+    if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
     this.sql.exec(`UPDATE ac_memories SET json = ? WHERE memory_id = ?`, JSON.stringify(mem), mem.id);
   }
 
   async getMemory(memoryId: string): Promise<MemoryResource | null> {
+    if (!this.hasSchema()) return null;
     const r = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
     return r ? (JSON.parse(String(r.json)) as MemoryResource) : null;
   }
 
   async listMemories(): Promise<MemoryResource[]> {
+    if (!this.hasSchema()) return [];
     return this.sql.exec<Row>(`SELECT json FROM ac_memories ORDER BY created_at, memory_id`).toArray().map((r) => JSON.parse(String(r.json)) as MemoryResource);
   }
 
   async deleteMemory(memoryId: string): Promise<boolean> {
+    if (!this.hasSchema()) return false;
     const had = this.sql.exec<Row>(`SELECT 1 FROM ac_memories WHERE memory_id = ?`, memoryId).toArray().length > 0;
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ?`, memoryId);
@@ -323,16 +450,17 @@ export class AgentCoreDO extends DurableObject<Env> {
   // ---- events ----
 
   private expiryCutoff(memoryId: string): number | null {
+    if (!this.hasSchema()) return null;
     const r = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
     if (!r) return null;
     const days = (JSON.parse(String(r.json)) as MemoryResource).eventExpiryDuration;
     return Date.now() - days * 86_400_000;
   }
 
-  private rowToEvent(r: Row, includePayload = true): StoredEvent {
+  private rowToEvent(r: Row): StoredEvent {
     const ev: StoredEvent = {
       memoryId: String(r.memory_id), actorId: String(r.actor_id), sessionId: String(r.session_id), eventId: String(r.event_id),
-      eventTimestamp: Number(r.event_ts), payload: includePayload ? (JSON.parse(String(r.payload)) as Json[]) : [],
+      eventTimestamp: Number(r.event_ts), payload: r.payload === undefined ? [] : (JSON.parse(String(r.payload)) as Json[]),
     };
     if (r.branch_name !== null) ev.branch = { name: String(r.branch_name), ...(r.branch_root !== null ? { rootEventId: String(r.branch_root) } : {}) };
     if (r.metadata !== null) ev.metadata = JSON.parse(String(r.metadata)) as JsonObject;
@@ -341,20 +469,26 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   /**
    * Insert one event. `eventId` is kept when given (imports keep AWS ids); `clientToken` makes retries idempotent.
-   * Returns null when the memory does not exist.
+   * Returns null when the memory does not exist. Expired rows never count toward quotas or deduplicate.
    */
   async putEvent(ev: StoredEvent & { clientToken?: string }): Promise<{ event: StoredEvent; created: boolean } | null> {
     const cutoff = this.expiryCutoff(ev.memoryId);
     if (cutoff === null) return null;
+    this.schema();
+    const size = jsonBytes({ payload: ev.payload, metadata: ev.metadata ?? null, branch: ev.branch ?? null });
+    if (size > LIMITS.eventPayloadBytes) throw new Error("event_too_large");
+    // Expired rows: a bounded batch for this memory, plus any expired row this insert would collide with.
+    this.pruneEvents(ev.memoryId, cutoff, WRITE_PRUNE_BATCH);
+    this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND event_id = ? AND created_at < ?`, ev.memoryId, ev.eventId, cutoff);
     if (ev.clientToken) {
-      const dup = this.sql.exec<Row>(`SELECT * FROM ac_events WHERE memory_id = ? AND client_token = ?`, ev.memoryId, ev.clientToken).toArray()[0];
+      const dup = this.sql.exec<Row>(`SELECT * FROM ac_events WHERE memory_id = ? AND client_token = ? AND created_at >= ?`, ev.memoryId, ev.clientToken, cutoff).toArray()[0];
       if (dup) return { event: this.rowToEvent(dup), created: false };
     }
     const existing = this.sql.exec<Row>(`SELECT * FROM ac_events WHERE memory_id = ? AND event_id = ?`, ev.memoryId, ev.eventId).toArray()[0];
     if (existing) return { event: this.rowToEvent(existing), created: false };
-    const perSession = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ?`, ev.memoryId, ev.actorId, ev.sessionId).one().n;
+    const perSession = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND +created_at >= ?`, ev.memoryId, ev.actorId, ev.sessionId, cutoff).one().n;
     if (perSession >= LIMITS.eventsPerSession) throw new Error("session_event_limit");
-    const perMemory = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ?`, ev.memoryId).one().n;
+    const perMemory = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND created_at >= ?`, ev.memoryId, cutoff).one().n;
     if (perMemory >= LIMITS.eventsPerMemory) throw new Error("memory_event_limit");
     const now = Date.now();
     this.sql.exec(
@@ -363,8 +497,7 @@ export class AgentCoreDO extends DurableObject<Env> {
       ev.memoryId, ev.actorId, ev.sessionId, ev.eventId, ev.eventTimestamp, ev.branch?.name ?? null, ev.branch?.rootEventId ?? null,
       JSON.stringify(ev.payload), ev.metadata ? JSON.stringify(ev.metadata) : null, now, ev.clientToken ?? null,
     );
-    // Expiry is by insertion time, so imported history is not expired by its original timestamps.
-    if (Math.random() < 0.02) this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND created_at < ?`, ev.memoryId, cutoff);
+    await this.armCleanup();
     const { clientToken: _ct, ...event } = ev;
     return { event, created: true };
   }
@@ -387,14 +520,16 @@ export class AgentCoreDO extends DurableObject<Env> {
   async getEvent(memoryId: string, actorId: string, sessionId: string, eventId: string): Promise<StoredEvent | null> {
     const cutoff = this.expiryCutoff(memoryId);
     if (cutoff === null) return null;
-    const r = this.sql.exec<Row>(
-      `SELECT * FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ? AND created_at >= ?`,
-      memoryId, actorId, sessionId, eventId, cutoff,
-    ).toArray()[0];
+    const r = this.q(
+      `SELECT ${EVENT_COLS}, payload FROM ac_events WHERE memory_id = ? AND event_id = ? AND actor_id = ? AND session_id = ? AND created_at >= ?`,
+      memoryId, eventId, actorId, sessionId, cutoff,
+    )[0];
+    this.report("GetEvent");
     return r ? this.rowToEvent(r) : null;
   }
 
   async deleteEvent(memoryId: string, actorId: string, sessionId: string, eventId: string): Promise<boolean> {
+    if (!this.hasSchema()) return false;
     const had = this.sql.exec<Row>(`SELECT 1 FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId).toArray().length > 0;
     this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId);
     return had;
@@ -402,57 +537,80 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   /** Newest first, as AgentCore returns them (the Strands session manager reverses the list). */
   async listEvents(input: {
-    memoryId: string; actorId: string; sessionId: string; includePayloads: boolean; maxResults: number; offset: number;
+    memoryId: string; actorId: string; sessionId: string; includePayloads: boolean; maxResults: number; nextToken?: string;
     branch?: { name: string; includeParentBranches?: boolean }; metadata?: MetadataFilter[];
   }): Promise<{ events: StoredEvent[]; nextToken?: string } | null> {
     const cutoff = this.expiryCutoff(input.memoryId);
     if (cutoff === null) return null;
-    const rows = this.sql.exec<Row>(
-      `SELECT * FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND created_at >= ? ORDER BY event_ts DESC, seq DESC LIMIT ?`,
-      input.memoryId, input.actorId, input.sessionId, cutoff, LIMITS.scanRows,
-    ).toArray().map((r) => this.rowToEvent(r, true));
-    let filtered = rows;
+    const after = decodeCursor("events", input.nextToken, ["n", "n"]);
+    // `+created_at` keeps SQLite on the session index (ordered by event_ts) instead of the expiry index plus a sort.
+    const session = `memory_id = ? AND actor_id = ? AND session_id = ? AND +created_at >= ?`;
+    const sessionBinds: SqlStorageValue[] = [input.memoryId, input.actorId, input.sessionId, cutoff];
+    const where = [session];
+    const binds: SqlStorageValue[] = [...sessionBinds];
     if (input.branch) {
       const name = input.branch.name;
-      const branchRows = rows.filter((e) => (name === "main" ? !e.branch : e.branch?.name === name));
-      if (input.branch.includeParentBranches && name !== "main") {
-        const rootId = branchRows.find((e) => e.branch?.rootEventId)?.branch?.rootEventId;
-        const root = rootId ? rows.find((e) => e.eventId === rootId) : undefined;
-        const parent = root ? rows.filter((e) => !e.branch && e.eventTimestamp <= root.eventTimestamp) : [];
-        filtered = [...branchRows, ...parent];
-      } else {
-        filtered = branchRows;
+      if (name === "main") where.push("branch_name IS NULL");
+      else {
+        let rootTs: number | null = null;
+        if (input.branch.includeParentBranches) {
+          const root = this.q(`SELECT branch_root FROM ac_events WHERE ${session} AND branch_name = ? AND branch_root IS NOT NULL ORDER BY event_ts, seq LIMIT 1`, ...sessionBinds, name)[0];
+          const rootRow = root ? this.q(`SELECT event_ts FROM ac_events WHERE ${session} AND event_id = ?`, ...sessionBinds, String(root.branch_root))[0] : undefined;
+          rootTs = rootRow ? Number(rootRow.event_ts) : null;
+        }
+        if (rootTs !== null) { where.push("(branch_name = ? OR (branch_name IS NULL AND event_ts <= ?))"); binds.push(name, rootTs); }
+        else { where.push("branch_name = ?"); binds.push(name); }
       }
     }
-    filtered = filtered.filter((e) => matchesMetadata(e.metadata, input.metadata));
-    const { items, nextToken } = page(filtered, input.offset, input.maxResults);
-    return { events: input.includePayloads ? items : items.map((e) => ({ ...e, payload: [] })), nextToken };
+    const md = metadataSql(input.metadata, "metadata");
+    where.push(...md.where);
+    binds.push(...md.binds);
+    // The `<=` bound is what lets SQLite seek in the index; the OR breaks ties on seq.
+    if (after) { where.push("event_ts <= ? AND (event_ts < ? OR seq < ?)"); binds.push(after[0]!, after[0]!, after[1]!); }
+    const max = Math.min(input.maxResults, LIMITS.pageMax);
+    const rows = this.q(
+      `SELECT ${EVENT_COLS}${input.includePayloads ? ", payload" : ""} FROM ac_events WHERE ${where.join(" AND ")} ORDER BY event_ts DESC, seq DESC LIMIT ?`,
+      ...binds, max + 1,
+    );
+    this.report("ListEvents");
+    const page = rows.slice(0, max);
+    const last = page[page.length - 1];
+    return { events: page.map((r) => this.rowToEvent(r)), ...(rows.length > max && last ? { nextToken: encodeCursor("events", [Number(last.event_ts), Number(last.seq)]) } : {}) };
   }
 
-  async listActors(memoryId: string, offset: number, max: number): Promise<{ actors: string[]; nextToken?: string } | null> {
+  async listActors(memoryId: string, nextToken: string | undefined, max: number): Promise<{ actors: string[]; nextToken?: string } | null> {
     const cutoff = this.expiryCutoff(memoryId);
     if (cutoff === null) return null;
-    const rows = this.sql.exec<Row>(`SELECT DISTINCT actor_id FROM ac_events WHERE memory_id = ? AND created_at >= ? ORDER BY actor_id LIMIT ?`, memoryId, cutoff, LIMITS.scanRows).toArray().map((r) => String(r.actor_id));
-    const { items, nextToken } = page(rows, offset, max);
-    return { actors: items, nextToken };
+    const after = decodeCursor("actors", nextToken, ["s"]);
+    const rows = this.q(
+      `SELECT DISTINCT actor_id FROM ac_events WHERE memory_id = ? AND +created_at >= ?${after ? " AND actor_id > ?" : ""} ORDER BY actor_id LIMIT ?`,
+      memoryId, cutoff, ...(after ? [after[0]!] : []), max + 1,
+    ).map((r) => String(r.actor_id));
+    this.report("ListActors");
+    const items = rows.slice(0, max);
+    return { actors: items, ...(rows.length > max ? { nextToken: encodeCursor("actors", [items[items.length - 1]!]) } : {}) };
   }
 
-  async listSessions(memoryId: string, actorId: string, offset: number, max: number): Promise<{ sessions: Array<{ sessionId: string; createdAt: number }>; nextToken?: string } | null> {
+  async listSessions(memoryId: string, actorId: string, nextToken: string | undefined, max: number): Promise<{ sessions: Array<{ sessionId: string; createdAt: number }>; nextToken?: string } | null> {
     const cutoff = this.expiryCutoff(memoryId);
     if (cutoff === null) return null;
-    const rows = this.sql.exec<Row>(
-      `SELECT session_id, MIN(event_ts) AS created FROM ac_events WHERE memory_id = ? AND actor_id = ? AND created_at >= ? GROUP BY session_id ORDER BY created DESC, session_id LIMIT ?`,
-      memoryId, actorId, cutoff, LIMITS.scanRows,
-    ).toArray().map((r) => ({ sessionId: String(r.session_id), createdAt: Number(r.created) }));
-    const { items, nextToken } = page(rows, offset, max);
-    return { sessions: items, nextToken };
+    const after = decodeCursor("sessions", nextToken, ["n", "s"]);
+    const rows = this.q(
+      `SELECT session_id, MIN(event_ts) AS created FROM ac_events WHERE memory_id = ? AND actor_id = ? AND +created_at >= ? GROUP BY session_id
+       ${after ? "HAVING (created < ? OR (created = ? AND session_id > ?))" : ""} ORDER BY created DESC, session_id LIMIT ?`,
+      memoryId, actorId, cutoff, ...(after ? [after[0]!, after[0]!, after[1]!] : []), max + 1,
+    ).map((r) => ({ sessionId: String(r.session_id), createdAt: Number(r.created) }));
+    this.report("ListSessions");
+    const items = rows.slice(0, max);
+    const last = items[items.length - 1];
+    return { sessions: items, ...(rows.length > max && last ? { nextToken: encodeCursor("sessions", [last.createdAt, last.sessionId]) } : {}) };
   }
 
   // ---- memory records ----
 
   private rowToRecord(r: Row): StoredRecord {
     const rec: StoredRecord = {
-      memoryRecordId: String(r.record_id), memoryStrategyId: String(r.strategy_id), namespaces: JSON.parse(String(r.namespaces)) as string[],
+      memoryRecordId: String(r.record_id), memoryStrategyId: String(r.strategy_id), namespaces: [String(r.namespace)],
       content: { text: String(r.text) }, createdAt: Number(r.created_at),
     };
     if (r.ts !== null) rec.timestamp = Number(r.ts);
@@ -464,36 +622,55 @@ export class AgentCoreDO extends DurableObject<Env> {
   async putRecords(memoryId: string, records: Array<StoredRecord & { requestIdentifier?: string }>, mode: "create" | "update"):
     Promise<{ ok: Array<{ memoryRecordId: string; requestIdentifier?: string }>; failed: Array<{ memoryRecordId: string; requestIdentifier?: string; errorCode: number; errorMessage: string }> } | null> {
     if (!(await this.getMemory(memoryId))) return null;
+    this.schema();
     const ok: Array<{ memoryRecordId: string; requestIdentifier?: string }> = [];
     const failed: Array<{ memoryRecordId: string; requestIdentifier?: string; errorCode: number; errorMessage: string }> = [];
-    let count = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_records WHERE memory_id = ?`, memoryId).one().n;
     const now = Date.now();
+    let count = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_records WHERE memory_id = ? AND (expires_at IS NULL OR expires_at > ?)`, memoryId, now).one().n;
     for (const rec of records) {
-      const existing = this.sql.exec<Row>(`SELECT * FROM ac_records WHERE record_id = ? AND memory_id = ?`, rec.memoryRecordId, memoryId).toArray()[0];
+      const existing = this.sql.exec<Row>(`SELECT ${RECORD_COLS} FROM ac_records r WHERE r.record_id = ? AND r.memory_id = ? AND (r.expires_at IS NULL OR r.expires_at > ?)`, rec.memoryRecordId, memoryId, now).toArray()[0];
       if (mode === "update") {
         if (!existing) { failed.push({ memoryRecordId: rec.memoryRecordId, errorCode: 404, errorMessage: "Memory record not found" }); continue; }
         const prev = this.rowToRecord(existing);
+        const merged = {
+          strategy: rec.memoryStrategyId || prev.memoryStrategyId,
+          namespace: rec.namespaces[0] ?? prev.namespaces[0]!,
+          text: rec.content.text || prev.content.text,
+          metadata: rec.metadata ?? prev.metadata ?? null,
+        };
+        if (jsonBytes(merged) > LIMITS.recordBytes) { failed.push({ memoryRecordId: rec.memoryRecordId, errorCode: 400, errorMessage: `Memory record over ${LIMITS.recordBytes} bytes` }); continue; }
         this.sql.exec(
-          `UPDATE ac_records SET strategy_id = ?, namespaces = ?, text = ?, metadata = ?, ts = ? WHERE record_id = ? AND memory_id = ?`,
-          rec.memoryStrategyId || prev.memoryStrategyId, JSON.stringify(rec.namespaces.length ? rec.namespaces : prev.namespaces),
-          rec.content.text || prev.content.text, rec.metadata ? JSON.stringify(rec.metadata) : (existing.metadata ?? null),
+          `UPDATE ac_records SET strategy_id = ?, namespace = ?, text = ?, metadata = ?, ts = ? WHERE record_id = ? AND memory_id = ?`,
+          merged.strategy, merged.namespace, merged.text, merged.metadata ? JSON.stringify(merged.metadata) : null,
           rec.timestamp ?? now, rec.memoryRecordId, memoryId,
         );
         ok.push({ memoryRecordId: rec.memoryRecordId });
         continue;
       }
       if (existing) { ok.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier }); continue; }
-      const taken = this.sql.exec<Row>(`SELECT 1 FROM ac_records WHERE record_id = ?`, rec.memoryRecordId).toArray().length > 0;
-      if (taken) { failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 409, errorMessage: "Record id belongs to another memory" }); continue; }
+      const taken = this.sql.exec<Row>(`SELECT memory_id, expires_at FROM ac_records WHERE record_id = ?`, rec.memoryRecordId).toArray()[0];
+      if (taken && String(taken.memory_id) === memoryId) {
+        // An expired copy of this id: replace it.
+        this.sql.exec(`DELETE FROM ac_records WHERE record_id = ?`, rec.memoryRecordId);
+      } else if (taken) {
+        failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 409, errorMessage: "Record id belongs to another memory" });
+        continue;
+      }
+      const namespace = rec.namespaces[0] ?? "/";
+      if (jsonBytes({ strategy: rec.memoryStrategyId, namespace, text: rec.content.text, metadata: rec.metadata ?? null }) > LIMITS.recordBytes) {
+        failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 400, errorMessage: `Memory record over ${LIMITS.recordBytes} bytes` });
+        continue;
+      }
       if (count >= LIMITS.recordsPerMemory) { failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 402, errorMessage: "Memory record limit reached" }); continue; }
       this.sql.exec(
-        `INSERT INTO ac_records (record_id, memory_id, strategy_id, namespaces, text, metadata, created_at, ts, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        rec.memoryRecordId, memoryId, rec.memoryStrategyId, JSON.stringify(rec.namespaces), rec.content.text,
+        `INSERT INTO ac_records (record_id, memory_id, strategy_id, namespace, text, metadata, created_at, ts, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        rec.memoryRecordId, memoryId, rec.memoryStrategyId, namespace, rec.content.text,
         rec.metadata ? JSON.stringify(rec.metadata) : null, rec.createdAt || now, rec.timestamp ?? null, rec.expiresAt ?? null,
       );
       count++;
       ok.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier });
     }
+    if (ok.length) await this.armCleanup();
     return { ok, failed };
   }
 
@@ -509,39 +686,60 @@ export class AgentCoreDO extends DurableObject<Env> {
   }
 
   async getRecord(memoryId: string, recordId: string): Promise<StoredRecord | null> {
-    const r = this.sql.exec<Row>(`SELECT * FROM ac_records WHERE record_id = ? AND memory_id = ? AND (expires_at IS NULL OR expires_at > ?)`, recordId, memoryId, Date.now()).toArray()[0];
+    if (!this.hasSchema()) return null;
+    const r = this.q(`SELECT ${RECORD_COLS} FROM ac_records r WHERE r.record_id = ? AND r.memory_id = ? AND (r.expires_at IS NULL OR r.expires_at > ?)`, recordId, memoryId, Date.now())[0];
+    this.report("GetMemoryRecord");
     return r ? this.rowToRecord(r) : null;
   }
 
-  private candidateRecords(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[] }): StoredRecord[] {
-    return this.sql.exec<Row>(
-      `SELECT * FROM ac_records WHERE memory_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT ?`,
-      memoryId, Date.now(), LIMITS.scanRows,
-    ).toArray().map((r) => this.rowToRecord(r)).filter((r) =>
-      namespaceMatches(r.namespaces, f.namespace, f.namespacePath) &&
-      (!f.memoryStrategyId || r.memoryStrategyId === f.memoryStrategyId) &&
-      matchesMetadata(r.metadata, f.metadataFilters));
+  private recordWhere(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[] }): { where: string[]; binds: SqlStorageValue[] } {
+    const where = ["r.memory_id = ?", "(r.expires_at IS NULL OR r.expires_at > ?)"];
+    const binds: SqlStorageValue[] = [memoryId, Date.now()];
+    const ns = namespaceSql(f.namespace, f.namespacePath, "r.namespace");
+    if (ns) { where.push(ns.where); binds.push(...ns.binds); }
+    if (f.memoryStrategyId) { where.push("r.strategy_id = ?"); binds.push(f.memoryStrategyId); }
+    const md = metadataSql(f.metadataFilters, "r.metadata");
+    where.push(...md.where);
+    binds.push(...md.binds);
+    return { where, binds };
   }
 
-  async listRecords(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[]; offset: number; maxResults: number }):
+  async listRecords(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[]; nextToken?: string; maxResults: number }):
     Promise<{ records: StoredRecord[]; nextToken?: string } | null> {
     if (!(await this.getMemory(memoryId))) return null;
-    const { items, nextToken } = page(this.candidateRecords(memoryId, f), f.offset, f.maxResults);
-    return { records: items, nextToken };
+    const after = decodeCursor("records", f.nextToken, ["n", "n"]);
+    const { where, binds } = this.recordWhere(memoryId, f);
+    if (after) { where.push("r.created_at <= ? AND (r.created_at < ? OR r.seq < ?)"); binds.push(after[0]!, after[0]!, after[1]!); }
+    const max = Math.min(f.maxResults, LIMITS.pageMax);
+    const rows = this.q(`SELECT ${RECORD_COLS} FROM ac_records r WHERE ${where.join(" AND ")} ORDER BY r.created_at DESC, r.seq DESC LIMIT ?`, ...binds, max + 1);
+    this.report("ListMemoryRecords");
+    const page = rows.slice(0, max);
+    const last = page[page.length - 1];
+    return { records: page.map((r) => this.rowToRecord(r)), ...(rows.length > max && last ? { nextToken: encodeCursor("records", [Number(last.created_at), Number(last.seq)]) } : {}) };
   }
 
+  /**
+   * Lexical retrieval: FTS5 (porter stemming, BM25) over every record of the memory that passes the filters; the
+   * top `topK` (at most 100) come back with scores normalized so the best is 1. SQLite does the matching and the top-K
+   * sort; JavaScript only sees the top-K rows. Work grows with the number of records containing a query term, not
+   * with the memory's size, and no record is skipped.
+   */
   async retrieveRecords(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[]; query: string; topK: number; offset: number; maxResults: number }):
     Promise<{ records: StoredRecord[]; nextToken?: string } | null> {
     if (!(await this.getMemory(memoryId))) return null;
-    const ranked = rankRecords(this.candidateRecords(memoryId, f), f.query).slice(0, f.topK);
-    const { items, nextToken } = page(ranked, f.offset, f.maxResults);
-    return { records: items, nextToken };
-  }
-
-  /** Counts for the import report and `GET /_camelrun/memories/:id/stats`. */
-  async memoryStats(memoryId: string): Promise<{ events: number; records: number; actors: number; sessions: number }> {
-    const e = this.sql.exec<Row>(`SELECT COUNT(*) AS n, COUNT(DISTINCT actor_id) AS a, COUNT(DISTINCT actor_id || '\u0000' || session_id) AS s FROM ac_events WHERE memory_id = ?`, memoryId).one();
-    const r = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_records WHERE memory_id = ?`, memoryId).one();
-    return { events: Number(e.n), records: r.n, actors: Number(e.a), sessions: Number(e.s) };
+    const match = ftsQuery(f.query);
+    if (!match) return { records: [] };
+    const { where, binds } = this.recordWhere(memoryId, f);
+    const topK = Math.min(f.topK, LIMITS.pageMax);
+    const rows = this.q(
+      `SELECT ${RECORD_COLS}, bm25(ac_records_fts) AS s FROM ac_records_fts JOIN ac_records r ON r.seq = ac_records_fts.rowid
+       WHERE ac_records_fts MATCH ? AND ${where.join(" AND ")} ORDER BY s, r.created_at DESC LIMIT ?`,
+      match, ...binds, topK,
+    );
+    this.report("RetrieveMemoryRecords");
+    const best = rows.length ? Number(rows[0]!.s) : 0;
+    const ranked = rows.map((r) => ({ ...this.rowToRecord(r), score: best < 0 ? Math.round((Number(r.s) / best) * 1e6) / 1e6 : 1 }));
+    const items = ranked.slice(f.offset, f.offset + f.maxResults);
+    return { records: items, ...(f.offset + f.maxResults < ranked.length ? { nextToken: encodeOffset(f.offset + f.maxResults) } : {}) };
   }
 }

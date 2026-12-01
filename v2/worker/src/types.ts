@@ -32,6 +32,8 @@ export interface Env {
   NEW_TENANT_R2_BYTES?: string;
   NEW_TENANT_RUNS_PER_DAY?: string;
   AUTO_SUSPEND_ENABLED?: string;
+  /** "1": AgentCoreDO logs rows read and bytes materialized per query (tests). */
+  AGENTCORE_QUERY_STATS?: string;
   AUTO_SUSPEND_MODE?: "log" | "enforce";
   ABUSE_VM_QUOTA_MULTIPLIER?: string;
   ABUSE_EGRESS_BYTES_PER_MINUTE?: string;

@@ -9,8 +9,10 @@
  */
 import type { RpcStub } from "../../types.ts";
 import { validation, notFound, AwsError } from "./errors.ts";
+import { jsonBytes } from "./body.ts";
 import {
   decodeToken,
+  encodeOffset,
   newEventId,
   newMemoryId,
   newRecordId,
@@ -41,8 +43,17 @@ export interface OpResult {
 const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,47}$/;
 const ACTOR_RE = /^[a-zA-Z0-9][a-zA-Z0-9\-_/]*(?::[a-zA-Z0-9\-_/]+)*[a-zA-Z0-9\-_/]*$/;
 const SESSION_RE = /^[a-zA-Z0-9][a-zA-Z0-9\-_]*$/;
-const NAMESPACE_RE = /^[a-zA-Z0-9/*][a-zA-Z0-9\-_/*]*(?::[a-zA-Z0-9\-_/*]+)*[a-zA-Z0-9\-_/*]*$/;
-const METADATA_KEY_RE = /^[a-zA-Z0-9\s._:/=+@-]{1,128}$/;
+export const NAMESPACE_RE = /^[a-zA-Z0-9/*][a-zA-Z0-9\-_/*]*(?::[a-zA-Z0-9\-_/*]+)*[a-zA-Z0-9\-_/*]*$/;
+/** A strategy namespace template: a namespace that may hold `{actorId}`, `{sessionId}`, `{memoryStrategyId}`. */
+const NAMESPACE_TEMPLATE_RE = /^[a-zA-Z0-9/*{][a-zA-Z0-9\-_/*{}]*(?::[a-zA-Z0-9\-_/*{}]+)*$/;
+export const METADATA_KEY_RE = /^[a-zA-Z0-9 ._:/=+@-]{1,128}$/;
+/** Metadata limits (the service model gives the shapes, not these sizes; chosen so a record or event stays small). */
+const METADATA_STRING_MAX = 256;
+const METADATA_LIST_MAX = 20;
+const EVENT_METADATA_BYTES = 8 * 1024;
+const RECORD_METADATA_BYTES = 16 * 1024;
+const STRATEGIES_MAX = 6;
+const STRATEGY_NAMESPACES_MAX = 6;
 
 export function str(v: unknown, field: string, opts: { min?: number; max?: number; re?: RegExp; optional?: boolean } = {}): string {
   if (v === undefined || v === null) {
@@ -75,6 +86,13 @@ export function parseTimestamp(v: unknown, field: string): number {
 
 const secs = (ms: number) => ms / 1000;
 
+/** A keyset cursor from the client: an opaque string the store decodes (and rejects as invalid_token). */
+function cursor(v: unknown): string | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  if (typeof v !== "string" || v.length > 4096) throw validation("Invalid nextToken", "CannotParse");
+  return v;
+}
+
 function token(v: unknown): number {
   if (v === undefined || v === null || v === "") return 0;
   try {
@@ -105,25 +123,77 @@ function isObj(v: unknown): v is JsonObject {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-function validateMetadataMap(v: unknown, field: string, max: number): JsonObject | undefined {
+type MetadataKind = "event" | "record";
+const METADATA_MEMBERS: Record<MetadataKind, readonly string[]> = {
+  // MetadataValue (events): stringValue only. MemoryRecordMetadataValue: these four.
+  event: ["stringValue"],
+  record: ["stringValue", "stringListValue", "numberValue", "dateTimeValue"],
+};
+
+/** Validate one metadata value union: exactly one known member, of the right type and size. dateTimeValue → epoch seconds. */
+function metadataValue(v: unknown, field: string, kind: MetadataKind): JsonObject {
+  if (!isObj(v)) throw validation(`Value at '${field}' must be an object`, "CannotParse");
+  const keys = Object.keys(v);
+  if (keys.length !== 1) throw validation(`Value at '${field}' must set exactly one member`);
+  const member = keys[0]!;
+  if (!METADATA_MEMBERS[kind].includes(member)) throw validation(`Value at '${field}' has unsupported member '${member.slice(0, 40)}'; use ${METADATA_MEMBERS[kind].join(", ")}`);
+  const val = v[member];
+  if (member === "stringValue") {
+    if (typeof val !== "string" || val.length > METADATA_STRING_MAX) throw validation(`Value at '${field}.stringValue' must be a string of at most ${METADATA_STRING_MAX} characters`);
+    return { stringValue: val };
+  }
+  if (member === "stringListValue") {
+    if (!Array.isArray(val) || val.length > METADATA_LIST_MAX || !val.every((x) => typeof x === "string" && x.length <= METADATA_STRING_MAX)) {
+      throw validation(`Value at '${field}.stringListValue' must be a list of at most ${METADATA_LIST_MAX} strings of at most ${METADATA_STRING_MAX} characters`);
+    }
+    return { stringListValue: val as string[] };
+  }
+  if (member === "numberValue") {
+    if (typeof val !== "number" || !Number.isFinite(val)) throw validation(`Value at '${field}.numberValue' must be a finite number`);
+    return { numberValue: val };
+  }
+  return { dateTimeValue: parseTimestamp(val, `${field}.dateTimeValue`) / 1000 };
+}
+
+export function validateMetadataMap(v: unknown, field: string, max: number, kind: MetadataKind): JsonObject | undefined {
   if (v === undefined || v === null) return undefined;
   if (!isObj(v)) throw validation(`Value at '${field}' must be a map`, "CannotParse");
   const keys = Object.keys(v);
   if (keys.length > max) throw validation(`Value at '${field}' must have at most ${max} entries`);
+  const out: JsonObject = {};
   for (const k of keys) {
-    if (!METADATA_KEY_RE.test(k)) throw validation(`Metadata key '${k}' is invalid`);
-    const val = v[k];
-    if (!isObj(val) || Object.keys(val).length !== 1) throw validation(`Metadata value for '${k}' must set exactly one member`);
-    const sv = val.stringValue;
-    if (sv !== undefined && (typeof sv !== "string" || sv.length > 256)) throw validation(`Metadata value for '${k}' is invalid`);
+    if (!METADATA_KEY_RE.test(k)) throw validation(`Metadata key '${k.slice(0, 40)}' is invalid`);
+    out[k] = metadataValue(v[k], `${field}.${k}`, kind);
   }
-  return v;
+  const limit = kind === "event" ? EVENT_METADATA_BYTES : RECORD_METADATA_BYTES;
+  if (jsonBytes(out) > limit) throw new AwsError(413, "ValidationException", `Value at '${field}' exceeds ${limit} bytes`, "FieldValidationFailed");
+  return out;
 }
 
-function validateFilters(v: unknown, field: string): MetadataFilter[] | undefined {
+const EVENT_OPERATORS = ["EQUALS_TO", "EXISTS", "NOT_EXISTS"];
+const RECORD_OPERATORS = ["EQUALS_TO", "EXISTS", "NOT_EXISTS", "CONTAINS", "GREATER_THAN", "GREATER_THAN_OR_EQUALS", "LESS_THAN", "LESS_THAN_OR_EQUALS", "BEFORE", "AFTER"];
+
+/** Validate metadata filters into the store's shape: a key, a known operator and, unless (NOT_)EXISTS, one value. */
+export function validateFilters(v: unknown, field: string, kind: MetadataKind): MetadataFilter[] | undefined {
   if (v === undefined || v === null) return undefined;
   if (!Array.isArray(v) || v.length > 5) throw validation(`Value at '${field}' must be a list of at most 5 filters`);
-  return v as MetadataFilter[];
+  return v.map((f, i) => {
+    const at = `${field}[${i}]`;
+    if (!isObj(f) || !isObj(f.left)) throw validation(`Value at '${at}.left' is required`);
+    const key = str(f.left.metadataKey, `${at}.left.metadataKey`, { re: METADATA_KEY_RE });
+    const operator = str(f.operator, `${at}.operator`);
+    if (!(kind === "event" ? EVENT_OPERATORS : RECORD_OPERATORS).includes(operator)) throw validation(`Value at '${at}.operator' must be one of ${(kind === "event" ? EVENT_OPERATORS : RECORD_OPERATORS).join(", ")}`);
+    if (operator === "EXISTS" || operator === "NOT_EXISTS") {
+      if (f.right !== undefined && f.right !== null) throw validation(`Value at '${at}.right' must be absent for ${operator}`);
+      return { key, operator };
+    }
+    if (!isObj(f.right)) throw validation(`Value at '${at}.right' is required for ${operator}`);
+    const value = metadataValue(f.right.metadataValue, `${at}.right.metadataValue`, kind);
+    const [member, raw] = Object.entries(value)[0]!;
+    if (operator === "CONTAINS" && member !== "stringValue") throw validation(`CONTAINS takes a stringValue at '${at}.right'`);
+    if (operator !== "EQUALS_TO" && operator !== "CONTAINS" && member === "stringListValue") throw validation(`${operator} cannot compare a stringListValue at '${at}.right'`);
+    return { key, operator, value: { member: member as NonNullable<MetadataFilter["value"]>["member"], value: raw as string | number | string[] } };
+  });
 }
 
 function validatePayload(v: unknown): Json[] {
@@ -139,9 +209,6 @@ function validatePayload(v: unknown): Json[] {
       if (!["ASSISTANT", "USER", "TOOL", "OTHER"].includes(String(c.role))) throw validation(`payload[${i}].conversational.role must be ASSISTANT, USER, TOOL or OTHER`);
     }
     if (item.json !== undefined && (!isObj(item.json) || item.json.content === undefined)) throw validation(`payload[${i}].json.content is required`);
-  }
-  if (JSON.stringify(v).length > LIMITS.eventPayloadBytes) {
-    throw new AwsError(413, "ValidationException", `Event payload exceeds ${LIMITS.eventPayloadBytes} bytes`, "FieldValidationFailed");
   }
   return v as Json[];
 }
@@ -177,6 +244,7 @@ function mapLimit(err: unknown): never {
   const msg = err instanceof Error ? err.message : "";
   if (msg.endsWith("_limit")) throw new AwsError(402, "ServiceQuotaExceededException", `camelRun limit reached: ${msg}`);
   if (msg === "invalid_token") throw validation("Invalid nextToken", "CannotParse");
+  if (msg === "event_too_large" || msg === "memory_resource_too_large") throw new AwsError(413, "ValidationException", `camelRun limit reached: ${msg}`, "FieldValidationFailed");
   throw err;
 }
 
@@ -199,7 +267,11 @@ async function createEvent(ctx: OpContext): Promise<OpResult> {
       branch = { name, rootEventId: root };
     }
   }
-  const metadata = validateMetadataMap(b.metadata, "metadata", 15);
+  const metadata = validateMetadataMap(b.metadata, "metadata", 15, "event");
+  // The event-size limit covers everything stored with the event, in UTF-8 bytes.
+  if (jsonBytes({ payload, metadata: metadata ?? null, branch: branch ?? null }) > LIMITS.eventPayloadBytes) {
+    throw new AwsError(413, "ValidationException", `Event (payload, metadata and branch) exceeds ${LIMITS.eventPayloadBytes} bytes`, "FieldValidationFailed");
+  }
   const clientToken = b.clientToken === undefined ? undefined : str(b.clientToken, "clientToken", { min: 1, max: 256 });
   const res = await ctx.stub.putEvent({
     memoryId: memoryId(ctx), actorId, sessionId, eventId: newEventId(ts), eventTimestamp: ts, payload, branch, metadata, clientToken,
@@ -221,10 +293,10 @@ async function listEvents(ctx: OpContext): Promise<OpResult> {
     sessionId: str(ctx.params.sessionId, "sessionId", { min: 1, max: 100 }),
     includePayloads: b.includePayloads !== false,
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
-    offset: token(b.nextToken),
+    nextToken: cursor(b.nextToken),
     branch,
-    metadata: validateFilters(filter?.eventMetadata, "filter.eventMetadata"),
-  });
+    metadata: validateFilters(filter?.eventMetadata, "filter.eventMetadata", "event"),
+  }).catch(mapLimit);
   if (!res) throw memoryNotFound(ctx);
   return { status: 200, body: withToken({ events: res.events.map(eventOut) }, res.nextToken) };
 }
@@ -243,14 +315,14 @@ async function deleteEvent(ctx: OpContext): Promise<OpResult> {
 }
 
 async function listActors(ctx: OpContext): Promise<OpResult> {
-  const res = await ctx.stub.listActors(memoryId(ctx), token(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20));
+  const res = await ctx.stub.listActors(memoryId(ctx), cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)).catch(mapLimit);
   if (!res) throw memoryNotFound(ctx);
   return { status: 200, body: withToken({ actorSummaries: res.actors.map((actorId) => ({ actorId })) }, res.nextToken) };
 }
 
 async function listSessions(ctx: OpContext): Promise<OpResult> {
   const actorId = str(ctx.params.actorId, "actorId", { min: 1, max: 255 });
-  const res = await ctx.stub.listSessions(memoryId(ctx), actorId, token(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20));
+  const res = await ctx.stub.listSessions(memoryId(ctx), actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)).catch(mapLimit);
   if (!res) throw memoryNotFound(ctx);
   return { status: 200, body: withToken({ sessionSummaries: res.sessions.map((s) => ({ sessionId: s.sessionId, actorId, createdAt: secs(s.createdAt) })) }, res.nextToken) };
 }
@@ -267,10 +339,10 @@ async function listMemoryRecords(ctx: OpContext): Promise<OpResult> {
   const res = await ctx.stub.listRecords(memoryId(ctx), {
     ...nsFilter(b),
     memoryStrategyId: b.memoryStrategyId === undefined ? undefined : str(b.memoryStrategyId, "memoryStrategyId", { min: 1, max: 100 }),
-    metadataFilters: validateFilters(b.metadataFilters, "metadataFilters"),
-    offset: token(b.nextToken),
+    metadataFilters: validateFilters(b.metadataFilters, "metadataFilters", "record"),
+    nextToken: cursor(b.nextToken),
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
-  });
+  }).catch(mapLimit);
   if (!res) throw memoryNotFound(ctx);
   return { status: 200, body: withToken({ memoryRecordSummaries: res.records.map((r) => recordOut(r, false)) }, res.nextToken) };
 }
@@ -284,7 +356,7 @@ async function retrieveMemoryRecords(ctx: OpContext): Promise<OpResult> {
     query: str(sc.searchQuery, "searchCriteria.searchQuery", { min: 1, max: 10_000 }),
     memoryStrategyId: sc.memoryStrategyId === undefined ? undefined : str(sc.memoryStrategyId, "searchCriteria.memoryStrategyId", { min: 1, max: 100 }),
     topK: int(sc.topK, "searchCriteria.topK", 1, 100, 10),
-    metadataFilters: validateFilters(sc.metadataFilters, "searchCriteria.metadataFilters"),
+    metadataFilters: validateFilters(sc.metadataFilters, "searchCriteria.metadataFilters", "record"),
     offset: token(b.nextToken),
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
   });
@@ -322,7 +394,7 @@ function recordInput(raw: unknown, i: number, mode: "create" | "update"): Stored
     content: { text },
     createdAt: ts,
     timestamp: ts,
-    metadata: validateMetadataMap(raw.metadata, `records[${i}].metadata`, 20),
+    metadata: validateMetadataMap(raw.metadata, `records[${i}].metadata`, 20, "record"),
   };
 }
 
@@ -377,25 +449,77 @@ const STRATEGY_KINDS: Record<string, string> = {
   episodicMemoryStrategy: "EPISODIC",
 };
 
-function strategiesFromInput(list: unknown, now: number): JsonObject[] {
+function namespaceList(v: unknown, field: string): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.length > STRATEGY_NAMESPACES_MAX) throw validation(`Value at '${field}' must be a list of at most ${STRATEGY_NAMESPACES_MAX} namespaces`);
+  return v.map((ns, j) => str(ns, `${field}[${j}]`, { min: 1, max: 1024, re: NAMESPACE_TEMPLATE_RE }));
+}
+
+/** The strategy fields camelRun keeps (configuration, schemas and expiry specs are accepted and not stored). */
+function strategyFields(cfg: JsonObject, at: string): { description?: string; namespaces?: string[]; namespaceTemplates?: string[] } {
+  return {
+    description: cfg.description === undefined ? undefined : str(cfg.description, `${at}.description`, { min: 1, max: 4096 }),
+    namespaces: namespaceList(cfg.namespaces, `${at}.namespaces`),
+    namespaceTemplates: namespaceList(cfg.namespaceTemplates, `${at}.namespaceTemplates`),
+  };
+}
+
+function strategiesFromInput(list: unknown, now: number, field = "memoryStrategies"): JsonObject[] {
   if (list === undefined || list === null) return [];
-  if (!Array.isArray(list) || list.length > 6) throw validation("memoryStrategies must be a list of at most 6 strategies");
+  if (!Array.isArray(list) || list.length > STRATEGIES_MAX) throw validation(`${field} must be a list of at most ${STRATEGIES_MAX} strategies`);
   return list.map((item, i) => {
-    if (!isObj(item) || Object.keys(item).length !== 1) throw validation(`memoryStrategies[${i}] must set exactly one strategy`);
+    const at = `${field}[${i}]`;
+    if (!isObj(item) || Object.keys(item).length !== 1) throw validation(`${at} must set exactly one strategy`);
     const [kind, cfg] = Object.entries(item)[0]!;
     const type = STRATEGY_KINDS[kind];
-    if (!type || !isObj(cfg)) throw validation(`memoryStrategies[${i}]: unknown strategy ${kind}`);
-    const name = str(cfg.name, `memoryStrategies[${i}].name`, { re: NAME_RE });
+    if (!type || !isObj(cfg)) throw validation(`${at}: unknown strategy ${kind.slice(0, 40)}`);
+    const name = str(cfg.name, `${at}.name`, { re: NAME_RE });
+    const f = strategyFields(cfg, at);
     const strategyId = newMemoryId(name);
     // AWS defaults (semantic and summary documented; user-preference and episodic assumed to match semantic).
     const fallback = type === "SUMMARIZATION" ? "/strategy/{memoryStrategyId}/actor/{actorId}/session/{sessionId}/" : "/strategy/{memoryStrategyId}/actors/{actorId}/";
-    const namespaces = Array.isArray(cfg.namespaces) && cfg.namespaces.length > 0 ? (cfg.namespaces as Json[]) : [fallback];
+    const namespaces = f.namespaces?.length ? f.namespaces : [fallback];
     return {
-      strategyId, name, type, namespaces, namespaceTemplates: Array.isArray(cfg.namespaceTemplates) ? cfg.namespaceTemplates : namespaces,
-      ...(typeof cfg.description === "string" ? { description: cfg.description } : {}),
+      strategyId, name, type, namespaces, namespaceTemplates: f.namespaceTemplates ?? namespaces,
+      ...(f.description ? { description: f.description } : {}),
       status: "ACTIVE", createdAt: secs(now), updatedAt: secs(now),
     };
   });
+}
+
+/**
+ * Strategies as AWS returns them (GetMemory), reduced to the fields camelRun keeps and validated like ours.
+ * Invalid entries are dropped and counted, so an imported memory obeys the same limits as one created here.
+ */
+export function importedStrategies(list: unknown): { strategies: JsonObject[]; dropped: number } {
+  const strategies: JsonObject[] = [];
+  let dropped = 0;
+  for (const [i, raw] of (Array.isArray(list) ? list : []).entries()) {
+    try {
+      if (!isObj(raw) || strategies.length >= STRATEGIES_MAX) throw validation("strategy");
+      const at = `strategies[${i}]`;
+      const f = strategyFields(raw, at);
+      strategies.push({
+        strategyId: str(raw.strategyId, `${at}.strategyId`, { min: 1, max: 100, re: /^[a-zA-Z0-9_-]+$/ }),
+        name: str(raw.name, `${at}.name`, { min: 1, max: 48 }),
+        type: str(raw.type, `${at}.type`, { min: 1, max: 32, re: /^[A-Z_]+$/ }),
+        namespaces: f.namespaces ?? [], namespaceTemplates: f.namespaceTemplates ?? f.namespaces ?? [],
+        ...(f.description ? { description: f.description } : {}),
+        status: "ACTIVE",
+      });
+    } catch {
+      dropped++;
+    }
+  }
+  return { strategies, dropped };
+}
+
+/** Whole-resource limits, checked after every create and update. */
+function assertMemoryLimits(mem: MemoryResource): void {
+  if (mem.strategies.length > STRATEGIES_MAX) throw validation(`A memory holds at most ${STRATEGIES_MAX} strategies`);
+  if (jsonBytes(mem) > LIMITS.memoryResourceBytes) {
+    throw new AwsError(413, "ValidationException", `Memory resource exceeds ${LIMITS.memoryResourceBytes} bytes`, "FieldValidationFailed");
+  }
 }
 
 export function memoryArn(region: string, accountId: string, id: string): string {
@@ -424,6 +548,7 @@ async function createMemory(ctx: OpContext): Promise<OpResult> {
     id, arn: memoryArn(ctx.region, ctx.accountId, id), name, description, eventExpiryDuration: days,
     strategies: strategiesFromInput(b.memoryStrategies, now), status: "ACTIVE", createdAt: now, updatedAt: now,
   };
+  assertMemoryLimits(mem);
   const res = await ctx.stub.createMemory(mem).catch(mapLimit);
   return { status: 202, body: { memory: memoryOut(res.memory) } };
 }
@@ -438,7 +563,7 @@ async function listMemories(ctx: OpContext): Promise<OpResult> {
   const max = int(ctx.body.maxResults, "maxResults", 1, 100, 20);
   const items = all.slice(offset, offset + max).map((m) => ({ arn: m.arn, id: m.id, status: m.status, createdAt: secs(m.createdAt), updatedAt: secs(m.updatedAt) }));
   const body: JsonObject = { memories: items };
-  if (offset + max < all.length) body.nextToken = btoa(JSON.stringify({ o: offset + max }));
+  if (offset + max < all.length) body.nextToken = encodeOffset(offset + max);
   return { status: 200, body };
 }
 
@@ -452,19 +577,40 @@ async function deleteMemory(ctx: OpContext): Promise<OpResult> {
 async function updateMemory(ctx: OpContext): Promise<OpResult> {
   const mem = await requireMemory(ctx);
   const b = ctx.body;
+  const now = Date.now();
   if (b.memoryStrategies !== undefined) {
     const mod = b.memoryStrategies;
     if (!isObj(mod)) throw validation("memoryStrategies must be an object", "CannotParse");
-    if (Array.isArray(mod.addMemoryStrategies)) mem.strategies.push(...strategiesFromInput(mod.addMemoryStrategies, Date.now()));
-    if (Array.isArray(mod.deleteMemoryStrategies)) {
-      const drop = new Set(mod.deleteMemoryStrategies.map((d) => (isObj(d) ? String(d.memoryStrategyId) : "")));
+    for (const k of Object.keys(mod)) {
+      if (!["addMemoryStrategies", "modifyMemoryStrategies", "deleteMemoryStrategies"].includes(k)) throw validation(`memoryStrategies.${k.slice(0, 40)} is not supported`);
+    }
+    if (mod.deleteMemoryStrategies !== undefined) {
+      if (!Array.isArray(mod.deleteMemoryStrategies) || mod.deleteMemoryStrategies.length > STRATEGIES_MAX) throw validation(`memoryStrategies.deleteMemoryStrategies must be a list of at most ${STRATEGIES_MAX}`);
+      const drop = new Set(mod.deleteMemoryStrategies.map((d, i) => str(isObj(d) ? d.memoryStrategyId : undefined, `memoryStrategies.deleteMemoryStrategies[${i}].memoryStrategyId`, { min: 1, max: 100 })));
       mem.strategies = mem.strategies.filter((s) => !drop.has(String(s.strategyId)));
     }
+    if (mod.modifyMemoryStrategies !== undefined) {
+      if (!Array.isArray(mod.modifyMemoryStrategies) || mod.modifyMemoryStrategies.length > STRATEGIES_MAX) throw validation(`memoryStrategies.modifyMemoryStrategies must be a list of at most ${STRATEGIES_MAX}`);
+      mod.modifyMemoryStrategies.forEach((m, i) => {
+        const at = `memoryStrategies.modifyMemoryStrategies[${i}]`;
+        if (!isObj(m)) throw validation(`${at} must be an object`, "CannotParse");
+        const id = str(m.memoryStrategyId, `${at}.memoryStrategyId`, { min: 1, max: 100 });
+        const target = mem.strategies.find((s) => String(s.strategyId) === id);
+        if (!target) throw notFound(`Memory strategy ${id} not found`);
+        const f = strategyFields(m, at);
+        if (f.description !== undefined) target.description = f.description;
+        if (f.namespaces?.length) target.namespaces = f.namespaces;
+        if (f.namespaceTemplates?.length) target.namespaceTemplates = f.namespaceTemplates;
+        target.updatedAt = secs(now);
+      });
+    }
+    if (mod.addMemoryStrategies !== undefined) mem.strategies.push(...strategiesFromInput(mod.addMemoryStrategies, now, "memoryStrategies.addMemoryStrategies"));
   }
   if (b.description !== undefined) mem.description = str(b.description, "description", { min: 1, max: 4096 });
   if (b.eventExpiryDuration !== undefined) mem.eventExpiryDuration = int(b.eventExpiryDuration, "eventExpiryDuration", 3, 3650, mem.eventExpiryDuration);
-  mem.updatedAt = Date.now();
-  await ctx.stub.updateMemory(mem);
+  mem.updatedAt = now;
+  assertMemoryLimits(mem);
+  await ctx.stub.updateMemory(mem).catch(mapLimit);
   return { status: 202, body: { memory: memoryOut(mem) } };
 }
 
