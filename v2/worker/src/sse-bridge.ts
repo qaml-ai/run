@@ -1,6 +1,8 @@
-import { FRAME_BYTES } from "../../../shared/client-protocol.ts";
 import type { AgentDO } from "./agent-do.ts";
 import { ApiError, extractApiError, type AgentEventRecord, type RpcStub } from "./types.ts";
+
+/** One event frame's byte budget (the size the v1 client protocol allowed); a subscriber may lag by two. */
+const FRAME_BYTES = 1_100_000;
 
 const encoder = new TextEncoder();
 const terminalEvents = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { parseMarkdown, type Block, type Inline } from "@camelai/run/markdown";
+import { parseMarkdown, type Block, type Inline } from "@/lib/markdown";
 import { api, type AgentSummary, type StoredMessage } from "./api";
 
 export function previewText(markdown: string): string {

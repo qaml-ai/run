@@ -11,9 +11,6 @@ export default defineConfig({
   define: { "import.meta.env.VITE_CONSOLE_BUILD": JSON.stringify(process.env.AGENT_RELEASE ?? `build-${Date.now().toString(36)}`) },
   resolve: {
     alias: {
-      "@camelai/run-react": fileURLToPath(new URL("../packages/react/src/index.tsx", import.meta.url)),
-      "@camelai/run/chat": fileURLToPath(new URL("../clients/chat.ts", import.meta.url)),
-      "@camelai/run/markdown": fileURLToPath(new URL("../clients/markdown.ts", import.meta.url)),
       "@": fileURLToPath(new URL("./web", import.meta.url)),
     },
   },
