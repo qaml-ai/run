@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
+import { Loader2 } from "lucide-react";
 import { ErrorAlert } from "@/components/common";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { PixelButton } from "@/components/ui/pixel-button";
 import { api } from "@/lib/api";
 import { Turnstile } from "@/components/turnstile";
 import type { SignupSource } from "@/lib/signup-source";
@@ -33,14 +34,22 @@ export function PasswordForm({
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  // The server turned the email and password down (not just an empty form).
+  const [refused, setRefused] = useState(false);
   const [busy, setBusy] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [challengeAttempt, setChallengeAttempt] = useState(0);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!email.trim() || !password) {
+      setError("Enter your email and password.");
+      setRefused(false);
+      return;
+    }
     setBusy(true);
     setError("");
+    setRefused(false);
     try {
       const result = await api<{ next?: string }>("/console/auth/password", {
         method: "POST",
@@ -49,6 +58,7 @@ export function PasswordForm({
       finishSignIn(result.next && result.next === next ? result.next : undefined, onSignedIn);
     } catch (caught) {
       setError((caught as Error).message);
+      setRefused(true);
       setPassword("");
     } finally {
       setBusy(false);
@@ -56,7 +66,8 @@ export function PasswordForm({
     }
   }
 
-  const errorDisplay = error && secondary
+  // An account made with GitHub or Google has no password: point back at those buttons when sign-in is refused.
+  const errorDisplay = error && refused && secondary
     ? `${error} Signed up with GitHub or Google? Use those buttons above.`
     : error || undefined;
 
@@ -84,16 +95,17 @@ export function PasswordForm({
         />
       </div>
       <Turnstile siteKey={turnstileSiteKey} action="signin" onToken={setTurnstileToken} resetKey={challengeAttempt} />
-      <PixelButton
-        size="hero"
+      {/* Under GitHub and Google it's the plain second choice; alone, it's the primary. */}
+      <Button
+        size="lg"
         type="submit"
-        variant={secondary ? "secondary" : undefined}
+        variant={secondary ? "outline" : "default"}
         className="w-full"
-        loading={busy}
-        disabled={!email.trim() || !password || busy}
+        disabled={busy}
       >
+        {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
         Sign in with email
-      </PixelButton>
+      </Button>
     </form>
   );
 }
@@ -102,12 +114,15 @@ export function SignUpForm({
   onSignedIn,
   next,
   source,
+  secondary = false,
   turnstileSiteKey,
   inviteCode,
 }: {
   onSignedIn: () => void;
   next?: string;
   source?: SignupSource;
+  /** GitHub and Google sit above it, so email is the second choice. */
+  secondary?: boolean;
   turnstileSiteKey?: string | null;
   inviteCode?: string;
 }) {
@@ -121,6 +136,10 @@ export function SignUpForm({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (!email.trim() || password.length < MIN_PASSWORD) {
+      setError(email.trim() ? `Use a password of at least ${MIN_PASSWORD} characters.` : "Enter your email and a password.");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -150,7 +169,7 @@ export function SignUpForm({
     <form onSubmit={submit} className="grid gap-4">
       <ErrorAlert error={error || undefined} title="Sign-up failed" className="mb-0" />
       <div className="grid gap-1.5">
-        <Label htmlFor="signup-name">Name <span className="text-muted-foreground font-normal">(optional)</span></Label>
+        <Label htmlFor="signup-name" optional>Name</Label>
         <Input
           id="signup-name"
           type="text"
@@ -181,15 +200,16 @@ export function SignUpForm({
         <p className="text-muted-foreground text-xs">At least {MIN_PASSWORD} characters.</p>
       </div>
       <Turnstile siteKey={turnstileSiteKey} action="signup" onToken={setTurnstileToken} resetKey={challengeAttempt} />
-      <PixelButton
-        size="hero"
+      <Button
+        size="lg"
         type="submit"
+        variant={secondary ? "outline" : "default"}
         className="w-full"
-        loading={busy}
-        disabled={!email.trim() || password.length < MIN_PASSWORD || busy || Boolean(turnstileSiteKey && !turnstileToken)}
+        disabled={busy || Boolean(turnstileSiteKey && !turnstileToken)}
       >
+        {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
         Create account
-      </PixelButton>
+      </Button>
     </form>
   );
 }

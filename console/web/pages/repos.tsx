@@ -1,26 +1,41 @@
-import { useState, type FormEvent } from "react";
-import { ArrowLeft, GitFork, HardDrive, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { useMemo, useState, type FormEvent } from "react";
+import { ArrowLeft, Copy, FolderGit2, GitFork, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { StatusPanel } from "@/components/brand";
-import { ConfirmButton, CopyButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
+import { CopyButton, DetailHeader, EmptyState, ErrorAlert, LinkTabs, PageHeader } from "@/components/common";
+import { RelativeTime } from "@/components/relative-time";
 import { RepoBrowser } from "@/components/repo-browser";
-import { api, formatTime, useApi, type RepoCommit, type RepoRecord } from "@/lib/api";
-import { Link, navigate } from "@/lib/router";
+import { RowMenu } from "@/components/row-menu";
+import { UsedByCell, type UsedByAgent } from "@/components/used-by";
+import { api, useApi, type AgentSummary, type RepoCommit, type RepoRecord } from "@/lib/api";
+import { routeFor } from "@/lib/nav";
+import { Link, navigate, usePath } from "@/lib/router";
+
+const ABOUT = "A repository is a folder of files that keeps every version. Agents read and write it as their workspace, and you can bring back any earlier version.";
+
+const branchName = (ref: string) => ref.replace(/^refs\/heads\//, "");
+const shortCommit = (commit: string) => commit.slice(0, 7);
+const copy = (value: string) => void navigator.clipboard?.writeText(value);
 
 function NameDialog({
   title,
+  description,
   action,
   onClose,
   onSubmit,
 }: {
   title: string;
+  description: string;
   action: string;
   onClose: () => void;
   onSubmit: (name: string) => Promise<void>;
@@ -43,17 +58,21 @@ function NameDialog({
   }
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent>
-        <form onSubmit={submit} className="flex flex-col gap-4">
-          <DialogHeader><DialogTitle>{title}</DialogTitle></DialogHeader>
-          <ErrorAlert error={error} />
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="repo-name">Name (optional)</Label>
-            <Input id="repo-name" value={name} onChange={event => setName(event.target.value)} autoFocus />
+      <DialogContent mobile="sheet">
+        <form onSubmit={submit} className="grid gap-5">
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription>{description}</DialogDescription>
+          </DialogHeader>
+          <ErrorAlert error={error} className="mb-0" />
+          <div className="grid gap-2">
+            <Label htmlFor="repo-name" optional>Name</Label>
+            <Input id="repo-name" autoComplete="off" spellCheck={false} value={name} onChange={event => setName(event.target.value)} autoFocus />
+            <p className="text-muted-foreground text-xs/4">We'll pick one if you leave it empty.</p>
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" />}{action}</Button>
+            <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" data-icon="inline-start" />}{action}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -61,64 +80,138 @@ function NameDialog({
   );
 }
 
+/** Which agents use each repository, from one request for the whole agent list. */
+function useRepoUsers() {
+  const agentsRes = useApi<{ agents: AgentSummary[] }>("/v2/agents");
+  return useMemo(() => {
+    const agents = agentsRes.data?.agents;
+    if (!agents) return undefined;
+    const byRepo = new Map<string, UsedByAgent[]>();
+    for (const agent of agents) {
+      if (agent.repoId) byRepo.set(agent.repoId, [...(byRepo.get(agent.repoId) ?? []), { id: agent.id, key: agent.key }]);
+    }
+    return { byRepo, keyById: new Map(agents.map(agent => [agent.id, agent.key])) };
+  }, [agentsRes.data]);
+}
+
+function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
+  repo?: RepoRecord;
+  users?: UsedByAgent[];
+  onClose: () => void;
+  onConfirm: (repo: RepoRecord) => void;
+}) {
+  return (
+    <AlertDialog open={!!repo} onOpenChange={open => { if (!open) onClose(); }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete {repo?.name || repo?.repoId}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Its files and history are deleted for good.
+            {users?.length
+              ? ` ${users.length === 1 ? users[0].key : `${users.length} agents`} use${users.length === 1 ? "s" : ""} it and won't be able to read or write files.`
+              : ""}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={() => { if (repo) onConfirm(repo); }}>Delete repository</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+const forkDescription = "Makes a copy with the same files and history. Changes to one don't touch the other.";
+
 export function ReposPage() {
   const reposRes = useApi<{ repos: RepoRecord[] }>("/v2/repos");
+  const users = useRepoUsers();
   const [creating, setCreating] = useState(false);
+  const [forking, setForking] = useState<RepoRecord>();
+  const [deleting, setDeleting] = useState<RepoRecord>();
+  const [error, setError] = useState<string>();
   const repos = reposRes.data?.repos;
+
+  async function remove(repo: RepoRecord) {
+    setError(undefined);
+    try {
+      await api(`/v2/repos/${encodeURIComponent(repo.repoId)}`, { method: "DELETE" });
+      await reposRes.reload();
+    } catch (caught) {
+      setError((caught as Error).message);
+    }
+  }
+
+  const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New repository</Button>;
 
   return (
     <>
       <PageHeader
         title="Repositories"
+        info={ABOUT}
         docs="files"
-        description="Git-backed CamelFS workspaces. Agents mount a repository at /workspace with instant forks and commit history."
-        actions={<Button size="sm" onClick={() => setCreating(true)}><Plus />New repository</Button>}
+        docsLabel="Repositories docs"
+        description="File storage for your agents, with version history. Several agents can share one."
+        actions={repos?.length ? newButton : undefined}
       />
-      <ErrorAlert error={reposRes.error} />
-      {reposRes.loading && !repos ? (
-        <Skeleton className="h-40 w-full" />
-      ) : repos?.length === 0 ? (
-        <EmptyState
-          icon={<HardDrive />}
-          title="No repositories yet"
-          action={<Button size="sm" onClick={() => setCreating(true)}><Plus />New repository</Button>}
-        >
-          A CamelFS repository gives agents persistent versioned storage and copy-on-write forks. Create one here or attach one when creating an agent.
+      <ErrorAlert error={reposRes.error ?? error} />
+      {!repos ? (
+        reposRes.error ? null : <Skeleton className="h-48 w-full" />
+      ) : repos.length === 0 ? (
+        <EmptyState icon={<FolderGit2 />} title="No repositories yet" action={newButton} docs="files" docsLabel="Repositories docs">
+          Agents get one automatically the first time they save a file. Create one here to share files across agents.
         </EmptyState>
-      ) : repos && (
-        <div className="bg-card border">
+      ) : (
+        <TableFrame>
           <Table>
-            <TableHeader>
-              <TableRow>
+            <TableHeader className="max-sm:hidden">
+              <TableRow className="hover:bg-transparent">
                 <TableHead>Name</TableHead>
-                <TableHead className="hidden sm:table-cell">ID</TableHead>
-                <TableHead>Branch</TableHead>
-                <TableHead className="hidden md:table-cell">Commit</TableHead>
-                <TableHead className="hidden lg:table-cell">Created</TableHead>
+                <TableHead>Used by</TableHead>
+                {/* Last change (latest commit message and time) goes here once GET /v2/repos returns it; today it would
+                    take one history request per repository. */}
+                <TableHead numeric>Created</TableHead>
+                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {repos.map(repo => (
-                <TableRow key={repo.repoId} className="cursor-pointer" onClick={() => navigate(`repos/${repo.repoId}`)}>
-                  <TableCell className="font-medium">
-                    <Link to={`repos/${repo.repoId}`}>{repo.name || repo.repoId}</Link>
-                  </TableCell>
-                  <TableCell className="text-muted-foreground hidden font-mono text-xs sm:table-cell">{repo.repoId}</TableCell>
-                  <TableCell><Badge variant="outline">{repo.defaultRef}</Badge></TableCell>
-                  <TableCell className="text-muted-foreground hidden font-mono text-xs md:table-cell">
-                    {repo.commit ? repo.commit.slice(0, 10) : "—"}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground hidden text-xs lg:table-cell">{formatTime(repo.createdAt)}</TableCell>
-                </TableRow>
-              ))}
+              {repos.map(repo => {
+                const to = `repos/${repo.repoId}`;
+                const agents = users?.byRepo.get(repo.repoId) ?? (users ? [] : undefined);
+                return (
+                  <TableRow key={repo.repoId} className="cursor-pointer" onClick={() => navigate(to)}>
+                    <TableCell className="max-sm:w-full max-sm:max-w-0 sm:max-w-96">
+                      <span onClick={event => event.stopPropagation()} className="block min-w-0">
+                        <TableName to={to}>{repo.name || repo.repoId}</TableName>
+                      </span>
+                      <TableMeta className="sm:hidden">
+                        {agents?.length ? `Used by ${agents.length === 1 ? agents[0].key : `${agents.length} agents`}` : "Not used by an agent"}
+                      </TableMeta>
+                    </TableCell>
+                    <TableCell className="max-sm:hidden">{agents ? <UsedByCell agents={agents} /> : <Skeleton className="h-4 w-16" />}</TableCell>
+                    <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={repo.createdAt} /></TableCell>
+                    <TableCell className="text-right">
+                      <RowMenu
+                        label={`Actions for ${repo.name || repo.repoId}`}
+                        items={[
+                          { label: "Copy ID", icon: <Copy />, onSelect: () => copy(repo.repoId) },
+                          { label: "Fork", icon: <GitFork />, onSelect: () => setForking(repo) },
+                          { label: "Delete repository", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(repo) },
+                        ]}
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
-        </div>
+        </TableFrame>
       )}
       {creating && (
         <NameDialog
           title="New repository"
-          action="Create"
+          description="Agents can read and write files here. Attach it when you create an agent."
+          action="Create repository"
           onClose={() => setCreating(false)}
           onSubmit={async name => {
             const created = await api<RepoRecord>("/v2/repos", { method: "POST", body: name ? { name } : {} });
@@ -126,152 +219,289 @@ export function ReposPage() {
           }}
         />
       )}
+      {forking && (
+        <NameDialog
+          title={`Fork ${forking.name || forking.repoId}`}
+          description={forkDescription}
+          action="Fork repository"
+          onClose={() => setForking(undefined)}
+          onSubmit={async name => {
+            const forked = await api<RepoRecord>(`/v2/repos/${encodeURIComponent(forking.repoId)}/fork`, { method: "POST", body: name ? { name } : {} });
+            navigate(`repos/${forked.repoId}`);
+          }}
+        />
+      )}
+      <DeleteRepoDialog repo={deleting} users={deleting ? users?.byRepo.get(deleting.repoId) : undefined} onClose={() => setDeleting(undefined)} onConfirm={repo => void remove(repo)} />
     </>
   );
 }
 
-export function RepoPage({ id }: { id: string }) {
-  const repo = useApi<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}`);
-  const history = useApi<{ commits: RepoCommit[] }>(`/v2/repos/${encodeURIComponent(id)}/history?limit=30`);
-  const [forking, setForking] = useState(false);
+
+// ---- one repository
+
+const TABS = [
+  { tab: "files", label: "Files" },
+  { tab: "history", label: "History" },
+] as const;
+
+/** Who made a commit: you (the console or an API key) in words, an agent as a link to it. */
+function Author({ author, keyById }: { author: string; keyById?: Map<string, string> }) {
+  if (!author) return <EmptyCell label="Unknown" />;
+  if (author.startsWith("tenant:")) return <span>You</span>;
+  if (author.startsWith("agent:")) {
+    const id = author.slice("agent:".length);
+    return <RefLink to={`agents/${encodeURIComponent(id)}`}>{keyById?.get(id) ?? id}</RefLink>;
+  }
+  return <span className="font-mono text-xs">{author}</span>;
+}
+
+/** The same, as plain words, for a phone's second line. */
+function authorText(author: string, keyById?: Map<string, string>) {
+  if (!author) return "–";
+  if (author.startsWith("tenant:")) return "You";
+  if (author.startsWith("agent:")) {
+    const id = author.slice("agent:".length);
+    return keyById?.get(id) ?? id;
+  }
+  return author;
+}
+
+function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () => void; keyById?: Map<string, string> }) {
+  const history = useApi<{ commits: RepoCommit[] }>(`/v2/repos/${encodeURIComponent(id)}/history?limit=50`);
+  const [restoring, setRestoring] = useState<RepoCommit>();
   const [error, setError] = useState<string>();
-  const [browserEpoch, setBrowserEpoch] = useState(0);
+  const commits = history.data?.commits;
+
+  async function restore(commit: RepoCommit) {
+    setError(undefined);
+    try {
+      await api(`/v2/repos/${encodeURIComponent(id)}/restore`, {
+        method: "POST",
+        body: { targetCommit: commit.commit, message: `Restore ${shortCommit(commit.commit)}` },
+      });
+      await history.reload();
+      onRestored();
+    } catch (caught) {
+      setError((caught as Error).message);
+    }
+  }
+
+  return (
+    <>
+      <ErrorAlert error={history.error ?? error} />
+      {!commits ? (
+        history.error ? null : <Skeleton className="h-48 w-full" />
+      ) : commits.length === 0 ? (
+        <EmptyState icon={<RotateCcw />} title="No history yet" docs="files" docsLabel="Repositories docs">Each upload, delete or agent save adds a version here.</EmptyState>
+      ) : (
+        <TableFrame>
+          <Table>
+            <TableHeader className="max-sm:hidden">
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Message</TableHead>
+                <TableHead>Version</TableHead>
+                <TableHead>By</TableHead>
+                <TableHead numeric>When</TableHead>
+                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {commits.map((commit, index) => (
+                <TableRow key={commit.commit}>
+                  <TableCell className="w-full max-w-0">
+                    {commit.message
+                      ? <TableName>{commit.message}</TableName>
+                      : <span className="text-muted-foreground block text-sm/5">No message</span>}
+                    <TableMeta className="sm:hidden">
+                      <span className="font-mono text-xs">{shortCommit(commit.commit)}</span>{index === 0 && " (current)"} · {authorText(commit.author, keyById)} · <RelativeTime value={commit.createdAt} />
+                    </TableMeta>
+                  </TableCell>
+                  <TableCell className="max-sm:hidden">
+                    <span className="font-mono text-xs">{shortCommit(commit.commit)}</span>
+                    {index === 0 && <span className="text-muted-foreground ml-2">current</span>}
+                  </TableCell>
+                  <TableCell className="max-w-48 truncate max-sm:hidden">
+                    <Author author={commit.author} keyById={keyById} />
+                  </TableCell>
+                  <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={commit.createdAt} /></TableCell>
+                  <TableCell className="text-right">
+                    <RowMenu
+                      label={`Actions for version ${shortCommit(commit.commit)}`}
+                      items={[
+                        { label: "Copy version ID", icon: <Copy />, onSelect: () => copy(commit.commit) },
+                        ...(index > 0
+                          ? [{
+                            label: "Restore",
+                            description: "Bring the files back to how they were here, as a new version.",
+                            icon: <RotateCcw />,
+                            onSelect: () => setRestoring(commit),
+                          }]
+                          : []),
+                      ]}
+                    />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableFrame>
+      )}
+      <AlertDialog open={!!restoring} onOpenChange={open => { if (!open) setRestoring(undefined); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Restore version {restoring ? shortCommit(restoring.commit) : ""}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The files go back to how they were at this version. It's saved as a new version, so nothing in the history is lost.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { if (restoring) void restore(restoring); }}>Restore</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
+/** "Used by support-triage, billing-agent and 2 more": the first few as links to the agents. */
+function UsedByLine({ agents }: { agents: UsedByAgent[] }) {
+  const shown = agents.slice(0, 3);
+  const more = agents.length - shown.length;
+  return (
+    <span className="min-w-0 truncate">
+      Used by{" "}
+      {shown.map((agent, at) => (
+        <span key={agent.id}>
+          {at > 0 && (at === shown.length - 1 && !more ? " and " : ", ")}
+          <RefLink to={`agents/${encodeURIComponent(agent.id)}`}>{agent.key}</RefLink>
+        </span>
+      ))}
+      {more > 0 && ` and ${more} more`}
+    </span>
+  );
+}
+
+export function RepoPage({ id }: { id: string }) {
+  const path = usePath();
+  const tab = routeFor(path).tab === "history" ? "history" : "files";
+  const repo = useApi<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}`);
+  const users = useRepoUsers();
+  const [forking, setForking] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string>();
+  // Restoring a version changes the files: a new key reloads the browser.
+  const [epoch, setEpoch] = useState(0);
+
+  const breadcrumb = (current: string) => (
+    <Breadcrumb>
+      <BreadcrumbList>
+        <BreadcrumbItem><BreadcrumbLink render={<Link to="repos" />}>Repositories</BreadcrumbLink></BreadcrumbItem>
+        <BreadcrumbSeparator />
+        <BreadcrumbItem><BreadcrumbPage>{current}</BreadcrumbPage></BreadcrumbItem>
+      </BreadcrumbList>
+    </Breadcrumb>
+  );
+  const tabs = (
+    <LinkTabs
+      label="Repository"
+      items={TABS.map(item => ({ to: `repos/${id}/${item.tab}`, label: item.label, active: item.tab === tab }))}
+    />
+  );
 
   if (repo.error?.status === 404) {
     return (
       <StatusPanel
         code="404"
         label="Not found"
-        detail="This repository does not exist or belongs to another tenant."
-        action={<Button variant="outline" asChild><Link to="repos"><ArrowLeft />Repositories</Link></Button>}
+        detail="There's no repository with this ID in your account."
+        action={<Button variant="outline" render={<Link to="repos" />}><ArrowLeft data-icon="inline-start" />Repositories</Button>}
       />
     );
   }
-  if (!repo.data) return <><ErrorAlert error={repo.error} /><Skeleton className="h-64 w-full" /></>;
+  if (!repo.data) {
+    return (
+      <>
+        <DetailHeader breadcrumb={breadcrumb(id)} title={<Skeleton className="h-8 w-64" />} meta={[<Skeleton key="id" className="h-4 w-48" />]} tabs={tabs} />
+        <ErrorAlert error={repo.error} />
+        {!repo.error && <Skeleton className="h-64 w-full" />}
+      </>
+    );
+  }
 
   const data = repo.data;
-  const commits = history.data?.commits ?? [];
+  const name = data.name || id;
+  const agents = users?.byRepo.get(id);
+  const branch = branchName(data.defaultRef);
+
+  async function remove() {
+    setError(undefined);
+    try {
+      await api(`/v2/repos/${encodeURIComponent(id)}`, { method: "DELETE" });
+      navigate("repos");
+    } catch (caught) {
+      setError((caught as Error).message);
+    }
+  }
 
   return (
     <>
-      <Link to="repos" className="text-muted-foreground hover:text-foreground mb-3 inline-flex items-center gap-1 text-sm">
-        <ArrowLeft className="size-4" />Repositories
-      </Link>
-      <PageHeader
-        title={data.name || id}
-        description={
-          <span className="inline-flex flex-wrap items-center gap-1">
-            <span className="font-mono text-xs">{id}</span>
-            <CopyButton value={id} label="Copy repository ID" />
-            <span>· {data.defaultRef} · created {formatTime(data.createdAt)}</span>
-          </span>
-        }
+      <DetailHeader
+        breadcrumb={breadcrumb(name)}
+        title={name}
+        info={ABOUT}
+        infoLabel="About repositories"
+        docs="files"
+        docsLabel="Repositories docs"
         actions={
           <>
-            <Button size="sm" variant="outline" onClick={() => setForking(true)}><GitFork />Fork</Button>
-            <ConfirmButton
-              label="Delete"
-              icon={<Trash2 />}
-              variant="destructive"
-              title={`Delete ${data.name || id}?`}
-              description="Deletes this repository lineage and all its commits. Agents referencing it will no longer be able to read or write files."
-              confirm="Delete repository"
-              onConfirm={async () => {
-                try {
-                  await api(`/v2/repos/${encodeURIComponent(id)}`, { method: "DELETE" });
-                  navigate("repos");
-                } catch (caught) {
-                  setError((caught as Error).message);
-                }
-              }}
+            <Button variant="outline" onClick={() => setForking(true)}><GitFork data-icon="inline-start" />Fork</Button>
+            <RowMenu
+              label={`More actions for ${name}`}
+              size="icon"
+              items={[
+                { label: "Copy ID", icon: <Copy />, onSelect: () => copy(id) },
+                { label: "Delete repository", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(true) },
+              ]}
             />
           </>
         }
+        meta={[
+          <span key="id" className="inline-flex min-w-0 items-center gap-0.5">
+            <span className="truncate font-mono text-xs/5">{id}</span>
+            {/* Pulled into the 20px line, so the meta line is as tall here as on an agent's page. */}
+            <CopyButton value={id} label="Copy repository ID" className="-my-1" />
+          </span>,
+          branch !== "main" && <span key="branch"><span className="font-mono text-xs/5">{branch}</span> branch</span>,
+          agents?.length ? <UsedByLine key="used" agents={agents} /> : null,
+        ]}
+        tabs={tabs}
       />
       <ErrorAlert error={error} />
-      <div className="flex flex-col gap-4">
+      {tab === "history" ? (
+        <HistoryTab id={id} keyById={users?.keyById} onRestored={() => { void repo.reload(); setEpoch(n => n + 1); }} />
+      ) : (
         <RepoBrowser
-          key={`${id}:${browserEpoch}`}
+          key={`${id}:${epoch}`}
           repoId={id}
           refName={data.defaultRef}
-          onChange={() => {
-            void repo.reload();
-            void history.reload();
-          }}
+          intro="Files your agents read and write. Each upload or delete saves a new version."
+          onChange={() => void repo.reload()}
         />
-        <Card>
-          <CardHeader><CardTitle>Commit history</CardTitle></CardHeader>
-          <CardContent>
-            <ErrorAlert error={history.error} />
-            {commits.length === 0 ? (
-              <p className="text-muted-foreground text-sm">No commits recorded yet.</p>
-            ) : (
-              <div className="bg-card border">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Commit</TableHead>
-                      <TableHead>Message</TableHead>
-                      <TableHead className="hidden sm:table-cell">Author</TableHead>
-                      <TableHead className="hidden md:table-cell">Time</TableHead>
-                      <TableHead />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {commits.map((c, index) => (
-                      <TableRow key={c.commit}>
-                        <TableCell className="font-mono text-xs">{c.commit.slice(0, 10)}</TableCell>
-                        <TableCell className="text-sm">{c.message || "(no message)"}</TableCell>
-                        <TableCell className="text-muted-foreground hidden font-mono text-xs sm:table-cell">{c.author || "—"}</TableCell>
-                        <TableCell className="text-muted-foreground hidden text-xs md:table-cell">{formatTime(c.createdAt)}</TableCell>
-                        <TableCell className="text-right">
-                          {index > 0 && (
-                            <ConfirmButton
-                              size="xs"
-                              variant="outline"
-                              label="Restore"
-                              icon={<RotateCcw />}
-                              title={`Restore to ${c.commit.slice(0, 10)}?`}
-                              description="Creates a new commit on the branch matching the tree from this commit."
-                              confirm="Restore"
-                              onConfirm={async () => {
-                                try {
-                                  await api(`/v2/repos/${encodeURIComponent(id)}/restore`, {
-                                    method: "POST",
-                                    body: { targetCommit: c.commit, message: `Restore ${c.commit.slice(0, 10)}` },
-                                  });
-                                  await Promise.all([repo.reload(), history.reload()]);
-                                  setBrowserEpoch(n => n + 1);
-                                } catch (caught) {
-                                  setError((caught as Error).message);
-                                }
-                              }}
-                            />
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+      )}
       {forking && (
         <NameDialog
-          title={`Fork ${data.name || id}`}
-          action="Fork"
+          title={`Fork ${name}`}
+          description={forkDescription}
+          action="Fork repository"
           onClose={() => setForking(false)}
-          onSubmit={async name => {
-            const forked = await api<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}/fork`, {
-              method: "POST",
-              body: name ? { name } : {},
-            });
+          onSubmit={async forkName => {
+            const forked = await api<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}/fork`, { method: "POST", body: forkName ? { name: forkName } : {} });
             navigate(`repos/${forked.repoId}`);
           }}
         />
       )}
+      <DeleteRepoDialog repo={deleting ? data : undefined} users={agents} onClose={() => setDeleting(false)} onConfirm={() => void remove()} />
     </>
   );
 }

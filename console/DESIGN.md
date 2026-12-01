@@ -1,97 +1,189 @@
 # Console design
 
-The console wears camelStream's design system, which camelRun inherited when
-Stream retired: a quiet, square, monochrome tool, with the dithered brand only at
-the edges of a first session. Stream's spec was its plan 004 (the sales site's
-dither design key is its parent); this is the part the console uses.
+The console wears camelStream's design system, which camelRun inherited when Stream retired: a quiet, square,
+monochrome tool, with the dithered brand only at the edges of a first session. It is two things at once: a clean front
+end over the camelRun API, and a first run that gets a developer from sign-up to "my code called an agent" in a few
+minutes.
+
+Every component below, in every state, is at `/console/__gallery` (`web/pages/dev-gallery.tsx`). Look there before
+building something; add to it when you build something shared.
 
 ## Tokens
 
-`web/style.css` holds the palette: two five-step ramps, paper (light) and ink
-(dark), and two accents.
+`web/style.css` holds the palette: two five-step ramps, paper (light) and ink (dark), and two accents.
 
-- Signal blue `#5aa7ff`: status only (the `live` badge, a success check, `--chart-1`).
-- Alert red `#ff4d3d`: errors and destructive actions (`--destructive`).
-- Never an accent on ordinary buttons or links, and no Tailwind palette colors
-  (emerald, amber, zinc…). Surfaces are tokens, without alpha washes.
+- Signal blue `#5aa7ff`: live, and nothing else (the Running badge, "Working…", "Waiting for a run", `--chart-1`).
+- Alert red `#ff4d3d`: errors and destructive actions (`--destructive`). A destructive button rests on a darker mix of
+  it so white words read (4.5:1).
+- Never an accent on ordinary buttons or links, and no Tailwind palette colors. Surfaces are tokens, without alpha
+  washes. Placeholders are `--placeholder`, one step lighter than muted text, so they never read as typed.
+- `--border-strong` is a hovered border. `--ring` is ink: the focus ring is 2px with a 2px gap
+  (`ring-2 ring-ring ring-offset-2 ring-offset-background`), inset only where a gap would be clipped (flush rows,
+  scrolling tab rows). Fields you type in (inputs, text areas, select and combobox triggers, the chat composer) show
+  focus as a 2px ink edge instead (an ink border and a 1px ring), with no gap, since they keep focus while you type.
 
-`--radius` is 0: everything is square. `rounded-sm/md/lg` follow the token; bare
-`rounded`, `rounded-xl` and `rounded-full` do not, so they are not used.
+`--radius` is 0: everything is square. `rounded-sm/md/lg` follow the token; bare `rounded`, `rounded-xl` and
+`rounded-full` do not, so they are not used.
 
 ## Type
 
 | Face | Role |
 | --- | --- |
-| Figtree | everything by default: headings, body, navigation, dialogs, labels |
-| Geist Mono | code, IDs, keys, prices, usage figures |
-| Silkscreen | pixel labels: eyebrows, badges, table heads, brand buttons, error codes, always through an inline style (`PIXEL_STYLE`), never a utility |
+| Figtree | everything by default: headings, body, navigation, dialogs, labels, a row's name |
+| Geist Mono | code, IDs, keys, model ids, prices, usage figures |
+| Silkscreen | pixel labels: eyebrows, badges, table heads, brand buttons, error codes, through `PIXEL_STYLE`, never a utility; never for data or anything you need to read closely |
 | CamelCool | display, for the three moments below only |
 
-CamelCool is written in sentence case and draws capitals. Its apostrophes are
-blank glyphs, so a `unicode-range` face in `style.css` draws them in Silkscreen;
-its comma looks like its period.
-
-Fonts are self-hosted, since the CSP allows fonts from `'self'` only;
-`vite.config.ts` keeps them out of `data:` URIs.
+Sizes: page titles 24/32 (20 on phones), section titles 16/24 semibold, panel and dialog titles 15/22, body 14/20,
+meta 13/18 muted, captions 12/16. Controls and card text never go below 13px; inputs are 16px on phones so iOS
+doesn't zoom. CamelCool is written in sentence case and draws capitals; its apostrophes come from Silkscreen through a
+`unicode-range` face. Fonts are self-hosted (the CSP allows fonts from `'self'` only).
 
 ## The three moments
 
 1. Sign-in (`components/auth-layout.tsx`): `DitherLiquid` current behind an eyebrow and headline.
-2. Get started (the home of an account with no agents): `FirstRunPanel` hero over `DitherLiquid` swell, above the
-   use-case start (an agent with code).
-3. First key (API keys, with none): `FirstRunPanel` over `DitherAurora` curtain.
+2. Get started (`SetupBand`): a band of `DitherLiquid` swell beside the eyebrow, the one-line headline and one
+   sentence; never behind body text. "Your agent is live" uses it once, when the steps finish in this browser session.
+3. The first API key (API keys, with none): `FirstRunPanel` over `DitherAurora` curtain.
 
-Errors and not-found pages use `StatusPanel`: the bare curtain, the code in
-Silkscreen, no CamelCool. Every other surface is a working surface: no art, no
-display type.
-
-## Art
-
-`web/components/dither/` is consumed, not edited. The console uses Stream's
-family, `DitherLiquid` and `DitherAurora`; `DitherStitch` is camelCode's and
-`OrbitHero` the homepage's. Art under copy uses `TONES.ambient` and `GLOW`; bare
-art uses `TONES.full`. `useArtTheme` follows the `dark` class. Motifs pause
-offscreen and in hidden tabs, and paint a still frame under reduced motion.
-
-## Components
-
-- `PixelButton` is for brand calls to action only: sign-in, the first-run
-  moments and checkout. Every other button is `Button`.
-  Both share the `sm`/`default`/`lg` height scale; adjacent buttons use the same
-  size. `PixelButton`'s larger `hero` size is only for sign-in and first-run panels.
-- `Badge` sets Silkscreen capitals; `live` marks something running now. Data
-  that must keep its case (file names, a key's last characters) is never set in
-  a badge's capitals.
-- `Stats` shows headline figures; tables sit in `border bg-card` frames.
+Not-found and error pages use `StatusPanel`: the bare curtain, the code in Silkscreen, the words in Figtree on a solid
+panel. Every other surface is a working surface: no art, no display type. `web/components/dither/` is consumed, not
+edited; motifs pause offscreen and paint a still frame under reduced motion.
 
 ## Structure
 
-- The nav has two groups (`web/lib/nav.ts`). The workspace switcher (`components/workspace-switcher.tsx`, a menu)
-  sits above the pages it scopes: Overview, Agents, Definitions, Usage and Workspaces (Workspace settings when one is
-  selected). It scopes only what the server scopes (agents, definitions and their spend), and is hidden for an
-  account with no workspaces. Below it, **Account** holds what is account-wide and never changes with it: Channels,
-  Volumes, API keys, Models & keys, Billing and Settings (Telemetry and Account as link tabs). Then Docs and Get
-  help. Get started shows its progress at the top until a path is done, then moves beside Docs.
-- Home (`/console/`) is Get started for an account with no agents (or a `?start=` deep link), and Overview after.
-- The tab's title names the page and, on a scoped page, its workspace (`documentTitle`): "Usage · Support bot ·
-  camelRun".
-- The selected workspace is `?ws=` (a workspace id or `unassigned`; absent is all) on scoped pages. Links between
-  scoped pages carry it (`web/lib/router.tsx`), account pages drop it, and the browser remembers it for the way back.
-  Pages read it with `useWorkspace()` (`web/lib/workspace.ts`). Every old URL keeps working; `redirectFor` replaces
-  the ones whose page moved.
-- Scoped lists filter by it and say so above their title (`ScopeCrumb`); a workspace is shown with `WorkspaceTag`
-  and changed with `MoveMenu` (`components/workspace-ui.tsx`), never a native select. An account with no workspaces
-  sees no workspace column, selection or crumb.
-- Charts are allowed on Overview and Usage only (`components/charts.tsx`): plain SVG bars inside `border bg-card`
-  frames, one per UTC day, each titled with its day and spend. Several series stack, bottom first, with a legend.
-- Workspaces wear the gray ramp (`--chart-3`, `--chart-2`, `--chart-4`, then hatched) in swatches, charts and share
-  bars; Unassigned is an outline; all workspaces a dashed outline. Never a hue: signal blue keeps meaning "live".
-- Failures show their class and time (`model error`, `2h ago`), never their text: that is on the agent's Requests tab.
-- Lists that can grow are paged on the server (Agents: 50 a page, by cursor) or in the page (Usage's By day: 25 rows);
-  only the page in view is polled. A page's range and tab live in its URL (`?days=`, `?tab=`).
-- Section tabs are underlined (`TabsList variant="line"`, or link tabs where each has its own URL); pill tabs are for
-  choosing between code samples.
-- Every page header links its docs page (`PageHeader`'s `docs`, `LearnMore`) on the docs site people read
-  (`web/lib/docs.ts`). An empty list says what the thing is and gives the one action to take (`EmptyState`'s `action`).
-- Get started's checklists tick from the account's real state through existing endpoints (`web/lib/onboarding.ts`);
-  `?start=code` on `/console/` opens the code path directly, and survives sign-in.
+- **Sidebar** (`web/lib/nav.ts`, `components/app-sidebar.tsx`): what you watch (Overview, Agents, Usage), a rule, then
+  the building blocks (Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
+  account menu. While setup is open, Get started's progress card sits above the nav ("1/3 · Next: Create an API key").
+  The desktop sidebar starts at 1024px; below that, a 56px top bar and the nav in a left sheet.
+- **Settings** is its own place (`/settings/account`, `api-keys`, `models`, `billing`): the sidebar swaps to its pages
+  with "Back to console".
+- **Home** (`/console/`) is Get started until its three steps are done or skipped (a per-account flag in localStorage;
+  `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
+- **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
+  (`/repos/:id/files|history`) and Integrations' (`/integrations/channels|webhooks`) are link tabs with their own URLs.
+  A run opens as `?run=`, a definition as `definitions?edit=`, New agent as `agents?new=1`, Add credit as
+  `settings/billing?add=credit`. Every old URL keeps working through `redirectFor`; unknown paths are a 404.
+- **One container.** Every page sits in the same `max-w-6xl` column, so titles share one left edge. Settings
+  (`max-w-4xl`) and Get started (`max-w-3xl`) are narrower inside it, on the same edge. Gutters are 16px on phones,
+  24px from 640px, 40px from 1024px. Pages don't add their own outer width.
+- **Notices** (out of credit, a moved v1 account) sit at the top of the page column, as `Alert`s, the same way on every
+  page. Low credit only marks the Credit row ("· low").
+- **Unsaved edits** register `useNavigationGuard` (`web/lib/router.tsx`): leaving asks through `NavigationPrompt`
+  ("Discard unsaved changes?" · Keep editing · Discard), Back and Forward included, and closing the tab asks through
+  the browser. An agent's own tabs keep its draft and never ask.
+- Lists that can grow are paged on the server or in the page; only the page in view is polled, and list pages never
+  make a request per row.
+
+## Components: which to use
+
+- **Page tops.** `PageHeader` on a list page: title, an `InfoTip`, one plain sentence (no links), at most one primary
+  and one secondary action; more go in a `…` `RowMenu`. Its primary hides while the list is empty. `DetailHeader` on a
+  detail page (an agent, a repository), identical on both: breadcrumb; title, InfoTip, status and actions on one line;
+  one meta line; then `LinkTabs`. `TabIntro` is the first line inside a tab: a sentence and the tab's add action, a
+  default `Button` whose verb matches its empty state.
+- **Surfaces.** A `Card` is a titled panel for charts and summaries (20px padding). Collections sit in a `TableFrame`,
+  flush; never a table inside a Card, never a card in a card. Siblings share frame, padding and header style; panels
+  sit 16px apart, sections 40px. Settings pages are a column of `SettingsSection`s (16/600 title, one sentence, actions,
+  then a Card of `SettingsRows` or a TableFrame).
+- **Empty.** `EmptyState`: icon, what the thing is, one sentence, one primary action, a docs link that names its page.
+- **Forms.** A `Dialog` for three fields or fewer (`mobile="sheet"` for any form: a bottom sheet on phones, its footer
+  stuck to the bottom); a right `Sheet` for longer ones (`SheetBody` scrolls, `SheetFooter` stays). Cancel first, the
+  primary last. One Save per section. A field you can leave empty is `<Label optional>` ("(optional)", muted) and
+  nothing else marks it; helper text says what happens if it's empty. `Advanced` closes the fields most people leave
+  alone and names what's inside ("Advanced · repository, model key set").
+- **Choices.** Four or fewer short options: `ToggleGroup` (segmented; outlined in ink when chosen). Choosing a kind
+  before its fields: `RadioGroupCard` (2px ink border and an 8px ink square when chosen). `Checkbox` for many-of;
+  `Select` for longer lists; `ModelCombobox` for models (grouped by provider, prices per 1M, unavailable models
+  disabled with the reason); `ToolPicker` for tools (everyday ones first, "More tools · human" closed below, and tools
+  it doesn't list are always kept).
+- **Shown once.** `SecretReveal` for API keys, webhook signing secrets and channel secrets: "Shown once", the value in
+  mono, the primary Copy, one sentence on where to keep it, a docs link; then a secondary Done or Continue.
+- **Help.** `InfoTip` opens on hover (150ms, with a grace so the pointer can move in), on focus and on tap: two plain
+  sentences, then a `DocsLink` that names its page ("Agents docs ↗"), never "Learn more". `Tooltip` for a short fact
+  (a bar's day and spend, a full timestamp); never a native `title`.
+- **Buttons.** `Button` sizes: `lg` 40/14 (first-run steps), `default` 32/13 (headers, dialogs, empty states, tab
+  actions), `sm` 28/13 (toolbars, alerts), `icon` 32, `icon-sm` 28. One primary per view; adjacent buttons share a
+  size. Destructive (solid red) only confirms a delete, discards edits, or sits in a Danger zone; Stop run confirms in
+  the primary style. `PixelButton` only for sign-in, the first-key moment and checkout.
+- **Disclosure.** `Collapsible`, `Accordion` and `Advanced` animate height and opacity in 150ms ease-out, both ways,
+  and snap under reduced motion. Progressive disclosure first: what it is, why, one action; the rest nested.
+- **Data.** `CodeBlock` (header bar, copy, folds past 320px; the only thing besides tab rows that scrolls sideways),
+  `Tag` (data in a box, mono, its own case), `RelativeTime` (relative, with the absolute time in a tooltip), and
+  `web/lib/format.ts` (money to 2 decimals and "<$0.01", 4 decimals only in tooltips; tokens compact, "56.6K"; history
+  dates "Nov 30, 10:16 PM"). Charts are plain SVG bars on Overview and Usage only, one per UTC day, with a tooltip per
+  bar beside it, a peak and an average label.
+
+## Tables
+
+One standard, in `components/ui/table.tsx`, for every table:
+
+- Rows are 44px at least, 52px with a second line (`TableRow lines={2}`). Cells are inset 12px on both sides, first and
+  last included, in a bare frame or a panel. Rows that stack into cards on phones add `max-sm:h-auto`; nothing else
+  scrolls sideways.
+- The row's own name, first column, is Figtree 14/500 (`TableName`), with a muted 13px second line (`TableMeta`).
+  Identifiers in other columns (model ids, definition names, key prefixes, refs) are Geist Mono 12px.
+- A reference to another object (an agent, a definition, a repository) is a `RefLink`: plain mono text, underlined on
+  hover, opening it.
+- Numbers and times are right-aligned in tabular figures (`numeric` on the head and its cells), and a column has one
+  alignment on every page.
+- An empty cell is a muted en dash (`EmptyCell`), never blank, "-", "None" or "Never".
+- The whole row opens its detail when there is one; the last column is a `RowMenu`, destructive items last after a
+  rule, each with one line on what it does.
+
+## Status
+
+`web/lib/status.ts` and `Status` (`components/status.tsx`). A badge (Silkscreen, `StatusBadge`) only for a state that is
+live or needs you: Running (blue pixel), Needs input (ink), Failed (red), Queued, and plan names. Normal states are
+muted words, never a badge and never blank: an agent is "Idle" on its own page and "Not running" in lists (the list
+API doesn't yet tell a failed or waiting agent from an idle one), a finished run "Done", a cancelled one "Stopped", a
+channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't reply are badges). One word per state:
+"Running", never "Working" or "busy". Failures show their class and time ("Model error · 2h ago"); the message is in
+the run sheet.
+
+## Copy
+
+Say what it does for the reader, in plain words and sentence case. One noun per concept. No infrastructure in UI copy
+(Durable Objects, Firecracker, Cloudflare, queues, copy-on-write, HMAC, upsert, API paths); an InfoTip or the docs can
+name an API term when someone needs it. En dash "–" for an empty value.
+
+| Concept | Say |
+| --- | --- |
+| the agent's `key` | **Name** ("Your code uses this name to find the agent") |
+| tenant | **account**, "Account ID" |
+| built-in suites | **Tools** |
+| provider key, BYOK | **your own model key**; "provider key" on Models only |
+| key scope | **Model key set** |
+| platform key | **Included** ("billed from your credit") |
+| vm time, sandbox time, agent time | **Running time** ("agents at work"), the last row of any model list, under a rule |
+| responses | **Model calls** |
+| compact, reset context, abort, fork | **Summarize history, Clear conversation, Stop run, Duplicate** |
+| idle TTL | **Sleep after** |
+| usage tier | **Plan** |
+| concurrency | **Running at once** ("2 of 10") |
+| balance | **Credit** |
+| a channel | **Add channel**; who may write is **Who can use it** (Only me, Allowlist, Workspace, Anyone); **pair** to become its owner; **Turn off / Turn on**; an old JSON-posting row is **legacy** (webhooks are events out) |
+| a channel's scope | **Conversations** ("One agent per thread") |
+| camelRun v2 | **camelRun**, never "v2" |
+| the API key variable | `CAMELRUN_API_KEY`, as `docs/quickstart.md` has it |
+
+## Guardrails
+
+`console/test/design-guardrails.test.ts` runs with the console suite and fails the build on what this file rules out:
+Radix imports, Base UI imported into a page, `asChild`, bare `rounded`, Tailwind palette colors, native
+select/checkbox/radio/datalist, and `size="xs"`. Its allowance list is empty and stays empty: fix the code, never add
+an exception.
+
+## Base UI
+
+Primitives are Base UI (`@base-ui/react`), rebuilt with our look in `components/ui/*`; pages import only from there.
+
+- `render={<Link to="…" />}`, never `asChild`. Menu items use `onClick`. `onOpenChange(open, details)`.
+- State lives in data attributes: `data-open`/`data-closed`, `data-popup-open`, `data-panel-open`, `data-checked`,
+  `data-pressed`, `data-highlighted`, `data-starting-style`/`data-ending-style` (animations), `data-nested-dialog-open`.
+  CSS variables: `--anchor-width`, `--available-height`, `--collapsible-panel-height`, `--accordion-panel-height`.
+- `ToggleGroup` and `Accordion` values are arrays. Checkbox and Radio render spans: wrap them in a `<label>`. Tooltip
+  triggers render a button (`render={<span />}` for plain text). `SelectValue` reads labels from direct `SelectItem`
+  children, otherwise pass `items`. Collapsible and Accordion content unmounts when closed.
+- React clicks bubble through portals: stop propagation inside clickable rows (`RowMenu` and `RefLink` do).
+- Dialogs and sheets send focus back to what opened them (`web/lib/focus.ts`), even when that was a menu item or code.

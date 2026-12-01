@@ -1,6 +1,6 @@
-import type { ComponentPropsWithoutRef, CSSProperties } from "react";
+import type { CSSProperties } from "react";
 import { Loader2Icon } from "lucide-react";
-import { Slot } from "radix-ui";
+import { useRender } from "@base-ui/react/use-render";
 
 import { cn } from "@/lib/utils";
 
@@ -10,17 +10,16 @@ type PixelButtonSize = "default" | "sm" | "lg" | "hero";
 type PixelButtonBaseProps = {
   variant?: PixelButtonVariant;
   size?: PixelButtonSize;
-  asChild?: boolean;
   loading?: boolean;
 };
 
 type PixelButtonAnchorProps = PixelButtonBaseProps &
-  Omit<ComponentPropsWithoutRef<"a">, keyof PixelButtonBaseProps> & {
+  Omit<useRender.ComponentProps<"a">, keyof PixelButtonBaseProps> & {
     href: string;
   };
 
 type PixelButtonNativeProps = PixelButtonBaseProps &
-  Omit<ComponentPropsWithoutRef<"button">, keyof PixelButtonBaseProps> & {
+  Omit<useRender.ComponentProps<"button">, keyof PixelButtonBaseProps> & {
     href?: never;
   };
 
@@ -35,10 +34,11 @@ const variants: Record<PixelButtonVariant, string> = {
 };
 
 const sizes: Record<PixelButtonSize, string> = {
-  sm: "h-6 px-3 text-[10px]",
-  default: "h-7 px-4",
-  lg: "h-8 px-5",
-  hero: "h-10 px-5",
+  // Heights match Button: sm 28, default 32, lg 40. `hero` is lg with more room, for sign-in and first-run panels.
+  sm: "h-7 px-3 text-[10px]",
+  default: "h-8 px-4",
+  lg: "h-10 px-5",
+  hero: "h-10 px-6",
 };
 
 const fontStyle: CSSProperties = {
@@ -48,11 +48,12 @@ const fontStyle: CSSProperties = {
 export function PixelButton({
   variant = "primary",
   size = "default",
-  asChild = false,
+  render,
   loading = false,
   className,
   style,
   href,
+  type = href === undefined && render === undefined ? "button" : undefined,
   children,
   ...props
 }: PixelButtonProps) {
@@ -67,42 +68,16 @@ export function PixelButton({
     <Loader2Icon className="size-3.5 animate-spin" aria-hidden="true" />
   ) : null;
 
-  if (asChild) {
-    return (
-      <Slot.Root
-        {...(props as Omit<PixelButtonNativeProps, keyof PixelButtonBaseProps | "className" | "style" | "href">)}
-        className={classes}
-        style={styles}
-      >
-        {loadingIndicator}
-        <Slot.Slottable>{children}</Slot.Slottable>
-      </Slot.Root>
-    );
-  }
-
-  if (href !== undefined) {
-    return (
-      <a
-        {...(props as Omit<PixelButtonAnchorProps, keyof PixelButtonBaseProps | "className" | "style" | "href">)}
-        href={href}
-        className={classes}
-        style={styles}
-      >
-        {loadingIndicator}
-        {children}
-      </a>
-    );
-  }
-
-  return (
-    <button
-      {...(props as Omit<PixelButtonNativeProps, keyof PixelButtonBaseProps | "className" | "style" | "href">)}
-      type={(props as PixelButtonNativeProps).type ?? "button"}
-      className={classes}
-      style={styles}
-    >
-      {loadingIndicator}
-      {children}
-    </button>
-  );
+  return useRender({
+    defaultTagName: href === undefined ? "button" : "a",
+    render,
+    props: {
+      ...props,
+      type,
+      ...(href === undefined ? {} : { href }),
+      className: classes,
+      style: styles,
+      children: <>{loadingIndicator}{children}</>,
+    },
+  });
 }

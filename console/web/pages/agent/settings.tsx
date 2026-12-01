@@ -1,0 +1,407 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { Check, ChevronRight, Loader2 } from "lucide-react";
+import { CopyButton } from "@/components/common";
+import { InfoTip } from "@/components/info-tip";
+import { ModelCombobox } from "@/components/model-combobox";
+import { ToolPicker } from "@/components/tool-picker";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import { EmptyCell, RefLink } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
+import { ApiError, type AgentDetail, type BuiltinSuite } from "@/lib/api";
+import { formatDate } from "@/lib/format";
+import { Link } from "@/lib/router";
+import { unlistedTools } from "@/lib/tools";
+import { cn } from "@/lib/utils";
+import { branchName } from "./files";
+import { changedEdits, saveAgentSettings, type AgentEdits, type SettingsField } from "./settings-save";
+
+/** What the form holds that differs from the agent, as typed. The agent page keeps it, so it survives a tab switch. */
+export interface SettingsDraft {
+  instructions?: string;
+  model?: string;
+  builtins?: BuiltinSuite[];
+  spendLimit?: string;
+}
+
+const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
+  instructions: "instructions",
+  model: "model",
+  builtins: "builtins",
+  spendLimitUsd: "spendLimit",
+};
+
+/** "$8.50" typed as "8.5", "8.50" or "$8.50"; undefined unless it's a finite amount of $0 or more. */
+function parseAmount(text: string): number | undefined {
+  const clean = text.trim().replace(/^\$/, "");
+  if (!/^\d+(\.\d+)?$/.test(clean)) return undefined;
+  const value = Number(clean);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+const amountText = (value: number) => (Number.isInteger(value) ? String(value) : value.toFixed(2));
+
+/** The edits a draft asks for, parsed; and whether every edited field is valid. */
+export function draftEdits(agent: AgentDetail, draft: SettingsDraft) {
+  const spend = draft.spendLimit === undefined ? undefined : parseAmount(draft.spendLimit);
+  const edits: AgentEdits = {
+    instructions: draft.instructions,
+    model: draft.model,
+    builtins: draft.builtins,
+    spendLimitUsd: spend,
+  };
+  const problems = {
+    model: draft.model !== undefined && !draft.model.trim() ? "Pick a model." : undefined,
+    spendLimit: draft.spendLimit !== undefined && spend === undefined ? "Use an amount of $0 or more, like 10 or 2.50." : undefined,
+  };
+  return { changed: changedEdits(agent, edits), problems };
+}
+
+/** True when the draft has anything to save or to fix. */
+export function draftIsDirty(agent: AgentDetail, draft: SettingsDraft) {
+  const { changed, problems } = draftEdits(agent, draft);
+  return Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit;
+}
+
+/**
+ * The agent's own settings: what it's told, which model answers, what tools it has and how much its helper agents
+ * may spend. One Save bar for all of them. Then the facts that don't change here, and the Danger zone.
+ */
+export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, onDelete }: {
+  agent: AgentDetail;
+  draft: SettingsDraft;
+  onDraftChange: (draft: SettingsDraft) => void;
+  onSaved: () => Promise<unknown>;
+  onClear: () => void;
+  onDelete: () => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const [saved, setSaved] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  useEffect(() => {
+    if (!saved) return;
+    const timer = setTimeout(() => setSaved(false), 4_000);
+    return () => clearTimeout(timer);
+  }, [saved]);
+
+  const set = (patch: SettingsDraft) => {
+    onDraftChange({ ...draft, ...patch });
+    setError(undefined);
+    setSaved(false);
+  };
+
+  const instructions = draft.instructions ?? agent.instructions;
+  const model = draft.model ?? agent.model;
+  const builtins = draft.builtins ?? agent.builtins;
+  const spendLimit = draft.spendLimit ?? amountText(agent.spendLimitUsd);
+
+  const { changed, problems } = draftEdits(agent, draft);
+  const dirty = Object.keys(changed).length > 0 || !!problems.model || !!problems.spendLimit;
+  const invalid = !!problems.model || !!problems.spendLimit;
+  // The model and spend limit only change between runs; the API refuses while one is active.
+  const waiting = agent.lastRun?.status === "input_required";
+  // What the run waits on: an approval unless every open input is a question.
+  const asks = agent.lastRun?.inputs?.filter(input => input.status === "pending") ?? [];
+  const waitsOn = asks.length > 0 && asks.every(input => input.kind === "question") ? "answer" : "approval";
+  const busy = agent.status === "running" || waiting;
+  const waitForRun = busy && (changed.model !== undefined || changed.spendLimitUsd !== undefined);
+
+  async function save() {
+    if (!dirty || invalid || waitForRun) return;
+    setSaving(true);
+    setError(undefined);
+    try {
+      const result = await saveAgentSettings(agent, changed);
+      if (result.saved.length) await onSaved();
+      const left = { ...draft };
+      for (const field of result.saved) delete left[DRAFT_KEY[field]];
+      onDraftChange(left);
+      if (result.failed) setError(failureText(agent, result.saved, result.failed.error));
+      else setSaved(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const extras = connectedExtras(agent);
+
+  return (
+    <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_20rem]">
+        <form
+          className="grid min-w-0 gap-4 xl:col-start-1"
+          onSubmit={event => {
+            event.preventDefault();
+            void save();
+          }}
+        >
+          {agent.definition && (
+            <p className="text-muted-foreground text-[13px]/5">
+              Started from the <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink> definition.
+              Changes here apply to this agent only.
+            </p>
+          )}
+
+          <Section title="Instructions" description="What the agent is told before every run: its job, its tone, what to avoid." htmlFor="settings-instructions">
+            <Textarea
+              id="settings-instructions"
+              rows={8}
+              className="min-h-40 text-sm/6 md:text-sm/6"
+              placeholder="You are a concise, helpful assistant."
+              value={instructions}
+              onChange={event => set({ instructions: event.target.value })}
+            />
+          </Section>
+
+          <Section title="Model" description="Which model answers. It can change between runs, not during one." htmlFor="settings-model">
+            <div className="max-w-md">
+              <ModelCombobox
+                id="settings-model"
+                value={model}
+                onChange={value => set({ model: value })}
+                placeholder="Pick a model"
+                clearable={false}
+                aria-invalid={problems.model ? true : undefined}
+              />
+            </div>
+            {problems.model && <p role="alert" className="text-destructive mt-2 text-xs/4">{problems.model}</p>}
+          </Section>
+
+          <Section title="Tools" description="What the agent can do while it works.">
+            <ToolPicker value={builtins} onChange={next => set({ builtins: next })} />
+            {extras.length > 0 && (
+              <div className="mt-4">
+                <div className="flex items-center gap-1">
+                  <p className="text-[13px]/5 font-medium">Also connected</p>
+                  <InfoTip label="About tools set from code" docs="tools" docsLabel="Tools docs">
+                    These come from the agent's config in the API: custom tools, MCP servers and other built-ins. Change
+                    them from your code; saving here leaves them as they are.
+                  </InfoTip>
+                </div>
+                <ul className="mt-2 divide-y border">
+                  {extras.map(extra => (
+                    <li key={`${extra.kind}:${extra.name}`} className="flex min-w-0 items-baseline gap-3 px-3 py-2.5">
+                      <span className="text-foreground shrink-0 font-mono text-[13px]/5">{extra.name}</span>
+                      <span className="text-muted-foreground min-w-0 truncate text-[13px]/5">{extra.detail}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </Section>
+
+          <Card className="gap-0 py-0">
+            <Collapsible open={advancedOpen || !!problems.spendLimit} onOpenChange={setAdvancedOpen}>
+              <CollapsibleTrigger className="group/advanced hover:bg-muted/40 focus-visible:ring-ring flex w-full cursor-pointer items-center gap-2 px-5 py-4 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset">
+                <ChevronRight className="text-muted-foreground size-4 shrink-0 transition-transform duration-150 group-data-panel-open/advanced:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
+                <span className="text-[15px]/[22px] font-semibold">Advanced</span>
+                <span className="text-muted-foreground min-w-0 truncate text-[13px]/5">
+                  · sub-agent spend limit{!advancedOpen && draft.spendLimit !== undefined && ", edited"}
+                </span>
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                <div className="grid gap-2 border-t px-5 py-5">
+                  <div className="flex items-center gap-1">
+                    <label htmlFor="settings-spend" className="text-[13px]/5 font-medium">Sub-agent spend limit</label>
+                    <InfoTip label="About the sub-agent spend limit">
+                      Caps what each sub-agent this agent starts can spend. To cap a whole run, pass <code>spendLimitUsd</code> when you start the run.
+                    </InfoTip>
+                  </div>
+                  <div className="relative w-36">
+                    <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px]">$</span>
+                    <Input
+                      id="settings-spend"
+                      inputMode="decimal"
+                      autoComplete="off"
+                      className="pl-6 font-mono tabular-nums"
+                      value={spendLimit}
+                      aria-invalid={problems.spendLimit ? true : undefined}
+                      onChange={event => set({ spendLimit: event.target.value })}
+                    />
+                  </div>
+                  {problems.spendLimit && <p role="alert" className="text-destructive text-xs/4">{problems.spendLimit}</p>}
+                  {!problems.spendLimit && !agent.builtins.includes("delegate") && (
+                    <p className="text-muted-foreground text-xs/4">
+                      This agent starts sub-agents only with the <span className="font-mono">delegate</span> tool, which is off.
+                    </p>
+                  )}
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
+          </Card>
+
+          {(dirty || saved || error) && (
+            <div className="bg-background/95 supports-backdrop-filter:bg-background/80 sticky bottom-0 z-10 -mx-4 border-t px-4 py-3 backdrop-blur md:mx-0 md:border md:px-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                <p role="status" className={cn("flex-1 text-[13px]/5", error && "text-destructive")}>
+                  {error
+                    ?? (waitForRun
+                      ? waiting
+                        ? <>The model and sub-agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`agents/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
+                        : `${agent.key} is running. The model and sub-agent spend limit can only change between runs; Save comes back when this run ends.`
+                      : invalid
+                        ? "Fix the field marked above to save."
+                        : dirty
+                          ? "Unsaved changes"
+                          : <span className="inline-flex items-center gap-1.5"><Check className="size-4" aria-hidden="true" />Saved. Changes apply from the next run.</span>)}
+                </p>
+                {dirty && (
+                  <div className="flex gap-2 max-sm:*:flex-1">
+                    <Button type="button" variant="outline" disabled={saving} onClick={() => { onDraftChange({}); setError(undefined); }}>
+                      Discard
+                    </Button>
+                    <Button type="submit" disabled={saving || invalid || waitForRun}>
+                      {saving && <Loader2 className="animate-spin" data-icon="inline-start" />}
+                      Save changes
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </form>
+
+        <Card className="min-w-0 xl:sticky xl:top-8 xl:col-start-2 xl:row-span-2 xl:row-start-1 xl:self-start">
+          <CardHeader>
+            <CardTitle>Details</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <dl className="grid gap-3.5 text-[13px]/5">
+              <Detail label="Agent ID">
+                <span className="flex min-w-0 items-center gap-0.5">
+                  <span className="truncate font-mono text-xs/5">{middle(agent.id)}</span>
+                  <CopyButton value={agent.id} label="Copy agent ID" className="-my-1" />
+                </span>
+              </Detail>
+              <Detail label="Name" info="Your code finds the agent by this name: it's the key in the API. A name can't change; duplicate the agent to get a new one.">
+                <span className="flex min-w-0 items-center gap-0.5">
+                  <span className="truncate font-mono text-xs/5">{agent.key}</span>
+                  <CopyButton value={agent.key} label="Copy name" className="-my-1" />
+                </span>
+              </Detail>
+              <Detail label="Definition">
+                {agent.definition ? <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink> : <EmptyCell />}
+              </Detail>
+              <Detail label="Repository">
+                {agent.repoId ? (
+                  <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                    <Link to={`agents/${agent.id}/files`} className="underline underline-offset-4">Open files</Link>
+                    <span className="text-muted-foreground font-mono text-xs/5">{branchName(agent.branch || "refs/heads/main")}</span>
+                  </span>
+                ) : <EmptyCell label="None yet" />}
+              </Detail>
+              {agent.keyScope && (
+                <Detail label="Model key set" info="Model calls use the provider keys saved under this model key set. Change it from your code.">
+                  <span className="font-mono text-xs/5">{agent.keyScope}</span>
+                </Detail>
+              )}
+              <Detail label="Queue" info="Messages that arrive while the agent is busy wait their turn: each gets its own run, or they're batched into one. Change it from your code.">
+                {agent.queue.mode === "batch"
+                  ? `Batched${agent.queue.windowMs ? `, ${agent.queue.windowMs >= 1000 ? `${agent.queue.windowMs / 1000}s` : `${agent.queue.windowMs}ms`} window` : ""}`
+                  : "One run per message"}
+              </Detail>
+              <Detail label="Messages">{agent.messageCount.toLocaleString("en-US")}</Detail>
+              <Detail label="Created">{formatDate(agent.createdAt)}</Detail>
+            </dl>
+          </CardContent>
+        </Card>
+
+        <Card className="min-w-0 xl:col-start-1">
+          <CardHeader>
+            <CardTitle>Danger zone</CardTitle>
+          </CardHeader>
+          <CardContent className="grid gap-0 divide-y p-0">
+            <DangerRow title="Clear conversation" description="Deletes every message, so the next run starts fresh. Files, settings and schedules stay.">
+              <Button variant="outline" onClick={onClear}>Clear conversation</Button>
+            </DangerRow>
+            <DangerRow title="Delete agent" description="Deletes the agent with its conversation, runs and schedules. Its repository stays.">
+              <Button variant="destructive" onClick={onDelete}>Delete agent</Button>
+            </DangerRow>
+          </CardContent>
+        </Card>
+
+    </div>
+  );
+}
+
+function Section({ title, description, htmlFor, info, children }: {
+  title: string;
+  description: string;
+  htmlFor?: string;
+  info?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center gap-1">
+          <CardTitle>{htmlFor ? <label htmlFor={htmlFor}>{title}</label> : title}</CardTitle>
+          {info && <InfoTip label={`About ${title.toLowerCase()}`}>{info}</InfoTip>}
+        </div>
+        <CardDescription>{description}</CardDescription>
+      </CardHeader>
+      <CardContent>{children}</CardContent>
+    </Card>
+  );
+}
+
+function DangerRow({ title, description, children }: { title: string; description: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-3 px-5 py-4 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
+      <div className="min-w-0">
+        <p className="text-[13px]/5 font-medium">{title}</p>
+        <p className="text-muted-foreground text-[13px]/5">{description}</p>
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function Detail({ label, info, children }: { label: string; info?: string; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-baseline gap-3">
+      <dt className="text-muted-foreground flex items-center gap-0.5">
+        {label}
+        {info && <InfoTip label={`About ${label.toLowerCase()}`} className="-my-1">{info}</InfoTip>}
+      </dt>
+      <dd className="min-w-0">{children}</dd>
+    </div>
+  );
+}
+
+/** A long id with its middle left out ("agt_22ec…48735"); the copy button copies all of it. */
+const middle = (id: string) => (id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-5)}` : id);
+
+/** Tools the form can't change: custom tools, MCP servers, and built-ins the console doesn't list. */
+function connectedExtras(agent: AgentDetail) {
+  const host = (url: string) => {
+    try {
+      return new URL(url).host;
+    } catch {
+      return "";
+    }
+  };
+  return [
+    ...agent.mcpServers.map(server => ({ kind: "mcp", name: server.name, detail: `MCP server${host(server.url) ? ` · ${host(server.url)}` : ""}` })),
+    ...agent.tools.map(tool => ({ kind: "tool", name: tool.name, detail: tool.description || "Custom tool" })),
+    ...unlistedTools(agent.builtins).map(name => ({ kind: "builtin", name, detail: "Built-in tool" })),
+  ];
+}
+
+/** Why a save stopped, in plain words, and what did save before it. */
+function failureText(agent: AgentDetail, saved: SettingsField[], error: Error) {
+  const names: Record<SettingsField, string> = { model: "the model", spendLimitUsd: "the sub-agent spend limit", instructions: "the instructions", builtins: "the tools" };
+  const before = saved.length ? `Saved ${saved.map(field => names[field]).join(" and ")}. ` : "";
+  const code = error instanceof ApiError ? error.code : undefined;
+  const status = error instanceof ApiError ? error.status : undefined;
+  const why = code === "agent_busy"
+    ? `${agent.key} has a run in progress, so the rest didn't save. Try again when it ends.`
+    : code === "model_changed" || code === "spend_limit_changed"
+      ? "Someone changed this agent while you were editing. Discard, check the new values, and try again."
+      : status === 404
+        ? "This agent no longer exists."
+        : error.message;
+  return before + why;
+}

@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 vi.mock("../web/components/auth-layout", () => ({
   AuthLayout: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
-import { SignIn } from "../web/pages/sign-in";
+import { SignIn, signInError } from "../web/pages/sign-in";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -206,4 +206,98 @@ it("submits password sign-in while a configured Turnstile token is unavailable",
   expect(await screen.findByText("Complete the security check and try again.")).toBeTruthy();
   const call = fetchMock.mock.calls.find(([path]) => path === "/console/auth/password") as unknown as [string, RequestInit];
   expect(JSON.parse(String(call[1].body)).turnstileToken).toBe("");
+});
+
+describe("sign-in and sign-up copy and validation", () => {
+  function stubSignInMethods() {
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path !== "/console/auth/methods") throw new Error(`Unexpected request: ${path}`);
+      return json({ github: true, google: true, password: true, signup: true });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("shows a heading and a subtitle for each mode", async () => {
+    stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+    const signupButton = await screen.findByRole("button", { name: "Sign up with email" });
+
+    expect(screen.getByRole("heading", { level: 1, name: "Sign in to camelRun" })).toBeTruthy();
+    expect(screen.getByText("Sign in or create an account to host AI agents that remember.")).toBeTruthy();
+    expect(screen.getByText(/^Prefer email\?/)).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "camelRun" })).toBeNull();
+
+    fireEvent.click(signupButton);
+
+    expect(screen.getByRole("heading", { level: 1, name: "Create your camelRun account" })).toBeTruthy();
+    expect(screen.getByText("Host AI agents that remember, and run them from your code.")).toBeTruthy();
+    expect(screen.queryByRole("heading", { level: 1, name: "camelRun" })).toBeNull();
+  });
+
+  it("renders a cancellation sentence for access_denied", async () => {
+    history.replaceState(null, "", "/console/?error=access_denied");
+    stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+
+    expect(await screen.findByText("Sign-in was cancelled. Try again, or sign in with email.")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("access_denied");
+  });
+
+  it("says new accounts start with starter credit", async () => {
+    stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+
+    expect(await screen.findByText((_, node) => node?.tagName === "P" && node.textContent === "New accounts include $1 of starter credit, no card needed.")).toBeTruthy();
+  });
+
+  it("allows an empty sign-in form to show validation without sending a password request", async () => {
+    const fetchMock = stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "Sign in with email" });
+    expect(button).toBeInstanceOf(HTMLButtonElement);
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+
+    expect(screen.getByText("Enter your email and password.")).toBeTruthy();
+    expect(fetchMock.mock.calls.map(([path]) => path)).not.toContain("/console/auth/password");
+  });
+
+  it("enables account creation before typing and validates short passwords locally", async () => {
+    const fetchMock = stubSignInMethods();
+    render(<SignIn onSignedIn={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign up with email" }));
+
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "Create account" });
+    expect(button.disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "ada@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "abc" } });
+    fireEvent.click(button);
+
+    expect(screen.getByText("Use a password of at least 8 characters.")).toBeTruthy();
+    expect(fetchMock.mock.calls.map(([path]) => path)).not.toContain("/console/auth/signup");
+  });
+});
+
+describe("signInError", () => {
+  it("explains cancellation and offers email when available", () => {
+    expect(signInError("access_denied", { email: true })).toBe("Sign-in was cancelled. Try again, or sign in with email.");
+    expect(signInError("access_denied")).toBe("Sign-in was cancelled. Try again.");
+    expect(signInError("GitHub sign-in was cancelled", { email: true })).toBe("GitHub sign-in was cancelled. Try again, or sign in with email.");
+    expect(signInError("Google sign-in was cancelled")).toBe("Google sign-in was cancelled. Try again.");
+  });
+
+  it("explains expired attempts, unavailable providers, and unrecognized codes", () => {
+    expect(signInError("Sign-in expired or was tampered with; try again")).toBe("Your sign-in expired before it finished. Try again.");
+    expect(signInError("GitHub sign-in is not configured", { email: true })).toBe("GitHub sign-in isn't available right now. Sign in with email instead.");
+    expect(signInError("server_error")).toBe("Sign-in didn't finish. Try again.");
+  });
+
+  it("adds a missing period to server sentences and preserves punctuated or empty messages", () => {
+    const sentence = "Your session changed while linking; sign in and try again";
+    expect(signInError(sentence)).toBe(`${sentence}.`);
+    expect(signInError(`${sentence}.`)).toBe(`${sentence}.`);
+    expect(signInError("")).toBe("");
+  });
 });
