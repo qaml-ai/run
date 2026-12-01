@@ -171,6 +171,21 @@ export function isReasoningRequiredError(message: string | undefined): boolean {
   );
 }
 
+/**
+ * Cloudflare's 522 (connection timed out) or 523 (origin unreachable) in front of a provider: the request never
+ * reached the model, so nothing was generated or billed. pi-ai retries 520, 524 and 525 but not these, so every run
+ * that hit one failed (2 of 2 Azure runs with a 522 in the 48 hours to 2026-12-01). Only the status forms count, so
+ * a body that merely mentions the number (a token count) is not one.
+ */
+export function isOriginUnreachableError(message: string | undefined): boolean {
+  if (!message) return false;
+  return /\(52[23]\)|^52[23](?![0-9])|error code:?\s*52[23](?![0-9])/i.test(message.trim());
+}
+
+/** Retries of an origin-unreachable error before any output, on the same model and provider (not a fallback). */
+export const ORIGIN_UNREACHABLE_RETRIES = 2;
+const ORIGIN_UNREACHABLE_BASE_DELAY_MS = 1_000;
+
 /** Container (VM) exec time, USD per second. */
 export const VM_USD_PER_SECOND = 0.00005;
 
@@ -1145,6 +1160,20 @@ function imageRequestFetch(transport: typeof fetch, codex: boolean): typeof fetc
   };
 }
 
+/** Resolves after `ms`, or as soon as `signal` aborts (the next attempt then sees the abort). */
+function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
 export function wrapStreamsWithOverrides(
   streams: ProviderStreams,
   resolvePerModel: (
@@ -1307,6 +1336,7 @@ export function wrapStreamsWithOverrides(
       // before any output streamed, and the refused request carried no usage, so the call is billed once.
       let reasoningRetried = false;
       let reasoningRetryError: string | undefined;
+      let originRetries = 0;
       let attemptModel = model;
       let attemptOptions = options;
       try {
@@ -1382,6 +1412,19 @@ export function wrapStreamsWithOverrides(
                 error: scrubProviderError(errMsg),
               }));
               recordModelAnalytics("model_reasoning_retry", errMsg);
+              continue;
+            }
+            if (
+              !emittedOutput && !aborted && originRetries < ORIGIN_UNREACHABLE_RETRIES &&
+              isOriginUnreachableError(errMsg)
+            ) {
+              // Same model, same provider, same request: it never reached the model, so this is billed once.
+              const delayMs = ORIGIN_UNREACHABLE_BASE_DELAY_MS * 2 ** originRetries;
+              originRetries++;
+              logError(errMsg, true);
+              held.length = 0;
+              attemptIncluded.length = 0;
+              await abortableDelay(delayMs, options?.signal);
               continue;
             }
             const willRetry = attempt === 0 && Boolean(imageStorage.blockedImages) &&
