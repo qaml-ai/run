@@ -17,15 +17,22 @@
  */
 import type { Env } from "../../types.ts";
 import { AwsError, validation } from "./errors.ts";
+import { BodyTooLargeError, jsonBytes, readBytesLimited, readTextLimited } from "./body.ts";
 import { agentCoreStub } from "./caller.ts";
 import { signSigV4, type AwsCredentials } from "./sigv4.ts";
-import { newEventId, type Json, type JsonObject, type MemoryResource, type StoredEvent, type StoredRecord } from "./store.ts";
-import { parseTimestamp } from "./memory.ts";
+import { LIMITS, newEventId, type Json, type JsonObject, type MemoryResource, type StoredEvent, type StoredRecord } from "./store.ts";
+import { importedStrategies, NAMESPACE_RE, parseTimestamp, validateMetadataMap } from "./memory.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
 const REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
 const MAX_BODY = 64 * 1024;
+/** One AWS JSON response, one STS response (bytes, enforced while streaming). */
+const MAX_AWS_RESPONSE = 16 * 1024 * 1024;
+const MAX_STS_RESPONSE = 64 * 1024;
+/** What one session's events, and one memory's records, may add up to in this request's memory. */
+const SESSION_EVENT_BYTES = 24 * 1024 * 1024;
+const MEMORY_RECORD_BYTES = 24 * 1024 * 1024;
 const DEFAULT_LIMITS = { sessions: 200, eventsPerSession: 1000, records: 5000, pages: 50 };
 const SKILL_BYTES = 480 * 1024;
 
@@ -130,7 +137,11 @@ class AwsClient {
     const body = form.toString();
     const headers = await signSigV4({ method: "POST", url, body, credentials: this.creds, region: this.region, service: "sts", headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" } });
     const res = await this.fetchOnce(url, "POST", headers, body);
-    const text = await res.text();
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
+    }
+    const text = await this.readLimited(res, MAX_STS_RESPONSE, "STS");
     if (!res.ok) {
       const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? `HTTP${res.status}`;
       const msg = /<Message>([^<]*)<\/Message>/.exec(text)?.[1] ?? "AssumeRole failed";
@@ -153,11 +164,27 @@ class AwsClient {
     }
   }
 
+  /** Bytes of AWS response bodies read so far (budgets for one session / one memory are taken from this). */
+  bytesRead = 0;
+
+  private async readLimited(res: Response, max: number, what: string): Promise<string> {
+    try {
+      const bytes = await readBytesLimited(res, max);
+      this.bytesRead += bytes.byteLength;
+      return new TextDecoder().decode(bytes);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) throw new AwsCallError(502, "ResponseTooLarge", `${what} response over ${max} bytes; not read`);
+      throw new AwsCallError(502, "NetworkError", `${what} response could not be read`);
+    }
+  }
+
   private async send(url: URL, method: string, headers: Record<string, string>, body?: string): Promise<JsonObject> {
     const res = await this.fetchOnce(url, method, headers, body);
-    const text = await res.text();
-    if (res.status >= 300 && res.status < 400) throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
-    if (text.length > 16 * 1024 * 1024) throw new AwsCallError(502, "ResponseTooLarge", "AWS response over 16 MiB");
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
+    }
+    const text = await this.readLimited(res, MAX_AWS_RESPONSE, "AWS");
     let json: JsonObject = {};
     try {
       json = text ? (JSON.parse(text) as JsonObject) : {};
@@ -266,12 +293,21 @@ export function inferFromEnv(env: Record<string, string> | undefined): { model?:
   return out;
 }
 
-/** camelRun agent keys for imported memory sessions. Long or unusual ids are hashed. */
-export async function sessionAgentKey(memoryName: string, actorId: string, sessionId: string): Promise<string> {
-  const plain = `agentcore.${memoryName}.${actorId}.${sessionId}`;
-  if (plain.length <= 120 && /^[A-Za-z0-9._-]+$/.test(plain)) return plain;
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${memoryName}\u0000${actorId}\u0000${sessionId}`)));
-  return `agentcore.${memoryName.slice(0, 40)}.${[...digest.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+/**
+ * camelRun agent key for an imported memory session. It is derived from the full source memory ARN (partition,
+ * region, account and memory id) plus the actor and session ids, so two AWS sources never share an agent and
+ * re-importing the same source finds the same agent. The memory name is a readable prefix only.
+ */
+export async function sessionAgentKey(memoryArn: string, memoryName: string, actorId: string, sessionId: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`agentcore-session\u0000${memoryArn}\u0000${actorId}\u0000${sessionId}`)));
+  const label = memoryName.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 40) || "memory";
+  return `agentcore.${label}.${[...digest.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** The ARN of a source memory, from GetMemory or (if AWS omitted it) from what we know. */
+export function sourceMemoryArn(arn: unknown, region: string, accountId: string | undefined, memoryId: string): string {
+  if (typeof arn === "string" && /^arn:aws[a-z-]*:bedrock-agentcore:[a-z0-9-]+:\d{12}:memory\/[A-Za-z0-9_-]+$/.test(arn)) return arn;
+  return `arn:aws:bedrock-agentcore:${region}:${accountId ?? "unknown"}:memory/${memoryId}`;
 }
 
 interface HistoryMessage {
@@ -422,17 +458,26 @@ async function camel(ctx: Ctx, method: string, path: string, body?: unknown): Pr
   return { status: res.status, json };
 }
 
-async function paginate(aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken?: string) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
+/**
+ * Follow `nextToken` for at most `limits.pages` pages. Stops (and says so in `report.truncated`) at the page limit
+ * or when AWS hands back a cursor it already gave, which would otherwise loop.
+ */
+async function paginate(limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken?: string) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
   const items: JsonObject[] = [];
+  const cursors = new Set<string>();
   let next: string | undefined;
   for (let page = 0; page < limits.pages; page++) {
     const res = await fetchPage(next);
     for (const it of (res[key] as JsonObject[] | undefined) ?? []) items.push(it);
     next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
     if (!next) return items;
+    if (cursors.has(next)) {
+      report.truncated.push(`${label}: AWS repeated a nextToken; stopped after ${page + 1} pages`);
+      return items;
+    }
+    cursors.add(next);
   }
   report.truncated.push(`${label}: stopped after ${limits.pages} pages`);
-  void aws;
   return items;
 }
 
@@ -476,7 +521,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   const gatewayServers: Array<{ name: string; url: string; from: string; gatewayArn?: string; headers?: Record<string, string> }> = [];
   if (opts.include.gateways !== false) {
     try {
-      const gws = await paginate(aws, opts.limits, report, "ListGateways", (t) => aws.call("control", "GET", "/gateways/", { query: { maxResults: "100", nextToken: t } }), "items");
+      const gws = await paginate(opts.limits, report, "ListGateways", (t) => aws.call("control", "GET", "/gateways/", { query: { maxResults: "100", nextToken: t } }), "items");
       for (const gs of gws) {
         const gwId = String(gs.gatewayId);
         if (!selected(opts.include.gateways, gwId, String(gs.name))) continue;
@@ -488,7 +533,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           }
           if (gw.policyEngineConfiguration) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "policy engine", reason: "AgentCore Policy (Cedar) has no camelRun equivalent; use tools with requiresApproval or MCP allowTools" });
           if (gw.interceptorConfigurations) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "interceptors", reason: "Lambda interceptors run on AWS" });
-          const targets = await paginate(aws, opts.limits, report, `ListGatewayTargets ${gw.name}`, (t) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { query: { maxResults: "100", nextToken: t } }), "items");
+          const targets = await paginate(opts.limits, report, `ListGatewayTargets ${gw.name}`, (t) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { query: { maxResults: "100", nextToken: t } }), "items");
           for (const ts of targets) {
             const tgt = await aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/${encodeURIComponent(String(ts.targetId))}/`);
             const resource = `gateway/${gw.name}/target/${tgt.name}`;
@@ -538,7 +583,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   // ---- runtimes ----
   if (opts.include.runtimes !== false) {
     try {
-      const runtimes = await paginate(aws, opts.limits, report, "ListAgentRuntimes", (t) => aws.call("control", "POST", "/runtimes/", { query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
+      const runtimes = await paginate(opts.limits, report, "ListAgentRuntimes", (t) => aws.call("control", "POST", "/runtimes/", { query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
       for (const rs of runtimes) {
         const id = String(rs.agentRuntimeId);
         if (!selected(opts.include.runtimes, id, String(rs.agentRuntimeName))) continue;
@@ -580,7 +625,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   // ---- harnesses (AgentCore's managed agent loop: the closest thing to a camelRun definition) ----
   if (opts.include.harnesses !== false) {
     try {
-      const list = await paginate(aws, opts.limits, report, "ListHarnesses", (t) => aws.call("control", "GET", "/harnesses", { query: { maxResults: "100", nextToken: t } }), "harnesses");
+      const list = await paginate(opts.limits, report, "ListHarnesses", (t) => aws.call("control", "GET", "/harnesses", { query: { maxResults: "100", nextToken: t } }), "harnesses");
       for (const hs of list) {
         const id = String(hs.harnessId);
         if (!selected(opts.include.harnesses, id, String(hs.harnessName))) continue;
@@ -643,20 +688,30 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
     if (!sessionDefinition && definitionSlugs.length === 1) sessionDefinition = definitionSlugs[0];
     try {
       const store = agentCoreStub(ctx.env, ctx.tenantId);
-      const memories = await paginate(aws, opts.limits, report, "ListMemories", (t) => aws.call("control", "POST", "/memories/", { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
+      const memories = await paginate(opts.limits, report, "ListMemories", (t) => aws.call("control", "POST", "/memories/", { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
       for (const ms of memories) {
         const memoryId = String(ms.id);
         if (!selected(opts.include.memories, memoryId)) continue;
         try {
           const mem = ((await aws.call("control", "GET", `/memories/${encodeURIComponent(memoryId)}/details`, { query: { view: "full" } })).memory ?? {}) as JsonObject;
           accountFrom(mem.arn);
-          const name = String(mem.name ?? memoryId.replace(/-[A-Za-z0-9]{10}$/, ""));
+          const name = String(mem.name ?? memoryId.replace(/-[A-Za-z0-9]{10}$/, "")).slice(0, 48);
+          const sourceArn = sourceMemoryArn(mem.arn, opts.region, report.source.accountId, memoryId);
           const now = Date.now();
+          const strat = importedStrategies(mem.strategies);
+          if (strat.dropped) report.warnings.push(`memory/${name}: ${strat.dropped} strategies were malformed or over camelRun limits and were not copied`);
           const resource: MemoryResource = {
-            id: memoryId, arn: String(mem.arn ?? ""), name, description: typeof mem.description === "string" ? mem.description : undefined,
-            eventExpiryDuration: typeof mem.eventExpiryDuration === "number" ? mem.eventExpiryDuration : 90,
-            strategies: ((mem.strategies as JsonObject[] | undefined) ?? []), status: "ACTIVE", createdAt: now, updatedAt: now, importedFrom: String(mem.arn ?? memoryId),
+            id: memoryId, arn: sourceArn, name,
+            description: typeof mem.description === "string" && mem.description.length <= 4096 ? mem.description : undefined,
+            eventExpiryDuration: typeof mem.eventExpiryDuration === "number" && Number.isInteger(mem.eventExpiryDuration) && mem.eventExpiryDuration >= 3 && mem.eventExpiryDuration <= 3650 ? mem.eventExpiryDuration : 90,
+            strategies: strat.strategies, status: "ACTIVE", createdAt: now, updatedAt: now, importedFrom: sourceArn,
           };
+          const existingMem = await store.getMemory(memoryId);
+          if (existingMem && existingMem.importedFrom !== sourceArn) {
+            // Same memory id from another account or region (or a memory created here): never merge two sources.
+            report.errors.push({ step: `memory ${memoryId}`, type: "SourceCollision", message: `camelRun memory ${memoryId} already exists ${existingMem.importedFrom ? `from ${existingMem.importedFrom}` : "(created in camelRun)"}; not merging ${sourceArn}. Import it into another tenant, or delete the existing memory first.` });
+            continue;
+          }
           if (!opts.dryRun) await store.createMemory(resource);
           if (mem.encryptionKeyArn) report.warnings.push(`memory/${name}: was encrypted with KMS key ${mem.encryptionKeyArn}; in camelRun it is stored in Cloudflare Durable Object SQLite (encrypted at rest by Cloudflare).`);
           if (resource.strategies.length) report.cannotMove.push({ resource: `memory/${name}`, what: `${resource.strategies.length} managed extraction strategies`, reason: "camelRun does not run AgentCore's LLM extraction; existing records are copied, new ones come from BatchCreateMemoryRecords or camelRun dreaming (MEMORY.md)" });
@@ -664,34 +719,53 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           // events → facade + session history
           let eventCount = 0;
           let sessionCount = 0;
-          const actors = await paginate(aws, opts.limits, report, `ListActors ${name}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
+          const actors = await paginate(opts.limits, report, `ListActors ${name}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
           outer: for (const a of actors) {
             const actorId = String(a.actorId);
-            const sessions = await paginate(aws, opts.limits, report, `ListSessions ${name}/${actorId}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
+            const sessions = await paginate(opts.limits, report, `ListSessions ${name}/${actorId}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
             for (const s of sessions) {
               if (sessionCount >= opts.limits.sessions) { report.truncated.push(`memory/${name}: sessions capped at ${opts.limits.sessions}`); break outer; }
               sessionCount++;
               const sessionId = String(s.sessionId);
               const raw: JsonObject[] = [];
+              const where = `memory/${name}/${actorId}/${sessionId}`;
+              const cursors = new Set<string>();
+              const startBytes = aws.bytesRead;
               let next: string | undefined;
-              do {
-                const page = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) } });
-                raw.push(...(((page.events as JsonObject[] | undefined) ?? [])));
-                next = typeof page.nextToken === "string" && page.nextToken ? page.nextToken : undefined;
-                if (raw.length >= opts.limits.eventsPerSession) { if (next) report.truncated.push(`memory/${name}/${actorId}/${sessionId}: events capped at ${opts.limits.eventsPerSession}`); break; }
-              } while (next);
-              const events: StoredEvent[] = raw.slice(0, opts.limits.eventsPerSession).map((e) => {
-                const ts = e.eventTimestamp === undefined ? Date.now() : parseTimestamp(e.eventTimestamp, "eventTimestamp");
-                const branch = e.branch as JsonObject | undefined;
-                return {
-                  memoryId, actorId, sessionId,
-                  eventId: typeof e.eventId === "string" && /^[0-9]+#[a-fA-F0-9]+$/.test(e.eventId) ? e.eventId : newEventId(ts),
-                  eventTimestamp: ts,
-                  payload: (Array.isArray(e.payload) ? e.payload : []) as Json[],
-                  ...(branch && branch.name && branch.name !== "main" ? { branch: { name: String(branch.name), ...(branch.rootEventId ? { rootEventId: String(branch.rootEventId) } : {}) } } : {}),
-                  ...(e.metadata && typeof e.metadata === "object" ? { metadata: e.metadata as JsonObject } : {}),
-                };
-              }).sort((x, y) => x.eventTimestamp - y.eventTimestamp);
+              for (let page = 0; ; page++) {
+                if (page >= opts.limits.pages) { report.truncated.push(`${where}: events stopped after ${opts.limits.pages} pages`); break; }
+                const res = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) } });
+                raw.push(...(((res.events as JsonObject[] | undefined) ?? [])));
+                next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
+                if (!next) break;
+                if (raw.length >= opts.limits.eventsPerSession) { report.truncated.push(`${where}: events capped at ${opts.limits.eventsPerSession}`); break; }
+                if (cursors.has(next)) { report.truncated.push(`${where}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
+                if (aws.bytesRead - startBytes > SESSION_EVENT_BYTES) { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
+                cursors.add(next);
+              }
+              let invalidEvents = 0;
+              const events: StoredEvent[] = [];
+              for (const e of raw.slice(0, opts.limits.eventsPerSession)) {
+                try {
+                  const ts = e.eventTimestamp === undefined ? Date.now() : parseTimestamp(e.eventTimestamp, "eventTimestamp");
+                  const branch = e.branch as JsonObject | undefined;
+                  const ev: StoredEvent = {
+                    memoryId, actorId, sessionId,
+                    eventId: typeof e.eventId === "string" && /^[0-9]+#[a-fA-F0-9]+$/.test(e.eventId) && e.eventId.length <= 128 ? e.eventId : newEventId(ts),
+                    eventTimestamp: ts,
+                    payload: (Array.isArray(e.payload) ? e.payload : []) as Json[],
+                    ...(branch && typeof branch.name === "string" && branch.name !== "main" && branch.name.length <= 100 ? { branch: { name: branch.name, ...(typeof branch.rootEventId === "string" && branch.rootEventId.length <= 128 ? { rootEventId: branch.rootEventId } : {}) } } : {}),
+                  };
+                  const md = validateMetadataMap(e.metadata ?? undefined, "metadata", 15, "event");
+                  if (md) ev.metadata = md;
+                  if (jsonBytes({ payload: ev.payload, metadata: ev.metadata ?? null, branch: ev.branch ?? null }) > LIMITS.eventPayloadBytes) throw new Error("too large");
+                  events.push(ev);
+                } catch {
+                  invalidEvents++;
+                }
+              }
+              events.sort((x, y) => x.eventTimestamp - y.eventTimestamp);
+              if (invalidEvents) report.warnings.push(`${where}: ${invalidEvents} events had invalid metadata or were over ${LIMITS.eventPayloadBytes} bytes and were skipped`);
               if (!opts.dryRun && events.length) {
                 const put = await store.putEvents(events);
                 if (put.skipped) report.warnings.push(`memory/${name}: ${put.skipped} events in ${actorId}/${sessionId} were over a camelRun limit and skipped`);
@@ -701,7 +775,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
               if (!opts.sessions) continue;
               const history = eventsToHistory(events.filter((e) => !e.branch));
               if (history.length === 0) continue;
-              const key = await sessionAgentKey(name, actorId, sessionId);
+              const key = await sessionAgentKey(sourceArn, name, actorId, sessionId);
               const entry: ImportReport["created"]["sessions"][number] = { key, memoryId, actorId, sessionId, messages: history.length };
               if (!sessionDefinition) {
                 report.created.sessions.push(entry);
@@ -730,22 +804,34 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           for (const st of resource.strategies) for (const ns of ((st.namespaces as string[] | undefined) ?? [])) prefixes.add(ns.split("{")[0] || "/");
           if (prefixes.size === 0) prefixes.add("/");
           const seen = new Map<string, StoredRecord>();
+          let invalidRecords = 0;
+          const recordStart = aws.bytesRead;
           for (const prefix of prefixes) {
             if (seen.size >= opts.limits.records) break;
-            const list = await paginate(aws, opts.limits, report, `ListMemoryRecords ${name} ${prefix}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memoryRecordSummaries");
+            if (aws.bytesRead - recordStart > MEMORY_RECORD_BYTES) { report.truncated.push(`memory/${name}: records stopped after ${MEMORY_RECORD_BYTES} bytes`); break; }
+            const list = await paginate(opts.limits, report, `ListMemoryRecords ${name} ${prefix}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memoryRecordSummaries");
             for (const r of list) {
               if (seen.size >= opts.limits.records) { report.truncated.push(`memory/${name}: records capped at ${opts.limits.records}`); break; }
               const text = String(((r.content ?? {}) as JsonObject).text ?? "");
               if (!r.memoryRecordId || !text) continue;
-              const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
-              seen.set(String(r.memoryRecordId), {
-                memoryRecordId: String(r.memoryRecordId), memoryStrategyId: String(r.memoryStrategyId ?? "imported"),
-                namespaces: ((r.namespaces as string[] | undefined) ?? ["/"]).slice(0, 1), content: { text: text.slice(0, 16_000) },
-                createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}),
-                ...(r.metadata && typeof r.metadata === "object" ? { metadata: r.metadata as JsonObject } : {}),
-              });
+              try {
+                const id = String(r.memoryRecordId);
+                const ns = Array.isArray(r.namespaces) && typeof r.namespaces[0] === "string" ? r.namespaces[0] : "/";
+                if (!/^mem-[a-zA-Z0-9_-]{36,46}$/.test(id) || ns.length > 1024 || !NAMESPACE_RE.test(ns)) throw new Error("invalid");
+                const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
+                const metadata = validateMetadataMap(r.metadata ?? undefined, "metadata", 20, "record");
+                seen.set(id, {
+                  memoryRecordId: id, memoryStrategyId: String(r.memoryStrategyId ?? "imported").slice(0, 100),
+                  namespaces: [ns], content: { text: text.slice(0, 16_000) },
+                  createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}),
+                  ...(metadata ? { metadata } : {}),
+                });
+              } catch {
+                invalidRecords++;
+              }
             }
           }
+          if (invalidRecords) report.warnings.push(`memory/${name}: ${invalidRecords} records had invalid ids, namespaces or metadata and were skipped`);
           const records = [...seen.values()];
           if (!opts.dryRun && records.length) {
             for (let i = 0; i < records.length; i += 100) await store.putRecords(memoryId, records.slice(i, i + 100), "create");
@@ -775,10 +861,13 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
 }
 
 export async function readImportBody(req: Request): Promise<unknown> {
-  const len = Number(req.headers.get("content-length") ?? 0);
-  if (len > MAX_BODY) throw validation(`Body over ${MAX_BODY} bytes`);
-  const text = await req.text();
-  if (text.length > MAX_BODY) throw validation(`Body over ${MAX_BODY} bytes`);
+  let text: string;
+  try {
+    text = await readTextLimited(req, MAX_BODY);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw new AwsError(413, "PayloadTooLargeException", `Body over ${MAX_BODY} bytes`);
+    throw err;
+  }
   try {
     return JSON.parse(text);
   } catch {

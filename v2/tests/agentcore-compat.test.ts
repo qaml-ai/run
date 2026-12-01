@@ -4,7 +4,11 @@
  *     a camelRun-issued SigV4 access key;
  *  2. cross-tenant isolation of the facade, its access keys and importer output;
  *  3. the importer against a fake AWS (Miniflare outbound service): translation, the report, SigV4 on the way out,
- *     and credential hygiene (never in responses, storage or logs; only https://*.amazonaws.com).
+ *     and credential hygiene (never in responses, storage or logs; only https://*.amazonaws.com);
+ *  4. importer limits and hostile upstreams: streamed oversized bodies and responses, redirects, repeated cursors,
+ *     page limits, and two AWS sources whose memory names, actors and sessions collide.
+ * The fake answers by region: us-east-1 is the main account; us-west-2, eu-west-1, ap-south-1 and ca-central-1 are
+ * the colliding, same-id, hostile and oversized-STS sources.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -152,6 +156,62 @@ async function fakeAws(req: Request): Promise<Response> {
   }
 }
 
+/** A body of `bytes` bytes streamed in 1 MiB chunks, with no Content-Length. */
+function streamed(bytes: number, status = 200): Response {
+  let sent = 0;
+  const chunk = new Uint8Array(1024 * 1024).fill(0x61);
+  return new MfResponse(new ReadableStream({
+    pull(c) {
+      if (sent >= bytes) { c.close(); return; }
+      const n = Math.min(chunk.byteLength, bytes - sent);
+      c.enqueue(n === chunk.byteLength ? chunk : chunk.slice(0, n));
+      sent += n;
+    },
+  }), { status, headers: { "content-type": "application/json" } });
+}
+
+const WEST_ACCOUNT = "210987654321";
+let recordCursor = 0;
+
+/** The sources other than us-east-1 (see the file comment). */
+function fakeOtherRegion(region: string, host: string, method: string, p: string, parsed: Record<string, unknown>): Response | null {
+  const arn = (r: string, id: string) => `arn:aws:bedrock-agentcore:${r}:${WEST_ACCOUNT}:memory/${id}`;
+  if (region === "ca-central-1" && host === "sts") return streamed(200 * 1024);
+  if (region === "us-west-2" || region === "eu-west-1") {
+    const id = region === "us-west-2" ? "support_mem-WestWest99" : "support_mem-AbCdEf1234";
+    if (host === "bedrock-agentcore-control" && method === "POST" && p === "/memories/") return json({ memories: [{ id, arn: arn(region, id), status: "ACTIVE", createdAt: 1, updatedAt: 1 }] });
+    if (host === "bedrock-agentcore-control" && p === `/memories/${id}/details`) return json({ memory: { id, arn: arn(region, id), name: "support_mem", eventExpiryDuration: 30, status: "ACTIVE", createdAt: 1, updatedAt: 1, strategies: [] } });
+    const mem = `/memories/${id}`;
+    if (p === `${mem}/actors`) return json({ actorSummaries: [{ actorId: "user-1" }] });
+    if (p === `${mem}/actor/user-1/sessions`) return json({ sessionSummaries: [{ sessionId: "sess-1", actorId: "user-1", createdAt: 1764000001 }] });
+    if (p === `${mem}/actor/user-1/sessions/sess-1`) return json({ events: [
+      { memoryId: id, actorId: "user-1", sessionId: "sess-1", eventId: "1764000006000#bb02", eventTimestamp: 1764000006, payload: [{ conversational: { role: "ASSISTANT", content: { text: "West answer." } } }] },
+      { memoryId: id, actorId: "user-1", sessionId: "sess-1", eventId: "1764000005000#bb01", eventTimestamp: 1764000005, payload: [{ conversational: { role: "USER", content: { text: "West coast question?" } } }] },
+    ] });
+    if (p === `${mem}/memoryRecords`) return json({ memoryRecordSummaries: [] });
+  }
+  if (region === "ap-south-1") {
+    const id = "loop_mem-LoopLoop01";
+    if (host === "bedrock-agentcore-control") {
+      if (method === "GET" && p === "/gateways/") return new MfResponse("", { status: 302, headers: { location: "https://evil.example.com/steal" } });
+      if (method === "POST" && p === "/runtimes/") return streamed(17 * 1024 * 1024);
+      if (method === "GET" && p === "/harnesses") return json({ harnesses: [] });
+      if (method === "POST" && p === "/memories/") return json({ memories: [{ id, arn: arn(region, id), status: "ACTIVE", createdAt: 1, updatedAt: 1 }] });
+      if (p === `/memories/${id}/details`) return json({ memory: { id, arn: arn(region, id), name: "loop_mem", eventExpiryDuration: 30, status: "ACTIVE", createdAt: 1, updatedAt: 1, strategies: [] } });
+    }
+    const mem = `/memories/${id}`;
+    // Actors and events hand back the cursor they were given; records hand out a new cursor forever.
+    if (p === `${mem}/actors`) return json(parsed.nextToken ? { actorSummaries: [], nextToken: "again" } : { actorSummaries: [{ actorId: "user-1" }], nextToken: "again" });
+    if (p === `${mem}/actor/user-1/sessions`) return json({ sessionSummaries: [{ sessionId: "sess-1", actorId: "user-1", createdAt: 1764000001 }] });
+    if (p === `${mem}/actor/user-1/sessions/sess-1`) {
+      const n = parsed.nextToken ? 2 : 1;
+      return json({ events: [{ memoryId: id, actorId: "user-1", sessionId: "sess-1", eventId: `176400000${n}000#cc0${n}`, eventTimestamp: 1764000000 + n, payload: [{ conversational: { role: "USER", content: { text: `loop ${n}` } } }] }], nextToken: "same-cursor" });
+    }
+    if (p === `${mem}/memoryRecords`) return json({ memoryRecordSummaries: [], nextToken: `n${++recordCursor}` });
+  }
+  return null;
+}
+
 async function fakeAwsInner(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const body = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
@@ -159,8 +219,13 @@ async function fakeAwsInner(req: Request): Promise<Response> {
   seen.push({ url: req.url, method: req.method, accessKeyId: sig.akid, securityToken: req.headers.get("x-amz-security-token"), signatureOk: sig.ok });
   if (!url.hostname.endsWith(".amazonaws.com") || url.protocol !== "https:") return new MfResponse("not aws", { status: 599 });
   if (!sig.ok) return json({ message: "The request signature we calculated does not match" }, 403, { "x-amzn-errortype": "InvalidSignatureException" });
-  const host = url.hostname.split(".")[0];
+  const host = url.hostname.split(".")[0]!;
+  const region = url.hostname.split(".")[1]!;
   const p = url.pathname;
+  if (region !== "us-east-1") {
+    const other = fakeOtherRegion(region, host, req.method, p, body && host !== "sts" ? (JSON.parse(body) as Record<string, unknown>) : {});
+    return other ?? json({ message: `fake aws: no route ${req.method} ${url.host}${p}` }, 404, { "x-amzn-errortype": "ResourceNotFoundException" });
+  }
   if (host === "sts") {
     const form = new URLSearchParams(body);
     if (form.get("Action") !== "AssumeRole" || form.get("DurationSeconds") !== "900") return new MfResponse("<ErrorResponse><Error><Code>ValidationError</Code><Message>bad</Message></Error></ErrorResponse>", { status: 400 });
@@ -592,7 +657,7 @@ test("POST /v2/import/agentcore translates a fake AWS account, reports what cann
   assert.deepEqual(evBody.events.map((e) => e.eventId), ["1764000004000#aa04", "1764000003000#aa03", "1764000002000#aa02", "1764000001000#aa01"]);
   assert.deepEqual(evBody.events[3]!.metadata, { channel: { stringValue: "web" } });
   const session = report.created.sessions[0]!;
-  assert.equal(session.key, "agentcore.support_mem.user-1.sess-1");
+  assert.match(session.key, /^agentcore\.support_mem\.[0-9a-f]{32}$/, "derived from the full memory ARN, actor and session");
   assert.ok(session.agentId);
   const hist = (await (await h.fetch(`/v2/agents/${session.agentId}/history?after=0&limit=50`, { bearer: a.apiKey })).json()) as { messages: Array<{ role: string; content: { text?: string; toolCalls?: Array<{ name: string }>; toolCallId?: string } }> };
   assert.deepEqual(hist.messages.map((m) => m.role), ["user", "assistant", "tool", "assistant"]);
@@ -640,4 +705,81 @@ test("POST /v2/import/agentcore translates a fake AWS account, reports what cann
   for (const s of [...ALL_SECRETS, LONG_TERM.accessKeyId, STS_SESSION.accessKeyId, DIRECT_SESSION.accessKeyId]) {
     assert.ok(!logText.includes(s), `logs hold ${s.slice(0, 6)}...`);
   }
+});
+
+type Report = {
+  created: { sessions: Array<{ key: string; agentId?: string; messages: number; alreadyImported?: boolean }>; memories: Array<{ memoryId: string; events: number }> };
+  errors: Array<{ step: string; type: string; message: string }>;
+  truncated: string[];
+};
+
+test("importer limits: streamed oversized bodies and responses are cut off, redirects are not followed, repeated cursors and page limits stop loops", async () => {
+  const h = await harness();
+  const a = await h.createTenant("agentcore-import-limits");
+  // A chunked import body over 64 KiB (no Content-Length) is refused while streaming.
+  const big = await h.fetch("/v2/import/agentcore", {
+    method: "POST", bearer: a.apiKey, duplex: "half",
+    body: new ReadableStream({ start(c) { for (let i = 0; i < 9; i++) c.enqueue(new TextEncoder().encode(" ".repeat(8 * 1024))); c.close(); } }),
+  } as RequestInit);
+  assert.equal(big.status, 413);
+
+  // An oversized STS response is not read past 64 KiB.
+  seen.length = 0;
+  const sts = (await (await h.fetch("/v2/import/agentcore", { method: "POST", bearer: a.apiKey, body: JSON.stringify({ region: "ca-central-1", credentials: LONG_TERM, assumeRole: { roleArn: "arn:aws:iam::123456789012:role/x" } }) })).json()) as Report;
+  assert.deepEqual(sts.errors.map((e) => [e.step, e.type]), [["sts:AssumeRole", "ResponseTooLarge"]]);
+  assert.equal(seen.length, 1);
+
+  // The hostile source: a redirect off AWS, a 17 MiB streamed response, cursors that repeat or never end.
+  seen.length = 0;
+  const res = await h.fetch("/v2/import/agentcore", { method: "POST", bearer: a.apiKey, body: JSON.stringify({ region: "ap-south-1", credentials: DIRECT_SESSION, sessions: false, limits: { pages: 3 } }) });
+  const text = await res.text();
+  assert.equal(res.status, 200, text);
+  const report = JSON.parse(text) as Report;
+  const errs = Object.fromEntries(report.errors.map((e) => [e.step, e.type]));
+  assert.equal(errs.ListGateways, "UnexpectedRedirect", text);
+  assert.equal(errs.ListAgentRuntimes, "ResponseTooLarge", text);
+  assert.ok(seen.every((s) => new URL(s.url).hostname.endsWith(".ap-south-1.amazonaws.com")), "the redirect target was never fetched");
+  assert.ok(report.truncated.some((t) => t.startsWith("ListActors loop_mem") && t.includes("repeated a nextToken")), text);
+  assert.ok(report.truncated.some((t) => t.startsWith("memory/loop_mem/user-1/sess-1") && t.includes("repeated a nextToken")), text);
+  assert.ok(report.truncated.some((t) => t.startsWith("ListMemoryRecords loop_mem") && t.includes("stopped after 3 pages")), text);
+  const eventPages = seen.filter((s) => s.url.endsWith("/sessions/sess-1")).length;
+  assert.equal(eventPages, 2, "the second page repeated the cursor; no third call");
+  assert.equal(seen.filter((s) => s.url.endsWith("/memoryRecords")).length, 3, "limits.pages bounds the record listing");
+  assert.deepEqual(report.created.memories.map((m) => [m.memoryId, m.events]), [["loop_mem-LoopLoop01", 2]]);
+});
+
+test("importer: two AWS sources with the same memory name, actor and session import into different agents; the same memory id from another account is refused", async () => {
+  const h = await harness();
+  const c = await h.createTenant("agentcore-import-collide");
+  const def = await h.fetch("/v2/definitions/collide-def", { method: "PUT", bearer: c.apiKey, body: JSON.stringify({ model: "mock/default", instructions: "Continue the conversation." }) });
+  assert.ok(def.ok, await def.text());
+  const body = (region: string) => JSON.stringify({ region, credentials: DIRECT_SESSION, include: { runtimes: false, harnesses: false, gateways: false }, sessionDefinition: "collide-def" });
+  const run = async (region: string) => {
+    const r = await h.fetch("/v2/import/agentcore", { method: "POST", bearer: c.apiKey, body: body(region) });
+    const t = await r.text();
+    assert.equal(r.status, 200, t);
+    return JSON.parse(t) as Report;
+  };
+  const east = await run("us-east-1");
+  const west = await run("us-west-2");
+  const e = east.created.sessions[0]!;
+  const w = west.created.sessions[0]!;
+  assert.ok(e.agentId && w.agentId);
+  assert.notEqual(e.key, w.key, "the key includes the source memory ARN (account, region, memory id)");
+  assert.notEqual(e.agentId, w.agentId);
+  assert.equal(w.alreadyImported, false, "the west session was not mistaken for the east one");
+  const history = async (agentId: string) => ((await (await h.fetch(`/v2/agents/${agentId}/history?after=0&limit=50`, { bearer: c.apiKey })).json()) as { messages: Array<{ content: { text?: string } }> }).messages.map((m) => m.content.text);
+  assert.equal((await history(e.agentId!))[0], "Where is order 42?");
+  assert.deepEqual(await history(w.agentId!), ["West coast question?", "West answer."]);
+  // Re-importing the same source stays idempotent.
+  const westAgain = await run("us-west-2");
+  assert.equal(westAgain.created.sessions[0]!.key, w.key);
+  assert.equal(westAgain.created.sessions[0]!.agentId, w.agentId);
+  assert.equal(westAgain.created.sessions[0]!.alreadyImported, true);
+  // eu-west-1 serves a memory with east's id from another account: refused, nothing merged.
+  const eu = await run("eu-west-1");
+  assert.deepEqual(eu.errors.map((x) => [x.step, x.type]), [["memory support_mem-AbCdEf1234", "SourceCollision"]]);
+  assert.equal(eu.created.sessions.length, 0);
+  const ev = (await (await h.fetch("/agentcore/memories/support_mem-AbCdEf1234/actor/user-1/sessions/sess-1", { method: "POST", bearer: c.apiKey, body: "{}" })).json()) as { events: unknown[] };
+  assert.equal(ev.events.length, 4, "east's events are untouched");
 });
