@@ -11,7 +11,8 @@ import type { TenantDO } from "../tenant-do.ts";
 import { ApiError, type AgentConfig, type Env, type RpcStub } from "../types.ts";
 import { credentialFromRecord, CREDENTIAL_PROVIDER_PREFIX } from "./origin-credentials.ts";
 import { cdpDriver, chromiumBindingDriver, kitesurfDriver, type BrowserSessionEnv } from "./drivers.ts";
-import { BrowserSessionManager, type BrowserSessionSettings } from "./manager.ts";
+import { BrowserSessionManager, type BrowserSessionSettings, type SessionBill } from "./manager.ts";
+import type { SessionUsageIdentity } from "./store.ts";
 
 export type { BrowserSessionManager };
 
@@ -26,7 +27,8 @@ export interface BrowserSessionEngineDeps {
   keyScope: () => string | null;
   cdpEndpoint: () => Promise<CdpEndpoint>;
   admitPaidBrowser: () => Promise<void>;
-  onUsage: (usage: BrowserUsage, ref: string, runId: string | null, ownerRunId: string | null) => void;
+  onUsage: (usage: BrowserUsage, ref: string, bill: SessionBill) => void;
+  usageIdentity: (runId: string | null) => SessionUsageIdentity | null;
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   onFilesChanged: (files: string[]) => void;
   onRepoCommit: (tenantId: string, repoId: string, commit: string) => void | Promise<void>;
@@ -63,6 +65,7 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
     },
     admitPaidBrowser: d.admitPaidBrowser,
     onUsage: d.onUsage,
+    usageIdentity: d.usageIdentity,
     async scheduleReap(at) {
       const existing = d.alarmJobs.get(BROWSER_REAP_JOB);
       if (existing && existing.time <= at && existing.time > Date.now()) return;

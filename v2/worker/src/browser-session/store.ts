@@ -19,6 +19,17 @@ export interface BrowserEmulation {
 
 export type SessionStatus = "open" | "closed";
 
+/**
+ * Who a session's `usage.tool_recorded` event is for: the opening run's actor, tool identity context and key scope,
+ * stored when the session opens so the event goes out wherever (and whenever) the session closes. Null when the
+ * opening run had no actor: such a session sends no event, as a run without an actor sends no model events.
+ */
+export interface SessionUsageIdentity {
+  actor: string;
+  context?: Record<string, unknown>;
+  keyScope?: string;
+}
+
 export interface SessionRow {
   id: string;
   provider: "cloudflare" | "cdp";
@@ -46,6 +57,8 @@ export interface SessionRow {
   cleanup: Array<{ name: string; url: string; runId?: string | null }>;
   /** The highest element ref number issued in this session (new documents number after it). */
   refFloor: number;
+  /** The opening run's event identity (see `SessionUsageIdentity`); `runId` is the opening run. */
+  usageIdentity: SessionUsageIdentity | null;
 }
 
 type Row = {
@@ -71,6 +84,7 @@ type Row = {
   snapshot_json: string | null;
   cleanup_json: string | null;
   ref_floor: number | null;
+  usage_identity_json?: string | null;
 };
 
 /** Closed rows are kept this long (for `browser_sessions` and late billing), then deleted. */
@@ -108,7 +122,8 @@ export class BrowserSessionStore {
         sealed_state TEXT,
         snapshot_json TEXT,
         cleanup_json TEXT,
-        ref_floor INTEGER NOT NULL DEFAULT 0
+        ref_floor INTEGER NOT NULL DEFAULT 0,
+        usage_identity_json TEXT
       );
       CREATE INDEX IF NOT EXISTS browser_sessions_status ON browser_sessions (status, last_used_at);
       CREATE TABLE IF NOT EXISTS browser_profiles (
@@ -131,6 +146,10 @@ export class BrowserSessionStore {
         due_at INTEGER NOT NULL
       );
     `);
+    const columns = this.sql.exec<{ name: string }>("PRAGMA table_info(browser_sessions)").toArray();
+    if (!columns.some((c) => c.name === "usage_identity_json")) {
+      this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN usage_identity_json TEXT");
+    }
     this.ready = true;
   }
 
@@ -158,6 +177,7 @@ export class BrowserSessionStore {
       snapshot: r.snapshot_json ? (JSON.parse(r.snapshot_json) as string[]) : null,
       cleanup: r.cleanup_json ? (JSON.parse(r.cleanup_json) as SessionRow["cleanup"]) : [],
       refFloor: r.ref_floor ?? 0,
+      usageIdentity: r.usage_identity_json ? (JSON.parse(r.usage_identity_json) as SessionUsageIdentity) : null,
     };
   }
 
@@ -165,11 +185,12 @@ export class BrowserSessionStore {
     this.ensure();
     this.sql.exec(
       `INSERT INTO browser_sessions (id, provider, engine, remote_id, status, ephemeral, run_id, profile, emulation_json, target_id, url, title,
-        idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)`,
+        idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor, usage_identity_json)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)`,
       s.id, s.provider, s.engine, s.remoteId, s.status, s.ephemeral ? 1 : 0, s.runId, s.profile, JSON.stringify(s.emulation),
       s.targetId, s.url, s.title, s.idleMs, s.createdAt, s.acquiredAt, s.lastUsedAt, s.closedAt, s.closeReason, s.sealedState,
       s.snapshot ? JSON.stringify(s.snapshot) : null, s.cleanup.length ? JSON.stringify(s.cleanup) : null, s.refFloor,
+      s.usageIdentity ? JSON.stringify(s.usageIdentity) : null,
     );
   }
 

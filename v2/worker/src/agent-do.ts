@@ -211,7 +211,7 @@ export class AgentDO extends DurableObject<Env> {
           this.broadcastEphemeralEvent(runId, type, data),
         hasEventSubscribers: () => this.ctx.getWebSockets().length > 0 || this.activeRunStreamsToChannel(),
         enqueueAppWebhook: (tenantId, eventType, payload, options) =>
-          this.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId),
+          this.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
         scheduleNextAlarm: () => this.scheduleNextAlarm(),
         materializeRunRecord: (runId) => this.materializeRunRecord(runId),
         recordTerminalRunAnalytics: (runId) => this.recordTerminalRunAnalytics(runId),
@@ -587,10 +587,21 @@ export class AgentDO extends DurableObject<Env> {
     required: boolean | "server_errors" = true,
     hasAppSubscription = false,
     eventId?: string,
+    outlivesAgent = false,
   ): void {
     const event: Extract<QueueMessagePayload, { kind: "webhook" }> = {
       kind: "webhook", tenantId, eventType, eventId: eventId ?? randomId("evt", 16), createdAt: Date.now(), payload,
     };
+    if (outlivesAgent && this.destroying) {
+      // Raised by the agent's deletion (a browser session's time billed as it closes): the outbox is wiped with the
+      // agent, so the event goes to the events queue (retried there; a 4xx is final), or is delivered now without one.
+      this.ctx.waitUntil(
+        (this.env.EVENTS_QUEUE ? this.env.EVENTS_QUEUE.send(event) : deliverWebhookMessage(this.env, event, required === true)).catch((error) => {
+          console.error({ message: "Webhook event dropped", tenantId, eventType, eventId: event.eventId, error: error instanceof Error ? error.message : String(error) });
+        }),
+      );
+      return;
+    }
     const insert = () => {
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",

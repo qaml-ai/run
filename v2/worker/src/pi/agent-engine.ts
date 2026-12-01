@@ -50,6 +50,8 @@ import {
   type BrowserUsage,
 } from "../browser.ts";
 import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
+import type { SessionBill } from "../browser-session/manager.ts";
+import type { SessionUsageIdentity } from "../browser-session/store.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath, vmPrewarmEnabled } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
@@ -243,13 +245,15 @@ export interface PiAgentHost {
   hasEventSubscribers(): boolean;
   /**
    * `options.eventId`: a stable event id, so enqueueing the same event twice delivers it once. `options.retry`:
-   * `"server_errors"` retries 5xx/429/transport failures only, a 4xx being final (default: any non-2xx). See AgentDO.
+   * `"server_errors"` retries 5xx/429/transport failures only, a 4xx being final (default: any non-2xx).
+   * `options.outlivesAgent`: an event raised while the agent is being deleted (its outbox is wiped with it) goes to the
+   * events queue instead of being dropped. See AgentDO.
    */
   enqueueAppWebhook(
     tenantId: string,
     eventType: string,
     payload: Record<string, unknown>,
-    options?: { eventId?: string; retry?: "server_errors" },
+    options?: { eventId?: string; retry?: "server_errors"; outlivesAgent?: boolean },
   ): void;
   scheduleNextAlarm(): Promise<void>;
   materializeRunRecord(runId: string): RunRecord;
@@ -1166,22 +1170,25 @@ export class PiAgentEngine {
    * Cloudflare reported (`X-Browser-Ms-Used`). It is a platform cost whatever the run's model billing is, settled the way
    * a web search is: in a platform-billed run it joins `costUsd`; a BYOK run (or no run) owes it as its own settlement.
    * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
-   * guessed. An interactive session's time (`opts` given, `callId` is `session:<id>`) is billed once, at its close; it joins
-   * (and is an event of) only the run that opened it, when closed there.
-   * Each one with a run is also a `usage.tool_recorded` browser event (`response` numbers a call's responses).
+   * guessed. An interactive session's time (`session` given, `callId` is `session:<id>`) is billed once, at its close; it
+   * joins only the run that opened it, when closed there.
+   * Each one with a run is also a `usage.tool_recorded` browser event (`response` numbers a call's responses); a session's
+   * is sent wherever it closes, on the identity stored when it opened (`enqueueSessionUsageEvent`).
    */
   private recordBrowserUsage(
     usage: BrowserUsage,
     callId: string,
     response = 0,
-    opts?: { runId: string | null; ownerRunId: string | null },
+    session?: SessionBill,
   ): void {
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
     const active = this.toolTracker();
     // Fold session time into its owning run when it closes there. A later close settles separately
     // using the opening run's durable funding identity.
-    const tracker = opts ? (opts.runId !== null && opts.ownerRunId === opts.runId && active?.runId === opts.runId ? active : null) : active;
+    const tracker = session
+      ? (session.runId !== null && session.ownerRunId === session.runId && active?.runId === session.runId ? active : null)
+      : active;
     const ms = usage.browserMsUsed;
     if (ms === undefined && usage.billing === "platform") {
       console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
@@ -1194,21 +1201,24 @@ export class PiAgentEngine {
     }
     // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed.
     const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms);
-    if (tracker) {
-      this.enqueueToolUsageEvent(cfg, tracker, `browser_${callId ? encodeURIComponent(callId) : randomId("call", 8)}_${response}`, {
-        kind: "browser",
-        model: `browser:${usage.engine}`,
-        provider: usage.provider,
-        engine: usage.engine,
-        // null: Browser Run did not report this call's browser time (billed nothing, never guessed).
-        browserMs: ms ?? null,
-        billingMode: usage.billing === "tenant" ? "byok" : "platform",
-        costUsd: priceUsd,
-        callId,
-      });
+    const fields = {
+      kind: "browser",
+      model: `browser:${usage.engine}`,
+      provider: usage.provider,
+      engine: usage.engine,
+      // null: Browser Run did not report this call's browser time (billed nothing, never guessed).
+      browserMs: ms ?? null,
+      billingMode: usage.billing === "tenant" ? "byok" : "platform",
+      costUsd: priceUsd,
+      callId,
+    };
+    if (session) {
+      this.enqueueSessionUsageEvent(cfg, session, fields);
+    } else if (tracker) {
+      this.enqueueToolUsageEvent(cfg, tracker, `browser_${callId ? encodeURIComponent(callId) : randomId("call", 8)}_${response}`, fields);
     }
     if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
-      const owner = opts?.ownerRunId ? readRunBilling(this.host.ctx.storage.sql, opts.ownerRunId) : null;
+      const owner = session?.ownerRunId ? readRunBilling(this.host.ctx.storage.sql, session.ownerRunId) : null;
       const owed: OwedSettlement = {
         refId: `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`,
         tenantId: cfg.tenantId,
@@ -1236,6 +1246,50 @@ export class PiAgentEngine {
     }
     this.renewConcurrencySlotIfDue(tracker);
     this.persistTrackerProgress(tracker);
+  }
+
+  /**
+   * An interactive session's one `usage.tool_recorded` browser event, sent when its time is billed at close wherever that
+   * is (the opening run, a later run, the idle reaper, the opening run's end, agent delete), on the identity stored when
+   * it opened: `runId` is the opening run, `closedInRunId` a later run it closed in, `closedBy` how it closed. Its id is
+   * the one a close in the opening run always had (`evt_usage_browser_session%3A<id>_0_<openingRunId>`), so a retried
+   * bill or delivery is one event. A session opened by a run without an actor sends none, as that run's model responses.
+   */
+  private enqueueSessionUsageEvent(cfg: AgentConfig, session: SessionBill, fields: { callId: string; costUsd: number } & Record<string, unknown>): void {
+    const { identity, ownerRunId, runId } = session;
+    if (!identity?.actor || !ownerRunId) return;
+    this.host.enqueueAppWebhook(
+      cfg.tenantId,
+      "usage.tool_recorded",
+      {
+        agentId: cfg.id,
+        runId: ownerRunId,
+        ...(runId && runId !== ownerRunId ? { closedInRunId: runId } : {}),
+        actor: identity.actor,
+        context: identity.context,
+        ...(identity.keyScope ? { keyScope: identity.keyScope } : {}),
+        ...fields,
+        closedBy: session.closedBy,
+        cost: { usd: fields.costUsd, source: "catalog" },
+      },
+      {
+        eventId: `evt_usage_browser_${encodeURIComponent(fields.callId)}_0_${ownerRunId}`,
+        retry: "server_errors",
+        outlivesAgent: session.closedBy === "agent_delete",
+      },
+    );
+  }
+
+  /** The event identity a session opened in `runId` keeps (see `SessionUsageIdentity`): null without the run's actor. */
+  private sessionUsageIdentity(runId: string | null): SessionUsageIdentity | null {
+    const tracker = this.toolTracker();
+    if (!runId || !tracker || tracker.runId !== runId || !tracker.actor) return null;
+    const context = this.host.readConfigOrNull()?.toolIdentity?.context;
+    return {
+      actor: tracker.actor,
+      ...(context ? { context } : {}),
+      ...(tracker.billingKeyScope ? { keyScope: tracker.billingKeyScope } : {}),
+    };
   }
 
   private toolTracker(): ActiveRunTracker | null {
@@ -1315,7 +1369,8 @@ export class PiAgentEngine {
       keyScope: () => this.toolKeyScope(this.host.getConfig()),
       admitPaidBrowser: () => this.admitPaidTool(),
       cdpEndpoint: () => this.cdpEndpointFor(this.host.getConfig()),
-      onUsage: (usage, ref, runId, ownerRunId) => this.recordBrowserUsage(usage, ref, 0, { runId, ownerRunId }),
+      onUsage: (usage, ref, bill) => this.recordBrowserUsage(usage, ref, 0, bill),
+      usageIdentity: (runId) => this.sessionUsageIdentity(runId),
       ensureRepo: () => this.host.ensureAgentRepository(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),
