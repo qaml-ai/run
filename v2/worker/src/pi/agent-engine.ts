@@ -2741,7 +2741,14 @@ export class PiAgentEngine {
                   const code = (result.status !== "done" ? result.reason : null) || "run_failed";
                   const detail = result.status !== "done" ? result.detail : undefined;
                   // The provider's own message (scrubbed, truncated), not just the reason.
-                  if (code === "model_error") return modelErrorFromProvider(detail);
+                  if (code === "model_error") {
+                    const modelError = modelErrorFromProvider(detail);
+                    // An explicit "off" the provider refuses is the caller's setting, not retried at another level.
+                    if (modelError.providerError === "reasoning_required" && cfg.thinkingLevel === "off") {
+                      return { ...modelError, code: "reasoning_required" };
+                    }
+                    return modelError;
+                  }
                   return {
                     code,
                     message: detail

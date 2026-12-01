@@ -128,16 +128,19 @@ function wrapped(): ProviderStreams {
   );
 }
 
-/** `undefined` is thinking level "off": pi-durable passes no `reasoning` then. */
-async function collect(reasoning: "high" | undefined) {
+/**
+ * No `reasoning` means no level was sent. On a model the catalog does not mark as reasoning that is an unset level
+ * (retried at low when refused); on a reasoning model it is an explicit "off" (never retried).
+ */
+async function collect(reasoning: "high" | undefined, modelReasoning = false) {
   const ctx = normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] });
-  const stream = wrapped().streamSimple(OR_MODEL, ctx, reasoning ? { reasoning } : {});
+  const stream = wrapped().streamSimple({ ...OR_MODEL, reasoning: modelReasoning }, ctx, reasoning ? { reasoning } : {});
   const events: AssistantMessageEvent[] = [];
   for await (const ev of stream) events.push(ev);
   return { events, result: await stream.result() };
 }
 
-test("a 400 'reasoning is mandatory' at reasoning off is retried once at low, and billed once", async () => {
+test("a 400 'reasoning is mandatory' with no level set is retried once at low, and billed once", async () => {
   const warn = console.warn;
   const logged: string[] = [];
   console.warn = (msg: unknown) => void logged.push(String(msg));
@@ -145,7 +148,7 @@ test("a 400 'reasoning is mandatory' at reasoning off is retried once at low, an
     const bodies = stubOpenRouter([() => reasoningError(), () => sse("answer")]);
     const { events, result } = await collect(undefined);
     assert.equal(bodies.length, 2);
-    assert.equal(bodies[0].reasoning?.effort, "none");
+    assert.equal(bodies[0].reasoning, undefined, "no level was set");
     assert.equal(bodies[1].reasoning?.effort, "low");
     assert.equal(result.stopReason, "stop");
     assert.equal(result.usage.input, 5);
@@ -178,6 +181,13 @@ test("a second refusal is not retried again, and an explicit level is never down
     bodies = stubOpenRouter([() => reasoningError()]);
     ({ result } = await collect("high"));
     assert.equal(bodies.length, 1, "a request that already reasons is not retried");
+    assert.equal(result.stopReason, "error");
+
+    // An explicit "off" on a reasoning model is sent as asked and fails; it is never raised to another level.
+    bodies = stubOpenRouter([() => reasoningError()]);
+    ({ result } = await collect(undefined, true));
+    assert.equal(bodies.length, 1, "explicit off is not retried");
+    assert.equal(bodies[0].reasoning?.effort, "none");
     assert.equal(result.stopReason, "error");
 
     bodies = stubOpenRouter([() => reasoningError("Invalid model id")]);

@@ -29,7 +29,7 @@ import { assertTenantScope, authenticateRequest } from "../../auth.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { hasKnownModelPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import type { AuthContext, Env, RunRecord } from "../../types.ts";
+import { ApiError, type AuthContext, type Env, type RunRecord } from "../../types.ts";
 import { CompatError, errorResponse, invalid, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import {
@@ -47,7 +47,7 @@ import {
   promptFromContent,
   redactAgentForRead,
   restoreRedactedMcpUrls,
-  runActiveMs,
+  sessionActiveSeconds,
   sessionAgentSnapshot,
   sumUsage,
   toolResultAnswer,
@@ -226,7 +226,11 @@ function boolParam(c: C, name: string): boolean {
 
 /** Where this tenant's `claude-*` models go (`modelRouteFor`). */
 async function modelRoute(cma: Cma): Promise<ModelRoute> {
-  const providers = await cma.tenant.listProviders().catch(() => []);
+  // A failed lookup is not "no key": it would route a BYOK tenant onto the platform's key.
+  const providers = await cma.tenant.listProviders().catch((error: unknown) => {
+    console.error(JSON.stringify({ event: "provider_key_lookup_failed", source: "compat:anthropic", error: error instanceof Error ? error.message : String(error) }));
+    throw new ApiError(503, "provider_key_lookup_failed", "Could not read this account's provider keys; try again");
+  });
   return modelRouteFor({
     tenantHasKey: providers.some((p) => p.provider === "anthropic"),
     platformHasKey: Boolean(cma.env.ANTHROPIC_API_KEY),
@@ -418,7 +422,7 @@ function isActive(state: SessionState): boolean {
 function renderSession(doc: SessionDoc, state: SessionState): Json {
   const s = doc.session;
   const created = Date.parse(s.created_at as string);
-  const active = state.runs.reduce((acc, r) => acc + runActiveMs(r), 0) / 1000;
+  const active = sessionActiveSeconds(state.runs);
   return {
     id: s.id,
     agent: redactAgentForRead(s.agent as Json),
@@ -429,7 +433,7 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
     metadata: s.metadata ?? {},
     outcome_evaluations: [],
     resources: [],
-    stats: { active_seconds: Math.round(active * 1000) / 1000, duration_seconds: Math.round((Date.now() - created) / 1000) },
+    stats: { active_seconds: active, duration_seconds: Math.round((Date.now() - created) / 1000) },
     // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle.
     status: isActive(state) ? "running" : "idle",
     title: s.title ?? null,

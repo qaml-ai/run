@@ -44,7 +44,10 @@ interface ImportOptions {
   assumeRole?: { roleArn: string; externalId?: string };
   include: { runtimes: Selector; harnesses: Selector; memories: Selector; gateways: Selector };
   modelMap: Record<string, string>;
+  /** The model for resources whose AgentCore model has no modelMap entry; without it such a resource fails. */
   defaultModel?: string;
+  /** Write placeholder instructions for a resource that declares none; without it such a resource fails. */
+  placeholderInstructions: boolean;
   sessionDefinition?: string;
   sessions: boolean;
   copyMcpHeaders: boolean;
@@ -272,6 +275,7 @@ export function parseImportRequest(raw: unknown): ImportOptions {
     include: { runtimes: selector(inc.runtimes, "runtimes"), harnesses: selector(inc.harnesses, "harnesses"), memories: selector(inc.memories, "memories"), gateways: selector(inc.gateways, "gateways") },
     modelMap,
     defaultModel: typeof b.defaultModel === "string" && b.defaultModel ? b.defaultModel : undefined,
+    placeholderInstructions: b.placeholderInstructions === true,
     sessionDefinition: slug(b.sessionDefinition, "sessionDefinition"),
     sessions: b.sessions !== false,
     copyMcpHeaders: b.copyMcpHeaders === true,
@@ -515,10 +519,36 @@ async function paginate(aws: AwsClient, limits: { pages: number }, report: Impor
   return items;
 }
 
-function modelFor(opts: ImportOptions, awsModel: string | undefined, report: ImportReport, resource: string): string | undefined {
+/** A resource the import refuses to write rather than fill with a guess (an unmapped model, no instructions). */
+export class ImportRefusal extends Error {
+  readonly code: "agentcore_model_unmapped" | "agentcore_instructions_missing";
+  constructor(code: "agentcore_model_unmapped" | "agentcore_instructions_missing", message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/**
+ * The camelRun model for an AgentCore model: its modelMap entry, else the explicit defaultModel. An unmapped model
+ * with no defaultModel fails the resource (agentcore_model_unmapped); it never becomes the tenant's default model.
+ * A resource that names no model gets defaultModel when given, else none (the definition then names no model).
+ */
+export function modelFor(opts: Pick<ImportOptions, "modelMap" | "defaultModel">, awsModel: string | undefined, report: ImportReport, resource: string): string | undefined {
   if (awsModel && opts.modelMap[awsModel]) return opts.modelMap[awsModel];
-  if (awsModel) report.manualSteps.push(`${resource}: model '${awsModel}' has no camelRun mapping; ${opts.defaultModel ? `used defaultModel ${opts.defaultModel}` : "the tenant default model is used"}. Pass modelMap to choose one.`);
+  if (awsModel && !opts.defaultModel) {
+    throw new ImportRefusal("agentcore_model_unmapped", `${resource}: model '${awsModel}' has no camelRun mapping. Pass modelMap (or defaultModel) to choose one.`);
+  }
+  if (awsModel) report.manualSteps.push(`${resource}: model '${awsModel}' has no camelRun mapping; used defaultModel ${opts.defaultModel}.`);
   return opts.defaultModel;
+}
+
+/** The resource's own instructions, else a placeholder only when placeholderInstructions is set. */
+export function instructionsFor(opts: Pick<ImportOptions, "placeholderInstructions">, declared: string | undefined, placeholder: string, resource: string): string {
+  if (declared) return declared;
+  if (!opts.placeholderInstructions) {
+    throw new ImportRefusal("agentcore_instructions_missing", `${resource}: declares no system prompt. Pass placeholderInstructions: true to import it with placeholder instructions.`);
+  }
+  return placeholder;
 }
 
 export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<ImportReport> {
@@ -533,7 +563,8 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   };
   const aws = new AwsClient(opts.credentials, opts.region, scrub);
   const fail = (step: string, err: unknown) => {
-    if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
+    if (err instanceof ImportRefusal) report.errors.push({ step, type: err.code, message: scrub.clean(err.message) });
+    else if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
     else if (err instanceof AwsError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
     else report.errors.push({ step, type: "InternalError", message: "Unexpected error" });
   };
@@ -639,10 +670,10 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           if (rt.authorizerConfiguration) report.manualSteps.push(`${resource}: inbound JWT authorizer (${JSON.stringify(((rt.authorizerConfiguration as JsonObject).customJWTAuthorizer as JsonObject | undefined)?.discoveryUrl ?? "custom")}) does not move. Callers use camelRun API keys, agent tokens or OAuth; pass your end user's id as \`actor\`.`);
           if (rt.networkConfiguration && ((rt.networkConfiguration as JsonObject).networkMode === "VPC")) report.cannotMove.push({ resource, what: "VPC network mode", reason: "camelRun agents run on the public internet; tools inside your VPC must be exposed (MCP over HTTPS) to be reachable" });
           if (env.otherNames.length) report.manualSteps.push(`${resource}: environment variables not copied (values withheld; may hold secrets): ${env.otherNames.join(", ")}. Store keys as camelRun provider keys (PUT /v2/providers/:provider) or MCP headers.`);
-          const config: Record<string, unknown> = {
-            instructions: env.instructions ?? `You are the ${name} agent, migrated from AWS Bedrock AgentCore runtime ${id}. Replace these instructions with your agent's system prompt.`,
-          };
           const model = modelFor(opts, env.model, report, resource);
+          const config: Record<string, unknown> = {
+            instructions: instructionsFor(opts, env.instructions, `You are the ${name} agent, migrated from AWS Bedrock AgentCore runtime ${id}. Replace these instructions with your agent's system prompt.`, resource),
+          };
           if (model) config.model = model;
           if (mcpSpecs.length) config.mcpServers = mcpSpecs;
           if (!env.instructions) report.manualSteps.push(`${resource}: no SYSTEM_PROMPT-style env var; set the definition's instructions to your agent's prompt.`);
@@ -696,10 +727,10 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           if (Array.isArray(h.skills) && h.skills.length) report.manualSteps.push(`${resource}: ${h.skills.length} harness skills (S3/git/path) were not fetched; upload them with PUT /v2/skills/:slug.`);
           if (h.hooks) report.cannotMove.push({ resource, what: "hooks", reason: "Lambda lifecycle hooks run on AWS; use camelRun tools with requiresApproval, or webhooks" });
           if (h.memory) report.manualSteps.push(`${resource}: harness memory configuration maps to the imported AgentCore memory; point your app at the camelRun Memory facade.`);
-          const config: Record<string, unknown> = {
-            instructions: system || `You are the ${name} agent, migrated from an AWS Bedrock AgentCore harness.`,
-          };
           const model = modelFor(opts, firstModel?.modelId as string | undefined, report, resource);
+          const config: Record<string, unknown> = {
+            instructions: instructionsFor(opts, system || undefined, `You are the ${name} agent, migrated from an AWS Bedrock AgentCore harness.`, resource),
+          };
           if (model) config.model = model;
           const merged = [...mcpServers, ...mcpSpecs.filter((g) => !mcpServers.some((m) => m.url === g.url))];
           if (merged.length) config.mcpServers = merged;

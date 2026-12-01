@@ -230,6 +230,12 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
           continue;
         }
         const plan = translateAssistant(assistant, translateOpts);
+        if (plan.modelMissing) {
+          // Never left to the runtime's default model: the caller chooses one.
+          note({ kind: "assistant", id: assistantId, reason: "langgraph_model_missing: the assistant names no model; pass modelMap or defaultModel. It, its threads and crons are not imported" });
+          skippedAssistants.add(assistantId);
+          continue;
+        }
         plans.set(assistantId, { ...plan, graphId });
         for (const n of plan.notes) note(n);
         if (opts.include.assistants && !opts.dryRun) {

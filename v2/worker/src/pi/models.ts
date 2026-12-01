@@ -582,8 +582,8 @@ const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
   "camelrun/default": DEFAULT_MODEL_ID,
   "camelrun/fast": "openrouter/meta/muse-ember",
   "camelrun/strong": "openrouter/google/gemini-4-carbon",
+  // Only camelrun/* and the bare name: a provider/ id is never aliased to another provider.
   "muse-ember": "openrouter/meta/muse-ember",
-  "meta/muse-ember": "openrouter/meta/muse-ember",
 };
 
 const OPENAI_COMPAT_DEFAULTS: Record<string, { api: Api; baseUrl: string }> = {
@@ -670,7 +670,13 @@ export function parsePiModelRef(
     return { provider: "gemini", modelId: expanded };
   }
   if (expanded.startsWith("grok-")) return { provider: "xai", modelId: expanded };
-  return { provider: "openai", modelId: expanded };
+  if (Object.hasOwn(OPENAI_MODELS, expanded)) return { provider: "openai", modelId: expanded };
+  // A bare id names no provider: never guess one (it used to become openai/<id>).
+  throw new ApiError(
+    400,
+    "model_provider_required",
+    `Model '${expanded}' names no provider; use provider/model-id, e.g. openai/${expanded} (see GET /v2/models)`,
+  );
 }
 
 export interface ResolvedAzureEndpoint {
@@ -1259,8 +1265,11 @@ export function wrapStreamsWithOverrides(
               failure.error.stopReason === "aborted";
             const requested = (attemptOptions as SimpleStreamOptions | undefined)?.reasoning;
             if (
+              // Only a level that was never set: a reasoning model with no level already runs at "low"
+              // (agentThinkingLevel), so no `reasoning` on a reasoning model means an explicit "off", which is
+              // never overridden (the run fails with reasoning_required).
               mode === "streamSimple" && !reasoningRetried && !emittedOutput && !aborted &&
-              requested === undefined && isReasoningRequiredError(errMsg)
+              requested === undefined && !attemptModel.reasoning && isReasoningRequiredError(errMsg)
             ) {
               reasoningRetried = true;
               reasoningRetryError = errMsg;

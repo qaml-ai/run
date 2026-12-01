@@ -3,7 +3,7 @@
  * `resources/beta/{agents,environments,sessions}`) and camelRun v2 agents, history and runs.
  * No I/O here: `routes.ts` reads camelRun state and passes it in.
  */
-import type { AgentUpsertInput, BuiltinSuite, CustomToolSpec, McpServerSpec, RunRecord } from "../../types.ts";
+import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec, type McpServerSpec, type RunRecord } from "../../types.ts";
 import { REDACTED, redactUrl } from "../../lib/redact.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
@@ -273,7 +273,9 @@ export interface ModelRoute {
 
 /**
  * Straight to Anthropic when the tenant has its own Anthropic key (BYOK, billed by Anthropic) or the platform has
- * `ANTHROPIC_API_KEY` (billed at the catalog price, so the ref must be priced); otherwise through OpenRouter.
+ * `ANTHROPIC_API_KEY` (billed at the catalog price, so the exact id must be priced). With neither there is no route:
+ * `claude-*` is refused with `anthropic_key_required` (OpenRouter is used only when the agent names
+ * `openrouter/anthropic/...` itself).
  */
 export function modelRouteFor(input: { tenantHasKey: boolean; platformHasKey: boolean; isPriced: (ref: string) => boolean }): ModelRoute {
   if (input.tenantHasKey) return { anthropicDirect: true };
@@ -283,21 +285,30 @@ export function modelRouteFor(input: { tenantHasKey: boolean; platformHasKey: bo
 
 /**
  * Managed Agents model id → camelRun model ref. Ids containing `/` are camelRun-native and pass through
- * (`mock/echo`, `azure/gpt-6.1-terra`, `openrouter/...`), which is how a migrated agent switches provider.
- * `claude-*` goes straight to Anthropic (`anthropic/<id>`, prompt-cached) when a key is there, else to the platform
- * OpenRouter route.
+ * (`mock/echo`, `azure/gpt-6.1-terra`, `openrouter/anthropic/...`), which is how a migrated agent opts into another
+ * provider. `claude-*` is `anthropic/<the same id>`, dated or not, never another id or provider: on the platform's key
+ * the exact id must be in the catalog (pi-ai lists the dated ids it prices), else `model_price_unknown`.
  */
 export function camelModelFor(modelId: string, route: boolean | ModelRoute): string {
   if (modelId.includes("/")) return modelId;
   const r: ModelRoute = typeof route === "boolean" ? { anthropicDirect: route } : route;
-  // claude-sonnet-4-5-20250929 → claude-sonnet-4-5.
-  const undated = modelId.replace(/-\d{8}$/, "");
-  if (r.anthropicDirect) {
-    if (!r.isPriced || r.isPriced(`anthropic/${modelId}`)) return `anthropic/${modelId}`;
-    if (undated !== modelId && r.isPriced(`anthropic/${undated}`)) return `anthropic/${undated}`;
+  if (!r.anthropicDirect) {
+    throw new ApiError(
+      400,
+      "anthropic_key_required",
+      `Model '${modelId}' needs an Anthropic key: add one (PUT /v2/providers/anthropic), or name ` +
+        `'openrouter/anthropic/...' to run it through OpenRouter`,
+    );
   }
-  // claude-opus-5-5 → anthropic/claude-opus-5.5 on OpenRouter.
-  return `openrouter/anthropic/${undated.replace(/-(\d+)-(\d+)$/, "-$1.$2")}`;
+  const ref = `anthropic/${modelId}`;
+  if (r.isPriced && !r.isPriced(ref)) {
+    throw new ApiError(
+      400,
+      "model_price_unknown",
+      `Model '${ref}' has no known price, so it cannot be billed to platform credits. Add your own Anthropic key to use it.`,
+    );
+  }
+  return ref;
 }
 
 const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
@@ -426,7 +437,8 @@ interface ToolClassifier {
 }
 
 export function toolClassifier(agent: Json): ToolClassifier {
-  const cfg = camelConfigFor(agent, { model: { anthropicDirect: false } });
+  // Only the tools matter here: the model is mapped (and checked) where the agent is configured.
+  const cfg = camelConfigFor(agent, { model: { anthropicDirect: true } });
   const customTools = new Set((cfg.tools ?? []).map((t) => t.name));
   const mcpServers = new Set(((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string));
   const approvals = cfg.approvalRequired ?? [];
@@ -579,7 +591,7 @@ export function buildSessionEvents(input: {
         id: `sevt_pf${tail!.seq}`,
         is_error: true,
         model_request_start_id: start.id,
-        model_usage: { cache_creation_input_tokens: 0, cache_read_input_tokens: 0, input_tokens: 0, output_tokens: 0 },
+        // The failed request's usage is not known: omitted, never reported as zeros.
         processed_at: iso(endedAt),
         type: "span.model_request_end",
       });
@@ -770,9 +782,21 @@ export function buildSessionEvents(input: {
 }
 
 /** A run's running time in ms: camelRun's agent time (`agentMs`), else its wall-clock span for runs that predate it. */
-export function runActiveMs(r: RunRecord, now = Date.now()): number {
+/** A run's agent time, or null when it has none recorded (wall clock is not agent time, so it is not used instead). */
+export function runActiveMs(r: RunRecord): number | null {
   if (typeof r.usage?.agentMs === "number" && Number.isFinite(r.usage.agentMs)) return Math.max(0, r.usage.agentMs);
-  return Math.max(0, (r.endedAt ?? now) - r.startedAt);
+  return null;
+}
+
+/** Sum of the runs' agent time, or null when any run has none recorded. */
+export function sessionActiveSeconds(runs: RunRecord[]): number | null {
+  let ms = 0;
+  for (const r of runs) {
+    const active = runActiveMs(r);
+    if (active === null) return null;
+    ms += active;
+  }
+  return Math.round(ms) / 1000;
 }
 
 /**
@@ -788,7 +812,6 @@ export function sumUsage(runs: RunRecord[]): Json {
   let cacheRead = 0;
   let cacheWrite = 0;
   let cost = 0;
-  let activeMs = 0;
   let searches = 0;
   let fetches = 0;
   for (const r of runs) {
@@ -799,12 +822,11 @@ export function sumUsage(runs: RunRecord[]): Json {
     cacheRead += read;
     cacheWrite += write;
     cost += r.usage?.costUsd ?? 0;
-    activeMs += runActiveMs(r);
     searches += r.usage?.webSearches ?? 0;
     fetches += (r.toolCalls ?? []).filter((t) => t.name === "web_fetch").length;
   }
   return {
-    active_seconds: Math.round(activeMs) / 1000,
+    active_seconds: sessionActiveSeconds(runs),
     cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: cacheWrite },
     cache_read_input_tokens: cacheRead,
     input_tokens: input,
