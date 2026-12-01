@@ -262,6 +262,8 @@ All in the example configs; you only change resource names.
 | `CAMELFS_CONTAINER_DO` | Durable Object `CamelfsContainerDO` + container | API | Required | The workspace container `bash` runs in. Missing: `compute_not_configured` |
 | `VOICE_CALL_DO` | Durable Object `VoiceCallDO` | API | Voice | Missing: `voice_unavailable` |
 | `AGENTCORE_DO` | Durable Object `AgentCoreDO` | API | AgentCore API | The AWS Bedrock AgentCore compatibility API |
+| `CHANNEL_DO` | Durable Object `ChannelDO` | API | Channels | Slack, Telegram and email channels. Missing: adapter channels answer `channels_unavailable` |
+| `CHANNEL_EMAIL` | Email Service `send_email` | API | Email channels | Replies of email channels; needs Cloudflare Email Service with the sending domain onboarded. Missing: `channel_email_not_configured`. Not in the example config: add `"send_email": [{ "name": "CHANNEL_EMAIL" }]` once the domain is onboarded |
 | `CODEMODE_SANDBOX` | Durable Object `CodemodeSandbox` (`script_name`) | API, codemode-sandbox | `codemode` | Defined by the codemode-sandbox Worker |
 | `MEDIA_BUCKET` | R2 | API | Required | Media, tool images, skills. Missing: `media_bucket_unconfigured` |
 | `CAMELFS_BUCKET` | R2 | API | Required | camelFS blobs and checkpoints |
@@ -320,6 +322,13 @@ need no key.
 | `AGENT_VOICE_SESSIONS_PER_TENANT` | var | built-in limit | Concurrent voice sessions per tenant |
 | `AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD` | var | none | USD per minute of an ElevenLabs call, plus the LLM's rate below. In the example config |
 | `AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD`, `AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD`, `AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD` | var | none | The LLM rates. A call whose rate is unset is unpriced and refused, never billed at another rate |
+
+### Channels
+
+| Var | Default | What it does |
+| --- | --- | --- |
+| `CHANNEL_EMAIL_DOMAIN` | none | The domains email channels receive mail on, comma separated; new addresses use the first. Route them to the API Worker with Email Routing |
+| `CHANNEL_PUBLIC_URL` | `VOICE_PUBLIC_URL`, else the request's origin | The origin of channel webhook URLs and Slack app manifests |
 
 ### Web search
 
@@ -435,7 +444,7 @@ Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`) or me
 `VOICE_OPENAI_BASE_URL`, `VOICE_ELEVENLABS_BASE_URL`, `MEDIA_OPENAI_BASE_URL`,
 `CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES`, `CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES`,
 `CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES`, `AGENTCORE_QUERY_STATS`, `CAMELFS_DEV_TOKEN`, `CAMELFS_CONTAINER_URL`,
-`CAMELFS_CONTAINER_TOKEN`, and on the ingress `GITHUB_WEB_URL`, `GITHUB_API_URL` and `GOOGLE_ISSUER`.
+`CAMELFS_CONTAINER_TOKEN`, `CHANNEL_TELEGRAM_API_URL`, `CHANNEL_SLACK_API_URL`, and on the ingress `GITHUB_WEB_URL`, `GITHUB_API_URL` and `GOOGLE_ISSUER`.
 
 ### Coming
 
