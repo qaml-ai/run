@@ -1,0 +1,56 @@
+/**
+ * Deploy gate (`.github/workflows/deploy.yml`): fails when a Worker about to deploy lacks a required secret or var
+ * from `worker/src/config-manifest.ts`, warns on a pending optional one. Run from `v2/`:
+ *
+ *   node --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress
+ *
+ * It reads each Worker's deployed secret and var names (never values) with the deploy's own CLOUDFLARE_API_TOKEN:
+ * `GET /accounts/:account/workers/scripts/:name/settings`, which `wrangler secret list` also calls for secrets but
+ * which also lists the dashboard vars that `keep_vars` preserves. The config's `vars` count as present, since this
+ * deploy applies them.
+ */
+import { readFileSync } from "node:fs";
+import { CONFIG_MANIFEST, checkWorkerConfig, parseJsonc } from "../worker/src/config-manifest.ts";
+
+const NAMED_TYPES = new Set(["secret_text", "plain_text", "json"]);
+
+async function deployedNames(account: string, token: string, worker: string): Promise<string[] | null> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${worker}/settings`;
+  const res = await fetch(url, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) });
+  if (res.status === 404) return null;
+  const body = (await res.json().catch(() => null)) as { success?: boolean; result?: { bindings?: Array<{ name: string; type: string }> } } | null;
+  if (!res.ok || !body?.success || !Array.isArray(body.result?.bindings)) {
+    throw new Error(`Reading ${worker}'s settings failed: HTTP ${res.status}`);
+  }
+  return body.result.bindings.filter((b) => NAMED_TYPES.has(b.type)).map((b) => b.name);
+}
+
+const account = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
+if (!account || !token) {
+  console.log("::error::CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required");
+  process.exit(1);
+}
+let failed = false;
+for (const worker of process.argv.slice(2)) {
+  const manifest = CONFIG_MANIFEST[worker];
+  if (!manifest) {
+    console.log(`::error::${worker} is not in worker/src/config-manifest.ts`);
+    failed = true;
+    continue;
+  }
+  const names = await deployedNames(account, token, worker);
+  if (!names) {
+    console.log(`::warning::${worker} is not deployed yet; its config was not checked`);
+    continue;
+  }
+  const config = parseJsonc(readFileSync(manifest.config, "utf8"));
+  const vars = Object.keys((config.vars as Record<string, unknown> | undefined) ?? {});
+  const { errors, warnings, notices } = checkWorkerConfig(worker, [...names, ...vars]);
+  for (const line of notices) console.log(`::notice::${line}`);
+  for (const line of warnings) console.log(`::warning::${line}`);
+  for (const line of errors) console.log(`::error::${line}`);
+  console.log(`${worker}: ${errors.length} missing required, ${warnings.length} missing optional`);
+  if (errors.length) failed = true;
+}
+process.exit(failed ? 1 : 0);

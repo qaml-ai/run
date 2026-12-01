@@ -1,0 +1,209 @@
+# Production monitoring
+
+In November 2026 production ran for days without `OPENROUTER_API_KEY`. Every Claude model failed for tenants
+without their own key, `web_search` returned nothing, and nothing alerted. Four checks now cover that kind of gap:
+
+| Check | Where | Catches |
+|---|---|---|
+| Config manifest and deploy gate | `worker/src/config-manifest.ts`, `scripts/check-deployed-config.ts`, deploy.yml | a secret or var that code reads and production lacks, before a deploy |
+| Deep health | `GET /v2/health/deep`, the ops Health tab | a key that is set but rejected, out of credit, or pointing at a missing deployment |
+| Synthetic canary | `worker/src/canary.ts`, cron every 15 minutes | a customer-visible path that fails, end to end |
+| Analytics alerts | `worker/src/canary.ts`, same cron | real tenants' runs failing on platform keys |
+
+## Config manifest and deploy gate
+
+`worker/src/config-manifest.ts` lists every secret and var of `camelrun-v2-prod`, `camelrun-v2-ingress`,
+`camelrun-v2-codemode-sandbox` and `camelrun-v2-svg-renderer`: required or optional, what it powers, and where its
+value lives. It has names only, never values.
+
+- `tests/config-manifest.test.ts` scans each Worker's sources for `env.X` and the `Env` interfaces. It fails when
+  code reads a name the manifest does not list (and the Wrangler config does not bind), and when the manifest lists a
+  name no code mentions. A new `env.X` therefore needs a manifest entry in the same change.
+- Before any Worker ships, deploy.yml runs `scripts/check-deployed-config.ts` for each Worker it is about to deploy.
+  The script reads the deployed secret and var names with the deploy's `CLOUDFLARE_API_TOKEN`
+  (`GET /accounts/:account/workers/scripts/:name/settings`: the secrets `wrangler secret list` shows plus the
+  dashboard vars that `keep_vars` keeps) and adds the config's `vars`. A missing required name fails the deploy
+  (`::error::`). A missing optional entry with `pending` is a `::warning::`. A name that is set but unread is a
+  `::notice::`, as is a test-only setting present in production.
+- Run it by hand with a read-only token: `cd v2 && CLOUDFLARE_ACCOUNT_ID=85bbd288051330fb51ee1c86031a299b node
+  --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress`.
+
+Production on 2026-12-01 has every required name. These are pending: they warn now and should become required.
+
+| Worker | Name | State | Make it required when |
+|---|---|---|---|
+| prod | `OPS_ABUSE_ALERT_TENANT_ID` | missing: no abuse, canary or analytics alert reaches anyone | the ops alert tenant exists (below) |
+| prod | `CANARY_TENANT_KEY` | missing: the canary does not run | the canary tenant exists (below) |
+| prod | `CF_ANALYTICS_API_TOKEN` | missing: analytics alerts do not run | it is set (below) |
+| prod | `EXA_API_KEY` | missing (account out of credit); search falls through to Brave | the Exa account has credit again |
+| prod | `CONSOLE_SESSION_SECRET` | missing: scan login on this Worker stays off although `SCAN_LOGIN_*` are set | scan login is meant to work |
+| prod | `GEMINI_API_KEY` | set | `gemini/*` is offered on platform credit |
+| prod, ingress | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | set | signup depends on Turnstile |
+
+Set but unread (remove when convenient): prod `CAMELFS_INTERNAL_SECRET`, `CAMELFS_SELF_URL`, `DEFAULT_AGENT_ENGINE`,
+`CAMELFS_URL` (test-only); ingress `LEGACY_*` (9 vars), `SCAN_LOGIN_IPS`, `SCAN_LOGIN_SECRET`.
+
+## Deep health
+
+`GET /v2/health/deep` with `X-Admin-Key` answers 200 when everything is healthy and 503 otherwise:
+
+```json
+{
+  "ok": false,
+  "checkedAt": "2026-12-01T10:00:00.000Z",
+  "ageMs": 41000,
+  "providers": [
+    { "family": "openrouter", "label": "OpenRouter", "configured": true, "status": "failed", "httpStatus": 401, "latencyMs": 120, "detail": "HTTP 401: key rejected" },
+    { "family": "gemini", "label": "Gemini", "configured": false, "status": "not_configured" }
+  ],
+  "bindings": { "BROWSER": true, "IMAGES": true, "CAMELFS_CONTAINER_DO": true, "CODEMODE_SANDBOX": true, "EVENTS_QUEUE": true },
+  "config": { "missingRequired": [], "missingPending": ["OPS_ABUSE_ALERT_TENANT_ID"] }
+}
+```
+
+- Families: Azure Sol and Luna (a 16-token response from `gpt-6.1-terra` and `gpt-6-luna`, so a missing deployment
+  shows as `deployment not found`), OpenAI and Anthropic (models list), OpenRouter (`/api/v1/key`), Gemini (models
+  list), ElevenLabs (`/v1/user/subscription`), Stripe (`/v1/balance`; a 403 from a restricted key counts as valid),
+  and the web search providers.
+- The probes run at most once per 10 minutes per isolate; `?refresh=1` at most once a minute. Concurrent callers
+  share one run, and nothing runs them on ordinary requests. Only the search probes cost money (one search each,
+  about $0.013 per refresh).
+- The report has names, statuses and a short cause. It never has a key or an upstream body.
+- The ops dashboard Health tab (`/ops`, System checks) shows the same report: one check per provider, a
+  "Worker config" check and a "Bindings" check. The ops MCP `health` tool returns them too.
+
+## Synthetic canary
+
+Every 15 minutes the production Worker's cron trigger (`triggers.crons` in `worker/wrangler.production.jsonc`) runs,
+as the canary tenant, through the same routes a customer calls:
+
+- every tick: `POST /v2/runs` with "Reply with the single word OK." on `camelrun/default` (Azure Sol),
+  `camelrun/fast`, `camelrun/strong` (OpenRouter), `anthropic/claude-haiku-5-5`,
+  `openrouter/anthropic/claude-haiku-5.5` and `azure/gpt-6-luna` (`maxSteps: 1`, `spendLimitUsd: 0.02` each), and
+  one `POST /v2/decisions`;
+- the first tick of each hour, also: a `web_search` agent run that must answer with a result URL, a `bash` agent run
+  that must echo a nonce, and a Managed Agents session turn through `/anthropic/v1` (agent `camelrun-canary` on
+  `claude-haiku-5-5`, session deleted afterwards). Agent runs use `azure/gpt-6-luna` and `spendLimitUsd: 0.05`.
+
+Each check writes a `canary_check` row to `camelrun_runs_prod` (`blob3` = `canary:<check>`, `blob5` = completed or
+failed, `blob7` = error code, `blob8` = message, `double1` = ms, `double6` = USD). A tick with any failure sends one
+`ops.canary_failed` alert listing the failed checks. The alert repeats every 15 minutes while a check fails.
+
+It runs in the production Worker, so it reuses its Analytics Engine binding and its alert path. It does not exercise
+the ingress or DNS, and it cannot report the Worker itself being down. The deploy smoke check covers that, and an
+external uptime check on `https://run.camelai.com/v2/health` should too.
+
+**Cost.** About $0.25 a day for the per-tick calls (mostly `camelrun/strong`), and about $0.35 a day for the hourly
+agent checks (search $0.005–0.007, workspace VM about $0.004, models under $0.003). That is about $0.60 a day, under
+$20 a month. The canary tenant's prepaid balance is the hard bound: it has no top-up, so when it runs out every check
+fails with `insufficient_credits` and alerts. (`monthlyCapUsd` is stored but not enforced.)
+
+### Set up the canary tenant (a human, once)
+
+From `v2/`, with `ADMIN_SECRET` loaded from `camelrun/v2/production/worker` (never echo it):
+
+```sh
+# 1. Create the tenant: operator kind, $30 credit (about 7 weeks), room for the parallel checks.
+curl -fsS -X POST https://run.camelai.com/v2/admin/tenants \
+  -H "X-Admin-Key: $ADMIN_SECRET" -H 'content-type: application/json' \
+  -d '{"name":"camelrun-canary","kind":"operator","initialCreditsUsd":30,"concurrencyLimit":16}' \
+  > "$TMPDIR/canary.json"                      # holds apiKey: do not cat it
+
+# 2. Keep the key in Secrets Manager and give it to the Worker as CANARY_TENANT_KEY.
+jq -r .apiKey "$TMPDIR/canary.json" | aws secretsmanager create-secret --region us-west-2 \
+  --name camelrun/v2/production/canary --description "camelRun v2 synthetic canary tenant key" \
+  --secret-string file:///dev/stdin
+jq -r .apiKey "$TMPDIR/canary.json" | npx wrangler secret put CANARY_TENANT_KEY -c worker/wrangler.production.jsonc
+jq -r .tenantId "$TMPDIR/canary.json"         # note the tenant id for top-ups
+rm -f "$TMPDIR/canary.json"
+```
+
+The cron trigger ships with the next deploy of `camelrun-v2-prod`; until the secret exists each tick returns at once.
+Check it after 15 minutes:
+
+```sql
+SELECT blob3 AS name, blob5 AS status, blob7 AS code, count() AS n
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' HOUR AND blob1 = 'canary_check'
+GROUP BY name, status, code ORDER BY name LIMIT 50
+```
+
+Top up: `curl -fsS -X POST https://run.camelai.com/v2/billing/credits -H "X-Admin-Key: $ADMIN_SECRET" -H
+'content-type: application/json' -d '{"tenantId":"<canary tenant>","amountUsd":30,"refId":"canary-topup-<date>"}'`.
+Stop it: `npx wrangler secret delete CANARY_TENANT_KEY -c worker/wrangler.production.jsonc`. Exclude the canary
+tenant (`index1`) from product queries; its runs are real runs.
+
+## Alerts
+
+Canary and analytics alerts go where abuse alerts go: the webhooks of the ops alert tenant (`OPS_ABUSE_ALERT_TENANT_ID`),
+delivered through the events queue with retries and signed like every camelRun webhook (`X-CamelRun-Signature`). Each
+alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers Logs.
+
+| Event | Sent when | `data` |
+|---|---|---|
+| `ops.canary_failed` | a canary tick had a failed check | `tick`, `failed: [{ check, model, httpStatus, code, detail }]`, `passed` |
+| `ops.analytics_alert` | a failure class reached its threshold in the last 15 minutes | `tick`, `window`, `spikes: [{ class, count, threshold, models }]` |
+| `tenant.suspension_detected`, `tenant.suspended`, `tenant.vm_recovery_required` | abuse controls (`docs/SIGNUP_ABUSE.md`) | as before |
+
+### Set up the ops alert tenant (a human, once)
+
+```sh
+# 1. A tenant whose only job is to own the alert webhooks.
+curl -fsS -X POST https://run.camelai.com/v2/admin/tenants -H "X-Admin-Key: $ADMIN_SECRET" \
+  -H 'content-type: application/json' -d '{"name":"camelrun-ops-alerts","kind":"operator","initialCreditsUsd":0}' \
+  > "$TMPDIR/ops.json"
+# 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL, or a camelRun channel) to the alerts.
+curl -fsS -X POST https://run.camelai.com/v2/webhooks -H "Authorization: Bearer $(jq -r .apiKey "$TMPDIR/ops.json")" \
+  -H 'content-type: application/json' \
+  -d '{"url":"https://<receiver>","events":["ops.canary_failed","ops.analytics_alert","tenant.suspension_detected","tenant.suspended","tenant.vm_recovery_required"]}'
+# 3. Point the Worker at it (a dashboard var, kept by keep_vars), then remove the temp file.
+#    Dashboard: Workers > camelrun-v2-prod > Settings > Variables > OPS_ABUSE_ALERT_TENANT_ID = <tenantId>
+rm -f "$TMPDIR/ops.json"
+```
+
+The receiver gets camelRun's envelope (`{ id, type, tenantId, createdAt, data }`), not a Slack message. Slack's
+incoming webhooks need a `text` field, so put a Slack workflow or a small relay in between.
+
+### Backstop that does not depend on the Worker: a Cloudflare custom alert
+
+Cloudflare Alerts (formerly Notifications) can alert on an Analytics Engine SQL query (custom alerts, beta on
+2026-12-01). In the dashboard, Notifications > Create > custom alert on `camelrun_runs_prod`, every 15 minutes, with
+a webhook or email destination:
+
+```sql
+SELECT count() AS failed FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '30' MINUTE AND blob1 = 'canary_check' AND blob5 = 'failed'
+```
+
+Alert when `failed > 0`. Add a second condition for silence (the canary stopped): `blob1 = 'canary_check'` count
+over 60 minutes `= 0`. If custom alerts are not available on the account, set the same query up in the ops
+receiver, or rely on the webhook path.
+
+### Analytics alerts
+
+With `CF_ANALYTICS_API_TOKEN` set (Account Analytics: Read; the token in AWS Secrets Manager
+`camel-bots/CF_ANALYTICS_API_TOKEN` has that scope), every tick queries the last 15 minutes of `run_failed` and
+`model_stream_error` on platform keys (`blob10 != 'byok'`, the canary tenant excluded):
+
+```sql
+SELECT blob7 AS code, blob8 AS summary, blob6 AS model, SUM(_sample_interval) AS n
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '15' MINUTE
+  AND blob1 IN ('run_failed', 'model_stream_error')
+  AND blob10 != 'byok'
+GROUP BY code, summary, model
+ORDER BY n DESC
+LIMIT 500
+```
+
+| Class | Matches | Alert at (per 15 min) |
+|---|---|---|
+| `missing_provider_key` | error code `missing_provider_key` | 3 |
+| `model_price_unknown` | error code `model_price_unknown` | 5 |
+| `provider_auth` | message with 401, unauthorized, invalid or incorrect API key | 3 |
+| `provider_credit` | message with 402, payment required, insufficient credits or quota (not the tenant's own `insufficient_credits`) | 1 |
+| `deployment_not_found` | message with `DeploymentNotFound` | 1 |
+
+Set it: `aws secretsmanager get-secret-value --region us-west-2 --secret-id camel-bots/CF_ANALYTICS_API_TOKEN
+--query SecretString --output text | npx wrangler secret put CF_ANALYTICS_API_TOKEN -c worker/wrangler.production.jsonc`.
+Thresholds live in `ANALYTICS_ALERT_THRESHOLDS` (`worker/src/canary.ts`).

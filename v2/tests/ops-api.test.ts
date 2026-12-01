@@ -278,6 +278,20 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   const tenantsCheck = health.checks.find((c) => c.key === "tenants_registry");
   assert.equal(tenantsCheck?.status, "ok");
   assert.equal(tenantsCheck?.value, "3 / 3");
+  // GET /v2/health/deep in the Health tab: no platform keys here, so every provider is "Not configured" and the
+  // missing required config is named.
+  assert.equal(health.checks.find((c) => c.key === "provider_openrouter")?.value, "Not configured");
+  const configCheck = health.checks.find((c) => c.key === "config_manifest");
+  assert.equal(configCheck?.status, "bad");
+  assert.match(configCheck!.detail, /OPENROUTER_API_KEY/);
+  assert.equal((await worker.fetch("https://ops-api.test/v2/health/deep")).status, 401, "deep health is admin-only");
+  const deepRes = await adminReq("/v2/health/deep");
+  assert.equal(deepRes.status, 503, "required config is missing");
+  const deep = (await deepRes.json()) as { ok: boolean; providers: Array<{ family: string; status: string }>; config: { missingRequired: string[] } };
+  assert.equal(deep.ok, false);
+  assert.ok(deep.providers.every((p) => p.status === "not_configured"));
+  assert.ok(deep.config.missingRequired.includes("ANTHROPIC_API_KEY"));
+  assert.ok(!JSON.stringify(deep).includes(ADMIN_KEY) && !JSON.stringify(deep).includes(VAULT_SECRET));
 
   // 9. Check /v2/admin/ops/mcp (clean empty response without errors)
   const mcpRes = await adminReq("/v2/admin/ops/mcp?days=30");

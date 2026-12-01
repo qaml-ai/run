@@ -142,6 +142,10 @@ dependencies and builds, the expected concurrent VM load, and restoring a
 committed workspace after a container restart (`vm_lost` → fresh boot from the
 committed head).
 
+The deploy fails when a Worker lacks a required secret or var from `worker/src/config-manifest.ts`; add a name there
+when code starts reading it. `GET /v2/health/deep`, the 15-minute canary and the alerts are in
+[docs/MONITORING.md](docs/MONITORING.md).
+
 After deployment, verify `/v2` and `/v2/health` report the v2 Worker and that
 `/v2/repos` rejects an unauthenticated request. Test an authenticated v2 repo
 write, first command, live edit, stop, and restart with a test tenant, and that
