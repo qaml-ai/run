@@ -56,9 +56,13 @@ export function PasswordForm({
     }
   }
 
+  const errorDisplay = error && secondary
+    ? `${error} Signed up with GitHub or Google? Use those buttons above.`
+    : error || undefined;
+
   return (
     <form onSubmit={submit} className="grid gap-4">
-      <ErrorAlert error={error || undefined} title="Sign-in failed" className="mb-0" />
+      <ErrorAlert error={errorDisplay} title="Sign-in failed" className="mb-0" />
       <div className="grid gap-1.5">
         <Label htmlFor="email">Email</Label>
         <Input

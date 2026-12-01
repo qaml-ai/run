@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BillingBalance, BillingBanner } from "../web/components/billing-banner";
 import { BillingPage } from "../web/pages/billing";
 
 function renderBilling() {
@@ -69,5 +70,33 @@ describe("credit checkout", () => {
     expect(screen.getByRole("status").textContent).toContain("Credit appears after Stripe confirms payment");
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(window.location.search).toBe("");
+  });
+
+  it("leads with starter credit, displays server monthSpendUsd and own-key compute credit, and suppresses empty-balance alarms", () => {
+    const starterBilling = {
+      balanceUsd: 0,
+      starterCreditUsd: 1,
+      starterCreditModel: "azure/gpt-6-luna",
+      infraCreditUsd: 5,
+      monthlyCapUsd: 1000,
+      monthSpendUsd: 4.25,
+      busyAgents: { busy: 0, limit: 250 },
+      usage: [{ day: new Date().toISOString().slice(0, 10), model: "azure/gpt-6-luna", runsCount: 1, inputTokens: 10, outputTokens: 5, vmMs: 0, costUsd: 0.01 }],
+    };
+    render(
+      <>
+        <BillingBanner billing={starterBilling} />
+        <BillingBalance billing={starterBilling} />
+        <BillingPage
+          me={{ tenantId: "tnt_1", tenant: "tnt_1", name: "Acme", balanceUsd: 0, starterCreditUsd: 1, tier: "pro", busyAgents: { active: 0, limit: 250 } }}
+          billing={{ data: starterBilling, error: undefined, loading: false, reload: async () => {} }}
+        />
+      </>,
+    );
+    expect(screen.queryByText(/Your balance is empty/i)).toBeNull();
+    expect(screen.getAllByText("$1.00").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("$5.00")).toBeTruthy();
+    expect(screen.getByText("Own-key compute credit")).toBeTruthy();
+    expect(screen.getByText("$4.25")).toBeTruthy();
   });
 });

@@ -13,6 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { FirstRunPanel } from "@/components/brand";
 import { ConfirmButton, CopyButton, ErrorAlert, PageHeader } from "@/components/common";
 import { api, formatAgo, formatTime, useApi, type ApiToken } from "@/lib/api";
+import { userTokens } from "@/lib/onboarding";
 
 function CreateTokenDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const [name, setName] = useState("");
@@ -102,7 +103,8 @@ export function TokensPage({ tenant }: { tenant: string }) {
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string>();
 
-  const tokens = tokensRes.data?.tokens;
+  const rawTokens = tokensRes.data?.tokens;
+  const tokens = rawTokens ? userTokens(rawTokens) : undefined;
 
   return (
     <>
@@ -130,7 +132,7 @@ export function TokensPage({ tenant }: { tenant: string }) {
           title="No API keys"
           action={<PixelButton size="hero" onClick={() => setCreating(true)}>New key</PixelButton>}
         >
-          Your application uses a key to create and run agents on CamelRun v2. Create one to connect it.
+          Your application uses a key to create and run agents on camelRun v2. Create one to connect it.
         </FirstRunPanel>
       ) : (
         <div className="bg-card border">

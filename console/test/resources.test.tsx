@@ -16,18 +16,38 @@ afterEach(() => {
 });
 
 describe("v2 console resource pages", () => {
-  it("renders TokensPage from /console/v2/tokens", async () => {
+  it("renders TokensPage from /console/v2/tokens and hides internal console session keys", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
         json({
-          tokens: [{ id: "key_1", name: "Backend", prefix: "cr_live_tnt_1.abc_1234...", scopes: ["*"], createdAt: Date.now(), lastUsedAt: null }],
+          tokens: [
+            { id: "key_sess", name: "console-session", prefix: "cr_live_tnt_1.sess_0000...", scopes: ["*"], current: true, createdAt: Date.now(), lastUsedAt: Date.now() },
+            { id: "key_1", name: "Backend", prefix: "cr_live_tnt_1.abc_1234...", scopes: ["*"], current: false, createdAt: Date.now(), lastUsedAt: null },
+          ],
         }),
       ),
     );
     render(<TokensPage tenant="tnt_1234567890abcdef" />);
     expect(await screen.findByText("Backend")).toBeTruthy();
     expect(screen.getByText("cr_live_tnt_1.abc_1234...")).toBeTruthy();
+    expect(screen.queryByText("console-session")).toBeNull();
+  });
+
+  it("shows the No API keys empty state when only the console session token exists", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        json({
+          tokens: [
+            { id: "key_sess", name: "console-session", prefix: "cr_live_tnt_1.sess_0000...", scopes: ["*"], current: true, createdAt: Date.now(), lastUsedAt: Date.now() },
+          ],
+        }),
+      ),
+    );
+    render(<TokensPage tenant="tnt_1234567890abcdef" />);
+    expect(await screen.findByText("No API keys")).toBeTruthy();
+    expect(screen.queryByText("console-session")).toBeNull();
   });
 
   it("renders ModelsPage from /console/v2/providers and /console/v2/models", async () => {

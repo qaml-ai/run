@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ErrorAlert, LearnMore } from "@/components/common";
 import { api, formatCost, formatNumber, formatUsd, type Billing, type LedgerEntry, type Me, type useApi } from "@/lib/api";
+import { Link } from "@/lib/router";
 
 const KIND_LABELS: Record<string, string> = {
   grant: "Credit grant",
@@ -132,9 +133,15 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
     setReturned(null);
   }
   const monthPrefix = new Date().toISOString().slice(0, 7);
-  const monthSpend = (data?.usage ?? [])
+  const fallbackMonthSpend = (data?.usage ?? [])
     .filter(u => u.day.startsWith(monthPrefix))
     .reduce((sum, u) => sum + u.costUsd, 0);
+  const monthSpend = data?.monthSpendUsd ?? fallbackMonthSpend;
+  const starterCredit = Math.max(0, data?.starterCreditUsd ?? 0);
+  const starterModel = data?.starterCreditModel ?? "azure/gpt-6-luna";
+  const infraCredit = Math.max(0, data?.infraCreditUsd ?? 0);
+  const starterHero = !!data && data.balanceUsd <= 0 && starterCredit > 0;
+  const formatCap = (usd: number) => `$${usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const entries = data?.recent ?? [];
   const tier = data?.tier ?? me.tier;
 
@@ -146,7 +153,8 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
           <Button onClick={() => setAddingCredit(true)}><Plus />Add credit</Button>
         </div>
         <p className="text-muted-foreground mt-2 text-sm">
-          Prepaid credit for model usage and Firecracker VM time. <LearnMore page="pricing" />
+          Prepaid credit for model tokens, running agent time (<span className="font-mono">$0.05/hr</span> while active; idle is free), and sandboxes.{" "}
+          <LearnMore page="pricing" />
         </p>
       </header>
       <ErrorAlert error={billing.error} />
@@ -162,17 +170,59 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
         <Skeleton className="h-64 w-full" />
       ) : (
         <>
-          <section className="pb-7">
-            <h2 className="text-muted-foreground text-xs">Balance</h2>
+          <section className="pb-6">
+            <h2 className="text-muted-foreground text-xs">{starterHero ? "Starter credit" : "Prepaid balance"}</h2>
             <p className="mt-1 font-mono text-[44px] leading-tight font-medium tracking-tight">
-              {formatUsd(data.balanceUsd)}
+              {formatUsd(starterHero ? starterCredit : data.balanceUsd)}
             </p>
             <p className="text-muted-foreground mt-2 text-sm">
-              {formatCost(monthSpend)} spent this month · monthly cap {formatUsd(data.monthlyCapUsd)}
+              {starterHero ? (
+                <>
+                  Covers <span className="font-mono">{starterModel}</span> runs ·{" "}
+                  <span className="font-mono">{formatUsd(data.balanceUsd)}</span> prepaid balance ·{" "}
+                  <span className="font-mono">{formatCost(monthSpend)}</span> spent this month
+                </>
+              ) : (
+                <>
+                  <span className="font-mono">{formatCost(monthSpend)}</span> spent this month ·{" "}
+                  {data.monthlyCapUsd > 0 ? <>monthly cap <span className="font-mono">{formatCap(data.monthlyCapUsd)}</span></> : "no monthly cap"}
+                </>
+              )}
             </p>
           </section>
 
-          <section className="border-t py-5">
+          {(starterCredit > 0 || infraCredit > 0) && (
+            <section className="border-t py-6">
+              <h2 className="text-sm font-semibold">Included credits</h2>
+              <dl className="mt-3 divide-y">
+                {starterCredit > 0 && (
+                  <div className="flex items-baseline justify-between gap-4 py-3 text-sm first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <dt className="font-medium">Starter credit</dt>
+                      <dd className="text-muted-foreground mt-0.5 text-xs">
+                        Covers tokens, agent time, and sandboxes on <span className="font-mono">{starterModel}</span>. Add credit to unlock all platform models.
+                      </dd>
+                    </div>
+                    <dd className="shrink-0 font-mono text-sm font-medium tabular-nums">{formatUsd(starterCredit)}</dd>
+                  </div>
+                )}
+                {infraCredit > 0 && (
+                  <div className="flex items-baseline justify-between gap-4 py-3 text-sm first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <dt className="font-medium">Own-key compute credit</dt>
+                      <dd className="text-muted-foreground mt-0.5 text-xs">
+                        Covers running agent time and sandboxes when using your own provider key on{" "}
+                        <Link className="underline underline-offset-4" to="models">Models &amp; keys</Link>.
+                      </dd>
+                    </div>
+                    <dd className="shrink-0 font-mono text-sm font-medium tabular-nums">{formatUsd(infraCredit)}</dd>
+                  </div>
+                )}
+              </dl>
+            </section>
+          )}
+
+          <section className="border-t py-6">
             <div className="flex items-center gap-3">
               <h2 className="text-sm font-semibold">Usage tier</h2>
               <Badge variant="secondary">{tier}</Badge>
@@ -191,7 +241,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
             )}
           </section>
 
-          <section className="mt-7 border-t pt-6">
+          <section className="border-t py-6">
             <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-sm font-semibold">Activity</h2>
               <p className="text-muted-foreground text-xs">Recent credit ledger entries</p>
