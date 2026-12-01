@@ -24,7 +24,7 @@ import {
   verifyAdminHeader,
 } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { CamelfsBlobGateway, CamelfsContainerDO } from "./camelfs/container-do.ts";
+import { CamelfsBlobGateway, CamelfsContainerDO, getWarmPoolManager } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
@@ -223,6 +223,23 @@ app.get("/v2/internal/camelfs/lineages/:lineage/vms", async (c) => {
   const limit = Number(c.req.query("limit") ?? "") || undefined;
   const vms = await getCamelfsLineageStub(c.env, lineage).listVms({ limit });
   return c.json({ vms });
+});
+
+/** Warm container pool: target, ready/starting slots, hits, misses and hit rate (`camelfs/container-do.ts`). */
+app.get("/v2/internal/camelfs/warm-pool", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) {
+    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  }
+  return c.json(await getWarmPoolManager(c.env).poolStats());
+});
+
+/** Starts the pool's refill loop now (it also starts on the first VM boot after a deploy). */
+app.post("/v2/internal/camelfs/warm-pool/kick", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) {
+    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  }
+  await getWarmPoolManager(c.env).poolKick();
+  return c.json(await getWarmPoolManager(c.env).poolStats());
 });
 
 app.get("/v2/internal/camelfs/lineages/:lineage/storage", async (c) => {

@@ -110,6 +110,17 @@ export interface Env {
   CAMELFS_BACKEND?: "http" | "cloudflare";
   /** `off` stops booting a bash agent's workspace VM at run start (`PiAgentEngine.prewarmVm`). */
   CAMELFS_VM_PREWARM?: string;
+  /** `on` (default) or `off`: both workspace prewarms (run start and Managed Agents session creation). `vmPrewarmEnabled`. */
+  CAMELFS_PREWARM?: string;
+  /** Warm container pool target (`camelfs/container-do.ts`): unset = 2, `0` = off, at most 20. */
+  WARM_POOL_SIZE?: string;
+  /** Optional Durable Object location hint for the warm pool manager and its slot containers (e.g. `wnam`). */
+  CAMELFS_WARM_POOL_LOCATION?: string;
+  /**
+   * Seconds an idle VM stays paused (tenant processes stopped, workspace kept) after its idle timeout before it is
+   * stopped (`CamelfsLineageDO.alarm`). Unset or `0` = stop at the idle timeout, as before; at most 540.
+   */
+  CAMELFS_VM_KEEPWARM_S?: string;
   CAMELFS_URL?: string;
   CAMELFS_SIGNING_KEY?: string;
   CAMELFS_DEV_TOKEN?: string;

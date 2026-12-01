@@ -129,7 +129,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
             CAMELFS_BACKEND: "cloudflare",
             ALLOW_MOCK_MODELS: "1",
             CAMELFS_URL: "",
-            CAMELFS_CONTAINER_URL: containerUrl,
+            WARM_POOL_SIZE: "0", CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             DEFAULT_MODEL: "mock/default",

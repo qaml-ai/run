@@ -3,6 +3,7 @@ import { getTenantStub } from "../tenant-do.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
+import { recordCamelRunAnalytics } from "../analytics.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -18,6 +19,7 @@ import type {
 } from "../camelfs.ts";
 import {
   callContainerDaemon,
+  claimWarmContainer,
   destroyContainerInstance,
   EXEC_CALL_GRACE_MS,
   PROXY_MAX_TIMEOUT_MS,
@@ -87,6 +89,8 @@ interface VmRow {
   abuse_stop_requested: number;
   /** Until when a dispatched command keeps this VM busy (0 = idle); durable, unlike activeExecs. */
   busy_until: number;
+  /** When the idle reaper paused it for keep-warm (0 = not paused). See CamelfsLineageDO.pauseIdleVm. */
+  paused_at: number;
 }
 
 interface ContainerDeltaResponse {
@@ -121,6 +125,7 @@ export interface CamelFsVmRow {
   syncFailures: number;
   execInFlight: boolean;
   busyUntil: number;
+  pausedAt: number;
 }
 
 interface ContainerExecResponse {
@@ -171,6 +176,18 @@ export const MAX_EXEC_TIMEOUT_S = Math.floor((PROXY_MAX_TIMEOUT_MS - EXEC_CALL_G
 // A stop whose final workspace sync fails keeps the VM (and its uncommitted files) and retries from
 // the alarm after this delay, up to STOP_SYNC_MAX_FAILURES times before the VM is stopped anyway.
 const STOP_SYNC_RETRY_MS = 60_000;
+/**
+ * Keep-warm ceiling. An idle VM paused for keep-warm is stopped at most this long after its idle timeout: it must go
+ * before CamelfsContainerDO's orphan alarm (10 minutes without a call) and before its ref lease (600 s from boot).
+ */
+const MAX_KEEPWARM_S = 540;
+
+/** CAMELFS_VM_KEEPWARM_S: unset or 0 = off (stop at the idle timeout); otherwise seconds, at most MAX_KEEPWARM_S. */
+export function vmKeepWarmMs(env: Pick<Env, "CAMELFS_VM_KEEPWARM_S">): number {
+  const n = Number(env.CAMELFS_VM_KEEPWARM_S ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(Math.floor(n), MAX_KEEPWARM_S) * 1000;
+}
 const STOP_SYNC_MAX_FAILURES = 5;
 // A failed async outbox flush retries from the alarm after this delay.
 const OUTBOX_RETRY_MS = 5_000;
@@ -222,8 +239,29 @@ export interface CamelFsLineageStorageStats {
 }
 
 /** One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs. */
-function logVmBoot(vmId: string, reused: boolean, marks: Record<string, number>, totalMs: number): void {
-  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused, ...marks, totalMs }));
+/**
+ * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs, and one
+ * Analytics Engine point (`vm_boot`: status hit | miss | off | reused, durationMs = totalMs) for the warm-pool hit rate:
+ *   SELECT blob5 AS result, count() AS boots, quantileWeighted(0.5)(double1, _sample_interval) AS p50_ms
+ *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
+ */
+function logVmBoot(
+  env: Env,
+  boot: { vmId: string; tenantId: string; holder: string; reused: boolean },
+  marks: Record<string, number>,
+  totalMs: number,
+  warmPool?: "hit" | "miss" | "off",
+): void {
+  const { vmId, reused } = boot;
+  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused, ...(warmPool ? { warmPool } : {}), ...marks, totalMs }));
+  recordCamelRunAnalytics(env.ANALYTICS, {
+    event: "vm_boot",
+    tenantId: boot.tenantId,
+    agentId: boot.holder,
+    runId: vmId,
+    status: reused ? "reused" : warmPool ?? "off",
+    durationMs: totalMs,
+  });
 }
 
 function isVmLostError(err: unknown): boolean {
@@ -410,6 +448,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("abuse_stop_requested")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN abuse_stop_requested INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!vmColumns.has("paused_at")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN paused_at INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -1935,7 +1976,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // before handing the same vmId back; a lost VM is marked and replaced by a fresh boot.
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
-          await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
+          // A keep-warm VM is resumed now (and admitted again): a command is about to use it.
+          if (existing.paused_at) await this.resumePausedVm(existing);
+          else await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
             `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?, idle_timeout_s = ?
@@ -1948,7 +1991,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           );
           await this.scheduleReapAlarm();
           lap("reuseMs");
-          logVmBoot(existing.vm_id, true, marks, Date.now() - requestedAt);
+          logVmBoot(this.env, { vmId: existing.vm_id, tenantId: meta.tenant_id, holder, reused: true }, marks, Date.now() - requestedAt);
           return {
             vmId: existing.vm_id,
             lineage: meta.lineage,
@@ -1982,12 +2025,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
     const tree = await this.getTreeFast(lease.tree);
     lap("leaseMs");
-    const vmId = encodeVmId(meta.lineage);
+    // A warm-pool slot (already started, never mounted) makes this boot only a mount. A miss boots cold, as before.
+    const warm = await claimWarmContainer(this.env);
+    lap("poolClaimMs");
+    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
     try {
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
       lap("admitVmMs");
     } catch (error) {
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch });
+      // A claimed slot never returns to the pool: destroy it rather than leave it running unowned.
+      if (warm.result === "hit") await destroyContainerInstance(this.env, vmId).catch(() => {});
       throw error;
     }
 
@@ -2036,7 +2084,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       lease.expiresAt,
     );
     await this.scheduleReapAlarm();
-    logVmBoot(vmId, false, marks, Date.now() - requestedAt);
+    logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
 
     return {
       vmId,
@@ -2143,6 +2191,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     this.beginExec(vmId);
     try {
+      // Busy from here, so the reaper cannot pause it again while it resumes.
+      if (vm.paused_at) await this.resumePausedVm(vm);
       return await this.execVmLocked(vm, execId, req);
     } finally {
       this.endExec(vmId);
@@ -2599,6 +2649,68 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Keep-warm, instead of a stop at the idle timeout: commit the workspace (as a stop would, so the repo view is the
+   * same), stop the tenant's processes (`/pause`, SIGSTOP: no CPU, nothing runs unbilled), and close its abuse VM-time
+   * accounting, so a paused VM does not count as running time. The container and its workspace stay for up to
+   * CAMELFS_VM_KEEPWARM_S; the next command resumes it (`resumePausedVm`), else the reaper stops it. Returns false
+   * when it could not pause (logged), and the caller stops the VM as before.
+   */
+  private async pauseIdleVm(vmId: string): Promise<boolean> {
+    if (this.stopping.has(vmId)) return true;
+    const run = (async () => {
+      const vm = this.getVmRow(vmId);
+      if (!vm || vm.state !== "running" || vm.paused_at || vm.abuse_stop_requested || this.isVmBusy(vm, Date.now())) return true;
+      const staged = await this.collectWorkspaceDelta(vmId);
+      if (staged.updates.length > 0) {
+        await this.commitStagedDelta(vmId, `agent:${vm.holder}`, "vm idle: workspace checkpoint", staged);
+      }
+      await callContainerDaemon(this.env, vmId, "/pause", "POST", { vmId });
+      const now = Date.now();
+      this.sql.exec(`UPDATE vms SET paused_at = ? WHERE vm_id = ? AND state = 'running'`, now, vmId);
+      await getTenantStub(this.env, this.requireLineage().tenant_id).finishAbuseVm(vmId);
+      console.log(JSON.stringify({ event: "camelfs_vm_paused", vmId, idleMs: now - vm.last_active_at, keepWarmMs: vmKeepWarmMs(this.env) }));
+      return true;
+    })();
+    this.stopping.set(vmId, run);
+    try {
+      return await run;
+    } catch (err) {
+      console.warn(JSON.stringify({
+        event: "camelfs_vm_pause_failed",
+        vmId,
+        error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+      }));
+      return false;
+    } finally {
+      this.stopping.delete(vmId);
+    }
+  }
+
+  /**
+   * The next command on a keep-warm VM: admit it again as running VM time (new-tenant quotas, suspension), then
+   * continue its processes. A refused admission stops the VM and fails the command with that error.
+   */
+  private async resumePausedVm(vm: VmRow): Promise<void> {
+    const pausedMs = Date.now() - vm.paused_at;
+    const meta = this.requireLineage();
+    try {
+      await getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vm.vm_id, meta.lineage);
+    } catch (err) {
+      await this.stopVmInternal(vm.vm_id, true, { force: true }).catch(() => {});
+      throw err;
+    }
+    try {
+      await callContainerDaemon(this.env, vm.vm_id, "/resume", "POST", { vmId: vm.vm_id });
+    } catch (err) {
+      if (isVmUnavailableError(err)) await this.markVmLost(vm.vm_id, "keep-warm resume found no VM session");
+      throw err;
+    }
+    this.sql.exec(`UPDATE vms SET paused_at = 0, last_active_at = ? WHERE vm_id = ?`, Date.now(), vm.vm_id);
+    vm.paused_at = 0;
+    console.log(JSON.stringify({ event: "camelfs_vm_resumed", vmId: vm.vm_id, pausedMs }));
+  }
+
   /** Operator recovery keeps the workspace and resumes paused commands. */
   async resumeVmAfterAbuse(vmId:string):Promise<void> {
     const inProgress=this.stopping.get(vmId);
@@ -2860,12 +2972,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       syncFailures: vm.sync_failures ?? 0,
       execInFlight: this.isVmBusy(vm, Date.now()),
       busyUntil: vm.busy_until ?? 0,
+      pausedAt: vm.paused_at ?? 0,
     }));
   }
 
   private async scheduleReapAlarm(): Promise<void> {
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested, sync_failures FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested, sync_failures, paused_at FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
@@ -2874,6 +2987,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       busy_until: number;
       abuse_stop_requested: number;
       sync_failures: number;
+      paused_at: number;
     }>;
     const now = Date.now();
     let nextAt = Number.POSITIVE_INFINITY;
@@ -2896,7 +3010,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         continue;
       }
       if (vm.lease_expires_at > 0) nextAt = Math.min(nextAt, vm.lease_expires_at);
-      if (vm.idle_timeout_s > 0) nextAt = Math.min(nextAt, vm.last_active_at + vm.idle_timeout_s * 1000);
+      if (vm.paused_at) nextAt = Math.min(nextAt, vm.paused_at + vmKeepWarmMs(this.env));
+      else if (vm.idle_timeout_s > 0) nextAt = Math.min(nextAt, vm.last_active_at + vm.idle_timeout_s * 1000);
     }
     if (Number.isFinite(nextAt)) {
       // One alarm per DO: never push out an earlier one (an outbox retry, a pending reap).
@@ -2912,7 +3027,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const now = Date.now();
     const running = this.sql
-      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested, sync_failures FROM vms WHERE state = 'running'`)
+      .exec(`SELECT vm_id, last_active_at, idle_timeout_s, lease_expires_at, busy_until, abuse_stop_requested, sync_failures, paused_at FROM vms WHERE state = 'running'`)
       .toArray() as unknown as Array<{
       vm_id: string;
       last_active_at: number;
@@ -2921,13 +3036,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       busy_until: number;
       abuse_stop_requested: number;
       sync_failures: number;
+      paused_at: number;
     }>;
     for (const vm of running) {
       if(vm.abuse_stop_requested && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) continue;
       if (this.isVmBusy(vm, now) && !vm.abuse_stop_requested) continue;
       const leaseExpired = vm.lease_expires_at > 0 && now >= vm.lease_expires_at;
       const idleExpired = vm.idle_timeout_s > 0 && now - vm.last_active_at >= vm.idle_timeout_s * 1000;
-      if (vm.abuse_stop_requested || leaseExpired || idleExpired) {
+      const keepWarmMs = vmKeepWarmMs(this.env);
+      if (!vm.abuse_stop_requested && !leaseExpired && idleExpired && !vm.paused_at && keepWarmMs > 0) {
+        // Keep-warm: pause instead of stopping, so the next command skips a cold boot. Stopped later (below).
+        if (await this.pauseIdleVm(vm.vm_id)) continue;
+      }
+      const keepWarmOver = Boolean(vm.paused_at) && now - vm.paused_at >= keepWarmMs;
+      if (vm.abuse_stop_requested || leaseExpired || (idleExpired && (!vm.paused_at || keepWarmOver))) {
         await this.stopVmInternal(vm.vm_id, true, { reap: true }).catch((err) => {
           console.error("camelfs: reaper stop failed", vm.vm_id, err instanceof Error ? err.message : String(err));
           // The row still looks reapable, so without a backoff the alarm would retry at 1 Hz

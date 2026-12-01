@@ -1,7 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { decodeVmLineage, getObject } from "./objects.ts";
+import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
 
 declare global {
   namespace Cloudflare {
@@ -45,6 +45,74 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
 const CONTAINER_ORPHAN_IDLE_MS = 10 * 60_000;
 const CONTAINER_ORPHAN_DESTROY_RETRY_MS = 60_000;
 
+/**
+ * Warm pool. Each CamelfsContainerDO runs at most one container for one VM, and a VM boot used to cold-start its
+ * container (2-12 s). A small pool of containers already started and healthy, but never mounted, lets a boot skip
+ * that: the boot claims a slot (`claimWarmContainer`), names its VM after it (`encodeVmId(lineage, slot)`) and only
+ * mounts. Slots are single-use: a claimed slot leaves the pool, binds to its one VM (`initializeLineage`) and is
+ * destroyed with it; a fresh slot replaces it. An unclaimed slot holds nothing of any tenant.
+ *
+ * One manager instance (`WARM_POOL_MANAGER`) of this class keeps the slot list and refills it by alarm. Cost: at most
+ * WARM_POOL_SIZE idle containers (standard-1: 4 GiB memory and 8 GB disk billed while running, CPU only when active,
+ * about $0.038 an hour each at list price), plus one replacement per claim.
+ */
+export const WARM_POOL_MANAGER = "warm-pool:default";
+const ROLE_KEY = "role-v1";
+const POOL_STATE_KEY = "pool-state-v1";
+const SLOT_PREFIX = "slot:";
+const STATS_KEY = "pool-stats-v1";
+const POOL_TICK_MS = 60_000;
+const POOL_START_TIMEOUT_MS = 3 * 60_000;
+/** Recycle an unclaimed slot after this long so a deploy's new image reaches the pool. */
+const POOL_MAX_AGE_MS = 30 * 60_000;
+const POOL_MAX_SIZE = 20;
+const DEFAULT_POOL_SIZE = 2;
+
+interface PoolSlotRow {
+  state: "starting" | "ready";
+  createdAt: number;
+  readyAt?: number;
+}
+
+/** WARM_POOL_SIZE: unset is the default (2), 0 turns the pool off, at most POOL_MAX_SIZE. Anything else is off, loudly. */
+export function warmPoolTarget(env: Pick<Env, "WARM_POOL_SIZE">): number {
+  const raw = env.WARM_POOL_SIZE;
+  if (raw === undefined || raw === "") return DEFAULT_POOL_SIZE;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    console.error(JSON.stringify({ event: "camelfs_warm_pool_config_invalid", value: String(raw).slice(0, 40), using: 0 }));
+    return 0;
+  }
+  return Math.min(n, POOL_MAX_SIZE);
+}
+
+function poolLocation(env: Pick<Env, "CAMELFS_WARM_POOL_LOCATION">): DurableObjectNamespaceGetDurableObjectOptions | undefined {
+  const hint = env.CAMELFS_WARM_POOL_LOCATION?.trim();
+  return hint ? { locationHint: hint as DurableObjectLocationHint } : undefined;
+}
+
+/**
+ * A ready warm-pool slot for a VM boot, or null: a miss (pool empty) or the pool is off. Never throws: a manager that
+ * cannot answer counts as a miss for this boot, and the error is logged.
+ */
+export async function claimWarmContainer(env: Env): Promise<{ result: "hit"; slot: string; readyAgeMs: number } | { result: "miss" | "off" }> {
+  const ns = env.CAMELFS_CONTAINER_DO;
+  if (!ns || warmPoolTarget(env) === 0) return { result: "off" };
+  try {
+    const claimed = await ns.get(ns.idFromName(WARM_POOL_MANAGER), poolLocation(env)).poolClaim();
+    return claimed ? { result: "hit", ...claimed } : { result: "miss" };
+  } catch (err) {
+    console.error(JSON.stringify({ event: "camelfs_warm_pool_claim_failed", error: String(err).slice(0, 300) }));
+    return { result: "miss" };
+  }
+}
+
+export function getWarmPoolManager(env: Env) {
+  const ns = env.CAMELFS_CONTAINER_DO;
+  if (!ns) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_CONTAINER_DO is not configured");
+  return ns.get(ns.idFromName(WARM_POOL_MANAGER), poolLocation(env));
+}
+
 /** Default bound on one proxied daemon call; execs pass their own (timeout + grace). */
 const PROXY_DEFAULT_TIMEOUT_MS = 90_000;
 export const PROXY_MAX_TIMEOUT_MS = 20 * 60_000;
@@ -56,16 +124,195 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private starting?: Promise<Awaited<ReturnType<CamelfsContainerDO["startContainer"]>>>;
   private blobInterceptorRegistered = false;
 
-  /** Called by the trusted Worker, never by a request originating inside the container. */
+  /**
+   * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
+   * (and so one lineage) for its whole life: a container is single-use, and a second VM is refused. A warm-pool
+   * container must have been started by the pool and never bound before.
+   */
   async initializeLineage(vmId: string): Promise<void> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
-    if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(vmId))) {
+    if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
       throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
+    }
+    const bound = await this.ctx.storage.get<string>("bound-vm-v1");
+    if (bound && bound !== vmId) {
+      throw new ApiError(409, "container_already_used", "A container serves one VM only; this one already served another");
+    }
+    if (!bound && vmPoolSlot(vmId) && (await this.ctx.storage.get<string>(POOL_STATE_KEY)) !== "ready") {
+      throw new ApiError(409, "pool_slot_not_ready", "This warm-pool container was not started by the pool");
     }
     const previous = await this.ctx.storage.get<string>("blob-lineage-v1");
     if (previous && previous !== lineage) throw new Error("Container lineage cannot change");
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
+    if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed" });
+  }
+
+  // ---- Warm pool: one slot container ----
+
+  /**
+   * Starts this container for the warm pool: running and healthy, never mounted, bound to no VM or lineage, so it holds
+   * no tenant's data and its blob gateway serves nothing. Only the pool manager calls it, once per slot.
+   */
+  async warmStart(key: string): Promise<{ bootMs: number }> {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (!ns || !/^pool-[0-9a-f]{16}$/.test(key) || !this.ctx.id.equals(ns.idFromName(key))) {
+      throw new ApiError(400, "invalid_pool_slot", "Pool slot identity does not match this container");
+    }
+    if ((await this.ctx.storage.get(POOL_STATE_KEY)) || (await this.ctx.storage.get("bound-vm-v1"))) {
+      throw new ApiError(409, "pool_slot_used", "A warm-pool slot is started once");
+    }
+    await this.ctx.storage.put(POOL_STATE_KEY, "starting");
+    const t0 = Date.now();
+    if (this.env.CAMELFS_CONTAINER_URL) {
+      // Local daemon override (tests): the router starts one daemon per container key on its first request.
+      await this.overrideHealthz(key);
+    } else {
+      await this.ensureStarted({ enableInternet: true });
+    }
+    await this.ctx.storage.put(POOL_STATE_KEY, "ready");
+    await this.armOrphanAlarm();
+    return { bootMs: Date.now() - t0 };
+  }
+
+  /** The pool manager's liveness check of an unclaimed slot; re-arms the orphan alarm. False once claimed or gone. */
+  async poolHeartbeat(key: string): Promise<boolean> {
+    if ((await this.ctx.storage.get(POOL_STATE_KEY)) !== "ready" || (await this.ctx.storage.get("bound-vm-v1"))) return false;
+    let alive: boolean;
+    if (this.env.CAMELFS_CONTAINER_URL) alive = await this.overrideHealthz(key).then(() => true, () => false);
+    else alive = Boolean(this.ctx.container?.running);
+    if (alive) await this.armOrphanAlarm();
+    return alive;
+  }
+
+  /** Destroys an unclaimed slot the pool no longer wants (trimmed, aged out or dead). A claimed one is not touched. */
+  async poolDiscard(): Promise<void> {
+    if ((await this.ctx.storage.get("bound-vm-v1"))) return;
+    await this.ctx.storage.put(POOL_STATE_KEY, "discarded");
+    await this.destroyContainer();
+  }
+
+  private async overrideHealthz(key: string): Promise<void> {
+    const base = this.env.CAMELFS_CONTAINER_URL!.replace(/\/+$/, "");
+    const res = await fetch(`${base}/healthz`, {
+      headers: { "X-Camel-Vm-Id": key, "X-Camelfs-Daemon-Token": this.env.CAMELFS_CONTAINER_TOKEN ?? "" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    await res.body?.cancel().catch(() => {});
+    if (!res.ok) throw new ApiError(502, "container_start_failed", `local daemon /healthz answered ${res.status}`);
+  }
+
+  // ---- Warm pool: the manager (one instance, WARM_POOL_MANAGER) ----
+
+  /**
+   * Hands out the oldest ready slot, or null (a miss: the caller boots cold, as before the pool). Each slot is handed out
+   * once: its row is deleted here, and the container refuses a second VM. Any claim, hit or miss, schedules a refill.
+   */
+  async poolClaim(): Promise<{ slot: string; readyAgeMs: number } | null> {
+    await this.ctx.storage.put(ROLE_KEY, "pool");
+    const target = warmPoolTarget(this.env);
+    const slots = await this.poolSlots();
+    const ready = [...slots.entries()].filter(([, s]) => s.state === "ready").sort((a, b) => (a[1].readyAt ?? 0) - (b[1].readyAt ?? 0));
+    const stats = await this.poolStatsRaw();
+    let out: { slot: string; readyAgeMs: number } | null = null;
+    if (ready.length > 0) {
+      const [slot, row] = ready[0]!;
+      await this.ctx.storage.delete(`${SLOT_PREFIX}${slot}`);
+      stats.hits++;
+      out = { slot, readyAgeMs: Date.now() - (row.readyAt ?? Date.now()) };
+    } else {
+      stats.misses++;
+    }
+    await this.ctx.storage.put(STATS_KEY, stats);
+    if (target > 0 || slots.size > 0) await this.armPoolAlarm(Date.now() + 50);
+    return out;
+  }
+
+  /** Counters since `since` (the manager's first claim; they never reset). Analytics `vm_boot` has the windowed rate. */
+  async poolStats(): Promise<{ target: number; ready: number; starting: number; hits: number; misses: number; hitRate: number | null; startFailures: number; since: number | null }> {
+    const slots = [...(await this.poolSlots()).values()];
+    const s = await this.poolStatsRaw();
+    const total = s.hits + s.misses;
+    return {
+      target: warmPoolTarget(this.env),
+      ready: slots.filter((x) => x.state === "ready").length,
+      starting: slots.filter((x) => x.state === "starting").length,
+      hits: s.hits,
+      misses: s.misses,
+      hitRate: total > 0 ? s.hits / total : null,
+      startFailures: s.startFailures,
+      since: s.since ?? null,
+    };
+  }
+
+  /** Starts the pool's refill loop without a claim (an operator, or a deploy hook). */
+  async poolKick(): Promise<void> {
+    await this.ctx.storage.put(ROLE_KEY, "pool");
+    await this.armPoolAlarm(Date.now() + 50);
+  }
+
+  private async poolSlots(): Promise<Map<string, PoolSlotRow>> {
+    const rows = await this.ctx.storage.list<PoolSlotRow>({ prefix: SLOT_PREFIX });
+    return new Map([...rows].map(([k, v]) => [k.slice(SLOT_PREFIX.length), v]));
+  }
+
+  private async poolStatsRaw(): Promise<{ hits: number; misses: number; startFailures: number; since?: number }> {
+    return (await this.ctx.storage.get<{ hits: number; misses: number; startFailures: number; since?: number }>(STATS_KEY)) ??
+      { hits: 0, misses: 0, startFailures: 0, since: Date.now() };
+  }
+
+  private async armPoolAlarm(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** Refill to the target, drop dead or aged slots, trim extras; every POOL_TICK_MS while the pool has a target. */
+  private async poolAlarm(): Promise<void> {
+    const target = warmPoolTarget(this.env);
+    const ns = this.env.CAMELFS_CONTAINER_DO!;
+    const now = Date.now();
+    const slotStub = (slot: string) => ns.get(ns.idFromName(poolContainerKey(slot)), poolLocation(this.env));
+    const drop = async (slot: string, reason: string) => {
+      await this.ctx.storage.delete(`${SLOT_PREFIX}${slot}`);
+      await slotStub(slot).poolDiscard().catch((err: unknown) => {
+        console.error(JSON.stringify({ event: "camelfs_warm_pool_discard_failed", slot, reason, error: String(err).slice(0, 200) }));
+      });
+    };
+    let slots = await this.poolSlots();
+    for (const [slot, row] of slots) {
+      if (row.state === "starting" && now - row.createdAt > POOL_START_TIMEOUT_MS) await drop(slot, "start_timeout");
+      else if (row.state === "ready" && now - (row.readyAt ?? row.createdAt) > POOL_MAX_AGE_MS) await drop(slot, "aged");
+      else if (row.state === "ready" && !(await slotStub(slot).poolHeartbeat(poolContainerKey(slot)).catch(() => false))) {
+        // A claim may have taken it while the heartbeat was in flight; only drop a row that is still there.
+        if (await this.ctx.storage.get(`${SLOT_PREFIX}${slot}`)) await drop(slot, "dead");
+      }
+    }
+    slots = await this.poolSlots();
+    const ready = [...slots.entries()].filter(([, s]) => s.state === "ready").sort((a, b) => (a[1].readyAt ?? 0) - (b[1].readyAt ?? 0));
+    for (let extra = slots.size - target; extra > 0 && ready.length > 0; extra--) await drop(ready.shift()![0], "trim");
+    const deficit = target - (await this.poolSlots()).size;
+    const starts: Promise<void>[] = [];
+    for (let i = 0; i < deficit; i++) {
+      const slot = randomHex16();
+      await this.ctx.storage.put(`${SLOT_PREFIX}${slot}`, { state: "starting", createdAt: Date.now() } satisfies PoolSlotRow);
+      starts.push((async () => {
+        try {
+          const { bootMs } = await slotStub(slot).warmStart(poolContainerKey(slot));
+          const row = await this.ctx.storage.get<PoolSlotRow>(`${SLOT_PREFIX}${slot}`);
+          if (row?.state === "starting") await this.ctx.storage.put(`${SLOT_PREFIX}${slot}`, { ...row, state: "ready", readyAt: Date.now() });
+          console.log(JSON.stringify({ event: "camelfs_warm_pool_start", slot, bootMs }));
+        } catch (err) {
+          await this.ctx.storage.delete(`${SLOT_PREFIX}${slot}`);
+          const stats = await this.poolStatsRaw();
+          stats.startFailures++;
+          await this.ctx.storage.put(STATS_KEY, stats);
+          console.error(JSON.stringify({ event: "camelfs_warm_pool_start_failed", slot, error: String(err).slice(0, 300) }));
+          await slotStub(slot).poolDiscard().catch(() => {});
+        }
+      })());
+    }
+    await Promise.all(starts);
+    if (target > 0 || (await this.poolSlots()).size > 0) await this.armPoolAlarm(Date.now() + POOL_TICK_MS);
   }
 
   /** A protected hook also lets local tests exercise the real loopback binding without a VM. */
@@ -252,6 +499,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * the instance is not billed until the platform evicts it.
    */
   async alarm(): Promise<void> {
+    if ((await this.ctx.storage.get(ROLE_KEY)) === "pool") return this.poolAlarm();
     const container = this.ctx.container;
     if (!container?.running) return;
     console.warn(
@@ -333,7 +581,8 @@ export async function callContainerDaemon<T>(
   let status: number;
   let text: string;
 
-  const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+  const containerKey = containerKeyForVm(vmId);
+  const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKey));
   // Bind before the VM can start fetching. Later exec/collect/ack calls keep the immutable
   // binding and need no additional inter-DO RPC on their request path.
   if (containerStub && path === "/mount") await containerStub.initializeLineage(vmId);
@@ -347,7 +596,8 @@ export async function callContainerDaemon<T>(
       method,
       headers: {
         ...(bodyStr !== undefined ? { "Content-Type": "application/json" } : {}),
-        "X-Camel-Vm-Id": vmId,
+        // The local router starts one daemon per container, as production runs one container per DO.
+        "X-Camel-Vm-Id": containerKey,
         "X-Camelfs-Daemon-Token": env.CAMELFS_CONTAINER_TOKEN,
       },
       body: bodyStr,
@@ -409,7 +659,7 @@ async function readDaemonResponseText(res: Response): Promise<string> {
 
 export async function destroyContainerInstance(env: Env, vmId: string): Promise<void> {
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
-    const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
+    const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKeyForVm(vmId)));
     await (stub as unknown as CamelfsContainerDO).destroyContainer();
   }
 }

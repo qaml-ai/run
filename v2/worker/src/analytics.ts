@@ -11,9 +11,13 @@ export type CamelRunAnalyticsEventName =
   | "alarm_job_failing"
   | "alarm_job_dropped"
   | "browser_ms_unreported"
-  | "canary_check";
+  | "canary_check"
+  /** A workspace VM boot: status is its warm-pool result (hit, miss, off) or `reused`; durationMs is the boot's total. */
+  | "vm_boot";
 
-export type CamelRunAnalyticsStatus = "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created";
+export type CamelRunAnalyticsStatus =
+  | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
+  | "hit" | "miss" | "off" | "reused";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -53,6 +57,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   alarm_job_dropped: "error",
   browser_ms_unreported: "error",
   canary_check: "completed",
+  vm_boot: "miss",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */

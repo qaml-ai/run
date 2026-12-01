@@ -1066,7 +1066,7 @@ export default {
         DEFAULT_MODEL: "mock/default",
         CAMELFS_BACKEND: "cloudflare",
         ALLOW_MOCK_MODELS: "1",
-        CAMELFS_CONTAINER_URL: daemonUrl,
+        WARM_POOL_SIZE: "0", CAMELFS_CONTAINER_URL: daemonUrl,
         CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
       },
       r2_buckets: [

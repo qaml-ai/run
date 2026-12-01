@@ -103,7 +103,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
             CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",
             CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "1",
             CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",
-            CAMELFS_CONTAINER_URL: containerUrl,
+            WARM_POOL_SIZE: "0", CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             DEFAULT_MODEL: "mock/default",
           },

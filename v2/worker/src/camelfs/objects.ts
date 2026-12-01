@@ -431,15 +431,45 @@ export function grepTextLines(
   return false;
 }
 
-export function encodeVmId(lineage: string): string {
+/**
+ * A VM id names its lineage and a random suffix. A VM booted on a warm-pool container (see container-do.ts) carries
+ * that container's slot in the suffix (`p<16 hex>`), so every daemon call finds the container without a lookup.
+ */
+export function encodeVmId(lineage: string, poolSlot?: string): string {
   const bytes = encoder.encode(lineage);
   let b64 = "";
   for (const b of bytes) b64 += String.fromCharCode(b);
   const linB64 = btoa(b64).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  if (poolSlot !== undefined) {
+    if (!POOL_SLOT_RE.test(poolSlot)) throw new Error("invalid warm pool slot");
+    return `vm_${linB64}_p${poolSlot}`;
+  }
+  return `vm_${linB64}_${randomHex16()}`;
+}
+
+const POOL_SLOT_RE = /^[0-9a-f]{16}$/;
+
+export function randomHex16(): string {
   const rand = new Uint8Array(8);
   crypto.getRandomValues(rand);
-  const hex = Array.from(rand, (x) => x.toString(16).padStart(2, "0")).join("");
-  return `vm_${linB64}_${hex}`;
+  return Array.from(rand, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** The container name of a warm-pool slot. Never a VM id: it has no lineage. */
+export function poolContainerKey(slot: string): string {
+  return `pool-${slot}`;
+}
+
+/** The pool slot a VM was booted on, or null for a VM that cold-started its own container. */
+export function vmPoolSlot(vmId: string): string | null {
+  const suffix = vmId.slice(vmId.lastIndexOf("_") + 1);
+  return suffix.length === 17 && suffix[0] === "p" && POOL_SLOT_RE.test(suffix.slice(1)) ? suffix.slice(1) : null;
+}
+
+/** The CamelfsContainerDO name that runs a VM: its pool slot's container, else the VM id itself (cold boot). */
+export function containerKeyForVm(vmId: string): string {
+  const slot = vmPoolSlot(vmId);
+  return slot ? poolContainerKey(slot) : vmId;
 }
 
 export function decodeVmLineage(vmId: string): string | null {
