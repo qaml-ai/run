@@ -331,7 +331,7 @@ A session that is not multi-agent has one thread, the primary thread `sthr_<sess
 `POST /anthropic/v1/_camelrun/import` (a camelRun extension, `*` key):
 
 ```json
-{ "anthropic_api_key": "sk-ant-…", "include_archived": false, "session_ids": ["sesn_…"], "dry_run": false }
+{ "anthropic_api_key": "sk-ant-…", "include_archived": false, "session_ids": ["sesn_…"], "dry_run": false, "copy_files": false }
 ```
 
 The importer calls Anthropic's API with the customer's key and copies these objects with **their original ids**,
@@ -354,9 +354,39 @@ A session continues with full context on its next `user.message`. Tool uses stil
 dropped, so the transcript ends on a complete turn. Objects that already exist are skipped, so it is safe to
 re-run. MCP servers whose URL fails the SSRF guard are dropped with a warning.
 
-The report lists what was imported, skipped and failed, plus `needs_reentry` (vaults, whose credentials are
-write-only at Anthropic; sessions that used vaults; sessions with mounted resources) and `warnings` (dropped
-Anthropic prebuilt skills, multiagent configs, MCP servers).
+`copy_files: true` also copies the files each session wrote to `/mnt/session/outputs/`, the only part of a session
+container Anthropic's API exposes (`GET /v1/files?scope_id=<session id>`, then `GET /v1/files/<id>/content`), into a
+workspace repo made for the imported session (`POST /v2/repos`, one `POST /v2/repos/:id/write` per file, then the
+agent's `repoId`), at `/workspace/outputs/<name>`. Limits: 8 MiB per file, 100 files per session, 32 MiB per request.
+Files Anthropic marks not downloadable (uploads) are not copied, and a session that already exists is never written
+to. A dry run lists the files and downloads nothing.
+
+**The report** (`import-report.ts`) is the same for a dry run and a real run:
+
+- `items`: one per agent, agent version, environment, session, vault, vault reference, file, mounted repository and
+  memory store, with `status` `imported`, `imported_with_changes`, `skipped` or `needs_action`, a `reason`, and
+  `changes`, `next_step` and `docs` where they apply. Files come from the session's Files API listing
+  (`source: "session_outputs"`), its mounted resources (`mounted_resource`) and the paths its transcript shows the
+  toolset's write and edit tools writing (`transcript`); files written any other way cannot be seen.
+- `sessions_ready`: per session, `ready_to_use` and its `blockers` (its needs-action items, an unmappable model, a
+  custom skill to upload, environment packages).
+- `models`: each model id, the camelRun ref it runs as (from `camelModelFor` for this tenant's route), and who uses
+  it. A model that cannot run (`camelModelFor` throws, or a platform-billed ref has no price) is `needs_action` with
+  `camelrun_model: null`; nothing is substituted.
+- `tools`: per agent version (sessions share their version's entries) and per limited environment: toolset tools and
+  `always_ask` honoured; the file suite's all-or-nothing enabling, `auto` policies, MCP per-tool exceptions under an
+  `always_ask` default and the MCP credentials not copied, as changes; `web_search` domain limits and `networking:
+  limited` as `not_enforced` (the importer takes `networkingEnforced`, false today); dropped prebuilt skills, MCP
+  servers and multiagent configs.
+- `not_moved`: always present, whatever the account holds: workspace files, environment packages, vault secrets, MCP
+  credentials, memory stores, files, deployments and schedules, skills, each with the next step and a link into the
+  user guide.
+- `counts`, `checklist` and a plain-text `summary`; `warnings` holds every change and needed action as one line plus
+  the not-moved notice, so it is never empty. `agents`, `environments`, `sessions` and `needs_reentry` keep their
+  earlier shape.
+
+`v2/tests/anthropic-import-report.test.ts` drives the importer directly with a fake Anthropic API and covers each
+part of the report, `copy_files` and its limits.
 
 **The key**
 

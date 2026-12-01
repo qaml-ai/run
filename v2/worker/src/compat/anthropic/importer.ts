@@ -1,7 +1,11 @@
 /**
  * Copies a customer's Claude Managed Agents objects into camelRun with the customer's own Anthropic API key: agents
  * (every version), environments, and sessions with their event history, so existing ids keep working and sessions
- * continue with context.
+ * continue with context. With `copy_files` it also copies the files each session wrote to `/mnt/session/outputs/`
+ * (the only container files Anthropic's API exposes) into the session's camelRun workspace.
+ *
+ * The report (`import-report.ts`) says, item by item, what is ready and what still needs moving, for a dry run and a
+ * real run alike: nothing the importer leaves behind goes unreported.
  *
  * Key hygiene (tests/anthropic-compat-security.test.ts checks each):
  * - The key is a local of this request. It is never written to SQLite, the facade documents, the report, a log line,
@@ -10,13 +14,16 @@
  *   honoured only outside production, as `assertSafeWebhookUrl` allows loopback), with redirects refused, so it can
  *   never be forwarded to another host.
  *
- * Nothing is written to Anthropic. Secrets cannot be exported: vault credentials are listed in `needs_reentry`.
+ * Nothing is written to Anthropic. Secrets cannot be exported: vault credentials are listed as needing re-entry.
  */
 import type { StoredMessage } from "../../types.ts";
 import { readResponseBytesBounded, withDeadline } from "../../lib/egress.ts";
 import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
-import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, type Json } from "./mapping.ts";
+import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
+import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
+
+export type { ImportReport } from "./import-report.ts";
 
 const BETA = "managed-agents-2026-04-01";
 export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
@@ -24,21 +31,38 @@ const MAX_PAGES = 200;
 const PAGE_BYTES = 16 * 1024 * 1024;
 const PAGE_MS = 30_000;
 const KEY_RE = /^sk-ant-[A-Za-z0-9_-]{8,250}$/;
+/** copy_files limits: one file, every file of one import request, and files per session. */
+export const MAX_COPY_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_COPY_TOTAL_BYTES = 32 * 1024 * 1024;
+export const MAX_COPY_FILES_PER_SESSION = 100;
+const OUTPUTS_DIR = "/mnt/session/outputs/";
+
+/** A session output downloaded from Anthropic, to write at `path` (relative to the workspace root, `/workspace`). */
+export interface ImportFile {
+  fileId: string;
+  path: string;
+  base64: string;
+}
 
 export interface ImportSink {
   putAgentVersions(agent: Json, versions: Json[]): Promise<void>;
   createEnvironment(environment: Json): Promise<void>;
-  createSession(session: Json, messages: StoredMessage[]): Promise<void>;
+  /** Creates the session; `files` go into its workspace. Returns one entry per file, with the error that kept it out. */
+  createSession(session: Json, messages: StoredMessage[], files: ImportFile[]): Promise<Array<{ path: string; error?: string }>>;
   exists(kind: "agent" | "environment" | "session", id: string): Promise<boolean>;
 }
 
-export interface ImportReport {
-  dry_run: boolean;
-  agents: { imported: string[]; skipped: string[] };
-  environments: { imported: string[]; skipped: string[] };
-  sessions: { imported: Array<{ id: string; messages: number }>; skipped: string[]; failed: Array<{ id: string; error: string }> };
-  needs_reentry: Array<{ kind: "vault" | "session_vaults" | "session_resources"; id: string; detail: string }>;
-  warnings: string[];
+export interface ImportOptions {
+  origin?: string;
+  fetchImpl?: Fetch;
+  assertMcpUrl?: (url: string) => void;
+  /**
+   * The camelRun model ref a Managed Agents model id runs on for this tenant. Throws (with the reason) when it
+   * cannot run: the report then lists the model as needing action instead of substituting another.
+   */
+  mapModel: (modelId: string) => Promise<string>;
+  /** Whether camelRun enforces an environment's `networking: limited` for its sessions. */
+  networkingEnforced: boolean;
 }
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -90,15 +114,18 @@ async function listAll(get: Get, path: string): Promise<Json[]> {
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** An imported agent with what camelRun cannot run dropped and named in `warnings`. */
-function sanitizeAgent(agent: Json, warnings: string[], assertUrl?: (url: string) => void): Json {
+type Drop = { kind: ToolDifference["kind"]; detail: string };
+
+/** An imported agent with what camelRun cannot run dropped and named in `drops`. */
+function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent: Json; drops: Drop[] } {
   const id = String(agent.id);
+  const drops: Drop[] = [];
   const servers: Json[] = [];
   for (const s of Array.isArray(agent.mcp_servers) ? (agent.mcp_servers as unknown[]) : []) {
     try {
       servers.push(...normalizeMcpServers([s], assertUrl));
     } catch (err) {
-      warnings.push(`agent ${id}: MCP server dropped (${(err as Error).message})`);
+      drops.push({ kind: "mcp_server", detail: `MCP server dropped (${(err as Error).message})` });
     }
   }
   const names = new Set(servers.map((s) => s.name as string));
@@ -109,39 +136,154 @@ function sanitizeAgent(agent: Json, warnings: string[], assertUrl?: (url: string
   try {
     tools = normalizeTools(rawTools, names);
   } catch (err) {
-    warnings.push(`agent ${id}: tools not imported (${(err as Error).message})`);
+    drops.push({ kind: "toolset", detail: `tools not imported (${(err as Error).message})` });
   }
   const skills: Json[] = [];
   for (const s of Array.isArray(agent.skills) ? (agent.skills as Json[]) : []) {
     if (s?.type === "anthropic") {
-      warnings.push(`agent ${id}: Anthropic prebuilt skill '${String(s.skill_id)}' dropped; upload a camelRun skill instead`);
+      drops.push({ kind: "skill", detail: `Anthropic prebuilt skill '${String(s.skill_id)}' dropped; upload a camelRun skill instead` });
       continue;
     }
     try {
       skills.push(...normalizeSkills([s]));
     } catch (err) {
-      warnings.push(`agent ${id}: skill dropped (${(err as Error).message})`);
+      drops.push({ kind: "skill", detail: `skill dropped (${(err as Error).message})` });
     }
   }
-  if (agent.multiagent) warnings.push(`agent ${id}: multiagent configuration dropped`);
+  if (agent.multiagent) drops.push({ kind: "multiagent", detail: "multiagent configuration dropped (camelRun's delegate builtin runs sub-agents)" });
   return {
-    id: agent.id,
-    archived_at: agent.archived_at ?? null,
-    created_at: agent.created_at ?? new Date().toISOString(),
-    description: typeof agent.description === "string" ? agent.description : null,
-    execution_identity: { type: "service_account" },
-    mcp_servers: servers,
-    metadata: isStringRecord(agent.metadata) ? agent.metadata : {},
-    model: agent.model && typeof agent.model === "object" ? agent.model : { id: String(agent.model ?? "") },
-    multiagent: null,
-    name: typeof agent.name === "string" ? agent.name : id,
-    skills,
-    system: typeof agent.system === "string" ? agent.system : null,
-    tools,
-    type: "agent",
-    updated_at: agent.updated_at ?? new Date().toISOString(),
-    version: typeof agent.version === "number" ? agent.version : 1,
+    drops,
+    agent: {
+      id: agent.id,
+      archived_at: agent.archived_at ?? null,
+      created_at: agent.created_at ?? new Date().toISOString(),
+      description: typeof agent.description === "string" ? agent.description : null,
+      execution_identity: { type: "service_account" },
+      mcp_servers: servers,
+      metadata: isStringRecord(agent.metadata) ? agent.metadata : {},
+      model: agent.model && typeof agent.model === "object" ? agent.model : { id: String(agent.model ?? "") },
+      multiagent: null,
+      name: typeof agent.name === "string" ? agent.name : id,
+      skills,
+      system: typeof agent.system === "string" ? agent.system : null,
+      tools,
+      type: "agent",
+      updated_at: agent.updated_at ?? new Date().toISOString(),
+      version: typeof agent.version === "number" ? agent.version : 1,
+    },
   };
+}
+
+const FILE_TOOLS = ["read", "write", "edit", "glob", "grep"];
+
+/**
+ * How an imported (sanitized) agent's tools behave in camelRun compared with Managed Agents: what is honoured as
+ * configured, what changes (camelRun's file tools are one suite; MCP per-tool exceptions), what is not applied, and
+ * what was dropped.
+ */
+export function toolDifferences(subject: string, agent: Json, drops: Drop[]): ToolDifference[] {
+  const out: ToolDifference[] = drops.map((d) => ({ subject, kind: d.kind, status: "dropped", detail: d.detail, docs: DOCS.tools }));
+  const policyOf = (c: Json) => ((c.permission_policy as Json | undefined)?.type as string | undefined) ?? "always_allow";
+  for (const t of (agent.tools as Json[]) ?? []) {
+    if (t.type === TOOLSET_TYPE) {
+      const configs = (t.configs as Json[]) ?? [];
+      const enabled = configs.filter((c) => c.enabled).map((c) => c.name as string);
+      out.push({
+        subject,
+        kind: "toolset",
+        status: "honoured",
+        detail:
+          enabled.length > 0
+            ? `agent toolset: ${enabled.join(", ")} enabled${enabled.some((n) => n === "glob" || n === "grep") ? " (glob runs as list_files, grep as grep_files)" : ""}`
+            : "agent toolset: every tool disabled",
+      });
+      const on = FILE_TOOLS.filter((n) => enabled.includes(n));
+      const off = FILE_TOOLS.filter((n) => !enabled.includes(n));
+      if (on.length > 0 && off.length > 0) {
+        out.push({
+          subject,
+          kind: "toolset",
+          status: "changed",
+          detail:
+            `${off.join(", ")} disabled at Anthropic but available in camelRun: its file tools are one suite, so enabling ` +
+            `${on.join(", ")} enables read, write, edit, glob and grep (and delete_file, repo_checkpoint, repo_restore)`,
+          next_step: "Set permission_policy always_ask on write and edit to have camelRun ask before every file write, or disable all five",
+          docs: DOCS.tools,
+        });
+      }
+      const asked = configs.filter((c) => c.enabled && policyOf(c) === "always_ask").map((c) => c.name as string);
+      if (asked.length > 0) {
+        const writes = asked.includes("write") || asked.includes("edit");
+        out.push({
+          subject,
+          kind: "permission",
+          status: "honoured",
+          detail: `always_ask honoured for ${asked.join(", ")}${writes ? "; camelRun also asks before delete_file, repo_checkpoint and repo_restore" : ""}`,
+        });
+      }
+      const auto = configs.filter((c) => c.enabled && policyOf(c) === "auto").map((c) => c.name as string);
+      if (auto.length > 0) {
+        out.push({ subject, kind: "permission", status: "changed", detail: `permission_policy auto on ${auto.join(", ")} runs without asking in camelRun`, docs: DOCS.tools });
+      }
+      const search = configs.find((c) => c.name === "web_search" && c.enabled);
+      const limits = search ? ["allowed_domains", "blocked_domains", "user_location"].filter((k) => search[k] !== undefined) : [];
+      if (limits.length > 0) {
+        out.push({
+          subject,
+          kind: "web_search",
+          status: "not_enforced",
+          detail: `web_search ${limits.join(", ")} recorded but not applied: searches are not limited`,
+          next_step: "State the domains in the system prompt, or disable web_search",
+          docs: DOCS.tools,
+        });
+      }
+    } else if (t.type === "mcp_toolset") {
+      const server = String(t.mcp_server_name);
+      const def = (t.default_config as Json | undefined) ?? {};
+      const configs = (t.configs as Json[]) ?? [];
+      if (policyOf(def) === "always_ask") {
+        const exceptions = configs.filter((c) => policyOf(c) !== "always_ask").map((c) => c.name as string);
+        if (exceptions.length === 0) {
+          out.push({ subject, kind: "permission", status: "honoured", detail: `MCP server ${server}: always_ask on every tool` });
+        } else {
+          const asked = configs.filter((c) => policyOf(c) === "always_ask").map((c) => c.name as string);
+          out.push({
+            subject,
+            kind: "permission",
+            status: "changed",
+            detail:
+              `MCP server ${server}: always_ask by default with exceptions (${exceptions.join(", ")}); camelRun asks only before ` +
+              `the tools listed as always_ask (${asked.join(", ") || "none"}), so its other tools run without asking`,
+            next_step: `List every tool of ${server} that must ask in its mcp_toolset configs with always_ask`,
+            docs: DOCS.tools,
+          });
+        }
+      }
+    } else if (t.type === "custom") {
+      out.push({ subject, kind: "custom_tool", status: "honoured", detail: `custom tool ${String(t.name)} runs in your code, as at Anthropic` });
+    }
+  }
+  for (const s of (agent.mcp_servers as Json[]) ?? []) {
+    out.push({
+      subject,
+      kind: "mcp_server",
+      status: "changed",
+      detail: `MCP server ${String(s.name)}: URL copied; any credential it used at Anthropic (from a vault) is not`,
+      next_step: `If it needs a token: PUT /v2/agents/cma_<session id> with mcpServers [{ "name": "${String(s.name)}", "url": "…", "headers": { … } }]`,
+      docs: DOCS.secrets,
+    });
+  }
+  for (const s of (agent.skills as Json[]) ?? []) {
+    out.push({
+      subject,
+      kind: "skill",
+      status: "needs_action",
+      detail: `custom skill ${String(s.skill_id)} is referenced by id; its content is not copied from Anthropic`,
+      next_step: "Upload it with PUT /v2/skills/<slug> and reference that slug from the agent",
+      docs: DOCS.skills,
+    });
+  }
+  return out;
 }
 
 function isStringRecord(v: unknown): v is Record<string, string> {
@@ -249,6 +391,7 @@ export function parseImportRequest(body: Json): {
   dryRun: boolean;
   includeArchived: boolean;
   onlySessions: Set<string> | null;
+  copyFiles: boolean;
 } {
   if (body.base_url !== undefined) {
     throw invalid(`base_url is not accepted: the importer only calls ${ANTHROPIC_API_ORIGIN}`);
@@ -259,10 +402,11 @@ export function parseImportRequest(body: Json): {
     throw invalid("anthropic_api_key must be an Anthropic API key (sk-ant-…)");
   }
   for (const k of Object.keys(body)) {
-    if (!["anthropic_api_key", "dry_run", "include_archived", "session_ids"].includes(k)) {
+    if (!["anthropic_api_key", "dry_run", "include_archived", "session_ids", "copy_files"].includes(k)) {
       throw invalid(`Unknown import option '${k.slice(0, 64)}'`);
     }
   }
+  if (body.copy_files !== undefined && typeof body.copy_files !== "boolean") throw invalid("copy_files must be true or false");
   let onlySessions: Set<string> | null = null;
   if (body.session_ids !== undefined) {
     if (!Array.isArray(body.session_ids) || body.session_ids.length > 1000 || !body.session_ids.every((s) => typeof s === "string" && SAFE_ID.test(s))) {
@@ -270,31 +414,83 @@ export function parseImportRequest(body: Json): {
     }
     onlySessions = new Set(body.session_ids as string[]);
   }
-  return { apiKey, dryRun: body.dry_run === true, includeArchived: body.include_archived === true, onlySessions };
+  return {
+    apiKey,
+    dryRun: body.dry_run === true,
+    includeArchived: body.include_archived === true,
+    onlySessions,
+    copyFiles: body.copy_files === true,
+  };
 }
 
-export async function importFromAnthropic(
-  body: Json,
-  sink: ImportSink,
-  opts: { origin?: string; fetchImpl?: Fetch; assertMcpUrl?: (url: string) => void } = {},
-): Promise<ImportReport> {
-  const { apiKey, dryRun, includeArchived, onlySessions } = parseImportRequest(body);
+/** Paths the transcript shows the agent writing with the toolset's write or edit tool. */
+export function writtenPaths(events: Json[]): string[] {
+  const out = new Set<string>();
+  for (const ev of events) {
+    if (ev.type !== "agent.tool_use" || (ev.name !== "write" && ev.name !== "edit")) continue;
+    const input = (ev.input ?? {}) as Json;
+    const p = input.file_path ?? input.path;
+    if (typeof p === "string" && p.length > 0 && p.length <= 1024) out.add(p);
+  }
+  return [...out];
+}
+
+/** What copying the transcript leaves out: tool uses still waiting at export time, and blocks that are not text. */
+function transcriptChanges(events: Json[]): string[] {
+  const answered = new Set<string>();
+  for (const ev of events) {
+    const id = ev.custom_tool_use_id ?? ev.tool_use_id ?? ev.mcp_tool_use_id;
+    if (typeof id === "string") answered.add(id);
+  }
+  let pending = 0;
+  let blocks = 0;
+  for (const ev of events) {
+    if ((ev.type === "agent.tool_use" || ev.type === "agent.mcp_tool_use" || ev.type === "agent.custom_tool_use") && !answered.has(ev.id as string)) pending++;
+    if (Array.isArray(ev.content)) for (const b of ev.content as Json[]) if (b?.type && b.type !== "text") blocks++;
+  }
+  const out: string[] = [];
+  if (pending > 0) out.push(`${pending} tool use(s) still waiting for a result at export time were left out, so the transcript ends on a complete turn`);
+  if (blocks > 0) out.push(`${blocks} non-text content block(s) (images, documents) were replaced by a '[… block not imported]' note`);
+  return out;
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** A file name safe as one path segment of the workspace. */
+function safeFileName(name: string, fallback: string): string {
+  const cleaned = name.replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 200);
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : fallback;
+}
+
+const modelOf = (agent: Json): string => {
+  const m = agent.model;
+  if (typeof m === "string") return m;
+  return typeof (m as Json | undefined)?.id === "string" ? ((m as Json).id as string) : "";
+};
+
+export async function importFromAnthropic(body: Json, sink: ImportSink, opts: ImportOptions): Promise<ImportReport> {
+  const { apiKey, dryRun, includeArchived, onlySessions, copyFiles } = parseImportRequest(body);
   const scrub = scrubber(apiKey);
   const origin = opts.origin ?? ANTHROPIC_API_ORIGIN;
   const fetchImpl: Fetch = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+  const headers = { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-beta": BETA };
+  const errText = (err: unknown) => scrub(err instanceof Error ? err.message : String(err)).slice(0, 300);
 
-  const request = async (path: string, allowMissing: boolean): Promise<{ body: Json; bytes: number } | null> => {
-    let res: Response;
+  const send = async (path: string): Promise<Response> => {
     try {
-      res = await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, {
-        headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-beta": BETA },
-        signal: withDeadline(PAGE_MS),
-      });
+      return await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, { headers, signal: withDeadline(PAGE_MS) });
     } catch (err) {
       const cause = (err as { cause?: unknown })?.cause;
       const why = cause instanceof Error ? cause.message : err instanceof Error ? err.message : "request failed";
       throw new CompatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
     }
+  };
+  const request = async (path: string, allowMissing: boolean): Promise<{ body: Json; bytes: number } | null> => {
+    const res = await send(path);
     let parsed: Json | null = null;
     let bytes = 0;
     try {
@@ -318,9 +514,23 @@ export async function importFromAnthropic(
   };
   const get: Get = async (path) => (await request(path, false))!;
   const getOne: GetOne = async (path) => (await request(path, true))?.body ?? null;
+  /** One file's content, at most `max` bytes. */
+  const download = async (fileId: string, max: number): Promise<Uint8Array> => {
+    const path = `/v1/files/${encodeURIComponent(fileId)}/content`;
+    const res = await send(path);
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, 64 * 1024))) as Json;
+        detail = String(((parsed.error as Json | undefined)?.message as string | undefined) ?? detail);
+      } catch {}
+      throw new Error(scrub(`Anthropic ${path}: ${detail}`).slice(0, 300));
+    }
+    return await readResponseBytesBounded(res, max);
+  };
 
-  const report: ImportReport = {
-    dry_run: dryRun,
+  const rb = new ReportBuilder();
+  const legacy: Pick<ImportReport, "agents" | "environments" | "sessions" | "needs_reentry" | "warnings"> = {
     agents: { imported: [], skipped: [] },
     environments: { imported: [], skipped: [] },
     sessions: { imported: [], skipped: [], failed: [] },
@@ -333,13 +543,51 @@ export async function importFromAnthropic(
   // a real run decide the same way. An agent or environment a selected session references is imported either way.
   const live = (o: Json) => includeArchived || !o.archived_at;
 
+  /** What a model id runs as here; never another model in its place. */
+  const noteModel = async (modelId: string, usedBy: string): Promise<void> => {
+    if (rb.hasModel(modelId)) return rb.model(modelId, null, usedBy);
+    if (!modelId) {
+      return rb.model(modelId, { camelrun_model: null, status: "needs_action", reason: "the agent has no model id", next_step: "Set the agent's model", docs: DOCS.models }, usedBy);
+    }
+    let ref: string;
+    try {
+      ref = await opts.mapModel(modelId);
+    } catch (err) {
+      return rb.model(modelId, {
+        camelrun_model: null,
+        status: "needs_action",
+        reason: `cannot run in camelRun as configured: ${errText(err)}`,
+        next_step: "Add your Anthropic key with PUT /v2/providers/anthropic, or change the agent's model to a camelRun model id (for example openrouter/anthropic/…)",
+        docs: DOCS.models,
+      }, usedBy);
+    }
+    if (ref === modelId) {
+      return rb.model(modelId, { camelrun_model: ref, status: "imported", reason: "a camelRun model id, used as named" }, usedBy);
+    }
+    if (ref === `anthropic/${modelId}`) {
+      return rb.model(modelId, { camelrun_model: ref, status: "imported", reason: "the same model, sent straight to Anthropic" }, usedBy);
+    }
+    if (ref.startsWith("openrouter/")) {
+      return rb.model(modelId, {
+        camelrun_model: ref,
+        status: "imported_with_changes",
+        reason: `runs as ${ref}: this account has no Anthropic key, so the Claude model is served through OpenRouter and billed from camelRun credit`,
+        next_step: "Add your Anthropic key with PUT /v2/providers/anthropic to send it straight to Anthropic",
+        docs: DOCS.models,
+      }, usedBy);
+    }
+    return rb.model(modelId, { camelrun_model: ref, status: "imported_with_changes", reason: `runs as ${ref}, not ${modelId}`, docs: DOCS.models }, usedBy);
+  };
+
   // 1. Sessions first: with session_ids they decide which agents and environments come along.
   const sessions: Json[] = [];
   if (onlySessions) {
     for (const id of onlySessions) {
       const session = await getOne(`/v1/sessions/${encodeURIComponent(id)}`);
-      if (!session || safeId(session.id) !== id) report.sessions.failed.push({ id, error: "not found at Anthropic" });
-      else sessions.push(session);
+      if (!session || safeId(session.id) !== id) {
+        legacy.sessions.failed.push({ id, error: "not found at Anthropic" });
+        rb.item({ kind: "session", id, status: "needs_action", reason: "not found at Anthropic", next_step: "Check the session id (and that the Anthropic key belongs to its workspace)" });
+      } else sessions.push(session);
     }
   } else {
     const seen = new Set<string>();
@@ -362,14 +610,18 @@ export async function importFromAnthropic(
     for (const id of wanted) {
       const agent = await getOne(`/v1/agents/${encodeURIComponent(id)}`);
       if (agent && safeId(agent.id) === id) agents.push(agent);
-      else report.warnings.push(`agent ${id}: not found at Anthropic; its sessions keep their own copy of its config`);
+      else {
+        legacy.warnings.push(`agent ${id}: not found at Anthropic; its sessions keep their own copy of its config`);
+        rb.item({ kind: "agent", id, status: "skipped", reason: "not found at Anthropic; its sessions keep their own copy of its config" });
+      }
     }
   } else {
     const seen = new Set<string>();
     for (const agent of await listAll(get, `/v1/agents?limit=100${archived}`)) {
       const id = safeId(agent.id);
       if (!id) {
-        report.warnings.push("an agent with an invalid id was skipped");
+        legacy.warnings.push("an agent with an invalid id was skipped");
+        rb.item({ kind: "agent", id: String(agent.id ?? "").slice(0, 128), status: "skipped", reason: "its id is not a valid Managed Agents id" });
         continue;
       }
       if (seen.has(id) || !live(agent)) continue;
@@ -380,15 +632,30 @@ export async function importFromAnthropic(
   for (const agent of agents) {
     const id = agent.id as string;
     if (await sink.exists("agent", id)) {
-      report.agents.skipped.push(id);
+      legacy.agents.skipped.push(id);
+      rb.item({ kind: "agent", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
       continue;
     }
     const versions = (await listAll(get, `/v1/agents/${encodeURIComponent(id)}/versions?limit=100`))
-      .map((v) => sanitizeAgent({ ...v, id }, report.warnings, opts.assertMcpUrl))
-      .sort((a, b) => (a.version as number) - (b.version as number));
-    const latest = sanitizeAgent(agent, report.warnings, opts.assertMcpUrl);
-    if (!dryRun) await sink.putAgentVersions(latest, versions.length > 0 ? versions : [latest]);
-    report.agents.imported.push(id);
+      .map((v) => sanitizeAgent({ ...v, id }, opts.assertMcpUrl))
+      .sort((a, b) => (a.agent.version as number) - (b.agent.version as number));
+    const latest = sanitizeAgent(agent, opts.assertMcpUrl);
+    const all = versions.length > 0 ? versions : [latest];
+    if (!dryRun) await sink.putAgentVersions(latest.agent, all.map((v) => v.agent));
+    legacy.agents.imported.push(id);
+    rb.item({
+      kind: "agent",
+      id,
+      status: "imported",
+      reason: `${all.length} version(s), latest ${String(latest.agent.version)}; sessions created from it run in camelRun`,
+      changes: latest.drops.map((d) => d.detail),
+    });
+    for (const v of all) {
+      const subject = `${id}@${String(v.agent.version)}`;
+      rb.toolsFor(subject, () => toolDifferences(subject, v.agent, v.drops));
+      await noteModel(modelOf(v.agent), subject);
+      rb.item({ kind: "agent_version", id: subject, agent_id: id, status: "imported", reason: `version ${String(v.agent.version)}`, changes: v.drops.map((d) => d.detail) });
+    }
   }
 
   // 3. Environments: every environment, or with session_ids only those the sessions name.
@@ -402,7 +669,10 @@ export async function importFromAnthropic(
     for (const id of wanted) {
       const env = await getOne(`/v1/environments/${encodeURIComponent(id)}`);
       if (env && safeId(env.id) === id) environments.push(env);
-      else report.warnings.push(`environment ${id}: not found at Anthropic`);
+      else {
+        legacy.warnings.push(`environment ${id}: not found at Anthropic`);
+        rb.item({ kind: "environment", id, status: "skipped", reason: "not found at Anthropic; sessions that name it are imported without it" });
+      }
     }
   } else {
     const seen = new Set<string>();
@@ -416,35 +686,269 @@ export async function importFromAnthropic(
   for (const env of environments) {
     const id = env.id as string;
     if (await sink.exists("environment", id)) {
-      report.environments.skipped.push(id);
+      legacy.environments.skipped.push(id);
+      rb.item({ kind: "environment", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
       continue;
     }
-    if ((env.config as Json | undefined)?.type === "self_hosted") {
-      report.warnings.push(`environment ${id}: self_hosted config imported as a camelRun cloud environment`);
+    const config = (env.config ?? {}) as Json;
+    const changes: string[] = [];
+    if (config.type === "self_hosted") changes.push("self_hosted config imported as a camelRun cloud environment: tools run in camelRun's containers");
+    const net = config.networking as Json | undefined;
+    if (net?.type === "limited") {
+      const hosts = Array.isArray(net.allowed_hosts) ? net.allowed_hosts.length : 0;
+      rb.toolsFor(id, () => [
+        opts.networkingEnforced
+          ? { subject: id, kind: "networking", status: "enforced", detail: `networking limited to ${hosts} allowed host(s), enforced for the environment's sessions`, docs: DOCS.networking }
+          : {
+              subject: id,
+              kind: "networking",
+              status: "not_enforced",
+              detail: "networking.limited is recorded but not enforced: camelRun containers have unrestricted egress",
+              next_step: "Do not rely on it for isolation; keep secrets the agent must not send out of its reach",
+              docs: DOCS.networking,
+            },
+      ]);
+      if (!opts.networkingEnforced) changes.push("networking.limited recorded, not enforced");
+    } else if (net && net.type !== "unrestricted") {
+      changes.push(`networking type '${String(net.type).slice(0, 32)}' is not one camelRun knows; check the imported environment's networking`);
     }
+    const packages = (config.packages ?? {}) as Json;
+    const named = ["apt", "cargo", "gem", "go", "npm", "pip"].filter((k) => Array.isArray(packages[k]) && (packages[k] as unknown[]).length > 0);
     if (!dryRun) await sink.createEnvironment({ ...env, id });
-    report.environments.imported.push(id);
+    legacy.environments.imported.push(id);
+    if (named.length > 0) {
+      const list = named.map((k) => `${k} (${(packages[k] as unknown[]).slice(0, 10).map(String).join(", ")})`).join("; ");
+      rb.item({
+        kind: "environment",
+        id,
+        status: "needs_action",
+        reason: `imported, but its packages are not installed in camelRun containers: ${list}`,
+        changes,
+        next_step: "Install them from the session (bash: the same install commands), or add the install command to the agent's system prompt",
+        docs: DOCS.packages,
+      });
+    } else {
+      rb.item({ kind: "environment", id, status: "imported", reason: "imported", changes });
+    }
   }
 
-  // Vaults are account-wide: listed for a whole-account import. With session_ids, `session_vaults` names the ones used.
+  // Vaults are account-wide: listed for a whole-account import. With session_ids, each session's vault_ids are named.
   if (!onlySessions) {
     try {
       for (const vault of await listAll(get, `/v1/vaults?limit=100`)) {
         const id = safeId(vault.id);
         if (!id) continue;
         const name = String(vault.display_name ?? vault.name ?? id).slice(0, 128);
-        report.needs_reentry.push({ kind: "vault", id, detail: `vault '${name}': credentials are write-only at Anthropic` });
+        legacy.needs_reentry.push({ kind: "vault", id, detail: `vault '${name}': credentials are write-only at Anthropic` });
+        rb.item({
+          kind: "vault",
+          id,
+          status: "needs_action",
+          reason: `vault '${name}': its credentials are write-only at Anthropic, so none were copied`,
+          next_step: "Re-enter each secret where camelRun uses it: model keys with PUT /v2/providers/:provider, MCP tokens as mcpServers[].headers on PUT /v2/agents/cma_<session id>",
+          docs: DOCS.secrets,
+        });
       }
     } catch (err) {
-      report.warnings.push(`vaults could not be listed (${(err as Error).message})`);
+      legacy.warnings.push(`vaults could not be listed (${(err as Error).message})`);
+      rb.item({
+        kind: "vault",
+        id: "vaults",
+        status: "needs_action",
+        reason: `vaults could not be listed (${errText(err)}); any secret they hold must be re-entered`,
+        next_step: "List your vaults in the Anthropic console and re-enter each secret in camelRun",
+        docs: DOCS.secrets,
+      });
     }
   }
 
-  // 4. Sessions with their transcripts.
+  // 4. Sessions with their transcripts, references and files.
+  const knownEnvs = new Set([...legacy.environments.imported, ...legacy.environments.skipped]);
+  const copyBudget = { bytes: 0 };
+
+  /** The session's references Anthropic holds and camelRun does not: vaults and mounted resources. */
+  const sessionRefs = (session: Json, id: string): ReportItem[] => {
+    const out: ReportItem[] = [];
+    for (const v of Array.isArray(session.vault_ids) ? (session.vault_ids as unknown[]) : []) {
+      const vid = safeId(v);
+      if (!vid) continue;
+      out.push({
+        kind: "vault_reference",
+        id: vid,
+        session_id: id,
+        status: "needs_action",
+        reason: `the session used vault ${vid}; imported sessions have no vaults, so the MCP credentials it supplied are missing`,
+        next_step: `PUT /v2/agents/cma_${id} with mcpServers[].headers holding the credentials`,
+        docs: DOCS.secrets,
+      });
+    }
+    for (const r of Array.isArray(session.resources) ? (session.resources as Json[]) : []) {
+      if (!r || typeof r !== "object") continue;
+      const rid = safeId(r.id) ?? safeId(r.file_id) ?? safeId(r.memory_store_id) ?? "resource";
+      if (r.type === "file") {
+        const fileId = safeId(r.file_id) ?? rid;
+        const mount = typeof r.mount_path === "string" ? r.mount_path.slice(0, 512) : `/${fileId}`;
+        const path = `/mnt/session/uploads${mount.startsWith("/") ? "" : "/"}${mount}`;
+        out.push({
+          kind: "file",
+          id: fileId,
+          session_id: id,
+          source: "mounted_resource",
+          path,
+          status: "needs_action",
+          reason: `mounted from Files API upload ${fileId}; Anthropic does not let uploaded files be downloaded, so it was not copied`,
+          next_step: `${fileNextStep(id, path)}, from your own copy of the file`,
+          docs: DOCS.files,
+        });
+      } else if (r.type === "github_repository") {
+        const url = typeof r.url === "string" ? r.url.slice(0, 300) : "a GitHub repository";
+        out.push({
+          kind: "repository_reference",
+          id: rid,
+          session_id: id,
+          status: "needs_action",
+          reason: `${url} was mounted in the session; camelRun does not clone it`,
+          next_step: `Create a camelRun repo (POST /v2/repos), write the files the agent needs, and PUT /v2/agents/cma_${id} with its repoId`,
+          docs: DOCS.files,
+        });
+      } else if (r.type === "memory_store") {
+        const store = safeId(r.memory_store_id) ?? rid;
+        out.push({
+          kind: "memory_store_reference",
+          id: store,
+          session_id: id,
+          status: "needs_action",
+          reason: `memory store ${store} was attached; memory stores are not copied`,
+          next_step: `Write what the agent must remember to /workspace/MEMORY.md (POST /v2/repos/<repoId>/write, repoId from GET /v2/agents/cma_${id})`,
+          docs: DOCS.memory,
+        });
+      } else {
+        out.push({
+          kind: "file",
+          id: rid,
+          session_id: id,
+          source: "mounted_resource",
+          status: "needs_action",
+          reason: `a session resource of type '${String(r.type).slice(0, 32)}' was not copied`,
+          next_step: `Recreate it in the camelRun workspace of cma_${id}`,
+          docs: DOCS.files,
+        });
+      }
+    }
+    return out;
+  };
+
+  /**
+   * The session's container files Anthropic lets us see: what its Files API lists for the session (outputs the agent
+   * wrote to /mnt/session/outputs/, copied when `copy_files` allows), and paths its transcript shows the agent writing.
+   */
+  const sessionFiles = async (session: Json, id: string, events: Json[] | null, existed: boolean) => {
+    const items: ReportItem[] = [];
+    const toCopy: Array<{ item: ReportItem; fileId: string; path: string }> = [];
+    let listed: Json[] = [];
+    try {
+      listed = await listAll(get, `/v1/files?scope_id=${encodeURIComponent(id)}&limit=1000`);
+    } catch (err) {
+      items.push({
+        kind: "file",
+        id: `${id}:outputs`,
+        session_id: id,
+        source: "session_outputs",
+        path: OUTPUTS_DIR,
+        status: "needs_action",
+        reason: `the session's files could not be listed (${errText(err)}); check its container by hand`,
+        next_step: fileNextStep(id, `${OUTPUTS_DIR}<file>`),
+        docs: DOCS.workspaceFiles,
+      });
+    }
+    const mounted = new Set<string>();
+    for (const r of Array.isArray(session.resources) ? (session.resources as Json[]) : []) {
+      if (r?.type !== "file") continue;
+      const base = (typeof r.mount_path === "string" ? r.mount_path : String(r.file_id ?? "")).split("/").pop();
+      if (base) mounted.add(base);
+    }
+    const seenPaths = new Set<string>();
+    const names = new Set<string>();
+    let count = 0;
+    for (const f of listed) {
+      const fileId = safeId(f.id);
+      if (!fileId) continue;
+      const filename = typeof f.filename === "string" && f.filename ? f.filename.slice(0, 255) : fileId;
+      // The session's copy of a mounted upload: reported with the session's resources.
+      if (f.downloadable !== true && mounted.has(filename)) continue;
+      const path = `${OUTPUTS_DIR}${filename}`;
+      seenPaths.add(path);
+      const size = typeof f.size_bytes === "number" && f.size_bytes >= 0 ? f.size_bytes : null;
+      const item: ReportItem = { kind: "file", id: fileId, session_id: id, source: "session_outputs", path, status: "needs_action", reason: "", ...(size !== null ? { size_bytes: size } : {}) };
+      const byHand = fileNextStep(id, path);
+      const again = `${byHand}; or delete the imported session (DELETE /anthropic/v1/sessions/${id}) and import it again with copy_files: true`;
+      if (f.downloadable !== true) {
+        Object.assign(item, { reason: "Anthropic marks it not downloadable (uploaded files cannot be downloaded), so it was not copied", next_step: `${byHand}, from your own copy`, docs: DOCS.files });
+      } else if (!copyFiles) {
+        Object.assign(item, { reason: "listed in the session's files and not copied: copy_files was not set", next_step: again, docs: DOCS.workspaceFiles });
+      } else if (existed) {
+        Object.assign(item, { reason: "not copied: the session was imported earlier, and an import never writes into an existing session's workspace", next_step: again, docs: DOCS.workspaceFiles });
+      } else if (size === null) {
+        Object.assign(item, { reason: "not copied: Anthropic did not report its size", next_step: byHand, docs: DOCS.workspaceFiles });
+      } else if (size > MAX_COPY_FILE_BYTES) {
+        Object.assign(item, { reason: `not copied: ${size} bytes is over copy_files' limit of ${MAX_COPY_FILE_BYTES} bytes per file`, next_step: byHand, docs: DOCS.workspaceFiles });
+      } else if (count >= MAX_COPY_FILES_PER_SESSION) {
+        Object.assign(item, { reason: `not copied: over copy_files' limit of ${MAX_COPY_FILES_PER_SESSION} files per session`, next_step: byHand, docs: DOCS.workspaceFiles });
+      } else if (copyBudget.bytes + size > MAX_COPY_TOTAL_BYTES) {
+        Object.assign(item, {
+          reason: `not copied: over copy_files' limit of ${MAX_COPY_TOTAL_BYTES} bytes per import request`,
+          next_step: `Import this session on its own (session_ids: ["${id}"], copy_files: true) after deleting it, or ${byHand.charAt(0).toLowerCase()}${byHand.slice(1)}`,
+          docs: DOCS.workspaceFiles,
+        });
+      } else {
+        let name = safeFileName(filename, fileId);
+        if (names.has(name)) name = `${fileId}-${name}`;
+        names.add(name);
+        const rel = `outputs/${name}`;
+        Object.assign(item, { status: "imported", camelrun_path: `/workspace/${rel}`, reason: `copied from ${path} to /workspace/${rel}` });
+        copyBudget.bytes += size;
+        count++;
+        toCopy.push({ item, fileId, path: rel });
+      }
+      items.push(item);
+    }
+    for (const p of writtenPaths(events ?? [])) {
+      if (seenPaths.has(p)) continue;
+      items.push({
+        kind: "file",
+        id: p,
+        session_id: id,
+        source: "transcript",
+        path: p,
+        status: "needs_action",
+        reason: p.startsWith(OUTPUTS_DIR)
+          ? "the transcript shows the agent writing it, but the session's file list does not have it, so it was not copied"
+          : "the transcript shows the agent writing it in the Anthropic container; Anthropic's API cannot read files outside /mnt/session/outputs/, so it was not copied",
+        next_step: p.startsWith(OUTPUTS_DIR)
+          ? fileNextStep(id, p)
+          : `Ask the Anthropic agent to copy ${p} to ${OUTPUTS_DIR}, then either delete the imported session ` +
+            `(DELETE /anthropic/v1/sessions/${id}) and import it again with copy_files: true, or ${fileNextStep(id, `${OUTPUTS_DIR}${p.split("/").pop()}`).replace(/^D/, "d")}`,
+        docs: DOCS.workspaceFiles,
+      });
+    }
+    return { items, toCopy };
+  };
+
   for (const session of sessions) {
     const id = session.id as string;
+    const snapshot = sanitizeAgent((session.agent as Json) ?? {}, opts.assertMcpUrl);
+    const subject = `${String(snapshot.agent.id)}@${String(snapshot.agent.version)}`;
+    rb.toolsFor(subject, () => toolDifferences(subject, snapshot.agent, snapshot.drops));
+    await noteModel(modelOf(snapshot.agent), id);
+    const envId = safeId(session.environment_id);
+    rb.useSession(id, subject, modelOf(snapshot.agent), envId);
+    const refs = sessionRefs(session, id);
+
     if (await sink.exists("session", id)) {
-      report.sessions.skipped.push(id);
+      legacy.sessions.skipped.push(id);
+      rb.item({ kind: "session", id, agent_id: String(snapshot.agent.id), environment_id: envId ?? undefined, status: "skipped", reason: "already in camelRun (imported earlier); its transcript and workspace were left as they are" });
+      for (const r of refs) rb.item(r);
+      for (const f of (await sessionFiles(session, id, null, true)).items) rb.item(f);
       continue;
     }
     try {
@@ -452,16 +956,29 @@ export async function importFromAnthropic(
       const messages = eventsToMessages(events);
       if (Array.isArray(session.vault_ids) && session.vault_ids.length > 0) {
         const vaults = (session.vault_ids as unknown[]).map(safeId).filter(Boolean).join(", ");
-        report.needs_reentry.push({ kind: "session_vaults", id, detail: `uses vaults ${vaults}` });
+        legacy.needs_reentry.push({ kind: "session_vaults", id, detail: `uses vaults ${vaults}` });
       }
       if (Array.isArray(session.resources) && session.resources.length > 0) {
-        report.needs_reentry.push({ kind: "session_resources", id, detail: `${session.resources.length} mounted resource(s) not copied; use camelRun repos` });
+        legacy.needs_reentry.push({ kind: "session_resources", id, detail: `${session.resources.length} mounted resource(s) not copied; use camelRun repos` });
       }
-      const agent = sanitizeAgent((session.agent as Json) ?? {}, report.warnings, opts.assertMcpUrl);
+      const changes = transcriptChanges(events);
+      if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: camelRun sessions have no vaults");
+      if (!envId || !knownEnvs.has(envId)) changes.push(`its environment ${envId ?? "(none)"} is not in this import`);
+      const files = await sessionFiles(session, id, events, false);
+      const downloads: ImportFile[] = [];
+      if (!dryRun) {
+        for (const c of files.toCopy) {
+          try {
+            downloads.push({ fileId: c.fileId, path: c.path, base64: toBase64(await download(c.fileId, MAX_COPY_FILE_BYTES)) });
+          } catch (err) {
+            Object.assign(c.item, { status: "needs_action", camelrun_path: undefined, reason: `download from Anthropic failed (${errText(err)})`, next_step: fileNextStep(id, c.item.path!), docs: DOCS.workspaceFiles });
+          }
+        }
+      }
       const now = new Date().toISOString();
       const imported: Json = {
         id,
-        agent: sessionAgentSnapshot(agent),
+        agent: sessionAgentSnapshot(snapshot.agent),
         archived_at: session.archived_at ?? null,
         budget: session.budget ?? null,
         created_at: session.created_at ?? now,
@@ -471,13 +988,46 @@ export async function importFromAnthropic(
         updated_at: now,
         vault_ids: [],
       };
-      if (!dryRun) await sink.createSession(imported, messages);
-      report.sessions.imported.push({ id, messages: messages.length });
+      if (!dryRun) {
+        const written = await sink.createSession(imported, messages, downloads);
+        for (const c of files.toCopy) {
+          if (c.item.status !== "imported") continue;
+          const result = written.find((w) => w.path === c.path);
+          if (!result || result.error) {
+            Object.assign(c.item, {
+              status: "needs_action",
+              camelrun_path: undefined,
+              reason: `writing it to the camelRun workspace failed (${scrub(result?.error ?? "not written").slice(0, 300)})`,
+              next_step: fileNextStep(id, c.item.path!),
+              docs: DOCS.workspaceFiles,
+            });
+          }
+        }
+      }
+      legacy.sessions.imported.push({ id, messages: messages.length });
+      rb.item({
+        kind: "session",
+        id,
+        agent_id: String(snapshot.agent.id),
+        environment_id: envId ?? undefined,
+        status: "imported",
+        reason: `transcript copied (${messages.length} message(s)); the session continues with its context on its next message`,
+        changes,
+      });
+      for (const r of refs) rb.item(r);
+      for (const f of files.items) {
+        if (f.camelrun_path === undefined) delete f.camelrun_path;
+        rb.item(f);
+      }
     } catch (err) {
-      report.sessions.failed.push({ id, error: scrub(err instanceof Error ? err.message : "import failed").slice(0, 300) });
+      const error = errText(err || "import failed");
+      legacy.sessions.failed.push({ id, error });
+      rb.item({ kind: "session", id, status: "needs_action", reason: `import failed: ${error}`, next_step: `Fix the cause and import it again with session_ids: ["${id}"]` });
+      for (const r of refs) rb.item(r);
     }
   }
+
+  const report = rb.finish({ dry_run: dryRun, ...legacy });
   // Belt and braces: nothing in the report may carry the key, whatever Anthropic echoed into a field.
   return JSON.parse(scrub(JSON.stringify(report))) as ImportReport;
 }
-

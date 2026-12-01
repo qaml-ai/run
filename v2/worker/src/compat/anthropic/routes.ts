@@ -32,7 +32,7 @@ import { randomId } from "../../crypto.ts";
 import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { CamelFsClient } from "../../camelfs.ts";
-import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput } from "../../pi/models.ts";
+import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
@@ -46,6 +46,7 @@ import {
   buildSessionEvents,
   callIdFromEventId,
   camelConfigFor,
+  camelModelFor,
   MAX_TOOL_RESULT_CHARS,
   newId,
   normalizeMcpServers,
@@ -355,6 +356,29 @@ async function modelRoute(cma: Cma, prefetched?: Pick<Authorized, "providers" | 
     platformHasKey: Boolean(cma.env.ANTHROPIC_API_KEY),
     isPriced: hasKnownModelPrice,
   });
+}
+
+/**
+ * The importer's model mapping: the ref a session on `modelId` runs as for this tenant (`camelModelFor`), refused when
+ * a platform-billed run on it could not be priced, so the report says so instead of the first run failing.
+ */
+async function importModelMapper(cma: Cma): Promise<(modelId: string) => Promise<string>> {
+  const providers = await cma.tenant.listProviders().catch(() => []);
+  const route = await modelRoute(cma);
+  return async (modelId) => {
+    const ref = camelModelFor(modelId, route);
+    const provider = ref.split("/")[0];
+    if (providers.some((p) => p.provider === provider)) return ref;
+    try {
+      await warmOpenRouterPrice(ref);
+    } catch (err) {
+      throw new Error(`OpenRouter's prices could not be loaded to check '${ref}' (${(err as Error).message})`);
+    }
+    if (!hasKnownModelPrice(ref)) {
+      throw new Error(`'${ref}' has no known price, so platform-billed runs on it fail with model_price_unknown`);
+    }
+    return ref;
+  };
 }
 
 /** The runtime's SSRF guard for outbound URLs, applied to MCP server URLs when they are written. */
@@ -1872,17 +1896,50 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
           },
         });
       },
-      createSession: async (session, messages) => {
+      createSession: async (session, messages, files) => {
         const camelKey = `cma_${session.id as string}`;
         const config = camelConfigFor(session.agent as Json, { model: await modelRoute(cma) });
+        // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
+        const written: Array<{ path: string; error?: string }> = [];
+        if (files.length > 0) {
+          let repoId: string | null = null;
+          try {
+            repoId = (await v2<{ repoId: string }>(cma, "POST", "/v2/repos", { name: `${camelKey}-repo` })).repoId;
+          } catch (err) {
+            const why = `creating the session's workspace failed: ${(err as Error).message}`;
+            for (const f of files) written.push({ path: f.path, error: why });
+          }
+          if (repoId) {
+            config.repoId = repoId;
+            for (const f of files) {
+              try {
+                await v2(cma, "POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, {
+                  author: "camelrun-import",
+                  message: `Import ${f.fileId} from Claude Managed Agents`,
+                  puts: [{ path: f.path, base64: f.base64 }],
+                });
+                written.push({ path: f.path });
+              } catch (err) {
+                written.push({ path: f.path, error: (err as Error).message });
+              }
+            }
+          }
+        }
         const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
         if (messages.length > 0) {
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
         }
         await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [], ids: 2 });
+        return written;
       },
       exists: async (kind, id) => Boolean(await cma.tenant.compatGet(kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : NS_SESSION, id)),
-    }, { origin: anthropicApiOrigin(cma.env), assertMcpUrl });
+    }, {
+      origin: anthropicApiOrigin(cma.env),
+      assertMcpUrl,
+      mapModel: await importModelMapper(cma),
+      // `networking: limited` is recorded, not enforced (NETWORKING_WARNING).
+      networkingEnforced: false,
+    });
     return c.json(report);
   }));
 
