@@ -130,7 +130,20 @@ export type AgentEngine = "pi";
 /** web_search's provider and an opt-in fallback list (tried in order only after `provider` fails). */
 export type SearchProvider = "cloudflare-ceramic" | "cloudflare-exa" | "cloudflare-linkup" | "exa" | "brave" | "parallel";
 export interface SearchConfig { provider?: SearchProvider; fallback?: SearchProvider[]; }
-export type BrowserConfig = { provider: "cloudflare"; engine?: "kitesurf" | "chromium" } | { provider: "cdp" };
+/** Interactive browser session settings shared by both providers. */
+export interface BrowserSessionConfig {
+  /** Allow browser_evaluate (default: off on Cloudflare Browser Run, on for the account's own cdp browser). */
+  evaluate?: boolean;
+  /** Names of `browser-credential-<name>` provider records the agent's sessions apply (each to its exact origin). */
+  credentials?: string[];
+  /** Open sessions at a time, 1-10 (default 3). */
+  maxSessions?: number;
+  /** Default idle timeout of a session, 30-1200 s (default 600). */
+  idleTimeoutSeconds?: number;
+}
+export type BrowserConfig = ({ provider: "cloudflare"; engine?: "kitesurf" | "chromium" } | { provider: "cdp" }) & BrowserSessionConfig;
+/** A short-lived browser token for one run, applied to one exact origin only (`browserCredentials` on a run). */
+export interface RunBrowserCredential { origin: string; headers?: Record<string, string>; cookies?: Record<string, string>; }
 
 export interface AgentConfig {
   engine?: AgentEngine;
@@ -245,6 +258,8 @@ export interface RunOptions {
   maxSteps?: number;
   spendLimitUsd?: number;
   supersedeInputs?: boolean;
+  /** Short-lived browser tokens for this run's browser sessions, each for one exact origin; never stored past the run. */
+  browserCredentials?: RunBrowserCredential[];
   throwOnError?: boolean;
   signal?: AbortSignal;
 }

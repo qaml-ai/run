@@ -1,3 +1,4 @@
+import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
 import { redactAgentConfigFields } from "./lib/redact.ts";
 import {
@@ -484,6 +485,10 @@ function parseProviderUpsertBody(provider: string, body: {
     if (baseUrlText && !/^https:\/\//i.test(baseUrlText) && !/^http:\/\/127\.0\.0\.1:\d+/.test(baseUrlText)) {
       throw new ApiError(400, "invalid_request", `${provider}'s \`baseUrl\` must be an https URL`);
     }
+  }
+  if (provider.startsWith(CREDENTIAL_PROVIDER_PREFIX)) {
+    // A per-origin browser credential (browser-session/credentials.ts): the exact origin, headers, cookies in apiKey.
+    validateCredentialRecordUpsert(provider, body);
   }
   if (provider === "cdp") {
     // A tenant's own browser: the DevTools WebSocket URL is the record; a token goes in apiKey (as {apiKey} in the
@@ -1770,6 +1775,9 @@ app.post("/v2/runs", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, "agent:run");
   const body = (await c.req.json()) as StatelessRunInput;
+  if ((body as { browserCredentials?: unknown }).browserCredentials !== undefined) {
+    throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
+  }
   if (body.language !== undefined) {
     body.language = languageInput(body.language);
   }

@@ -47,6 +47,7 @@ import {
   type BrowserProvider,
   type BrowserUsage,
 } from "../browser.ts";
+import { sessionFormCall, sessionToolRegistrations, withSessionForm, type BrowserSessionToolOptions } from "../browser-session/extension.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret } from "../crypto.ts";
 import {
@@ -1906,17 +1907,24 @@ export interface CamelRunBrowserExtensionOptions {
   onBrowserUsage?: (usage: BrowserUsage, callId: string) => void;
   /** The agent's browser provider (its `browser` setting), resolved per call; default Cloudflare Browser Run. */
   getBrowserProvider?: () => Promise<BrowserProvider>;
+  /** Interactive sessions (`browser_open` and the rest, `browser-session/`); without it only the stateless tools exist. */
+  sessions?: BrowserSessionToolOptions;
 }
 
 export function createCamelRunBrowserExtension(
   options: CamelRunBrowserExtensionOptions,
 ): Extension {
-  const tools: ToolRegistration[] = BROWSER_TOOL_SCHEMAS.map((schema) =>
+  const sessions = options.sessions;
+  const tools: ToolRegistration[] = BROWSER_TOOL_SCHEMAS.map((raw) => (sessions ? withSessionForm(raw) : raw)).map((schema) =>
     defineTool({
       name: schema.name,
       description: schema.description,
       parameters: schema.parameters,
       async execute(args, api, context) {
+        if (sessions) {
+          const viaSession = await sessionFormCall(schema.name, (args ?? {}) as Record<string, unknown>, sessions, api.callId);
+          if (viaSession) return textOutput(viaSession);
+        }
         const provider = options.getBrowserProvider ? await options.getBrowserProvider() : undefined;
         const result = await executeBrowserTool(
           options.env,
@@ -1949,11 +1957,15 @@ export function createCamelRunBrowserExtension(
     }) as unknown as ToolRegistration,
   );
 
+  if (sessions) tools.push(...sessionToolRegistrations(sessions, textOutput));
+
   return defineExtension({
     name: "camelrun-browser",
     namespace: {
       name: "browser",
-      description: "Browser navigation, extraction, markdown, and screenshots (Cloudflare Browser Run, or the account's own CDP browser)",
+      description: sessions
+        ? "Interactive browser sessions (open, snapshot with element refs, click, type, navigate, wait, screenshot, tabs, logins kept in profiles) and one-shot page markdown, screenshots and extraction (Cloudflare Browser Run, or the account's own CDP browser)"
+        : "Browser navigation, extraction, markdown, and screenshots (Cloudflare Browser Run, or the account's own CDP browser)",
     },
     tools,
   });

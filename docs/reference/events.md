@@ -20,7 +20,7 @@ large), and every SDK settles a run from its outcome, never from its events.
 | --- | --- | --- |
 | `GET /clients/:id/events` | the agent's own token (the SDKs) | the application's connection: it also carries the runtime's MCP calls to the application's tools (`mcp` frames) |
 | `GET /clients/:id/events?watch=1` | the agent's own token | a read-only watcher: every event, no MCP calls, holds nothing |
-| `GET /v1/agents/:id/events` | an API key, or a [browser token](../guides/browser.md) | always a read-only watcher |
+| `GET /v1/agents/:id/events` | an API key, or a browser token (v1, retired) | always a read-only watcher |
 
 Query parameters and headers:
 

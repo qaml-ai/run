@@ -28,3 +28,31 @@ export async function browserRunQuickAction(
   }
   return binding.quickAction(action, payload);
 }
+
+/**
+ * Browser Run sessions through the same binding (Chromium; documented at
+ * https://developers.cloudflare.com/browser-run/reference/browser-binding-api/): `acquire` a session with a keep-alive,
+ * `connectSession` for a session-pinned WebSocket, `closeSession`, and `getSession` for the start and end times Browser
+ * Run records (what a session is billed on). A binding without these methods (the self-host shim) answers
+ * `browser_sessions_unsupported`, never a stateless stand-in.
+ */
+export interface BrowserSessionBinding {
+  acquire(options?: { keepAlive?: number }): Promise<{ sessionId: string }>;
+  connectSession(sessionId: string, options?: { targetId?: string }): Promise<{ sessionId: string; webSocket: { fetch(input: string, init?: RequestInit): Promise<Response> } }>;
+  closeSession(sessionId: string): Promise<unknown>;
+  getSession(sessionId: string): Promise<{ sessionId: string; startTime?: number; endTime?: number; closeReasonText?: string } | null>;
+  /** Recent active and closed sessions (a closed session's start and end times). */
+  history?(options?: { limit?: number }): Promise<Array<{ sessionId: string; startTime?: number; endTime?: number }>>;
+}
+
+export function browserRunSessions(env: { BROWSER?: unknown }): BrowserSessionBinding {
+  const b = env.BROWSER as Partial<BrowserSessionBinding> | undefined;
+  if (!b || typeof b.acquire !== "function" || typeof b.connectSession !== "function" || typeof b.closeSession !== "function") {
+    throw new ApiError(
+      503,
+      "browser_sessions_unsupported",
+      "browser_sessions_unsupported: this deployment's BROWSER binding has no session methods (acquire, connectSession, closeSession); interactive browser sessions need Cloudflare Browser Run or a cdp provider record",
+    );
+  }
+  return b as BrowserSessionBinding;
+}

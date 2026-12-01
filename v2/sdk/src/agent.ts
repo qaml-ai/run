@@ -118,7 +118,7 @@ export class AgentHandle {
     const wait = options?.wait ?? true;
     let rec = await this.transport.requestJson<RunRecord<TOutput>>(
       "POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs },
+      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}) },
       { signal: options?.signal },
     );
     if (wait) {
@@ -140,7 +140,7 @@ export class AgentHandle {
   async submit<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "wait">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
     return this.transport.requestJson("POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait: false, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs },
+      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait: false, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}) },
       { signal: options?.signal });
   }
 

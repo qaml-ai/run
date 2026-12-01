@@ -3,6 +3,8 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
+import { parseRunBrowserCredentials } from "./browser-session/origin-credentials.ts";
+import { BROWSER_REAP_JOB, browserLoopbackAllowed } from "./browser-session/engine.ts";
 import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
@@ -219,6 +221,8 @@ export class AgentDO extends DurableObject<Env> {
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
           this.ensurePiEngine().harness.noteRunSettled();
+          // Ephemeral browser sessions of the run close; its browser tokens leave every session.
+          this.ctx.waitUntil(this.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));
           const rec = this.materializeRunRecordOrNull(runId);
           if (rec) {
             this.flushPendingChannelReply(runId, rec.text);
@@ -2222,6 +2226,11 @@ export class AgentDO extends DurableObject<Env> {
       case "camelrun_idle_compact":
         await this.runIdleCompactionJob(job.payload);
         return;
+      case BROWSER_REAP_JOB: {
+        // Idle browser sessions close, pending session bills retry (browser-session/manager.ts).
+        const next = await this.ensurePiEngine().browserSessions().reap();
+        return next !== null ? { rescheduleAt: Math.max(next, Date.now() + 1_000) } : undefined;
+      }
     }
     console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);
   }
@@ -3105,6 +3114,17 @@ export class AgentDO extends DurableObject<Env> {
     }
     // A new request lifts the crash-loop seal (queue drains do not): it is the caller's retry.
     this.ensurePiEngine().harness.clearCrashLoop();
+    if (body.browserCredentials !== undefined && body.browserCredentials !== null) {
+      // Per-run browser tokens: validated, sealed in this object for the run, removed when it ends (browser-session/).
+      if (body.whileRunning === "steer") {
+        throw new ApiError(400, "invalid_request", "`browserCredentials` belong to a run of their own; they cannot be passed with whileRunning: \"steer\"");
+      }
+      const creds = parseRunBrowserCredentials(body.browserCredentials, browserLoopbackAllowed(this.env as Env & { BROWSER_ALLOW_LOOPBACK?: string }));
+      const runId = hints?.runId ?? randomId("run", 8);
+      hints = { ...(hints ?? {}), runId };
+      await this.ensurePiEngine().browserSessions().putRunCredentials(runId, creds);
+      body = { ...body, browserCredentials: undefined };
+    }
     return this.enqueueOrRunPi(body, hints);
   }
 
@@ -3861,6 +3881,10 @@ export class AgentDO extends DurableObject<Env> {
     let keepAlarmForSettlements = false;
     try {
       await this.abortRuns();
+      // Browser sessions close (and owe their browser time) before the settlements are flushed below.
+      await this.ensurePiEngine().browserSessions().closeAll("agent_deleted").catch((error) => {
+        console.error({ message: "closing browser sessions on delete failed", error: error instanceof Error ? error.message : String(error) });
+      });
       await this.waitForAllBillableWork();
       const cfg = this.readConfigOrNull();
       const reconcileAndFlush = async () => {

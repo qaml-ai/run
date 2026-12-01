@@ -105,6 +105,9 @@ export interface Env {
   TOOL_IDENTITY_PRIVATE_JWK?: string;
   DEFAULT_MODEL?: string;
   BROWSER_DEFAULT_ENGINE?: string;
+  /** Interactive Kitesurf sessions: Browser Run's CDP endpoint needs the account and an API token (Browser Rendering - Edit). */
+  BROWSER_RUN_ACCOUNT_ID?: string;
+  BROWSER_RUN_API_TOKEN?: string;
   OPENAI_API_KEY?: string;
   AZURE_OPENAI_SOL_ENDPOINT?: string;
   AZURE_OPENAI_SOL_API_KEY?: string;
@@ -498,6 +501,8 @@ export interface StartRunInput {
   maxSteps?: number;
   spendLimitUsd?: number;
   supersedeInputs?: boolean;
+  /** Short-lived browser tokens for this run, each for one exact origin (`browser-session/credentials.ts`); never logged. */
+  browserCredentials?: unknown;
 }
 
 export interface StartRunHints {
