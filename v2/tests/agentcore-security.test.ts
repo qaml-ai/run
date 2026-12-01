@@ -414,7 +414,7 @@ function snapshot() {
   return { agentCore: world.doFiles("AgentCoreDO"), agent: world.doFiles("AgentDO"), tenant: world.doFiles("TenantDO") };
 }
 
-test("forged bearer API keys and agent tokens for made-up tenants create no tables on any route", async (t) => {
+test("forged bearer API keys, agent tokens and channel ids for made-up tenants create no tables on any route", async (t) => {
   const h = await harness();
   const a = await createTenant(h, "sec-forged");
   await newMemory(h, a.apiKey, "forged_mem");
@@ -436,6 +436,18 @@ test("forged bearer API keys and agent tokens for made-up tenants create no tabl
       const res = await h.fetch(path, { method, bearer, ...(body ? { body } : {}) });
       assert.ok(res.status === 401 || res.status === 403, `${method} ${path} with ${bearer.slice(0, 12)}: ${res.status}`);
       await res.body?.cancel();
+    }
+  }
+  // Channel ingress takes the tenant from the channel id, before (or without) authentication: both aliases, with no
+  // Authorization, an invalid one (the Authorization-signature fallback), and a forged API key.
+  for (let i = 0; i < 6; i++) {
+    const channelId = `ch_tnt_${hex(8)}.${hex(6)}`;
+    for (const path of [`/v2/channels/${channelId}/inbound`, `/channels/webhook/${channelId}`]) {
+      for (const headers of [{}, { authorization: "Bearer not-a-camelrun-token" }, { authorization: `Bearer cr_live_tnt_${hex(8)}.${hex(16)}` }, { authorization: "Signature abc" }] as Array<Record<string, string>>) {
+        const res = await h.fetch(path, { method: "POST", headers, body: "{}" });
+        assert.ok([401, 403, 404].includes(res.status), `${path} ${JSON.stringify(headers)}: ${res.status}`);
+        await res.body?.cancel();
+      }
     }
   }
   const after = snapshot();
@@ -518,4 +530,49 @@ test("reserved names: a __proto__ metadata key is kept as data, inherited names 
     const r = await h.fetch("/agentcore/control/memories/create", { method: "POST", bearer: a.apiKey, body: `{"name":"p_${kind.replace(/_/g, "")}","eventExpiryDuration":3,"memoryStrategies":[{"${kind}":{"name":"x"}}]}` });
     assert.equal(r.status, 400, kind);
   }
+});
+
+test("a stale UpdateMemory cannot restore an old source: the update merges mutable fields against the current row", async () => {
+  const h = await harness();
+  const a = await createTenant(h, "sec-stale-update");
+  const ns = await h.mf.getDurableObjectNamespace("AGENTCORE_DO");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const stub = ns.get(ns.idFromName(`tenant:${a.tenantId}`)) as any;
+  const id = "stale_mem-StaleStal01";
+  const now = Date.now();
+  const resource = (importedFrom: string) => ({ id, arn: importedFrom, name: "stale_mem", eventExpiryDuration: 30, strategies: [], status: "ACTIVE", createdAt: now, updatedAt: now, importedFrom });
+  const A = "arn:aws:bedrock-agentcore:us-east-1:111111111111:memory/stale_mem-StaleStal01";
+  const B = "arn:aws:bedrock-agentcore:us-west-2:222222222222:memory/stale_mem-StaleStal01";
+  const ev = (eventId: string) => ({ memoryId: id, actorId: "u1", sessionId: "s1", eventId, eventTimestamp: now, payload: [{ conversational: { role: "USER", content: { text: eventId } } }] });
+  assert.equal((await stub.claimImportedMemory(resource(A))).status, "created");
+
+  // The interleaving: an UpdateMemory reads M (source A) ...
+  const read = await stub.getMemory(id);
+  assert.equal(read.importedFrom, A);
+  assert.ok(read.etag);
+  // ... M is deleted, import B recreates it and writes its children ...
+  assert.equal(await stub.deleteMemory(id), true);
+  assert.equal((await stub.claimImportedMemory(resource(B))).status, "created");
+  assert.equal((await stub.putEvents([ev("1#bb")], B)).created, 1);
+  // ... then the delayed update lands: refused, and B's source marker stays.
+  const stale = await stub.updateMemoryMutable(id, read.etag, { description: "stale", eventExpiryDuration: 30, strategies: [], updatedAt: Date.now() });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.reason, "memory_changed");
+  assert.equal((await stub.getMemory(id)).importedFrom, B);
+  // So A's still-running import cannot write into B's memory.
+  assert.equal((await stub.putEvents([ev("2#aa")], A)).conflict, true);
+  assert.equal((await stub.putRecords(id, [{ memoryRecordId: `mem-${"a".repeat(36)}`, memoryStrategyId: "s", namespaces: ["/a/"], content: { text: "from A" }, createdAt: now }], "create", A)).conflict, true);
+
+  // Through the API an update changes only mutable fields: the source survives, and a second stale write is refused.
+  const before = await stub.getMemory(id);
+  const upd = await call(h, `/agentcore/control/memories/${id}/update`, { description: "updated" }, a.apiKey, "PUT");
+  assert.equal(upd.status, 202, upd.text);
+  const after = await stub.getMemory(id);
+  assert.equal(after.importedFrom, B);
+  assert.equal(after.description, "updated");
+  assert.notEqual(after.etag, before.etag);
+  const second = await stub.updateMemoryMutable(id, before.etag, { eventExpiryDuration: 30, strategies: [], updatedAt: Date.now() });
+  assert.equal(second.reason, "memory_changed");
+  const listed = await call(h, `/agentcore/memories/${id}/actor/u1/sessions/s1`, { includePayloads: true }, a.apiKey);
+  assert.deepEqual((listed.json.events as Array<{ eventId: string }>).map((e) => e.eventId), ["1#bb"], "only B's children");
 });

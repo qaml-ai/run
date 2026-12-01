@@ -252,6 +252,8 @@ function mapLimit(err: unknown): never {
   const msg = err instanceof Error ? err.message : "";
   if (msg.endsWith("_limit")) throw new AwsError(402, "ServiceQuotaExceededException", `camelRun limit reached: ${msg}`);
   if (msg === "invalid_token") throw validation("Invalid nextToken", "CannotParse");
+  if (msg === "memory_changed") throw new AwsError(409, "ConflictException", "The memory changed (or was deleted and recreated) while this update was applied; read it again and retry");
+  if (msg === "memory_not_found") throw notFound("Memory not found");
   if (msg === "event_too_large" || msg === "memory_resource_too_large") throw new AwsError(413, "ValidationException", `camelRun limit reached: ${msg}`, "FieldValidationFailed");
   throw err;
 }
@@ -618,8 +620,12 @@ async function updateMemory(ctx: OpContext): Promise<OpResult> {
   if (b.eventExpiryDuration !== undefined) mem.eventExpiryDuration = int(b.eventExpiryDuration, "eventExpiryDuration", 3, 3650, mem.eventExpiryDuration);
   mem.updatedAt = now;
   assertMemoryLimits(mem);
-  await ctx.stub.updateMemory(mem).catch(mapLimit);
-  return { status: 202, body: { memory: memoryOut(mem) } };
+  // Applied in the DO against the row we read (etag): only the mutable fields, never importedFrom or identity.
+  const updated = await ctx.stub.updateMemoryMutable(mem.id, mem.etag ?? "", {
+    description: mem.description, eventExpiryDuration: mem.eventExpiryDuration, strategies: mem.strategies, updatedAt: mem.updatedAt,
+  }).catch(mapLimit);
+  if (!updated.ok) mapLimit(new Error(updated.reason));
+  return { status: 202, body: { memory: memoryOut(updated.memory) } };
 }
 
 export const CONTROL_PLANE_HANDLERS: Record<string, { write: boolean; run: (ctx: OpContext) => Promise<OpResult> }> = {

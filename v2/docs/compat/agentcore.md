@@ -211,8 +211,8 @@ code never shipped another format. The secret is shown once.
 3. Check the access key id's tag. A made-up id, or a real id with another tenant id swapped in, is refused here,
    before any Durable Object is addressed, so anonymous traffic creates no storage. A forged bearer API key or agent
    token for a made-up tenant reaches its `TenantDO`, which checks `sqlite_master` for a tenant table and returns
-   without creating its schema (`verifyApiKey`, `verifyAgentToken`, `getProfile` and the combined run checks), on every
-   route, not just these.
+   without creating its schema (`verifyApiKey`, `verifyAgentToken`, `getProfile`, the combined run checks, and
+   `getChannelInternal`, which channel ingress reaches before authentication), on every route, not just these.
 4. Read the access key record (a read; it creates no schema and writes nothing) and unseal it.
 5. Recompute the signature over the canonical request. The canonical URI is the wire path, each segment encoded
    again. The query is re-encoded and sorted, and only the signed headers are used. The payload hash is always the
@@ -253,7 +253,7 @@ management and the importer: agent tokens, OAuth tokens and the admin key are re
 | **Control plane: Memory** | | |
 | CreateMemory | yes | `memoryId` = `<name>-<10 chars>`; strategies stored with ids and default namespaces; ARNs use a stable fake account id per tenant; KMS, role and stream settings ignored |
 | GetMemory, ListMemories, DeleteMemory | yes | |
-| UpdateMemory | partial | description, expiry, add/modify/delete strategies (description and namespaces) |
+| UpdateMemory | partial | description, expiry, add/modify/delete strategies (description and namespaces); applied in `AgentCoreDO` against the row that was read (an etag that changes on every write), merging only mutable fields, so identity and import source are never written back; a memory changed or recreated meanwhile answers `ConflictException` |
 | **Runtime, Harness** | no (501) | by design; import and use `/v2/agents/:key/runs` |
 | **Gateway, Identity, Code Interpreter, Browser, Policy, Evaluations, Registry, Payments, Web Search, the remaining control plane** | no (501) | the importer moves gateway MCP targets; see the guide for the camelRun equivalents |
 | Unknown paths | 404 `UnknownOperationException` | |
@@ -269,7 +269,7 @@ Importer translation:
 | Gateway OpenAPI, Smithy, Lambda, API Gateway, HTTP targets | not moved | reported with what to do instead |
 | Memory | facade memory with the same id and strategies | events keep their AWS ids; re-import does not duplicate; a memory id that already exists from another source (account or region) is refused with `SourceCollision`, never merged. The check and the claim are one `AgentCoreDO` call, so concurrent imports cannot both pass, and every event and record write names the source, so a memory deleted and recreated from another source mid-import refuses the rest |
 | Memory session (conversational events) | keyed agent `agentcore.<memory name>.<hash>`, the hash over the source memory ARN, actor and session, on `sessionDefinition` (or the only imported definition), history via `import-history` | plain text turns and the Strands JSON encoding (toolUse/toolResult → tool calls and results); branches other than main are not replayed |
-| Memory records | facade records, plus skill `agentcore/memory-<name>` (one reference file per namespace, ≤ 480 KiB) | the skill is **not attached** to agents, because records of different end users share it |
+| Memory records | facade records, plus skill `agentcore/memory-<name>-<digest>`, the digest over the source memory ARN so two sources never share a skill (one reference file per namespace, ≤ 480 KiB) | the skill is **not attached** to agents, because records of different end users share it |
 | Credential providers, runtime sessions, CloudWatch | not moved | |
 
 ## 5. Importer security

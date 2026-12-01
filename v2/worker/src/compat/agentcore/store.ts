@@ -71,7 +71,20 @@ export interface MemoryResource {
   createdAt: number;
   updatedAt: number;
   importedFrom?: string;
+  /** Changes on every create and update (ac_memories.etag); not part of the AWS shape and never stored in `json`. */
+  etag?: string;
 }
+
+/** The fields UpdateMemory may change. Identity and provenance (id, arn, name, importedFrom, createdAt) never change. */
+export interface MemoryMutable {
+  description?: string;
+  eventExpiryDuration: number;
+  strategies: JsonObject[];
+  updatedAt: number;
+}
+
+const newEtag = () => hexId(12);
+const withoutEtag = (mem: MemoryResource): MemoryResource => { const { etag: _e, ...rest } = mem; return rest; };
 
 export interface StoredEvent {
   memoryId: string;
@@ -232,7 +245,7 @@ export class AgentCoreDO extends DurableObject<Env> {
     if (this.schemaReady) return;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS ac_access_keys (access_key_id TEXT PRIMARY KEY, name TEXT NOT NULL, api_key_id TEXT NOT NULL, sealed TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER);
-      CREATE TABLE IF NOT EXISTS ac_memories (memory_id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS ac_memories (memory_id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at INTEGER NOT NULL, etag TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS ac_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         memory_id TEXT NOT NULL, actor_id TEXT NOT NULL, session_id TEXT NOT NULL, event_id TEXT NOT NULL,
@@ -380,7 +393,7 @@ export class AgentCoreDO extends DurableObject<Env> {
     const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
     if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
     if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-    this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at) VALUES (?, ?, ?)`, mem.id, JSON.stringify(mem), mem.createdAt);
+    this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
     await this.armCleanup();
     return { memory: mem, created: true };
   }
@@ -402,7 +415,7 @@ export class AgentCoreDO extends DurableObject<Env> {
       const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
       if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
       if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-      this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at) VALUES (?, ?, ?)`, mem.id, JSON.stringify(mem), mem.createdAt);
+      this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
       return { status: "created" as const };
     });
     if (result.status === "created") await this.armCleanup();
@@ -420,16 +433,38 @@ export class AgentCoreDO extends DurableObject<Env> {
     return null;
   }
 
-  async updateMemory(mem: MemoryResource): Promise<void> {
+  /**
+   * UpdateMemory, applied to the current row in one synchronous step: only the mutable fields change, merged into the
+   * stored resource, so identity and provenance (importedFrom) are never written back from the caller. `etag` is the
+   * one the caller read; if the memory changed, or was deleted and recreated, since then, nothing is written and the
+   * result says `memory_changed` (or `memory_not_found`).
+   */
+  async updateMemoryMutable(memoryId: string, etag: string, patch: MemoryMutable):
+    Promise<{ ok: true; memory: MemoryResource } | { ok: false; reason: "memory_changed" | "memory_not_found" }> {
     this.schema();
-    if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-    this.sql.exec(`UPDATE ac_memories SET json = ? WHERE memory_id = ?`, JSON.stringify(mem), mem.id);
+    return this.ctx.storage.transactionSync(() => {
+      const r = this.sql.exec<Row>(`SELECT json, etag FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
+      if (!r) return { ok: false as const, reason: "memory_not_found" as const };
+      if (String(r.etag) !== etag) return { ok: false as const, reason: "memory_changed" as const };
+      const current = JSON.parse(String(r.json)) as MemoryResource;
+      const next: MemoryResource = {
+        ...current,
+        eventExpiryDuration: patch.eventExpiryDuration,
+        strategies: patch.strategies,
+        updatedAt: patch.updatedAt,
+        ...(patch.description !== undefined ? { description: patch.description } : {}),
+      };
+      if (jsonBytes(next) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
+      const nextEtag = newEtag();
+      this.sql.exec(`UPDATE ac_memories SET json = ?, etag = ? WHERE memory_id = ?`, JSON.stringify(next), nextEtag, memoryId);
+      return { ok: true as const, memory: { ...next, etag: nextEtag } };
+    });
   }
 
   async getMemory(memoryId: string): Promise<MemoryResource | null> {
     if (!this.hasSchema()) return null;
-    const r = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
-    return r ? (JSON.parse(String(r.json)) as MemoryResource) : null;
+    const r = this.sql.exec<Row>(`SELECT json, etag FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
+    return r ? { ...(JSON.parse(String(r.json)) as MemoryResource), etag: String(r.etag) } : null;
   }
 
   async listMemories(): Promise<MemoryResource[]> {
