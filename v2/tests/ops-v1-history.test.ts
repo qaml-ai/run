@@ -346,7 +346,7 @@ test("staff and operator archive accounts use the live tenant counting rules", a
   normal.snapshot.agents.push({ id: "deleted-before-cutover", key: "old-agent", model: "mock/echo", repoId: null, branch: "main", definition: null, running: false, createdAt: normal.reg.createdAt, updatedAt: normal.reg.createdAt });
   const { bucket } = bucketFor(archive([staff, customStaff, reserve, normal]));
   const { env } = environment([], bucket);
-  env.OPS_INTERNAL_DOMAINS = "internal.example";
+  env.OPS_INTERNAL_DOMAINS = "camelai.com,qaml.ai,internal.example";
   env.APP_RUNTIME_CREDIT_TENANT_IDS = "reserve";
   const { tenants } = await ops.collectTenants(env, 98, opts);
   assert.equal(ops.buildGrowth(tenants, "30", NOW).accounts, 1);

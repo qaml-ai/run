@@ -5,7 +5,7 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { parseRunBrowserCredentials } from "./browser-session/origin-credentials.ts";
 import { BROWSER_REAP_JOB, browserLoopbackAllowed } from "./browser-session/engine.ts";
-import { mintAgentToken, randomId, sealSecret } from "./crypto.ts";
+import { mintAgentToken, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
@@ -3756,7 +3756,7 @@ export class AgentDO extends DurableObject<Env> {
       sourceCfg.tenantId,
       newAgentId,
     );
-    const sealedToken = await sealSecret(agentToken, this.env.VAULT_SECRET);
+    const sealedToken = await sealSecret(agentToken, vaultSecret(this.env));
     const now = Date.now();
 
     await tenantStub.upsertAgentIndex({

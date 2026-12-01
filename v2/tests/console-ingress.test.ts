@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../ingress/index.ts";
 import { openConsoleSession, sealConsoleSession } from "../ingress/console.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const SESSION_SECRET = "test-console-session-secret-0123456789abcdef";
 const ADMIN_SECRET = "test-admin-secret-0123456789abcdef";
@@ -33,7 +34,7 @@ function cookiePair(cookies: string[], name: string): string {
 
 test("redirects / and /console to /console/ while preserving query strings", async () => {
   const ASSETS = createAssetsStub({ "/index.html": { body: "<html>console</html>", type: "text/html" } });
-  const env = { ASSETS, V2: { fetch: async () => new Response("ok") }, LEGACY_ECS_FALLBACK: "0" };
+  const env = { ASSETS, ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("ok") }, LEGACY_ECS_FALLBACK: "0" };
 
   const root = await worker.fetch(new Request("https://run.camelai.com/?start=code"), env);
   assert.equal(root.status, 302);
@@ -50,7 +51,7 @@ test("serves SPA index.html for console routes and immutable static assets for /
     "/assets/main-abc.js": { body: "console.log('hi')", type: "application/javascript" },
     "/favicon.svg": { body: "<svg/>", type: "image/svg+xml" },
   });
-  const env = { ASSETS, V2: { fetch: async () => new Response("ok") }, LEGACY_ECS_FALLBACK: "0" };
+  const env = { ASSETS, ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("ok") }, LEGACY_ECS_FALLBACK: "0" };
 
   const spa = await worker.fetch(new Request("https://run.camelai.com/console/agents/agt_123"), env);
   assert.equal(spa.status, 200);
@@ -80,7 +81,7 @@ test("advertises configured auth methods without API key sign-in", async () => {
     GOOGLE_CLIENT_ID: "goog_id",
     GOOGLE_CLIENT_SECRET: "goog_sec",
     LEGACY_ECS_FALLBACK: "0",
-    V2: { fetch: async () => new Response("ok") },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => new Response("ok") },
   };
 
   const res = await worker.fetch(new Request("https://run.camelai.com/console/auth/methods"), env);
@@ -129,7 +130,7 @@ test("completes GitHub OAuth flow, seals HttpOnly cookie, and augments /console/
     GITHUB_CLIENT_ID: "gh_client_id",
     GITHUB_CLIENT_SECRET: "gh_client_secret",
     LEGACY_ECS_FALLBACK: "0",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         const u = new URL(request.url);
         const body = request.method === "POST" ? await request.json() : undefined;
@@ -229,7 +230,7 @@ test("GitHub sessions never replace missing verified email with stored account e
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     GITHUB_CLIENT_ID: "gh_client_id",
     GITHUB_CLIENT_SECRET: "gh_client_secret",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         assert.equal(new URL(request.url).pathname, "/v2/admin/console/oauth-login");
         const body = await request.json() as { email: unknown; login: unknown };
@@ -315,7 +316,7 @@ test("completes Google OIDC PKCE + nonce + RS256 JWKS verification flow", async 
     GOOGLE_CLIENT_SECRET: "google_secret",
     GOOGLE_ISSUER: issuer,
     LEGACY_ECS_FALLBACK: "0",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         const u = new URL(request.url);
         if (u.pathname === "/v2/admin/console/oauth-login") {
@@ -375,7 +376,7 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
     LEGACY_ECS_FALLBACK: "0",
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         const u = new URL(request.url);
         const body = (await request.json().catch(() => ({}))) as { email?: string; password?: string };
@@ -448,7 +449,7 @@ test("supports email/password signup, login, CSRF enforcement, and logout", asyn
 
 test("a revoked cookie-backed key clears both session paths on me", async () => {
   const token = await sealConsoleSession({ apiKey: "cr_live_test.revoked", exp: Date.now() + 60_000 }, SESSION_SECRET);
-  const env = { ASSETS: createAssetsStub({}), CONSOLE_SESSION_SECRET: SESSION_SECRET, V2: { fetch: async () => new Response(null, { status: 401 }) } };
+  const env = { ...CAMELAI_INGRESS, ASSETS: createAssetsStub({}), CONSOLE_SESSION_SECRET: SESSION_SECRET, V2: { fetch: async () => new Response(null, { status: 401 }) } };
   const url = "https://run.camelai.com/console/v2/me";
   const stale = await worker.fetch(new Request(url, { headers: { Cookie: `cr_console=${token}` } }), env);
   assert.equal(stale.status, 401);
@@ -501,7 +502,7 @@ test("OAuth signup binds encrypted invite/challenge to state and forwards truste
     ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
     ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
     GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
-    V2: { async fetch(request: Request) {
+    ...CAMELAI_INGRESS, V2: { async fetch(request: Request) {
       calls.push(await request.json() as Record<string, unknown>);
       return Response.json({ tenantId: "tnt_test", apiKey: "cr_live_tnt_test.example", email: "primary@example.com", login: "invitee", name: "Invitee" });
     } },
@@ -557,7 +558,7 @@ test("GitHub does not use a verified secondary address when the primary address 
     ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
     ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
     GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
-    V2: { async fetch(request: Request) {
+    ...CAMELAI_INGRESS, V2: { async fetch(request: Request) {
       captured = await request.json() as Record<string, unknown>;
       return Response.json({ error: { code: "verified_email_required", message: "A verified primary email is required." } }, { status: 403 });
     } },
@@ -601,7 +602,7 @@ test("GitHub email outages preserve stable sign-in and verified proof while new 
     ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
     ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
     GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
-    V2: { async fetch(request: Request) {
+    ...CAMELAI_INGRESS, V2: { async fetch(request: Request) {
       const body = await request.json() as { emailVerificationUnavailable?: boolean; email: string | null };
       if (outage) {
         assert.equal(body.emailVerificationUnavailable, true);
@@ -680,7 +681,7 @@ test("a verified secondary GitHub email authorizes ops and the ops OAuth identit
     ASSETS: createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } }),
     ADMIN_SECRET, CONSOLE_SESSION_SECRET: SESSION_SECRET,
     GITHUB_CLIENT_ID: "test-only-client", GITHUB_CLIENT_SECRET: "test-only-secret",
-    V2: { async fetch(request: Request) {
+    ...CAMELAI_INGRESS, V2: { async fetch(request: Request) {
       const path = new URL(request.url).pathname;
       if (path === "/v2/admin/console/oauth-login") {
         const body = await request.json() as { email: unknown; emailVerified: boolean; verifiedEmails: string[] };
@@ -722,7 +723,7 @@ test("rejects encoded dot-segment, encoded slash/backslash, and malformed percen
     ASSETS,
     CONSOLE_SESSION_SECRET: SESSION_SECRET,
     ADMIN_SECRET,
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       async fetch(request: Request): Promise<Response> {
         v2Forwarded.push(new URL(request.url).pathname);
         return Response.json({ ok: true });
@@ -797,7 +798,7 @@ test("malformed cr_oauth_next cookie (%ZZ) on GitHub and Google callbacks does n
     GITHUB_CLIENT_SECRET: "gh_sec",
     GOOGLE_CLIENT_ID: "goog_id",
     GOOGLE_CLIENT_SECRET: "goog_sec",
-    V2: { fetch: async () => Response.json({ ok: true }) },
+    ...CAMELAI_INGRESS, V2: { fetch: async () => Response.json({ ok: true }) },
   };
 
   // GitHub callback with malformed cr_oauth_next=%ZZ -> graceful 302 error redirect (not 500)

@@ -8,7 +8,7 @@
  *   1. Valid Cloudflare Access RS256 JWT (`Cf-Access-Jwt-Assertion` verified against
  *      `AGENT_ADMIN_ACCESS_TEAM` + `AGENT_ADMIN_ACCESS_AUD`, matching `Cf-Access-Authenticated-User-Email`), OR
  *   2. Valid signed-in `cr_console` session cookie whose verified OAuth/OIDC email ends in
- *      `@camelai.com` or `@qaml.ai` (or matches `OPS_ALLOWED_EMAILS` / `AGENT_ADMIN_EMAILS`),
+ *      is in `OPS_ALLOWED_EMAIL_DOMAINS` (or matches `OPS_ALLOWED_EMAILS` / `AGENT_ADMIN_EMAILS`),
  *      or GitHub login matches `OPS_ALLOWED_GITHUB`, OR
  *   3. Direct `X-Admin-Key` matching `env.ADMIN_SECRET` (for operator API calls / scripts), OR
  *   4. Only at `/ops/mcp`, a resource-bound v2 OAuth token with the same verified operator identity.
@@ -28,13 +28,14 @@ export interface OpsEnv extends ConsoleEnv {
   OPS_ALLOWED_EMAILS?: string;
   OPS_ALLOWED_GITHUB?: string;
   AGENT_ADMIN_EMAILS?: string;
+  /** Email domains whose verified Google/GitHub accounts may use /ops, comma-separated. No default. */
+  OPS_ALLOWED_EMAIL_DOMAINS?: string;
   AGENT_ADMIN_ACCESS_TEAM?: string;
   AGENT_ADMIN_ACCESS_AUD?: string;
 }
 
 const COOKIE_NAME = "cr_console";
 const CONSOLE_HEADER = "x-agent-runtime-console";
-const DEFAULT_ALLOWED_EMAIL_DOMAINS = ["camelai.com", "qaml.ai"];
 const encoder = new TextEncoder();
 const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
@@ -95,14 +96,14 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
   return request.headers.get("sec-fetch-site") === "same-origin";
 }
 
-function isAllowedEmail(email: string, extraAllowedEmails: Set<string>): boolean {
+function isAllowedEmail(email: string, extraAllowedEmails: Set<string>, allowedDomains: Set<string>): boolean {
   const lower = email.trim().toLowerCase();
   if (!lower) return false;
   if (extraAllowedEmails.has(lower)) return true;
   const at = lower.lastIndexOf("@");
   if (at <= 0) return false;
   const domain = lower.slice(at + 1);
-  return DEFAULT_ALLOWED_EMAIL_DOMAINS.includes(domain);
+  return allowedDomains.has(domain);
 }
 
 type OpsAuthResult =
@@ -119,12 +120,13 @@ export function authorizeOperatorIdentity(
     ...parseCsvLower(env.AGENT_ADMIN_EMAILS),
   ]);
   const allowedGithub = parseCsvLower(env.OPS_ALLOWED_GITHUB);
+  const allowedDomains = new Set(parseCsvLower(env.OPS_ALLOWED_EMAIL_DOMAINS));
   const isVerifiedOAuth = identity.provider === "github" || identity.provider === "google";
-  if (isVerifiedOAuth && identity.email && isAllowedEmail(identity.email, allowedEmails)) {
+  if (isVerifiedOAuth && identity.email && isAllowedEmail(identity.email, allowedEmails, allowedDomains)) {
     return { ok: true, viewer: identity.email.toLowerCase(), method };
   }
   if (identity.provider === "github") {
-    const allowed = identity.verifiedEmails?.find(email => isAllowedEmail(email, allowedEmails));
+    const allowed = identity.verifiedEmails?.find(email => isAllowedEmail(email, allowedEmails, allowedDomains));
     if (allowed) return { ok: true, viewer: allowed.toLowerCase(), method };
   }
   if (identity.provider === "github" && identity.login && allowedGithub.has(identity.login.toLowerCase())) {

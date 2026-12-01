@@ -147,7 +147,7 @@ async function handleAws(request: Request, env: Env, plane: "data" | "control", 
     const handler = Object.hasOwn(handlers, op.name) ? handlers[op.name] : undefined;
     if (!handler) {
       const alt = Object.hasOwn(ALTERNATIVES, op.name) ? ALTERNATIVES[op.name] : undefined;
-      throw new AwsError(501, "NotImplementedException", `camelRun's AgentCore facade does not implement ${op.name}.${alt ? ` Instead, ${alt}.` : " See https://run.camelai.com docs: guides/migrate-from-bedrock-agentcore."}`);
+      throw new AwsError(501, "NotImplementedException", `camelRun's AgentCore facade does not implement ${op.name}.${alt ? ` Instead, ${alt}.` : " See the camelRun guide docs/guides/migrate-from-bedrock-agentcore.md."}`);
     }
     requireAgentCoreScope(caller.auth, handler.write);
     let json: JsonObject = {};

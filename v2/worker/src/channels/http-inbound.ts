@@ -1,5 +1,5 @@
 import { getAgentStub } from "../agent-do.ts";
-import { openSecret } from "../crypto.ts";
+import { openSecret, vaultSecret } from "../crypto.ts";
 import { ApiError, extractApiError, type ChannelWebhookSettings, type Env, type QueueMessagePayload } from "../types.ts";
 import { ensureChannelAgent, legacyAgentKey } from "./agents.ts";
 import { httpDeliveryKey, parseHttpInbound, verifyChannelSignature } from "./adapters/http.ts";
@@ -51,7 +51,7 @@ export async function processHttpInbound(
   let signatureVerified = false;
   if (!input.authenticatedTenantId && record.sealedSecret) {
     try {
-      await verifyChannelSignature(input.rawBody, input.headers, await openSecret(record.sealedSecret, env.VAULT_SECRET), record.webhookSettings);
+      await verifyChannelSignature(input.rawBody, input.headers, await openSecret(record.sealedSecret, vaultSecret(env)), record.webhookSettings);
     } catch (error) {
       deps.log("rejected", { detail: extractApiError(error)?.code ?? "invalid_signature" });
       throw error;

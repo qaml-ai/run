@@ -1,0 +1,1756 @@
+{
+  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main).",
+  "settings": [
+    {
+      "name": "TENANT_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "TenantDO: per-tenant SQLite (keys, credit, definitions, agents index)"
+    },
+    {
+      "name": "AGENT_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "AgentDO: per-agent SQLite (config, history, runs, schedules)"
+    },
+    {
+      "name": "SIGNUP_GUARD_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "SignupGuardDO: sign-up reservations, invites, rate counters"
+    },
+    {
+      "name": "CAMELFS_LINEAGE_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "CamelfsLineageDO: repos, refs and objects (camelFS)"
+    },
+    {
+      "name": "CAMELFS_CONTAINER_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "CamelfsContainerDO: the workspace container (bash)"
+    },
+    {
+      "name": "VOICE_CALL_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "VoiceCallDO; without it voice calls answer voice_unavailable"
+    },
+    {
+      "name": "AGENTCORE_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "agentcore-compat",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "AgentCoreDO for the AWS Bedrock AgentCore compat API"
+    },
+    {
+      "name": "CODEMODE_SANDBOX",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api",
+        "codemode-sandbox"
+      ],
+      "required": "feature",
+      "feature": "codemode",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "CodemodeSandbox, defined by the codemode-sandbox Worker and bound by script_name"
+    },
+    {
+      "name": "MEDIA_BUCKET",
+      "kind": "binding",
+      "binding": "r2",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "R2: media, tool images, skills, attachments"
+    },
+    {
+      "name": "CAMELFS_BUCKET",
+      "kind": "binding",
+      "binding": "r2",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "R2: camelFS blobs and checkpoints"
+    },
+    {
+      "name": "FONT_BUCKET",
+      "kind": "binding",
+      "binding": "r2",
+      "workers": [
+        "svg-renderer"
+      ],
+      "required": "optional",
+      "feature": "svg",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "R2 cache for on-demand SVG fonts; point it at the media bucket"
+    },
+    {
+      "name": "EVENTS_QUEUE",
+      "kind": "binding",
+      "binding": "queue",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "webhooks",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Queue producer and consumer for webhook delivery; without it deliveries run inline"
+    },
+    {
+      "name": "ANALYTICS",
+      "kind": "binding",
+      "binding": "analytics_engine",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workers Analytics Engine dataset for run analytics"
+    },
+    {
+      "name": "AI",
+      "kind": "binding",
+      "binding": "ai",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "web-search",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workers AI: Cloudflare Web Search (web_search default) and the cloudflare/* decision models"
+    },
+    {
+      "name": "BROWSER",
+      "kind": "binding",
+      "binding": "browser",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "browser",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Browser Run: browser tools (Quick Actions, Chromium sessions)"
+    },
+    {
+      "name": "IMAGES",
+      "kind": "binding",
+      "binding": "images",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "images",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Cloudflare Images: WebP/GIF to PNG for tool images and SVG rendering"
+    },
+    {
+      "name": "SVG_RENDERER",
+      "kind": "binding",
+      "binding": "service",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "svg",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Service binding to the svg-renderer Worker"
+    },
+    {
+      "name": "ASSETS",
+      "kind": "binding",
+      "binding": "assets",
+      "workers": [
+        "ingress"
+      ],
+      "required": "required",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Static assets: the console SPA (console/dist)"
+    },
+    {
+      "name": "V2",
+      "kind": "binding",
+      "binding": "service",
+      "workers": [
+        "ingress",
+        "scan-login-edge"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Service binding to the API Worker"
+    },
+    {
+      "name": "ADMIN_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Admin and bootstrap key (X-Admin-Key); the same value on both Workers"
+    },
+    {
+      "name": "VAULT_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Seals provider keys and other stored secrets; missing on a production runtime: vault_secret_missing. Changing it makes them unreadable"
+    },
+    {
+      "name": "CONSOLE_SESSION_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "feature",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Seals console session cookies; the same value on both Workers"
+    },
+    {
+      "name": "TOOL_IDENTITY_PRIVATE_JWK",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Ed25519 private JWK (with kid) that signs webhook tool and MCP runtime-identity tokens"
+    },
+    {
+      "name": "CAMELFS_SIGNING_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "self-host",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
+      "note": "Ed25519 key for tokens to an external camelfsd (CAMELFS_BACKEND=http only)"
+    },
+    {
+      "name": "TOOL_IDENTITY_ISSUER",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "tool-identity",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "https://<host>/v2: the iss of tool identity tokens"
+    },
+    {
+      "name": "VOICE_PUBLIC_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": "the request origin",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Public origin: OAuth issuer, Stripe return URLs, voice callbacks"
+    },
+    {
+      "name": "PUBLIC_HOSTNAMES",
+      "kind": "var",
+      "workers": [
+        "api",
+        "ingress",
+        "scan-login-edge"
+      ],
+      "required": "required",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Public hostnames, comma-separated, primary first. The ingress answers 503 without it; the Worker uses it for OAuth resource aliases and scan login"
+    },
+    {
+      "name": "DEFAULT_MODEL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": "azure/gpt-6.1-terra",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Model for agents that name none; set one your platform keys serve"
+    },
+    {
+      "name": "CAMELFS_BACKEND",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "workspaces",
+      "default": "cloudflare when the camelFS DO and bucket are bound and CAMELFS_URL is unset",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "cloudflare (native) or http (an external camelfsd)"
+    },
+    {
+      "name": "CAMELFS_CONTAINER_INSTANCE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "standard-1",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Cloudflare Containers instance type for workspaces"
+    },
+    {
+      "name": "CAMELFS_VM_IDLE_TIMEOUT_S",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "60",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Idle seconds before a workspace container is stopped"
+    },
+    {
+      "name": "CAMELFS_VM_PREWARM",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "on",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "off stops booting a bash agent's workspace at run start"
+    },
+    {
+      "name": "CAMELFS_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "self-host",
+      "feature": "workspaces",
+      "default": "http://127.0.0.1:8790",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "External camelfsd URL (CAMELFS_BACKEND=http)"
+    },
+    {
+      "name": "AGENTCORE_COMPAT_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "agentcore-compat",
+      "default": "on",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "false/0/off/no answers 404 on the AgentCore compat routes"
+    },
+    {
+      "name": "V1_MIGRATION",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "v1-migration",
+      "default": "off",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "claim turns on camelAI's own v1 account claims; leave it off"
+    },
+    {
+      "name": "OPENAI_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Platform OpenAI key (openai/* models, transcription, speech, images, moderation)"
+    },
+    {
+      "name": "ANTHROPIC_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Platform Anthropic key (anthropic/* and Managed Agents claude-* models)"
+    },
+    {
+      "name": "GEMINI_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Platform Google Gemini key"
+    },
+    {
+      "name": "OPENROUTER_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Platform OpenRouter key (openrouter/* models and the default decision model)"
+    },
+    {
+      "name": "AZURE_OPENAI_SOL_ENDPOINT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Azure OpenAI resource serving gpt-6.1-terra and gpt-6.2-sol"
+    },
+    {
+      "name": "AZURE_OPENAI_SOL_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Its key"
+    },
+    {
+      "name": "AZURE_OPENAI_LUNA_ENDPOINT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Azure OpenAI resource serving gpt-6-luna"
+    },
+    {
+      "name": "AZURE_OPENAI_LUNA_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Its key"
+    },
+    {
+      "name": "ELEVENLABS_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "models",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
+      "note": "Platform ElevenLabs key (voice agents, voice search)"
+    },
+    {
+      "name": "AZURE_OPENAI_REALTIME_ENDPOINT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "Azure OpenAI resource for Realtime voice"
+    },
+    {
+      "name": "AZURE_OPENAI_REALTIME_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "Its key"
+    },
+    {
+      "name": "AZURE_OPENAI_REALTIME_MODELS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "voice",
+      "default": "gpt-realtime-2.1",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "Comma-separated Realtime deployments on that resource"
+    },
+    {
+      "name": "AGENT_VOICE_SESSIONS_PER_TENANT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "voice",
+      "default": "the built-in limit",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "Concurrent voice sessions per tenant"
+    },
+    {
+      "name": "AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+    },
+    {
+      "name": "AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+    },
+    {
+      "name": "AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+    },
+    {
+      "name": "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "voice",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+    },
+    {
+      "name": "WEB_SEARCH_DEFAULT_PROVIDER",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "web-search",
+      "default": "cloudflare-ceramic",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#web-search",
+      "note": "web_search provider for agents that pick none"
+    },
+    {
+      "name": "CF_AI_GATEWAY_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "web-search",
+      "default": "default",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#web-search",
+      "note": "AI Gateway Cloudflare Web Search runs through"
+    },
+    {
+      "name": "EXA_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "web-search",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#web-search",
+      "note": "Platform key for the exa provider"
+    },
+    {
+      "name": "BRAVE_SEARCH_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "web-search",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#web-search",
+      "note": "Platform key for the brave provider"
+    },
+    {
+      "name": "PARALLEL_API_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "web-search",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#web-search",
+      "note": "Platform key for the parallel provider"
+    },
+    {
+      "name": "BROWSER_DEFAULT_ENGINE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "browser",
+      "default": "kitesurf",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "kitesurf or chromium"
+    },
+    {
+      "name": "BROWSER_RUN_ACCOUNT_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "browser-sessions",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Account id for interactive Kitesurf sessions (Browser Run CDP endpoint)"
+    },
+    {
+      "name": "BROWSER_RUN_API_TOKEN",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "browser-sessions",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Account API token with only Browser Run Write, for interactive Kitesurf sessions"
+    },
+    {
+      "name": "BROWSER_RUN_API_BASE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "browser-sessions",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Tests only; ignored in production"
+    },
+    {
+      "name": "BROWSER_ALLOW_LOOPBACK",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "browser-sessions",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#browser",
+      "note": "Tests only; ignored in production"
+    },
+    {
+      "name": "WARM_POOL_SIZE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "2",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
+      "note": "Started, never-mounted workspace containers kept ready (0 = off, at most 20)",
+      "status": "coming:claude/warm-sandboxes"
+    },
+    {
+      "name": "CAMELFS_VM_KEEPWARM_S",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "0",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
+      "note": "Seconds an idle workspace stays paused before it is stopped (at most 540)",
+      "status": "coming:claude/warm-sandboxes"
+    },
+    {
+      "name": "CAMELFS_WARM_POOL_LOCATION",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
+      "note": "Durable Object location hint for the warm pool (e.g. wnam)",
+      "status": "coming:claude/warm-sandboxes"
+    },
+    {
+      "name": "SIGNUP_MODE",
+      "kind": "var",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "open",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "open, oauth_only or invite; the same on both Workers"
+    },
+    {
+      "name": "TURNSTILE_SITE_KEY",
+      "kind": "var",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Turnstile widget site key (public)"
+    },
+    {
+      "name": "TURNSTILE_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Turnstile widget secret; without both keys challenges are skipped (logged turnstile_unconfigured)"
+    },
+    {
+      "name": "AUTH_RATE_LIMIT_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "true",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "false disables the sign-up and sign-in rate counters"
+    },
+    {
+      "name": "SIGNUP_IP_LIMIT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "3",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Sign-ups per IP (IPv6 /64) per hour"
+    },
+    {
+      "name": "SIGNUP_ASN_LIMIT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "200",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Sign-ups per ASN per hour"
+    },
+    {
+      "name": "SIGNIN_IP_LIMIT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "30",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Password sign-ins per IP per window"
+    },
+    {
+      "name": "SIGNIN_ACCOUNT_LIMIT",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "10",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Failed password sign-ins per account per window"
+    },
+    {
+      "name": "SIGNIN_WINDOW_SECONDS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "900",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "The sign-in window"
+    },
+    {
+      "name": "DISPOSABLE_EMAIL_BLOCK_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "true",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "false turns off the bundled disposable-email blocklist"
+    },
+    {
+      "name": "DISPOSABLE_DOMAINS_EXTRA",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "More blocked domains, comma or space separated"
+    },
+    {
+      "name": "NEW_TENANT_QUOTAS_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "true",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Daily quotas for new unpaid self-serve tenants"
+    },
+    {
+      "name": "NEW_TENANT_DAYS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "7",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Age below which quotas apply"
+    },
+    {
+      "name": "NEW_TENANT_VM_MINUTES_PER_DAY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "60",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Workspace minutes per UTC day"
+    },
+    {
+      "name": "NEW_TENANT_R2_BYTES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "1073741824",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Stored bytes"
+    },
+    {
+      "name": "NEW_TENANT_RUNS_PER_DAY",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "200",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Runs per UTC day"
+    },
+    {
+      "name": "AUTO_SUSPEND_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "true",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "VM anomaly detection for unpaid self-serve tenants"
+    },
+    {
+      "name": "AUTO_SUSPEND_MODE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "log",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "log only records and alerts; enforce also suspends"
+    },
+    {
+      "name": "ABUSE_VM_QUOTA_MULTIPLIER",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "4",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Anomaly threshold as a multiple of the daily VM budget"
+    },
+    {
+      "name": "ABUSE_EGRESS_BYTES_PER_MINUTE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "1073741824",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Egress anomaly threshold"
+    },
+    {
+      "name": "ABUSE_EGRESS_SUSTAINED_MINUTES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": "5",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Consecutive minutes above it"
+    },
+    {
+      "name": "OPS_ABUSE_ALERT_TENANT_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Operator tenant whose webhooks get abuse alerts"
+    },
+    {
+      "name": "OPS_INTERNAL_DOMAINS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
+      "note": "Staff email domains (exempt from new-tenant quotas, staff in ops). No default; camelAI production sets camelai.com,qaml.ai"
+    },
+    {
+      "name": "GITHUB_CLIENT_ID",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "GitHub OAuth app for console sign-in"
+    },
+    {
+      "name": "GITHUB_CLIENT_SECRET",
+      "kind": "secret",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Its secret"
+    },
+    {
+      "name": "GOOGLE_CLIENT_ID",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Google OAuth client for console sign-in"
+    },
+    {
+      "name": "GOOGLE_CLIENT_SECRET",
+      "kind": "secret",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Its secret"
+    },
+    {
+      "name": "OPS_ALLOWED_EMAILS",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Verified emails allowed into /ops (comma separated)"
+    },
+    {
+      "name": "AGENT_ADMIN_EMAILS",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Same as OPS_ALLOWED_EMAILS (both are read)"
+    },
+    {
+      "name": "OPS_ALLOWED_GITHUB",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "GitHub logins allowed into /ops"
+    },
+    {
+      "name": "OPS_ALLOWED_EMAIL_DOMAINS",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Domains whose verified Google/GitHub emails may use /ops. No default"
+    },
+    {
+      "name": "AGENT_ADMIN_ACCESS_TEAM",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Cloudflare Access team URL for /ops"
+    },
+    {
+      "name": "AGENT_ADMIN_ACCESS_AUD",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "Cloudflare Access application AUD for /ops"
+    },
+    {
+      "name": "AGENT_OPENAI_APPS_CHALLENGE",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "internal",
+      "feature": "console",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
+      "note": "OpenAI Apps domain verification answer"
+    },
+    {
+      "name": "STRIPE_SECRET_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "billing",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
+      "note": "Stripe secret or restricted key"
+    },
+    {
+      "name": "STRIPE_WEBHOOK_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "billing",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
+      "note": "Signing secret of the /v2/billing/stripe/webhook endpoint"
+    },
+    {
+      "name": "STRIPE_MODE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "billing",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
+      "note": "test or live; must match the key"
+    },
+    {
+      "name": "STRIPE_BILLING_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "billing",
+      "default": "/console/billing on VOICE_PUBLIC_URL",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
+      "note": "Console billing page for Stripe return URLs"
+    },
+    {
+      "name": "BUILDER_CUTOVER_CREDIT_TENANT_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "camelAI's Camel Bots tenant (credit replenishment)"
+    },
+    {
+      "name": "APP_RUNTIME_CREDIT_TENANT_IDS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "camelAI's first-party app tenants"
+    },
+    {
+      "name": "SCAN_LOGIN_SECRET",
+      "kind": "secret",
+      "workers": [
+        "api",
+        "scan-login-edge"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "Security-scanner login (scan-login-edge Worker)"
+    },
+    {
+      "name": "SCAN_LOGIN_ADMIN_TOKEN",
+      "kind": "secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "Security-scanner login MCP token"
+    },
+    {
+      "name": "SCAN_LOGIN_USER",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "Security-scanner tenant"
+    },
+    {
+      "name": "SCAN_LOGIN_IPS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "first-party",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
+      "note": "Security-scanner source IPs"
+    },
+    {
+      "name": "ALLOW_MOCK_MODELS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "1 serves mock/* models on a production-like runtime"
+    },
+    {
+      "name": "ALLOW_DEV_VAULT_SECRET",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "1 lets tests and local development run without VAULT_SECRET on a fixed value; ignored on production runtimes"
+    },
+    {
+      "name": "PENDING_COST_RETRY_BASE_MS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Pending-cost retry delay"
+    },
+    {
+      "name": "COMPAT_ANTHROPIC_API_ORIGIN",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback Anthropic origin for the importer"
+    },
+    {
+      "name": "OPENAI_IMPORT_BASE_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback OpenAI origin for the importer"
+    },
+    {
+      "name": "WEB_SEARCH_EXA_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback search endpoint"
+    },
+    {
+      "name": "WEB_SEARCH_BRAVE_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback search endpoint"
+    },
+    {
+      "name": "WEB_SEARCH_PARALLEL_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback search endpoint"
+    },
+    {
+      "name": "VOICE_OPENAI_BASE_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback OpenAI Realtime endpoint"
+    },
+    {
+      "name": "VOICE_ELEVENLABS_BASE_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback ElevenLabs endpoint"
+    },
+    {
+      "name": "MEDIA_OPENAI_BASE_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback OpenAI media endpoint"
+    },
+    {
+      "name": "CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Lineage maintenance budget"
+    },
+    {
+      "name": "CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Lineage maintenance budget"
+    },
+    {
+      "name": "CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Lineage maintenance budget"
+    },
+    {
+      "name": "AGENTCORE_QUERY_STATS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "1 logs AgentCoreDO query stats"
+    },
+    {
+      "name": "CAMELFS_DEV_TOKEN",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Static camelfsd token for local development (instead of CAMELFS_SIGNING_KEY)"
+    },
+    {
+      "name": "CAMELFS_CONTAINER_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Local camelfs daemon instead of the container"
+    },
+    {
+      "name": "CAMELFS_CONTAINER_TOKEN",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Its token"
+    },
+    {
+      "name": "GITHUB_WEB_URL",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "GitHub origin override (default https://github.com)"
+    },
+    {
+      "name": "GITHUB_API_URL",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "GitHub API override (default https://api.github.com)"
+    },
+    {
+      "name": "GOOGLE_ISSUER",
+      "kind": "var",
+      "workers": [
+        "ingress"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Google issuer override (default https://accounts.google.com)"
+    },
+    {
+      "name": "SELF_HOST_SEARCH_PROVIDERS",
+      "kind": "var",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "AiShim: Cloudflare provider to direct provider map (JSON)"
+    },
+    {
+      "name": "BROWSER_KITESURF_CDP_URL",
+      "kind": "var",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "BrowserShim: Kitesurf DevTools URL"
+    },
+    {
+      "name": "BROWSER_CDP_URL",
+      "kind": "var",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "BrowserShim: Chrome DevTools URL"
+    },
+    {
+      "name": "BROWSER_KITESURF_CDP_HEADERS",
+      "kind": "secret",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "BrowserShim: headers for the Kitesurf connection (JSON)"
+    },
+    {
+      "name": "BROWSER_CDP_HEADERS",
+      "kind": "secret",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "BrowserShim: headers for the Chrome connection (JSON)"
+    },
+    {
+      "name": "CLOUDFLARE_API_TOKEN",
+      "kind": "deploy",
+      "workers": [
+        "wrangler"
+      ],
+      "required": "required",
+      "feature": "deploy",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#prerequisites",
+      "note": "API token wrangler deploys with (CI); wrangler login works too"
+    },
+    {
+      "name": "CLOUDFLARE_ACCOUNT_ID",
+      "kind": "deploy",
+      "workers": [
+        "wrangler"
+      ],
+      "required": "required",
+      "feature": "deploy",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#copy-and-edit-the-configs",
+      "note": "Account wrangler deploys to when the config has no account_id"
+    },
+    {
+      "name": "CHANNEL_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "channels",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "ChannelDO: adapter channels (Slack, Telegram, email) and http channel dedupe; without it adapter channels answer 503 channels_unavailable"
+    },
+    {
+      "name": "CHANNEL_EMAIL",
+      "kind": "binding",
+      "binding": "send_email",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "channels",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Cloudflare Email Service sending binding for email channel replies; without it creating an email channel answers 503 channel_email_not_configured"
+    },
+    {
+      "name": "CHANNEL_EMAIL_DOMAIN",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "channels",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#channels",
+      "note": "Domains email channels receive mail on, comma separated; new addresses use the first"
+    },
+    {
+      "name": "CHANNEL_PUBLIC_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "channels",
+      "default": "VOICE_PUBLIC_URL, else the request origin",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#channels",
+      "note": "Public origin of channel webhook URLs and Slack manifests"
+    },
+    {
+      "name": "CHANNEL_TELEGRAM_API_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback Telegram Bot API stub (refused off loopback and in production)"
+    },
+    {
+      "name": "CHANNEL_SLACK_API_URL",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "tests",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
+      "note": "Loopback Slack Web API stub (refused off loopback and in production)"
+    }
+  ]
+}

@@ -1,5 +1,4 @@
 export const SCAN_LOGIN_PATH = "/__scan/login";
-export const SCAN_LOGIN_HOST = "run.camelai.com";
 export const SCAN_LOGIN_IP_HEADER = "x-camel-scan-ip";
 export const SCAN_LOGIN_HASH_HEADER = "x-camel-scan-hash";
 export const SCAN_LOGIN_PROOF_HEADER = "x-camel-scan-proof";

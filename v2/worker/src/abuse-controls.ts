@@ -203,7 +203,7 @@ export class TenantAbuseControls {
     const cacheKey=JSON.stringify(["account-exemptions-v3",row.identity,this.env.OPS_INTERNAL_DOMAINS,this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID,this.env.APP_RUNTIME_CREDIT_TENANT_IDS]);
     let cached=row.eligibility?JSON.parse(row.eligibility) as {key:string;exemption:string|null}:null;
     if(!cached || cached.key!==cacheKey) {
-      const internal=new Set((this.env.OPS_INTERNAL_DOMAINS??"camelai.com,qaml.ai").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean));
+      const internal=new Set((this.env.OPS_INTERNAL_DOMAINS??"").split(",").map(s=>s.trim().toLowerCase()).filter(Boolean));
       const staff=identity?.verified && internal.has(identity.email?.split("@").pop()?.toLowerCase()??"");
       const operator=!identity || identity.kind==="operator_made" || identity.kind==="operator" || profile.id===this.env.BUILDER_CUTOVER_CREDIT_TENANT_ID || (this.env.APP_RUNTIME_CREDIT_TENANT_IDS??"").split(",").map(s=>s.trim()).includes(profile.id);
       let exemption=operator?"operator":staff?"staff":null;

@@ -127,6 +127,8 @@ balance. It meters usage at the normal rate and restores the balance to $25
 when settlement leaves less than $15. Customer entitlements and credit limits
 remain enforced by each app. Verify both bindings on every production version.
 
+To deploy into your own Cloudflare account, follow `docs/operations/deploy-your-own-cloudflare.md`.
+
 Build and check the release with the v2 package's pinned Wrangler:
 
 ```sh

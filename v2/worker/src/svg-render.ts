@@ -1,7 +1,7 @@
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { SVG_RENDER_LIMITS as LIMITS } from "../../svg-renderer/limits.ts";
-import { computeRawHmacHex, constantTimeEqual, randomId } from "./crypto.ts";
+import { computeRawHmacHex, constantTimeEqual, randomId, vaultSecret } from "./crypto.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
@@ -10,7 +10,7 @@ const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 export const MEDIA_SIGNED_URL_TTL_SECONDS = 3600;
 
 function mediaSigningSecret(env: Pick<Env, "VAULT_SECRET">): string {
-  return env.VAULT_SECRET || "default-dev-vault-secret";
+  return vaultSecret(env);
 }
 
 export async function signMediaUrlParams(

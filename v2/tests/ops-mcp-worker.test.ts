@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
+import { CAMELAI_HOSTS } from "./helpers/public-hosts.ts";
+import { parseJsonc } from "../scripts/check-worker-config.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN_SECRET = "test-ops-mcp-worker-secret";
@@ -20,7 +22,7 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
     "--conditions=workerd,worker,browser", "--target=es2024", "--minify", `--outfile=${bundle}`,
   ], { cwd: ROOT, stdio: "pipe" });
 
-  const ingressConfig = JSON.parse(readFileSync(join(ROOT, "ingress/wrangler.jsonc"), "utf8")) as {
+  const ingressConfig = parseJsonc(readFileSync(join(ROOT, "ingress/wrangler.jsonc"), "utf8")) as {
     compatibility_date: string;
     compatibility_flags?: string[];
   };
@@ -42,6 +44,7 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
           },
           env: {
             ADMIN_SECRET: { type: "text", value: ADMIN_SECRET },
+            PUBLIC_HOSTNAMES: { type: "text", value: CAMELAI_HOSTS },
             V2: { type: "worker", worker: "ops-mcp-backend-stub" },
           },
         },

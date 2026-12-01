@@ -11,6 +11,7 @@ import {
   SCAN_LOGIN_PROOF_HEADER,
   scanLoginTokenHash,
 } from "../shared/scan-login.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const url = "https://run.camelai.com/__scan/login";
 const secret = "test edge secret";
@@ -31,7 +32,7 @@ test("scan login edge sends only signed derived values and preserves the upstrea
       [SCAN_LOGIN_HASH_HEADER]: token,
       [SCAN_LOGIN_PROOF_HEADER]: token,
     },
-  }), { V2: { fetch }, SCAN_LOGIN_SECRET: secret });
+  }), { ...CAMELAI_INGRESS, V2: { fetch }, SCAN_LOGIN_SECRET: secret });
   assert.equal(fetch.mock.callCount(), 1);
   const forwarded = fetch.mock.calls[0]!.arguments[0];
   assert.equal(forwarded.url, url);
@@ -57,9 +58,9 @@ test("scan login edge sends only signed derived values and preserves the upstrea
 test("scan login edge fails closed when the route is unavailable or the IP or token is untrusted", async t => {
   const fetch = t.mock.fn(async (_request: Request) => new Response());
   const V2 = { fetch };
-  const ordinary = await ingress.fetch(new Request("https://run.camelai.com/missing"), { V2 });
-  const fallback = await ingress.fetch(new Request(`${url}?t=${token}`), { V2 });
-  const disabled = await handleScanLoginEdge(new Request(`${url}?t=${token}`), { V2 });
+  const ordinary = await ingress.fetch(new Request("https://run.camelai.com/missing"), { ...CAMELAI_INGRESS, V2 });
+  const fallback = await ingress.fetch(new Request(`${url}?t=${token}`), { ...CAMELAI_INGRESS, V2 });
+  const disabled = await handleScanLoginEdge(new Request(`${url}?t=${token}`), { ...CAMELAI_INGRESS, V2 });
   for (const response of [fallback, disabled]) {
     assert.equal(response.status, 404);
     assert.deepEqual(await response.json(), await ordinary.clone().json());
@@ -73,7 +74,7 @@ test("scan login edge fails closed when the route is unavailable or the IP or to
     [`${url}?t=${token}`, { "CF-Connecting-IP": ip, "CF-Worker": "camelai.com" }],
   ];
   for (const [target, headers] of cases) {
-    await handleScanLoginEdge(new Request(target, { headers }), { V2, SCAN_LOGIN_SECRET: secret });
+    await handleScanLoginEdge(new Request(target, { headers }), { ...CAMELAI_INGRESS, V2, SCAN_LOGIN_SECRET: secret });
     const forwarded = fetch.mock.calls.at(-1)!.arguments[0];
     assert.equal(forwarded.url, url);
     assert.equal(await readScanLoginHandoff(forwarded, secret, ips), null);

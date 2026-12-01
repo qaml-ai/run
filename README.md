@@ -79,7 +79,7 @@ camelRun is built entirely on Cloudflare: Workers, SQLite Durable Objects, R2, Q
 [pi](https://github.com/earendil-works/pi) as the agent loop. No Postgres, no servers to babysit. The full product,
 sandbox included, also runs on your own machines on workerd with Docker (experimental).
 [celld](https://github.com/denoland/celld) runs the API today; the sandbox there is still in progress. Read the [architecture](docs/operations/architecture.md), or
-[deploy your own copy](docs/operations/self-host.md).
+[deploy your own copy](docs/operations/deploy-your-own-cloudflare.md) into your Cloudflare account.
 
 Building on the code? Start with [AGENTS.md](AGENTS.md) and [v2/README.md](v2/README.md).
 

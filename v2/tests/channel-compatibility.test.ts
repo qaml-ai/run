@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import ingress from "../ingress/index.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const ADMIN = "channel-compatibility-admin";
 const LEGACY_ID = "ch_8e5cb819d504259d334e";
@@ -56,7 +57,7 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
     dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false },
   });
   t.after(() => worker.dispose());
-  const env = { V2: { fetch: async (request: Request): Promise<Response> => {
+  const env = { ...CAMELAI_INGRESS, V2: { fetch: async (request: Request): Promise<Response> => {
     const response = await worker.fetch(request.url, {
       method: request.method,
       headers: Array.from(request.headers.entries()),

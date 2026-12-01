@@ -1,0 +1,530 @@
+# Deploying camelRun into your own Cloudflare account
+
+This guide takes you from an empty Cloudflare account to a working camelRun v2: the API, agents, workspaces with
+`bash`, web search and the browser. You deploy four Workers from this repository with Wrangler. Nothing here needs
+Postgres, Docker images of ours, or anything outside Cloudflare except the model provider keys you choose.
+
+To run camelRun outside Cloudflare (workerd and Docker, or celld), see [Running your own copy](self-host.md).
+
+Every setting, secret and binding is listed in `v2/config/settings.json`, with what it is for, whether you need it
+and its default. `v2/tests/config-docs.test.ts` fails when the code reads a setting that the list or this guide is
+missing, so the [settings reference](#settings-reference) below is complete for this commit.
+
+## What you deploy
+
+| Worker | Config to start from | What it does |
+| --- | --- | --- |
+| `camelrun-v2-codemode-sandbox` | `v2/codemode-sandbox/wrangler.example.jsonc` | The `CodemodeSandbox` Durable Object that runs `codemode` scripts. The API Worker binds it by script name |
+| `camelrun-v2-svg-renderer` | `v2/svg-renderer/wrangler.example.jsonc` | Renders SVG to PNG. Bound by the API Worker as `SVG_RENDERER` |
+| `camelrun-v2` | `v2/worker/wrangler.example.jsonc` | The API (`/v2`), every Durable Object, and the camelFS workspace container |
+| `camelrun-v2-ingress` | `v2/ingress/wrangler.example.jsonc` | The console, `/ops`, OAuth, `/mcp` and the compatibility APIs (`/anthropic`, `/openai`, `/agentcore`). Optional: the API works without it |
+
+The example configs match production (`wrangler.production.jsonc` and the others) in everything but names, routes
+and camelAI's own settings; the config test keeps them that way. `v2/scan-login-edge/` is camelAI's security-scanner
+login and is not needed.
+
+## Prerequisites
+
+- **A Cloudflare account on the Workers Paid plan.** Durable Objects with SQLite, R2, Queues, Containers, Browser Run,
+  Workers AI, Images and Workers Analytics Engine all need it.
+- **These products enabled on the account:**
+  - R2: open **R2 Object Storage** in the dashboard once and accept the terms.
+  - Containers: included in Workers Paid. Wrangler builds the image locally, so the machine you deploy from needs
+    Docker running (`docker version` must work).
+  - Browser Run (formerly Browser Rendering): included in Workers Paid, nothing to turn on.
+  - AI Gateway: the account's `default` gateway is used unless you set `CF_AI_GATEWAY_ID`. Load **credits** on it
+    (dashboard: **AI > AI Gateway**, credits / unified billing): Cloudflare Web Search, the default `web_search`
+    provider, is paid from them.
+  - Workers Analytics Engine: open **Workers & Pages > Analytics Engine** once to enable it. Datasets are created on
+    the first write; there is nothing to create by hand.
+  - Queues and Durable Objects: included in Workers Paid.
+- **A domain on Cloudflare** (an active zone), for the routes. The examples use `run.example.com` in the zone
+  `example.com`.
+- **Node 22+**, and for the console build the repository root's dependencies.
+- **Wrangler auth.** `npx wrangler login` (interactive), or `CLOUDFLARE_API_TOKEN` set to an API token. Start the
+  token from the **Edit Cloudflare Workers** template and add **Workers R2 Storage: Edit**, **Queues: Edit** and
+  **Containers: Edit**, for the one account and zone. When a command fails for a permission, the error names it.
+- **At least one model provider key** (OpenRouter, Anthropic, OpenAI, Gemini or Azure OpenAI), unless every tenant
+  brings its own with `PUT /v2/providers/:provider`.
+
+Install the v2 dependencies once:
+
+```sh
+git clone https://github.com/qaml-ai/run.git camelrun && cd camelrun/v2
+npm ci
+```
+
+All commands below run from `v2/` unless they say otherwise.
+
+## Create the resources
+
+The names match the example configs. If you change one, change it in the config too.
+
+```sh
+npx wrangler r2 bucket create camelrun-v2-media
+npx wrangler r2 bucket create camelrun-v2-camelfs
+npx wrangler queues create camelrun-v2-events
+```
+
+- **Durable Objects** are created by the deploy, from each config's `migrations`.
+- **The container image** is built and pushed by the API Worker's deploy, from `camelfsd/Dockerfile.cf-container`.
+- **Analytics Engine** creates the `camelrun_runs` dataset on the first write.
+- **AI Gateway**: use `default` and set nothing. To use a gateway of your own, create it (dashboard **AI > AI
+  Gateway > Create Gateway**, or the API below), load credits on it, and set `CF_AI_GATEWAY_ID` to its id:
+
+  ```sh
+  curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/ai-gateway/gateways" \
+    -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
+    -d '{"id":"camelrun","cache_ttl":0,"cache_invalidate_on_update":false,"collect_logs":false,"rate_limiting_interval":0,"rate_limiting_limit":0,"rate_limiting_technique":"fixed"}'
+  ```
+
+- **Turnstile** (optional, for public sign-up): see [Sign-up and abuse controls](#sign-up-and-abuse-controls).
+
+## Copy and edit the configs
+
+Copy each example to a name of your own. Keeping your copies next to the examples makes upgrades a diff:
+
+```sh
+for d in codemode-sandbox svg-renderer worker ingress; do cp $d/wrangler.example.jsonc $d/wrangler.mine.jsonc; done
+```
+
+Then, in each `wrangler.mine.jsonc`:
+
+- **Account.** The examples name no account. Set `CLOUDFLARE_ACCOUNT_ID` in your shell, or add
+  `"account_id": "<your account id>"` (dashboard: **Workers & Pages**, right-hand column).
+- **Routes.** Replace `run.example.com` and `example.com` in `worker/` and `ingress/`. The API Worker takes
+  `<host>/v2` and `<host>/v2/*`; the ingress takes `<host>/*` on the same host (the more specific route wins).
+- **Hostnames.** Set `PUBLIC_HOSTNAMES` to your host in `worker/` and `ingress/` (comma-separated if you have
+  aliases; the first is the primary). The ingress answers only on these and refuses every request without them.
+- **Public URLs.** In `worker/wrangler.mine.jsonc`, set `TOOL_IDENTITY_ISSUER` to `https://<host>/v2` and
+  `VOICE_PUBLIC_URL` to `https://<host>`.
+- **Staff.** `OPS_ALLOWED_EMAIL_DOMAINS` (ingress) and `OPS_INTERNAL_DOMAINS` (API Worker) are empty in the
+  examples: nobody is admitted to `/ops` or treated as staff by email domain. Set them to your own domains, or list
+  people in `OPS_ALLOWED_EMAILS` / `OPS_ALLOWED_GITHUB` (see [Console and ops](#console-and-ops)).
+- **Names.** If you rename a Worker, update whoever binds it: `CODEMODE_SANDBOX`'s `script_name` and
+  `SVG_RENDERER`'s `service` in the API Worker, and `V2`'s `service` in the ingress. The container's `name` is the
+  API Worker's name. If you rename a bucket, queue or dataset, change `bucket_name` (also `FONT_BUCKET` in the SVG
+  renderer, which shares the media bucket), `queue` (producer and consumer) or `dataset`.
+- **`DEFAULT_MODEL`.** The built-in default, `azure/gpt-6.1-terra`, needs camelAI's Azure deployments. The example
+  sets `anthropic/claude-sonnet-5-5`; set it to a model one of your platform keys serves (`GET /v2/models` lists
+  the usable ones; `?include=unavailable` adds the rest, each with its `unavailableReason`).
+- **Sign-up.** The example sets `SIGNUP_MODE` to `invite` on both Workers. Keep the two equal.
+- **Leave these as they are:** `durable_objects` (including `code_update_strategy`), `migrations`, `containers`,
+  `compatibility_date` and `compatibility_flags`. The config test checks the examples match production in these.
+- **`V1_MIGRATION`** stays `off`: it is camelAI's own migration of v1 accounts.
+
+Check a config before you deploy it. It reports what the config turns on and fails on one that cannot work:
+
+```sh
+node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.mine.jsonc
+```
+
+`npm run check:config` runs the same check on every checked-in config.
+
+### Without the ingress
+
+The ingress is optional. Without it you call the API Worker directly at `https://<host>/v2`; the console, `/ops`,
+OAuth, `/mcp` and the compatibility APIs are not served. The ingress sends `/` and `/docs` to camelai.com; change
+those redirects in `v2/ingress/index.ts` if you want.
+
+## Secrets
+
+Secrets are never in a config file. Create each value, keep it in a file outside the checkout, and give it to the
+Worker. On the first deploy of a Worker, `--secrets-file` uploads them with the version (JSON or `.env` format); after
+that, `wrangler secret put` changes one:
+
+```sh
+umask 077; mkdir -p ~/camelrun-secrets
+# ... write ~/camelrun-secrets/worker.json and ingress.json as below ...
+npx wrangler deploy -c worker/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/worker.json
+npx wrangler secret put VAULT_SECRET -c worker/wrangler.mine.jsonc     # prompts for the value, or reads it from stdin
+npx wrangler secret list -c worker/wrangler.mine.jsonc                 # names only
+```
+
+Generate the values:
+
+```sh
+openssl rand -base64 32        # ADMIN_SECRET, VAULT_SECRET, CONSOLE_SESSION_SECRET: one run each
+node -e 'const {generateKeyPairSync, randomUUID} = require("node:crypto");
+  const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+  console.log(JSON.stringify({ ...jwk, kid: randomUUID() }))' > ~/camelrun-secrets/tool-identity.jwk
+npx wrangler secret put TOOL_IDENTITY_PRIVATE_JWK -c worker/wrangler.mine.jsonc < ~/camelrun-secrets/tool-identity.jwk
+```
+
+`Worker` below is the API Worker (`-c worker/wrangler.mine.jsonc`), `ingress` is `-c ingress/wrangler.mine.jsonc`.
+Put each secret on every Worker the table names, with the same value.
+
+| Secret | Workers | Need | What it is for | How to get it |
+| --- | --- | --- | --- | --- |
+| `ADMIN_SECRET` | Worker, ingress | Required | The admin key (`X-Admin-Key`): creating tenants, `/v2/admin/*`, and the ingress's calls to the Worker | `openssl rand -base64 32` |
+| `VAULT_SECRET` | Worker | Required | Seals provider keys and other stored secrets. Unset, sealing and unsealing fail with `vault_secret_missing` (`check:config` reminds you). Changing it later makes every sealed key unreadable | `openssl rand -base64 32` |
+| `CONSOLE_SESSION_SECRET` | Worker, ingress | Console | Seals console session cookies. Without it on the ingress, sign-in answers `console_auth_unconfigured` | `openssl rand -base64 32` |
+| `TOOL_IDENTITY_PRIVATE_JWK` | Worker | Webhook tools, MCP runtime auth | Ed25519 private JWK with a `kid`; signs the identity token sent with custom tool and MCP calls. Its public key is served at `/v2/.well-known/jwks.json`. Missing or malformed: `tool_identity_unavailable` | The `node` command above |
+| `CAMELFS_SIGNING_KEY` | Worker | Only with `CAMELFS_BACKEND=http` | Signs tokens to an external camelfsd. Not used on Cloudflare (`CAMELFS_BACKEND=cloudflare`) | `openssl rand -hex 32` (an Ed25519 seed) |
+| `TURNSTILE_SECRET` | Worker, ingress | Public sign-up | Turnstile Siteverify. See [Sign-up](#sign-up-and-abuse-controls) | The Turnstile widget |
+| `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | Worker | At least one, or tenants' own keys | Platform model keys. See [Model provider keys](#model-provider-keys) | The provider's console |
+| `AZURE_OPENAI_SOL_API_KEY`, `AZURE_OPENAI_LUNA_API_KEY`, `AZURE_OPENAI_REALTIME_API_KEY` | Worker | Optional | Azure OpenAI resources (with their `_ENDPOINT` vars) | The Azure resource's **Keys and Endpoint** |
+| `ELEVENLABS_API_KEY` | Worker | Voice | ElevenLabs voice agents and voice search | elevenlabs.io |
+| `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`, `PARALLEL_API_KEY` | Worker | Only for those search providers | Platform keys of the direct `web_search` providers | exa.ai, brave.com/search/api, parallel.ai |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Worker | Selling credit | See [Billing](#billing-stripe) | The Stripe dashboard |
+| `GITHUB_CLIENT_SECRET`, `GOOGLE_CLIENT_SECRET` | ingress | OAuth sign-in | See [Console and ops](#console-and-ops) | The OAuth app |
+| `BROWSER_RUN_API_TOKEN` | Worker | Kitesurf sessions | Interactive Kitesurf sessions. See [Browser](#browser) | An account API token with only Browser Run Write |
+
+The secrets file is a flat JSON object of name to value, for example
+`{"ADMIN_SECRET": "…", "VAULT_SECRET": "…", "TOOL_IDENTITY_PRIVATE_JWK": "{\"kty\":\"OKP\",…}"}`. A deploy only adds
+or changes the secrets in the file; it never deletes others.
+
+## Deploy
+
+Deploy in this order: the API Worker binds the first two, and the ingress binds the API Worker.
+
+```sh
+cd v2
+npx wrangler deploy -c codemode-sandbox/wrangler.mine.jsonc
+npx wrangler deploy -c svg-renderer/wrangler.mine.jsonc
+node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.mine.jsonc
+docker version >/dev/null && npx wrangler deploy -c worker/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/worker.json
+(cd .. && npm ci && npm run build:console)      # the ingress serves console/dist
+npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-secrets/ingress.json
+```
+
+- The API Worker's deploy builds the camelFS image (`camelfsd/Dockerfile.cf-container`) with Docker, pushes it to
+  your account's registry and rolls it out to the container. A later deploy that did not change `v2/camelfsd/` can
+  skip that with `--containers-rollout=none`, as camelAI's CI does (`.github/workflows/deploy.yml`).
+- Durable Object code updates are deferred (`code_update_strategy`): a running object keeps its old code until it
+  sleeps, for up to 24 hours. Keep that setting; it is what lets a deploy not kill running agents and containers.
+- `wrangler deploy --dry-run -c <config> --outdir dist/<name>` builds a Worker without uploading it. For the API
+  Worker it builds the container image too, so it needs Docker as well, unless you add `--containers-rollout=none`.
+
+## First run
+
+Create an operator tenant with the admin key. Its API key is printed once, so write it to a private file:
+
+```sh
+export CR=https://run.example.com
+umask 077
+curl -sS -X POST "$CR/v2/tenants" -H "X-Admin-Key: $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"name": "operator", "kind": "operator", "initialCreditsUsd": 25}' > ~/camelrun-secrets/operator.json
+export CR_KEY=$(jq -r .apiKey ~/camelrun-secrets/operator.json)
+curl -sS "$CR/v2/me" -H "Authorization: Bearer $CR_KEY" | jq
+```
+
+`kind: "operator"` keeps the tenant out of new-tenant quotas and abuse sampling. `initialCreditsUsd` is the platform
+credit runs on platform keys draw from; `POST /v2/billing/credits` adds more. Tenants that bring their own model key
+(`PUT /v2/providers/:provider`) are not charged for the model.
+
+With `SIGNUP_MODE=invite`, people need an invite to create a console account:
+
+```sh
+curl -sS -X POST "$CR/v2/admin/ops/invites" -H "X-Admin-Key: $ADMIN_SECRET" -H "Content-Type: application/json" \
+  -d '{"expiresInHours": 72, "uses": 1, "note": "first operator"}' | jq -r .invite.code
+```
+
+## Verify
+
+```sh
+curl -sS "$CR/v2/health"                     # {"ok":true,"service":"camelrun-worker-v2"}
+curl -sS "$CR/healthz"                       # the same, through the ingress
+curl -sS "$CR/v2/models" -H "Authorization: Bearer $CR_KEY" | jq 'length'   # usable models; 0 means no key serves any
+```
+
+Then an agent with a shell, search and the browser, on a real model:
+
+```sh
+curl -sS -X PUT "$CR/v2/agents/smoke" -H "Authorization: Bearer $CR_KEY" -H "Content-Type: application/json" \
+  -d '{"instructions": "Be brief.", "builtins": ["bash", "web_search", "browser"]}' | jq '{id, model}'
+run() { curl -sS -X POST "$CR/v2/agents/smoke/runs" -H "Authorization: Bearer $CR_KEY" -H "Content-Type: application/json" \
+  -d "$(jq -n --arg p "$1" '{prompt: $p, wait: true}')" | jq '{status, text, error, usage: (.usage | {costUsd, vmMs, webSearches, browserCalls})}'; }
+run 'Run `uname -a && df -h /workspace` with bash and show the output.'
+run 'Search the web for "Cloudflare Durable Objects" and give the first result URL.'
+run 'Use the browser to read https://example.com and quote its heading.'
+```
+
+Each run should end `completed`: the first with `vmMs` above 0 (the first command boots the container, 2 to 15
+seconds), the second with `webSearches: 1`, the third with `browserCalls` of 1 or more. A failure names its cause in
+`error.code`; see [Troubleshooting](#troubleshooting). Then sign in to the console at `https://<host>/console/`.
+
+## Settings reference
+
+`v2/config/settings.json` has every entry below with its kind, Workers, default and the feature it belongs to.
+Vars go in the config's `vars`; secrets as above. Booleans and numbers are strings in `vars`.
+
+### Bindings
+
+All in the example configs; you only change resource names.
+
+| Binding | Type | Worker | Need | What it is |
+| --- | --- | --- | --- | --- |
+| `TENANT_DO` | Durable Object `TenantDO` | API | Required | Per-tenant SQLite: keys, credit, definitions, agent index |
+| `AGENT_DO` | Durable Object `AgentDO` | API | Required | Per-agent SQLite: config, history, runs, schedules |
+| `SIGNUP_GUARD_DO` | Durable Object `SignupGuardDO` | API | Required | Sign-up reservations, invites, rate counters |
+| `CAMELFS_LINEAGE_DO` | Durable Object `CamelfsLineageDO` | API | Required | camelFS repos, refs and objects. Missing: `camelfs_not_configured` |
+| `CAMELFS_CONTAINER_DO` | Durable Object `CamelfsContainerDO` + container | API | Required | The workspace container `bash` runs in. Missing: `compute_not_configured` |
+| `VOICE_CALL_DO` | Durable Object `VoiceCallDO` | API | Voice | Missing: `voice_unavailable` |
+| `AGENTCORE_DO` | Durable Object `AgentCoreDO` | API | AgentCore API | The AWS Bedrock AgentCore compatibility API |
+| `CHANNEL_DO` | Durable Object `ChannelDO` | API | Channels | Slack, Telegram and email channels. Missing: adapter channels answer `channels_unavailable` |
+| `CHANNEL_EMAIL` | Email Service `send_email` | API | Email channels | Replies of email channels; needs Cloudflare Email Service with the sending domain onboarded. Missing: `channel_email_not_configured`. Not in the example config: add `"send_email": [{ "name": "CHANNEL_EMAIL" }]` once the domain is onboarded |
+| `CODEMODE_SANDBOX` | Durable Object `CodemodeSandbox` (`script_name`) | API, codemode-sandbox | `codemode` | Defined by the codemode-sandbox Worker |
+| `MEDIA_BUCKET` | R2 | API | Required | Media, tool images, skills. Missing: `media_bucket_unconfigured` |
+| `CAMELFS_BUCKET` | R2 | API | Required | camelFS blobs and checkpoints |
+| `FONT_BUCKET` | R2 | svg-renderer | Optional | On-demand font cache (`svg-fonts/`); the media bucket |
+| `EVENTS_QUEUE` | Queue (producer and consumer) | API | Optional | Webhook delivery. Without it, deliveries run inline |
+| `ANALYTICS` | Analytics Engine dataset | API | Optional | Run analytics (`camelrun_runs`) |
+| `AI` | Workers AI | API | Web search | Cloudflare Web Search, and the `cloudflare/*` decision models (`env.AI.run`). Missing: `search_not_configured`, `decision_model_unavailable` |
+| `BROWSER` | Browser Run | API | Browser | The browser tools. Missing: `browser_not_configured` |
+| `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
+| `SVG_RENDERER` | Service `camelrun-v2-svg-renderer` | API | SVG | Missing: `svg_renderer_unavailable` |
+| `ASSETS` | Static assets `console/dist` | ingress | Console | The console app |
+| `V2` | Service, the API Worker | ingress | Required | Everything the ingress forwards |
+
+### Core settings
+
+| Var | Default | What it does |
+| --- | --- | --- |
+| `PUBLIC_HOSTNAMES` | none | Your public hostnames, comma separated, the first primary. Required on the ingress (which answers only on them, and 503 `public_hostnames_not_configured` without them); on the API Worker, OAuth accepts them as resource aliases and scan login answers on the primary |
+| `TOOL_IDENTITY_ISSUER` | none | `https://<host>/v2`, the `iss` of tool identity tokens. With `TOOL_IDENTITY_PRIVATE_JWK`, needed for webhook tools and MCP runtime auth |
+| `VOICE_PUBLIC_URL` | the request's origin | The public origin: OAuth issuer and resource, Stripe return URLs, voice callbacks |
+| `DEFAULT_MODEL` | `azure/gpt-6.1-terra` | The model of agents that name none. Set one your keys serve |
+| `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
+| `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
+| `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
+| `CAMELFS_VM_PREWARM` | on | `off` stops booting a `bash` agent's workspace while the model reads the prompt |
+| `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
+| `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
+| `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
+
+### Model provider keys
+
+Platform keys serve every tenant that has no key of its own, billed from the tenant's credit at the model's price.
+A tenant's own key (`PUT /v2/providers/:provider`) always wins for that tenant; a key scope never falls back to a
+platform key. `GET /v2/models?include=unavailable` says why a model is unavailable (`platform_key_missing`, `no_tenant_key`, …); a run on
+a model with no key fails with `missing_provider_key` (`model_key_missing` for camelAI's Azure models).
+
+| Name | Kind | What it serves |
+| --- | --- | --- |
+| `OPENROUTER_API_KEY` | secret | `openrouter/*` models, and the default decision model, `openrouter/typesafe/jev-1.14` (TypeSafe Jev on OpenRouter) |
+| `ANTHROPIC_API_KEY` | secret | `anthropic/*`, and Managed Agents `claude-*` models (without it they go through OpenRouter) |
+| `OPENAI_API_KEY` | secret | `openai/*`, and transcription, speech, image generation and moderation |
+| `GEMINI_API_KEY` | secret | `gemini/*` |
+| `AZURE_OPENAI_SOL_ENDPOINT`, `AZURE_OPENAI_SOL_API_KEY` | var or secret, secret | `azure/gpt-6.1-terra` and `azure/gpt-6.2-sol`: an Azure OpenAI resource with deployments of those names |
+| `AZURE_OPENAI_LUNA_ENDPOINT`, `AZURE_OPENAI_LUNA_API_KEY` | var or secret, secret | `azure/gpt-6-luna` |
+| `ELEVENLABS_API_KEY` | secret | ElevenLabs voice agents and voice search (`missing_provider_key` without it) |
+
+The `cloudflare/*` decision models (`cloudflare/typesafe/jev-1.14.0`, `cloudflare/clef*`) run on the `AI` binding and
+need no key.
+
+### Voice
+
+| Name | Kind | Default | What it does |
+| --- | --- | --- | --- |
+| `AZURE_OPENAI_REALTIME_ENDPOINT`, `AZURE_OPENAI_REALTIME_API_KEY` | var, secret | none | Azure OpenAI Realtime voice |
+| `AZURE_OPENAI_REALTIME_MODELS` | var | `gpt-realtime-2.1` | Comma-separated Realtime deployments on that resource |
+| `AGENT_VOICE_SESSIONS_PER_TENANT` | var | built-in limit | Concurrent voice sessions per tenant |
+| `AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD` | var | none | USD per minute of an ElevenLabs call, plus the LLM's rate below. In the example config |
+| `AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD`, `AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD`, `AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD` | var | none | The LLM rates. A call whose rate is unset is unpriced and refused, never billed at another rate |
+
+### Channels
+
+| Var | Default | What it does |
+| --- | --- | --- |
+| `CHANNEL_EMAIL_DOMAIN` | none | The domains email channels receive mail on, comma separated; new addresses use the first. Route them to the API Worker with Email Routing |
+| `CHANNEL_PUBLIC_URL` | `VOICE_PUBLIC_URL`, else the request's origin | The origin of channel webhook URLs and Slack app manifests |
+
+### Web search
+
+`web_search` asks one provider: the agent's `search.provider`, else `WEB_SEARCH_DEFAULT_PROVIDER`, else
+`cloudflare-ceramic`. There is no automatic fallback; an agent opts into one with `search.fallback`.
+
+| Name | Kind | Default | What it does |
+| --- | --- | --- | --- |
+| `WEB_SEARCH_DEFAULT_PROVIDER` | var | `cloudflare-ceramic` | `cloudflare-ceramic`, `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search, on the `AI` binding) or `exa`, `brave`, `parallel` (direct APIs) |
+| `CF_AI_GATEWAY_ID` | var | `default` | The AI Gateway Cloudflare Web Search runs through. It must exist and have credits |
+| `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY`, `PARALLEL_API_KEY` | secret | none | Platform keys of the direct providers. Missing: `search_provider_not_configured`. Tenants can bring their own (`PUT /v2/providers/exa`) |
+
+The `cloudflare-*` providers always bill your account's AI Gateway credits; with none loaded, searches fail with
+`search_provider_failed` naming the HTTP status the gateway answered.
+
+### Browser
+
+The browser tools run on Browser Run through the `BROWSER` binding: its Quick Actions (markdown, screenshot,
+snapshot, extract) for one-shot calls, and Chromium sessions. A tenant can use its own browser instead with
+`browser: { provider: "cdp" }` and a `cdp` provider record (`browser_provider_not_configured` without one).
+
+| Name | Kind | Default | What it does |
+| --- | --- | --- | --- |
+| `BROWSER_DEFAULT_ENGINE` | var | `kitesurf` | `kitesurf` or `chromium`: the engine of a call or session when neither it nor the agent picks one. Kitesurf is free while in beta; Chromium is billed per browser-hour |
+| `BROWSER_RUN_ACCOUNT_ID` | var | none | Your account id (the config's `account_id`). Interactive Kitesurf sessions (`browser_open` and the rest) run on Browser Run's CDP endpoint, which the binding does not expose. `check:config` fails when it differs from `account_id` |
+| `BROWSER_RUN_API_TOKEN` | secret | none | An account API token with only the **Browser Run Write** permission, for those sessions. Never a var |
+| `BROWSER_RUN_API_BASE`, `BROWSER_ALLOW_LOOPBACK` | var | none | Tests only; ignored in production |
+
+Chromium sessions need only `BROWSER`. Without the two Kitesurf settings, `browser_open` on Kitesurf fails with
+`browser_engine_unsupported`, naming what is missing; one-shot Kitesurf calls need only the binding.
+
+Creating `BROWSER_RUN_API_TOKEN`: dashboard **Manage Account > Account API Tokens > Create Token > Create Custom
+Token**, with one permission, **Account > Browser Run > Write** ("Browser Rendering - Edit" in older dashboards), for
+this account only. Copy it straight into `npx wrangler secret put BROWSER_RUN_API_TOKEN -c worker/wrangler.mine.jsonc`;
+it is shown once. `docs/guides/browser.md` has the details.
+
+### Sign-up and abuse controls
+
+`v2/docs/SIGNUP_ABUSE.md` explains each control. All are vars on the API Worker unless noted.
+
+| Name | Default | What it does |
+| --- | --- | --- |
+| `SIGNUP_MODE` | `open` | `open`, `oauth_only` or `invite`. Set it on the API Worker and the ingress, to the same value |
+| `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | none | Turnstile on password sign-up and sign-in, on both Workers (`TURNSTILE_SECRET` is a secret). Without both, challenges are skipped and the Worker logs `turnstile_unconfigured` |
+| `AUTH_RATE_LIMIT_ENABLED` | `true` | `false` turns off the sign-up and sign-in rate counters |
+| `SIGNUP_IP_LIMIT`, `SIGNUP_ASN_LIMIT` | `3`, `200` | Sign-ups per IP (IPv6 /64) and per ASN per hour |
+| `SIGNIN_IP_LIMIT`, `SIGNIN_ACCOUNT_LIMIT`, `SIGNIN_WINDOW_SECONDS` | `30`, `10`, `900` | Password sign-ins per IP, failed ones per account, per window |
+| `DISPOSABLE_EMAIL_BLOCK_ENABLED` | `true` | The bundled disposable-email blocklist (`v2/worker/src/data/`), on sign-up only |
+| `DISPOSABLE_DOMAINS_EXTRA` | empty | More domains to block, comma or space separated |
+| `NEW_TENANT_QUOTAS_ENABLED` | `true` | Daily quotas for unpaid self-serve tenants younger than `NEW_TENANT_DAYS` (`7`) |
+| `NEW_TENANT_VM_MINUTES_PER_DAY`, `NEW_TENANT_R2_BYTES`, `NEW_TENANT_RUNS_PER_DAY` | `60`, `1073741824`, `200` | The quotas |
+| `AUTO_SUSPEND_ENABLED` | `true` | Workspace anomaly detection for unpaid self-serve tenants |
+| `AUTO_SUSPEND_MODE` | `log` | `log` records and alerts; `enforce` also suspends and stops VMs |
+| `ABUSE_VM_QUOTA_MULTIPLIER`, `ABUSE_EGRESS_BYTES_PER_MINUTE`, `ABUSE_EGRESS_SUSTAINED_MINUTES` | `4`, `1073741824`, `5` | Anomaly thresholds |
+| `OPS_ABUSE_ALERT_TENANT_ID` | none | An operator tenant whose webhooks get abuse alerts |
+| `OPS_INTERNAL_DOMAINS` | none | Staff email domains, comma separated: exempt from quotas and counted as staff in ops. camelAI's production sets its own |
+
+Creating the Turnstile widget: in the dashboard, **Turnstile > Add widget**, with your console hostname and mode
+**Managed**. Or with the API (the token needs **Turnstile: Edit**):
+
+```sh
+curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/challenges/widgets" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "camelrun console", "domains": ["run.example.com"], "mode": "managed"}' > ~/camelrun-secrets/turnstile.json
+```
+
+Put the site key in both configs' `vars` as `TURNSTILE_SITE_KEY`, and the secret on both Workers:
+`npx wrangler secret put TURNSTILE_SECRET -c worker/wrangler.mine.jsonc`, then the same with `-c ingress/wrangler.mine.jsonc`.
+
+### Console and ops
+
+Ingress settings. Password sign-in needs only `ADMIN_SECRET` and `CONSOLE_SESSION_SECRET` on the ingress.
+
+| Name | Kind | What it does |
+| --- | --- | --- |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | var, secret | GitHub sign-in. Create an OAuth app (GitHub **Settings > Developer settings > OAuth Apps**) with callback `https://<host>/console/auth/callback` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | var, secret | Google sign-in. A Google Cloud OAuth client (Web application) with redirect URI `https://<host>/console/auth/google/callback` |
+| `OPS_ALLOWED_EMAILS`, `AGENT_ADMIN_EMAILS` | var | Verified emails allowed into `/ops`, comma separated (both are read) |
+| `OPS_ALLOWED_EMAIL_DOMAINS` | var | Domains whose verified Google or GitHub emails may use `/ops`, comma separated. No default: unset, nobody is admitted by domain |
+| `OPS_ALLOWED_GITHUB` | var | GitHub logins allowed into `/ops` |
+| `AGENT_ADMIN_ACCESS_TEAM`, `AGENT_ADMIN_ACCESS_AUD` | var | Cloudflare Access in front of `/ops`: `https://<team>.cloudflareaccess.com` and the Access application's AUD tag |
+| `AGENT_OPENAI_APPS_CHALLENGE` | var | camelAI's OpenAI Apps domain verification. Leave it unset |
+
+`/ops` also accepts `X-Admin-Key`.
+
+### Billing (Stripe)
+
+Without Stripe, credit comes only from the admin API (`initialCreditsUsd`, `POST /v2/billing/credits`) and the
+console's buy button answers `stripe_unavailable`. To sell credit (`docs/operations/billing.md` has the details):
+
+| Name | Kind | What it does |
+| --- | --- | --- |
+| `STRIPE_SECRET_KEY` | secret | A Stripe secret or restricted key (Checkout Sessions write) |
+| `STRIPE_WEBHOOK_SECRET` | secret | The signing secret of the webhook endpoint below |
+| `STRIPE_MODE` | var | `test` or `live`, matching the key |
+| `STRIPE_BILLING_URL` | var | The console billing page for Stripe's return URLs (default `/console/billing` on `VOICE_PUBLIC_URL`) |
+
+Register the endpoint `https://<host>/v2/billing/stripe/webhook` in the Stripe dashboard (**Developers > Webhooks**),
+in the same mode, for `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+`payment_intent.succeeded`, `charge.refunded`, `refund.updated` and `charge.dispute.closed`.
+
+### First-party and internal
+
+camelAI's own; leave them unset: `BUILDER_CUTOVER_CREDIT_TENANT_ID` and `APP_RUNTIME_CREDIT_TENANT_IDS` (first-party
+tenants whose credit is replenished), `V1_MIGRATION` (above), and the security-scanner login `SCAN_LOGIN_SECRET`,
+`SCAN_LOGIN_ADMIN_TOKEN`, `SCAN_LOGIN_USER` and `SCAN_LOGIN_IPS` (with the `scan-login-edge` Worker).
+
+### Tests only
+
+Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`) or meant for the test suite; do not set:
+`ALLOW_DEV_VAULT_SECRET` (`1` runs without `VAULT_SECRET` on a fixed development value), `ALLOW_MOCK_MODELS` (serves `mock/*` models), `PENDING_COST_RETRY_BASE_MS`, `COMPAT_ANTHROPIC_API_ORIGIN`,
+`OPENAI_IMPORT_BASE_URL`, `WEB_SEARCH_EXA_URL`, `WEB_SEARCH_BRAVE_URL`, `WEB_SEARCH_PARALLEL_URL`,
+`VOICE_OPENAI_BASE_URL`, `VOICE_ELEVENLABS_BASE_URL`, `MEDIA_OPENAI_BASE_URL`,
+`CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES`, `CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES`,
+`CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES`, `AGENTCORE_QUERY_STATS`, `CAMELFS_DEV_TOKEN`, `CAMELFS_CONTAINER_URL`,
+`CAMELFS_CONTAINER_TOKEN`, `CHANNEL_TELEGRAM_API_URL`, `CHANNEL_SLACK_API_URL`, and on the ingress `GITHUB_WEB_URL`, `GITHUB_API_URL` and `GOOGLE_ISSUER`.
+
+### Coming
+
+On branches not yet merged; listed so a deploy can plan for them. None breaks a deploy that leaves it out.
+
+| Name | Kind | Branch | What it does |
+| --- | --- | --- | --- |
+| `WARM_POOL_SIZE` | var | `claude/warm-sandboxes` | Started workspace containers kept ready (default `2`, `0` off, at most 20). They run, and bill, while idle |
+| `CAMELFS_VM_KEEPWARM_S` | var | `claude/warm-sandboxes` | Seconds an idle workspace stays paused before it stops (default `0`, at most 540) |
+| `CAMELFS_WARM_POOL_LOCATION` | var | `claude/warm-sandboxes` | A Durable Object location hint for the warm pool (e.g. `wnam`) |
+
+## Costs and limits
+
+You pay Cloudflare directly; camelRun's own prices apply only to what tenants are billed. Check Cloudflare's pricing
+pages for current rates.
+
+- **Idle**: the Workers Paid plan, plus storage: R2 (media, camelFS blobs) and Durable Object SQLite. No container
+  runs while no workspace is in use: a workspace stops `CAMELFS_VM_IDLE_TIMEOUT_S` (60) seconds after its last
+  command. A warm pool (`WARM_POOL_SIZE`, coming) keeps containers running all the time.
+- **Running**: Workers requests and CPU, Durable Object requests and duration, and Containers while a workspace runs,
+  billed for the instance type's memory, CPU and disk (`standard-1` by default; `CAMELFS_CONTAINER_INSTANCE` picks
+  another).
+- **Browser**: Browser Run browser-hours (Kitesurf is free while in beta; Chromium is billed per hour).
+- **Search**: AI Gateway credits for each Cloudflare Web Search (Ceramic is about $0.00025 a search); direct
+  providers bill your key with them.
+- **Models**: your provider accounts.
+- **Limits**: a tenant's concurrent agents, rate limit and monthly cap are set per tenant (`POST /v2/tenants` takes
+  `concurrencyLimit`, `rateLimitRpm`, `monthlyCapUsd`). Containers have account-level instance limits; raise them
+  with Cloudflare if many workspaces run at once.
+
+## Upgrades
+
+```sh
+git fetch && git log --oneline HEAD..origin/main -- v2/ docs/operations/unreleased/
+git diff HEAD origin/main -- v2/config/settings.json v2/*/wrangler.example.jsonc
+git merge origin/main
+```
+
+- **Read the config changes first.** Each change that adds or changes a setting, binding or secret has a "Config
+  changes" line in its note in `docs/operations/unreleased/` (and, after a release, in the release notes), and the
+  same change in `v2/config/settings.json` and this guide.
+- **Carry the example's changes into your copies.** The diff of `wrangler.example.jsonc` is what to apply to
+  `wrangler.mine.jsonc`: new bindings, vars, `compatibility_date`, and above all new `migrations`. Append new
+  migration tags in order; never edit, reorder or remove a tag that has deployed.
+- **Deploy in the same order** as the first time. Deploy the API Worker without `--containers-rollout=none` when
+  `v2/camelfsd/` changed, so the new image rolls out.
+- **Data needs no migration step.** Durable Object SQLite schemas are created and extended in each object, and a
+  shape change ships as two deploys (expand, then contract). Deferred code updates mean old and new code run side by
+  side for up to 24 hours.
+
+## Troubleshooting
+
+Errors name what is missing. In a run they are in `error.code`; from the API, in `{"error": {"code", "message"}}`.
+
+| Code | Cause | Fix |
+| --- | --- | --- |
+| `missing_provider_key` | No key for the model's provider (or for OpenAI media, ElevenLabs) | Set the platform key, or the tenant's own with `PUT /v2/providers/:provider` |
+| `model_key_missing` | An `azure/*` camelAI model without `AZURE_OPENAI_*` settings; often the built-in `DEFAULT_MODEL` | Set `DEFAULT_MODEL` to a model you serve |
+| `search_not_configured` | No `AI` binding, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider | Bind Workers AI, or set a direct provider and its key |
+| `search_provider_not_configured` | A direct provider (`exa`, `brave`, `parallel`) without its platform key | Set `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` or `PARALLEL_API_KEY` |
+| `search_provider_key_missing` | A key-scoped agent on a direct provider, with no key in its scope | Add the scope's provider record |
+| `search_provider_failed` | The provider answered an error; for `cloudflare-*`, most often the AI Gateway has no credits, or `CF_AI_GATEWAY_ID` names a gateway that does not exist | Load credits; check the gateway id |
+| `browser_not_configured` | No `BROWSER` binding | Add `"browser": {"binding": "BROWSER"}` |
+| `browser_provider_not_configured` | `browser: {provider: "cdp"}` without a `cdp` provider record | `PUT /v2/providers/cdp` |
+| `tool_identity_unavailable` | `TOOL_IDENTITY_ISSUER` or `TOOL_IDENTITY_PRIVATE_JWK` missing or not an Ed25519 JWK with `kid` | Generate it as in [Secrets](#secrets) |
+| `camelfs_not_configured`, `compute_not_configured` | The camelFS Durable Objects or container are not bound | Copy `durable_objects`, `containers` and `migrations` from the example |
+| `media_bucket_unconfigured` | No `MEDIA_BUCKET` | Bind the R2 bucket |
+| `image_conversion_unavailable` | No `IMAGES` binding | Add `"images": {"binding": "IMAGES"}` |
+| `svg_renderer_unavailable` | No `SVG_RENDERER` | Deploy the SVG renderer and bind it |
+| `decision_model_unavailable` | A `cloudflare/*` decision model without the `AI` binding | Bind Workers AI, or use `openrouter/typesafe/jev-1.14` |
+| `voice_unavailable`, `realtime_unavailable` | No `VOICE_CALL_DO`, or no Realtime provider settings | See [Voice](#voice) |
+| `stripe_unavailable` | Stripe not configured, or an invalid billing URL | See [Billing](#billing-stripe) |
+| `console_auth_unconfigured` | The ingress lacks `ADMIN_SECRET` or `CONSOLE_SESSION_SECRET` | Put both on the ingress, with the Worker's values |
+| `invite_required` | `SIGNUP_MODE=invite` and no valid invite | Mint one (`POST /v2/admin/ops/invites`) |
+| `unauthorized` on `/v2/tenants` | Wrong or missing `X-Admin-Key` | Use the Worker's `ADMIN_SECRET` |
+| `public_hostnames_not_configured` (every ingress request) | The ingress has no `PUBLIC_HOSTNAMES` | Set it to your host(s) |
+| The console or `/healthz` returns your origin's page | The host is not in the ingress's `PUBLIC_HOSTNAMES` | Add it |
+| `vault_secret_missing` | `VAULT_SECRET` is not set on the API Worker | `npx wrangler secret put VAULT_SECRET` (the value sealed keys were made with) |
+| `browser_engine_unsupported` on `browser_open` | Kitesurf sessions without `BROWSER_RUN_ACCOUNT_ID` and `BROWSER_RUN_API_TOKEN` | See [Browser](#browser), or use `engine: "chromium"` |
+| `Cannot connect to the Docker daemon` on deploy | The container image is built locally | Start Docker, or deploy with `--containers-rollout=none` when the image has not changed |
+
+Logs: `npx wrangler tail -c worker/wrangler.mine.jsonc` streams the API Worker's logs; `turnstile_unconfigured`,
+`auth_limiter_fail_open` and `abuse_rpc_fail_open` there are warnings, not failures.

@@ -1,14 +1,14 @@
 import { clearSessionCookies, handleConsoleRequest, readConsoleSessionFromRequest, type ConsoleEnv } from "./console.ts";
 import { authorizeOperatorIdentity, handleOpsRequest, type OpsEnv } from "./ops.ts";
 import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
-import { SCAN_LOGIN_HOST, SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
+import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
+import { publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
 
-export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv {
+export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv, PublicHostsEnv {
   V2: { fetch(request: Request): Promise<Response> };
   AGENT_OPENAI_APPS_CHALLENGE?: string;
 }
 
-const isApiHost = (hostname: string) => hostname === "run.camelai.com" || hostname === "agents.camelai.dev";
 const migrationGuide = "https://camelai.com/docs/camelrun/v1-to-v2";
 const v2PathPrefixes = ["/v2", "/anthropic/v1", "/openai/v1", "/agentcore"];
 
@@ -116,12 +116,23 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string): P
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { hostname, pathname } = new URL(request.url);
+    // PUBLIC_HOSTNAMES: the hostnames this deployment answers on, the first one primary. No default.
+    const hosts = publicHostnames(env);
+    if (hosts.length === 0) {
+      return Response.json(
+        { error: { code: "public_hostnames_not_configured", message: "PUBLIC_HOSTNAMES is not set on the ingress Worker" } },
+        { status: 503, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const primary = hosts[0]!;
+    const isApiHost = (h: string) => hosts.includes(h);
     // Scan redemption is available only through the dedicated edge Worker.
     if (isApiHost(hostname) && pathname.startsWith(SCAN_LOGIN_PATH)) return scanLoginNotFound();
-    if (hostname === SCAN_LOGIN_HOST && pathname === SCAN_LOGIN_MCP_PATH) {
+    if (hostname === primary && pathname === SCAN_LOGIN_MCP_PATH) {
       return handleScanLoginMcpRequest(request, env);
     }
-    // Forward unchanged, including the host and path of SigV4-signed AgentCore requests.
+    // The v2 API and its compatibility APIs (Claude Managed Agents, OpenAI Agents, AWS Bedrock AgentCore) on every
+    // public hostname. Forward unchanged, including the host and path of SigV4-signed AgentCore requests.
     if (isApiHost(hostname) && isV2Path(pathname)) {
       return env.V2.fetch(request);
     }

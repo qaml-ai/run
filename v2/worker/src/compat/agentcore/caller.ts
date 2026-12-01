@@ -19,7 +19,7 @@
  * `UnrecognizedClientException`.
  */
 import { authenticateRequest } from "../../auth.ts";
-import { openSecretBound, sealSecretBound, vaultMacHex } from "../../crypto.ts";
+import { openSecretBound, sealSecretBound, vaultMacHex, vaultSecret } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
 import { AwsError } from "./errors.ts";
 import { assertFacadeCaller } from "./policy.ts";
@@ -60,7 +60,7 @@ function authRequest(origin: string, bearer: string): Request {
 const invalidToken = () => new AwsError(403, "UnrecognizedClientException", "The security token included in the request is invalid.");
 
 async function accessKeyTag(env: Env, tenantId: string, random: string): Promise<string> {
-  return (await vaultMacHex(env.VAULT_SECRET, AKID_MAC_PURPOSE, `${tenantId}\n${random}`)).slice(0, 24);
+  return (await vaultMacHex(vaultSecret(env), AKID_MAC_PURPOSE, `${tenantId}\n${random}`)).slice(0, 24);
 }
 
 /**
@@ -90,7 +90,7 @@ function sealAad(tenantId: string, accessKeyId: string): string {
 
 /** Seal an access key's secret and wrapped API key, bound (AES-GCM AAD) to this tenant and access-key id. */
 export async function sealAccessKey(env: Env, tenantId: string, accessKeyId: string, secret: string, apiKey: string): Promise<string> {
-  return sealSecretBound(JSON.stringify({ v: SEAL_VERSION, tenantId, accessKeyId, secret, apiKey }), env.VAULT_SECRET, sealAad(tenantId, accessKeyId));
+  return sealSecretBound(JSON.stringify({ v: SEAL_VERSION, tenantId, accessKeyId, secret, apiKey }), vaultSecret(env), sealAad(tenantId, accessKeyId));
 }
 
 /**
@@ -99,7 +99,7 @@ export async function sealAccessKey(env: Env, tenantId: string, accessKeyId: str
  */
 export async function openAccessKey(env: Env, tenantId: string, accessKeyId: string, sealed: string): Promise<{ secret: string; apiKey: string }> {
   if (!sealed.startsWith("b1.")) throw new Error("unsupported sealed record format");
-  const v = JSON.parse(await openSecretBound(sealed, env.VAULT_SECRET, sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
+  const v = JSON.parse(await openSecretBound(sealed, vaultSecret(env), sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
   if (v.v !== SEAL_VERSION || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId || typeof v.secret !== "string" || typeof v.apiKey !== "string") {
     throw new Error("sealed record identity mismatch");
   }

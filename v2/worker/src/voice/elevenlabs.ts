@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { testOverrideUrl } from "../lib/runtime-env.ts";
 import { elevenlabsLanguage } from "../lib/language.ts";
 import { redactDetail } from "../lib/voice-socket.ts";
-import { openSecret, sealSecret } from "../crypto.ts";
+import { openSecret, sealSecret, vaultSecret } from "../crypto.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
 import { ASK_AGENT, STAY_SILENT } from "./prompts.ts";
@@ -95,7 +95,7 @@ export function elevenlabsCalls(env: Env, origin: string) {
     );
     if (!created?.webhook_secret) throw new Error("ElevenLabs returned no webhook secret");
     if (!created.webhook_id) throw new Error("ElevenLabs returned no webhook id");
-    const sealed = await sealSecret(created.webhook_secret, env.VAULT_SECRET);
+    const sealed = await sealSecret(created.webhook_secret, vaultSecret(env));
     const saved = await indexStub.putElevenLabsWebhook({
       keyHash,
       webhookId: created.webhook_id,
@@ -115,7 +115,7 @@ export function elevenlabsCalls(env: Env, origin: string) {
       if (cached) {
         return {
           agentId: cached.agentId,
-          toolSecret: await openSecret(cached.sealedToolSecret, env.VAULT_SECRET),
+          toolSecret: await openSecret(cached.sealedToolSecret, vaultSecret(env)),
           cached: true,
         };
       }
@@ -202,7 +202,7 @@ export function elevenlabsCalls(env: Env, origin: string) {
         },
       });
       if (!created?.agent_id) throw new Error("ElevenLabs returned no agent id");
-      const sealedToolSecret = await sealSecret(toolSecret, env.VAULT_SECRET);
+      const sealedToolSecret = await sealSecret(toolSecret, vaultSecret(env));
       const saved = await indexStub.putElevenLabsAgent({
         keyHash,
         model: input.model,
@@ -212,7 +212,7 @@ export function elevenlabsCalls(env: Env, origin: string) {
       });
       return {
         agentId: saved.agentId,
-        toolSecret: await openSecret(saved.sealedToolSecret, env.VAULT_SECRET),
+        toolSecret: await openSecret(saved.sealedToolSecret, vaultSecret(env)),
         cached: false,
       };
     },
@@ -254,12 +254,12 @@ export function elevenlabsCalls(env: Env, origin: string) {
     async agentFor(agentId: string): Promise<{ keyHash: string; toolSecret: string } | undefined> {
       const row = await indexStub.getElevenLabsAgentById(agentId);
       if (!row) return undefined;
-      return { keyHash: row.keyHash, toolSecret: await openSecret(row.sealedToolSecret, env.VAULT_SECRET) };
+      return { keyHash: row.keyHash, toolSecret: await openSecret(row.sealedToolSecret, vaultSecret(env)) };
     },
     async webhookSecret(keyHash: string): Promise<string | undefined> {
       const row = await indexStub.getElevenLabsWebhook(keyHash);
       if (!row) return undefined;
-      return openSecret(row.sealedSecret, env.VAULT_SECRET);
+      return openSecret(row.sealedSecret, vaultSecret(env));
     },
     async diagnose(
       apiKey?: string,

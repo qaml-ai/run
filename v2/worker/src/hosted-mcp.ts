@@ -7,7 +7,7 @@ import { z } from "zod";
 import { getAgentStub, type AgentDO } from "./agent-do.ts";
 import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { mintAgentToken, randomId, sealSecret, sha256Hex } from "./crypto.ts";
+import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "./crypto.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { listV2Models } from "./models.ts";
 import {
@@ -131,6 +131,7 @@ function parseMcpCursor(cursor?: string): number {
   return parsed;
 }
 
+/** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
 const CAMELRUN_DOCS: Record<string, string> = {
   index: `# CamelRun v2 Documentation Index
 
@@ -147,7 +148,7 @@ Full docs: https://camelai.com/docs/camelrun/overview`,
 
   overview: `# CamelRun v2 Overview
 
-Base URL: https://run.camelai.com
+Base URL: {{BASE_URL}}
 - Tenant Hosted MCP: POST /mcp or POST /v2/mcp (Bearer cr_live_...)
 - Per-Agent MCP: POST /v2/agents/:idOrKey/mcp (Bearer cr_live_... or agt_tok_...)
 - REST API: /v2/agents, /v2/definitions, /v2/skills, /v2/repos, /v2/models, /v2/billing
@@ -158,10 +159,10 @@ Most tools accept either an agent's key or its ID (agt_...).`,
   mcp: `# CamelRun v2 Hosted MCP
 
 ## Endpoints
-- Tenant MCP: POST https://run.camelai.com/mcp (and /v2/mcp)
+- Tenant MCP: POST {{BASE_URL}}/mcp (and /v2/mcp)
   Requires a tenant API key (Authorization: Bearer cr_live_...).
   Exposes account, billing, models, definitions, skills, agents, runs, inputs, schedules, and CamelFS tools.
-- Per-Agent MCP: POST https://run.camelai.com/v2/agents/:idOrKey/mcp
+- Per-Agent MCP: POST {{BASE_URL}}/v2/agents/:idOrKey/mcp
   Accepts a tenant key or the agent's scoped token (agt_tok_...).
   Exposes one tool: message({ text, requestId? }) with SSE progress notifications and MCP elicitation support.
 
@@ -227,13 +228,15 @@ interface WaitingElicitation {
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
 
-const HOSTED_MCP_INSTRUCTIONS = `Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 (https://run.camelai.com).
+const HOSTED_MCP_INSTRUCTIONS = `Manage durable agents, definitions, skills, schedules, CamelFS repositories, and account billing on CamelRun v2 ({{BASE_URL}}).
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
 - Use upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt (or pass wait: false and check progress with get_run).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
+
+const withBaseUrl = (text: string, origin: string) => text.replaceAll("{{BASE_URL}}", origin);
 
 function publicOriginFor(request: Request, env: Env): string {
   const configured = env.VOICE_PUBLIC_URL?.trim();
@@ -1044,7 +1047,7 @@ function createTenantMcpServer(
 
   const server = new McpServer(
     { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: HOSTED_MCP_INSTRUCTIONS },
+    { instructions: withBaseUrl(HOSTED_MCP_INSTRUCTIONS, publicOrigin) },
   );
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -1197,9 +1200,9 @@ function createTenantMcpServer(
       };
       const resolved = aliases[cleaned];
       if (resolved && CAMELRUN_DOCS[resolved]) {
-        return CAMELRUN_DOCS[resolved];
+        return withBaseUrl(CAMELRUN_DOCS[resolved]!, publicOrigin);
       }
-      return `Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`;
+      return withBaseUrl(`Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`, publicOrigin);
     },
     { scope: ["mcp", "agent:read", "docs:read"] },
   );
@@ -1554,7 +1557,7 @@ function createTenantMcpServer(
       }
       const candidateAgentId = randomId("agt", 8);
       const minted = await mintAgentToken(tenantId, candidateAgentId);
-      const candidateSealedToken = await sealSecret(minted.token, env.VAULT_SECRET);
+      const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
 
       let prep: {
         agentId: string;
@@ -2411,7 +2414,7 @@ export async function servePerAgentMcp(
     runCreds = { kind: "oauth", tenantId: oauth.tenantId, grantId: oauth.grantId };
     auth = oauthAuth;
     agentId = resolved.id;
-    trustedResponder = parseOAuthResourceTarget(oauth.resource).kind !== "agent";
+    trustedResponder = parseOAuthResourceTarget(oauth.resource, env).kind !== "agent";
   } else {
     let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
     try {

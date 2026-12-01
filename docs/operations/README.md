@@ -12,7 +12,8 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Operations MCP server](ops-mcp.md): `/v1/ops/mcp`, the team's read-only operations endpoint for dashboards: connecting, who may (`AGENT_OPS_ADMINS`), the tools, and what it never answers
 - [Scan login](scan-login.md) covers provisioning, one-time tokens, and removing access for an authorized scanner.
 - [Lambda managed computers](microvm-computers.md): image builds, runtime settings, IAM and metering
-- [Self-hosting](self-host.md): the image, Docker Compose, storage, networking
+- [Deploying into your own Cloudflare account](deploy-your-own-cloudflare.md): resources, configs, secrets, deploy order, upgrades, troubleshooting
+- [Self-hosting](self-host.md): running v2 without some or all of Cloudflare's products
 - [Persistence](persistence.md): transcripts, history chunks, journals, retries, idle unload, limits per node and tenant
 - [Backups and restore](backup-restore.md): what is kept and for how long, the restore drill, restoring production
 - [Batching queued prompts](batching.md): how an agent whose queue batches runs a burst as one turn, on Node and Workers, exactly once

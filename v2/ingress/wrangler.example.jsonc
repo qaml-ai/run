@@ -1,0 +1,43 @@
+{
+  // The edge Worker (console, /ops, OAuth, /mcp and the compat APIs) for a deployment in your own Cloudflare account.
+  // Copy it to wrangler.<yours>.jsonc. Needs ../../console/dist (npm run build:console at the repo root).
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-v2-ingress",
+  "main": "worker.ts",
+  // The docs it serves (/SKILL.md, /llms-full.txt) are bundled as text modules.
+  "rules": [{ "type": "Text", "globs": ["**/SKILL.md", "**/llms-full.txt"], "fallthrough": true }],
+  "minify": true,
+  "compatibility_date": "2026-11-19",
+  "workers_dev": false,
+  "preview_urls": false,
+  "keep_vars": true,
+  "assets": {
+    "directory": "../../console/dist",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "not_found_handling": "none",
+    "run_worker_first": true
+  },
+  "vars": {
+    // The hostnames this Worker answers on, comma-separated, primary first. Unset, every request answers 503.
+    "PUBLIC_HOSTNAMES": "run.example.com",
+    // Domains whose verified Google/GitHub emails may use /ops. Empty: none (list people in OPS_ALLOWED_EMAILS).
+    "OPS_ALLOWED_EMAIL_DOMAINS": "",
+    // The same value as the API Worker's SIGNUP_MODE (the Worker's answer wins when ingress can reach it).
+    "SIGNUP_MODE": "invite"
+    // Optional: OPS_ALLOWED_EMAILS, OPS_ALLOWED_GITHUB, and Cloudflare Access for /ops
+    // (AGENT_ADMIN_ACCESS_TEAM = https://<team>.cloudflareaccess.com, AGENT_ADMIN_ACCESS_AUD = the application's AUD tag).
+  },
+  "services": [
+    { "binding": "V2", "service": "camelrun-v2" }
+  ],
+  "routes": [
+    { "pattern": "run.example.com/*", "zone_name": "example.com" }
+  ],
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true },
+    "traces": { "enabled": false }
+  }
+}

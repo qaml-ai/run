@@ -1,5 +1,6 @@
 import { importPKCS8, SignJWT } from "jose";
-import type { Env } from "./types.ts";
+import { ApiError, type Env } from "./types.ts";
+import { isProductionRuntime } from "./lib/runtime-env.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -166,8 +167,34 @@ export function parseChannelTenantId(channelId: string): string | null {
   return rest.slice(0, dotIdx);
 }
 
+/** Tests and local development only: the vault secret when `ALLOW_DEV_VAULT_SECRET=1` and `VAULT_SECRET` is unset. */
+const DEV_VAULT_SECRET = "default-dev-vault-secret";
+
+export interface VaultEnv {
+  VAULT_SECRET?: string;
+  ALLOW_DEV_VAULT_SECRET?: string;
+  CAMELFS_BACKEND?: string;
+  STRIPE_MODE?: string;
+}
+
+function vaultSecretMissing(): ApiError {
+  return new ApiError(503, "vault_secret_missing", "VAULT_SECRET is not set on this deployment: set it as a Worker secret (wrangler secret put VAULT_SECRET)");
+}
+
+/**
+ * The secret that seals stored credentials: `VAULT_SECRET`, exactly as set. Unset, it is the development value only
+ * with `ALLOW_DEV_VAULT_SECRET=1` off a production runtime (Cloudflare camelFS or live Stripe); otherwise it throws
+ * `vault_secret_missing`. There is no other fallback.
+ */
+export function vaultSecret(env: VaultEnv): string {
+  if (env.VAULT_SECRET) return env.VAULT_SECRET;
+  if (env.ALLOW_DEV_VAULT_SECRET === "1" && !isProductionRuntime(env)) return DEV_VAULT_SECRET;
+  throw vaultSecretMissing();
+}
+
 async function deriveVaultKey(vaultSecret: string): Promise<CryptoKey> {
-  const effective = vaultSecret || "default-dev-vault-secret";
+  if (!vaultSecret) throw vaultSecretMissing();
+  const effective = vaultSecret;
   let cached = vaultKeyCache.get(effective);
   if (!cached) {
     cached = (async () => {
@@ -233,7 +260,8 @@ export async function openSecretBound(sealed: string, vaultSecret: string, aad: 
 
 /** HMAC-SHA256(key derived from the vault secret and `purpose`, message), hex. For self-authenticating ids. */
 export async function vaultMacHex(vaultSecret: string, purpose: string, message: string): Promise<string> {
-  const effective = vaultSecret || "default-dev-vault-secret";
+  if (!vaultSecret) throw vaultSecretMissing();
+  const effective = vaultSecret;
   const raw = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-mac:${purpose}:${effective}`));
   const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message))));

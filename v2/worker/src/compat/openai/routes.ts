@@ -12,7 +12,7 @@
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
 import { assertTenantScope, authenticateRequest } from "../../auth.ts";
-import { openSecret, randomId, sealSecret } from "../../crypto.ts";
+import { openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import type { AuthContext, Env, RunRecord } from "../../types.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
@@ -221,12 +221,12 @@ function listOf(data: Json[], hasMore: boolean): Json {
 
 async function sealSecrets(ctx: Ctx, secrets: McpSecrets): Promise<string | null> {
   if (Object.keys(secrets).length === 0) return null;
-  return sealSecret(JSON.stringify(secrets), ctx.env.VAULT_SECRET);
+  return sealSecret(JSON.stringify(secrets), vaultSecret(ctx.env));
 }
 
 async function openSecrets(ctx: Ctx, sealed: string | null): Promise<McpSecrets> {
   if (!sealed) return {};
-  return JSON.parse(await openSecret(sealed, ctx.env.VAULT_SECRET)) as McpSecrets;
+  return JSON.parse(await openSecret(sealed, vaultSecret(ctx.env))) as McpSecrets;
 }
 
 // ---- Agents ----

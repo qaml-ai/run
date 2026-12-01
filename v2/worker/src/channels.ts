@@ -1,5 +1,5 @@
 import { getAgentStub } from "./agent-do.ts";
-import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
+import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import {
@@ -388,8 +388,8 @@ export async function createChannelRecord(
   }
   const adapterRecord: ChannelAdapterRecord = {
     adapter, scope, ...(keyTemplate ? { keyTemplate } : {}), access, limits, settings, account, status,
-    sealedCredentials: credentials ? await sealSecret(JSON.stringify(credentials), env.VAULT_SECRET) : null,
-    sealedWebhookSecret: await sealSecret(secret, env.VAULT_SECRET),
+    sealedCredentials: credentials ? await sealSecret(JSON.stringify(credentials), vaultSecret(env)) : null,
+    sealedWebhookSecret: await sealSecret(secret, vaultSecret(env)),
     maskedCredentials: credentials ? maskCredentials(credentials) : {},
   };
   const normalizedAgentConfig = input.agentConfig?.language !== undefined
@@ -467,16 +467,16 @@ export async function updateChannelRecord(
     throw new ApiError(400, "invalid_request", 'status is "active" or "disabled"');
   }
   if (reconnect && adapter !== "http") {
-    const current = credentials ?? (runtime.sealedCredentials ? JSON.parse(await openSecret(runtime.sealedCredentials, env.VAULT_SECRET)) as Record<string, string> : null);
+    const current = credentials ?? (runtime.sealedCredentials ? JSON.parse(await openSecret(runtime.sealedCredentials, vaultSecret(env))) as Record<string, string> : null);
     if (!current && getAdapter(adapter).manifest.secrets.length) {
       throw new ApiError(400, "invalid_request", "Send credentials to activate this channel");
     }
-    const secret = runtime.sealedWebhookSecret ? await openSecret(runtime.sealedWebhookSecret, env.VAULT_SECRET) : webhookSecret();
+    const secret = runtime.sealedWebhookSecret ? await openSecret(runtime.sealedWebhookSecret, vaultSecret(env)) : webhookSecret();
     account = await connectAdapter(env, adapter, { channelId, credentials: current ?? {}, settings, webhookUrl: channelWebhookUrl(origin, channelId), secret });
     status = "active";
     statusReason = undefined;
     if (credentials) {
-      sealedCredentials = await sealSecret(JSON.stringify(credentials), env.VAULT_SECRET);
+      sealedCredentials = await sealSecret(JSON.stringify(credentials), vaultSecret(env));
       masked = maskCredentials(credentials);
     }
   }

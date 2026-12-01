@@ -12,6 +12,7 @@ import {
   SCAN_LOGIN_HASH_HEADER, SCAN_LOGIN_IP_HEADER, SCAN_LOGIN_PROOF_HEADER, scanLoginProof, scanLoginTokenHash,
 } from "../shared/scan-login.ts";
 import type { AbuseStatus } from "../worker/src/abuse-controls.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const origin = "https://run.camelai.com";
 const tenantId = "tnt_scan_" + "a".repeat(32);
@@ -39,6 +40,7 @@ test("scan login isolates its dedicated tenant and atomically commits a real con
     vars: {
       ADMIN_SECRET: adminSecret,
       VAULT_SECRET: "scan-test-vault-secret",
+      PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",
       CONSOLE_SESSION_SECRET: sessionSecret,
       SCAN_LOGIN_ADMIN_TOKEN: adminToken,
       SCAN_LOGIN_IPS: `${ip}/32`,
@@ -70,7 +72,7 @@ test("scan login isolates its dedicated tenant and atomically commits a real con
   };
   const login = (token: string, clientIp = ip) => handleScanLoginEdge(new Request(
     `${origin}/__scan/login?t=${token}`, { headers: { "CF-Connecting-IP": clientIp } },
-  ), { SCAN_LOGIN_SECRET: scanSecret, V2 });
+  ), { ...CAMELAI_INGRESS, SCAN_LOGIN_SECRET: scanSecret, V2 });
   const admin = (action: string, args = {}, bearer = adminToken) => worker.fetch(`${origin}/__scan/admin`, {
     method: "POST",
     headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
@@ -165,7 +167,7 @@ test("scan login isolates its dedicated tenant and atomically commits a real con
   assert.match(cookie, /^cr_console=v2\.[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure$/);
   const cookiePair = cookie.split(";", 1)[0]!;
   const consoleEnv = {
-    ASSETS: { fetch: async () => new Response() }, V2, CONSOLE_SESSION_SECRET: sessionSecret, ADMIN_SECRET: adminSecret,
+    ...CAMELAI_INGRESS, ASSETS: { fetch: async () => new Response() }, V2, CONSOLE_SESSION_SECRET: sessionSecret, ADMIN_SECRET: adminSecret,
   };
   const consoleUrl = `${origin}/console/v2/me`;
   const consoleRequest = () => ingress.fetch(new Request(consoleUrl, { headers: { Cookie: cookiePair } }), consoleEnv);

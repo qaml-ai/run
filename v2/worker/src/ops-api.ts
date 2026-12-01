@@ -75,7 +75,6 @@ import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signu
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
-const DEFAULT_STAFF_DOMAINS = ["camelai.com", "qaml.ai"];
 /** camelAI people who sign in with a non-staff email (lowercased GitHub logins). Staff are not counted as customers. */
 const STAFF_LOGINS = new Set(["illianaa", "vercantez"]);
 const FANOUT_CONCURRENCY = 20;
@@ -90,11 +89,11 @@ export interface HydratedTenant extends OpsHistoryTenant {
 }
 
 function getStaffDomains(env: Env): Set<string> {
-  const extra = (env.OPS_INTERNAL_DOMAINS ?? "")
+  // OPS_INTERNAL_DOMAINS: the deployment's staff domains. No default.
+  return new Set((env.OPS_INTERNAL_DOMAINS ?? "")
     .split(",")
     .map((v) => v.trim().toLowerCase())
-    .filter(Boolean);
-  return new Set([...DEFAULT_STAFF_DOMAINS, ...extra]);
+    .filter(Boolean));
 }
 
 function isStaffEmail(email: string | null | undefined, domains: Set<string>): boolean {

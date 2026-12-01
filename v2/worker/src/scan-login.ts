@@ -1,6 +1,5 @@
 import {
   SCAN_LOGIN_HEADERS,
-  SCAN_LOGIN_HOST,
   parseScanLoginIps,
   readScanLoginHandoff,
   scanLoginForbidden,
@@ -8,11 +7,18 @@ import {
   scanLoginTokenHash,
   scanLoginUnavailable,
 } from "../../shared/scan-login.ts";
+import { primaryHostname } from "../../shared/public-hosts.ts";
 import { bytesToHex, constantTimeEqual, toBase64Url } from "./crypto.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, isScanLoginTenantId, platformCreditReserve } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 
 export const SCAN_LOGIN_ADMIN_PATH = "/__scan/admin";
+
+/** Scan login answers only on the primary public hostname (`PUBLIC_HOSTNAMES`); unset, it answers nowhere. */
+function isPrimaryOrigin(origin: string, env: Env): boolean {
+  const host = primaryHostname(env);
+  return !!host && origin === `https://${host}`;
+}
 
 function configuredAccount(env: Env): string | null {
   const tenantId = env.SCAN_LOGIN_USER?.trim();
@@ -36,7 +42,7 @@ export async function handleScanLogin(request: Request, env: Env): Promise<Respo
   const url = new URL(request.url);
   const tenantId = configuredAccount(env);
   const settings = loginSettings(env);
-  if (request.method !== "GET" || url.origin !== `https://${SCAN_LOGIN_HOST}` || !tenantId || !settings) {
+  if (request.method !== "GET" || !isPrimaryOrigin(url.origin, env) || !tenantId || !settings) {
     return scanLoginNotFound();
   }
 
@@ -65,7 +71,7 @@ export async function handleScanLoginAdmin(request: Request, env: Env): Promise<
   if (!tenantId || !adminToken?.trim() || adminToken === env.ADMIN_SECRET
       || adminToken === env.SCAN_LOGIN_SECRET?.trim() || adminToken === env.CONSOLE_SESSION_SECRET
       || request.method !== "POST" || request.url.includes("?")
-      || new URL(request.url).origin !== `https://${SCAN_LOGIN_HOST}`) {
+      || !isPrimaryOrigin(new URL(request.url).origin, env)) {
     return scanLoginNotFound();
   }
   const provided = /^Bearer ([^\s,]+)$/i.exec(request.headers.get("Authorization") ?? "")?.[1];

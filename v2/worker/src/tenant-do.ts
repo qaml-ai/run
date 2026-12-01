@@ -7,7 +7,7 @@ export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
-import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret } from "./crypto.ts";
+import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
@@ -1788,7 +1788,7 @@ export class TenantDO extends DurableObject<Env> {
         if (saved && active) return saved.sealed;
       }
       const key = await mintTenantApiKey(tenantId);
-      const sealed = await sealSecret(key.token, this.env.VAULT_SECRET);
+      const sealed = await sealSecret(key.token, vaultSecret(this.env));
       // Save first. After interruption, membership in api_keys decides whether this key was issued.
       this.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
       if (profile) {
@@ -1859,10 +1859,10 @@ export class TenantDO extends DurableObject<Env> {
     this.requireProfile();
     const norm = provider.toLowerCase();
     const scope = options?.scope?.trim() || null;
-    const sealed = apiKey ? await sealSecret(apiKey, this.env.VAULT_SECRET) : "";
+    const sealed = apiKey ? await sealSecret(apiKey, vaultSecret(this.env)) : "";
     const sealedHeaders = options?.headers !== undefined
       ? (options.headers && Object.keys(options.headers).length > 0
-        ? await sealSecret(JSON.stringify(options.headers), this.env.VAULT_SECRET)
+        ? await sealSecret(JSON.stringify(options.headers), vaultSecret(this.env))
         : null)
       : undefined;
     const apiStyle = options?.apiStyle === undefined ? undefined : (options.apiStyle ?? null);
@@ -1933,11 +1933,11 @@ export class TenantDO extends DurableObject<Env> {
 
   private async openProviderCredentials(row: SealedProviderRow): Promise<ProviderCredentials> {
     const headers = row.sealed_headers_json
-      ? JSON.parse(await openSecret(row.sealed_headers_json, this.env.VAULT_SECRET)) as Record<string, string>
+      ? JSON.parse(await openSecret(row.sealed_headers_json, vaultSecret(this.env))) as Record<string, string>
       : undefined;
     return {
       provider: row.provider,
-      apiKey: row.sealed_api_key ? await openSecret(row.sealed_api_key, this.env.VAULT_SECRET) : "",
+      apiKey: row.sealed_api_key ? await openSecret(row.sealed_api_key, vaultSecret(this.env)) : "",
       baseUrl: row.base_url,
       ...(row.model_aliases_json && { modelAliases: JSON.parse(row.model_aliases_json) as Record<string, string> }),
       ...(headers && Object.keys(headers).length > 0 && { headers }),
@@ -4166,7 +4166,7 @@ export class TenantDO extends DurableObject<Env> {
     this.requireProfile();
     const id = randomId("wh", 8);
     const secret = input.secret?.trim() || randomId("whsec", 16);
-    const sealedSecret = await sealSecret(secret, this.env.VAULT_SECRET);
+    const sealedSecret = await sealSecret(secret, vaultSecret(this.env));
     const events = input.events && input.events.length > 0 ? input.events : ["*"];
     const createdAt = Date.now();
 
@@ -4303,7 +4303,7 @@ export class TenantDO extends DurableObject<Env> {
       : input.kind === "slack" || input.kind === "email" ? input.kind : "http";
     const name = input.name?.trim() || `${kind}-${id}`;
     const sealedSecret = input.secret
-      ? await sealSecret(input.secret, this.env.VAULT_SECRET)
+      ? await sealSecret(input.secret, vaultSecret(this.env))
       : null;
     const createdAt = Date.now();
 

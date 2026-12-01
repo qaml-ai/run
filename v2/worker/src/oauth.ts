@@ -13,6 +13,9 @@
  * Zero Durable Object RPC methods are added so this works immediately under deferred DO updates.
  */
 
+import { normalizeHostedOrigin, publicHostnames, type PublicHostsEnv } from "../../shared/public-hosts.ts";
+
+export { normalizeHostedOrigin };
 import type { Context, Hono } from "hono";
 import { verifyAdminHeader } from "./auth.ts";
 import {
@@ -21,6 +24,7 @@ import {
   fromBase64Url,
   sha256Hex,
   toBase64Url,
+  vaultSecret,
 } from "./crypto.ts";
 import {
   MCP_CLIENT_KINDS,
@@ -466,7 +470,7 @@ export function oauthProtectedResourceDocument(
 }
 
 function csrfSecret(env: Env): string {
-  return env.VAULT_SECRET || env.ADMIN_SECRET || "camelrun-oauth-csrf-dev";
+  return vaultSecret(env);
 }
 
 async function mintCsrfToken(
@@ -682,7 +686,7 @@ async function validateAuthorizationParams(
   if (resourceParam !== null && resourceParam.trim() !== "") {
     const issuerOrigin = oauthIssuerFor(request, env);
     const reachedOrigin = oauthResourceOriginFor(request, env);
-    const origins = new Set([issuerOrigin, reachedOrigin, "https://run.camelai.com", "https://agents.camelai.dev"]);
+    const origins = new Set([issuerOrigin, reachedOrigin, ...publicHostnames(env).map((h) => `https://${h}`)]);
     const validResource = [...origins].some(
       (orig) =>
         resourceParam === orig ||
@@ -805,22 +809,12 @@ function isOpsMcpResource(resource: string | null | undefined): boolean {
   }
 }
 
-export function normalizeHostedOrigin(originOrUrl: string): string {
-  try {
-    const url = new URL(originOrUrl);
-    const host = url.hostname === "agents.camelai.dev" ? "run.camelai.com" : url.hostname;
-    return `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}`;
-  } catch {
-    return originOrUrl.replace(/\/+$/, "");
-  }
-}
-
-export function parseOAuthResourceTarget(resource: string | null | undefined): OAuthResourceTarget {
+export function parseOAuthResourceTarget(resource: string | null | undefined, env: PublicHostsEnv): OAuthResourceTarget {
   if (resource == null || resource === "") return { kind: "unbound" };
   try {
     const url = new URL(resource);
     const path = url.pathname.replace(/\/+$/, "") || "/";
-    const origin = normalizeHostedOrigin(url.origin);
+    const origin = normalizeHostedOrigin(url.origin, env);
     if (path === "/ops/mcp") return { kind: "ops", origin };
     if (path === "/" || path === "/mcp" || path === "/v2/mcp") return { kind: "tenant", origin };
     const agentMatch = /^\/v2\/agents\/([^/]+)\/mcp$/.exec(path);
@@ -833,18 +827,18 @@ export function parseOAuthResourceTarget(resource: string | null | undefined): O
   }
 }
 
-function normalizeHostedResource(resource: string | null | undefined): string | null {
+function normalizeHostedResource(resource: string | null | undefined, env: PublicHostsEnv): string | null {
   if (!resource) return null;
   try {
     const url = new URL(resource);
     const path = url.pathname.replace(/\/+$/, "") || "/";
-    return `${normalizeHostedOrigin(url.origin)}${path}`;
+    return `${normalizeHostedOrigin(url.origin, env)}${path}`;
   } catch {
     return resource;
   }
 }
 
-function requireGrantResource(params: URLSearchParams, resource: string | null | undefined): void {
+function requireGrantResource(params: URLSearchParams, resource: string | null | undefined, env: PublicHostsEnv): void {
   const requested = params.get("resource");
   if (params.getAll("resource").length > 1) {
     throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
@@ -854,9 +848,9 @@ function requireGrantResource(params: URLSearchParams, resource: string | null |
   if (isOpsMcpResource(resource) || isOpsMcpResource(requested)) {
     throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
   }
-  // Legacy unbound grants and hosted MCP alias/trailing-slash equivalents (run.camelai.com <-> agents.camelai.dev).
+  // Legacy unbound grants and hosted MCP alias/trailing-slash equivalents (the PUBLIC_HOSTNAMES aliases).
   if (resource == null) return;
-  if (normalizeHostedResource(requested) !== normalizeHostedResource(resource)) {
+  if (normalizeHostedResource(requested, env) !== normalizeHostedResource(resource, env)) {
     throw new OAuthError("invalid_target", "The resource differs from the authorization grant");
   }
 }
@@ -888,12 +882,12 @@ export async function resolveOAuthAccessToken(
     if (record.resource !== expectedResource || grant.resource !== expectedResource) return null;
   } else {
     if ((record.resource ?? null) !== (grant.resource ?? null)) return null;
-    const target = parseOAuthResourceTarget(grant.resource);
+    const target = parseOAuthResourceTarget(grant.resource, env);
     if (target.kind === "ops" || target.kind === "unknown") {
       // An ops or unrecognized grant must not authorize hosted MCP or tenant APIs.
       return null;
     }
-    const expectedOrigin = expectedResource?.origin ? normalizeHostedOrigin(expectedResource.origin) : null;
+    const expectedOrigin = expectedResource?.origin ? normalizeHostedOrigin(expectedResource.origin, env) : null;
     if (!expectedResource || expectedResource.kind === "tenant") {
       // Tenant-wide routes (REST API and /mcp, /v2/mcp) reject per-agent OAuth tokens.
       if (target.kind === "agent") return null;
@@ -1134,7 +1128,7 @@ export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
     if (ops && !session.opsAuthorized) {
       return c.html(
         renderHtmlPage("Operator sign-in required", `<h1>Operator sign-in required</h1>
-<p>The ops connector needs a Google or GitHub sign-in with an allowlisted email (@camelai.com or @qaml.ai), or another identity explicitly allowed by your administrator.</p>
+<p>The ops connector needs a Google or GitHub sign-in with an email, domain or GitHub login your administrator allowlisted.</p>
 <p class="muted">This signed-in account does not have operator access. Password sign-ins cannot connect to ops.</p>
 <a class="button" href="${escapeHtml(signIn)}">Sign in with another account</a>`),
         403,
@@ -1318,7 +1312,7 @@ ${hiddenInputs}
         if (record.clientId !== client.clientId) {
           throw new OAuthError("invalid_grant", "The code was issued to another client");
         }
-        requireGrantResource(form, record.resource);
+        requireGrantResource(form, record.resource, c.env);
         const providedRedirect = form.get("redirect_uri") ?? record.redirectUri;
         if (providedRedirect !== record.redirectUri) {
           throw new OAuthError("invalid_grant", "redirect_uri differs from the authorization request");
@@ -1384,7 +1378,7 @@ ${hiddenInputs}
           throw new OAuthError("invalid_grant", "The refresh token is unknown, used or revoked");
         }
 
-        requireGrantResource(form, grant.resource);
+        requireGrantResource(form, grant.resource, c.env);
 
         if (tokenRec.usedAt != null) {
           if (tokenRec.successor && now - tokenRec.usedAt <= REFRESH_GRACE_MS) {

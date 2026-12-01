@@ -50,6 +50,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
       vars: {
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
+        OPS_INTERNAL_DOMAINS: "camelai.com,qaml.ai",
         CAMELFS_URL: camelfsUrl,
         SIGNUP_MODE: "open",
         // These independent operator fixtures share one synthetic client IP.

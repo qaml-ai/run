@@ -17,6 +17,7 @@ import { openConsoleSession, sealConsoleSession, type SessionPayload } from "../
 import ingressWorker from "../ingress/index.ts";
 import { mcpClientKind } from "../worker/src/mcp-client-kind.ts";
 import { isLegacyV1ClientId, resolveOAuthAuthorizeIssuer } from "../worker/src/oauth-issuer.ts";
+import { CAMELAI_INGRESS } from "./helpers/public-hosts.ts";
 
 const ADMIN_KEY = "test-admin-secret-oauth-mcp";
 const VAULT_SECRET = "test-vault-secret-oauth-mcp-32bytes";
@@ -95,6 +96,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
+        PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",
         CAMELFS_BACKEND: "cloudflare",
         ALLOW_MOCK_MODELS: "1",
         VOICE_PUBLIC_URL: ORIGIN,
@@ -124,7 +126,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
 
   // Wire v2 ingress in front of the real Miniflare worker
   const ingressEnv = {
-    V2: {
+    ...CAMELAI_INGRESS, V2: {
       fetch: async (req: Request) => {
         const res = await worker.fetch(req.url, {
           method: req.method,
@@ -910,8 +912,9 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       const html = await refused.text();
       assert.match(html, /Google/);
       assert.match(html, /GitHub/);
-      assert.match(html, /@camelai\.com/);
-      assert.match(html, /@qaml\.ai/);
+      // The page names no deployment's staff domains (they are a per-deploy setting).
+      assert.match(html, /allowlisted/);
+      assert.doesNotMatch(html, /@camelai\.com|@qaml\.ai/);
       assert.match(html, /sign in with another account/i);
       assert.doesNotMatch(html, /name="csrf_token"/);
       const action = /href="([^"]+)"/.exec(html)?.[1]?.replaceAll("&amp;", "&");
