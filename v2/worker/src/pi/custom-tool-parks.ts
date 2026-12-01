@@ -268,7 +268,12 @@ export async function executeClientTool(opts: {
     return { isError: true, output: [{ type: "text", text: `Client tool '${name}' was declined by the client.` }] };
   }
   const answer = sig.value.answer;
-  const formatted = opts.format(answer ?? null);
   const isError = Boolean(answer && typeof answer === "object" && (answer as { is_error?: unknown }).is_error === true);
+  // `{ is_error: true, error: "..." }` (the OpenAI facade's failed function call): the message is the result text.
+  const error = isError ? (answer as { error?: unknown }).error : undefined;
+  if (isError && (answer as { content?: unknown }).content === undefined && typeof error === "string") {
+    return { isError: true, output: [{ type: "text", text: error || `Client tool '${name}' failed.` }] };
+  }
+  const formatted = opts.format(answer ?? null);
   return isError ? { ...formatted, isError: true } : formatted;
 }

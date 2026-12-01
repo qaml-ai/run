@@ -1,0 +1,124 @@
+# Moving from OpenAI's Agents API
+
+camelRun serves OpenAI's hosted Agents API (the beta behind `client.beta.agents`) at
+`https://run.camelai.com/openai/v1`. Code written against the official `openai` SDK runs on camelRun once you change
+two settings:
+
+- **`baseURL`**: `https://run.camelai.com/openai/v1`.
+- **The API key**: a camelRun API key (`cr_live_…`). Make one in the [console](https://run.camelai.com/console).
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "https://run.camelai.com/openai/v1",
+  apiKey: process.env.CAMELRUN_API_KEY,
+});
+
+const agent = await client.beta.agents.create({
+  model: "gpt-5.5",
+  instructions: "You help with orders.",
+  tools: [{
+    type: "function",
+    name: "lookup_order",
+    description: "Look up an order by id",
+    parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  }],
+});
+
+const session = await client.beta.agents.sessions.create({ agent_id: agent.id, environment: { type: "none" } });
+const result = await client.beta.agents.sessions
+  .stream(session.id, {
+    input: "Where is order 42?",
+    toolHandlers: { lookup_order: async ({ id }) => orders.get(id) },
+  })
+  .finalResult();
+console.log(result.output_text);
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://run.camelai.com/openai/v1", api_key=os.environ["CAMELRUN_API_KEY"])
+```
+
+## What carries over
+
+The following work as they do at OpenAI:
+
+- **Agents and sessions.** A session copies its agent's configuration when it is created.
+- **Input.** `agent.session.input.message` starts a turn. A message sent while a turn runs steers it.
+  `agent.session.input.cancel` stops the turn.
+- **Function tools.** The session goes to `requires_action`, lists the call in `required_actions`, and waits until you
+  send `agent.session.input.tool_result`. The SDK's `toolHandlers` do this for you. A call can wait up to 14 days.
+- **The event stream.** `GET …/events` has no replay. It carries turn events, items, text deltas and session status.
+  `sessions.create({ stream: true })` works too.
+- **History.** `items`, `turns` and `turns/{id}/items` are available.
+- **Other parts:**
+  - MCP servers over HTTP;
+  - `web_search`, `tool_search` and programmatic tool calling;
+  - multi-agent (camelRun's `delegate`);
+  - structured output (`text.format: json_schema`);
+  - `spend_control` budgets in USD;
+  - `Idempotency-Key`;
+  - automations on an existing session;
+  - artifacts, which are the files a turn changed.
+
+**Models.**
+
+- An OpenAI model name runs on camelRun's OpenAI route: `gpt-5.5` becomes `openai/gpt-5.5`.
+- Any camelRun model id also works as `model`, for example `azure/gpt-6.1-terra` or `openrouter/…`.
+- Runs are billed to your camelRun credit, or to your own provider key if you added one.
+- A model camelRun has no price for fails its turn with `model_price_unknown`.
+
+**Sandbox.** `environment: { type: "openai_hosted" }` gives the agent camelRun's sandbox, with files and a shell. Its
+files persist across the session's turns in the session's repository.
+
+## What is different
+
+- **Network policies are not honoured.** camelRun's sandbox has no egress allowlist, so its network access is always
+  on. `network.access: "disabled"` or `"restricted"`, and `allowed_domains`/`blocked_domains`, are rejected with a
+  400. A rejection tells you a policy you relied on would not hold; ignoring the setting would hide that.
+- **No vaults.** Put an MCP server's credential in the tool itself:
+  `transport: { type: "http", server_url, authorization: "<token>" }` or `headers`. camelRun encrypts it and never
+  returns it: reads show `"[redacted]"`. Model keys belong in camelRun provider keys.
+- **Not supported (400):**
+  - environment files, packages, skills, plugins, setup commands and templates;
+  - self-hosted environments;
+  - computer use;
+  - stdio MCP servers;
+  - images in input;
+  - `review: "auto_review"`;
+  - automations that create a new session.
+- **Empty or absent:** traces and subagents are empty lists, and reasoning items are not produced.
+
+Every error has OpenAI's shape (`{ error: { message, type, code, param } }`), so the SDK's error classes work as
+before. The full list is in `v2/docs/compat/openai-agents.md`.
+
+## Bring your data
+
+`POST /openai/v1/_camelrun/import` copies your agents, sessions (with their history), artifacts and automations from
+OpenAI to camelRun, with the same ids. Your code keeps working against the ids it stored.
+
+```sh
+curl -s https://run.camelai.com/openai/v1/_camelrun/import \
+  -H "Authorization: Bearer $CAMELRUN_API_KEY" -H "Content-Type: application/json" \
+  -d "{\"openai_api_key\": \"$OPENAI_API_KEY\", \"dry_run\": true}"
+```
+
+- **Start with `"dry_run": true`.** It lists what would be copied, and writes nothing.
+- **Narrow it down** with `session_ids`, `max_sessions` (default 100) and `include` (`{ "artifacts": false }`, …).
+  Pass `project` for a project key.
+- **Imported sessions continue.** The next message picks up from the imported history. A session that was mid-turn
+  is imported idle.
+- **Secrets stay at OpenAI.**
+  - `vaults` lists each credential by name, with `needs_reentry: true`.
+  - `needs_reentry` lists the MCP servers whose credentials you need to set again.
+  - `warnings` lists what was dropped: unsupported tools and network policies.
+- **Assistants API data** (threads, assistants) cannot be imported: that API was shut down on 2026-08-26.
+
+**Your OpenAI key:**
+
+- It is used for this one request and sent only to `https://api.openai.com`.
+- camelRun never stores, logs or returns it.
+- Revoke it when the import is done if you made it for the import.
