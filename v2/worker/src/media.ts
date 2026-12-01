@@ -325,7 +325,7 @@ export async function handleTranscriptionRequest(
   const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
   const platformKey = !cred;
   const mock = isMockModel(model);
-  assertMockModelAllowed(env, model);
+  await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
   // No key is an error, never a made-up transcript.
   if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for transcription");
   const useUpstream = !mock;
@@ -485,7 +485,7 @@ export async function handleSpeechRequest(
   const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
   const platformKey = !cred;
   const mock = isMockModel(model);
-  assertMockModelAllowed(env, model);
+  await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
   // No key is an error, never a silent clip.
   if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for speech");
   const useUpstream = !mock;
@@ -598,7 +598,7 @@ export async function handleImageGenerateRequest(
   // The requested model exactly; with none, the documented default. Never rewritten to another model.
   const model = requestedModel || DEFAULT_IMAGE_MODEL;
   const mock = isMockModel(model);
-  assertMockModelAllowed(env, model);
+  await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
   // No key is an error, never a placeholder image.
   if (!mock && !apiKey) throw new ApiError(503, "missing_provider_key", "No OpenAI API key is configured for images");
   const useUpstream = !mock;

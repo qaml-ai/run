@@ -145,6 +145,12 @@ export class TenantAbuseControls {
 
   invalidateEligibility():void { this.storage.sql.exec("UPDATE abuse_state SET eligibility=NULL WHERE id=1"); }
 
+  /** The account's kind as registered (self_serve, operator_made, operator), or null before it is known. */
+  identityKind():AbuseIdentity["kind"]|null {
+    const raw=this.storage.sql.exec<{identity:string|null}>("SELECT identity FROM abuse_state WHERE id=1").one().identity;
+    return raw ? (JSON.parse(raw) as AbuseIdentity).kind : null;
+  }
+
   hasIdentity():boolean {
     return this.storage.sql.exec<{identity:string|null}>("SELECT identity FROM abuse_state WHERE id=1").one().identity!==null;
   }

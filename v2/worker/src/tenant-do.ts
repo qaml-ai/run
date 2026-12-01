@@ -907,6 +907,15 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Whether this account may run mock/* models on a production runtime: only an operator-made account (created by an
+   * operator through the admin API, as the ops account report classifies it), e.g. the production smoke probe.
+   */
+  async mockModelsAllowed():Promise<boolean> {
+    if(!this.readProfileOrNull()) return false;
+    return (await this.ensureAbuseIdentity()).identityKind()==="operator_made";
+  }
+
   async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null|undefined> {
     this.ensureConsoleAccountTables();
     const row=this.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];

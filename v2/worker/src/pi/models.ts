@@ -1981,7 +1981,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   };
 
   // Mock models are canned test output: refused on a production runtime (unless ALLOW_MOCK_MODELS=1).
-  if (requestedRef?.provider === "mock") assertMockModelAllowed(env, `mock/${requestedRef.modelId}`);
+  if (requestedRef?.provider === "mock") {
+    await assertMockModelAllowed(env, `mock/${requestedRef.modelId}`, () => tenantStub(env, tenantId).mockModelsAllowed());
+  }
 
   const models = createModels();
 

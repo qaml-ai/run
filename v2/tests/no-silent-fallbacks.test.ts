@@ -46,6 +46,9 @@ function mediaEnv(extra: Record<string, unknown> = {}) {
     async getProfile() {
       return { id: "t", balanceUsd: 5 };
     },
+    async mockModelsAllowed() {
+      return false;
+    },
     async getProviderSecret() {
       return null;
     },
@@ -60,14 +63,18 @@ function mediaEnv(extra: Record<string, unknown> = {}) {
 const post = (body: unknown) =>
   new Request("https://x.test/v2", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
-test("X4: mock models are exactly mock or mock/*, and refused on a production runtime unless flagged", () => {
+test("X4: mock models are exactly mock or mock/*, and refused on a production runtime except for operator-made accounts", async () => {
   assert.equal(runtimeEnv.isMockModel("mock"), true);
   assert.equal(runtimeEnv.isMockModel("mock/echo"), true);
   assert.equal(runtimeEnv.isMockModel("mockingbird-2"), false);
-  assert.doesNotThrow(() => runtimeEnv.assertMockModelAllowed({}, "mock/echo"));
-  assert.throws(() => runtimeEnv.assertMockModelAllowed({ CAMELFS_BACKEND: "cloudflare" }, "mock/echo"), code("mock_model_disabled"));
-  assert.throws(() => runtimeEnv.assertMockModelAllowed({ STRIPE_MODE: "live" }, "mock"), code("mock_model_disabled"));
-  assert.doesNotThrow(() => runtimeEnv.assertMockModelAllowed({ CAMELFS_BACKEND: "cloudflare", ALLOW_MOCK_MODELS: "1" }, "mock"));
+  const customer = async () => false;
+  const operatorMade = async () => true;
+  await runtimeEnv.assertMockModelAllowed({}, "mock/echo", customer);
+  await assert.rejects(() => runtimeEnv.assertMockModelAllowed({ CAMELFS_BACKEND: "cloudflare" }, "mock/echo", customer), code("mock_model_disabled"));
+  await assert.rejects(() => runtimeEnv.assertMockModelAllowed({ STRIPE_MODE: "live" }, "mock", customer), code("mock_model_disabled"));
+  // Per tenant, not a global switch: an operator-made account (the production smoke probe) may run them.
+  await runtimeEnv.assertMockModelAllowed({ STRIPE_MODE: "live" }, "mock/default", operatorMade);
+  await runtimeEnv.assertMockModelAllowed({ CAMELFS_BACKEND: "cloudflare", ALLOW_MOCK_MODELS: "1" }, "mock", customer);
 });
 
 test("X6 and X5: upstream overrides are loopback-only off production; production bindings are required", () => {

@@ -40,8 +40,9 @@ why. Before, several paths quietly used something else. What changes for callers
   `defaultModel` is passed; one with no system prompt fails (`agentcore_instructions_missing`) unless
   `placeholderInstructions: true`. LangGraph: an assistant naming no model is skipped (`langgraph_model_missing`) unless
   `defaultModel` is passed.
-- **Operations.** `mock/*` models are refused on a deployed runtime (`mock_model_disabled`; tests set
-  `ALLOW_MOCK_MODELS=1`). `MEDIA_OPENAI_BASE_URL`, `VOICE_OPENAI_BASE_URL` and `VOICE_ELEVENLABS_BASE_URL` are honoured
+- **Operations.** On a deployed runtime `mock/*` models run only for operator-made accounts (created by an operator
+  through the admin API, such as the production smoke probe); any other account gets `400 mock_model_disabled`. The
+  check is per account, not a runtime switch; tests set `ALLOW_MOCK_MODELS=1`. `MEDIA_OPENAI_BASE_URL`, `VOICE_OPENAI_BASE_URL` and `VOICE_ELEVENLABS_BASE_URL` are honoured
   only off production and only for a loopback URL. A deployed runtime without `MEDIA_BUCKET` answers `503
   binding_missing` where media is stored. An answered web search that cannot be billed is logged
   (`web_search_unbilled`).

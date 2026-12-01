@@ -54,8 +54,8 @@ does not know runs only with what you declare for it on your provider record (`P
 `models: {"<id>": {"contextWindow": 131072, "maxTokens": 8192, "input": ["text"], "reasoning": false}}`); without
 it a run fails with `400 model_context_unknown`, and `GET /v2/models` lists such an alias with
 `unavailableReason: "context_unknown"`. `azure/gpt-6-luna` needs its own Azure deployment: without it,
-`model_key_missing` (it is not served from Sol's). `mock/*` models are test models, refused on a deployed runtime
-(`mock_model_disabled`).
+`model_key_missing` (it is not served from Sol's). `mock/*` models are test models: on a deployed runtime only operator-made accounts may run them; others get
+`mock_model_disabled`.
 
 **Errors.** A failed model call reports code `model_error` with the provider's own message (secret-shaped values
 removed, at most 500 characters) and, when it is recognisable, `providerError`: `rate_limited`, `context_length`,

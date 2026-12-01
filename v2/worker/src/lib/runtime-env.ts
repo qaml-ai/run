@@ -26,17 +26,19 @@ export function isMockModel(model: string | undefined | null): boolean {
 }
 
 /**
- * Mock models answer with canned output and bill nothing, so a production runtime refuses them unless the operator
- * set `ALLOW_MOCK_MODELS=1` (tests that run with the Cloudflare camelFS backend do).
+ * Mock models answer with canned output and bill nothing. Off production (and in tests, `ALLOW_MOCK_MODELS=1`) anyone
+ * may run them; on a production runtime only an operator-made account may (the per-tenant check: `tenantAllowed`,
+ * TenantDO.mockModelsAllowed), so synthetic probes keep working and customers get `mock_model_disabled`.
  */
-export function assertMockModelAllowed(
+export async function assertMockModelAllowed(
   env: { CAMELFS_BACKEND?: string; STRIPE_MODE?: string; ALLOW_MOCK_MODELS?: string },
   model: string | undefined | null,
-): void {
+  tenantAllowed: () => Promise<boolean>,
+): Promise<void> {
   if (!isMockModel(model)) return;
-  if (isProductionRuntime(env) && env.ALLOW_MOCK_MODELS !== "1") {
-    throw new ApiError(400, "mock_model_disabled", `Model '${model}' is a test model and is not available on this runtime`);
-  }
+  if (!isProductionRuntime(env) || env.ALLOW_MOCK_MODELS === "1") return;
+  if (await tenantAllowed()) return;
+  throw new ApiError(400, "mock_model_disabled", `Model '${model}' is a test model and is not available to this account`);
 }
 
 /**

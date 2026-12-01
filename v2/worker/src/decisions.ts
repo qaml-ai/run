@@ -890,7 +890,7 @@ async function resolveProviderContext(
 }> {
   const ref = parsePiModelRef(model, env);
   if (ref.provider === "mock") {
-    assertMockModelAllowed(env, model);
+    await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
     return { isByok: false };
   }
   // A Cloudflare-hosted decision model runs on the platform's Workers AI binding: there is no tenant key for it.
