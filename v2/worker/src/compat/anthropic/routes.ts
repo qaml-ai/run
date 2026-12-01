@@ -39,6 +39,7 @@ import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserCont
 import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, putFile, readFileBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
+import { SessionEventCursor, type SessionEventSource } from "./stream.ts";
 import {
   advanceTail,
   agentMessageId,
@@ -254,12 +255,6 @@ async function v2<T = Json>(cma: Cma, method: string, path: string, body?: unkno
     throw new CompatError(res.status, typeForStatus(res.status), `${code}${err?.message ?? `camelRun returned ${res.status}`}`);
   }
   return parsed as T;
-}
-
-/** The value of a settled promise, or its rejection rethrown. */
-function settled<T>(r: PromiseSettledResult<T>): T {
-  if (r.status === "rejected") throw r.reason;
-  return r.value;
 }
 
 /** Elapsed ms per step for a `Server-Timing` response header (`load;dur=12, agent;dur=480`). */
@@ -1087,9 +1082,10 @@ interface Preview {
  *
  * The stream subscribes to the agent's own event WebSocket (the same hibernatable socket `/v2/agents/:id/events`
  * bridges) and rebuilds the session's events only when a frame says something changed: a run, tool or input event.
- * Each rebuild reads the history written since the last one (a cursor), the run list and the pending inputs: one
- * TenantDO and three AgentDO reads in parallel, coalesced to at most one per 250 ms plus one settle read 600 ms after
- * a wake; a run's end or a stop for input is read at once.
+ * Each rebuild (`SessionEventCursor` in `stream.ts`) reads the session document and the run list with the pending
+ * inputs in parallel, then the history written since the last rebuild (a cursor): runs before history, so a stop is
+ * never sent ahead of the tool use or message it follows. Rebuilds are coalesced to at most one per 250 ms plus one
+ * settle read 600 ms after a wake; a run's end or a stop for input is read at once.
  * A safety re-read covers a frame lost in transit: every 30 s while the session is idle, every 5 s while a run is
  * active or the socket is down.
  *
@@ -1119,6 +1115,7 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   let preview: Preview | null = null;
   /** Preview work runs in frame order, one at a time. */
   let previewChain: Promise<void> = Promise.resolve();
+  /** Event ids this connection sent, or that existed when it opened (the cursor's). */
   const seen = new Set<string>();
 
   const write = (chunk: string) => writer.write(encoder.encode(chunk)).catch(() => {});
@@ -1243,67 +1240,46 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   // The socket opens alongside the baseline reads. Nothing between the two is missed: the first pass of the loop
   // rebuilds once the socket is up (anything that changed while it was coming up), and with previews the socket sets
   // its own floor from a tail read after it is up (`connect(true)`), so only requests that start after it are previewed.
-  const [, initialState, startTail] = await Promise.all([
+  // What already happened is not replayed: the cursor seeds every event derivable now without new history (including
+  // a model request already in flight). It reads runs before history, as the event list does (see `stream.ts`).
+  const source: SessionEventSource = {
+    readDoc: async () => {
+      const fresh = (await cma.tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
+      return fresh ? { logged: fresh.logged, agent: fresh.session.agent as Json } : null;
+    },
+    readState: () => readSessionState(cma, doc),
+    readHistory: (after) => readHistory(cma, doc, after),
+    readTail: () => historyTail(cma, doc),
+  };
+  const [, opened] = await Promise.all([
     connect(opts.previews),
-    readSessionState(cma, doc),
-    historyTail(cma, doc),
+    SessionEventCursor.open(source, { sessionId, messageIds, sinceMs, doc: { logged: doc.logged, agent: doc.session.agent as Json }, seen }),
   ]);
+  const events = opened.cursor;
   dirty = true;
   timing?.mark("open");
-  // What already happened is not replayed: seed with every event derivable now without new history (including a
-  // model request already in flight).
-  for (const ev of buildSessionEvents({
-    history: [],
-    runs: initialState.runs,
-    pending: initialState.pending,
-    logged: doc.logged,
-    agent: doc.session.agent as Json,
-    sessionId,
-    sinceMs: 0,
-    tail: startTail,
-    messageIds,
-  })) seen.add(ev.id as string);
-  let tail = startTail;
-  let cursor = startTail?.seq ?? 0;
-  let active = isActive(initialState);
+  let active = isActive(opened.state);
 
   const refresh = async (): Promise<boolean> => {
-    // The document (deletion, logged events) and the agent's state in parallel: a session's agent never changes.
-    const [freshRes, stateRes, historyRes] = await Promise.allSettled([
-      cma.tenant.compatGet(NS_SESSION, sessionId) as Promise<SessionDoc | null>,
-      readSessionState(cma, doc),
-      readHistory(cma, doc, cursor),
-    ]);
-    const fresh = settled(freshRes);
-    if (!fresh) {
+    const read = await events.read();
+    if (read.deleted) {
       const ev = { id: `sevt_d_${sessionId}`, processed_at: new Date().toISOString(), type: "session.deleted" };
       await frame("session.deleted", ev);
       return false;
     }
-    const state = settled(stateRes);
-    const history = settled(historyRes);
-    active = isActive(state);
-    cursor = history.maxSeq;
-    const events = buildSessionEvents({
-      history: history.messages,
-      runs: state.runs,
-      pending: state.pending,
-      logged: fresh.logged,
-      agent: fresh.session.agent as Json,
-      sessionId,
-      sinceMs,
-      tail,
-      messageIds,
-    });
-    tail = advanceTail(tail, history.messages);
-    for (const ev of events) {
+    active = isActive(read.state);
+    for (const ev of read.events) {
       const id = ev.id as string;
-      if (seen.has(id)) continue;
       const p = preview;
       if (p && id === p.eventId) startPreview(p);
       seen.add(id);
       await frame(String(ev.type), ev);
       if (p && id === p.spanId) startPreview(p);
+    }
+    // A stop waits for the events it names: read again at once, from the same history cursor.
+    if (read.held) {
+      dirty = true;
+      urgent = true;
     }
     return true;
   };

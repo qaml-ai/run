@@ -37,7 +37,10 @@ export interface StreamDeps {
   connect(): Promise<WebSocket | null>;
   readState(): Promise<StreamState>;
   readHistory(opts: { after?: number; before?: number; limit: number }): Promise<{ messages: HistoryMessage[] }>;
-  renderSession(state: StreamState): Promise<Json>;
+  /** The session as of `state`. Pure: no reads or writes, so a status event never waits on bookkeeping. */
+  renderSession(state: StreamState): Json;
+  /** Bookkeeping for `state` (recording ended turns' costs), run after the events it concerns are written. */
+  settle(state: StreamState): Promise<void>;
 }
 
 export interface StreamOptions {
@@ -79,7 +82,8 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     cursor = Math.max(cursor, m.seq);
   }
   for (const b of builder.items) if (b.item.type === "function_call") announcedCalls.add(String(b.item.call_id));
-  lastSessionStatus = sessionStatusOf(await deps.renderSession(baseline));
+  lastSessionStatus = sessionStatusOf(deps.renderSession(baseline));
+  await deps.settle(baseline);
 
   const write = (ev: Json) => {
     if (ended) return;
@@ -247,9 +251,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         endedTurn = true;
       }
     }
-    // Session status changes.
-    const session = await deps.renderSession(state);
+    // Session status changes. The status goes out as soon as it is known; bookkeeping follows it.
+    const session = deps.renderSession(state);
     const status = sessionStatusOf(session);
+    let done = false;
     if (status !== lastSessionStatus || (status === "requires_action" && newActions) || (endedTurn && status !== "in_progress")) {
       lastSessionStatus = status;
       const type =
@@ -263,8 +268,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
                 ? "agent.session.budget_reached"
                 : "agent.session.failed";
       write({ type, session });
-      if (opts.endWhenIdle && sawTurn && (status === "idle" || status === "budget_reached" || status === "failed")) finish(true);
+      done = opts.endWhenIdle && sawTurn && (status === "idle" || status === "budget_reached" || status === "failed");
     }
+    await deps.settle(state);
+    if (done) finish(true);
   };
 
   // ---- Live events ----

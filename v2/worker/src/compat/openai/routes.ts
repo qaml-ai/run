@@ -555,10 +555,8 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
       const res = await stub.getHistory(opts);
       return { messages: res.messages as unknown as HistoryMessage[] };
     },
-    renderSession: async (state: StreamState) => {
-      await settleCosts(ctx, doc, state);
-      return renderSession(doc, state);
-    },
+    renderSession: (state: StreamState) => renderSession(doc, state),
+    settle: (state: StreamState) => settleCosts(ctx, doc, state),
   };
 }
 
