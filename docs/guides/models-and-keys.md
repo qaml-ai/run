@@ -10,7 +10,10 @@ These facts hold for v2 (2026-12-01); the rest of this page is v1's.
 pi-ai sends an unset level as reasoning off (`reasoning: {effort: "none"}`, or thinking disabled), and about a third
 of OpenRouter's reasoning models (Gemini 4 Carbon behind `camelrun/strong`, Claude Sonnet 5.5 and Opus 5.5, Fable 5,
 gpt-oss-120b, o3, Gemini 3.5 and 3.8 Flash, Grok 4.5) and OpenAI's `chat-latest` refuse that with a 400 "Reasoning
-is mandatory". This covers agent runs, the Managed Agents and OpenAI facades, `/v2/runs` and `/v2/decisions`. An
+is mandatory". This holds on OpenRouter, OpenAI, ChatGPT sign-in (`openai-codex`), Azure and Gemini, for agent runs,
+the Managed Agents and OpenAI facades, `/v2/runs` and `/v2/decisions`; on Anthropic, Amazon Bedrock and custom
+providers an unset level keeps the provider's own default, as before. An OpenRouter routing variant (`:nitro`,
+`:floor`, `:online`, `:exacto`) is its base model: the same price, window and reasoning. An
 explicit `"thinkingLevel": "off"` is sent as asked; if the provider refuses it, the run fails with
 `reasoning_required`, never raised to another level. Only a request whose level was never set (a model the catalog does
 not mark as reasoning) is retried once, on the same model at `low` and before any output, counted in the run's

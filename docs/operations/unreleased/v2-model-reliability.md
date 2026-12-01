@@ -20,5 +20,6 @@
 See `docs/guides/models-and-keys.md` and `docs/guides/decisions.md` ("In v2").
 - Decisions can name their host: `cloudflare/typesafe/jev-1.14.0` and `cloudflare/clef`, `clef-omni`, `clef-flash` run
   on Workers AI at their own prices. `fallbackModels` is an opt-in list of models to try when a host fails; every
-  answer reports `model`, `host` and `costUsd`, and `fallbackFrom` when a fallback ran. OpenRouter provider routing is
-  sent with `allow_fallbacks: false`.
+  answer reports `model`, `host` and `costUsd`, and `fallbackFrom` when a fallback ran. OpenRouter chat requests keep
+  OpenRouter's default host routing for the same model (`:nitro` and other variants rely on it); decision calls send no
+  provider routing, so OpenRouter host fallback is not used for them.

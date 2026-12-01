@@ -124,9 +124,16 @@ export function isReasoningModel(rawModel: string): boolean {
  * Anthropic and Gemini), and about 31% of OpenRouter's reasoning models (Gemini 4 Carbon, Claude Sonnet 5.5, o3,
  * gpt-oss-120b...) and OpenAI's chat-latest refuse that with a 400 "Reasoning is mandatory".
  */
-export function defaultThinkingLevel(reasoning: boolean): "low" | null {
-  return reasoning ? "low" : null;
+export function defaultThinkingLevel(reasoning: boolean, provider?: string): "low" | null {
+  return reasoning && (provider === undefined || LOW_BY_DEFAULT_PROVIDERS.has(provider)) ? "low" : null;
 }
+
+/**
+ * Where an unset level is sent as an explicit reasoning-off that reasoning models refuse: OpenRouter and OpenAI
+ * (`effort: "none"`), Azure and ChatGPT sign-in (same API), Gemini (thinking budget 0). Elsewhere (Anthropic direct,
+ * Amazon Bedrock, custom providers) an unset level keeps the provider's own default, as before.
+ */
+const LOW_BY_DEFAULT_PROVIDERS: ReadonlySet<string> = new Set(["openrouter", "openai", "openai-codex", "azure", "gemini"]);
 
 /**
  * The thinking level an agent run (and so the Managed Agents and OpenAI facades) uses: the configured one, else
@@ -137,7 +144,7 @@ export function agentThinkingLevel<T extends string>(
   rawModel: string,
   reasoning?: boolean,
 ): T | "low" | null {
-  return configured ?? defaultThinkingLevel(reasoning ?? isReasoningModel(rawModel));
+  return configured ?? defaultThinkingLevel(reasoning ?? isReasoningModel(rawModel), parsePiModelRef(rawModel).provider);
 }
 
 /**
@@ -2443,11 +2450,9 @@ export function createProviderRequestHook(
         next.provider && typeof next.provider === "object" && !Array.isArray(next.provider)
           ? (next.provider as Record<string, unknown>)
           : {};
-      // Provider routing never falls back to another host: the request runs where OpenRouter routes it, or fails.
       next.provider = {
         ...existingProvider,
         data_collection: "deny",
-        allow_fallbacks: false,
       };
     }
 
@@ -2566,7 +2571,7 @@ export async function* streamPiModel(
     (model.api === "azure-openai-responses" ||
       model.api === "openai-responses" ||
       (model.api === "openai-completions" && model.provider === "openai"));
-  const defaultReasoning = defaultThinkingLevel(model.reasoning) ?? undefined;
+  const defaultReasoning = defaultThinkingLevel(model.reasoning, model.provider) ?? undefined;
 
   const eventStream = models.streamSimple(model, piContext, {
     ...(req.signal ? { signal: req.signal } : {}),

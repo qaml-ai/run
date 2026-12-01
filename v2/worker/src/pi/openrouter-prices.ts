@@ -181,7 +181,8 @@ export async function ensureOpenRouterPrices(): Promise<void> {
 
 /** Sync lookup against the warmed table; `openRouterModelId` is the id after `openrouter/` (e.g. `acme/foo-1`). */
 export function getDynamicOpenRouterPrice(openRouterModelId: string): DynamicOpenRouterPrice | undefined {
-  return memo?.models[openRouterModelId];
+  // A routing variant (`:nitro`, ...) is its base model with a routing preference.
+  return memo?.models[openRouterModelId] ?? memo?.models[openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "")];
 }
 
 /**

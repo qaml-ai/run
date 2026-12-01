@@ -643,7 +643,7 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
   );
   assert.ok(orHookRes);
   const orPayload = orHookRes.payload as Record<string, unknown>;
-  assert.deepEqual(orPayload.provider, { data_collection: "deny", allow_fallbacks: false });
+  assert.deepEqual(orPayload.provider, { data_collection: "deny" });
   assert.ok(orPayload.response_format);
 
   // `mock/*` provider turn
