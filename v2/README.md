@@ -99,6 +99,14 @@ Set `AZURE_OPENAI_SOL_ENDPOINT` to the Azure resource serving the
 selecting `azure/gpt-6.2-sol` as the Worker default. The same route serves
 explicit model requests and uses low reasoning effort.
 
+`web_search` runs on the platform's search keys, tried in order: `EXA_API_KEY`
+(Exa), `BRAVE_SEARCH_API_KEY` (Brave Web Search) and `PARALLEL_API_KEY`
+(Parallel). A provider without a key is skipped and one that fails falls through
+to the next. With none set the tool answers the model that search is not
+configured. Each answered search is billed at its provider's price
+(`docs/pricing.md`). Set `ANTHROPIC_API_KEY` to send Managed Agents `claude-*`
+models straight to Anthropic; without it they go through OpenRouter.
+
 Set `BUILDER_CUTOVER_CREDIT_TENANT_ID` to the shared Camel Bots tenant and
 `APP_RUNTIME_CREDIT_TENANT_IDS` to the comma-separated IDs of the other
 first-party app runtime tenants in the production Worker. The Worker admits

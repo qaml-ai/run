@@ -98,6 +98,14 @@ export interface Env {
   ANTHROPIC_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
+  /** web_search on the platform's keys, tried in this order (`v2/worker/src/pi/web-search.ts`). */
+  EXA_API_KEY?: string;
+  BRAVE_SEARCH_API_KEY?: string;
+  PARALLEL_API_KEY?: string;
+  /** Tests only: loopback search endpoints, honoured outside production as `COMPAT_ANTHROPIC_API_ORIGIN` is. */
+  WEB_SEARCH_EXA_URL?: string;
+  WEB_SEARCH_BRAVE_URL?: string;
+  WEB_SEARCH_PARALLEL_URL?: string;
   ELEVENLABS_API_KEY?: string;
   VOICE_OPENAI_BASE_URL?: string;
   /**
@@ -363,6 +371,9 @@ export interface RunUsage {
   vmMs: number;
   /** Wall-clock ms the run spent in `running` status (not queued / input_required); billed at AGENT_TIME_USD_PER_HOUR (not metered while parked on a signal). */
   agentMs?: number;
+  /** web_search calls a provider answered on the platform's keys, and what they cost (included in `costUsd`). */
+  webSearches?: number;
+  webSearchUsd?: number;
   byok?: boolean;
 }
 

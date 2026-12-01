@@ -84,6 +84,7 @@ import {
 } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
+import { webSearch, type SearchProviderId } from "./web-search.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -893,6 +894,45 @@ export class PiAgentEngine {
     this.persistTrackerProgress(tracker);
   }
 
+  /**
+   * MONEY: one answered web search on the platform's key, at its provider's price. It is a platform cost whatever the
+   * run's model billing is: in a platform-billed run it joins the run's `costUsd` (settled with the run, counted by its
+   * spend limit); a BYOK run's settlement bills only VM and agent time, so there it is owed as its own settlement (and
+   * still shown in the run's usage). Outside a run it is owed on its own.
+   */
+  private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) return;
+    const cfg = this.host.readConfigOrNull();
+    if (!cfg) return;
+    const tracker = this.getOrRehydrateActiveTracker();
+    const owedSeparately = !tracker || tracker.usage.byok === true;
+    if (owedSeparately) {
+      const owed: OwedSettlement = {
+        refId: `search:${cfg.id}:${tracker?.runId ?? "none"}:${callId || randomId("call", 8)}`,
+        tenantId: cfg.tenantId,
+        kind: "search",
+        input: {
+          responseCount: 0,
+          model: `web_search:${provider}`,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: 0,
+          costUsd: priceUsd,
+          note: `Web search (${provider}) ${cfg.key} (${cfg.id})`,
+          agentId: cfg.id,
+          ...(tracker?.actor ? { actor: tracker.actor } : {}),
+        },
+      };
+      this.host.ctx.waitUntil(this.owe(owed));
+    }
+    if (!tracker) return;
+    tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
+    tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
+    tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
+    this.renewConcurrencySlotIfDue(tracker);
+    this.persistTrackerProgress(tracker);
+  }
+
   private reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
     let total = 0;
     for (const amount of Object.values(tracker.reservedDelegatedCosts)) {
@@ -1034,47 +1074,26 @@ export class PiAgentEngine {
     tools.push(
       defineTool({
         name: "web_search",
-        description: "Search the web for current information.",
+        description:
+          "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known); read a page further with web_fetch.",
         parameters: obj(
           {
             query: str({ description: "Search query" }),
-            limit: opt(num({ description: "Maximum number of results (default 5)" })),
+            limit: opt(num({ description: "Maximum number of results (default 5, at most 10)" })),
           },
           { open: true },
         ),
-        async execute(args, _api, context) {
-          const results: Array<{ title: string; url: string; snippet: string }> = [];
-          try {
-            const ddg = `https://api.duckduckgo.com/?q=${encodeURIComponent(args.query)}&format=json&no_html=1`;
-            const res = await fetch(ddg, { signal: context.abortSignal });
-            if (res.ok) {
-              const json = (await res.json()) as {
-                AbstractText?: string;
-                AbstractURL?: string;
-                RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
-              };
-              if (json.AbstractText) {
-                results.push({
-                  title: args.query,
-                  url: json.AbstractURL || "",
-                  snippet: json.AbstractText,
-                });
-              }
-              for (const t of (json.RelatedTopics ?? []).slice(0, Number(args.limit ?? 5))) {
-                if (t.Text) {
-                  results.push({
-                    title: t.Text.slice(0, 80),
-                    url: t.FirstURL || "",
-                    snippet: t.Text,
-                  });
-                }
-              }
-            }
-          } catch {
-            // Offline fallback
-          }
+        execute: async (args, api, context) => {
+          // Throws WebSearchError (the model sees its message) when no provider is configured or all of them failed.
+          const outcome = await webSearch(this.host.env, args, { signal: context.abortSignal });
+          this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId);
           return {
-            output: [{ type: "text", text: JSON.stringify({ query: args.query, results }) }],
+            output: [
+              {
+                type: "text",
+                text: JSON.stringify({ query: outcome.query, provider: outcome.provider, results: outcome.results }),
+              },
+            ],
           };
         },
       }) as ToolRegistration,

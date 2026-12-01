@@ -261,7 +261,19 @@ export interface HumanInput {
   answer?: unknown;
 }
 export interface RunToolCall { id: string; name: string; ok: boolean; }
-export interface RunUsage { inputTokens: number; outputTokens: number; cacheReadTokens?: number; costUsd: number; vmMs: number; agentMs?: number; byok?: boolean; }
+export interface RunUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  costUsd: number;
+  vmMs: number;
+  agentMs?: number;
+  /** web_search calls a provider answered, and their cost (included in `costUsd`). */
+  webSearches?: number;
+  webSearchUsd?: number;
+  byok?: boolean;
+}
 
 export interface OutputGrade {
   /** `valid`, `invalid` (still not matching after all retries), or `unchecked` (the schema could not be compiled). */
