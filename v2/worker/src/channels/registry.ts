@@ -1,4 +1,5 @@
 import type { ChannelAdapter } from "./contract.ts";
+import { emailAdapter } from "./adapters/email.ts";
 import { httpAdapter } from "./adapters/http.ts";
 import { slackAdapter } from "./adapters/slack.ts";
 import { telegramAdapter } from "./adapters/telegram.ts";
@@ -13,6 +14,7 @@ const ADAPTERS: Partial<Record<AdapterId, ChannelAdapter>> = {
   http: httpAdapter,
   telegram: telegramAdapter,
   slack: slackAdapter,
+  email: emailAdapter,
 };
 
 export function isAdapterId(value: unknown): value is AdapterId {

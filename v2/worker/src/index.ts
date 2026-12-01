@@ -90,6 +90,7 @@ import { requestsDefaultModel, SELF_SERVE_STARTER_CREDIT_USD } from "./starter-c
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
+import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp } from "./compat/openai/routes.ts";
@@ -2884,6 +2885,10 @@ export default {
       if (agentCore) return agentCore;
     }
     return app.fetch(request, env, ctx);
+  },
+  /** Email channels: Cloudflare Email Routing hands each message for a channel address to this handler. */
+  async email(message: ForwardableEmailMessage, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await receiveChannelEmail(message, env);
   },
   async queue(
     batch: MessageBatch<QueueMessagePayload>,

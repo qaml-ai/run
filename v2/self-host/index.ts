@@ -71,4 +71,7 @@ export default {
   queue(batch: MessageBatch<QueueMessagePayload>, env: Env, ctx: ExecutionContext) {
     return app.queue(batch, withSelfHostShims(env), ctx);
   },
+  email(message: ForwardableEmailMessage, env: Env, ctx: ExecutionContext) {
+    return app.email(message, withSelfHostShims(env), ctx);
+  },
 } satisfies ExportedHandler<Env, QueueMessagePayload>;
