@@ -25,7 +25,7 @@ export interface Step {
 }
 
 export function isSessionToken(token: ApiToken): boolean {
-  return Boolean(token.current) || token.name === "console-session" || token.name === "default";
+  return Boolean(token.current);
 }
 
 export function userTokens(tokens?: ApiToken[]): ApiToken[] {

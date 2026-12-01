@@ -503,14 +503,19 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent.
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
-  Also `{ state, questions }` and `{ items }` (structured). `model` is used exactly; without one it is
-  `typesafe/jev-1.14` (canonical `openrouter/typesafe/jev-1.14`), on OpenRouter's System One API, billed OpenRouter's
-  reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
+  Also accepts `{ state, questions }` and `{ items }` (structured). If `model` is omitted, the default is TypeSafe Jev
+  (`openrouter/typesafe/jev-1.14`), or `azure/gpt-6-luna` for starter-only accounts using platform model credits.
+  An explicit `camelrun/default` selects the account's default model. Jev runs on OpenRouter's System One API and is
+  billed at OpenRouter's reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
   without a usable answer: `502 decision_answer_missing`. Other hosts are named by the id: `cloudflare/typesafe/jev-1.14.0`,
   `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` (Workers AI binding; `503 decision_model_unavailable`
   without it). `fallbackModels` (opt-in, up to 3) is tried in order on a host failure; answers carry `model`, `host`,
   `costUsd` and, after a fallback, `fallbackFrom`. See `docs/guides/decisions.md` ("In v2").
-- `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
+- `POST /v2/voice/calls` creates a call backed by `VoiceCallDO`. Pass `{ agent, provider, subject?, voice?, sdp? }`.
+  `agent` is the agent ID. Tenant credentials require `subject`. For `provider: "openai"`, send the WebRTC SDP offer
+  in `sdp` and use the returned `connect.sdpAnswer`. For `provider: "elevenlabs"`, use the returned `connect.signedUrl`
+  and `connect.conversationId`. Both return the call record with its `id` and `connect` fields (HTTP 201).
+  Use `GET /v2/voice/calls/:id` to read the call and `POST /v2/voice/calls/:id/end` to end it.
 - `POST /v2/channels` / `POST /v2/channels/:id/inbound`: Slack & Email/HTTP inbound routing into keyed channel agents, queuing outbound replies.
   - `POST /channels/webhook/:id` serves migrated external webhook URLs. Both inbound routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200.
   - Channel creation accepts `webhookSettings`: `signatureType` (`hmac-sha256` or `token`), `signatureHeader`, `signaturePrefix`, `signatureEncoding` (`hex` or `base64`), `promptPrefix`, `sender`, `idHeader`, and `conversationKey`. A configured JSON prompt wraps the payload as untrusted input. Secrets beginning with `whsec_` decode the remaining base64 as the HMAC key. Without a custom signature header, `x-camelrun-signature` and `x-slack-signature` remain supported.

@@ -1130,7 +1130,10 @@ function createTenantMcpServer(
     "Get the account's credit balance, monthly cap, active agent concurrency, and recent daily usage breakdown.",
     {},
     readAnn,
-    async () => tenantStub.getBillingSummary(),
+    async () => {
+      const [summary, infra] = await Promise.all([tenantStub.getBillingSummary(), tenantStub.getInfraCredit()]);
+      return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+    },
     { scope: "billing:read", disallowOAuth: true },
   );
 
@@ -1745,11 +1748,14 @@ function createTenantMcpServer(
       const normalizedSkills =
         patch.skills !== undefined ? normalizeSkillSelectors(patch.skills) : undefined;
 
+      const model = patch.model === undefined ? undefined : requestsDefaultModel(patch.model)
+        ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+        : patch.model.trim();
       const initResult = await stub.initAgent({
         id: entry.id,
         tenantId,
         key: entry.key,
-        ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
+        ...(model !== undefined ? { model } : {}),
         ...(patch.keyScope !== undefined ? { keyScope: patch.keyScope?.trim() || null } : {}),
         ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
         ...(patch.language !== undefined ? { language: languageInput(patch.language) } : {}),

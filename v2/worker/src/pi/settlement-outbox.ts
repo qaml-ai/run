@@ -137,6 +137,13 @@ export interface RunBillingContext {
   model: string;
 }
 
+/** Funding identity of the run that opened a browser, including after the run settles. */
+export function readRunBilling(sql: SqlStorage, runId: string) {
+  return sql.exec<{ model: string | null; byok: number | null }>(
+    "SELECT billing_model AS model, json_extract(usage_json, '$.byok') AS byok FROM runs WHERE id = ?1", runId,
+  ).toArray()[0];
+}
+
 type UnsettledRunRow = {
   billing_model: string | null;
   id: string;

@@ -59,6 +59,7 @@ export interface ApiToken {
   token?: string;
   prefix?: string;
   scopes?: string[];
+  current?: boolean;
   createdAt?: number;
   lastUsedAt?: number | null;
 }

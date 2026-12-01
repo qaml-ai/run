@@ -1934,7 +1934,9 @@ export interface BuildPiModelsOptions {
   getBillingMode?: () => "byok" | "platform" | "";
 }
 
-export async function buildPiModels(options: BuildPiModelsOptions): Promise<MutableModels> {
+export async function buildPiModels(options: BuildPiModelsOptions): Promise<MutableModels & {
+  usesTenantKey(provider: string, modelId: string): Promise<boolean>;
+}> {
   const { env, tenantId } = options;
   const imageStorage: RequestImageStorage = {
     tenantId,
@@ -2408,7 +2410,12 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     );
   }
 
-  return models;
+  return Object.assign(models, {
+    async usesTenantKey(provider: string, modelId: string) {
+      if (provider === "mock" || (provider === "azure" && isUnscopedPlatformAzureModel(modelId, normScope))) return false;
+      return hasByokCredentials(await getSecret(provider));
+    },
+  });
 }
 
 // ---- `beforeProviderRequest` Hook (outputSchema, OpenRouter privacy) ----

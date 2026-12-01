@@ -886,27 +886,32 @@ async function resolveProviderContext(
   model: string,
   keyScope: string | null,
   billing?: PlatformBilling | null,
+  maxUsd?: number,
 ): Promise<{
   isByok: boolean;
+  budgetUsd?: number;
   prefetchedCredentials?: Record<string, ProviderCredentials | null>;
 }> {
   const ref = parsePiModelRef(model, env);
   if (ref.provider === "mock") {
     await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-    return { isByok: false };
+    return { isByok: false, budgetUsd: maxUsd };
   }
   // A Cloudflare-hosted decision model runs on the platform's Workers AI binding: there is no tenant key for it.
   const resolved = decisionModelSpec(model)?.host === "cloudflare"
     ? { isByok: false, prefetchedProvider: undefined }
     : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, billing?.balanceUsd);
-  if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
-    assertPlatformFunds(billing ?? await getTenantStub(env, tenantId).getProfile(), model);
+  let budgetUsd = maxUsd;
+  if (!resolved.isByok) {
+    const available = assertPlatformFunds(billing ?? await getTenantStub(env, tenantId).getProfile(), model, Boolean(platformCreditReserve(env, tenantId)));
+    if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
   }
   assertPlatformModelPriced(model, resolved.isByok, env);
   await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   return {
     isByok: resolved.isByok,
+    budgetUsd,
     prefetchedCredentials: {
       [ref.provider]: resolved.prefetchedProvider?.credentials ?? null,
     },
@@ -970,14 +975,13 @@ async function runLegacyDecisionClassifier(
   let outputTokens = 16;
   let cacheReadTokens = 0;
 
-  if (maxUsd !== undefined) {
+  const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
+  if (budgetUsd !== undefined) {
     const estimated = calculateCostUsd(model, inputTokens, outputTokens);
-    if (estimated > maxUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds `maxUsd`");
+    if (estimated > budgetUsd) {
+      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds available budget");
     }
   }
-
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope, billing);
 
   let gotUsage = false;
   let succeeded = false;
@@ -1135,15 +1139,14 @@ async function runStructuredDecision(
   const model = resolveDecisionModel(env, req.model);
   const item = validateDecisionItem(req);
 
-  if (maxUsd !== undefined) {
+  const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
+  if (budgetUsd !== undefined) {
     const est = estimateStructuredItemTokens(item);
     const estimated = calculateCostUsd(model, est.inputTokens, est.outputTokens);
-    if (estimated > maxUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds `maxUsd`");
+    if (estimated > budgetUsd) {
+      throw new ApiError(402, "spend_limit", "Estimated decision cost exceeds available budget");
     }
   }
-
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope, billing);
   const usageRef: { current: DecisionItemUsage | null } = { current: null };
   let succeeded = false;
   let out!: Awaited<ReturnType<typeof evaluateStructuredItem>>;
@@ -1222,7 +1225,8 @@ async function runStructuredBatchDecision(
   const { keyScope, actor, maxUsd } = validateCommonOptions(req);
   const model = resolveDecisionModel(env, req.model);
 
-  if (maxUsd !== undefined) {
+  const { isByok, prefetchedCredentials, budgetUsd } = await resolveProviderContext(env, tenantId, model, keyScope, billing, maxUsd);
+  if (budgetUsd !== undefined) {
     let estInput = 0;
     let estOutput = 0;
     for (const rawItem of req.items) {
@@ -1236,12 +1240,10 @@ async function runStructuredBatchDecision(
       }
     }
     const estimated = calculateCostUsd(model, estInput, estOutput);
-    if (estimated > maxUsd) {
-      throw new ApiError(402, "spend_limit", "Estimated decision batch cost exceeds `maxUsd`");
+    if (estimated > budgetUsd) {
+      throw new ApiError(402, "spend_limit", "Estimated decision batch cost exceeds available budget");
     }
   }
-
-  const { isByok, prefetchedCredentials } = await resolveProviderContext(env, tenantId, model, keyScope, billing);
 
   const results = new Array<StructuredBatchItemResult>(req.items.length);
   let totalInputTokens = 0;
@@ -1346,9 +1348,13 @@ export async function runDecisionClassifier(
     const wantsDefault = raw === undefined || (typeof raw === "string" && requestsDefaultModel(raw));
     const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
     const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !platformCreditReserve(env, tenantId);
-    const model = wantsDefault && (starterOnly || raw !== undefined)
-      ? profile?.defaultModel ?? resolveDecisionModel(env, raw)
-      : resolveDecisionModel(env, raw);
+    let model = resolveDecisionModel(env, raw);
+    if (wantsDefault && raw !== undefined) {
+      model = profile?.defaultModel ?? model;
+    } else if (starterOnly && !validateCommonOptions(req).keyScope) {
+      const byok = decisionModelSpec(model)?.host !== "cloudflare" && (await resolveTenantByokProvider(env, tenantId, model)).isByok;
+      if (!byok) model = profile.defaultModel;
+    }
     try {
       const out = await runDecisionOnce(env, tenantId, { ...req, model } as DecisionEndpointRequest, signal, profile);
       return {

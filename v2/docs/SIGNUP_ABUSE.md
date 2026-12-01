@@ -6,9 +6,13 @@ These controls address V2-L5 and V2-L6. They run in the v2 Worker and SQLite Dur
 
 `SIGNUP_MODE` defaults to `open`, including the committed production and pilot configurations. Password signup creates an account immediately with `verified: false`. OAuth signup requires GitHub's verified primary email or Google's verified email claim. Existing password accounts can still sign in.
 
+Eligible GitHub, Google and email/password signups receive $1 in starter credit for platform-billed `azure/gpt-6-luna` runs and decisions. Password signups receive it immediately. The grant is separate from cash and the BYOK infrastructure allowance. V1 migration exclusions still apply.
+
+Each normalized email (trimmed and lowercased) qualifies once across sign-in methods. Signup checks prior console accounts and reserves the grant for one tenant before creating it. A verified OAuth owner can still create a separate account after a password preclaim. Concurrent signups and retries share the same grant reservation.
+
 `open` permits password signup as well as OAuth. `oauth_only` refuses new password signup with a message directing the visitor to GitHub or Google; existing password sign-in still works. `invite` permits either method for a new account with an operator-issued invite. Existing accounts do not need an invite to sign in. Invalid mode values select `open`. Turnstile, shared rate limits and the disposable-domain check still protect open signup.
 
-Invites are random, hashed in storage, revocable, and single-use by default. The default expiry is seven days. A retry for the same email consumes no extra use. Revocation and expiry still apply to retries. OAuth state carries the invite code in an encrypted, short-lived HttpOnly cookie bound to the provider and OAuth state. Signup reserves one tenant ID for an email before asynchronous work, so concurrent callbacks cannot create separate funded tenants.
+Invites are random, hashed in storage, revocable, and single-use by default. The default expiry is seven days. A retry for the same email consumes no extra use. Revocation and expiry still apply to retries. OAuth state carries the invite code in an encrypted, short-lived HttpOnly cookie bound to the provider and OAuth state. Signup reserves a tenant ID for each sign-in identity before asynchronous work. The starter grant reservation spans sign-in methods.
 
 Password identities record `verified: false`. OAuth records verification only after the provider proves it. There is no account-email sender, resend endpoint or password-email verification flow in this release. `worker/src/email-sender.ts` defines the future `EmailSender` interface. Password signup and sign-in do not wait for verification or email delivery.
 
@@ -24,8 +28,8 @@ Implement an Amazon SES-backed `EmailSender` in the v2 Worker, sending from `acc
 
 - Keep account creation and sign-in immediate. Queue delivery asynchronously with durable retries; a sender outage, bounced message or unverified address must never block signup or sign-in.
 - Store only hashes of random, expiring, single-use verification tokens bound to the account and intended email. Keep tokens and addresses out of logs. Consuming a valid token sets `verified: true` atomically. Apply shared per-IP and per-address/account resend limits, generic responses and bounded retry/backoff. Handle bounces, complaints and suppression without retry storms.
-- Use verified email only to gate free starter credit (including the BYOK infrastructure starter grant) and password-to-OAuth linking. Record each starter grant with a unique ledger key and apply it atomically so repeated links, callbacks and delivery retries cannot grant credit twice. Retain the existing account-linking safeguards until the password account's email is verified; verification must not bypass a conflicting identity mapping. Verification adds no run, VM or sign-in gate.
-- Before enabling delivery, a human must confirm the SES region, sender/domain identity and DKIM, production access and sending quotas, bounce/complaint handling, and least-privilege IAM permission to send as `accounts@mail.camelai.com`. Provision Worker secrets through the approved process. Exercise token expiry/reuse, duplicate grant attempts, delivery failure and resend limits in a nonproduction environment before rollout.
+- Require verified email for password-to-OAuth linking and retain the existing checks for conflicting identities. Password starter credit continues to follow the signup policy above.
+- Before enabling delivery, a human must confirm the SES region, sender/domain identity and DKIM, production access and sending quotas, bounce/complaint handling, and least-privilege IAM permission to send as `accounts@mail.camelai.com`. Provision Worker secrets through the approved process. Exercise token expiry/reuse, delivery failure and resend limits in a nonproduction environment before rollout.
 
 ## Configuration
 
@@ -90,7 +94,7 @@ Deferred Durable Object upgrades can leave old and new code running together for
 6. Enable daily quotas separately at a UTC-day boundary after inventory and review. Historical same-day runs/VM time are not reconstructed. This does not change anomaly coverage or log mode; quota exhaustion can now stop eligible new-tenant VMs.
 7. Change `AUTO_SUSPEND_MODE=enforce` only after reviewing observation results and the recovery controls. Disabling detection does not itself clear an existing suspension; use the audited unsuspend action.
 
-No email-provider setup is required for open signup. The SES verification and starter-credit follow-up above is documentation only and needs a separate implementation and human-approved sender setup.
+No email-provider setup is required for open signup. The SES verification follow-up above is documentation only and needs a separate implementation and human-approved sender setup.
 
 ## Validation
 

@@ -19,14 +19,20 @@ export interface PlatformBilling {
 }
 
 /** Only call for platform-billed work. Media and voice omit model to require cash. */
-export function assertPlatformFunds(billing: PlatformBilling | null, model?: string): number {
-  if (billing && billing.monthlyCapUsd > 0 && billing.monthSpendUsd >= billing.monthlyCapUsd) {
-    throw new ApiError(402, "monthly_cap_exceeded", `Monthly spending cap of $${billing.monthlyCapUsd} reached.`);
+export function assertPlatformFunds(billing: PlatformBilling | null, model?: string, hasCreditReserve = false): number {
+  const cap = billing?.monthlyCapUsd ?? 0;
+  const monthlyRemaining = cap > 0
+    ? Math.max(0, cap - (billing?.monthSpendUsd ?? 0))
+    : Infinity;
+  if (monthlyRemaining === 0) {
+    throw new ApiError(402, "monthly_cap_exceeded", `Monthly spending cap of $${cap} reached.`);
   }
+  // Reserve-backed accounts have a funding source even at zero prepaid cash.
+  if (hasCreditReserve) return monthlyRemaining;
   const cash = Math.max(0, billing?.balanceUsd ?? 0);
   const starter = billing?.starterCreditUsd ?? 0;
   const available = cash + (isStarterCreditModel(model) ? starter : 0);
-  if (available > 0) return available;
+  if (available > 0) return Math.min(available, monthlyRemaining);
   const reason = starter > 0 ? `Starter credit covers only ${STARTER_CREDIT_MODEL}.` : "Tenant balance is exhausted.";
   throw new ApiError(402, "insufficient_credits", `${reason} Add credits or configure a BYOK provider key.`);
 }

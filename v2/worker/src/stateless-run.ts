@@ -149,8 +149,8 @@ export async function executeStatelessRun(
     isByok = resolved.isByok;
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
     if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
-    if (!isByok && !platformCreditReserve(env, tenantId)) {
-      admittedBalanceUsd = assertPlatformFunds(profile ?? await tenant.getProfile(), model);
+    if (!isByok) {
+      admittedBalanceUsd = assertPlatformFunds(profile ?? await tenant.getProfile(), model, Boolean(platformCreditReserve(env, tenantId)));
     }
     assertPlatformModelPriced(model, isByok, env);
     await assertModelCostResolved(env, tenantId, model, isByok);

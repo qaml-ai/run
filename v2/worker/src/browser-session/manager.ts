@@ -12,7 +12,7 @@
  * `browser_engine_unsupported`, a ref the page no longer has is `browser_stale_ref`.
  */
 import { Buffer } from "node:buffer";
-import { assertSafeBrowserUrl, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
+import { assertSafeBrowserUrl, BROWSER_PRICE_USD_PER_HOUR, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
 import { openSecret, randomId, sealSecret } from "../crypto.ts";
 import { CDP_PAGE_SCRIPTS } from "../lib/cdp.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
@@ -81,11 +81,11 @@ export interface SessionManagerHost {
   /** A tenant credential record by name (`browser-credential-<name>`), or null when there is none. */
   credentialRecord(name: string): Promise<OriginCredential | null>;
   /**
-   * MONEY: a session's browser time, billed like a Browser Run call. `runId` is the run the close happened in (an
-   * agent's explicit browser_close), or null for a close outside any run (idle reaper, run end, agent delete): that
-   * time is the agent's own settlement, never charged to whichever run happens to be active.
+   * The opening run determines funding. The closing run, if any, determines whether the charge
+   * can join the owner's in-flight settlement. Both identities survive deferred billing.
    */
-  onUsage(usage: BrowserUsage, ref: string, runId: string | null): void;
+  onUsage(usage: BrowserUsage, ref: string, runId: string | null, ownerRunId: string | null): void;
+  admitPaidBrowser?(): Promise<void>;
   /** Arm the AgentDO alarm for the next reap. */
   scheduleReap(at: number): Promise<void>;
   readWorkspaceFile(path: string): Promise<{ name: string; base64: string; size: number }>;
@@ -363,6 +363,9 @@ export class BrowserSessionManager {
     const driver = await this.host.driver(s.provider, engine);
     if (args.url !== undefined) this.checkUrl(args.url, driver);
     const now = this.now();
+    if (driver.billing === "platform" && engine !== "cdp" && BROWSER_PRICE_USD_PER_HOUR[engine] > 0) {
+      await this.host.admitPaidBrowser?.();
+    }
     const remoteId = await driver.acquire(idleMs);
     const row: SessionRow = {
       id,
@@ -552,7 +555,7 @@ export class BrowserSessionManager {
       }
       if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
         this.store.deletePendingBill(row.id);
-        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`, runId);
+        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`, runId, row.runId);
         return;
       }
       if (attempts < SESSION_LIMITS.pendingBillAttempts) {
@@ -562,7 +565,7 @@ export class BrowserSessionManager {
       console.warn(JSON.stringify({ event: "browser_session_ms_measured", sessionId: row.id, engine: row.engine, ms: measured, reason: "Browser Run did not report the session's end time" }));
     }
     this.store.deletePendingBill(row.id);
-    this.host.onUsage(usage(measured), `session:${row.id}`, runId);
+    this.host.onUsage(usage(measured), `session:${row.id}`, runId, row.runId);
   }
 
   /** Closes the ephemeral sessions of a run that ended, and takes its credentials out of the others. */

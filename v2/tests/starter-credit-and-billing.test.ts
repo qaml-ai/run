@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerHooks } from "node:module";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -14,45 +17,81 @@ const hooks = registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { default: app, TenantDO, VoiceCallDO } = await import("../worker/src/index.ts");
+const { default: app, AgentDO, SignupGuardDO, TenantDO, VoiceCallDO } = await import("../worker/src/index.ts");
 const { handleSpeechRequest } = await import("../worker/src/media.ts");
 const { hashPassword, mintTenantApiKey, sealSecret, sha256Hex } = await import("../worker/src/crypto.ts");
 const { executeStatelessRun } = await import("../worker/src/stateless-run.ts");
 const { runDecisionClassifier } = await import("../worker/src/decisions.ts");
 hooks.deregister();
 
-async function setup(t: TestContext, cash = 0, cap = 0, reserve = false) {
-  const db = new DatabaseSync(":memory:");
+function objectState(t: TestContext, path = ":memory:") {
+  const db = new DatabaseSync(path);
   t.after(() => db.close());
   const sql = {
     exec(query: string, ...params: SQLInputValue[]) {
       if (!params.length && /^(CREATE|ALTER)/i.test(query.trim())) {
         db.exec(query);
-        return;
+        return { toArray: () => [], rowsWritten: 0 };
       }
       // Workers binds ?1, ?2 by index. Node SQLite accepts the same slots as named parameters.
       const stmt = db.prepare(query);
+      params = params.map(p => p instanceof ArrayBuffer ? new Uint8Array(p) : p);
       const rows = /\?\d+/.test(query)
         ? stmt.all(Object.fromEntries(params.map((value, i) => [String(i + 1), value])))
         : stmt.all(...params);
-      return { toArray: () => rows, one: () => { assert.equal(rows.length, 1); return rows[0]; } };
+      const iterator = rows.values();
+      return { next: () => iterator.next(), [Symbol.iterator]: () => iterator, toArray: () => rows,
+        rowsWritten: Number(db.prepare("SELECT changes() AS n").get()!.n), one: () => { assert.equal(rows.length, 1); return rows[0]; } };
     },
   };
+  const kv = new Map<string, unknown>();
   const storage = {
-    sql,
+    sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => kv.set(k, v),
+    list: async ({ prefix }: { prefix: string }) => new Map([...kv].filter(([k]) => k.startsWith(prefix))),
+    kv: { get: kv.get.bind(kv), put: kv.set.bind(kv), delete: kv.delete.bind(kv), list: () => kv },
     getAlarm: async () => null,
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+    transaction: async <T>(fn: () => Promise<T>) => {
+      db.exec("SAVEPOINT async_transaction");
+      try {
+        return await fn();
+      } catch (error) {
+        db.exec("ROLLBACK TO async_transaction");
+        throw error;
+      } finally {
+        db.exec("RELEASE async_transaction");
+      }
+    },
     transactionSync<T>(callback: () => T) {
-      db.exec("BEGIN");
+      db.exec("SAVEPOINT sync_transaction");
       try {
         const value = callback();
-        db.exec("COMMIT");
+        db.exec("RELEASE sync_transaction");
         return value;
       } catch (error) {
-        db.exec("ROLLBACK");
+        db.exec("ROLLBACK TO sync_transaction");
+        db.exec("RELEASE sync_transaction");
         throw error;
       }
     },
   };
+  const pending = new Set<Promise<unknown>>();
+  let gate: Promise<unknown> = Promise.resolve();
+  const ctx = {
+    storage, getWebSockets: () => [],
+    blockConcurrencyWhile<T>(fn: () => Promise<T>) {
+      const pending = gate.then(fn);
+      gate = pending.catch(() => {});
+      return pending;
+    },
+    waitUntil(p: Promise<unknown>) { pending.add(p); void p.then(() => pending.delete(p), () => pending.delete(p)); },
+  } as unknown as DurableObjectState;
+  return { db, ctx, async drain() { while (pending.size) await Promise.all([...pending]); } };
+}
+
+async function setup(t: TestContext, cash = 0, cap = 0, reserve = false) {
+  const { db, ctx } = objectState(t);
   const env = {
     DEFAULT_MODEL: "azure/gpt-6.1-terra",
     AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.test",
@@ -61,7 +100,7 @@ async function setup(t: TestContext, cash = 0, cap = 0, reserve = false) {
     ...(reserve ? { BUILDER_CUTOVER_CREDIT_TENANT_ID: "test" } : {}),
     TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
   } as unknown as Env;
-  const tenant = new TenantDO({ storage } as unknown as DurableObjectState, env);
+  const tenant = new TenantDO(ctx, env);
   await tenant.initTenant({
     tenantId: "test", name: "fixture", initialCreditsUsd: cash, initialStarterCreditUsd: 1,
     initialInfraCreditUsd: 5, monthlyCapUsd: cap, keyId: "test", keyPrefix: "test", keyHash: "fixture-hash",
@@ -73,7 +112,7 @@ async function setup(t: TestContext, cash = 0, cap = 0, reserve = false) {
   return { db, tenant, env, settle };
 }
 
-test("Luna starter draws are atomic, idempotent and clamped for overlapping runs at zero cash", async t => {
+test("Luna starter draws are atomic, idempotent and only waive spillover on the final draw at zero cash", async t => {
   const { db, tenant, settle } = await setup(t);
   assert.equal((await tenant.getMe()).defaultModel, STARTER_CREDIT_MODEL);
   assert.equal((await tenant.getAbuseStatus()).anomalyEligible, true);
@@ -87,9 +126,9 @@ test("Luna starter draws are atomic, idempotent and clamped for overlapping runs
   assert.equal((await tenant.getBillingSummary()).starterCreditUsd, 0.75);
   await Promise.all([settle("second", 1.5), settle("third", 0.25)]);
   const billing = await tenant.getBillingSummary();
-  assert.equal(billing.balanceUsd, 0);
+  assert.equal(billing.balanceUsd, -0.25);
   assert.equal(billing.starterCreditUsd, 0);
-  assert.equal(billing.monthSpendUsd, 1);
+  assert.equal(billing.monthSpendUsd, 2);
   assert.equal(billing.defaultModel, "azure/gpt-6.1-terra");
   assert.equal(billing.usage[0].runsCount, 3);
   assert.equal(billing.usage[0].vmMs, 3600);
@@ -107,6 +146,7 @@ test("BYOK draws infra credit, OpenRouter draws cash, and platform Luna spills o
   await settle("luna", 1.5);
   const billing = await tenant.getBillingSummary();
   assert.equal(billing.balanceUsd, 1.3);
+  // Platform spend: $0.20 OpenRouter + $1.50 Luna ($1 starter + $0.50 cash); infra-covered BYOK stays $0 in usage_daily.
   assert.equal(billing.monthSpendUsd, 1.7);
   assert.equal(billing.starterCreditUsd, 0);
   assert.equal(billing.recent.find(row => row.refId === "luna")?.amountUsd, -0.5);
@@ -123,6 +163,59 @@ test("billing includes every recent model and sums only the current UTC month", 
   assert.equal(billing.usage.length, 98);
   assert.ok(billing.usage.some(row => row.day === "2026-02-28"));
   assert.equal(billing.monthSpendUsd, 97 * 0.125);
+});
+
+test("Hosted MCP and REST agree on billing and resolve the configured default for starter-only agents", async t => {
+  const { tenant, env, settle } = await setup(t);
+  await settle("luna", 0.25);
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "billing", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const headers = { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+  const ctx = objectState(t).ctx as unknown as ExecutionContext;
+  const rest = await app.fetch(new Request("https://test/v2/billing", { headers }), env, ctx);
+  assert.equal(rest.status, 200);
+  const summary = await rest.json();
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const mcp = await app.fetch(new Request("https://test/v2/mcp", {
+      method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    }), env, ctx);
+    assert.equal(mcp.status, 200);
+    const raw = await mcp.text();
+    const reply = JSON.parse(mcp.headers.get("content-type")?.includes("text/event-stream")
+      ? raw.split("\n").find(line => line.startsWith("data: "))!.slice(6) : raw);
+    assert.ok(!reply.result.isError, reply.result.content[0].text);
+    return JSON.parse(reply.result.content[0].text);
+  };
+  const billing = await callTool("get_billing", {});
+  assert.equal(billing.infraCreditUsd, 5);
+  assert.equal(billing.starterCreditUsd, 0.75);
+  assert.equal(billing.starterCreditModel, STARTER_CREDIT_MODEL);
+  assert.equal(billing.monthSpendUsd, 0.25);
+  assert.equal(billing.defaultModel, STARTER_CREDIT_MODEL);
+  assert.deepEqual(billing, summary);
+
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  env.AGENT_DO = { idFromName: (id: string) => id, get: () => agent } as unknown as Env["AGENT_DO"];
+  const initial = env.DEFAULT_MODEL!;
+  await tenant.upsertAgentIndex({ id: "agent", key: "agent", model: initial, tokenHash: "test", sealedToken: "test", repoId: null, branch: "main", definitionSlug: null });
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: initial });
+  const configure = await app.fetch(new Request("https://test/v2/agents/agent/model", {
+    method: "PATCH", headers, body: JSON.stringify({ model: "camelrun/default", expectedModel: initial }),
+  }), env, ctx);
+  assert.equal(configure.status, 200);
+  assert.equal((await configure.json() as { model: string }).model, STARTER_CREDIT_MODEL);
+  await callTool("configure_agent", { agent: "agent", model: initial });
+  assert.equal((await callTool("configure_agent", { agent: "agent", model: "camelrun/default" })).model, STARTER_CREDIT_MODEL);
+  // An older stored alias also has to pass admission and select the same model on the wire.
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: "camelrun/default" });
+  t.mock.method(globalThis, "fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(new URL(new Request(input, init).url).hostname, "luna.example.test");
+    return azureResponse({ type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] });
+  });
+  const run = await agent.startRun({ prompt: "hello", wait: true });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  await state.drain();
 });
 
 test("platform runs and decisions refuse a reached cap and admit default Luna when the cap is disabled", async t => {
@@ -167,9 +260,12 @@ test("platform runs and decisions refuse a reached cap and admit default Luna wh
   assert.ok(billing.starterCreditUsd < 0.75);
 });
 
-test("reserve tenants retain the worker default with starter credit and zero cash", async t => {
-  const { tenant } = await setup(t, 0, 0.01, true);
+test("reserve tenants retain the worker default at zero cash and respect their monthly cap", async t => {
+  const { tenant, env, settle } = await setup(t, 0, 0.01, true);
   assert.equal((await tenant.getMe()).defaultModel, "azure/gpt-6.1-terra");
+  await settle("at-cap", 0.01);
+  await assert.rejects(() => executeStatelessRun(env, "test", { input: "hello" }),
+    (err: unknown) => err instanceof ApiError && err.code === "monthly_cap_exceeded");
 });
 
 test("media and voice require cash and refuse even funded tenants at their monthly cap", async t => {
@@ -199,6 +295,9 @@ test("a password sign-in replaces a console key deleted directly in TenantDO", a
   env.ADMIN_SECRET = "test-admin-key";
   env.VAULT_SECRET = "test-vault-key";
   env.AUTH_RATE_LIMIT_ENABLED = "false";
+  const owner = new TenantDO(objectState(t).ctx, env);
+  t.mock.method(env.TENANT_DO, "get", (id: string) => id === "__console_session_key__:test" ? owner : tenant);
+  t.mock.method(tenant, "ensureConsoleSessionKey", () => assert.fail("The deferred tenant cannot serve a new RPC"));
   const email = "recovery@example.test";
   const password = "test-only-password";
   const { hash, salt } = await hashPassword(password);
@@ -209,6 +308,7 @@ test("a password sign-in replaces a console key deleted directly in TenantDO", a
     sealedConsoleKey: await sealSecret(old.token, env.VAULT_SECRET),
   });
   assert.equal(await tenant.deleteApiKey(old.id), true);
+  await tenant.createApiKey({ id: "stale", name: "console-session", prefix: "test", keyHash: "unused-fixture", scopes: ["*"] });
   const signIn = async () => {
     const response = await app.fetch(new Request("https://test/v2/admin/console/password-login", {
       method: "POST", headers: { "X-Admin-Key": env.ADMIN_SECRET! }, body: JSON.stringify({ email, password }),
@@ -220,6 +320,15 @@ test("a password sign-in replaces a console key deleted directly in TenantDO", a
   assert.ok(first === second && first !== old.token);
   assert.ok(await tenant.verifyApiKey(await sha256Hex(first)));
   assert.ok(first === await signIn());
+  // A deferred directory ignores replacement writes and keeps returning the dead credential.
+  const revoked = await sealSecret(old.token, env.VAULT_SECRET);
+  const lookup = tenant.lookupConsoleAccount.bind(tenant);
+  t.mock.method(tenant, "lookupConsoleAccount", async (...args: Parameters<typeof lookup>) => {
+    const account = await lookup(...args);
+    return account && { ...account, sealedConsoleKey: revoked };
+  });
+  const staleLogins = await Promise.all([signIn(), signIn(), signIn()]);
+  assert.ok(staleLogins.every(key => key === first));
   assert.equal((await tenant.listApiKeys()).filter(key => key.name === "console-session").length, 1);
 });
 
@@ -229,4 +338,294 @@ test("historical signup-credit backfills also leave abuse controls in force", as
   assert.equal((await tenant.getAbuseStatus()).anomalyEligible, true);
   await tenant.addCredits({ amountUsd: 5, refId: "stripe:purchase", kind: "topup" });
   assert.equal((await tenant.getAbuseStatus()).anomalyEligible, false);
+});
+
+function azureResponse(item: Record<string, unknown>, inputTokens = 100) {
+  const events = [
+    { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "", content: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { id: "r", status: "completed", usage: { input_tokens: inputTokens, output_tokens: 20 } } },
+  ];
+  return new Response(events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+}
+
+test("an unscoped agent keeps its run-level Azure credential after a pending input and object wake", async t => {
+  const { tenant, env } = await setup(t);
+  env.VAULT_SECRET = "scoped-azure-test-vault";
+  await tenant.setProviderSecret("azure", "scoped-fixture", "https://scoped.example.test", undefined, { scope: "project", apiStyle: "openai-responses" });
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL, builtins: ["human"] });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    assert.equal(new URL(req.url).hostname, "scoped.example.test");
+    assert.equal(req.headers.get("authorization"), "Bearer scoped-fixture");
+    const item = ++calls === 1
+      ? { type: "function_call", id: "fc_1", call_id: "ask1", name: "ask_human", arguments: '{"question":"Continue?"}' }
+      : { type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] };
+    return azureResponse(item);
+  });
+  const parked = await agent.startRun({ prompt: "Ask me", keyScope: "project", wait: true });
+  assert.equal(parked.status, "input_required", JSON.stringify(parked.error));
+  assert.equal(state.db.prepare("SELECT billing_key_scope FROM runs WHERE id=?").get(parked.id)?.billing_key_scope, "project");
+  // Reopen only the persisted rows in a fresh AgentDO, with no live tracker or model registry.
+  await new Promise(resolve => setImmediate(resolve));
+  const dir = mkdtempSync(join(tmpdir(), "agent-wake-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const copy = join(dir, "wake.sqlite");
+  state.db.prepare("VACUUM INTO ?").run(copy);
+  const restored = objectState(t, copy);
+  const woken = new AgentDO(restored.ctx, env);
+  await tenant.deleteProvider("azure", "project");
+  await assert.rejects(() => woken.respondToInput(parked.inputs[0]!.id, { answer: "yes", wait: true }),
+    (err: unknown) => err instanceof ApiError && err.code === "missing_provider_key");
+  assert.equal(calls, 1);
+  assert.equal(restored.db.prepare("SELECT status FROM inputs WHERE id=?").get(parked.inputs[0]!.id)?.status, "pending");
+  await tenant.setProviderSecret("azure", "scoped-fixture", "https://scoped.example.test", undefined, { scope: "project", apiStyle: "openai-responses" });
+  const resumed = await woken.respondToInput(parked.inputs[0]!.id, { answer: "yes", wait: true });
+  assert.equal(resumed.status, "completed", JSON.stringify(resumed.error));
+  assert.equal(resumed.usage.byok, true);
+  assert.equal(calls, 2);
+  await restored.drain();
+});
+
+test("a cent of monthly headroom bounds a live call and an agent run and refuses an oversized decision batch", async t => {
+  const { env, settle } = await setup(t, 50, 1);
+  await settle("prior", 0.99);
+  let modelCalls = 0;
+  env.AZURE_OPENAI_SOL_ENDPOINT = "https://terra.example.test";
+  env.AZURE_OPENAI_SOL_API_KEY = "terra-fixture";
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    if (req.headers.get("upgrade") === "websocket") {
+      return { status: 101, webSocket: { accept() {}, addEventListener() {} } };
+    }
+    if (new URL(req.url).pathname.endsWith("/realtime/calls")) {
+      return new Response("sdp", { headers: { location: "/realtime/calls/rtc_1" } });
+    }
+    assert.equal(new URL(req.url).hostname, "terra.example.test");
+    modelCalls++;
+    return azureResponse({ type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] }, 50000);
+  });
+  const voice = new VoiceCallDO(objectState(t).ctx, env);
+  const { call } = await voice.createCall({
+    id: "voice_cap", tenant: "test", v2AgentId: "agent", origin: "https://test",
+    options: { agent: "agent", provider: "openai", model: "gpt-realtime-2.1", sdp: "v=0", spendLimitUsd: 10 },
+  });
+  assert.ok(Math.abs(call.spendLimitUsd! - 0.01) < 1e-8);
+  await assert.rejects(() => runDecisionClassifier(env, "test", {
+    model: env.DEFAULT_MODEL,
+    items: Array.from({ length: 10 }, () => ({ state: "x".repeat(30000), questions: { spam: { type: "noul", instructions: "Spam?" } } })),
+  }), (err: unknown) => err instanceof ApiError && err.code === "spend_limit");
+  assert.equal(modelCalls, 0);
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: "camelrun/default" });
+  const run = await agent.startRun({ prompt: "Hello", spendLimitUsd: 10, wait: true });
+  assert.ok(Math.abs(Number(state.db.prepare("SELECT spend_limit_usd FROM runs WHERE id=?").get(run.id)?.spend_limit_usd) - 0.01) < 1e-8);
+  assert.equal(modelCalls, 1);
+  assert.equal(run.error?.code, "spend_limit_exceeded");
+  await state.drain();
+});
+
+test("post-grant Luna debt and usage totals are independent of which subsequent charge settles first", async t => {
+  for (const costs of [[0.1, 0.3], [0.3, 0.1]]) {
+    const { tenant, settle } = await setup(t);
+    await settle("last-draw", 1.2);
+    assert.equal((await tenant.getMe()).balanceUsd, 0);
+    await settle("a", costs[0]!);
+    await settle("b", costs[1]!);
+    const billing = await tenant.getBillingSummary();
+    assert.equal(billing.balanceUsd, -0.4);
+    assert.equal(billing.monthSpendUsd, 1.6);
+  }
+});
+
+test("a legacy cash starter grant prevents a second grant during v1 import", async t => {
+  const { db, tenant } = await setup(t);
+  db.exec("DELETE FROM starter_credit");
+  await tenant.addCredits({ refId: "starter_grant:old", amountUsd: 1, kind: "grant" });
+  const result = await tenant.applyV1MigrationCredits({ v1Tenant: "v1", paidUsd: 2, grantUsd: 3, grantCapUsd: 5 });
+  assert.equal(result.grantSkipped, "v2_starter_credit");
+  assert.equal(result.grantUsd, 0);
+  assert.equal(result.balanceUsd, 3);
+});
+
+test("one normalized email funds only one of the password and OAuth tenants", async t => {
+  const tenants = new Map<string, InstanceType<typeof TenantDO>>();
+  const guards = new Map<string, InstanceType<typeof SignupGuardDO>>();
+  const env = {
+    ADMIN_SECRET: "test-admin", VAULT_SECRET: "test-vault", AUTH_RATE_LIMIT_ENABLED: "false",
+    TENANT_DO: { idFromName: (name: string) => name, get(id: string) {
+      if (!tenants.has(id)) tenants.set(id, new TenantDO(objectState(t).ctx, env));
+      return tenants.get(id);
+    } },
+    SIGNUP_GUARD_DO: { getByName(id: string) {
+      if (!guards.has(id)) guards.set(id, new SignupGuardDO(objectState(t).ctx, env));
+      return guards.get(id);
+    } },
+  } as unknown as Env;
+  const signup = async (path: string, body: object) => {
+    const response = await app.fetch(new Request("https://test/v2/admin/console/" + path, {
+      method: "POST", headers: { "X-Admin-Key": env.ADMIN_SECRET! }, body: JSON.stringify(body),
+    }), env, {} as ExecutionContext);
+    assert.ok(response.ok, "Signup returned " + response.status);
+    return (await response.json() as { tenantId: string }).tenantId;
+  };
+  const password = (email: string) => signup("password-signup", { email, password: "fixture-password" });
+  const oauth = (email: string, provider: string) => signup("oauth-login", { provider, email, emailVerified: true, externalId: email, login: email });
+  const first = await password(" Owner@Example.test ");
+  const second = await oauth("owner@example.test", "google");
+  assert.notEqual(first, second);
+  assert.equal((await tenants.get(first)!.getMe()).starterCreditUsd, 1);
+  assert.equal((await tenants.get(second)!.getMe()).starterCreditUsd, 0);
+  const directory = tenants.get("__console_accounts__")!;
+  await directory.saveConsoleAccount({ tenantId: "historical", identityKeys: ["legacy:account"], email: " Legacy@Example.Test " });
+  const historical = await oauth("legacy@example.test", "google");
+  assert.equal((await tenants.get(historical)!.getMe()).starterCreditUsd, 0);
+  const github = await oauth("github@example.test", "github");
+  assert.equal((await tenants.get(github)!.getMe()).starterCreditUsd, 1);
+  const concurrent = await Promise.allSettled([password("race@example.test"), oauth("race@example.test", "google")]);
+  assert.ok(concurrent.some(result => result.status === "fulfilled"));
+  const newTenants = [...tenants.entries()].filter(([id]) => ![first, second, github, historical, "__console_accounts__"].includes(id));
+  const balances = await Promise.all(newTenants.map(([, tenant]) => tenant.getProfile()));
+  assert.equal(balances.reduce((sum, profile) => sum + (profile?.starterCreditUsd ?? 0), 0), 1);
+});
+
+test("paid tools use their owning run's funding and direct tools require cash", async t => {
+  const { env, tenant, settle } = await setup(t);
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL, builtins: ["browser", "web_search"] });
+  const engineOf = (obj: InstanceType<typeof AgentDO>) =>
+    (obj as unknown as { ensurePiEngine(): import("../worker/src/pi/agent-engine.ts").PiAgentEngine }).ensurePiEngine();
+  const insertRun = state.db.prepare("INSERT INTO runs (id, status, prompt, usage_json, started_at, billing_model) VALUES (?, 'input_required', '', ?, 1, ?)");
+  const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 };
+  insertRun.run("byok", JSON.stringify({ ...usage, byok: true }), STARTER_CREDIT_MODEL);
+  let searches = 0;
+  let browserCalls = 0;
+  env.AI = { websearch: async () => { searches++; return Response.json({ results: [] }); } } as unknown as Ai;
+  env.BROWSER = {
+    quickAction: async () => {
+      browserCalls++;
+      return Response.json({ success: true, result: "ok" }, { headers: { "x-browser-ms-used": "1000" } });
+    },
+    acquire: () => assert.fail("unfunded Chromium session reached its provider"),
+    connectSession: () => assert.fail("unexpected reconnect"),
+    closeSession: async () => {},
+    getSession: async () => ({ startTime: 1000, endTime: 3601000 }),
+  } as unknown as BrowserRun;
+  let engine = engineOf(agent);
+  const search = (inRun: boolean) => engine.executeRegisteredTool("web_search", { query: "test" }, "search", inRun);
+  const browse = (inRun: boolean, engineName: string) =>
+    engine.executeRegisteredTool("browser_markdown", { url: "https://example.test", engine: engineName }, "browser", inRun);
+  const paidTools = (inRun: boolean) => [
+    () => search(inRun), () => browse(inRun, "chromium"),
+    () => engine.executeRegisteredTool("browser_open", { engine: "chromium" }, "open", inRun),
+  ];
+  for (const call of paidTools(true)) await assert.rejects(call, (err: unknown) => err instanceof ApiError && err.status === 402);
+  assert.equal(searches + browserCalls, 0);
+  await browse(true, "kitesurf");
+  state.db.exec("UPDATE runs SET status = 'completed'");
+  insertRun.run("luna", JSON.stringify(usage), STARTER_CREDIT_MODEL);
+  const woken = new AgentDO(state.ctx, env);
+  await woken.getState();
+  engine = engineOf(woken);
+  for (const call of paidTools(false)) await assert.rejects(call, (err: unknown) => err instanceof ApiError && err.status === 402);
+  await search(true);
+  await browse(true, "chromium");
+  assert.equal(searches, 1);
+  assert.equal(browserCalls, 2);
+  await tenant.addCredits({ amountUsd: 2, refId: "cash" });
+  await tenant.updateTenantLimits({ monthlyCapUsd: 0.25 });
+  await settle("cap", 0.25);
+  for (const call of [...paidTools(true), ...paidTools(false)]) {
+    await assert.rejects(call, (err: unknown) => err instanceof ApiError && err.code === "monthly_cap_exceeded");
+  }
+  await browse(false, "kitesurf");
+  assert.equal(searches, 1);
+  assert.equal(browserCalls, 3);
+
+  env.VAULT_SECRET = "search-test-vault";
+  await tenant.setProviderSecret("brave", "tenant-search-key");
+  await woken.initAgent({ tenantId: "test", id: "agent", key: "agent", search: { provider: "cloudflare-ceramic", fallback: ["brave"] } });
+  const tenantSearch = t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    assert.equal(new URL(request.url).hostname, "api.search.brave.com");
+    assert.equal(request.headers.get("x-subscription-token"), "tenant-search-key");
+    return Response.json({ web: { results: [] } });
+  });
+  await search(true);
+  await search(false);
+  assert.equal(searches, 1);
+  assert.equal(tenantSearch.mock.callCount(), 2);
+
+  // Reap persisted sessions after their owners have settled. Each has one reported Chromium hour.
+  state.db.exec("UPDATE runs SET status = 'completed'");
+  const reaper = new AgentDO(state.ctx, env);
+  await reaper.getState();
+  const manager = engineOf(reaper).browserSessions();
+  manager.store.listOpen();
+  for (const run of ["luna", "byok"]) {
+    state.db.prepare(`INSERT INTO browser_sessions
+      (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at)
+      VALUES (?, 'cloudflare', 'chromium', ?, 'open', ?, '{}', 1000, 1, 1, 1)`).run(run, run, run);
+  }
+  const before = await tenant.getBillingSummary();
+  await manager.reap();
+  await state.drain();
+  const after = await tenant.getBillingSummary();
+  assert.equal(after.starterCreditUsd, before.starterCreditUsd - 0.09);
+  assert.equal(after.balanceUsd, before.balanceUsd - 0.09);
+});
+
+test("standalone compaction settles the Terra request and its original key after a model PATCH", async t => {
+  for (const byok of [false, true]) {
+    await t.test(byok ? "scoped Terra" : "platform Terra", async t => {
+      const { env, tenant } = await setup(t, 5);
+      const terra = "azure/gpt-6.1-terra";
+      env.VAULT_SECRET = "compaction-test-vault";
+      env.AZURE_OPENAI_SOL_ENDPOINT = "https://terra.example.test";
+      env.AZURE_OPENAI_SOL_API_KEY = "terra-fixture";
+      if (byok) await tenant.setProviderSecret("azure", "terra-byok", "https://tenant.example.test", undefined, { scope: "team", apiStyle: "openai-responses" });
+      const requestStarted = Promise.withResolvers<void>();
+      const finishRequest = Promise.withResolvers<void>();
+      let compacting = false;
+      t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        assert.equal(new URL(req.url).hostname, byok ? "tenant.example.test" : "terra.example.test");
+        if (compacting) {
+          requestStarted.resolve();
+          await finishRequest.promise;
+        }
+        return azureResponse({ type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Summary of the conversation." }] });
+      });
+      const state = objectState(t);
+      const agent = new AgentDO(state.ctx, env);
+      await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: terra, ...(byok ? { keyScope: "team" } : {}) });
+      for (const prompt of ["Hello", "Continue"]) {
+        const run = await agent.startRun({ prompt, wait: true });
+        assert.equal(run.status, "completed", JSON.stringify(run.error));
+        await state.drain();
+      }
+      const charges = t.mock.method(tenant, "settleUsage");
+      compacting = true;
+      const pending = agent.compactHistory({ keepLast: 0 });
+      await requestStarted.promise;
+      try {
+        await agent.updateModelIfIdle(STARTER_CREDIT_MODEL, terra, null);
+      } finally {
+        finishRequest.resolve();
+      }
+      await pending;
+      await state.drain();
+      const charge = charges.mock.calls.map(call => call.arguments[0]).find(input => input.refId.startsWith("compaction:"));
+      assert.ok(charge);
+      assert.equal(charge.model, terra);
+      assert.equal(charge.byok === true, byok);
+      assert.equal(charge.costUsd > 0, !byok);
+      assert.equal((await tenant.getMe()).starterCreditUsd, 1);
+    });
+  }
 });

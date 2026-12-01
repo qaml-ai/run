@@ -1756,7 +1756,7 @@ export async function buildAccountDetail(
       staff,
       deleted: false,
       billing: "prepaid",
-      balance: toMicros(snapshot.profile.balanceUsd),
+      balance: toMicros(snapshot.profile.balanceUsd + (snapshot.starterCredit?.remainingUsd ?? 0)),
       purchased: toMicros(netPurchased),
       granted: toMicros(Math.max(0, ledgerTotals.grantedUsd) + (snapshot.starterCredit?.grantedUsd ?? 0)),
       ...(infraCredit ? { infra_credit: toMicros(infraCredit.remainingUsd) } : {}),

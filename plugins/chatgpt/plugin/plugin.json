@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "camelrun",
   "version": "1.0.1",
-  "description": "Create, deploy and run AI agents on camelRun, camelAI's hosted agent runtime.",
+  "description": "Create and run AI agents on camelRun, camelAI's hosted agent runtime.",
   "author": {
     "name": "camelAI",
     "email": "support@camelai.com",
@@ -25,12 +25,12 @@
       "interface": {
         "displayName": "camelRun",
         "shortDescription": "Build and run AI agents",
-        "longDescription": "camelRun is camelAI's hosted runtime for AI agents. Connect your camelRun account to create agents from a plain-language description, give them built-in tools such as web search, run them and read their replies, and deploy agent.yaml manifests that keep an agent's configuration as a reusable, versioned definition. Agents are durable: each keeps its history until you delete it, can wake itself on a schedule, and can stop to ask you a question or for an approval, which you answer from the conversation.\n\nIt is for developers and teams who build agents for their products or their own work and want to try, adjust and manage them without leaving the conversation.\n\nThe plugin acts only on the camelRun account you sign in with, and only on its agents, definitions and schedules. Runs use your account's credit. It does not manage billing, API tokens or provider keys; do those in the camelRun console. Tool servers that need secrets are best deployed with the camelrun CLI, which reads them from its environment, so credentials never pass through the conversation. Deleting an agent or definition cannot be undone, so you are asked to confirm first.",
+        "longDescription": "camelRun is camelAI's hosted runtime for AI agents. Connect your camelRun account to create agents from a plain-language description, give them built-in tools such as web search, run them and read their replies, and save reusable definitions that agents can share. Each agent keeps its history until you delete it, can wake itself on a schedule, and can stop to ask a question or request approval in the conversation.\n\nIt is for developers and teams who build agents for their products or their own work and want to try, adjust and manage them without leaving the conversation.\n\nThe plugin acts only on the camelRun account you sign in with, and only on its agents, definitions and schedules. Runs use your account's credit. It does not manage billing, API tokens or provider keys; do those in the camelRun console. Tool servers that need secrets are best deployed with the camelrun CLI, which reads them from its environment, so credentials never pass through the conversation. Deleting an agent or definition cannot be undone, so you are asked to confirm first.",
         "developerName": "camelAI",
         "category": "Developer Tools",
         "capabilities": [
           "Create and configure agents",
-          "Deploy agent manifests",
+          "Save reusable agent definitions",
           "Run agents and read their replies",
           "Answer agents' questions and approvals",
           "Schedule agent wake-ups",
@@ -59,13 +59,13 @@
             {
               "description": "Create an agent from a plain-language description",
               "prompt": "Create a camelRun agent called weather-bot that looks up the current weather for any location.",
-              "tools_triggered": "whoami, create_agent",
-              "expected_behavior": "ChatGPT may ask the reviewer to confirm, depending on their plugin permission setting. The call creates the agent with key weather-bot, a system prompt for weather lookups and the web_search built-in, and ChatGPT reports that weather-bot is ready."
+              "tools_triggered": "whoami, upsert_agent",
+              "expected_behavior": "ChatGPT may ask the reviewer to confirm, depending on their plugin permission setting. The call creates the agent with key weather-bot, instructions for weather lookups and the web_search built-in, and ChatGPT reports that weather-bot is ready."
             },
             {
               "description": "Run an agent and show its reply",
               "prompt": "Ask weather-bot for the current weather in Dallas.",
-              "tools_triggered": "run_agent",
+              "tools_triggered": "send_message",
               "expected_behavior": "Sends the message to weather-bot and shows its reply: current conditions for Dallas that the agent found on the web, with its sources, returned by the agent rather than written by ChatGPT."
             },
             {
@@ -75,10 +75,10 @@
               "expected_behavior": "Lists the test account's agents by key with their model, including the pre-created demo agent support-demo and weather-bot if it was created."
             },
             {
-              "description": "Deploy an agent manifest",
-              "prompt": "Deploy this camelRun manifest: key: triage, systemPrompt: \"Label each message as bug, question or feedback, in one word.\", agents: [{ key: triage-1 }]. Then ask triage-1 to label: The export button does nothing.",
-              "tools_triggered": "deploy, run_agent",
-              "expected_behavior": "ChatGPT may ask the reviewer to confirm, depending on their plugin permission setting. The call deploys the triage definition and its agent triage-1, then runs triage-1, which answers with a label such as bug."
+              "description": "Create a reusable definition and run an agent from it",
+              "prompt": "Create a camelRun definition called triage with these instructions: Label each message as bug, question or feedback, in one word. Create an agent called triage-1 from that definition and ask it to label this message: The export button does nothing.",
+              "tools_triggered": "upsert_definition, upsert_agent, send_message",
+              "expected_behavior": "ChatGPT may ask the reviewer to confirm, depending on their plugin permission setting. It saves the triage definition, creates triage-1 from that definition, and shows the agent's reply, such as bug."
             },
             {
               "description": "Delete an agent after confirmation",
@@ -110,7 +110,7 @@
         "commerce_description": "The plugin does not sell products or process payments."
       },
       "publication": {
-        "release_notes": "First release: create, configure, run and delete camelRun agents, deploy agent.yaml manifests, answer agents' questions and approvals, and manage their schedules, with an onboarding skill that builds and tries a first agent."
+        "release_notes": "Create, configure, run and delete camelRun agents, save reusable agent definitions, answer agents' questions and approvals, and manage their schedules. The onboarding skill builds and tries a first agent."
       }
     }
   }
