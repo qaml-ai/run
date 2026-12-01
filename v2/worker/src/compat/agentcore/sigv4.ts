@@ -7,7 +7,8 @@
  * (https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html): the canonical URI is the
  * wire path with every segment URI-encoded again (so `%3A` becomes `%253A`), the query is decoded and re-encoded
  * per RFC 3986 and sorted, header values are trimmed with inner whitespace collapsed. botocore and the JS v3
- * SDK both sign that way. Presigned (query-string) signatures are not accepted.
+ * SDK both sign that way. Presigned (query-string) signatures, unsigned and streaming payloads and session tokens are
+ * not accepted.
  */
 
 const enc = new TextEncoder();
@@ -91,41 +92,79 @@ export interface ParsedAuthorization {
   signature: string;
 }
 
-export function parseSigV4Authorization(header: string): ParsedAuthorization | null {
-  if (!header.startsWith(`${SIGV4_ALGORITHM} `)) return null;
-  const fields: Record<string, string> = {};
-  for (const part of header.slice(SIGV4_ALGORITHM.length + 1).split(",")) {
-    const i = part.indexOf("=");
-    if (i < 0) continue;
-    fields[part.slice(0, i).trim()] = part.slice(i + 1).trim();
-  }
-  const cred = fields.Credential?.split("/");
-  if (!cred || cred.length !== 5 || cred[4] !== "aws4_request") return null;
-  const signedHeaders = fields.SignedHeaders?.split(";").filter(Boolean) ?? [];
-  if (!fields.Signature || !/^[0-9a-f]{64}$/.test(fields.Signature) || signedHeaders.length === 0) return null;
-  if (!signedHeaders.includes("host")) return null;
-  return {
-    accessKeyId: cred[0]!,
-    date: cred[1]!,
-    region: cred[2]!,
-    service: cred[3]!,
-    signedHeaders,
-    signature: fields.Signature,
-  };
+const AUTH_FIELDS = ["Credential", "SignedHeaders", "Signature"] as const;
+/** RFC 9110 token characters, lowercase only (SigV4 signs lowercased names). */
+const SIGNED_HEADER_RE = /^[!#$%&'*+.^_`|~0-9a-z-]+$/;
+const ACCESS_KEY_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const REGION_RE = /^[a-z0-9-]{1,32}$/;
+const SERVICE_RE = /^[a-z0-9-]{1,64}$/;
+
+/** `20261201` → true only for a real calendar date (no 20260231). */
+export function isCalendarDate(value: string): boolean {
+  const m = /^(\d{4})(\d{2})(\d{2})$/.exec(value);
+  if (!m) return false;
+  const [y, mo, d] = [+m[1]!, +m[2]!, +m[3]!];
+  const t = new Date(Date.UTC(y, mo - 1, d));
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
 }
 
-/** `20261201T101500Z` → epoch ms, or NaN. */
+/**
+ * Parse `AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...` strictly: exactly those three fields,
+ * each once, nothing else (two Authorization headers arrive comma-joined and fail here). SignedHeaders must be
+ * lowercase, sorted and unique, and include host and x-amz-date.
+ */
+export function parseSigV4Authorization(header: string): ParsedAuthorization | null {
+  if (!header.startsWith(`${SIGV4_ALGORITHM} `)) return null;
+  const fields = new Map<string, string>();
+  for (const raw of header.slice(SIGV4_ALGORITHM.length + 1).split(",")) {
+    const part = raw.trim();
+    const i = part.indexOf("=");
+    if (i <= 0) return null;
+    const name = part.slice(0, i);
+    const value = part.slice(i + 1);
+    if (!(AUTH_FIELDS as readonly string[]).includes(name) || fields.has(name) || !value || /\s/.test(value)) return null;
+    fields.set(name, value);
+  }
+  if (fields.size !== AUTH_FIELDS.length) return null;
+  const cred = fields.get("Credential")!.split("/");
+  if (cred.length !== 5 || cred[4] !== "aws4_request") return null;
+  const [accessKeyId, date, region, service] = cred as [string, string, string, string];
+  if (!ACCESS_KEY_ID_RE.test(accessKeyId) || !isCalendarDate(date) || !REGION_RE.test(region) || !SERVICE_RE.test(service)) return null;
+  const signature = fields.get("Signature")!;
+  if (!/^[0-9a-f]{64}$/.test(signature)) return null;
+  const signedHeaders = fields.get("SignedHeaders")!.split(";");
+  for (let i = 0; i < signedHeaders.length; i++) {
+    const h = signedHeaders[i]!;
+    if (!SIGNED_HEADER_RE.test(h)) return null;
+    if (i > 0 && !(signedHeaders[i - 1]! < h)) return null; // sorted and unique
+  }
+  if (!signedHeaders.includes("host") || !signedHeaders.includes("x-amz-date")) return null;
+  return { accessKeyId, date, region, service, signedHeaders, signature };
+}
+
+/** `20261201T101500Z` → epoch ms, or NaN (also for impossible dates and times such as 20260231 or 246000). */
 export function parseAmzDate(value: string): number {
-  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(value);
-  if (!m) return Number.NaN;
-  return Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!, +m[4]!, +m[5]!, +m[6]!);
+  const m = /^(\d{8})T(\d{2})(\d{2})(\d{2})Z$/.exec(value);
+  if (!m || !isCalendarDate(m[1]!)) return Number.NaN;
+  const [h, mi, se] = [+m[2]!, +m[3]!, +m[4]!];
+  if (h > 23 || mi > 59 || se > 59) return Number.NaN;
+  const d = m[1]!;
+  return Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), h, mi, se);
 }
 
 export type VerifyResult = { ok: true } | { ok: false; reason: string };
 
+/** Query parameters that mark a presigned (query-string) SigV4 request, which we do not accept. */
+export const PRESIGN_PARAMS = ["X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Signature", "X-Amz-SignedHeaders", "X-Amz-Date", "X-Amz-Security-Token"];
+
 /**
  * Verify a SigV4-signed request against a known secret. `body` is the exact request bytes. The caller has already
  * looked up the secret for `parsed.accessKeyId`.
+ *
+ * The canonical request always carries the hash we computed over `body`. When the client sends
+ * `x-amz-content-sha256` it must be that same 64-hex digest: UNSIGNED-PAYLOAD, STREAMING-* and empty values are
+ * refused, so one signature can never cover two bodies. camelRun access keys have no session token, so a request
+ * carrying `x-amz-security-token` is refused.
  */
 export async function verifySigV4(input: {
   method: string;
@@ -139,6 +178,10 @@ export async function verifySigV4(input: {
 }): Promise<VerifyResult> {
   const { parsed, headers } = input;
   if (parsed.service !== input.expectedService) return { ok: false, reason: `Credential scope service must be ${input.expectedService}` };
+  for (const p of PRESIGN_PARAMS) {
+    if (input.url.searchParams.has(p)) return { ok: false, reason: "Presigned (query-string) SigV4 requests are not accepted" };
+  }
+  if (headers.has("x-amz-security-token")) return { ok: false, reason: "X-Amz-Security-Token is not accepted: camelRun access keys have no session token" };
   const amzDate = headers.get("x-amz-date");
   if (!amzDate) return { ok: false, reason: "Missing X-Amz-Date" };
   const ts = parseAmzDate(amzDate);
@@ -146,20 +189,19 @@ export async function verifySigV4(input: {
   if (amzDate.slice(0, 8) !== parsed.date) return { ok: false, reason: "Credential scope date does not match X-Amz-Date" };
   const now = input.now ?? Date.now();
   if (Math.abs(now - ts) > MAX_SKEW_MS) return { ok: false, reason: "Signature expired: request time is more than 15 minutes from server time" };
-  if (!parsed.signedHeaders.includes("x-amz-date")) return { ok: false, reason: "X-Amz-Date must be signed" };
+  if (!parsed.signedHeaders.includes("x-amz-date") || !parsed.signedHeaders.includes("host")) return { ok: false, reason: "Host and X-Amz-Date must be signed" };
 
   const bodyHash = await sha256Hex(input.body);
   const declared = headers.get("x-amz-content-sha256");
-  if (declared && declared !== "UNSIGNED-PAYLOAD" && declared !== bodyHash) {
-    return { ok: false, reason: "x-amz-content-sha256 does not match the payload" };
+  if (declared !== null) {
+    if (declared === "UNSIGNED-PAYLOAD") return { ok: false, reason: "UNSIGNED-PAYLOAD is not accepted" };
+    if (declared.startsWith("STREAMING-")) return { ok: false, reason: "Streaming (chunked) SigV4 payloads are not accepted" };
+    if (!/^[0-9a-f]{64}$/.test(declared)) return { ok: false, reason: "x-amz-content-sha256 must be the lowercase hex SHA-256 of the payload" };
+    if (declared !== bodyHash) return { ok: false, reason: "x-amz-content-sha256 does not match the payload" };
   }
-  // A signed request always covers the body here: UNSIGNED-PAYLOAD is not accepted.
-  if (declared === "UNSIGNED-PAYLOAD") return { ok: false, reason: "UNSIGNED-PAYLOAD is not accepted" };
 
-  const sorted = [...parsed.signedHeaders].sort();
-  if (sorted.join(";") !== parsed.signedHeaders.join(";")) return { ok: false, reason: "SignedHeaders must be sorted" };
   const lines: string[] = [];
-  for (const name of sorted) {
+  for (const name of parsed.signedHeaders) {
     let value = headers.get(name);
     if (name === "host") value = value ?? input.url.host;
     if (value === null) return { ok: false, reason: `Signed header ${name} is missing` };
@@ -170,15 +212,20 @@ export async function verifySigV4(input: {
     canonicalUri(input.url.pathname),
     canonicalQuery(input.url.search),
     `${lines.join("\n")}\n`,
-    sorted.join(";"),
-    declared ?? bodyHash,
+    parsed.signedHeaders.join(";"),
+    bodyHash,
   ].join("\n");
   const scope = `${parsed.date}/${parsed.region}/${parsed.service}/aws4_request`;
   const key = await signingKey(input.secret, parsed.date, parsed.region, parsed.service);
   const expected = hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
-  let diff = expected.length ^ parsed.signature.length;
-  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ (parsed.signature.charCodeAt(i) || 0);
-  return diff === 0 ? { ok: true } : { ok: false, reason: "The request signature we calculated does not match the signature you provided" };
+  return timingSafeEqualHex(expected, parsed.signature) ? { ok: true } : { ok: false, reason: "The request signature we calculated does not match the signature you provided" };
+}
+
+/** Constant-time comparison of two strings (no content-dependent early exit). */
+export function timingSafeEqualHex(a: string, b: string): boolean {
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
 }
 
 export interface AwsCredentials {
