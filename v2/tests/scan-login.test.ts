@@ -145,7 +145,13 @@ test("scan login isolates its dedicated tenant and atomically commits a real con
   assert.equal((await state()).tokens.find(({ id }) => id === seeded.id)?.token_hash, hash);
   await worker.fetch(`${origin}/_test/audit?fail=false`);
 
-  const redemptions = await Promise.all([login(seeded.token), login(seeded.token)]);
+  // Read each concurrent redemption's body as soon as it arrives, exactly once, and check the copies: reading the
+  // winner's body later raced with the loser's under CI load ("Body has already been read").
+  const redemptions = await Promise.all([login(seeded.token), login(seeded.token)].map(async (pending) => {
+    const response = await pending;
+    const body = await response.text();
+    return new Response(body, { status: response.status, headers: response.headers });
+  }));
   assert.deepEqual(redemptions.map((response) => response.status).sort(), [303, 403]);
   const success = redemptions.find((response) => response.status === 303)!;
   await forbid(redemptions.find((response) => response.status === 403)!, seeded.token);
