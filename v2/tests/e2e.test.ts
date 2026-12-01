@@ -815,7 +815,9 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       agent.run("uncapped batch member"),
       agent.run("capped batch member", {
         actor: "sender",
-        spendLimitUsd: 0.00000001,
+        // Below one response's tokens (about $0.0000174) but above the agent time a run accrues before it answers:
+        // agent time counts toward the run's spend limit, and $0.00001 is 0.72s of it at $0.05/hour.
+        spendLimitUsd: 0.00001,
         idempotencyKey: "capped",
         throwOnError: false,
       }),
