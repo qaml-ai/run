@@ -1,0 +1,107 @@
+{
+  // The API Worker for a deployment in your own Cloudflare account. Copy it to wrangler.<yours>.jsonc and replace
+  // run.example.com / example.com. Walkthrough: docs/operations/deploy-your-own-cloudflare.md. Every name read here is
+  // listed in v2/config/settings.json; tests/config-docs.test.ts keeps this file in step with wrangler.production.jsonc.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-v2",
+  "main": "src/index.ts",
+  "minify": true,
+  "compatibility_date": "2026-11-05",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "enhanced_error_serialization"
+  ],
+  // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
+  "vars": {
+    // Sign-up: invite-only until you open it (open | oauth_only | invite).
+    "SIGNUP_MODE": "invite",
+    // camelAI's own v1 account migration. Leave it off.
+    "V1_MIGRATION": "off",
+    "NEW_TENANT_QUOTAS_ENABLED": "true",
+    "AUTO_SUSPEND_ENABLED": "true",
+    "AUTO_SUSPEND_MODE": "log",
+    // test until you take payments with a live Stripe key.
+    "STRIPE_MODE": "test",
+    "CAMELFS_BACKEND": "cloudflare",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // A model one of your platform keys serves (GET /v2/models lists them).
+    "DEFAULT_MODEL": "anthropic/claude-sonnet-5-5",
+    "TOOL_IDENTITY_ISSUER": "https://run.example.com/v2",
+    "VOICE_PUBLIC_URL": "https://run.example.com",
+    "AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD": "0.08",
+    "AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD": "0.001",
+    "AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD": "0.012",
+    "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD": "0.003",
+    "BROWSER_DEFAULT_ENGINE": "kitesurf",
+    // Cloudflare Web Search with Ceramic, through the account's "default" AI Gateway (CF_AI_GATEWAY_ID overrides).
+    "WEB_SEARCH_DEFAULT_PROVIDER": "cloudflare-ceramic"
+  },
+  "images": { "binding": "IMAGES" },
+  "browser": { "binding": "BROWSER" },
+  "ai": { "binding": "AI" },
+  "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
+  "analytics_engine_datasets": [
+    { "binding": "ANALYTICS", "dataset": "camelrun_runs" }
+  ],
+  "r2_buckets": [
+    { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-media" },
+    { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-camelfs" }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "EVENTS_QUEUE", "queue": "camelrun-v2-events" }
+    ],
+    "consumers": [
+      { "queue": "camelrun-v2-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 3 }
+    ]
+  },
+  "durable_objects": {
+    "code_update_strategy": {
+      "mode": "deferred",
+      "max_delay": 86400
+    },
+    "bindings": [
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
+      { "name": "TENANT_DO", "class_name": "TenantDO" },
+      { "name": "AGENT_DO", "class_name": "AgentDO" },
+      { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" },
+      { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
+      { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" },
+      { "name": "CODEMODE_SANDBOX", "class_name": "CodemodeSandbox", "script_name": "camelrun-v2-codemode-sandbox" }
+    ]
+  },
+  "containers": [
+    {
+      "name": "camelrun-v2",
+      "class_name": "CamelfsContainerDO",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "camelfs": {
+          "dockerfile": "../camelfsd/Dockerfile.cf-container"
+        }
+      }
+    }
+  ],
+  // Append new tags from wrangler.production.jsonc on upgrade; never edit or remove one that has deployed.
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["TenantDO", "AgentDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["VoiceCallDO"] },
+    { "tag": "v3", "new_sqlite_classes": ["CamelfsLineageDO", "CamelfsContainerDO"] },
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
+  ],
+  "keep_vars": true,
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "run.example.com/v2", "zone_name": "example.com" },
+    { "pattern": "run.example.com/v2/*", "zone_name": "example.com" }
+  ],
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "head_sampling_rate": 0.1, "invocation_logs": false },
+    "traces": { "enabled": false }
+  }
+}
