@@ -670,7 +670,7 @@ export class BrowserSessionManager {
   }
 
   /** Cookies (without the credentials' own) and the localStorage of every origin the session visited. */
-  private async captureState(id: string, live: Live): Promise<SavedState> {
+  private async captureState(id: string, live: Live, currentUrl?: string | null): Promise<SavedState> {
     const sid = this.sid(live);
     await this.captureStorage(live).catch(() => {});
     const res = await this.cmd(live, "Network.getAllCookies", {}, { sid, action: "profile" });
@@ -694,7 +694,7 @@ export class BrowserSessionManager {
     } catch {
       // best effort: the current tab is what matters
     }
-    return { cookies, storage: live.storage, url: row?.url ?? null, tabs };
+    return { cookies, storage: live.storage, url: currentUrl ?? row?.url ?? null, tabs };
   }
 
   private async captureStorage(live: Live): Promise<void> {
@@ -1324,7 +1324,7 @@ export class BrowserSessionManager {
     if (!live.dialog && (row.profile || !live.driver.persistent)) {
       try {
         if (!live.driver.persistent) {
-          const saved = await this.captureState(id, live);
+          const saved = await this.captureState(id, live, state.url ?? null);
           patch.sealedState = await sealSecret(JSON.stringify(saved), this.host.env.VAULT_SECRET);
         } else {
           await this.captureStorage(live);
