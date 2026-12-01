@@ -8,7 +8,8 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
-import { camelModelFor, modelRouteFor } from "../worker/src/compat/anthropic/mapping.ts";
+import { camelModelFor, modelRouteFor, sumUsage } from "../worker/src/compat/anthropic/mapping.ts";
+import type { RunRecord } from "../worker/src/types.ts";
 import { eventsToMessages } from "../worker/src/compat/anthropic/importer.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
@@ -245,6 +246,27 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "tool", "assistant", "user"]);
     assert.equal(messages[1]!.content.toolCalls?.[0]?.name, "lookup_order");
     assert.equal(messages[2]!.content.toolCallId, "sevt_a4");
+  });
+
+  it("reports usage in Anthropic's terms: uncached input_tokens, cache tokens apart, active_seconds from agent time", () => {
+    const run = (usage: Partial<RunRecord["usage"]>, extra: Partial<RunRecord> = {}): RunRecord =>
+      ({ id: "run_x", startedAt: 1_000, endedAt: 61_000, status: "completed", toolCalls: [], usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, ...usage }, ...extra }) as RunRecord;
+    const usage = sumUsage([
+      // camelRun's inputTokens include cache reads and writes (34,404 with 34,384 read, as the production test saw).
+      run({ inputTokens: 34_404, cacheReadTokens: 34_384, outputTokens: 135, agentMs: 2_500, costUsd: 0.0123 }),
+      run({ inputTokens: 33_756, cacheReadTokens: 27_990, cacheWriteTokens: 5_746, outputTokens: 10, agentMs: 1_250, webSearches: 2 }, { toolCalls: [{ id: "c1", name: "web_fetch", ok: true }] }),
+      // A run from before agent time was metered counts its wall-clock span.
+      run({ inputTokens: 5, outputTokens: 1 }, { startedAt: 0, endedAt: 4_000 }),
+    ]);
+    assert.deepEqual(usage, {
+      active_seconds: 7.75,
+      cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 5_746 },
+      cache_read_input_tokens: 62_374,
+      input_tokens: 20 + 20 + 5,
+      list_cost: { amount: "1", currency: "USD" },
+      output_tokens: 146,
+      server_tool_use: { web_fetch_requests: 1, web_search_requests: 2 },
+    });
   });
 
   it("rejects requests without a camelRun key in Anthropic's error shape", async () => {
@@ -528,5 +550,13 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(call.apiKey, "sk-ant-tenant-own-key");
     assert.equal(call.body.model, "claude-haiku-5-5");
     assert.match(JSON.stringify(call.body), /"cache_control":\{"type":"ephemeral"/, "prompt caching is on for the direct path");
+
+    // Session usage: Anthropic's input_tokens is the uncached input; cache reads and writes are reported apart.
+    const after = await ownClient.beta.sessions.retrieve(session.id);
+    assert.equal(after.usage.input_tokens, 12);
+    assert.equal(after.usage.cache_read_input_tokens, 3000);
+    assert.equal(after.usage.cache_creation?.ephemeral_5m_input_tokens, 400);
+    assert.equal(after.usage.output_tokens, 7);
+    assert.ok((after.usage.active_seconds ?? 0) > 0 && (after.usage.active_seconds ?? 0) < 30, String(after.usage.active_seconds));
   });
 });

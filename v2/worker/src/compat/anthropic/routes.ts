@@ -46,6 +46,7 @@ import {
   promptFromContent,
   redactAgentForRead,
   restoreRedactedMcpUrls,
+  runActiveMs,
   sessionAgentSnapshot,
   sumUsage,
   toolResultAnswer,
@@ -414,7 +415,7 @@ function isActive(state: SessionState): boolean {
 function renderSession(doc: SessionDoc, state: SessionState): Json {
   const s = doc.session;
   const created = Date.parse(s.created_at as string);
-  const active = state.runs.reduce((acc, r) => acc + Math.max(0, ((r.endedAt ?? Date.now()) - r.startedAt) / 1000), 0);
+  const active = state.runs.reduce((acc, r) => acc + runActiveMs(r), 0) / 1000;
   return {
     id: s.id,
     agent: redactAgentForRead(s.agent as Json),
@@ -425,7 +426,7 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
     metadata: s.metadata ?? {},
     outcome_evaluations: [],
     resources: [],
-    stats: { active_seconds: Math.round(active), duration_seconds: Math.round((Date.now() - created) / 1000) },
+    stats: { active_seconds: Math.round(active * 1000) / 1000, duration_seconds: Math.round((Date.now() - created) / 1000) },
     // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle.
     status: isActive(state) ? "running" : "idle",
     title: s.title ?? null,

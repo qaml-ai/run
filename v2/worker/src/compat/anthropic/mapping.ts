@@ -665,25 +665,48 @@ export function buildSessionEvents(input: {
   return input.sinceMs !== undefined ? [...late, ...events] : [...events, ...late];
 }
 
+/** A run's running time in ms: camelRun's agent time (`agentMs`), else its wall-clock span for runs that predate it. */
+export function runActiveMs(r: RunRecord, now = Date.now()): number {
+  if (typeof r.usage?.agentMs === "number" && Number.isFinite(r.usage.agentMs)) return Math.max(0, r.usage.agentMs);
+  return Math.max(0, (r.endedAt ?? now) - r.startedAt);
+}
+
+/**
+ * Session usage in Anthropic's terms. camelRun's `inputTokens` counts all input, cache reads and writes included;
+ * Anthropic's `input_tokens` is the uncached input only, so the cache tokens are taken out. `active_seconds` is
+ * camelRun's agent time (`agentMs`: time in `running`, not queued, waiting for a tool result or confirmation, or
+ * parked), the time agent time is billed on. `server_tool_use` counts web searches a provider answered and web_fetch
+ * calls.
+ */
 export function sumUsage(runs: RunRecord[]): Json {
   let input = 0;
   let output = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
   let cost = 0;
+  let activeMs = 0;
+  let searches = 0;
+  let fetches = 0;
   for (const r of runs) {
-    input += r.usage?.inputTokens ?? 0;
+    const read = r.usage?.cacheReadTokens ?? 0;
+    const write = r.usage?.cacheWriteTokens ?? 0;
+    input += Math.max(0, (r.usage?.inputTokens ?? 0) - read - write);
     output += r.usage?.outputTokens ?? 0;
-    cacheRead += r.usage?.cacheReadTokens ?? 0;
-    cacheWrite += r.usage?.cacheWriteTokens ?? 0;
+    cacheRead += read;
+    cacheWrite += write;
     cost += r.usage?.costUsd ?? 0;
+    activeMs += runActiveMs(r);
+    searches += r.usage?.webSearches ?? 0;
+    fetches += (r.toolCalls ?? []).filter((t) => t.name === "web_fetch").length;
   }
   return {
+    active_seconds: Math.round(activeMs) / 1000,
     cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: cacheWrite },
     cache_read_input_tokens: cacheRead,
     input_tokens: input,
     list_cost: { amount: String(Math.round(cost * 100)), currency: "USD" },
     output_tokens: output,
+    server_tool_use: { web_fetch_requests: fetches, web_search_requests: searches },
   };
 }
 

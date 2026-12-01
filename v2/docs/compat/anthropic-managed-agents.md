@@ -86,6 +86,20 @@ Ids come from camelRun identifiers, so the stream, the list and the `send` respo
 
 The SDK's `stop_reason.event_ids` then point at the right `agent.custom_tool_use` or `agent.tool_use`.
 
+### Usage
+
+A session's `usage` follows Anthropic's definitions, summed over camelRun's recent runs:
+
+- `input_tokens` is the uncached input only. camelRun's run usage counts all input (`inputTokens` includes cache
+  reads and writes), so the facade takes `cacheReadTokens` and `cacheWriteTokens` out of it.
+- `cache_read_input_tokens` and `cache_creation.ephemeral_5m_input_tokens` are camelRun's cache reads and writes
+  (camelRun does not ask for 1-hour cache entries, so `ephemeral_1h_input_tokens` is 0).
+- `active_seconds` is camelRun's agent time (`usage.agentMs`): the time a run spends in `running`, not counting time
+  queued, waiting for a custom tool result or a confirmation, or parked on a signal. It is what agent time is billed
+  on. Runs from before agent time was metered count their wall-clock span. `stats.active_seconds` is the same figure.
+- `server_tool_use` counts web searches a provider answered (`web_search_requests`) and `web_fetch` calls.
+- `list_cost` is camelRun's cost in cents (model tokens, agent time, VM time and searches).
+
 ### Live stream
 
 `GET /v1/sessions/:id/events/stream` sends only new events, as `event: <type>` SSE frames with a ping every 15 s.
@@ -196,7 +210,7 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
   base64 images reach the model; URL images and documents reach it as JSON text.
 - **Listing re-reads history.** `GET …/events` rebuilds the whole session (500 messages per read, at most 100,000
   messages) on every page. The stream reads only what is new.
-- **Usage is incomplete.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).
+- **Usage covers recent runs.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).
 - **Old runs lose status detail.** Status events for runs older than that window, and for imported history, are
   reconstructed (imported turns have no `session.status_*` events).
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.

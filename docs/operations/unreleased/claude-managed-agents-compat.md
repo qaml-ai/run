@@ -9,3 +9,5 @@ Two `/v2` agent features come with it: custom tools with `client: true`, which p
 The user guide is `docs/guides/migrate-from-claude-managed-agents.md`; the coverage table is `v2/docs/compat/anthropic-managed-agents.md`.
 
 `claude-*` models on the Managed Agents API go straight to Anthropic (`anthropic/<id>`, prompt-cached) when the account has its own Anthropic key or camelRun has a platform Anthropic key, and through OpenRouter otherwise. The route is fixed when a session is created.
+
+Session `usage` on the Managed Agents API now follows Anthropic's definitions: `input_tokens` is the uncached input (cache reads and writes are reported apart), and `active_seconds` is camelRun's agent time. `server_tool_use` counts web searches and fetches.
