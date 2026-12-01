@@ -1,29 +1,117 @@
 # Claude Managed Agents compatibility
 
 camelRun serves the Claude Managed Agents API (beta `managed-agents-2026-04-01`) at `/anthropic/v1/*`. A customer
-keeps their code and the official SDK. They change the base URL and the key:
+keeps their code and the official SDK. They change the base URL and the key.
 
-```ts
+## Quickstart: the two-line swap
+
+Node 22+, `npm i @anthropic-ai/sdk`, a camelRun tenant key in `CAMELRUN_API_KEY`. Save as `quickstart.mjs` and run
+`node quickstart.mjs`:
+
+```js
 import Anthropic from "@anthropic-ai/sdk";
 
 const client = new Anthropic({
-  baseURL: "https://run.camelai.com/anthropic",
-  apiKey: process.env.CAMELRUN_API_KEY, // a camelRun tenant key, cr_live_…
+  baseURL: "https://run.camelai.com/anthropic", // line 1: was the default api.anthropic.com
+  apiKey: process.env.CAMELRUN_API_KEY,         // line 2: a camelRun tenant key, cr_live_…
 });
 
-const env = await client.beta.environments.create({ name: "prod", config: { type: "cloud" } });
-const agent = await client.beta.agents.create({ name: "Support", model: "claude-sonnet-5-5", tools: [{ type: "agent_toolset_20260401" }] });
+const env = await client.beta.environments.create({ name: "quickstart", config: { type: "cloud" } });
+const agent = await client.beta.agents.create({
+  name: "Helper",
+  model: "claude-sonnet-5-5", // unchanged: still Claude
+  tools: [{ type: "agent_toolset_20260401" }],
+});
 const session = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id });
-const stream = await client.beta.sessions.events.stream(session.id);
-await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "Hi" }] }] });
-for await (const ev of stream) if (ev.type === "session.status_idle") break;
+console.log("session", session.id, "camelRun agent", session.camelrun_agent_key);
+
+// Open the stream before sending, and ask for live previews of the agent's text.
+const stream = await client.beta.sessions.events.stream(session.id, { event_deltas: ["agent.message"] });
+await client.beta.sessions.events.send(session.id, {
+  events: [{ type: "user.message", content: [{ type: "text", text: "Count from one to ten in words." }] }],
+});
+
+const previews = new Map(); // event id -> text so far
+for await (const ev of stream) {
+  if (ev.type === "event_start") previews.set(ev.event.id, "");
+  else if (ev.type === "event_delta") {
+    const text = (previews.get(ev.event_id) ?? "") + ev.delta.content.text;
+    previews.set(ev.event_id, text);
+    process.stdout.write(`\rpreview: ${text.slice(-60)}`);
+  } else if (ev.type === "agent.message") {
+    previews.delete(ev.id); // the buffered message is the record
+    console.log(`\nagent: ${ev.content.map((b) => (b.type === "text" ? b.text : "")).join("")}`);
+  } else if (ev.type === "span.model_request_end") previews.clear();
+  else if (ev.type === "session.status_idle") break;
+}
+stream.controller.abort();
 ```
+
+**Optional: another model.** Change only the model field. Gemini, for example:
+
+```js
+const agent = await client.beta.agents.create({ name: "Helper", model: "gemini/gemini-4-neon", tools: [{ type: "agent_toolset_20260401" }] });
+```
+
+Any camelRun model id (one containing `/`: `gemini/…`, `openai/…`, `openrouter/…`, `azure/…`) passes through; the
+rest of the program is unchanged.
 
 Python is the same: `anthropic.Anthropic(base_url="https://run.camelai.com/anthropic", api_key=...)`. The user
 guide is `docs/guides/migrate-from-claude-managed-agents.md`. The code is in `v2/worker/src/compat/anthropic/`;
-ingress forwards `run.camelai.com/anthropic/v1/*` to the v2 Worker. The contract test runs the real
-`@anthropic-ai/sdk` 1.14.0 (`v2/tests/anthropic-compat.test.ts`); `v2/tests/anthropic-compat-security.test.ts`
-covers the security properties below.
+ingress forwards `run.camelai.com/anthropic/v1/*` to the v2 Worker. The contract tests run the real
+`@anthropic-ai/sdk` 1.14.0: `v2/tests/anthropic-compat.test.ts` (sessions, streaming, previews, threads, request
+ids), `v2/tests/anthropic-compat-resources.test.ts` (files, session resources, images, the walkthrough below) and
+`v2/tests/anthropic-compat-security.test.ts` (the security properties below).
+
+## Upgrade walkthrough: fork a session's workspace
+
+Every facade session is an ordinary camelRun agent, `cma_<session id>` (the session's `camelrun_agent_key`). Open it
+with the native `/v2` API and you get what Managed Agents has no equivalent for: fork the agent and its workspace,
+try something in the fork, and keep the original. This runs against the same endpoints as
+`v2/tests/anthropic-compat-resources.test.ts` ("upgrade walkthrough").
+
+```sh
+export BASE=https://run.camelai.com KEY=$CAMELRUN_API_KEY
+# 1. A session created with the Anthropic SDK (as in the quickstart); its native key:
+SESSION=sesn_01...                       # session.id
+AGENT=cma_$SESSION                       # session.camelrun_agent_key
+
+# 2. Open it as a native agent: its workspace repo (created on first use).
+REPO=$(curl -s -X PUT "$BASE/v2/agents/$AGENT/repo" -H "authorization: Bearer $KEY" | jq -r .repoId)
+curl -s -X POST "$BASE/v2/repos/$REPO/write" -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"message":"plan","puts":[{"path":"plan.md","content":"original\n"}]}'
+
+# 3. Fork the agent: history and workspace (a new repo on a forked lineage).
+FORK_REPO=$(curl -s -X POST "$BASE/v2/agents/$AGENT/fork" -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d "{\"key\":\"$AGENT-try\"}" | jq -r .repoId)
+
+# 4. Edit the file in the fork (or run the fork: POST /v2/agents/$AGENT-try/runs).
+curl -s -X POST "$BASE/v2/repos/$FORK_REPO/write" -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"message":"try","puts":[{"path":"plan.md","content":"changed in the fork\n"}]}'
+
+# 5. The fork has the change, the parent still has the original.
+curl -s "$BASE/v2/repos/$FORK_REPO/files?path=plan.md" -H "authorization: Bearer $KEY" | jq -r .content  # changed in the fork
+curl -s "$BASE/v2/repos/$REPO/files?path=plan.md" -H "authorization: Bearer $KEY" | jq -r .content       # original
+```
+
+The facade session keeps working on the parent throughout; the fork is a native agent (not a facade session).
+
+## Tracing a session
+
+Every response, success or error, has a `request-id` header (`req_cr_…`), which the SDK returns as `request_id`
+(`.withResponse()`) and as `err.requestID` on errors; an error body's `request_id` is the same value. Each request is
+logged with it (`anthropic compat request`: method, path, status, ms).
+
+- A session names its camelRun agent: `camelrun_agent_id` (`agt_…`) and `camelrun_agent_key` (`cma_<session id>`),
+  extension fields the SDK passes through.
+- `POST /v1/sessions/:id/events` answers with `x-camelrun-agent-id` and, for each `user.message`, the run it started
+  in `x-camelrun-run-id` (comma-separated). The `user.message` event id is `sevt_u_<run id>`, so a stored event id
+  names its run too. The start is logged as `anthropic compat run` with `request_id`, `session_id`, `agent_id` and
+  `run_id`.
+- A `session.error` event carries `camelrun_run_id`.
+
+So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2/agents/cma_<session id>/runs/<run id>`
+(status, error code, usage) and `GET /v2/agents/cma_<session id>/events?runId=<run id>`.
 
 ## Authentication and errors
 
@@ -35,7 +123,8 @@ covers the security properties below.
   confirmations). The importer needs a full-access (`*`) key.
 - `anthropic-version` and `anthropic-beta` are accepted and ignored.
 - Errors use Anthropic's envelope (`{ type: "error", error: { type, message }, request_id }`), so the SDK raises its
-  usual `NotFoundError`, `BadRequestError`, `AuthenticationError`, `PermissionDeniedError`.
+  usual `NotFoundError`, `BadRequestError`, `AuthenticationError`, `PermissionDeniedError`. Every response has a
+  `request-id` header (see Tracing a session).
 
 ## How it maps onto camelRun
 
@@ -51,7 +140,10 @@ covers the security properties below.
 | `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
 | `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`. MCP tools default to `always_ask`, as in Managed Agents |
 | `skills: [{ type: "custom", skill_id }]` | `skills: [skill_id]`, a camelRun tenant skill slug (`PUT /v2/skills/:slug`) |
-| `user.message` | a run with `whileRunning: "queue"`; text blocks only |
+| `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
+| Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
+| session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>` |
+| session threads | the session's one primary thread |
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
 | `budget.max_list_cost` | each run gets `spendLimitUsd` = budget − spend so far; a run stopped by it idles with `stop_reason: budget_reached` |
 | events list / stream | rebuilt from camelRun history (durable), recent runs and pending inputs, plus a small log of interrupts and confirmations |
@@ -92,7 +184,9 @@ spans and no `session.usage`.
 Ids come from camelRun identifiers, so the stream, the list and the `send` response always agree:
 
 - `sevt_u_<runId>` for user.message
-- `sevt_m<seq>` for agent.message
+- `sevt_mp<seq>` for agent.message, keyed like the span start by the message the request answers, so the stream can
+  name it in `event_start` before the model has finished it. Sessions created before previews (2026-12) keep
+  `sevt_m<seq>`, the assistant message's own seq; a session never changes scheme
 - `sevt_t<call>` for tool uses and `sevt_r<call>` for tool results
 - `sevt_ps<seq>` for span.model_request_start, keyed by the message the request answers (the prompt or the last
   tool result), so the stream can send it while the model is still working; `sevt_pe<seq>` (the assistant message)
@@ -126,14 +220,84 @@ The stream subscribes to the agent's own event WebSocket, the hibernatable socke
 A frame that can change the session's events (run, tool and input events, compaction, grading) triggers a rebuild.
 Each rebuild reads the history written since the last one (a cursor), the run list and the pending inputs: one
 TenantDO read and three AgentDO reads. Reads are coalesced to at most one per 250 ms, plus one settle read 600 ms
-after a wake for writes that land just after the event. The socket carries deltas, but Managed Agents events are
-whole messages built from persisted history, so the socket only wakes the stream. A safety re-read covers a lost
+after a wake for writes that land just after the event. Buffered events are whole messages built from persisted
+history; the socket's text deltas feed only the previews below. A preview costs one history read (the newest 50
+messages) per model request. A safety re-read covers a lost
 frame: every 30 s while the session is idle, every 5 s while a run is active or the socket is down (it reconnects
 at the same pace). An idle open stream therefore costs two pings and one read a minute.
 
-Deltas (`event_deltas`) are not sent: `agent.message` arrives whole once the model's message is persisted.
 `span.model_request_start` is sent as soon as a rebuild sees the request in flight (the run is running and its
 newest message is the prompt or the last tool result), so a client sees it before the model answers.
+
+**Previews (`event_deltas[]=agent.message`).** The socket's `text_delta` frames (pi-durable's live partial of the
+response, committed every 250 ms, and the rest when the message is persisted) become Anthropic's preview events,
+on that connection only:
+
+```text
+event: event_start  data: {"event":{"id":"sevt_mp41","type":"agent.message"},"type":"event_start"}
+event: event_delta  data: {"delta":{"content":{"text":"One, two","type":"text"},"index":0,"type":"content_delta"},"event_id":"sevt_mp41","type":"event_delta"}
+event: agent.message data: {"id":"sevt_mp41","content":[...],...}
+```
+
+- The order is Anthropic's: `span.model_request_start`, `event_start`, the deltas, the buffered `agent.message`,
+  `span.model_request_end`. `event_start` waits for its span start. The buffered message is the last thing the
+  connection sends for its id, and it is identical with or without previews; previews are never stored, so the
+  event list is unchanged.
+- The deltas of a message concatenate to a prefix of its text. A request is previewed only when the message it
+  answers was written after the connection's socket came up (a connection opened mid-request gets no deltas for it,
+  as at Anthropic); a socket that drops ends the open preview. `index` is always 0 (camelRun messages have one text
+  block).
+- `agent.thinking` is accepted and sends nothing (camelRun does not emit `agent.thinking` events). Any other value,
+  or more than 100, is a 400. `event_deltas` and `event_deltas[]` are both read.
+- Sessions created before previews name messages `sevt_m<seq>`, unknown until the message is persisted, so they get
+  a preview only for text that arrives as the message is persisted.
+- The thread stream (`/v1/sessions/:id/threads/:thread_id/stream`) is the same stream and takes the same parameter.
+
+## Images
+
+An image block in `user.message` may have a `base64`, `url` or `file` (Files API id) source, as at Anthropic.
+
+- Checks, before anything is stored: a PNG, JPEG, GIF or WebP whose header matches `media_type`, structurally
+  intact (`imageIntact`), at most 5 MB; at most 20 images per message; a send body at most 16 MB. A URL goes through
+  the SSRF guard (https, public hosts) on the request and on each of at most 3 redirects, 15 s, 5 MB read.
+- A session whose model takes no image input gets a 400 naming the model. The answer comes from what the run's
+  model list is built from: the catalog entry for exactly that `provider/model`, OpenRouter's table, or the
+  tenant's declared `models` spec (`input`; text only when left out). A model none of them knows is a 400 too: its
+  inputs are not guessed.
+- Inline images (base64, URL) are stored as Files API files scoped to the session (`scope: { type: "session", id }`,
+  listed with `GET /v1/files?scope_id=<session id>`). Each image is written to the session agent's lineage on its
+  own ref, `refs/cma/uploads` (the workspace branch is untouched), and the run starts with them as `files`.
+- From there it is camelRun's attachment path: the image is fitted to the model's limits and stored in R2
+  (`verifyRunFiles`), and a provider that refuses an image gets the turn retried without it and the image
+  quarantined (`isPoisonedImageError`).
+- The event list shows the message's images as `{ type: "image", source: { type: "file", file_id } }`; the send
+  response echoes the content as sent.
+- Document blocks are refused with a 400.
+
+## Files and session resources
+
+`/v1/files`: upload (multipart `file`, optional `expires_in_seconds` 3,600-7,776,000), list (newest first, `limit`,
+`page`/`next_page`, up to 100 `ids[]`, `scope_id`; the page also has `has_more`, `first_id`, `last_id`), retrieve
+and delete (`file_deleted`), with Anthropic's object (`id`, `type`, `filename`, `mime_type`, `size_bytes`,
+`created_at`, `downloadable: false`, `expires_at`, `scope`). At most 32 MB a file (Anthropic: 500 MB); filenames as
+Anthropic validates them. As at Anthropic, uploaded files are not downloadable (`GET …/content` is a 400), and an
+expired file reads as not found when used. `before_id`/`after_id` are a 400 (use `page`). Files are per tenant.
+
+Session resources: `type: "file"` in `POST /v1/sessions` `resources` or `POST /v1/sessions/:id/resources`, list,
+retrieve and delete (`session_resource_deleted`), at most 500 a session. Managed Agents mounts a file at
+`/mnt/session/uploads/<mount_path>` (default `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path
+below `/workspace`, on the session agent's workspace branch, as the agent (a running workspace gets it live). The
+first file adds a sentence to the agent's instructions saying where those paths are. Deleting a resource deletes the
+file from the workspace. `github_repository` and `memory_store` resources are a 400, and token rotation
+(`POST …/resources/:id`) is a 400 (only GitHub resources have tokens). Files the agent writes to
+`/mnt/session/outputs/` are not listed in the Files API; read them with `/v2/repos/:repoId/files`.
+
+## Threads
+
+A session that is not multi-agent has one thread, the primary thread `sthr_<session id suffix>`.
+`GET /v1/sessions/:id/threads` lists it (`statuses` filters), `GET …/threads/:thread_id` returns it
+(`parent_thread_id: null`, the session's agent, status, stats and usage), `…/threads/:thread_id/events` and
+`…/threads/:thread_id/stream` are the session's events and stream. Archiving the primary thread is a 400.
 
 ## Importing from Anthropic
 
@@ -191,7 +355,8 @@ Anthropic prebuilt skills, multiagent configs, MCP servers).
   stored one. The `/v2` agent behind a session holds the real URL (the runtime needs it).
 - **SSRF.** MCP server URLs go through `assertSafeWebhookUrl` when written (https, no credentials, no private,
   link-local, metadata or internal hosts), and again when the runtime connects.
-- **Size limits.** Request bodies at most 2 MB (64 KB for the importer), 50 events per send, a custom tool result at
+- **Size limits.** Request bodies at most 2 MB (16 MB for sending events, 32 MB for a file upload, 64 KB for the
+  importer), 50 events per send, a custom tool result at
   most 1 MB, a facade document at most 512 KB, 100,000 documents per kind per account, `system` 200,000 characters.
 
 ## Networking is not enforced
@@ -213,16 +378,21 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only; networking and packages stored, not enforced |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`. `resources`, `vault_ids` and `deployment_id` are rejected |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Partial | `title`, `metadata`, `budget`; changing `agent` and `vault_ids` is rejected |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
-| `POST /v1/sessions/:id/events` | Partial | `user.message` (text), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
+| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
-| `GET /v1/sessions/:id/events/stream` | Partial | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*` and `session.usage`. No deltas and no `agent.thinking` events |
-| `/v1/sessions/:id/resources`, `/threads` | Not supported | |
-| `/v1/vaults`, `/v1/memory_stores`, `/v1/files`, `/v1/skills` | Not supported | Clear 400. Use camelRun repos, skills, MCP headers and provider keys |
-| Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | Clear 400. camelRun has its own `delegate`, workflows, schedules and webhooks |
+| `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `session.usage`, and `event_start`/`event_delta` previews with `event_deltas[]=agent.message`. No `agent.thinking` events |
+| `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
+| `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
+| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources. `github_repository`, `memory_store` and token rotation are a 400 |
+| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread; archiving it is a 400 |
+| `/v1/vaults` | Not supported | 400 `invalid_request_error`. No v2 vault: MCP credentials go in camelRun MCP headers or `auth: runtime` on `/v2` agents |
+| `/v1/memory_stores` | Not supported | 400. camelRun agents keep `/workspace/MEMORY.md` (dreaming, `POST /v2/agents/:key/dream`) |
+| `/v1/skills` | Not supported | 400. Use `PUT /v2/skills/:slug` and reference skills as `type: "custom"` |
+| Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | 400. camelRun has its own `delegate`, workflows, schedules and webhooks |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
 
 ### Known gaps
@@ -234,8 +404,10 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
 - **Tool permissions are coarse.** You cannot disable a single file tool on its own; enabling any of
   read/write/edit/glob/grep enables the whole `files` suite. A per-tool `always_allow` exception under an MCP
   `always_ask` default is expanded only for tools listed in `configs`.
-- **Text in, mostly text out.** Image and document blocks in `user.message` are rejected. A custom tool result's
-  base64 images reach the model; URL images and documents reach it as JSON text.
+- **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's
+  base64 images reach the model; URL images and documents in a tool result reach it as JSON text.
+- **Files are uploads only.** Files the agent writes are not listed or downloadable through `/v1/files`; mounted files
+  are at `/workspace/mnt/session/uploads/…`, not `/mnt/session/uploads/…`.
 - **Listing re-reads history.** `GET …/events` rebuilds the whole session (500 messages per read, at most 100,000
   messages) on every page. The stream reads only what is new.
 - **Usage covers recent runs.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).

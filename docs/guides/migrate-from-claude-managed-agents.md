@@ -51,16 +51,25 @@ key.
 - Environments (`cloud`).
 - Sessions: create (from an agent id, a pinned version, or `agent_with_overrides`), `initial_events`, `budget`,
   `metadata`, `title`; retrieve, list, update, archive, delete.
-- Events: `user.message` (text), `user.interrupt`, `user.custom_tool_result` (text and base64 images),
+- Sessions with file `resources` (mounted at `/workspace/mnt/session/uploads/…`), added and removed later too.
+- The Files API: upload, list (`scope_id`, `ids[]`), retrieve, delete. Uploaded files are not downloadable, as at
+  Anthropic.
+- Events: `user.message` (text and images: base64, URL or a file id), `user.interrupt`, `user.custom_tool_result` (text and base64 images),
   `user.tool_confirmation` (including `deny_message`, which the model sees).
-- Listing events with `types`, `order`, `created_at` bounds and paging, and the live event stream.
+- Listing events with `types`, `order`, `created_at` bounds and paging, and the live event stream, with
+  `event_deltas: ["agent.message"]` previews (`event_start`, `event_delta`).
+- Session threads: the primary thread, its events and its stream.
+- A `request-id` on every response (the SDK's `request_id`), and the camelRun agent and run behind each session
+  (`camelrun_agent_key`, the `x-camelrun-run-id` header) for tracing.
 - Tools: the `agent_toolset_20260401` toolset (bash, read, write, edit, glob, grep, web_fetch, web_search), MCP
   servers with `mcp_toolset`, custom tools your code runs, and `permission_policy: always_ask` on any of them.
 - Custom skills, as camelRun skills you upload with `PUT /v2/skills/:slug` and reference by slug.
 - Anthropic-style errors, so the SDK raises its usual exceptions.
 
 Behind the facade each session is an ordinary camelRun agent with the key `cma_<session id>`. You can use every
-`/v2` feature on it (files, schedules, webhooks, the console).
+`/v2` feature on it (files, schedules, webhooks, the console). The compatibility guide in
+`v2/docs/compat/anthropic-managed-agents.md` has a runnable quickstart and a walkthrough that forks a session's
+workspace.
 
 ## Importing what you have
 
@@ -88,13 +97,13 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
 - **`networking: limited` is not enforced.** It is stored so your code runs, and environment responses carry an
   `x-camelrun-warning` header saying so. camelRun containers have unrestricted network access; do not rely on it
   for isolation. `packages` is stored and not installed.
-- **No vaults, memory stores, Files API, Skills API, deployments, multi-agent configs, outcomes or self-hosted
+- **No vaults, memory stores, Skills API, deployments, multi-agent configs, outcomes or self-hosted
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
-- **No session resources** (mounted files or repositories) and no `user.tool_result` or `system.message` events.
-- **Text messages.** Image and document blocks in `user.message` are refused.
-- **The stream has no deltas.** `agent.message` arrives whole, and there are no `agent.thinking` events. The rest of
-  Anthropic's sequence is there: session and thread status, `span.model_request_start` and `span.model_request_end`
-  around each model call, and `session.usage` at the end of each turn.
+- **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
+  `system.message` events. Files the agent writes are not in the Files API; read them from its repo.
+- **No documents in messages.** Document blocks in `user.message` are refused; images work.
+- **No `agent.thinking` events.** Previews cover `agent.message`. Sessions created before December 2026 get
+  previews only for text that arrives as a message is persisted.
 - **Coarse file tool permissions.** Enabling any of read, write, edit, glob or grep enables all five. Asking for
   write or edit also asks before camelRun's other file-writing tools.
 - **Usage** on a session covers its last 64 turns.

@@ -23,17 +23,22 @@
  * Writes that start work go through the worker's own `/v2` routes (`internal`) so admission, billing, slots and
  * validation stay in one place. Reads use the Durable Object stubs directly.
  */
+import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
 import { assertTenantScope, authenticateRequest } from "../../auth.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
-import { hasKnownModelPrice } from "../../pi/models.ts";
+import { CamelFsClient } from "../../camelfs.ts";
+import { hasKnownModelPrice, modelImageInput } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { ApiError, type AuthContext, type Env, type RunRecord } from "../../types.ts";
-import { CompatError, errorResponse, invalid, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
+import { ApiError, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
+import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
+import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, putFile, readFileBytes, validateFilename, type FileDoc } from "./files.ts";
+import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import {
   advanceTail,
+  agentMessageId,
   buildSessionEvents,
   callIdFromEventId,
   camelConfigFor,
@@ -44,7 +49,7 @@ import {
   normalizeModel,
   normalizeSkills,
   normalizeTools,
-  promptFromContent,
+  primaryThreadId,
   redactAgentForRead,
   restoreRedactedMcpUrls,
   sessionActiveSeconds,
@@ -53,9 +58,11 @@ import {
   toolResultAnswer,
   type HistoryMessage,
   type HistoryTail,
+  isFacadeNote,
   type Json,
   type LoggedEvent,
   modelRouteFor,
+  type MessageIdScheme,
   type ModelRoute,
   type PendingInput,
 } from "./mapping.ts";
@@ -69,6 +76,15 @@ const NS_SESSION = "cma.session";
 const MAX_LOGGED_EVENTS = 500;
 /** Request bodies: objects and events; the importer takes only a key and a few options. */
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+/** `POST …/events`: room for base64 images (each at most 5 MB decoded). */
+const MAX_EVENTS_BODY_BYTES = 16 * 1024 * 1024;
+/** Anthropic's limit of files mounted into one session. */
+const MAX_SESSION_RESOURCES = 500;
+const UPLOADS_DIR = "/mnt/session/uploads";
+/** Appended to a session's instructions once it has file resources: where Managed Agents' mount paths are here. */
+const MOUNT_NOTE =
+  "Files mounted into this session under /mnt/session/uploads/ are in your workspace at /workspace/mnt/session/uploads/ " +
+  "(the same path below /workspace). They are read-only copies of uploaded files.";
 const MAX_IMPORT_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS_PER_SEND = 50;
 /** `networking: limited` is stored for compatibility only: v2 containers have no egress control. */
@@ -78,11 +94,24 @@ interface AgentDoc extends Json {
   agent: Json;
 }
 
+interface SessionResource extends Json {
+  resource: Json;
+  /** Where the file is in the session agent's workspace repo. */
+  repoPath: string;
+}
+
 interface SessionDoc extends Json {
   session: Json;
   camelKey: string;
   camelAgentId: string;
   logged: LoggedEvent[];
+  /** 2: `agent.message` ids use the `prev` scheme (sessions created since previews); absent: `seq`. */
+  ids?: number;
+  resources?: SessionResource[];
+}
+
+function messageIdsOf(doc: SessionDoc): MessageIdScheme {
+  return doc.ids === 2 ? "prev" : "seq";
 }
 
 interface Cma {
@@ -93,9 +122,13 @@ interface Cma {
   origin: string;
   tenant: ReturnType<typeof getTenantStub>;
   internal: InternalFetch;
+  requestId: string;
 }
 
 type C = Context<{ Bindings: Env }>;
+
+/** Each request's id, set first by the app's middleware: the `request-id` header, error bodies and log lines. */
+const requestIds = new WeakMap<Request, string>();
 
 function bearerFrom(req: Request): string | null {
   const auth = req.headers.get("authorization");
@@ -128,6 +161,7 @@ async function cmaContext(c: C, internal: InternalFetch): Promise<Cma> {
     origin: new URL(c.req.url).origin,
     tenant: getTenantStub(c.env, auth.tenantId),
     internal,
+    requestId: requestIds.get(c.req.raw) ?? newRequestId(),
   };
 }
 
@@ -432,7 +466,7 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
     environment_id: s.environment_id,
     metadata: s.metadata ?? {},
     outcome_evaluations: [],
-    resources: [],
+    resources: (doc.resources ?? []).map((r) => r.resource),
     stats: { active_seconds: active, duration_seconds: Math.round((Date.now() - created) / 1000) },
     // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle.
     status: isActive(state) ? "running" : "idle",
@@ -441,6 +475,9 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
     updated_at: s.updated_at,
     usage: sumUsage(state.runs),
     vault_ids: s.vault_ids ?? [],
+    // camelRun extension fields: the native agent behind the session (open it with /v2/agents/<key>).
+    camelrun_agent_id: doc.camelAgentId,
+    camelrun_agent_key: doc.camelKey,
   };
 }
 
@@ -462,7 +499,55 @@ function budgetToUsd(budget: unknown): number | undefined {
   return Number(amt.amount) / 100;
 }
 
-async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown): Promise<Json[]> {
+/**
+ * A `user.message`'s images → run attachments (`content.ts`). Every image is read and checked before anything is
+ * stored; inline ones (base64, URL) are then kept as session-scoped Files API files.
+ */
+async function prepareImages(cma: Cma, doc: SessionDoc, images: ReturnType<typeof parseUserContent>["images"]): Promise<RunFile[]> {
+  const stub = getAgentStub(cma.env, doc.camelAgentId);
+  const { model } = await stub.getState();
+  const providers = await cma.tenant.listProviders().catch(() => []);
+  const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
+  const accepts = modelImageInput(model, cma.env, declared);
+  if (accepts === null) {
+    throw invalid(`This session's model (${model}) is not in the catalog, so whether it takes images is unknown; declare it in your provider's \`models\` with its \`input\``);
+  }
+  if (!accepts) {
+    throw invalid(`This session's model (${model}) does not accept image input; send text, or use a model that takes images`);
+  }
+  const resolved: Array<StoredImage & { inline: boolean }> = [];
+  for (const [i, img] of images.entries()) {
+    const where = `image ${i}`;
+    if (img.type === "file") {
+      const { file, bytes } = await readFileBytes(cma.env, cma.tenant, cma.auth.tenantId, img.fileId);
+      resolved.push({ fileId: file.id as string, bytes, mimeType: checkImage(bytes, null, where), inline: false });
+      continue;
+    }
+    let bytes: Uint8Array;
+    if (img.type === "base64") {
+      if ((img.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw invalid(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes`);
+      bytes = new Uint8Array(Buffer.from(img.data, "base64"));
+    } else {
+      bytes = await fetchImageUrl(img.url, cma.env);
+    }
+    resolved.push({ fileId: "", bytes, mimeType: checkImage(bytes, img.type === "base64" ? img.mediaType : null, where), inline: true });
+  }
+  const sessionId = doc.session.id as string;
+  for (const [i, img] of resolved.entries()) {
+    if (!img.inline) continue;
+    const file = await putFile(cma.env, cma.tenant, cma.auth.tenantId, {
+      bytes: img.bytes,
+      filename: `image-${i}.${img.mimeType.slice("image/".length)}`,
+      mimeType: img.mimeType,
+      scopeSessionId: sessionId,
+    });
+    img.fileId = file.id as string;
+  }
+  const repo = await stub.ensureAgentRepository();
+  return attachImages(new CamelFsClient(cma.env, cma.auth.tenantId), repo, resolved, sessionId);
+}
+
+async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[] = []): Promise<Json[]> {
   if (!Array.isArray(events) || events.length === 0) throw invalid("events must be a non-empty array");
   if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`At most ${MAX_EVENTS_PER_SEND} events per request`);
   const out: Json[] = [];
@@ -473,7 +558,8 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown): Promise<J
     const now = new Date().toISOString();
     switch (ev.type) {
       case "user.message": {
-        const prompt = promptFromContent(ev.content);
+        const { prompt, images } = parseUserContent(ev.content);
+        const files = images.length > 0 ? await prepareImages(cma, doc, images) : [];
         // A session budget is cumulative; camelRun limits each run, so each run gets what is left.
         const budgetUsd = budgetToUsd(doc.session.budget);
         let spendLimitUsd: number | undefined;
@@ -486,8 +572,19 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown): Promise<J
           prompt,
           whileRunning: "queue",
           wait: false,
+          ...(files.length > 0 ? { files } : {}),
           ...(spendLimitUsd !== undefined ? { spendLimitUsd } : {}),
         });
+        // Support traces an SDK request to the camelRun agent and run with this line.
+        console.log({
+          message: "anthropic compat run",
+          request_id: cma.requestId,
+          session_id: doc.session.id,
+          agent_id: doc.camelAgentId,
+          run_id: run.id,
+          images: files.length,
+        });
+        runIds.push(run.id);
         out.push({ id: `sevt_u_${run.id}`, content: ev.content, processed_at: now, type: "user.message" });
         break;
       }
@@ -606,7 +703,126 @@ async function allSessionEvents(cma: Cma, doc: SessionDoc): Promise<Json[]> {
     logged: doc.logged,
     agent: doc.session.agent as Json,
     sessionId: doc.session.id as string,
+    messageIds: messageIdsOf(doc),
   });
+}
+
+// ---- Session resources and threads ----
+
+interface ResourceInput {
+  fileId: string;
+  mountPath: string | null;
+}
+
+function parseResourceInput(raw: unknown): ResourceInput {
+  const r = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Json;
+  if (r.type === "github_repository") {
+    throw notSupported("github_repository session resources (camelRun agents work in a camelRun repo: /v2/repos, or clone in bash)");
+  }
+  if (r.type === "memory_store") throw notSupported("memory_store session resources (camelRun has no memory stores)");
+  if (r.type !== "file") throw invalid("resource type must be 'file', 'github_repository' or 'memory_store'");
+  if (typeof r.file_id !== "string" || r.file_id.length < 1 || r.file_id.length > 128) throw invalid("file_id is required");
+  let mountPath: string | null = null;
+  if (r.mount_path !== undefined && r.mount_path !== null) {
+    if (typeof r.mount_path !== "string" || r.mount_path.length < 1 || r.mount_path.length > 4096) {
+      throw invalid("mount_path must be a string of 1-4096 characters");
+    }
+    const parts = r.mount_path.split("/").filter(Boolean);
+    if (parts.length === 0 || parts.some((p) => p === "." || p === ".." || /[\\\u0000-\u001f]/.test(p))) {
+      throw invalid("mount_path must be a file path without '.', '..', backslashes or control characters");
+    }
+    mountPath = r.mount_path;
+  }
+  return { fileId: r.file_id, mountPath };
+}
+
+/**
+ * Mounts a file into the session: Managed Agents puts it at `/mnt/session/uploads/<mount_path>` (default
+ * `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path below `/workspace`, on the session agent's
+ * workspace branch (as the agent itself, so a running workspace gets it live). The first file adds `MOUNT_NOTE` to
+ * the agent's instructions, so the model knows where Managed Agents paths are.
+ */
+async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput): Promise<Json> {
+  const { file, bytes } = await readFileBytes(cma.env, cma.tenant, cma.auth.tenantId, input.fileId);
+  const rel = input.mountPath ? input.mountPath.split("/").filter(Boolean).join("/") : (file.id as string);
+  const repoPath = `${UPLOADS_DIR.slice(1)}/${rel}`;
+  const stub = getAgentStub(cma.env, doc.camelAgentId);
+  const repo = await stub.ensureAgentRepository();
+  const out = await new CamelFsClient(cma.env, cma.auth.tenantId).write(repo.lineage, {
+    ref: repo.branch,
+    holder: doc.camelAgentId,
+    author: "anthropic-compat",
+    message: `session resource ${String(file.id)} → ${repoPath}`,
+    puts: [{ path: repoPath, base64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64") }],
+  });
+  await cma.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+  const resources = doc.resources ?? [];
+  if (resources.length === 0) {
+    const system = ((doc.session.agent as Json).system as string | null) ?? "";
+    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: system ? `${system}\n\n${MOUNT_NOTE}` : MOUNT_NOTE });
+  }
+  const now = new Date().toISOString();
+  const resource: Json = {
+    id: newId("sesrsc"),
+    created_at: now,
+    file_id: file.id,
+    mount_path: input.mountPath ?? `${UPLOADS_DIR}/${String(file.id)}`,
+    type: "file",
+    updated_at: now,
+  };
+  // Mounting the same path again replaces the earlier resource, as the file at that path is replaced.
+  doc.resources = [...resources.filter((r) => r.repoPath !== repoPath), { resource, repoPath }];
+  doc.session.updated_at = now;
+  await saveSession(cma, doc);
+  return resource;
+}
+
+async function readFileMeta(cma: Cma, fileId: string): Promise<Json> {
+  const file = await loadFile(cma.tenant, fileId);
+  if (isExpired(file)) throw new CompatError(404, "not_found_error", `File \`${fileId}\` has expired.`);
+  return file;
+}
+
+function findResource(doc: SessionDoc, rid: string | undefined): SessionResource {
+  const found = (doc.resources ?? []).find((r) => r.resource.id === rid);
+  if (!found) throw notFound("Session resource", rid ?? "");
+  return found;
+}
+
+function threadOf(doc: SessionDoc, tid: string | undefined): string {
+  const id = primaryThreadId(doc.session.id as string);
+  if (tid !== id) throw notFound("Session thread", tid ?? "");
+  return id;
+}
+
+/** The primary thread (`BetaManagedAgentsSessionThread`): the session's agent, status, stats and usage. */
+function renderThread(doc: SessionDoc, state: SessionState): Json {
+  const s = renderSession(doc, state);
+  return {
+    id: primaryThreadId(doc.session.id as string),
+    agent: s.agent,
+    archived_at: s.archived_at,
+    created_at: s.created_at,
+    parent_thread_id: null,
+    session_id: s.id,
+    stats: { ...(s.stats as Json), startup_seconds: 0 },
+    status: s.status,
+    type: "session_thread",
+    updated_at: s.updated_at,
+    usage: s.usage,
+    workflow_run_id: null,
+  };
+}
+
+/** A Files API list page: `next_page`, plus the cursor fields the managed-agents beta still returns. */
+function filePage(data: Json[], next: string | null): Json {
+  return {
+    data,
+    first_id: (data[0]?.id as string | undefined) ?? null,
+    has_more: next !== null,
+    last_id: (data.at(-1)?.id as string | undefined) ?? null,
+    next_page: next,
+  };
 }
 
 // ---- Live stream ----
@@ -627,6 +843,37 @@ const LIVE_TRIGGERS = new Set([
   "run_queued", "run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled",
   "input_required", "input_resolved", "tool_call_start", "tool_call_end", "context_compacted", "output_graded",
 ]);
+/** `event_deltas[]` values Anthropic accepts, and how many. */
+const DELTA_TYPES = new Set(["agent.message", "agent.thinking"]);
+const MAX_DELTA_VALUES = 100;
+
+/** `event_deltas[]` (or `event_deltas`, repeated or comma-separated) → whether `agent.message` previews are on. */
+function deltaParams(c: C): { messages: boolean } {
+  const url = new URL(c.req.url);
+  const values = [...url.searchParams.getAll("event_deltas[]"), ...url.searchParams.getAll("event_deltas")]
+    .flatMap((v) => v.split(","))
+    .filter((v) => v !== "");
+  if (values.length > MAX_DELTA_VALUES) throw invalid(`event_deltas: at most ${MAX_DELTA_VALUES} values`);
+  const bad = values.find((v) => !DELTA_TYPES.has(v));
+  if (bad !== undefined) throw invalid(`event_deltas: '${bad.slice(0, 64)}' is not one of agent.message, agent.thinking`);
+  // agent.thinking previews are accepted and never sent: camelRun does not emit agent.thinking events.
+  return { messages: values.includes("agent.message") };
+}
+
+/** One previewed `agent.message` on this connection: the run it belongs to and the id it was announced as. */
+interface Preview {
+  runId: string;
+  /** null: this generation is not previewed (it started before the connection could see all of it). */
+  eventId: string | null;
+  /** The request's `span.model_request_start` (`sevt_ps<seq>` of the message it answers). */
+  spanId?: string;
+  /** Whether `event_start` went out: it waits for the span start, as Anthropic sends them in that order. */
+  started: boolean;
+  /** Text received before `event_start` could go out. */
+  buffer: string[];
+  /** A tool, input or run event came after it: the next text is a new message. */
+  closed?: boolean;
+}
 
 /**
  * Live `GET /v1/sessions/:id/events/stream`: new events only, as SSE (`event: <type>`).
@@ -635,32 +882,18 @@ const LIVE_TRIGGERS = new Set([
  * bridges) and rebuilds the session's events only when a frame says something changed: a run, tool or input event.
  * Each rebuild reads the history written since the last one (a cursor), the run list and the pending inputs: one
  * TenantDO and three AgentDO reads, coalesced to at most one per 250 ms plus one settle read 600 ms after a wake.
- * The agent socket carries the deltas, but Managed Agents events are whole messages built from persisted history,
- * so the socket is used to wake the stream, not as the event source. A safety re-read covers a frame lost in
- * transit: every 30 s while the session is idle, every 5 s while a run is active or the socket is down.
+ * A safety re-read covers a frame lost in transit: every 30 s while the session is idle, every 5 s while a run is
+ * active or the socket is down.
+ *
+ * With `event_deltas[]=agent.message` the socket's `text_delta` frames also become previews: an `event_start` naming
+ * the `agent.message` that will follow, then one `event_delta` per frame. Previews are never stored and the buffered
+ * `agent.message` is unchanged; see `openPreview` for when a model request is previewed and under which id.
  */
-async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response> {
+async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: boolean }): Promise<Response> {
   const sessionId = doc.session.id as string;
   const stub = getAgentStub(cma.env, doc.camelAgentId);
+  const messageIds = messageIdsOf(doc);
   const sinceMs = Date.now();
-  const [initialState, startTail] = await Promise.all([readSessionState(cma, doc), historyTail(cma, doc)]);
-  // What already happened is not replayed: seed with every event derivable now without new history (including a
-  // model request already in flight).
-  const seen = new Set(
-    buildSessionEvents({
-      history: [],
-      runs: initialState.runs,
-      pending: initialState.pending,
-      logged: doc.logged,
-      agent: doc.session.agent as Json,
-      sessionId,
-      sinceMs: 0,
-      tail: startTail,
-    }).map((e) => e.id as string),
-  );
-  let tail = startTail;
-  let cursor = startTail?.seq ?? 0;
-  let active = isActive(initialState);
 
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
@@ -671,8 +904,67 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
   const signal = c.req.raw.signal;
   let socket: WebSocket | null = null;
   let lastConnectAttempt = 0;
+  /** History seq at or before which a model request started before this socket was up: not previewed. */
+  let previewFloor = Number.MAX_SAFE_INTEGER;
+  let preview: Preview | null = null;
+  /** Preview work runs in frame order, one at a time. */
+  let previewChain: Promise<void> = Promise.resolve();
+  const seen = new Set<string>();
 
-  const connect = async () => {
+  const write = (chunk: string) => writer.write(encoder.encode(chunk)).catch(() => {});
+  const frame = (type: string, data: Json) => write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+
+  /**
+   * Which `agent.message` the first text of a generation belongs to, read from the newest history:
+   * - the newest message is this run's prompt or last tool result: the model is writing the answer to it. In the
+   *   `prev` id scheme the answer's id is known already (`sevt_mp<seq>`); in the `seq` scheme it is not, and the
+   *   generation is not previewed.
+   * - the newest message is this run's answer (the text arrived as it was persisted): its id is known in both
+   *   schemes, unless the stream already sent it.
+   * A request is previewed only when the message it answers is newer than `previewFloor`: then the socket was up
+   * before the model started, so the deltas seen are all of its text and their concatenation is a prefix of the
+   * message (Anthropic: a connection opened mid-request gets no deltas for it).
+   */
+  const openPreview = async (runId: string): Promise<Preview> => {
+    const res = await stub.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
+    const msgs = (res.messages as HistoryMessage[]).filter((m) => m.role !== "system" && !isFacadeNote(m));
+    const last = msgs.at(-1);
+    const prev = msgs.at(-2) ?? null;
+    if (last && last.runId === runId && (last.role === "user" || last.role === "tool")) {
+      if (messageIds !== "prev" || last.seq <= previewFloor) return { runId, eventId: null, started: false, buffer: [] };
+      return { runId, eventId: agentMessageId("prev", { seq: 0 }, last), spanId: `sevt_ps${last.seq}`, started: false, buffer: [] };
+    }
+    if (last && last.runId === runId && last.role === "assistant" && prev && prev.seq > previewFloor) {
+      const id = agentMessageId(messageIds, last, prev);
+      return { runId, eventId: seen.has(id) ? null : id, spanId: `sevt_ps${prev.seq}`, started: false, buffer: [] };
+    }
+    return { runId, eventId: null, started: false, buffer: [] };
+  };
+  const sendDelta = (id: string, text: string) =>
+    frame("event_delta", { delta: { content: { text, type: "text" }, index: 0, type: "content_delta" }, event_id: id, type: "event_delta" });
+  /** `event_start` and the text held for it. Called once the span start is out, or just before the message. */
+  const startPreview = (p: Preview) => {
+    if (p.started || !p.eventId || seen.has(p.eventId)) return;
+    p.started = true;
+    void frame("event_start", { event: { id: p.eventId, type: "agent.message" }, type: "event_start" });
+    for (const text of p.buffer) void sendDelta(p.eventId, text);
+    p.buffer = [];
+  };
+  const onDelta = async (runId: string, text: string) => {
+    if (!text || ended) return;
+    if (!preview || preview.runId !== runId || preview.closed) preview = await openPreview(runId);
+    const p = preview;
+    // The buffered event is the last thing this connection sends for its id.
+    if (!p.eventId || seen.has(p.eventId)) return;
+    if (!p.started && p.spanId && seen.has(p.spanId)) startPreview(p);
+    if (p.started) void sendDelta(p.eventId, text);
+    else p.buffer.push(text);
+  };
+  const enqueuePreview = (fn: () => Promise<void> | void) => {
+    previewChain = previewChain.then(fn).catch(() => {});
+  };
+
+  const connect = async (resetFloor: boolean) => {
     lastConnectAttempt = Date.now();
     try {
       const up = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
@@ -680,8 +972,21 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       if (!ws) return;
       ws.addEventListener("message", ({ data }) => {
         try {
-          const frame = JSON.parse(String(data)) as { type?: string; event?: { type?: string } };
-          if (frame.type === "event" && LIVE_TRIGGERS.has(frame.event?.type ?? "")) {
+          const f = JSON.parse(String(data)) as { type?: string; runId?: string | null; event?: { type?: string; data?: { delta?: unknown } } };
+          if (f.type !== "event") return;
+          const type = f.event?.type ?? "";
+          if (type === "text_delta") {
+            const runId = f.runId;
+            const text = typeof f.event?.data?.delta === "string" ? f.event.data.delta : "";
+            if (opts.previews && runId) enqueuePreview(() => onDelta(runId, text));
+            return;
+          }
+          if (LIVE_TRIGGERS.has(type)) {
+            // A tool, input or run event ends the generation that was writing: the next text is a new message.
+            // It stays open for the rebuild that sends its span start and message.
+            if (opts.previews) enqueuePreview(() => {
+              if (preview) preview.closed = true;
+            });
             dirty = true;
             wake?.();
           }
@@ -690,10 +995,22 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
         }
       });
       ws.addEventListener("close", () => {
-        if (socket === ws) socket = null;
+        if (socket === ws) {
+          socket = null;
+          previewFloor = Number.MAX_SAFE_INTEGER;
+        }
       });
       ws.accept();
       socket = ws;
+      if (resetFloor && opts.previews) {
+        // Deltas sent while the socket was down are gone: only requests answering newer messages are previewed.
+        const t = await historyTail(cma, doc);
+        previewFloor = t?.seq ?? 0;
+        // A preview that was open lost its deltas with the socket: drop it (its message still arrives whole).
+        enqueuePreview(() => {
+          preview = null;
+        });
+      }
     } catch {
       socket = null;
     }
@@ -711,14 +1028,32 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
   };
   signal.addEventListener("abort", finish);
   void writer.closed.catch(finish);
-  await connect();
+  // The socket comes up before the baseline is read, so nothing between the two is missed.
+  await connect(false);
+  const [initialState, startTail] = await Promise.all([readSessionState(cma, doc), historyTail(cma, doc)]);
+  if (socket) previewFloor = startTail?.seq ?? 0;
+  // What already happened is not replayed: seed with every event derivable now without new history (including a
+  // model request already in flight).
+  for (const ev of buildSessionEvents({
+    history: [],
+    runs: initialState.runs,
+    pending: initialState.pending,
+    logged: doc.logged,
+    agent: doc.session.agent as Json,
+    sessionId,
+    sinceMs: 0,
+    tail: startTail,
+    messageIds,
+  })) seen.add(ev.id as string);
+  let tail = startTail;
+  let cursor = startTail?.seq ?? 0;
+  let active = isActive(initialState);
 
-  const write = (chunk: string) => writer.write(encoder.encode(chunk));
   const refresh = async (): Promise<boolean> => {
     const fresh = (await cma.tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
     if (!fresh) {
       const ev = { id: `sevt_d_${sessionId}`, processed_at: new Date().toISOString(), type: "session.deleted" };
-      await write(`event: session.deleted\ndata: ${JSON.stringify(ev)}\n\n`);
+      await frame("session.deleted", ev);
       return false;
     }
     const [state, history] = await Promise.all([readSessionState(cma, fresh), readHistory(cma, fresh, cursor)]);
@@ -733,13 +1068,17 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       sessionId,
       sinceMs,
       tail,
+      messageIds,
     });
     tail = advanceTail(tail, history.messages);
     for (const ev of events) {
       const id = ev.id as string;
       if (seen.has(id)) continue;
+      const p = preview;
+      if (p && id === p.eventId) startPreview(p);
       seen.add(id);
-      await write(`event: ${String(ev.type)}\ndata: ${JSON.stringify(ev)}\n\n`);
+      await frame(String(ev.type), ev);
+      if (p && id === p.spanId) startPreview(p);
     }
     return true;
   };
@@ -777,8 +1116,10 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       dirty = false;
       settleAt = wasDirty ? t + STREAM_SETTLE_MS : 0;
       lastRead = t;
+      // Deltas already received go out before the rebuild that may carry their buffered message.
+      await previewChain;
       if (!(await refresh())) break;
-      if (!socket && t - lastConnectAttempt >= STREAM_ACTIVE_POLL_MS) await connect();
+      if (!socket && t - lastConnectAttempt >= STREAM_ACTIVE_POLL_MS) await connect(true);
     }
     finish();
   };
@@ -803,6 +1144,34 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
 
 export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
+  // Every response carries a `request-id` (the SDK's `request_id`), success or error, and is logged with it. An error
+  // response already has the id its body names; the rest get a fresh one.
+  app.use("*", async (c, next) => {
+    const started = Date.now();
+    const ownId = newRequestId();
+    requestIds.set(c.req.raw, ownId);
+    await next();
+    let requestId = c.res.headers.get("request-id");
+    if (!requestId) {
+      requestId = ownId;
+      try {
+        c.res.headers.set("request-id", requestId);
+      } catch {
+        // Immutable headers (a response passed through from fetch): copy it.
+        const headers = new Headers(c.res.headers);
+        headers.set("request-id", requestId);
+        c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
+      }
+    }
+    console.log({
+      message: "anthropic compat request",
+      request_id: requestId,
+      method: c.req.method,
+      path: c.req.path.slice(0, 200),
+      status: c.res.status,
+      ms: Date.now() - started,
+    });
+  });
   type Handler = (c: C, cma: Cma) => Promise<Response>;
   const route = (scope: string | readonly string[], handler: Handler) => async (c: C) => {
     try {
@@ -814,14 +1183,14 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
       }
       return await handler(c, cma);
     } catch (err) {
-      return toErrorResponse(err);
+      return toErrorResponse(err, requestIds.get(c.req.raw));
     }
   };
   const READ = "agent:read";
   const RUN = ["agent:run"];
   const WRITE = "agent:admin";
   const IMPORT = "*";
-  const unsupported = (what: string) => () => toErrorResponse(notSupported(what));
+  const unsupported = (what: string) => (c: C) => toErrorResponse(notSupported(what), requestIds.get(c.req.raw));
 
   // Agents
   app.post("/v1/agents", route(WRITE, async (c, cma) => {
@@ -955,9 +1324,10 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     } else throw invalid("agent is required");
     if (!ID_RE.test(agentId)) throw notFound("Agent", agentId);
     if (typeof body.environment_id !== "string" || !ID_RE.test(body.environment_id)) throw invalid("environment_id is required");
-    if (Array.isArray(body.resources) && body.resources.length > 0) {
-      throw notSupported("session resources (files, GitHub repositories, memory stores); use camelRun repos via /v2/repos");
-    }
+    if (body.resources !== undefined && body.resources !== null && !Array.isArray(body.resources)) throw invalid("resources must be an array");
+    const resources = (Array.isArray(body.resources) ? body.resources : []) as unknown[];
+    if (resources.length > MAX_SESSION_RESOURCES) throw invalid(`At most ${MAX_SESSION_RESOURCES} resources per session`);
+    const resourceInputs = resources.map((r) => parseResourceInput(r));
     if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) {
       throw notSupported("vaults; set MCP credentials with camelRun MCP headers or `auth: runtime` on /v2 agents");
     }
@@ -967,6 +1337,8 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     }
     const agentDoc = await loadAgent(cma, agentId);
     if (agentDoc.agent.archived_at) throw invalid(`Agent '${agentId}' is archived`);
+    // Every file exists (in this tenant) before anything is created.
+    for (const r of resourceInputs) await readFileMeta(cma, r.fileId);
     const env = await loadEnv(cma, body.environment_id);
     if (env.archived_at) throw invalid(`Environment '${String(env.id)}' is archived`);
     let agent = await resolveAgentVersion(cma, agentDoc, version);
@@ -998,8 +1370,11 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
       camelKey,
       camelAgentId: created.id,
       logged: [],
+      ids: 2,
+      resources: [],
     };
     await saveSession(cma, doc);
+    for (const r of resourceInputs) await addFileResource(cma, doc, r);
     if (Array.isArray(body.initial_events) && body.initial_events.length > 0) {
       await sendEvents(cma, doc, body.initial_events);
     }
@@ -1063,8 +1438,13 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
   app.post("/v1/sessions/:id/events", route(RUN, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
     if (doc.session.archived_at) throw invalid("Archived sessions do not accept events");
-    const body = await readJson(c);
-    return c.json({ data: await sendEvents(cma, doc, body.events) });
+    const body = await readJson(c, MAX_EVENTS_BODY_BYTES);
+    const runIds: string[] = [];
+    const data = await sendEvents(cma, doc, body.events, runIds);
+    return c.json({ data }, 200, {
+      "x-camelrun-agent-id": doc.camelAgentId,
+      ...(runIds.length > 0 ? { "x-camelrun-run-id": runIds.join(",") } : {}),
+    });
   }));
   app.get("/v1/sessions/:id/events", route(READ, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
@@ -1073,12 +1453,86 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
   }));
   app.get("/v1/sessions/:id/events/stream", route(READ, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
-    return streamSession(c, cma, doc);
+    return streamSession(c, cma, doc, { previews: deltaParams(c).messages });
   }));
-  app.all("/v1/sessions/:id/resources/*", unsupported("session resources"));
-  app.all("/v1/sessions/:id/resources", unsupported("session resources"));
-  app.all("/v1/sessions/:id/threads/*", unsupported("multi-agent session threads"));
-  app.all("/v1/sessions/:id/threads", unsupported("multi-agent session threads"));
+  // Session resources: files only (`addFileResource`).
+  app.post("/v1/sessions/:id/resources", route(WRITE, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    if (doc.session.archived_at) throw invalid("Archived sessions do not accept resources");
+    const input = parseResourceInput(await readJson(c));
+    if ((doc.resources ?? []).length >= MAX_SESSION_RESOURCES) throw invalid(`At most ${MAX_SESSION_RESOURCES} resources per session`);
+    return c.json(await addFileResource(cma, doc, input));
+  }));
+  app.get("/v1/sessions/:id/resources", route(READ, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    const all = (doc.resources ?? []).map((r) => r.resource);
+    const limit = c.req.query("limit") === undefined ? all.length || 1 : limitParam(c, 1000, 1000);
+    return c.json(offsetPage(all, pageParam(c), limit));
+  }));
+  app.get("/v1/sessions/:id/resources/:rid", route(READ, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    return c.json(findResource(doc, c.req.param("rid")).resource);
+  }));
+  app.post("/v1/sessions/:id/resources/:rid", route(WRITE, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    findResource(doc, c.req.param("rid"));
+    await readJson(c);
+    throw invalid("Only github_repository resources support authorization_token rotation; this is a file resource");
+  }));
+  app.delete("/v1/sessions/:id/resources/:rid", route(WRITE, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    const found = findResource(doc, c.req.param("rid"));
+    const repo = await getAgentStub(cma.env, doc.camelAgentId).ensureAgentRepository();
+    const cfs = new CamelFsClient(cma.env, cma.auth.tenantId);
+    try {
+      const out = await cfs.write(repo.lineage, {
+        ref: repo.branch,
+        holder: doc.camelAgentId,
+        author: "anthropic-compat",
+        message: `remove session resource ${found.resource.id as string}`,
+        deletes: [found.repoPath],
+      });
+      await cma.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+    } catch (err) {
+      // The agent may have removed the file itself; anything else is an error.
+      if ((err as { status?: number }).status !== 404) throw err;
+    }
+    doc.resources = (doc.resources ?? []).filter((r) => r !== found);
+    doc.session.updated_at = new Date().toISOString();
+    await saveSession(cma, doc);
+    return c.json({ id: found.resource.id, type: "session_resource_deleted" });
+  }));
+
+  // Session threads: a session that is not multi-agent has one, the primary thread.
+  app.get("/v1/sessions/:id/threads", route(READ, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    const thread = renderThread(doc, await readSessionState(cma, doc));
+    const url = new URL(c.req.url);
+    const statuses = [...url.searchParams.getAll("statuses"), ...url.searchParams.getAll("statuses[]")].flatMap((s) => s.split(","));
+    const data = statuses.length > 0 && !statuses.includes(thread.status as string) ? [] : [thread];
+    return c.json({ data, next_page: null });
+  }));
+  app.get("/v1/sessions/:id/threads/:tid", route(READ, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    threadOf(doc, c.req.param("tid"));
+    return c.json(renderThread(doc, await readSessionState(cma, doc)));
+  }));
+  app.post("/v1/sessions/:id/threads/:tid/archive", route(WRITE, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    threadOf(doc, c.req.param("tid"));
+    throw invalid("The primary thread cannot be archived; archive the session instead");
+  }));
+  app.get("/v1/sessions/:id/threads/:tid/events", route(READ, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    threadOf(doc, c.req.param("tid"));
+    const events = filterEvents(c, await allSessionEvents(cma, doc));
+    return c.json(offsetPage(events, pageParam(c), limitParam(c, 100, 1000)));
+  }));
+  app.get("/v1/sessions/:id/threads/:tid/stream", route(READ, async (c, cma) => {
+    const doc = await loadSession(cma, pid(c, "Session"));
+    threadOf(doc, c.req.param("tid"));
+    return streamSession(c, cma, doc, { previews: deltaParams(c).messages });
+  }));
 
   // camelRun extension: copy agents, environments and sessions from Anthropic into this tenant.
   app.post("/v1/_camelrun/import", route(IMPORT, async (c, cma) => {
@@ -1115,7 +1569,7 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
         if (messages.length > 0) {
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
         }
-        await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [] });
+        await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [], ids: 2 });
       },
       exists: async (kind, id) => Boolean(await cma.tenant.compatGet(kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : NS_SESSION, id)),
     }, { origin: anthropicApiOrigin(cma.env), assertMcpUrl });
@@ -1125,15 +1579,75 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
   app.all("/v1/vaults", unsupported("vaults"));
   app.all("/v1/vaults/*", unsupported("vaults"));
   app.all("/v1/memory_stores", unsupported("memory stores (camelRun agents keep /workspace/MEMORY.md via dreaming)"));
-  app.all("/v1/memory_stores/*", unsupported("memory stores"));
-  app.all("/v1/files", unsupported("the Files API (use /v2/repos)"));
-  app.all("/v1/files/*", unsupported("the Files API (use /v2/repos)"));
+  app.all("/v1/memory_stores/*", unsupported("memory stores (camelRun agents keep /workspace/MEMORY.md via dreaming)"));
+
+  // Files API (`files.ts`)
+  app.post("/v1/files", route(WRITE, async (c, cma) => {
+    const declared = Number(c.req.header("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_FILE_BYTES + 64 * 1024) {
+      throw new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`);
+    }
+    let form: FormData;
+    try {
+      form = await c.req.raw.formData();
+    } catch {
+      throw invalid("Send the file as multipart/form-data with a 'file' field");
+    }
+    const part = form.get("file");
+    if (!part || typeof part === "string") throw invalid("file: a file part is required");
+    const blob = part as File;
+    if (blob.size > MAX_FILE_BYTES) throw new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`);
+    const filename = validateFilename(blob.name || "upload");
+    const expiresInS = parseExpiresIn(form.get("expires_in_seconds"));
+    const file = await putFile(cma.env, cma.tenant, cma.auth.tenantId, {
+      bytes: new Uint8Array(await blob.arrayBuffer()),
+      filename,
+      mimeType: blob.type || "application/octet-stream",
+      expiresInS,
+    });
+    return c.json(file);
+  }));
+  app.get("/v1/files", route(READ, async (c, cma) => {
+    const url = new URL(c.req.url);
+    if (url.searchParams.has("before_id") || url.searchParams.has("after_id")) {
+      throw invalid("before_id and after_id are not supported; page with `page` and `next_page`");
+    }
+    const ids = [...url.searchParams.getAll("ids[]"), ...url.searchParams.getAll("ids")].flatMap((v) => v.split(",")).filter(Boolean);
+    if (ids.length > 0) {
+      if (ids.length > 100) throw invalid("ids: at most 100");
+      if (url.searchParams.has("page") || url.searchParams.has("limit")) throw invalid("ids cannot be combined with page or limit");
+      const data: Json[] = [];
+      for (const id of ids) {
+        const doc = /^file_[A-Za-z0-9_-]{1,128}$/.test(id) ? ((await cma.tenant.compatGet(NS_FILE, id)) as FileDoc | null) : null;
+        if (doc) data.push(doc.file);
+      }
+      return c.json(filePage(data, null));
+    }
+    const scopeId = c.req.query("scope_id");
+    const page = await cma.tenant.compatList(NS_FILE, {
+      limit: limitParam(c, 20, 1000),
+      after: pageParam(c),
+      order: "desc",
+      ...(scopeId ? { parent: scopeId } : {}),
+    });
+    return c.json(filePage(page.docs.map((d) => (d as FileDoc).file), page.next));
+  }));
+  app.get("/v1/files/:id", route(READ, async (c, cma) => c.json(await loadFile(cma.tenant, c.req.param("id") ?? ""))));
+  app.get("/v1/files/:id/content", route(READ, async (c, cma) => {
+    const file = await loadFile(cma.tenant, c.req.param("id") ?? "");
+    throw invalid(`File \`${String(file.id)}\` is not downloadable: only files the agent creates can be downloaded, as at Anthropic`);
+  }));
+  app.delete("/v1/files/:id", route(WRITE, async (c, cma) => {
+    const id = c.req.param("id") ?? "";
+    await deleteFile(cma.env, cma.tenant, cma.auth.tenantId, id);
+    return c.json({ id, type: "file_deleted" });
+  }));
   app.all("/v1/skills", unsupported("the Skills API (use PUT /v2/skills/:slug; reference skills as type 'custom')"));
   app.all("/v1/skills/*", unsupported("the Skills API (use /v2/skills)"));
   app.all("/v1/deployments", unsupported("deployments"));
   app.all("/v1/deployments/*", unsupported("deployments"));
   app.all("/v1/deployment_runs", unsupported("deployment runs"));
   app.all("/v1/deployment_runs/*", unsupported("deployment runs"));
-  app.all("*", (c) => errorResponse(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`));
+  app.all("*", (c) => errorResponse(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`, requestIds.get(c.req.raw)));
   return app;
 }

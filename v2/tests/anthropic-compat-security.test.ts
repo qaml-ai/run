@@ -382,8 +382,9 @@ describe("Managed Agents facade security", () => {
     for (const [method, path] of [
       ["GET", "/v1/vaults"],
       ["POST", "/v1/memory_stores"],
-      ["GET", "/v1/files"],
+      ["POST", "/v1/vaults"],
       ["GET", "/v1/skills"],
+      ["GET", "/v1/deployment_runs"],
       ["GET", "/v1/deployments"],
     ] as const) {
       const res = await raw(tenantA.key, method, path, method === "POST" ? {} : undefined);
@@ -392,6 +393,7 @@ describe("Managed Agents facade security", () => {
       assert.equal(body.type, "error");
       assert.equal(body.error.type, "invalid_request_error");
       assert.match(body.error.message, /Not supported/);
+      assert.equal(res.headers.get("request-id"), (body as unknown as { request_id: string }).request_id, "the error's header and body agree");
     }
     await assert.rejects(
       tenantA.client.beta.agents.create({ name: "m", model: "mock/echo", multiagent: { type: "coordinator", agents: [] } as never }),

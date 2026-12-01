@@ -15,7 +15,7 @@ export type Json = Record<string, unknown>;
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghijkmnopqrstuvwxyz";
 
 /** Managed Agents style id: `<prefix>_01<22 base58-ish chars>`. */
-export function newId(prefix: "agent" | "env" | "sesn"): string {
+export function newId(prefix: "agent" | "env" | "sesn" | "file" | "sesrsc"): string {
   const bytes = new Uint8Array(22);
   crypto.getRandomValues(bytes);
   let out = "";
@@ -470,7 +470,7 @@ export interface HistoryTail {
 export function advanceTail(tail: HistoryTail | null, messages: HistoryMessage[]): HistoryTail | null {
   let t = tail;
   for (const m of messages) {
-    if (m.role === "system") continue;
+    if (m.role === "system" || isFacadeNote(m)) continue;
     let openCalls = t?.openCalls ?? [];
     if (m.role === "user") openCalls = [];
     else if (m.role === "assistant") {
@@ -482,6 +482,50 @@ export function advanceTail(tail: HistoryTail | null, messages: HistoryMessage[]
     t = { seq: m.seq, createdAt: m.createdAt, role: m.role, runId: m.runId, openCalls };
   }
   return t;
+}
+
+/**
+ * A note the facade added to the transcript for the model (where session resources are mounted). It is context, not
+ * an event: the event list and the stream leave it out.
+ */
+export function isFacadeNote(m: HistoryMessage): boolean {
+  return m.role === "user" && (m.content.meta as Json | undefined)?.cma === "note";
+}
+
+/**
+ * How a session names its `agent.message` events. `seq` (sessions created before previews): `sevt_m<seq>`, the
+ * assistant message's own history seq, known only once the message is persisted. `prev`: `sevt_mp<seq>` of the
+ * message the model request answers (the same key as `span.model_request_start`), so a live stream can name the
+ * message in `event_start` while the model is still writing it. A session keeps its scheme for life.
+ */
+export type MessageIdScheme = "seq" | "prev";
+
+export function agentMessageId(scheme: MessageIdScheme, msg: Pick<HistoryMessage, "seq">, prev: Pick<HistoryTail, "seq"> | null): string {
+  return scheme === "prev" && prev ? `sevt_mp${prev.seq}` : `sevt_m${msg.seq}`;
+}
+
+/** The repo path prefix of images a `user.message` carried (`content.ts` writes them; the event list shows them). */
+export const UPLOAD_PATH_PREFIX = ".cma-uploads/";
+
+/**
+ * A history user message → `user.message` content. Images the facade attached (stored as Files API files under
+ * `UPLOAD_PATH_PREFIX`) come back as `{ type: "image", source: { type: "file", file_id } }`, and the line the
+ * runtime added for each to the prompt text is taken out again.
+ */
+function userContent(content: Json): Json[] {
+  const files = Array.isArray(content.files) ? (content.files as Array<{ path?: unknown }>) : [];
+  const uploads = files
+    .map((f) => (typeof f.path === "string" && f.path.startsWith(UPLOAD_PATH_PREFIX) ? f.path : null))
+    .filter((p): p is string => p !== null);
+  let text = typeof content.text === "string" ? content.text : "";
+  if (uploads.length === 0) return textBlocks(text);
+  const lines = text.split("\n").filter((line) => !uploads.some((p) => line.startsWith(`Workspace attachment ${JSON.stringify(p)} `)));
+  text = lines.join("\n");
+  const images = uploads.map((p) => ({
+    source: { file_id: p.slice(UPLOAD_PATH_PREFIX.length).replace(/\.[a-z]+$/, ""), type: "file" },
+    type: "image",
+  }));
+  return [...textBlocks(text), ...images];
 }
 
 /** The primary thread's id: Managed Agents sessions have one thread unless they are multi-agent. */
@@ -516,7 +560,10 @@ export function buildSessionEvents(input: {
   sessionId?: string;
   sinceMs?: number;
   tail?: HistoryTail | null;
+  /** How `agent.message` ids are formed (`MessageIdScheme`); `seq` when left out. */
+  messageIds?: MessageIdScheme;
 }): Json[] {
+  const messageIds = input.messageIds ?? "seq";
   const cls = toolClassifier(input.agent);
   const runsById = new Map(input.runs.map((r) => [r.id, r]));
   const confirmations = new Map(
@@ -608,6 +655,8 @@ export function buildSessionEvents(input: {
         },
         processed_at: iso(endedAt),
         type: "session.error",
+        // camelRun extension: the native run that failed (GET /v2/agents/<key>/runs/<id>).
+        camelrun_run_id: runId,
       });
     }
     idle(`i_${runId}`, iso(endedAt), { type: overBudget ? "budget_reached" : status === "failed" ? "retries_exhausted" : "end_turn" }, runId);
@@ -626,7 +675,7 @@ export function buildSessionEvents(input: {
 
   for (const msg of input.history) {
     const at = msg.createdAt;
-    if (msg.role === "system") continue;
+    if (msg.role === "system" || isFacadeNote(msg)) continue;
     const prev = tail;
     tail = advanceTail(tail, [msg]);
     if (msg.role === "user") {
@@ -644,7 +693,7 @@ export function buildSessionEvents(input: {
       enterRun(msg.runId, at, true);
       events.push({
         id: firstOfRun ? `sevt_u_${msg.runId}` : `sevt_u${msg.seq}`,
-        content: textBlocks(msg.content.text),
+        content: userContent(msg.content),
         processed_at: iso(at),
         type: "user.message",
       });
@@ -658,7 +707,7 @@ export function buildSessionEvents(input: {
       const start = span ? (prev ? spanStart(prev) : { id: `sevt_pm${msg.seq}`, processed_at: iso(at), type: "span.model_request_start" }) : null;
       if (start) events.push(start);
       if (typeof text === "string" && text) {
-        events.push({ id: `sevt_m${msg.seq}`, content: textBlocks(text), processed_at: iso(at), type: "agent.message" });
+        events.push({ id: agentMessageId(messageIds, msg, prev), content: textBlocks(text), processed_at: iso(at), type: "agent.message" });
       }
       if (start) {
         const u = (msg.content.usage as ModelUsage | undefined) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
