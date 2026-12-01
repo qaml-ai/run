@@ -177,7 +177,7 @@ export const emailAdapter: ChannelAdapter = {
 
   async connect(ctx) {
     if (!ctx.sendEmail) {
-      throw new SendError("Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)", { permanent: true, code: "email_not_configured" });
+      throw new SendError("Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)", { permanent: true, code: "channel_email_not_configured" });
     }
     return { account: { address: String(ctx.settings.address ?? "") } };
   },
@@ -257,7 +257,7 @@ export const emailAdapter: ChannelAdapter = {
 
   async send(ctx, to: Target, part) {
     if (!ctx.sendEmail) {
-      throw new SendError("Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)", { permanent: true, code: "email_not_configured" });
+      throw new SendError("Email sending is not configured on this deployment (the CHANNEL_EMAIL send_email binding)", { permanent: true, code: "channel_email_not_configured" });
     }
     const meta = to.meta ?? {};
     const recipient = meta.replyTo;

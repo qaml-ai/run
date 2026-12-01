@@ -256,7 +256,7 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
     100; email 3, 50, 500, 100).
   - `settings?` (email only): `{ address?: "<local>" | "<local>@<domain>", fromName? }`. `409 email_address_taken`.
   - `http` and legacy kinds keep `outboundUrl`, `secret` and `webhookSettings` (below).
-  - `503 channels_unavailable` without the `CHANNEL_DO` binding; `503 email_not_configured` without
+  - `503 channels_unavailable` without the `CHANNEL_DO` binding; `503 channel_email_not_configured` without
     `CHANNEL_EMAIL_DOMAIN` or the `CHANNEL_EMAIL` binding.
 - The channel object: `{ id, kind, name, definition, createdAt, webhookUrl, adapter?, scope?, keyTemplate?, access?,
   limits?, settings?, account?, status?: "active" | "pending_credentials" | "disabled", statusReason?, credentials?

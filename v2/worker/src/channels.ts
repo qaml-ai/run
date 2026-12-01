@@ -232,11 +232,24 @@ export function channelEmailDomains(env: Env): string[] {
   return (env.CHANNEL_EMAIL_DOMAIN ?? "").split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
 }
 
-function emailAddress(env: Env, requested: unknown): string {
-  const domains = channelEmailDomains(env);
-  if (domains.length === 0) {
-    throw new ApiError(503, "email_not_configured", "Email channels need CHANNEL_EMAIL_DOMAIN (and Email Routing to this Worker) on this deployment");
+/**
+ * Email channels need both halves of Cloudflare Email Service: a receiving domain (`CHANNEL_EMAIL_DOMAIN`, routed to
+ * this Worker) and the `CHANNEL_EMAIL` send_email binding. A deployment without them refuses email channels with one
+ * specific error naming what is missing; every other kind is unaffected.
+ */
+export function assertChannelEmailConfigured(env: Env): void {
+  const missing = [
+    ...(channelEmailDomains(env).length === 0 ? ["the CHANNEL_EMAIL_DOMAIN var (with Email Routing to this Worker)"] : []),
+    ...(env.CHANNEL_EMAIL ? [] : ["the CHANNEL_EMAIL send_email binding"]),
+  ];
+  if (missing.length) {
+    throw new ApiError(503, "channel_email_not_configured", `Email channels are not configured on this deployment: it needs ${missing.join(" and ")}`);
   }
+}
+
+function emailAddress(env: Env, requested: unknown): string {
+  assertChannelEmailConfigured(env);
+  const domains = channelEmailDomains(env);
   if (requested === undefined) return `agent-${randomId("x", 5).slice(2)}@${domains[0]}`;
   if (typeof requested !== "string") throw new ApiError(400, "invalid_request", "settings.address must be a string");
   let value = requested.trim().toLowerCase();
@@ -294,8 +307,8 @@ async function connectAdapter(
     return (await impl.connect(ctx, { url: input.webhookUrl, secret: input.secret })).account;
   } catch (error) {
     if (isSendError(error)) {
-      const status = error.code === "email_not_configured" ? 503 : 422;
-      throw new ApiError(status, error.code === "email_not_configured" ? "email_not_configured" : "invalid_credentials", error.message);
+      if (error.code === "channel_email_not_configured") throw new ApiError(503, "channel_email_not_configured", error.message);
+      throw new ApiError(422, "invalid_credentials", error.message);
     }
     throw error;
   }
@@ -348,6 +361,7 @@ export async function createChannelRecord(
   }
 
   const adapter = resolved.adapter;
+  if (adapter === "email") assertChannelEmailConfigured(env);
   if (!env.CHANNEL_DO) throw new ApiError(503, "channels_unavailable", "This deployment has no CHANNEL_DO binding; channels need it");
   if (input.id !== undefined) throw new ApiError(400, "invalid_request", "Only legacy channels keep an imported id");
   if (adapter === "http" && (input.credentials !== undefined)) throw new ApiError(400, "invalid_request", "An http channel takes secret and webhookSettings, not credentials");
