@@ -49,7 +49,8 @@ describe("schedule text", () => {
   it("tells zones on the same clock from zones on another", () => {
     const at = Date.parse("2026-12-07T09:00:00Z");
     expect(sameClock("America/Chicago", "America/Chicago", at)).toBe(true);
-    expect(sameClock("America/Chicago", "America/Winnipeg", at)).toBe(true);
+    // A link to the same zone, so it can never drift: two real cities can, when tz rules change.
+    expect(sameClock("America/Chicago", "US/Central", at)).toBe(true);
     expect(sameClock("America/Chicago", "UTC", at)).toBe(false);
   });
 
