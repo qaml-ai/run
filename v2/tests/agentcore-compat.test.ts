@@ -677,7 +677,8 @@ test("POST /v2/import/agentcore translates a fake AWS account, reports what cann
   assert.equal(hist.messages[1]!.content.toolCalls![0]!.name, "lookup_order");
   assert.equal(hist.messages[2]!.content.toolCallId, "tu1");
   assert.equal(hist.messages[3]!.content.text, "Your order 42 ships tomorrow.");
-  // The session agent runs on the imported definition and continues the conversation.
+  // The session agent runs on the imported definition and continues the conversation. Its gateway MCP servers
+  // (example.com hosts here) cannot be reached: they are deferred, so the run goes on with a run_warning naming them.
   const run = await h.fetch(`/v2/agents/${session.agentId}/runs`, { method: "POST", bearer: a.apiKey, body: JSON.stringify({ prompt: "Thanks!", wait: true }) });
   assert.equal(((await run.json()) as { status: string }).status, "completed");
   assert.match(report.created.skills[0]!.slug, /^agentcore\/memory-support-mem-[0-9a-f]{16}$/, "the slug carries a digest of the source memory ARN");

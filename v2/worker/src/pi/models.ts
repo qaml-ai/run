@@ -951,6 +951,8 @@ export interface BlockedImagesStore {
 }
 
 interface RequestImageStorage {
+  /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
+  onImagesOmitted?: (reasons: string[]) => void;
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
@@ -997,7 +999,7 @@ function imageBlockId(block: ImageContent, stored: Omit<ImageReference, "nonce">
 function prepareRequestImages(
   model: Model<Api>,
   context: TranscriptContext,
-  { tenantId, mediaBucket, blockedImages }: RequestImageStorage,
+  { tenantId, mediaBucket, blockedImages, onImagesOmitted }: RequestImageStorage,
   extraBlocked?: ReadonlySet<string>,
   includedImageIds: string[] = [],
 ): { context: TranscriptContext; allowed: Set<string>; includedImageIds: string[] } {
@@ -1008,13 +1010,19 @@ function prepareRequestImages(
   let count = 0;
   let bytes = 0;
   let messages: PiAiMessage[] | undefined;
+  // The model sees why an image is missing; the run also gets a visible run_warning (onImagesOmitted).
+  const omitted: string[] = [];
+  const omit = (reason: string): TextContent => {
+    omitted.push(reason);
+    return { type: "text", text: `[image omitted: ${reason}]` };
+  };
 
   const prepareBlock = (block: ImageContent): ImageContent | TextContent => {
     if (typeof block.data !== "string") {
-      return { type: "text", text: "[image omitted: invalid image data]" };
+      return omit("invalid image data");
     }
     if (parseMarker(block.data)) {
-      return { type: "text", text: "[image omitted: reserved request marker]" };
+      return omit("reserved request marker");
     }
     let stored: Omit<ImageReference, "nonce"> | undefined;
     try {
@@ -1024,7 +1032,7 @@ function prepareRequestImages(
       // local identity so the retry can omit it without reading that key.
       const invalidId = `invalid:${createHash("sha256").update(JSON.stringify(block)).digest("hex").slice(0, 32)}`;
       if (extraBlocked?.has(invalidId) || blockedImages?.isBlocked(invalidId)) {
-        return { type: "text", text: "[image omitted: rejected by model policy]" };
+        return omit("rejected by model policy");
       }
       includedImageIds.push(invalidId);
       throw err;
@@ -1033,7 +1041,7 @@ function prepareRequestImages(
     if (block.mimeType === "application/pdf") return block;
     const imgId = imageBlockId(block, stored);
     if (extraBlocked?.has(imgId) || blockedImages?.isBlocked(imgId)) {
-      return { type: "text", text: "[image omitted: rejected by model policy]" };
+      return omit("rejected by model policy");
     }
     if (!mediaBucket) {
       if (stored) throw new Error("MEDIA_BUCKET is required to read stored images");
@@ -1042,7 +1050,7 @@ function prepareRequestImages(
     }
     const size = stored ? 4 * Math.ceil(stored.size / 3) : block.data.length;
     if (count >= imageLimit || bytes + size > FILE_LIMITS.requestImageBase64Bytes) {
-      return { type: "text", text: "[image omitted: request image budget exceeded]" };
+      return omit("request image budget exceeded");
     }
     count++;
     bytes += size;
@@ -1072,6 +1080,11 @@ function prepareRequestImages(
       messages ??= context.messages.slice();
       messages[index] = { ...message, content };
     }
+  }
+  if (omitted.length > 0) {
+    try {
+      onImagesOmitted?.(omitted);
+    } catch {}
   }
   return { context: messages ? { ...context, messages } : context, allowed, includedImageIds };
 }
@@ -1868,6 +1881,8 @@ export type ProviderCredentialLookup = (
 export const PI_COMPACT_RESERVE_TOKENS = 16_384;
 
 export interface BuildPiModelsOptions {
+  /** A request left images out: agent runs record a visible run_warning. */
+  onImagesOmitted?: (reasons: string[]) => void;
   env: Env;
   tenantId: string;
   keyScope?: string | null;
@@ -1902,6 +1917,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     getRunId: options.getRunId,
     getBillingMode: options.getBillingMode,
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
+    ...(options.onImagesOmitted ? { onImagesOmitted: options.onImagesOmitted } : {}),
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};

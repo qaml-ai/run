@@ -519,6 +519,7 @@ export class PiAgentEngine {
             rawModel: cfg.model,
             getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
             blockedImages: this.getBlockedImagesStore(),
+            onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
           });
         }
 
@@ -1772,12 +1773,24 @@ export class PiAgentEngine {
     }
   }
 
+  /** T5: an image the model did not get is a visible run event, not only text in the request. */
+  private warnImagesOmitted(reasons: string[]): void {
+    const runId = this.activeTracker?.runId;
+    if (!runId) return;
+    this.host.recordAndBroadcastEvent(runId, "run_warning", {
+      runId,
+      code: "image_omitted",
+      message: `${reasons.length} image${reasons.length === 1 ? "" : "s"} left out of the model request: ${[...new Set(reasons)].join("; ")}`,
+    });
+  }
+
   private async ensureMcpExtensionReady(cfg: AgentConfig): Promise<void> {
     const deferByDefault = true;
     const mcpFp = JSON.stringify({ servers: cfg.mcpServers ?? [], deferByDefault });
     if (mcpFp === this.installedMcpFingerprint) return;
     if ((cfg.mcpServers ?? []).length > 0) {
       let hadDiscoveryError = false;
+      const unreachable: Array<{ name: string; error: string }> = [];
       const mcpExt = await createCamelRunMcpExtension({
         env: this.host.env,
         agent: cfg,
@@ -1785,11 +1798,29 @@ export class PiAgentEngine {
         getActor: () => this.getOrRehydrateActiveTracker()?.actor,
         onInputRequired: (ev) => this.handleInputRequired(ev),
         onInputExpired: (inputId) => this.handleInputExpired(inputId),
-        onDiscoveryError: () => {
+        onDiscoveryError: (name, error) => {
           hadDiscoveryError = true;
+          unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 200) });
         },
         deferByDefault,
       });
+      // An unreachable MCP server is never silent. One the agent marks `deferred: false` (its tools are wanted up front)
+      // fails the run at its start; a deferred one (the default: its tools load on demand) is a visible run_warning
+      // naming it, and discovery is retried on the next run.
+      if (unreachable.length > 0) {
+        const servers = new Map((cfg.mcpServers ?? []).map((sv) => [sv.name, sv]));
+        const required = unreachable.filter((u) => servers.get(u.name)?.deferred === false);
+        const describe = (list: typeof unreachable) => list.map((u) => `'${u.name}' (${u.error})`).join(", ");
+        if (required.length > 0) {
+          throw new ApiError(502, "mcp_server_unavailable", `MCP server${required.length > 1 ? "s" : ""} unreachable: ${describe(required)}`);
+        }
+        this.host.recordAndBroadcastEvent(this.activeTracker?.runId ?? null, "run_warning", {
+          ...(this.activeTracker?.runId ? { runId: this.activeTracker.runId } : {}),
+          code: "mcp_server_unavailable",
+          servers: unreachable.map((u) => u.name),
+          message: `MCP server${unreachable.length > 1 ? "s" : ""} unreachable, ${unreachable.length > 1 ? "their" : "its"} tools are not available this run: ${describe(unreachable)}`,
+        });
+      }
       const existingToolsCount =
         this.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
       if (!hadDiscoveryError || (mcpExt.tools?.length ?? 0) > 0 || existingToolsCount === 0) {
@@ -2324,6 +2355,7 @@ export class PiAgentEngine {
       prefetchedCredentials: Object.keys(prefetchedCredentials).length > 0 ? prefetchedCredentials : undefined,
       getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
       blockedImages: this.getBlockedImagesStore(),
+      onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
     });
   }
 

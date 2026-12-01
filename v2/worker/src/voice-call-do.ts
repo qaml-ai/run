@@ -352,9 +352,12 @@ export class VoiceCallDO extends DurableObject<Env> {
         throw new ApiError(400, "realtime_voice", "Invalid ElevenLabs voice ID");
       }
       const requested = options.voice ?? "alloy";
-      const voice = eleven
-        ? eleven.voiceFor[requested] ?? requested
-        : [requested, REALTIME_VOICE_FOR[requested]].find((value) => openai.voices.includes(value)) ?? openai.voices[0];
+      // The requested voice exactly (ElevenLabs' named voices map to their ids). An OpenAI voice the realtime model
+      // does not have is refused, never swapped for another voice.
+      const voice = eleven ? eleven.voiceFor[requested] ?? requested : requested;
+      if (!eleven && !openai.voices.includes(voice)) {
+        throw new ApiError(400, "realtime_voice", `Unknown realtime voice '${requested}'; use one of ${openai.voices.join(", ")}`);
+      }
 
       const rate = voicePrice(this.env, `${provider}/${model}`);
       if (!rate) {
