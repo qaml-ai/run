@@ -288,7 +288,11 @@ All in the example configs; you only change resource names.
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
-| `CAMELFS_VM_PREWARM` | on | `off` stops booting a `bash` agent's workspace while the model reads the prompt |
+| `CAMELFS_PREWARM` | `on` | `off` stops booting a `bash` agent's workspace ahead of its first command (at run start, and when a Managed Agents session is created). Turn it off once the warm pool covers boots (`v2/docs/WARM_SANDBOXES.md`) |
+| `CAMELFS_VM_PREWARM` | on | The older switch: `off` turns both prewarms off |
+| `WARM_POOL_SIZE` | `2` | Started, never-mounted workspace containers kept ready, so a workspace boot is only a mount. `0` off, at most 20. They run, and bill, while idle (about $0.038 an hour each on `standard-1`) |
+| `CAMELFS_WARM_POOL_LOCATION` | none | A Durable Object location hint for the warm pool (e.g. `wnam`) |
+| `CAMELFS_VM_KEEPWARM_S` | `0` | Seconds an idle workspace stays paused (its processes stopped, its shell kept) after `CAMELFS_VM_IDLE_TIMEOUT_S` before it stops. At most 540 |
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
@@ -446,16 +450,6 @@ Ignored in production (`CAMELFS_BACKEND=cloudflare` or `STRIPE_MODE=live`) or me
 `CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES`, `AGENTCORE_QUERY_STATS`, `CAMELFS_DEV_TOKEN`, `CAMELFS_CONTAINER_URL`,
 `CAMELFS_CONTAINER_TOKEN`, `CHANNEL_TELEGRAM_API_URL`, `CHANNEL_SLACK_API_URL`, and on the ingress `GITHUB_WEB_URL`, `GITHUB_API_URL` and `GOOGLE_ISSUER`.
 
-### Coming
-
-On branches not yet merged; listed so a deploy can plan for them. None breaks a deploy that leaves it out.
-
-| Name | Kind | Branch | What it does |
-| --- | --- | --- | --- |
-| `WARM_POOL_SIZE` | var | `claude/warm-sandboxes` | Started workspace containers kept ready (default `2`, `0` off, at most 20). They run, and bill, while idle |
-| `CAMELFS_VM_KEEPWARM_S` | var | `claude/warm-sandboxes` | Seconds an idle workspace stays paused before it stops (default `0`, at most 540) |
-| `CAMELFS_WARM_POOL_LOCATION` | var | `claude/warm-sandboxes` | A Durable Object location hint for the warm pool (e.g. `wnam`) |
-
 ## Costs and limits
 
 You pay Cloudflare directly; camelRun's own prices apply only to what tenants are billed. Check Cloudflare's pricing
@@ -463,7 +457,8 @@ pages for current rates.
 
 - **Idle**: the Workers Paid plan, plus storage: R2 (media, camelFS blobs) and Durable Object SQLite. No container
   runs while no workspace is in use: a workspace stops `CAMELFS_VM_IDLE_TIMEOUT_S` (60) seconds after its last
-  command. A warm pool (`WARM_POOL_SIZE`, coming) keeps containers running all the time.
+  command, or `CAMELFS_VM_KEEPWARM_S` more seconds paused. The warm pool (`WARM_POOL_SIZE`, default 2) keeps that many
+  containers running all the time; set it to `0` for no idle cost.
 - **Running**: Workers requests and CPU, Durable Object requests and duration, and Containers while a workspace runs,
   billed for the instance type's memory, CPU and disk (`standard-1` by default; `CAMELFS_CONTAINER_INSTANCE` picks
   another).

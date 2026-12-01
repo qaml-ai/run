@@ -28,6 +28,11 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // Warm sandboxes (v2/docs/WARM_SANDBOXES.md): containers kept ready (they bill while idle; 0 = none), seconds an
+    // idle workspace stays paused before it stops, and the prewarm at run start and session creation.
+    "WARM_POOL_SIZE": "2",
+    "CAMELFS_VM_KEEPWARM_S": "540",
+    "CAMELFS_PREWARM": "on",
     // A model one of your platform keys serves (GET /v2/models lists them).
     "DEFAULT_MODEL": "anthropic/claude-sonnet-5-5",
     "TOOL_IDENTITY_ISSUER": "https://run.example.com/v2",

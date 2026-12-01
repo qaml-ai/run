@@ -459,7 +459,19 @@
       "feature": "workspaces",
       "default": "on",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "off stops booting a bash agent's workspace at run start"
+      "note": "Older switch: off turns both workspace prewarms off (CAMELFS_PREWARM)"
+    },
+    {
+      "name": "CAMELFS_PREWARM",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "on",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "on or off: boot a bash agent's workspace at run start and at Managed Agents session creation"
     },
     {
       "name": "CAMELFS_URL",
@@ -900,9 +912,8 @@
       "required": "optional",
       "feature": "workspaces",
       "default": "2",
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Started, never-mounted workspace containers kept ready (0 = off, at most 20)",
-      "status": "coming:claude/warm-sandboxes"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Started, never-mounted workspace containers kept ready (0 = off, at most 20)"
     },
     {
       "name": "CAMELFS_VM_KEEPWARM_S",
@@ -913,9 +924,8 @@
       "required": "optional",
       "feature": "workspaces",
       "default": "0",
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Seconds an idle workspace stays paused before it is stopped (at most 540)",
-      "status": "coming:claude/warm-sandboxes"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Seconds an idle workspace stays paused before it is stopped (at most 540)"
     },
     {
       "name": "CAMELFS_WARM_POOL_LOCATION",
@@ -926,9 +936,8 @@
       "required": "optional",
       "feature": "workspaces",
       "default": null,
-      "doc": "docs/operations/deploy-your-own-cloudflare.md#coming",
-      "note": "Durable Object location hint for the warm pool (e.g. wnam)",
-      "status": "coming:claude/warm-sandboxes"
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Durable Object location hint for the warm pool (e.g. wnam)"
     },
     {
       "name": "SIGNUP_MODE",
