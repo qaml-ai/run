@@ -7,7 +7,7 @@ const read = (name: string) => parseJsonc(readFileSync(new URL(`../worker/${name
 
 describe("check-worker-config", () => {
   it("passes every checked-in Worker config", () => {
-    for (const name of ["wrangler.production.jsonc", "wrangler.pilot.jsonc", "wrangler.chiridion-staging.jsonc", "wrangler.jsonc"]) {
+    for (const name of ["wrangler.production.jsonc", "wrangler.pilot.jsonc", "wrangler.chiridion-staging.jsonc", "wrangler.jsonc", "../self-host/wrangler.jsonc"]) {
       const report = checkWorkerConfig(name, read(name));
       assert.deepEqual(report.errors, [], `${name}: ${report.errors.join("; ")}`);
     }

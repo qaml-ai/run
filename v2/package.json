@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "check:config": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.production.jsonc worker/wrangler.pilot.jsonc worker/wrangler.chiridion-staging.jsonc worker/wrangler.jsonc",
+    "check:config": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-worker-config.ts worker/wrangler.production.jsonc worker/wrangler.pilot.jsonc worker/wrangler.chiridion-staging.jsonc worker/wrangler.jsonc self-host/wrangler.jsonc",
+    "build:self-host": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c self-host/wrangler.jsonc --outdir dist/self-host",
     "build:worker": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c worker/wrangler.jsonc --outdir dist/worker",
     "build:ingress": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c ingress/wrangler.jsonc --outdir dist/ingress",
     "build:svg-renderer": "XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs wrangler deploy --dry-run -c svg-renderer/wrangler.jsonc --outdir dist/svg-renderer",

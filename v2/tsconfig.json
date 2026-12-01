@@ -12,5 +12,5 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["worker/src/**/*.ts", "ingress/**/*.ts", "scan-login-edge/**/*.ts", "sdk/src/**/*.ts", "tests/**/*.ts", "svg-renderer/**/*.ts", "codemode-sandbox/**/*.ts", "scripts/**/*.ts"]
+  "include": ["worker/src/**/*.ts", "ingress/**/*.ts", "scan-login-edge/**/*.ts", "sdk/src/**/*.ts", "tests/**/*.ts", "svg-renderer/**/*.ts", "codemode-sandbox/**/*.ts", "scripts/**/*.ts", "self-host/**/*.ts"]
 }

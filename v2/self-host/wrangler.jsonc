@@ -1,0 +1,46 @@
+{
+  // camelRun on plain workerd (`wrangler dev -c self-host/wrangler.jsonc`, or bundle it with
+  // `npm run build:self-host` for a workerd config of your own), or in your own Cloudflare account.
+  // AI and BROWSER are bound to this Worker's own stand-ins (self-host/shims.ts). See docs/operations/self-host.md.
+  // Secrets (ADMIN_SECRET, VAULT_SECRET, search keys, CDP headers) go in .dev.vars or `wrangler secret put`, never here.
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "camelrun-self-host",
+  "main": "index.ts",
+  "compatibility_date": "2026-03-24",
+  "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
+  "vars": {
+    "SIGNUP_MODE": "invite",
+    "DEFAULT_MODEL": "openrouter/meta/muse-ember",
+    // camelfsd (v2/camelfsd) over HTTP: the workspace and file tools need one running.
+    "CAMELFS_URL": "http://127.0.0.1:8790",
+    // web_search: ask a direct provider (set its key as a secret)...
+    "WEB_SEARCH_DEFAULT_PROVIDER": "brave",
+    // ...and answer agents that name a Cloudflare provider with one you chose (no substitution beyond this map).
+    "SELF_HOST_SEARCH_PROVIDERS": "{\"ceramic\":\"brave\"}",
+    // The Web Search API takes a gateway id; the shim ignores it, but the Worker sends one.
+    "CF_AI_GATEWAY_ID": "self-host",
+    // The browser: Kitesurf (`docker run -p 127.0.0.1:8787:8787 ghcr.io/cloudflare/kitesurf`, default engine) and,
+    // for engine "chromium", a Chrome DevTools endpoint (a Chrome or Browserless container). Unset: browser_not_configured.
+    "BROWSER_KITESURF_CDP_URL": "ws://127.0.0.1:8787/devtools/browser",
+    "BROWSER_CDP_URL": ""
+  },
+  "services": [
+    { "binding": "AI", "service": "camelrun-self-host", "entrypoint": "AiShim" },
+    { "binding": "BROWSER", "service": "camelrun-self-host", "entrypoint": "BrowserShim" }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
+      { "name": "TENANT_DO", "class_name": "TenantDO" },
+      { "name": "AGENT_DO", "class_name": "AgentDO" },
+      { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["TenantDO", "AgentDO"] },
+    { "tag": "v2", "new_sqlite_classes": ["VoiceCallDO"] },
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
+  ]
+}

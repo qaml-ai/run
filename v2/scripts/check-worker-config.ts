@@ -63,12 +63,20 @@ function binding(config: Record<string, unknown>, key: string): string | undefin
   return raw && typeof raw.binding === "string" ? raw.binding : undefined;
 }
 
+/** A service binding named `name` (the self-host shims bind AI and BROWSER this way): its entrypoint, or undefined. */
+function serviceBinding(config: Record<string, unknown>, name: string): string | undefined {
+  const services = Array.isArray(config.services) ? (config.services as Array<{ binding?: unknown; entrypoint?: unknown; service?: unknown }>) : [];
+  const hit = services.find((s) => s.binding === name);
+  return hit ? `${String(hit.service)}${typeof hit.entrypoint === "string" ? `#${hit.entrypoint}` : ""}` : undefined;
+}
+
 export function checkWorkerConfig(name: string, config: Record<string, unknown>): ConfigReport {
   const report: ConfigReport = { config: name, errors: [], notes: [] };
   const vars = (config.vars ?? {}) as Record<string, unknown>;
   const str = (k: string) => (typeof vars[k] === "string" ? (vars[k] as string).trim() : "");
 
-  const ai = binding(config, "ai");
+  const aiShim = serviceBinding(config, "AI");
+  const ai = binding(config, "ai") ?? (aiShim ? "AI" : undefined);
   if (ai && ai !== "AI") report.errors.push(`the ai binding must be named "AI" (it is "${ai}")`);
   const gateway = str("CF_AI_GATEWAY_ID");
   if (ai && !gateway) {
@@ -76,7 +84,9 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   }
   if (!ai && gateway) report.notes.push("CF_AI_GATEWAY_ID is set but there is no AI binding: it is unused");
   report.notes.push(
-    ai
+    aiShim
+      ? `Workers AI: AI is the service ${aiShim} (a stand-in; Cloudflare providers answer by SELF_HOST_SEARCH_PROVIDERS: ${str("SELF_HOST_SEARCH_PROVIDERS") || "none mapped"})`
+      : ai
       ? `Workers AI: bound as AI, gateway "${gateway}" (create it in the account before deploying)`
       : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
   );
@@ -99,12 +109,15 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
     }
   }
 
-  const browser = binding(config, "browser");
+  const browserShim = serviceBinding(config, "BROWSER");
+  const browser = binding(config, "browser") ?? (browserShim ? "BROWSER" : undefined);
   if (browser && browser !== "BROWSER") report.errors.push(`the browser binding must be named "BROWSER" (it is "${browser}")`);
   const engine = str("BROWSER_DEFAULT_ENGINE");
   if (engine && engine !== "kitesurf" && engine !== "chromium") report.errors.push(`BROWSER_DEFAULT_ENGINE must be kitesurf or chromium (it is "${engine}")`);
   report.notes.push(
-    browser
+    browserShim
+      ? `Browser: BROWSER is the service ${browserShim} (CDP stand-in: kitesurf ${str("BROWSER_KITESURF_CDP_URL") || "not configured"}, chromium ${str("BROWSER_CDP_URL") || "not configured"}), default engine ${engine || "kitesurf"}`
+      : browser
       ? `Browser: Cloudflare Browser Run bound as BROWSER, default engine ${engine || "kitesurf"}`
       : "Browser: not bound. The code assumes BROWSER is bound: browser tools on the cloudflare provider fail with browser_not_configured until it is (bind Browser Run, or the self-host BrowserShim)",
   );
