@@ -854,7 +854,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       input: capped.usage.inputTokens,
       output: capped.usage.outputTokens,
       cacheRead: 0,
-      cost: { usd: capped.usage.costUsd, source: "catalog" },
+      // The event is the response alone; the run total also carries agent time.
+      cost: { usd: Number((capped.usage.costUsd - calculateAgentTimeCostUsd(capped.usage.agentMs ?? 0)).toFixed(8)), source: "catalog" },
     });
     const failures = () => receivedWebhooks.filter(({ headers, body }) =>
       headers["x-camelrun-event"] === "run.failed" && JSON.parse(body).data.runId === capped.id);
