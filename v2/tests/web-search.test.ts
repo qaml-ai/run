@@ -147,7 +147,15 @@ describe("web_search providers (stubbed fetch)", () => {
       String(input).includes("exa.ai")
         ? new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
         : slow.fetcher(input, init);
-    const out = await webSearch(allKeys, { query: "q" }, { fetcher: hung, timeoutMs: 100 });
+    // AbortSignal.timeout's timer does not keep Node's event loop alive (Node 22 then ends the test with the
+    // provider deadline still pending); hold the loop open while the deadline runs. Workers are unaffected.
+    const keepAlive = setInterval(() => {}, 50);
+    let out;
+    try {
+      out = await webSearch(allKeys, { query: "q" }, { fetcher: hung, timeoutMs: 100 });
+    } finally {
+      clearInterval(keepAlive);
+    }
     assert.equal(out.provider, "brave");
 
     const ctrl = new AbortController();
