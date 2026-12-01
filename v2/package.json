@@ -33,6 +33,7 @@
     "@cloudflare/workers-types": "5.20261104.1",
     "@types/node": "^22",
     "miniflare": "*",
+    "openai": "7.66.0",
     "typescript": "^5.9.3",
     "wrangler": "4.157.0"
   }

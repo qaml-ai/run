@@ -13,6 +13,7 @@ model-written code in a sandbox, and wakes agents when there is work.
    run, processes, people in the loop, idempotency. **[Pricing](pricing.md)**:
    what usage costs, and credit.
 3. **Guides**
+   - [Moving from OpenAI's Agents API](guides/migrate-from-openai-agents.md): the `openai` SDK against camelRun, and importing agents and sessions
    - [Incoming webhook triggers](guides/triggers.md)
    - [Monitors](guides/monitors.md)
    - [Scheduled agents and email reports](guides/schedules.md)

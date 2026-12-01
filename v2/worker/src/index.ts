@@ -78,6 +78,7 @@ import {
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "./stateless-run.ts";
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
+import { createOpenAICompatApp } from "./compat/openai/routes.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
@@ -2523,6 +2524,9 @@ app.post("/v2/admin/console/link", async (c) => {
 });
 
 registerOpsRoutes(app);
+
+// OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
+app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {

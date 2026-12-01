@@ -1,0 +1,578 @@
+/**
+ * `POST /openai/v1/_camelrun/import`: copies a customer's OpenAI Agents API data into camelRun, so sessions continue
+ * with their history and the same ids.
+ *
+ *   agents       → facade agents with their original ids (an id that already exists here is skipped)
+ *   sessions     → camelRun keyed agents + facade sessions; items become history through `import-history`
+ *   artifacts    → files in the session agent's repository (at most 5 MiB each, 50 MiB per import)
+ *   automations  → camelRun schedules, for automations that target an imported session
+ *   vaults       → reported only: secrets cannot be exported, so each credential needs re-entry
+ *   assistants   → not importable: the Assistants API was shut down on 2026-08-26
+ *
+ * Key hygiene: the customer's OpenAI key lives in this request only. It is sent to https://api.openai.com and
+ * nowhere else (no redirects followed; `openaiApiBase` has the local test override), it is never stored, logged or
+ * returned, and errors from OpenAI are reported by HTTP status only (OpenAI's error text can echo a masked key).
+ */
+import { randomId } from "../../crypto.ts";
+import { invalid, OpenAICompatError } from "./errors.ts";
+import type { Json } from "./mapping.ts";
+import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
+
+const OPENAI_API = "https://api.openai.com/v1";
+const PAGE_LIMIT = 100;
+const MAX_PAGES = 50;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES = 5 * 1024 * 1024;
+const MAX_ARTIFACT_TOTAL = 50 * 1024 * 1024;
+const IMPORT_CHUNK = 400;
+const SUPPORTED_TOOL_TYPES = new Set(["function", "mcp", "web_search", "tool_search", "programmatic_tool_calling"]);
+
+class UpstreamError extends Error {
+  constructor(readonly status: number, readonly what: string) {
+    super(`OpenAI answered HTTP ${status} for ${what}`);
+  }
+}
+
+interface Upstream {
+  get(path: string, opts?: { binary?: boolean }): Promise<unknown>;
+}
+
+/**
+ * https://api.openai.com/v1, always in production. A local test runtime (neither `CAMELFS_BACKEND=cloudflare` nor
+ * `STRIPE_MODE=live`, the rule `assertSafeWebhookUrl` uses for loopback) may point the importer at a fake API on
+ * `http://127.0.0.1:<port>` with `OPENAI_IMPORT_BASE_URL`; nothing else is accepted.
+ */
+export function openaiApiBase(env: { CAMELFS_BACKEND?: string; STRIPE_MODE?: string; OPENAI_IMPORT_BASE_URL?: string }): string {
+  const override = env.OPENAI_IMPORT_BASE_URL;
+  const local = env.CAMELFS_BACKEND !== "cloudflare" && env.STRIPE_MODE !== "live";
+  if (local && typeof override === "string" && /^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(override)) return override;
+  return OPENAI_API;
+}
+
+function upstream(base: string, key: string, headers: Record<string, string>): Upstream {
+  return {
+    async get(path: string, opts?: { binary?: boolean }) {
+      let res: Response;
+      try {
+        res = await fetch(`${base}${path}`, {
+          method: "GET",
+          headers: {
+            authorization: `Bearer ${key}`,
+            "OpenAI-Beta": "agents=v1",
+            accept: opts?.binary ? "application/octet-stream" : "application/json",
+            ...headers,
+          },
+          redirect: "manual",
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch {
+        throw new UpstreamError(0, describe(path));
+      }
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => {});
+        throw new UpstreamError(res.status, describe(path));
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new UpstreamError(res.status, describe(path));
+      }
+      const buf = await readBounded(res, opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES);
+      if (buf === null) throw new UpstreamError(413, describe(path));
+      if (opts?.binary) return buf;
+      try {
+        return JSON.parse(new TextDecoder().decode(buf));
+      } catch {
+        throw new UpstreamError(502, describe(path));
+      }
+    },
+  };
+}
+
+/** A path without its query, for reports (no ids of the customer's are hidden; the key never appears in a path). */
+function describe(path: string): string {
+  return `GET /v1${path.split("?")[0]}`;
+}
+
+async function readBounded(res: Response, max: number): Promise<Uint8Array | null> {
+  const reader = res.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.byteLength;
+  }
+  return out;
+}
+
+async function listAll(api: Upstream, path: string, query = ""): Promise<Json[]> {
+  const out: Json[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const sep = path.includes("?") ? "&" : "?";
+    const q = `${sep}limit=${PAGE_LIMIT}${query}${after ? `&after=${encodeURIComponent(after)}` : ""}`;
+    const body = (await api.get(`${path}${q}`)) as { data?: Json[]; has_more?: boolean; last_id?: string | null };
+    const data = Array.isArray(body?.data) ? body.data : [];
+    out.push(...data);
+    const last = (body?.last_id as string | undefined) ?? (data[data.length - 1]?.id as string | undefined) ?? null;
+    if (!body?.has_more || !last || last === after) break;
+    after = last;
+  }
+  return out;
+}
+
+function safeId(raw: unknown): string | null {
+  return typeof raw === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw) ? raw : null;
+}
+
+/** Drops what camelRun cannot take from a config, saying what and why. */
+function importableConfig(src: Json, what: string, warnings: string[], reentry: Json[]): Json {
+  const tools: Json[] = [];
+  for (const t of (Array.isArray(src.tools) ? src.tools : []) as Json[]) {
+    const type = String(t?.type ?? "");
+    if (!SUPPORTED_TOOL_TYPES.has(type)) {
+      warnings.push(`${what}: dropped the ${type} tool (not supported by camelRun)`);
+      continue;
+    }
+    if (type === "web_search" && Array.isArray(t.allowed_domains) && t.allowed_domains.length > 0) {
+      warnings.push(`${what}: dropped the web_search tool (allowed_domains cannot be enforced)`);
+      continue;
+    }
+    if (type === "mcp") {
+      const tr = (t.transport ?? {}) as Json;
+      if (tr.type !== "http") {
+        warnings.push(`${what}: dropped MCP server '${String(t.server_label)}' (stdio transport)`);
+        continue;
+      }
+      const hadCredentials = Boolean(t.credential_id) || Object.keys((tr.headers as Json | undefined) ?? {}).length > 0;
+      if (hadCredentials) {
+        reentry.push({ object: "mcp_server", owner: what, server_label: t.server_label, server_url: tr.server_url, reason: "MCP credentials are not exported; set transport.authorization or headers again" });
+      }
+      tools.push({
+        type: "mcp",
+        server_label: t.server_label,
+        transport: { type: "http", server_url: tr.server_url },
+        ...(Array.isArray(t.allowed_tools) ? { allowed_tools: t.allowed_tools } : {}),
+        ...(t.request_metadata ? { request_metadata: t.request_metadata } : {}),
+        ...(t.required !== undefined ? { required: t.required } : {}),
+      });
+      continue;
+    }
+    if (type === "function") {
+      tools.push({ type, name: t.name, description: t.description ?? "", parameters: t.parameters ?? { type: "object", properties: {} }, ...(t.defer_loading !== undefined ? { defer_loading: t.defer_loading } : {}) });
+      continue;
+    }
+    tools.push(t);
+  }
+  const cfg: Json = { model: src.model, tools };
+  for (const k of ["instructions", "reasoning", "service_tier", "text", "multi_agent", "compaction", "experimental"]) {
+    if (src[k] !== undefined && src[k] !== null) cfg[k] = src[k];
+  }
+  return cfg;
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const c of content as Json[]) {
+    if (typeof c?.text === "string") parts.push(c.text);
+    else if (c?.type === "input_image") parts.push(`[image: ${typeof c.image_url === "string" && !c.image_url.startsWith("data:") ? c.image_url : "inline image"}]`);
+  }
+  return parts.join("\n\n");
+}
+
+/** OpenAI session items → camelRun history (`import-history` StoredMessages). */
+export function itemsToHistory(items: Json[], turnTimes: Map<string, number>, fallbackStartMs: number): Json[] {
+  const out: Json[] = [];
+  const callNames = new Map<string, string>();
+  const answered = new Set<string>();
+  let seq = 0;
+  let clock = fallbackStartMs;
+  const at = (turnId: string | null) => {
+    const t = turnId ? turnTimes.get(turnId) : undefined;
+    clock = Math.max(clock + 1, t ?? clock + 1);
+    return clock;
+  };
+  const msg = (role: string, content: Json, turnId: string | null, item: Json) => {
+    const text = typeof content.text === "string" ? content.text : "";
+    out.push({
+      seq: ++seq,
+      runId: turnId,
+      role,
+      content: { ...content, meta: { openai: { item_id: item.id ?? null, type: item.type } } },
+      tokensEst: Math.max(1, Math.ceil(text.length / 4)),
+      createdAt: at(turnId),
+    });
+  };
+  for (const item of items) {
+    const turnId = typeof item.turn_id === "string" ? item.turn_id : null;
+    switch (item.type) {
+      case "message": {
+        const text = textOf(item.content);
+        if (!text.trim()) break;
+        msg(item.role === "assistant" ? "assistant" : "user", { text }, turnId, item);
+        break;
+      }
+      case "function_call": {
+        const callId = String(item.call_id ?? item.id);
+        const args = typeof item.arguments === "string" ? safeParse(item.arguments) : (item.arguments ?? {});
+        callNames.set(callId, String(item.name));
+        msg("assistant", { toolCalls: [{ id: callId, name: String(item.name), argumentsJson: JSON.stringify(args), args }] }, turnId, item);
+        break;
+      }
+      case "function_call_output": {
+        const callId = String(item.call_id);
+        if (!callNames.has(callId) || answered.has(callId)) break;
+        answered.add(callId);
+        const failed = item.status === "failed" || (item.error !== null && item.error !== undefined);
+        const text = failed ? String(item.error ?? "failed") : textOf(item.output);
+        msg("tool", { toolCallId: callId, toolName: callNames.get(callId), text, isError: failed }, turnId, item);
+        break;
+      }
+      case "mcp_call":
+      case "command_execution": {
+        const callId = String(item.id);
+        const name = item.type === "mcp_call" ? `${String(item.server_label)}__${String(item.name)}` : "bash";
+        const args = item.type === "mcp_call" ? (typeof item.arguments === "string" ? safeParse(item.arguments) : (item.arguments ?? {})) : { command: item.command };
+        callNames.set(callId, name);
+        msg("assistant", { toolCalls: [{ id: callId, name, argumentsJson: JSON.stringify(args), args }] }, turnId, item);
+        const failed = item.status === "failed" || (item.type === "mcp_call" && item.error !== null && item.error !== undefined);
+        const output = item.type === "mcp_call" ? (failed ? item.error : item.output) : item.output;
+        msg("tool", { toolCallId: callId, toolName: name, text: typeof output === "string" ? output : JSON.stringify(output ?? null), isError: failed }, turnId, item);
+        answered.add(callId);
+        break;
+      }
+      default:
+        // reasoning, web_search_call, subagent and computer-use items carry nothing the model needs to continue.
+        break;
+    }
+  }
+  // A call with no result (pending when exported) gets one, so the history is valid for every provider.
+  for (const [callId, name] of callNames) {
+    if (answered.has(callId)) continue;
+    const idx = out.findIndex((m) => ((m.content as Json).toolCalls as Json[] | undefined)?.some((c) => c.id === callId));
+    const call = out[idx]!;
+    out.splice(idx + 1, 0, {
+      seq: 0,
+      runId: call.runId,
+      role: "tool",
+      content: { toolCallId: callId, toolName: name, text: "The call had no result when the session was imported.", isError: true, meta: { openai: { synthetic: true } } },
+      tokensEst: 10,
+      createdAt: call.createdAt,
+    });
+  }
+  out.forEach((m, i) => (m.seq = i + 1));
+  return out;
+}
+
+function safeParse(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return { _raw: s };
+  }
+}
+
+function environmentFor(env: Json | undefined, what: string, warnings: string[]): Json {
+  if (!env || env.type === "none") return { type: "none" };
+  if (env.type === "openai_hosted") {
+    const net = (env.network ?? {}) as Json;
+    if (net.access && net.access !== "enabled") {
+      warnings.push(`${what}: network access '${String(net.access)}' is not enforced: camelRun's sandbox has no egress allowlist, so the imported session has network access`);
+    }
+    if ((Array.isArray(env.files) && env.files.length) || (Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) {
+      warnings.push(`${what}: environment files, skills and plugins were not copied`);
+    }
+    return { type: "openai_hosted", network: { access: "enabled" } };
+  }
+  warnings.push(`${what}: ${String(env.type)} environment imported as 'none'`);
+  return { type: "none" };
+}
+
+function artifactPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const p = raw.replace(/^\/+/, "").replace(/^workspace\//, "");
+  if (!p || p.length > 1024 || p.split("/").some((seg) => seg === ".." || seg === "") || /[\0\r\n]/.test(p)) return null;
+  return p;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function upstreamFailure(err: unknown): string {
+  if (err instanceof UpstreamError) return err.status === 0 ? `${err.what}: api.openai.com could not be reached` : err.message;
+  if (err instanceof OpenAICompatError) return err.message;
+  return "unexpected error";
+}
+
+export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
+  const key = body.openai_api_key;
+  if (typeof key !== "string" || key.length < 20 || key.length > 512 || /[\s\0-\x1f\x7f]/.test(key)) {
+    throw invalid("`openai_api_key` must be an OpenAI API key.", "openai_api_key");
+  }
+  const extra: Record<string, string> = {};
+  for (const [field, header] of [["organization", "OpenAI-Organization"], ["project", "OpenAI-Project"]] as const) {
+    const v = body[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(v)) throw invalid(`\`${field}\` must be an OpenAI ${field} id.`, field);
+    extra[header] = v;
+  }
+  const include = (body.include ?? {}) as Json;
+  const want = (k: string) => include[k] !== false;
+  const dryRun = body.dry_run === true;
+  const maxSessions = body.max_sessions === undefined ? 100 : Number(body.max_sessions);
+  if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 1000) throw invalid("`max_sessions` must be 1..1000.", "max_sessions");
+  let sessionIds: string[] | null = null;
+  if (body.session_ids !== undefined) {
+    if (!Array.isArray(body.session_ids) || body.session_ids.length > 1000 || body.session_ids.some((s) => !safeId(s))) {
+      throw invalid("`session_ids` must be an array of session ids.", "session_ids");
+    }
+    sessionIds = body.session_ids as string[];
+  }
+
+  const api = upstream(openaiApiBase(ctx.env as unknown as Parameters<typeof openaiApiBase>[0]), key, extra);
+  const warnings: string[] = [];
+  const reentry: Json[] = [];
+  const report: Json = {
+    object: "camelrun.import",
+    id: randomId("import", 8),
+    dry_run: dryRun,
+    agents: { imported: [] as string[], skipped: [] as Json[] },
+    sessions: { imported: [] as Json[], skipped: [] as Json[] },
+    automations: { imported: [] as string[], skipped: [] as Json[] },
+    vaults: [] as Json[],
+    needs_reentry: reentry,
+    assistants: { importable: false, reason: "The Assistants API was shut down on 2026-08-26; its threads and assistants can no longer be exported." },
+    warnings,
+  };
+  const agents = report.agents as { imported: string[]; skipped: Json[] };
+  const sessions = report.sessions as { imported: Json[]; skipped: Json[] };
+  const automations = report.automations as { imported: string[]; skipped: Json[] };
+
+  // Probe the key once, so a wrong key is one clear error and not a report full of 401s.
+  try {
+    await api.get(`/agents?limit=1`);
+  } catch (err) {
+    if (err instanceof UpstreamError && (err.status === 401 || err.status === 403)) {
+      throw new OpenAICompatError(400, "invalid_request_error", `OpenAI rejected the key (HTTP ${err.status}).`, "openai_key_rejected", "openai_api_key");
+    }
+    throw new OpenAICompatError(502, "server_error", upstreamFailure(err), "openai_unavailable");
+  }
+
+  // -- Agents --
+  if (want("agents")) {
+    let list: Json[] = [];
+    try {
+      list = await listAll(api, "/agents", "&order=asc");
+    } catch (err) {
+      warnings.push(`agents: ${upstreamFailure(err)}`);
+    }
+    for (const a of list) {
+      const id = safeId(a.id);
+      if (!id) {
+        agents.skipped.push({ id: a.id ?? null, reason: "invalid id" });
+        continue;
+      }
+      const cfg = importableConfig(a, `agent ${id}`, warnings, reentry);
+      if (dryRun) {
+        agents.imported.push(id);
+        continue;
+      }
+      try {
+        const { written } = await createAgentDoc(
+          ctx,
+          { ...cfg, name: a.name ?? null, metadata: a.metadata ?? {} },
+          { id, createdAtMs: typeof a.created_at === "number" ? a.created_at * 1000 : undefined },
+        );
+        if (written) agents.imported.push(id);
+        else agents.skipped.push({ id, reason: "an agent with this id already exists in camelRun" });
+      } catch (err) {
+        agents.skipped.push({ id, reason: upstreamFailure(err) });
+      }
+    }
+  }
+
+  // -- Sessions (with history and artifacts) --
+  const importedSessions = new Set<string>();
+  if (want("sessions")) {
+    let list: Json[] = [];
+    try {
+      if (sessionIds) {
+        for (const sid of sessionIds) list.push((await api.get(`/agents/sessions/${encodeURIComponent(sid)}`)) as Json);
+      } else {
+        list = (await listAll(api, "/agents/sessions", "&order=asc")).slice(0, maxSessions);
+      }
+    } catch (err) {
+      warnings.push(`sessions: ${upstreamFailure(err)}`);
+    }
+    let artifactBytes = 0;
+    for (const s of list) {
+      const id = safeId(s.id);
+      if (!id) {
+        sessions.skipped.push({ id: s.id ?? null, reason: "invalid id" });
+        continue;
+      }
+      const what = `session ${id}`;
+      try {
+        const [items, turns] = await Promise.all([
+          listAll(api, `/agents/sessions/${id}/items`, "&order=asc"),
+          listAll(api, `/agents/sessions/${id}/turns`, "&order=asc").catch(() => [] as Json[]),
+        ]);
+        const turnTimes = new Map<string, number>();
+        for (const t of turns) if (typeof t.id === "string" && typeof t.created_at === "number") turnTimes.set(t.id, t.created_at * 1000);
+        const createdMs = typeof s.created_at === "number" ? s.created_at * 1000 : Date.now();
+        const history = itemsToHistory(items, turnTimes, createdMs);
+        if (s.status === "in_progress" || s.status === "requires_action") {
+          warnings.push(`${what}: was ${String(s.status)} in OpenAI; it is imported idle with its history so far`);
+        }
+        const sAgent = (s.agent ?? {}) as Json;
+        const cfg = importableConfig(sAgent, what, warnings, reentry);
+        if (Array.isArray(s.vault_ids) && s.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vaults are not supported)`);
+        const spend = (s.spend_control ?? null) as Json | null;
+        if (dryRun) {
+          sessions.imported.push({ id, items: items.length, history_messages: history.length, turns: turns.length });
+          importedSessions.add(id);
+          continue;
+        }
+        const doc = await createSessionDoc(
+          ctx,
+          {
+            agent: cfg,
+            environment: environmentFor(s.environment as Json | undefined, what, warnings),
+            metadata: s.metadata ?? {},
+            ...(spend && typeof spend.limit === "number" ? { spend_control: { limit: spend.limit } } : {}),
+          },
+          {
+            id,
+            createdAtMs: createdMs,
+            imported: true,
+            agentId: safeId(sAgent.id) ?? randomId("agent", 12),
+            agentName: typeof sAgent.name === "string" ? sAgent.name : null,
+          },
+        );
+        for (let i = 0; i < history.length; i += IMPORT_CHUNK) {
+          await v2(ctx, "POST", `/v2/agents/${doc.camel.agentId}/import-history`, { messages: history.slice(i, i + IMPORT_CHUNK), append: i > 0 });
+        }
+        let artifacts = 0;
+        if (want("artifacts")) {
+          const arts = await listAll(api, `/agents/sessions/${id}/artifacts`).catch((err) => {
+            warnings.push(`${what}: artifacts: ${upstreamFailure(err)}`);
+            return [] as Json[];
+          });
+          let repoId: string | null = null;
+          for (const art of arts) {
+            const path = artifactPath(art.path);
+            const artId = safeId(art.id);
+            if (!path || !artId) {
+              warnings.push(`${what}: artifact with an unusable path skipped`);
+              continue;
+            }
+            const size = typeof art.size_bytes === "number" ? art.size_bytes : 0;
+            if (size > MAX_ARTIFACT_BYTES || artifactBytes + size > MAX_ARTIFACT_TOTAL) {
+              warnings.push(`${what}: artifact ${path} skipped (over the import size limits)`);
+              continue;
+            }
+            try {
+              const bytes = (await api.get(`/agents/sessions/${id}/artifacts/${artId}/content`, { binary: true })) as Uint8Array;
+              artifactBytes += bytes.byteLength;
+              repoId ??= (await v2<{ repoId: string }>(ctx, "PUT", `/v2/agents/${doc.camel.agentId}/repo`)).repoId;
+              await v2(ctx, "POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, {
+                message: `import artifact ${path} from OpenAI`,
+                puts: [{ path, base64: bytesToBase64(bytes) }],
+              });
+              artifacts++;
+            } catch (err) {
+              warnings.push(`${what}: artifact ${path}: ${upstreamFailure(err)}`);
+            }
+          }
+        }
+        importedSessions.add(id);
+        sessions.imported.push({ id, items: items.length, history_messages: history.length, turns: turns.length, artifacts });
+      } catch (err) {
+        sessions.skipped.push({ id, reason: upstreamFailure(err) });
+      }
+    }
+  }
+
+  // -- Automations that target an imported session --
+  if (want("automations")) {
+    const list = await listAll(api, "/agents/automations", "&order=asc").catch((err) => {
+      warnings.push(`automations: ${upstreamFailure(err)}`);
+      return [] as Json[];
+    });
+    for (const a of list) {
+      const target = (a.target ?? {}) as Json;
+      const id = safeId(a.id);
+      if (target.type !== "existing_session" || !importedSessions.has(String(target.session_id))) {
+        automations.skipped.push({ id: a.id ?? null, reason: "only automations that target an imported existing session are imported" });
+        continue;
+      }
+      if (dryRun) {
+        automations.imported.push(String(id));
+        continue;
+      }
+      const res = await Promise.resolve(ctx
+        .internal(
+          new Request(`${ctx.origin}/openai/v1/agents/automations`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${ctx.bearer}`, "content-type": "application/json" },
+            body: JSON.stringify({
+              name: a.name,
+              type: a.type,
+              ...(a.type === "periodic" ? { expression: a.expression, timezone: a.timezone } : { run_at: a.run_at }),
+              target: { type: "existing_session", session_id: target.session_id, instructions: target.instructions },
+              metadata: a.metadata ?? {},
+            }),
+          }),
+          ctx.env,
+          ctx.exec,
+        ))
+        .catch(() => null);
+      const created = res && res.ok ? ((await res.json()) as Json) : null;
+      if (created?.id) automations.imported.push(String(created.id));
+      else automations.skipped.push({ id: a.id ?? null, reason: `could not be created (HTTP ${res?.status ?? 0})` });
+    }
+  }
+
+  // -- Vaults: listed so their secrets can be entered again; values never leave OpenAI. --
+  if (want("vaults")) {
+    const vaults = await listAll(api, "/vaults").catch((err) => {
+      warnings.push(`vaults: ${upstreamFailure(err)}`);
+      return [] as Json[];
+    });
+    for (const v of vaults) {
+      const vid = safeId(v.id);
+      const creds = vid
+        ? await listAll(api, `/vaults/${vid}/credentials`).catch(() => [] as Json[])
+        : [];
+      (report.vaults as Json[]).push({
+        id: v.id ?? null,
+        name: v.name ?? null,
+        needs_reentry: true,
+        credentials: creds.map((cr) => ({
+          id: cr.id ?? null,
+          name: cr.name ?? null,
+          type: (cr.auth as Json | undefined)?.type ?? null,
+          mcp_server_url: (cr.auth as Json | undefined)?.mcp_server_url ?? null,
+        })),
+      });
+    }
+  }
+  return report;
+}

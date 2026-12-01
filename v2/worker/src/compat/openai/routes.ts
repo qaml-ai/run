@@ -1,0 +1,1104 @@
+/**
+ * OpenAI Agents API compatibility layer (beta `agents=v1`), mounted at `/openai/v1/*`.
+ *
+ * Point the official SDK at camelRun and keep the rest of the code:
+ *   new OpenAI({ baseURL: "https://run.camelai.com/openai/v1", apiKey: process.env.CAMELRUN_API_KEY })
+ *   OpenAI(base_url="https://run.camelai.com/openai/v1", api_key=os.environ["CAMELRUN_API_KEY"])
+ *
+ * Coverage and mapping: v2/docs/compat/openai-agents.md. Writes that start or change work go through the worker's own
+ * `/v2` routes (`internal`), so admission, billing, concurrency slots and validation stay in one place. Reads use the
+ * Durable Object stubs of the tenant's own objects. Nothing returned here includes MCP credentials.
+ */
+import { Hono, type Context } from "hono";
+import { getAgentStub } from "../../agent-do.ts";
+import { assertTenantScope, authenticateRequest } from "../../auth.ts";
+import { openSecret, randomId, sealSecret } from "../../crypto.ts";
+import { getTenantStub } from "../../tenant-do.ts";
+import type { AuthContext, Env, RunRecord } from "../../types.ts";
+import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
+import { importFromOpenAI } from "./importer.ts";
+import {
+  applyConfig,
+  camelAgentBody,
+  defaultConfig,
+  environmentInfo,
+  ItemBuilder,
+  nowSec,
+  normalizeHostedEnvironment,
+  normalizeMetadata,
+  pageOf,
+  promptFromInput,
+  requiredActions,
+  requireModel,
+  sumUsage,
+  toolNameSets,
+  toolResultAnswer,
+  turnFromHistory,
+  turnFromRun,
+  type AgentConfigShape,
+  type EnvironmentResource,
+  type HistoryMessage,
+  type Json,
+  type McpSecrets,
+  type PendingInput,
+} from "./mapping.ts";
+import { sessionEventStream, type StreamState } from "./stream.ts";
+
+export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
+
+const KIND_AGENT = "agent";
+const KIND_SESSION = "session";
+const KIND_ENV = "environment";
+const KIND_AUTOMATION = "automation";
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_EVENTS_PER_POST = 16;
+const STREAM_MAX_MS = 30 * 60_000;
+const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
+
+export interface Ctx {
+  env: Env;
+  exec: ExecutionContext;
+  auth: AuthContext;
+  bearer: string;
+  origin: string;
+  tenant: ReturnType<typeof getTenantStub>;
+  internal: InternalFetch;
+}
+
+type C = Context<{ Bindings: Env }>;
+
+// ---- Documents ----
+
+export interface AgentDoc extends Json {
+  id: string;
+  name: string | null;
+  metadata: Record<string, string>;
+  config: AgentConfigShape;
+  sealed: string | null;
+  version: number;
+  versions: Array<{ version: number; updated_at: number; config: AgentConfigShape }>;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SessionDoc extends Json {
+  id: string;
+  created_at: number;
+  agent_id: string;
+  agent_name: string | null;
+  config: AgentConfigShape;
+  sealed: string | null;
+  environment: EnvironmentResource | { type: "none" };
+  metadata: Record<string, string>;
+  spend_limit: number | null;
+  review: string;
+  prompt_cache_options: Json | null;
+  camel: { agentId: string; key: string };
+  last_active_at: number;
+  /** Costs of turns that ended, by run id (camelRun keeps a record of the last 64 runs; this keeps the sum). */
+  costs: Record<string, number>;
+  /** Recent `Idempotency-Key`s of tool results (the first one wins). */
+  seen_keys: Array<[string, number]>;
+  imported?: boolean;
+}
+
+// ---- Context and helpers ----
+
+function bearerFrom(req: Request): string | null {
+  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
+  return m?.[1] ?? null;
+}
+
+async function context(c: C, internal: InternalFetch): Promise<Ctx> {
+  const token = bearerFrom(c.req.raw);
+  if (!token) {
+    throw new OpenAICompatError(401, "authentication_error", "You didn't provide an API key. Send a camelRun API key as `Authorization: Bearer cr_live_...`.", "invalid_api_key");
+  }
+  // Only the bearer travels on: an X-Admin-Key or X-Tenant-Id sent to the facade is ignored.
+  let auth: AuthContext;
+  try {
+    auth = await authenticateRequest(c.env, new Request(c.req.url, { headers: { authorization: `Bearer ${token}` } }));
+  } catch {
+    throw new OpenAICompatError(401, "authentication_error", "Incorrect API key provided. Use a camelRun API key.", "invalid_api_key");
+  }
+  if (auth.kind === "agent") {
+    throw new OpenAICompatError(403, "permission_error", "Use a tenant API key (cr_live_...); agent tokens cannot use the Agents API.", "insufficient_permissions");
+  }
+  assertTenantScope(auth);
+  return {
+    env: c.env,
+    exec: c.executionCtx as unknown as ExecutionContext,
+    auth,
+    bearer: token,
+    origin: new URL(c.req.url).origin,
+    tenant: getTenantStub(c.env, auth.tenantId),
+    internal,
+  };
+}
+
+/** Calls one of the worker's own `/v2` routes as the same tenant credential. */
+export async function v2<T = Json>(ctx: Ctx, method: string, path: string, body?: unknown): Promise<T> {
+  const req = new Request(`${ctx.origin}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${ctx.bearer}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const res = await ctx.internal(req, ctx.env, ctx.exec);
+  const text = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok) {
+    const err = (parsed as { error?: { code?: string; message?: string } } | null)?.error;
+    throw new OpenAICompatError(res.status, typeForStatus(res.status), err?.message ?? `camelRun returned ${res.status}`, err?.code ?? null);
+  }
+  return parsed as T;
+}
+
+async function readBody(c: C): Promise<Json> {
+  const len = Number(c.req.header("content-length") ?? 0);
+  if (len > MAX_BODY_BYTES) throw new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
+  const text = await c.req.text();
+  if (text.length > MAX_BODY_BYTES) throw new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
+  if (!text.trim()) return {};
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw invalid("We could not parse the JSON body of your request.");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw invalid("The request body must be a JSON object.");
+  return body as Json;
+}
+
+function listQuery(c: C): { after: string | null; limit: number; order: "asc" | "desc" } {
+  const rawLimit = c.req.query("limit");
+  const limit = rawLimit === undefined ? 20 : Number(rawLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw invalid("`limit` must be an integer from 1 to 100.", "limit");
+  const order = c.req.query("order") ?? "desc";
+  if (order !== "asc" && order !== "desc") throw invalid("`order` must be asc or desc.", "order");
+  return { after: c.req.query("after") || null, limit, order };
+}
+
+function listOf(data: Json[], hasMore: boolean): Json {
+  return {
+    object: "list",
+    data,
+    first_id: (data[0]?.id as string | undefined) ?? null,
+    last_id: (data[data.length - 1]?.id as string | undefined) ?? null,
+    has_more: hasMore,
+  };
+}
+
+async function sealSecrets(ctx: Ctx, secrets: McpSecrets): Promise<string | null> {
+  if (Object.keys(secrets).length === 0) return null;
+  return sealSecret(JSON.stringify(secrets), ctx.env.VAULT_SECRET);
+}
+
+async function openSecrets(ctx: Ctx, sealed: string | null): Promise<McpSecrets> {
+  if (!sealed) return {};
+  return JSON.parse(await openSecret(sealed, ctx.env.VAULT_SECRET)) as McpSecrets;
+}
+
+// ---- Agents ----
+
+export function renderAgent(doc: AgentDoc): Json {
+  return {
+    id: doc.id,
+    object: "agent",
+    created_at: nowSec(doc.created_at),
+    updated_at: nowSec(doc.updated_at),
+    name: doc.name,
+    metadata: doc.metadata,
+    ...doc.config,
+  };
+}
+
+async function loadAgent(ctx: Ctx, id: string): Promise<AgentDoc> {
+  const doc = (await ctx.tenant.openaiDocGet(KIND_AGENT, id)) as AgentDoc | null;
+  if (!doc) throw notFound("agent", id);
+  return doc;
+}
+
+function param(c: C, name: string): string {
+  const v = c.req.param(name);
+  if (!v) throw invalid(`Missing path parameter ${name}.`);
+  return v;
+}
+
+const RESERVED_AGENT_IDS = new Set(["sessions", "environments", "automations"]);
+
+function agentParam(c: C): string {
+  const id = c.req.param("id") ?? "";
+  if (RESERVED_AGENT_IDS.has(id) || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw notFound("agent", id);
+  return id;
+}
+
+function agentName(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string" || raw.length > 256) throw invalid("`name` must be a string of at most 256 characters.", "name");
+  return raw;
+}
+
+export async function createAgentDoc(ctx: Ctx, body: Json, opts?: { id?: string; createdAtMs?: number }): Promise<{ doc: AgentDoc; written: boolean }> {
+  const model = requireModel(body.model);
+  const { config, secrets } = applyConfig(body, defaultConfig(model), {}, ctx.env);
+  const now = Date.now();
+  const doc: AgentDoc = {
+    id: opts?.id ?? randomId("agent", 12),
+    name: agentName(body.name),
+    metadata: normalizeMetadata(body.metadata),
+    config,
+    sealed: await sealSecrets(ctx, secrets),
+    version: 1,
+    versions: [],
+    created_at: opts?.createdAtMs ?? now,
+    updated_at: opts?.createdAtMs ?? now,
+  };
+  const res = await ctx.tenant.openaiDocPut(KIND_AGENT, doc.id, doc, { ifAbsent: true, createdAt: doc.created_at });
+  return { doc, written: res.written };
+}
+
+// ---- Environments ----
+
+async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string): Promise<EnvironmentResource | { type: "none" }> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid("`environment` is required: { type: 'none' } or { type: 'openai_hosted', ... }.", param);
+  const env = raw as Json;
+  if (env.type === "none") return { type: "none" };
+  if (env.type === "self_hosted") throw unsupported("self_hosted environments (camelRun runs tools in its own sandbox)", `${param}.type`);
+  if (env.type !== "openai_hosted") throw invalid("`environment.type` must be none or openai_hosted.", `${param}.type`);
+  if (typeof env.environment_id === "string") {
+    const stored = await ctx.tenant.openaiDocGet(KIND_ENV, env.environment_id);
+    if (!stored) throw notFound("environment", env.environment_id);
+    return stored.environment as EnvironmentResource;
+  }
+  return normalizeHostedEnvironment(env, randomId("env", 12), param);
+}
+
+// ---- Sessions ----
+
+async function loadSession(ctx: Ctx, id: string): Promise<SessionDoc> {
+  const doc = (await ctx.tenant.openaiDocGet(KIND_SESSION, id)) as SessionDoc | null;
+  if (!doc) throw notFound("session", id);
+  return doc;
+}
+
+async function saveSession(ctx: Ctx, doc: SessionDoc): Promise<void> {
+  await ctx.tenant.openaiDocPut(KIND_SESSION, doc.id, doc, { parent: doc.agent_id, createdAt: doc.created_at });
+}
+
+function stubOf(ctx: Ctx, doc: SessionDoc) {
+  return getAgentStub(ctx.env, doc.camel.agentId);
+}
+
+export async function readState(ctx: Ctx, doc: SessionDoc): Promise<StreamState> {
+  const stub = stubOf(ctx, doc);
+  const [runState, pendingRuns] = await Promise.all([stub.getRunState(), stub.getRunsWithPendingInputs()]);
+  const pending: PendingInput[] = [];
+  for (const run of pendingRuns) {
+    for (const inp of run.inputs ?? []) {
+      if (inp.status === "pending") pending.push({ id: inp.id, runId: inp.runId, toolCallId: inp.toolCallId, kind: inp.kind, prompt: inp.prompt as Json });
+    }
+  }
+  return { runs: runState.runs as RunRecord[], pending, activeRunId: runState.activeRunId };
+}
+
+function consumedUsd(doc: SessionDoc, runs: RunRecord[]): number {
+  const costs = { ...doc.costs };
+  for (const r of runs) costs[r.id] = r.usage?.costUsd ?? 0;
+  return Object.values(costs).reduce((a, b) => a + b, 0);
+}
+
+function busy(state: StreamState): boolean {
+  return Boolean(state.activeRunId) || state.runs.some((r) => r.status === "running" || r.status === "queued");
+}
+
+export function renderSession(doc: SessionDoc, state: StreamState): Json {
+  const actions = requiredActions(state.pending);
+  const consumed = consumedUsd(doc, state.runs);
+  let status = "idle";
+  if (actions.length > 0) status = "requires_action";
+  else if (busy(state)) status = "in_progress";
+  else if (doc.spend_limit !== null && consumed >= doc.spend_limit) status = "budget_reached";
+  const lastRun = state.runs.reduce((m, r) => Math.max(m, r.endedAt ?? r.startedAt), 0);
+  return {
+    id: doc.id,
+    object: "agent.session",
+    agent: {
+      id: doc.agent_id,
+      name: doc.agent_name,
+      ...doc.config,
+    },
+    created_at: nowSec(doc.created_at),
+    environment: doc.environment,
+    error: null,
+    last_active_at: nowSec(Math.max(doc.last_active_at, lastRun)),
+    metadata: doc.metadata,
+    required_actions: actions,
+    spend_control: { consumed: Number(consumed.toFixed(6)), limit: doc.spend_limit },
+    status,
+    usage: sumUsage(state.runs),
+    vault_ids: [],
+    review: doc.review,
+    prompt_cache_options: doc.prompt_cache_options,
+  };
+}
+
+/** Records the cost of ended turns, so `spend_control.consumed` survives camelRun's 64-run window. */
+async function settleCosts(ctx: Ctx, doc: SessionDoc, state: StreamState): Promise<void> {
+  let changed = false;
+  for (const r of state.runs) {
+    if ((r.status === "completed" || r.status === "failed" || r.status === "cancelled") && doc.costs[r.id] === undefined) {
+      doc.costs[r.id] = r.usage?.costUsd ?? 0;
+      changed = true;
+    }
+  }
+  if (changed) await saveSession(ctx, doc).catch(() => {});
+}
+
+async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean): Promise<{ id: string }> {
+  const secrets = await openSecrets(ctx, doc.sealed);
+  const body = camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource);
+  const res = await v2<{ id: string; created: boolean }>(ctx, "PUT", `/v2/agents/${encodeURIComponent(doc.camel.key)}`, body);
+  if (created && !res.created) {
+    throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
+  }
+  return res;
+}
+
+export async function readAllHistory(ctx: Ctx, doc: SessionDoc): Promise<HistoryMessage[]> {
+  const stub = stubOf(ctx, doc);
+  const out: HistoryMessage[] = [];
+  let after = 0;
+  for (let page = 0; page < 200; page++) {
+    const res = await stub.getHistory({ after, limit: 500 });
+    for (const m of res.messages) out.push(m as unknown as HistoryMessage);
+    if (res.messages.length < 500 || res.nextAfter <= after) break;
+    after = res.nextAfter;
+  }
+  return out;
+}
+
+async function sessionItems(ctx: Ctx, doc: SessionDoc): Promise<{ items: Json[]; history: HistoryMessage[] }> {
+  const history = await readAllHistory(ctx, doc);
+  const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
+  const builder = new ItemBuilder(functionNames, mcpLabels);
+  for (const m of history) builder.add(m);
+  return { items: builder.items.map((b) => b.item), history };
+}
+
+async function sessionTurns(ctx: Ctx, doc: SessionDoc, state: StreamState, history: HistoryMessage[]): Promise<Json[]> {
+  const byId = new Map<string, Json>();
+  const spans = new Map<string, { first: number; last: number }>();
+  for (const m of history) {
+    if (!m.runId) continue;
+    const s = spans.get(m.runId) ?? { first: m.createdAt, last: m.createdAt };
+    s.first = Math.min(s.first, m.createdAt);
+    s.last = Math.max(s.last, m.createdAt);
+    spans.set(m.runId, s);
+  }
+  for (const [id, s] of spans) byId.set(id, turnFromHistory(id, doc.id, doc.agent_id, s.first, s.last));
+  for (const r of state.runs) byId.set(r.id, turnFromRun(r, doc.id, doc.agent_id));
+  return [...byId.values()].sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
+}
+
+async function startTurn(ctx: Ctx, doc: SessionDoc, state: StreamState, prompt: string, idempotencyKey: string | undefined): Promise<RunRecord> {
+  if (requiredActions(state.pending).length > 0) {
+    throw invalid("The session is waiting for function results: send agent.session.input.tool_result for each required action (or cancel) first.", "events", "session_requires_action");
+  }
+  const consumed = consumedUsd(doc, state.runs);
+  if (doc.spend_limit !== null && consumed >= doc.spend_limit) {
+    throw invalid(`The session has reached its spend limit (${doc.spend_limit}).`, "spend_control", "session_budget_exceeded");
+  }
+  const steer = busy(state);
+  const format = doc.config.text.format;
+  const body: Json = {
+    prompt,
+    wait: false,
+    whileRunning: steer ? "steer" : "queue",
+    ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(!steer && format.type === "json_schema" ? { outputSchema: format.schema } : {}),
+    ...(!steer && doc.spend_limit !== null ? { spendLimitUsd: Math.max(0, doc.spend_limit - consumed) } : {}),
+  };
+  const run = await v2<RunRecord>(ctx, "POST", `/v2/agents/${doc.camel.agentId}/runs`, body);
+  doc.last_active_at = Date.now();
+  return run;
+}
+
+function parseEnvironmentAndAgent(body: Json) {
+  if (body.vault_ids !== undefined && body.vault_ids !== null && !(Array.isArray(body.vault_ids) && body.vault_ids.length === 0)) {
+    throw unsupported("Vaults (vault_ids)", "vault_ids");
+  }
+  if (body.review !== undefined && body.review !== "none") throw unsupported("review 'auto_review'", "review");
+}
+
+function spendLimitOf(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  const limit = (raw as Json).limit;
+  if (limit === null || limit === undefined) return null;
+  if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 0 || limit > 1_000_000) {
+    throw invalid("`spend_control.limit` must be a non-negative number (USD) or null.", "spend_control.limit");
+  }
+  return limit;
+}
+
+export async function createSessionDoc(
+  ctx: Ctx,
+  body: Json,
+  opts?: { id?: string; createdAtMs?: number; imported?: boolean; agentId?: string; agentName?: string | null },
+): Promise<SessionDoc> {
+  parseEnvironmentAndAgent(body);
+  const environment = await resolveEnvironment(ctx, body.environment, "environment");
+  let base: AgentConfigShape;
+  let baseSecrets: McpSecrets = {};
+  let agentId: string;
+  let agentNameValue: string | null = null;
+  if (opts?.agentId) {
+    // An imported session keeps the id of the OpenAI agent it was created from; its config is its own copy.
+    const inline = (body.agent ?? {}) as Json;
+    base = defaultConfig(requireModel(inline.model, "agent.model"));
+    agentId = opts.agentId;
+    agentNameValue = opts.agentName ?? null;
+  } else if (body.agent_id !== undefined) {
+    if (typeof body.agent_id !== "string") throw invalid("`agent_id` must be a string.", "agent_id");
+    const agent = await loadAgent(ctx, body.agent_id);
+    base = agent.config;
+    baseSecrets = await openSecrets(ctx, agent.sealed);
+    agentId = agent.id;
+    agentNameValue = agent.name;
+  } else {
+    const inline = body.agent as Json | undefined;
+    if (!inline || typeof inline !== "object") throw invalid("Pass `agent_id` or an inline `agent` with a `model`.", "agent");
+    base = defaultConfig(requireModel(inline.model, "agent.model"));
+    agentId = randomId("agent", 12);
+  }
+  let config = base;
+  let secrets = baseSecrets;
+  if (body.agent !== undefined && body.agent !== null) {
+    if (typeof body.agent !== "object" || Array.isArray(body.agent)) throw invalid("`agent` must be an object.", "agent");
+    const applied = applyConfig(body.agent as Json, base, baseSecrets, ctx.env, "agent.");
+    config = applied.config;
+    secrets = applied.secrets;
+  }
+  const id = opts?.id ?? randomId("sess", 12);
+  const now = opts?.createdAtMs ?? Date.now();
+  const doc: SessionDoc = {
+    id,
+    created_at: now,
+    agent_id: agentId,
+    agent_name: agentNameValue,
+    config,
+    sealed: await sealSecrets(ctx, secrets),
+    environment,
+    metadata: normalizeMetadata(body.metadata),
+    spend_limit: spendLimitOf(body.spend_control),
+    review: "none",
+    prompt_cache_options: (body.prompt_cache_options as Json | null | undefined) ?? null,
+    camel: { agentId: "", key: `oai_${id}` },
+    last_active_at: now,
+    costs: {},
+    seen_keys: [],
+    ...(opts?.imported ? { imported: true } : {}),
+  };
+  if (await ctx.tenant.openaiDocGet(KIND_SESSION, id)) {
+    throw new OpenAICompatError(409, "conflict_error", `Session '${id}' already exists.`, "session_exists");
+  }
+  const agent = await pushSessionAgent(ctx, doc, true);
+  doc.camel.agentId = agent.id;
+  await saveSession(ctx, doc);
+  return doc;
+}
+
+function streamDeps(ctx: Ctx, doc: SessionDoc) {
+  const stub = stubOf(ctx, doc);
+  const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
+  return {
+    sessionId: doc.id,
+    facadeAgentId: doc.agent_id,
+    functionNames,
+    mcpLabels,
+    connect: async () => {
+      const res = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
+      return res.status === 101 ? (res.webSocket ?? null) : null;
+    },
+    readState: () => readState(ctx, doc),
+    readHistory: async (opts: { after?: number; before?: number; limit: number }) => {
+      const res = await stub.getHistory(opts);
+      return { messages: res.messages as unknown as HistoryMessage[] };
+    },
+    renderSession: async (state: StreamState) => {
+      await settleCosts(ctx, doc, state);
+      return renderSession(doc, state);
+    },
+  };
+}
+
+// ---- Artifacts (files a turn changed in the session's repository) ----
+
+function artifactId(runId: string, path: string): string {
+  const bytes = new TextEncoder().encode(`${runId}\n${path}`);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return `art_${btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
+}
+
+function parseArtifactId(id: string): { runId: string; path: string } | null {
+  if (!id.startsWith("art_") || id.length > 2048) return null;
+  try {
+    const b64 = id.slice(4).replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+    const text = new TextDecoder().decode(Uint8Array.from(bin, (ch) => ch.charCodeAt(0)));
+    const sep = text.indexOf("\n");
+    if (sep <= 0) return null;
+    const path = text.slice(sep + 1);
+    if (!path || path.startsWith("/") || path.split("/").includes("..")) return null;
+    return { runId: text.slice(0, sep), path };
+  } catch {
+    return null;
+  }
+}
+
+async function sessionRepo(ctx: Ctx, doc: SessionDoc): Promise<string> {
+  const repo = await v2<{ repoId: string }>(ctx, "PUT", `/v2/agents/${doc.camel.agentId}/repo`);
+  return repo.repoId;
+}
+
+async function readRepoFile(ctx: Ctx, repoId: string, path: string): Promise<{ size: number; content: string | null; base64: string | null; binary: boolean } | null> {
+  try {
+    return await v2(ctx, "GET", `/v2/repos/${encodeURIComponent(repoId)}/files?path=${encodeURIComponent(path)}`);
+  } catch (err) {
+    if (err instanceof OpenAICompatError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+async function listArtifacts(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
+  const state = await readState(ctx, doc);
+  const changed = state.runs.filter((r) => (r.filesChanged ?? []).length > 0);
+  if (changed.length === 0) return [];
+  const repoId = await sessionRepo(ctx, doc);
+  const out: Json[] = [];
+  const deleted = new Set((doc.deleted_artifacts as string[] | undefined) ?? []);
+  for (const r of changed) {
+    for (const path of r.filesChanged.slice(0, 200)) {
+      const id = artifactId(r.id, path);
+      if (deleted.has(id)) continue;
+      const file = await readRepoFile(ctx, repoId, path);
+      if (!file) continue;
+      out.push({
+        id,
+        object: "agent.session.artifact",
+        created_at: nowSec(r.endedAt ?? r.startedAt),
+        environment_id: (doc.environment as Json).id ?? "none",
+        path,
+        session_id: doc.id,
+        size_bytes: file.size,
+        turn_id: r.id,
+      });
+      if (out.length >= 1000) return out;
+    }
+  }
+  return out;
+}
+
+// ---- Automations (camelRun schedules on the session's agent) ----
+
+interface AutomationDoc extends Json {
+  automation: Json;
+  camel: { agentId: string; scheduleId: string | null };
+  invocations: Json[];
+}
+
+async function scheduleFor(ctx: Ctx, auto: Json, agentId: string): Promise<string> {
+  const target = auto.target as Json;
+  const body: Json = { prompt: target.instructions };
+  if (auto.type === "periodic") {
+    body.cron = auto.expression;
+    if (auto.timezone) body.timeZone = auto.timezone;
+  } else {
+    body.runAt = Number(auto.run_at) * 1000;
+  }
+  const rec = await v2<{ id: string }>(ctx, "POST", `/v2/agents/${agentId}/schedules`, body);
+  return rec.id;
+}
+
+async function normalizeAutomation(ctx: Ctx, body: Json, base: Json | null): Promise<{ automation: Json; session: SessionDoc }> {
+  const merged: Json = { ...(base ?? {}) };
+  const type = base ? base.type : body.type;
+  if (type !== "periodic" && type !== "once") throw invalid("`type` must be periodic or once.", "type");
+  if (!base || body.name !== undefined) {
+    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 256) throw invalid("`name` is required.", "name");
+    merged.name = body.name;
+  }
+  if (type === "periodic") {
+    if (!base || body.expression !== undefined) {
+      if (typeof body.expression !== "string" || !body.expression.trim()) throw invalid("`expression` (cron) is required.", "expression");
+      merged.expression = body.expression;
+    }
+    if (!base || body.timezone !== undefined) {
+      if (typeof body.timezone !== "string" || !body.timezone.trim()) throw invalid("`timezone` is required.", "timezone");
+      merged.timezone = body.timezone;
+    }
+  } else if (!base || body.run_at !== undefined) {
+    if (typeof body.run_at !== "number" || !Number.isFinite(body.run_at)) throw invalid("`run_at` (Unix seconds) is required.", "run_at");
+    merged.run_at = Math.floor(body.run_at);
+  }
+  if (!base || body.target !== undefined) {
+    const t = body.target as Json | undefined;
+    if (!t || typeof t !== "object") throw invalid("`target` is required.", "target");
+    if (t.type === "new_session") throw unsupported("Automation target 'new_session' (create the session first and target it with 'existing_session')", "target.type");
+    if (t.type !== "existing_session") throw invalid("`target.type` must be existing_session.", "target.type");
+    if (typeof t.session_id !== "string") throw invalid("`target.session_id` is required.", "target.session_id");
+    if (typeof t.instructions !== "string" || !t.instructions.trim() || t.instructions.length > 100_000) {
+      throw invalid("`target.instructions` is required.", "target.instructions");
+    }
+    merged.target = { type: "existing_session", session_id: t.session_id, instructions: t.instructions };
+  }
+  if (body.metadata !== undefined || !base) merged.metadata = normalizeMetadata(body.metadata);
+  merged.type = type;
+  const session = await loadSession(ctx, String((merged.target as Json).session_id));
+  return { automation: merged, session };
+}
+
+// ---- The app ----
+
+export function createOpenAICompatApp(internal: InternalFetch): Hono<{ Bindings: Env }> {
+  const app = new Hono<{ Bindings: Env }>();
+  type Handler = (ctx: Ctx, c: C) => Promise<Response>;
+  const h = (fn: Handler) => async (c: C) => {
+    try {
+      return await fn(await context(c, internal), c);
+    } catch (err) {
+      return errorResponse(err);
+    }
+  };
+  const json = (data: unknown, status = 200) => Response.json(data, { status });
+
+  // -- Agents --
+  app.post("/agents", h(async (ctx, c) => {
+    const { doc } = await createAgentDoc(ctx, await readBody(c));
+    return json(renderAgent(doc));
+  }));
+  app.get("/agents", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const page = await ctx.tenant.openaiDocList(KIND_AGENT, q);
+    return json(listOf(page.docs.map((d) => renderAgent(d as AgentDoc)), page.hasMore));
+  }));
+  // -- Environments --
+  app.post("/agents/environments", h(async (ctx, c) => {
+    const body = await readBody(c);
+    if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw unsupported("Vaults (vault_ids)", "vault_ids");
+    const env = body.environment as Json | undefined;
+    if (!env || env.type !== "openai_hosted") throw invalid("`environment.type` must be openai_hosted.", "environment.type");
+    const resource = normalizeHostedEnvironment(env, randomId("env", 12), "environment");
+    await ctx.tenant.openaiDocPut(KIND_ENV, String(resource.id), { environment: resource });
+    return json(environmentInfo(resource));
+  }));
+  app.get("/agents/environments", h(async (ctx, c) => {
+    const page = await ctx.tenant.openaiDocList(KIND_ENV, listQuery(c));
+    return json(listOf(page.docs.map((d) => environmentInfo(d.environment as EnvironmentResource)), page.hasMore));
+  }));
+  app.all("/agents/environments/templates/*", h(async () => {
+    throw unsupported("Environment templates");
+  }));
+  app.all("/agents/environments/templates", h(async () => {
+    throw unsupported("Environment templates");
+  }));
+  app.all("/agents/environments/:id/files", h(async () => {
+    throw unsupported("Environment files");
+  }));
+  app.get("/agents/environments/:id", h(async (ctx, c) => {
+    const doc = await ctx.tenant.openaiDocGet(KIND_ENV, param(c, "id"));
+    if (!doc) throw notFound("environment", param(c, "id"));
+    return json(environmentInfo(doc.environment as EnvironmentResource));
+  }));
+
+  // -- Sessions --
+  app.post("/agents/sessions", h(async (ctx, c) => {
+    const body = await readBody(c);
+    const prompt = body.input !== undefined && body.input !== null ? promptFromInput(body.input, "input") : null;
+    if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
+    const idem = c.req.header("idempotency-key") ?? undefined;
+    const doc = await createSessionDoc(ctx, body);
+    if (body.stream === true) {
+      return sessionEventStream(streamDeps(ctx, doc), {
+        signal: c.req.raw.signal,
+        endWhenIdle: true,
+        maxMs: STREAM_MAX_MS,
+        prelude: async (state) => [{ type: "agent.session.created", session: renderSession(doc, state) }],
+        start: async () => {
+          await startTurn(ctx, doc, await readState(ctx, doc), prompt!, idem);
+          await saveSession(ctx, doc);
+        },
+      });
+    }
+    if (prompt !== null) {
+      await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem);
+      await saveSession(ctx, doc);
+    }
+    return json(renderSession(doc, await readState(ctx, doc)));
+  }));
+  app.get("/agents/sessions", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const agentId = c.req.query("agent_id") || null;
+    const metaFilter: Record<string, string> = {};
+    for (const [k, v] of Object.entries(c.req.queries())) {
+      const m = /^metadata\[(.+)\]$/.exec(k);
+      if (m?.[1] && v[0] !== undefined) metaFilter[m[1]] = v[0];
+    }
+    const filters = Object.entries(metaFilter);
+    const out: Json[] = [];
+    let after = q.after;
+    let hasMore = false;
+    for (let scan = 0; scan < 20 && out.length < q.limit; scan++) {
+      const page = await ctx.tenant.openaiDocList(KIND_SESSION, { ...q, after, parent: agentId, limit: 100 });
+      for (const d of page.docs) {
+        const doc = d as SessionDoc;
+        after = doc.id;
+        if (filters.some(([k, v]) => doc.metadata[k] !== v)) continue;
+        if (out.length >= q.limit) {
+          hasMore = true;
+          break;
+        }
+        out.push(renderSession(doc, await readState(ctx, doc)));
+      }
+      if (hasMore || !page.hasMore) {
+        hasMore = hasMore || (page.hasMore && out.length >= q.limit);
+        break;
+      }
+    }
+    return json(listOf(out, hasMore));
+  }));
+  app.get("/agents/sessions/:id", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    return json(renderSession(doc, await readState(ctx, doc)));
+  }));
+  app.post("/agents/sessions/:id", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    const body = await readBody(c);
+    parseEnvironmentAndAgent(body);
+    let pushAgent = false;
+    if (body.agent !== undefined && body.agent !== null) {
+      const a = body.agent as Json;
+      for (const k of Object.keys(a)) {
+        if (!["model", "reasoning", "service_tier", "tools"].includes(k)) throw invalid(`\`agent.${k}\` cannot be changed on a session.`, `agent.${k}`);
+      }
+      const applied = applyConfig(a, doc.config, await openSecrets(ctx, doc.sealed), ctx.env, "agent.");
+      doc.config = applied.config;
+      doc.sealed = await sealSecrets(ctx, applied.secrets);
+      pushAgent = true;
+    }
+    if (body.metadata !== undefined) doc.metadata = normalizeMetadata(body.metadata);
+    if (body.spend_control !== undefined) doc.spend_limit = spendLimitOf(body.spend_control);
+    if (body.prompt_cache_options !== undefined) doc.prompt_cache_options = (body.prompt_cache_options as Json | null) ?? null;
+    if (pushAgent) await pushSessionAgent(ctx, doc, false);
+    await saveSession(ctx, doc);
+    return json(renderSession(doc, await readState(ctx, doc)));
+  }));
+  app.delete("/agents/sessions/:id", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    await v2(ctx, "DELETE", `/v2/agents/${doc.camel.agentId}`).catch((err) => {
+      if (!(err instanceof OpenAICompatError && err.status === 404)) throw err;
+    });
+    await ctx.tenant.openaiDocDelete(KIND_SESSION, doc.id);
+    return json({ id: doc.id, deleted: true, object: "agent.session.deleted" });
+  }));
+
+  // -- Events --
+  app.post("/agents/sessions/:id/events", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    const body = await readBody(c);
+    const events = body.events;
+    if (!Array.isArray(events) || events.length === 0 || events.length > MAX_EVENTS_PER_POST) {
+      throw invalid(`\`events\` must be an array of 1 to ${MAX_EVENTS_PER_POST} events.`, "events");
+    }
+    const idem = c.req.header("idempotency-key") ?? undefined;
+    if (idem !== undefined && idem.length > 256) throw invalid("Idempotency-Key is at most 256 characters.");
+    if (idem && doc.seen_keys.some(([k]) => k === idem)) return new Response(null, { status: 202 });
+    let state = await readState(ctx, doc);
+    let index = 0;
+    for (const raw of events) {
+      const ev = raw as Json;
+      const param = `events[${index}]`;
+      if (!ev || typeof ev !== "object") throw invalid("Each event is an object.", param);
+      switch (ev.type) {
+        case "agent.session.input.message": {
+          const prompt = promptFromInput(ev.input, `${param}.input`);
+          await startTurn(ctx, doc, state, prompt, idem ? (events.length > 1 ? `${idem}:${index}` : idem) : undefined);
+          state = await readState(ctx, doc);
+          break;
+        }
+        case "agent.session.input.cancel": {
+          await v2(ctx, "POST", `/v2/agents/${doc.camel.agentId}/abort`, {});
+          state = await readState(ctx, doc);
+          break;
+        }
+        case "agent.session.input.tool_result": {
+          if (typeof ev.call_id !== "string" || !ev.call_id) throw invalid("`call_id` is required.", `${param}.call_id`);
+          if (typeof ev.success !== "boolean") throw invalid("`success` must be a boolean.", `${param}.success`);
+          const input = state.pending.find((p) => p.toolCallId === ev.call_id && p.prompt.clientTool === true);
+          if (!input || (typeof ev.turn_id === "string" && ev.turn_id && ev.turn_id !== input.runId)) {
+            throw invalid(`Unknown pending tool call: ${ev.call_id}`, `${param}.call_id`);
+          }
+          const answer = toolResultAnswer(ev);
+          try {
+            await v2(ctx, "POST", `/v2/agents/${doc.camel.agentId}/inputs/${encodeURIComponent(input.id)}`, { answer, wait: false });
+          } catch (err) {
+            if (err instanceof OpenAICompatError && err.code === "input_already_resolved") {
+              throw invalid(`Unknown pending tool call: ${ev.call_id}`, `${param}.call_id`);
+            }
+            throw err;
+          }
+          state = await readState(ctx, doc);
+          break;
+        }
+        case "agent.session.input.mcp_approval_request_result":
+        case "agent.session.input.computer_use_approval_request_result":
+          throw invalid(`Unknown approval request: ${String(ev.request_id)}`, `${param}.request_id`);
+        default:
+          throw invalid(`Unknown event type '${String(ev.type)}'.`, `${param}.type`);
+      }
+      index++;
+    }
+    if (idem) doc.seen_keys = [...doc.seen_keys, [idem, Date.now()] as [string, number]].slice(-100);
+    doc.last_active_at = Date.now();
+    await saveSession(ctx, doc);
+    return new Response(null, { status: 202 });
+  }));
+  app.get("/agents/sessions/:id/events", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    return sessionEventStream(streamDeps(ctx, doc), { signal: c.req.raw.signal, endWhenIdle: false, maxMs: STREAM_MAX_MS });
+  }));
+
+  // -- History: items, turns --
+  app.get("/agents/sessions/:id/items", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    const { items } = await sessionItems(ctx, doc);
+    return json(pageOf(items, q));
+  }));
+  app.get("/agents/sessions/:id/turns", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    const [state, history] = await Promise.all([readState(ctx, doc), readAllHistory(ctx, doc)]);
+    return json(pageOf(await sessionTurns(ctx, doc, state, history), q));
+  }));
+  app.get("/agents/sessions/:id/turns/:turnId", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    const [state, history] = await Promise.all([readState(ctx, doc), readAllHistory(ctx, doc)]);
+    const turn = (await sessionTurns(ctx, doc, state, history)).find((t) => t.id === param(c, "turnId"));
+    if (!turn) throw notFound("turn", param(c, "turnId"));
+    return json(turn);
+  }));
+  app.get("/agents/sessions/:id/turns/:turnId/items", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    const { items } = await sessionItems(ctx, doc);
+    const turnItems = items.filter((i) => i.turn_id === param(c, "turnId"));
+    if (turnItems.length === 0) {
+      const state = await readState(ctx, doc);
+      if (!state.runs.some((r) => r.id === param(c, "turnId"))) throw notFound("turn", param(c, "turnId"));
+    }
+    return json(pageOf(turnItems, q));
+  }));
+
+  // -- Artifacts --
+  app.get("/agents/sessions/:id/artifacts", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    return json(pageOf(await listArtifacts(ctx, doc), q));
+  }));
+  const loadArtifact = async (ctx: Ctx, c: C) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    const id = param(c, "artifactId");
+    const parsed = parseArtifactId(id);
+    if (!parsed || ((doc.deleted_artifacts as string[] | undefined) ?? []).includes(id)) throw notFound("artifact", id);
+    const art = (await listArtifacts(ctx, doc)).find((a) => a.id === id);
+    if (!art) throw notFound("artifact", id);
+    return { doc, art, path: parsed.path };
+  };
+  app.get("/agents/sessions/:id/artifacts/:artifactId", h(async (ctx, c) => json((await loadArtifact(ctx, c)).art)));
+  app.get("/agents/sessions/:id/artifacts/:artifactId/content", h(async (ctx, c) => {
+    const { doc, path, art } = await loadArtifact(ctx, c);
+    if (Number(art.size_bytes) > MAX_ARTIFACT_BYTES) throw invalid(`Artifacts larger than ${MAX_ARTIFACT_BYTES} bytes cannot be downloaded here.`);
+    const file = await readRepoFile(ctx, await sessionRepo(ctx, doc), path);
+    if (!file) throw notFound("artifact", String(art.id));
+    const bytes = file.base64 !== null && file.base64 !== undefined
+      ? Uint8Array.from(atob(file.base64), (ch) => ch.charCodeAt(0))
+      : new TextEncoder().encode(file.content ?? "");
+    return new Response(bytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+  }));
+  app.delete("/agents/sessions/:id/artifacts/:artifactId", h(async (ctx, c) => {
+    const { doc, art } = await loadArtifact(ctx, c);
+    doc.deleted_artifacts = [...((doc.deleted_artifacts as string[] | undefined) ?? []), String(art.id)].slice(-1000);
+    await saveSession(ctx, doc);
+    return json({ id: art.id, deleted: true, object: "agent.session.artifact.deleted" });
+  }));
+
+  // -- Traces and subagents: camelRun keeps neither for a session; lists are empty. --
+  app.get("/agents/sessions/:id/traces", h(async (ctx, c) => {
+    await loadSession(ctx, param(c, "id"));
+    return json(listOf([], false));
+  }));
+  app.get("/agents/sessions/:id/subagents", h(async (ctx, c) => {
+    await loadSession(ctx, param(c, "id"));
+    return json(listOf([], false));
+  }));
+  app.get("/agents/sessions/:id/subagents/:subId", h(async (ctx, c) => {
+    await loadSession(ctx, param(c, "id"));
+    throw notFound("subagent", param(c, "subId"));
+  }));
+  app.all("/agents/sessions/:id/subagents/:subId/*", h(async (ctx, c) => {
+    await loadSession(ctx, param(c, "id"));
+    throw notFound("subagent", param(c, "subId"));
+  }));
+
+  // -- Automations --
+  const renderAutomation = (d: AutomationDoc) => d.automation;
+  const loadAutomation = async (ctx: Ctx, id: string) => {
+    const d = (await ctx.tenant.openaiDocGet(KIND_AUTOMATION, id)) as AutomationDoc | null;
+    if (!d) throw notFound("automation", id);
+    return d;
+  };
+  const saveAutomation = (ctx: Ctx, d: AutomationDoc) =>
+    ctx.tenant.openaiDocPut(KIND_AUTOMATION, String(d.automation.id), d, {
+      parent: String((d.automation.target as Json).session_id),
+      createdAt: Number(d.automation.created_at) * 1000,
+    });
+  app.post("/agents/automations", h(async (ctx, c) => {
+    const { automation, session } = await normalizeAutomation(ctx, await readBody(c), null);
+    const id = randomId("auto", 12);
+    automation.id = id;
+    automation.object = "agent.automation";
+    automation.created_at = nowSec();
+    automation.created_by = { type: "developer" };
+    automation.status = "active";
+    const scheduleId = await scheduleFor(ctx, automation, session.camel.agentId);
+    const d: AutomationDoc = { automation, camel: { agentId: session.camel.agentId, scheduleId }, invocations: [] };
+    await saveAutomation(ctx, d);
+    return json(renderAutomation(d));
+  }));
+  app.get("/agents/automations", h(async (ctx, c) => {
+    const page = await ctx.tenant.openaiDocList(KIND_AUTOMATION, { ...listQuery(c), parent: c.req.query("session_id") || null });
+    return json(listOf(page.docs.map((d) => renderAutomation(d as AutomationDoc)), page.hasMore));
+  }));
+  app.get("/agents/automations/:id", h(async (ctx, c) => json(renderAutomation(await loadAutomation(ctx, param(c, "id"))))));
+  app.post("/agents/automations/:id", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    const { automation, session } = await normalizeAutomation(ctx, await readBody(c), d.automation);
+    if (d.camel.scheduleId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    d.automation = automation;
+    d.camel = { agentId: session.camel.agentId, scheduleId: automation.status === "active" ? await scheduleFor(ctx, automation, session.camel.agentId) : null };
+    await saveAutomation(ctx, d);
+    return json(renderAutomation(d));
+  }));
+  app.post("/agents/automations/:id/pause", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    if (d.camel.scheduleId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    d.camel.scheduleId = null;
+    d.automation.status = "paused";
+    await saveAutomation(ctx, d);
+    return json(renderAutomation(d));
+  }));
+  app.post("/agents/automations/:id/resume", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    if (!d.camel.scheduleId) d.camel.scheduleId = await scheduleFor(ctx, d.automation, d.camel.agentId);
+    d.automation.status = "active";
+    delete d.automation.pause_reason;
+    await saveAutomation(ctx, d);
+    return json(renderAutomation(d));
+  }));
+  app.delete("/agents/automations/:id", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    if (d.camel.scheduleId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    await ctx.tenant.openaiDocDelete(KIND_AUTOMATION, String(d.automation.id));
+    return json({ id: d.automation.id, deleted: true, object: "agent.automation.deleted" });
+  }));
+  app.post("/agents/automations/:id/invocations", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    const session = await loadSession(ctx, String((d.automation.target as Json).session_id));
+    const inv: Json = {
+      id: randomId("inv", 12),
+      object: "agent.automation.invocation",
+      automation_id: d.automation.id,
+      created_at: nowSec(),
+      scheduled_at: null,
+      session_id: session.id,
+      skip_reason: null,
+      source: { type: "manual" },
+      status: "queued",
+      error: null,
+    };
+    try {
+      await startTurn(ctx, session, await readState(ctx, session), String((d.automation.target as Json).instructions), undefined);
+      await saveSession(ctx, session);
+    } catch (err) {
+      inv.status = "failed";
+      inv.error = { code: err instanceof OpenAICompatError ? (err.code ?? "failed") : "failed", message: err instanceof Error ? err.message : String(err) };
+    }
+    d.invocations = [...d.invocations, inv].slice(-50);
+    await saveAutomation(ctx, d);
+    return json(inv);
+  }));
+  app.get("/agents/automations/:id/invocations", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    return json(pageOf(d.invocations, listQuery(c)));
+  }));
+  app.get("/agents/automations/:id/invocations/:invId", h(async (ctx, c) => {
+    const d = await loadAutomation(ctx, param(c, "id"));
+    const inv = d.invocations.find((i) => i.id === param(c, "invId"));
+    if (!inv) throw notFound("invocation", param(c, "invId"));
+    return json(inv);
+  }));
+
+  // -- Vaults: secrets stay in camelRun's own stores. --
+  app.all("/vaults", h(async () => {
+    throw unsupported("Vaults (put MCP credentials in the tool's transport.authorization or headers, and model keys in camelRun provider keys)");
+  }));
+  app.all("/vaults/*", h(async () => {
+    throw unsupported("Vaults (put MCP credentials in the tool's transport.authorization or headers, and model keys in camelRun provider keys)");
+  }));
+  app.all("/assistants", h(async () => {
+    throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
+  }));
+  app.all("/assistants/*", h(async () => {
+    throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
+  }));
+
+  // -- Import from OpenAI --
+  app.post("/_camelrun/import", h(async (ctx, c) => json(await importFromOpenAI(ctx, await readBody(c)))));
+
+  // -- Agents by id (after every /agents/<word> route above) --
+  app.get("/agents/:id", h(async (ctx, c) => json(renderAgent(await loadAgent(ctx, agentParam(c))))));
+  app.post("/agents/:id", h(async (ctx, c) => {
+    const doc = await loadAgent(ctx, agentParam(c));
+    const body = await readBody(c);
+    const { config, secrets } = applyConfig(body, doc.config, await openSecrets(ctx, doc.sealed), ctx.env);
+    const name = body.name !== undefined ? agentName(body.name) : doc.name;
+    const metadata = body.metadata !== undefined ? normalizeMetadata(body.metadata) : doc.metadata;
+    if (JSON.stringify([config, name, metadata]) !== JSON.stringify([doc.config, doc.name, doc.metadata]) || body.tools !== undefined) {
+      doc.versions = [...doc.versions, { version: doc.version, updated_at: doc.updated_at, config: doc.config }].slice(-20);
+      doc.version += 1;
+      doc.config = config;
+      doc.name = name;
+      doc.metadata = metadata;
+      doc.sealed = await sealSecrets(ctx, secrets);
+      doc.updated_at = Date.now();
+      await ctx.tenant.openaiDocPut(KIND_AGENT, doc.id, doc, { createdAt: doc.created_at });
+    }
+    return json(renderAgent(doc));
+  }));
+  app.delete("/agents/:id", h(async (ctx, c) => {
+    const id = agentParam(c);
+    if (!(await ctx.tenant.openaiDocDelete(KIND_AGENT, id))) throw notFound("agent", id);
+    return json({ id, deleted: true, object: "agent.deleted" });
+  }));
+
+  app.all("*", h(async (_ctx, c) => {
+    throw new OpenAICompatError(404, "invalid_request_error", `Unknown route: ${c.req.method} ${new URL(c.req.url).pathname}. camelRun serves the OpenAI Agents API (beta agents=v1) here.`, "unknown_url");
+  }));
+  return app;
+}
