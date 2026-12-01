@@ -102,7 +102,7 @@ export function describeNext(at: number, timeZone: string, now = Date.now()): st
   return `${date} · ${time} ${zoneLabel(timeZone, at)}`;
 }
 
-/** Whether two zones show the same clock at that moment (Chicago and Winnipeg do; Chicago and UTC don't). */
+/** Whether two zones show the same clock at that moment (Chicago and its alias US/Central do; Chicago and UTC don't). */
 export function sameClock(a: string, b: string, at = Date.now()): boolean {
   if (a === b) return true;
   const clock = (timeZone: string) =>
