@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 
@@ -166,51 +166,27 @@ it("invite mode shows one invite input for new accounts", async () => {
   expect(screen.getByText("New accounts require an operator-issued invite code.")).toBeTruthy();
 });
 
-it("disables GitHub and Google OAuth buttons while Turnstile is pending and enables them once resolved", async () => {
-  const callbacks: Record<string, (token: string) => void> = {};
+it("shows one Turnstile, on the email form, and never gates GitHub or Google on it", async () => {
+  const actions: string[] = [];
   const origTurnstile = window.turnstile;
   window.turnstile = {
     render: (_container: HTMLElement, options: Record<string, unknown>) => {
-      callbacks[String(options.action)] = options.callback as (token: string) => void;
-      return `widget-${String(options.action)}`;
+      actions.push(String(options.action));
+      return `widget-${actions.length}`;
     },
     remove: vi.fn((_widget: string) => {}),
   };
-  const fetchMock = vi.fn(async (path: string) => {
-    if (path === "/console/auth/methods") return json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only", turnstile_site_key: "test-site-key" });
-    return json({ error: { code: "retry", message: "Please retry shortly." } }, 503);
-  });
-  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => path === "/console/auth/methods"
+    ? json({ github: true, google: true, password: true, signup: false, signup_mode: "oauth_only", turnstile_site_key: "test-site-key" })
+    : json({ error: { code: "retry", message: "Please retry shortly." } }, 503)));
   try {
     render(<SignIn onSignedIn={() => {}} />);
     const gh = await screen.findByRole("link", { name: /Continue with GitHub/ });
     const google = screen.getByRole("link", { name: /Continue with Google/ });
-    expect(gh.getAttribute("aria-disabled")).toBe("true");
-    expect(google.getAttribute("aria-disabled")).toBe("true");
-
-    // Clicking while Turnstile token is still pending must not start OAuth with an empty token
-    fireEvent.click(gh);
-    fireEvent.click(google);
-    expect(fetchMock.mock.calls.some(([path]) => path === "/console/auth/github" || path === "/console/auth/google")).toBe(false);
-
-    // Once Turnstile resolves, both OAuth buttons enable immediately and POST the token
-    await waitFor(() => expect(callbacks.signup).toBeTypeOf("function"));
-    act(() => {
-      callbacks.signup!("cf-turnstile-token-123");
-    });
-
-    await waitFor(() => {
-      expect(gh.getAttribute("aria-disabled")).toBe("false");
-      expect(google.getAttribute("aria-disabled")).toBe("false");
-    });
-
-    fireEvent.click(gh);
-    await screen.findByText("Please retry shortly.");
-    const call = fetchMock.mock.calls.find(([path]) => path === "/console/auth/github");
-    expect(call).toBeTruthy();
-    const init = (call as unknown as [string, RequestInit])[1];
-    expect(init.method).toBe("POST");
-    expect(JSON.parse(String(init.body)).turnstileToken).toBe("cf-turnstile-token-123");
+    // OAuth is usable straight away: GitHub and Google run their own bot checks.
+    expect(gh.getAttribute("aria-disabled")).toBe("false");
+    expect(google.getAttribute("aria-disabled")).toBe("false");
+    await waitFor(() => expect(actions).toEqual(["signin"]));
   } finally {
     window.turnstile = origTurnstile;
   }

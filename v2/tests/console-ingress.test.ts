@@ -513,15 +513,15 @@ test("OAuth signup binds encrypted invite/challenge to state and forwards truste
   assert.equal(calls[0]!.emailVerified, true);
   assert.deepEqual(calls[0]!.verifiedEmails, ["secondary@example.com", "primary@example.com"]);
   assert.equal(calls[0]!.inviteCode, "test-only-invite");
-  assert.equal(calls[0]!.turnstileToken, "test-only-challenge");
+  // OAuth never forwards a Turnstile token: the challenge guards the email and password forms only.
+  assert.equal(calls[0]!.turnstileToken, undefined);
   assert.deepEqual(calls[0]!.authContext, { ip: "203.0.113.5", asn: 64500, hostname: "run.camelai.com" });
 
-  // A modified sealed cookie cannot inject either field into the trusted admin call.
+  // A modified sealed cookie cannot inject the invite code into the trusted admin call.
   await worker.fetch(new Request(`https://run.camelai.com/console/auth/callback?code=test&state=${encodeURIComponent(state)}`, {
     headers: { Cookie: `${cookiePair(cookies, "cr_oauth_state")}; ${signupCookie}tampered` },
   }), env);
   assert.equal(calls[1]!.inviteCode, undefined);
-  assert.equal(calls[1]!.turnstileToken, undefined);
 });
 
 test("GitHub does not use a verified secondary address when the primary address is unverified", async t => {

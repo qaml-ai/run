@@ -96,7 +96,6 @@ interface OAuthSignupContext {
   provider: "github" | "google";
   state: string;
   inviteCode?: string;
-  turnstileToken?: string;
   exp: number;
 }
 
@@ -522,7 +521,6 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
       type: "oauth_signup", provider: "github", state,
       inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
-      turnstileToken: typeof input.turnstileToken === "string" ? input.turnstileToken.slice(0, 2048) : undefined,
       exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
     }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
     if (next) {
@@ -605,7 +603,6 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         verifiedEmails,
         authContext: authContext(request, url),
         inviteCode: signupContext?.inviteCode,
-        turnstileToken: signupContext?.turnstileToken,
         externalId: String(user.id),
         email: verifiedEmail,
         login: user.login,
@@ -693,7 +690,6 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
         type: "oauth_signup", provider: "google", state,
         inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
-        turnstileToken: typeof input.turnstileToken === "string" ? input.turnstileToken.slice(0, 2048) : undefined,
         exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
       }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
       if (next) {
@@ -784,7 +780,6 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         emailVerified: true,
         authContext: authContext(request, url),
         inviteCode: signupContext?.inviteCode,
-        turnstileToken: signupContext?.turnstileToken,
         externalId: claims.sub,
         email: claims.email,
         login: claims.email,

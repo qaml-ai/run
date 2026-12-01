@@ -5,7 +5,6 @@ import { Separator } from "@/components/ui/separator";
 import { AuthLayout } from "@/components/auth-layout";
 import { ErrorAlert } from "@/components/common";
 import { api, useApi } from "@/lib/api";
-import { Turnstile } from "@/components/turnstile";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { startNext } from "@/lib/onboarding";
@@ -45,28 +44,24 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   };
 
   const [inviteCode, setInviteCode] = useState(() => new URLSearchParams(location.search).get("invite") ?? "");
-  const [turnstileToken, setTurnstileToken] = useState("");
   const [oauthError, setOauthError] = useState("");
-  const [oauthAttempt, setOauthAttempt] = useState(0);
   const [oauthBusy, setOauthBusy] = useState(false);
   const siteKey = methods.data?.turnstile_site_key;
   const needsInvite = methods.data?.signup_mode === "invite";
-  const waitingForTurnstile = Boolean(siteKey && !turnstileToken);
-  const oauthDisabled = oauthBusy || waitingForTurnstile;
+  const oauthDisabled = oauthBusy;
   async function startOAuth(event: MouseEvent<HTMLAnchorElement>, provider: "github" | "google") {
     if (oauthDisabled) { event.preventDefault(); return; }
-    if (!siteKey && !needsInvite) return;
+    if (!needsInvite) return;
     event.preventDefault();
     setOauthBusy(true);
     setOauthError("");
     try {
       const result = await api<{ url: string }>(consoleLoginUrl(provider, next, source), {
-        method: "POST", body: { ...source, next, inviteCode, turnstileToken },
+        method: "POST", body: { ...source, next, inviteCode },
       });
       location.assign(result.url);
     } catch (caught) {
       setOauthError(caught instanceof Error ? caught.message : "Could not start sign-in.");
-      setOauthAttempt(attempt => attempt + 1);
       setOauthBusy(false);
     }
   }
@@ -101,7 +96,6 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
         )}
         {providers && (
           <div className="flex flex-col gap-3">
-            <Turnstile siteKey={siteKey} action="signup" onToken={setTurnstileToken} resetKey={oauthAttempt} />
             {methods.data?.github && (
               <PixelButton
                 size="hero"
