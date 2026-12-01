@@ -2,6 +2,52 @@
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 
+## In v2 (`/v2`)
+
+These facts hold for v2 (2026-12-01); the rest of this page is v1's.
+
+**Reasoning.** A reasoning model whose agent, definition or call sets no `thinkingLevel` runs at `low`, never off:
+pi-ai sends an unset level as reasoning off (`reasoning: {effort: "none"}`, or thinking disabled), and about a third
+of OpenRouter's reasoning models (Gemini 4 Carbon behind `camelrun/strong`, Claude Sonnet 5.5 and Opus 5.5, Fable 5,
+gpt-oss-120b, o3, Gemini 3.5 and 3.8 Flash, Grok 4.5) and OpenAI's `chat-latest` refuse that with a 400 "Reasoning
+is mandatory". This covers agent runs, the Managed Agents and OpenAI facades, `/v2/runs` and `/v2/decisions`. An
+explicit `"thinkingLevel": "off"` is sent as asked; if the provider refuses it, the same request goes once more to
+the same model at `low`, before any output, and the run's `usage.reasoningRetries` counts it. The refused request
+carries no tokens, so the call is billed once.
+
+**Which models you can use.** `GET /v2/models` lists the models you can use now: your keys, your key scope's, or the
+platform's. `?include=unavailable` (or `?available=false`) adds the rest, each with `available: false` and an
+`unavailableReason`:
+
+| `unavailableReason` | |
+| --- | --- |
+| `no_tenant_key` | the platform has no key for the provider; add your own |
+| `platform_key_missing` | the platform would serve it, but this runtime has no key for the provider |
+| `scope_excludes_platform` | you asked for a key scope, and a scope never falls back to the platform's keys |
+| `unpriced` | only the platform's key could serve it, and it has no price to bill (Gemma on Gemini) |
+| `not_offered_by_provider` | OpenRouter's live model list no longer has it, or the provider refuses it on the platform's key (`openai/chat-latest`; Gemini 2.5 Flash, which Google says is "no longer available to new users", and 2.5 Flash-Lite and Pro with it) |
+| `batch_only` | an OpenRouter `:batch` variant, which chat completions cannot use |
+| `retired` | kept only so existing usage bills at its price: o1, o1-pro, o3-mini, o4-mini, gpt-4, gpt-4-turbo, gpt-4.1-nano, gpt-4o-2024-05-13, gpt-5-chat-latest, gpt-5.3-codex-spark (OpenAI and Azure), two Gemini previews |
+
+On production's keys that is 348 usable models of 794 catalogued (OpenAI 40, Anthropic 20, Gemini 19, Azure 3,
+OpenRouter 266). The console's model pickers offer the usable ones.
+
+**Price 0 or variable.** OpenRouter's routers (`openrouter/openrouter/auto`, `auto-beta`, `typesafe/jev-router`,
+`openrouter/openrouter/free`) list a variable price (-1) or 0. On platform credits they are billed what OpenRouter
+reports charging for the call, never $0; a response without a reported cost is billed at $15/$75 per million
+tokens and logged. Only an `openrouter/...:free` id that OpenRouter prices at 0 is free. A 0-priced model off
+OpenRouter has no cost to bill from and is refused on platform credits with `400 model_price_unknown`.
+
+**Errors.** A failed model call reports code `model_error` with the provider's own message (secret-shaped values
+removed, at most 500 characters) and, when it is recognisable, `providerError`: `rate_limited`, `context_length`,
+`content_filter`, `model_not_found`, `reasoning_required` or `auth`. It is the same in `run_failed`, the run's
+`error`, the Managed Agents `session.error`, the OpenAI facade's turn `error` (`rate_limited` as
+`rate_limit_exceeded`, `context_length` as `context_length_exceeded`), and the 502 body of `/v2/runs` and
+`/v2/decisions` (which said `provider_error` before).
+
+**The default model.** An agent, run or text run that names no model gets the runtime's `DEFAULT_MODEL`
+(`azure/gpt-6.1-terra` on run.camelai.com), and `camelrun/default` names that same model.
+
 ## Your own keys and credit
 
 A run on your own provider key (BYOK) costs nothing in model tokens from camelRun, but it still uses
