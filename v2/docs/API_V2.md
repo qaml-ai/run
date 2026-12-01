@@ -86,7 +86,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     call parks on a pending `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The run reads
     `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`
     `{ answer }`, where `answer` is `{ content: [{ type: "text", text } | { type: "image", data, mimeType }], is_error? }`
-    or any JSON value; it becomes the tool result. `{ approved: false }` declines the call. The input expires after
+    or any JSON value; it becomes the tool result. `{ is_error: true, error: "message" }` fails the call with that
+    message as its text. `{ approved: false }` declines the call. The input expires after
     14 days (pi owns the expiry: the model gets an error result and the run goes on).
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](compat/anthropic-managed-agents.md).
