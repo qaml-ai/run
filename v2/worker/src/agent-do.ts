@@ -131,6 +131,8 @@ const EXPECTED_RUN_FAILURES = new Set([
 ]);
 
 export class AgentDO extends DurableObject<Env> {
+  private static readonly MAINTENANCE_FAILURE_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
+  private static readonly MAINTENANCE_MAX_FAILURES = 5;
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
   private preRunHints = new Map<string, StartRunHints>();
@@ -144,6 +146,12 @@ export class AgentDO extends DurableObject<Env> {
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
   private lastDreamedSeq = 0;
   private lastIdleCompactedSeq = 0;
+  private dreamFailures = 0;
+  private dreamFailedSeq = 0;
+  private dreamRetryAfter = 0;
+  private idleCompactionFailures = 0;
+  private idleCompactionFailedSeq = 0;
+  private idleCompactionRetryAfter = 0;
   private lastEventSeq = 0;
   private eventSeqReservedUntil = 0;
   private eventSeqLoaded = false;
@@ -433,6 +441,36 @@ export class AgentDO extends DurableObject<Env> {
       .toArray()[0];
     if (idleCompactRow?.v) {
       this.lastIdleCompactedSeq = Number(idleCompactRow.v) || 0;
+    }
+
+    const failureRows = this.ctx.storage.sql
+      .exec<{ k: string; v: string }>(
+        `SELECT k, v FROM runtime_kv WHERE k IN ('maintenance_failure:dream', 'maintenance_failure:idle_compact')`,
+      )
+      .toArray();
+    for (const row of failureRows) {
+      try {
+        const parsed = JSON.parse(row.v) as { seq?: unknown; failures?: unknown; retryAfter?: unknown };
+        const seq = typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq >= 0 ? parsed.seq : null;
+        const failures =
+          typeof parsed.failures === "number" && Number.isFinite(parsed.failures) && parsed.failures >= 0
+            ? parsed.failures
+            : null;
+        const retryAfter =
+          typeof parsed.retryAfter === "number" && Number.isFinite(parsed.retryAfter) && parsed.retryAfter >= 0
+            ? parsed.retryAfter
+            : null;
+        if (seq === null || failures === null || retryAfter === null) continue;
+        if (row.k === "maintenance_failure:dream") {
+          this.dreamFailedSeq = seq;
+          this.dreamFailures = failures;
+          this.dreamRetryAfter = retryAfter;
+        } else if (row.k === "maintenance_failure:idle_compact") {
+          this.idleCompactionFailedSeq = seq;
+          this.idleCompactionFailures = failures;
+          this.idleCompactionRetryAfter = retryAfter;
+        }
+      } catch {}
     }
 
     // Recover queued runs and any pending channel replies for already-terminal runs persisted before an isolate restart.
@@ -1887,7 +1925,8 @@ export class AgentDO extends DurableObject<Env> {
     if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0) {
       const latest = await this.ensurePiEngine().getLatestMessageMeta();
       if (latest && latest.seq > this.lastDreamedSeq) {
-        candidates.push(latest.createdAt + cfg.dreaming.idleSeconds * 1000);
+        const backoff = latest.seq === this.dreamFailedSeq || this.dreamFailedSeq === 0 ? this.dreamRetryAfter : 0;
+        candidates.push(Math.max(latest.createdAt + cfg.dreaming.idleSeconds * 1000, backoff));
       }
     }
 
@@ -1906,7 +1945,11 @@ export class AgentDO extends DurableObject<Env> {
         state.latestSeq > this.lastIdleCompactedSeq &&
         state.activeTokens >= minTokens
       ) {
-        candidates.push(state.latestAt + cfg.compactOnIdle.idleSeconds * 1000);
+        const backoff =
+          state.latestSeq === this.idleCompactionFailedSeq || this.idleCompactionFailedSeq === 0
+            ? this.idleCompactionRetryAfter
+            : 0;
+        candidates.push(Math.max(state.latestAt + cfg.compactOnIdle.idleSeconds * 1000, backoff));
       }
     }
 
@@ -1974,10 +2017,12 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !this.activeRunId) {
       const latest = await this.ensurePiEngine().getLatestMessageMeta();
+      const backoff = latest && (latest.seq === this.dreamFailedSeq || this.dreamFailedSeq === 0) ? this.dreamRetryAfter : 0;
       if (
         latest &&
         latest.seq > this.lastDreamedSeq &&
-        now - latest.createdAt >= cfg.dreaming.idleSeconds * 1000
+        now - latest.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
+        now >= backoff
       ) {
         return true;
       }
@@ -1990,11 +2035,16 @@ export class AgentDO extends DurableObject<Env> {
     ) {
       const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
       const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
+      const backoff =
+        state && (state.latestSeq === this.idleCompactionFailedSeq || this.idleCompactionFailedSeq === 0)
+          ? this.idleCompactionRetryAfter
+          : 0;
       if (
         state &&
         state.latestSeq > this.lastIdleCompactedSeq &&
         state.activeTokens >= minTokens &&
-        now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
+        now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000 &&
+        now >= backoff
       ) {
         return true;
       }
@@ -2226,6 +2276,114 @@ export class AgentDO extends DurableObject<Env> {
     return work;
   }
 
+  private persistMaintenanceFailure(kind: "dream" | "idle_compact"): void {
+    const state =
+      kind === "dream"
+        ? { seq: this.dreamFailedSeq, failures: this.dreamFailures, retryAfter: this.dreamRetryAfter }
+        : {
+            seq: this.idleCompactionFailedSeq,
+            failures: this.idleCompactionFailures,
+            retryAfter: this.idleCompactionRetryAfter,
+          };
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)`,
+      `maintenance_failure:${kind}`,
+      JSON.stringify(state),
+    );
+  }
+
+  private clearMaintenanceFailure(kind: "dream" | "idle_compact"): void {
+    if (kind === "dream") {
+      const wasDirty = this.dreamFailures !== 0 || this.dreamFailedSeq !== 0 || this.dreamRetryAfter !== 0;
+      this.dreamFailures = 0;
+      this.dreamFailedSeq = 0;
+      this.dreamRetryAfter = 0;
+      if (wasDirty && this.sqlReady) {
+        this.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = ?1`, `maintenance_failure:${kind}`);
+      }
+      return;
+    }
+    const wasDirty =
+      this.idleCompactionFailures !== 0 ||
+      this.idleCompactionFailedSeq !== 0 ||
+      this.idleCompactionRetryAfter !== 0;
+    this.idleCompactionFailures = 0;
+    this.idleCompactionFailedSeq = 0;
+    this.idleCompactionRetryAfter = 0;
+    if (wasDirty && this.sqlReady) {
+      this.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = ?1`, `maintenance_failure:${kind}`);
+    }
+  }
+
+  private recordMaintenanceFailure(
+    kind: "dream" | "idle_compact",
+    agentId: string,
+    seq: number | null,
+    err: unknown,
+  ): void {
+    const error = err instanceof Error ? err.message : String(err);
+    const label = kind === "dream" ? "Dream consolidation" : "Idle alarm compaction";
+    if (seq === null) {
+      if (kind === "dream") this.dreamRetryAfter = Date.now() + 15 * 60_000;
+      else this.idleCompactionRetryAfter = Date.now() + 15 * 60_000;
+      this.persistMaintenanceFailure(kind);
+      console.warn(`${label} job errored`, { agentId, retryInMs: 15 * 60_000, error });
+      return;
+    }
+    if (kind === "dream") {
+      if (this.dreamFailedSeq !== seq) {
+        this.dreamFailures = 0;
+        this.dreamFailedSeq = seq;
+      }
+      this.dreamFailures += 1;
+      if (this.dreamFailures >= AgentDO.MAINTENANCE_MAX_FAILURES) {
+        this.setMaintenanceMarker("last_dreamed_seq", seq);
+        this.clearMaintenanceFailure("dream");
+        console.warn(`${label} skipped for seq after repeated failures`, {
+          agentId,
+          seq,
+          failures: AgentDO.MAINTENANCE_MAX_FAILURES,
+          error,
+        });
+        return;
+      }
+      const delay = AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS[
+        Math.min(this.dreamFailures - 1, AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS.length - 1)
+      ]!;
+      this.dreamRetryAfter = Date.now() + delay;
+      this.persistMaintenanceFailure("dream");
+      console.warn(`${label} job errored`, { agentId, failures: this.dreamFailures, retryInMs: delay, error });
+      return;
+    }
+    if (this.idleCompactionFailedSeq !== seq) {
+      this.idleCompactionFailures = 0;
+      this.idleCompactionFailedSeq = seq;
+    }
+    this.idleCompactionFailures += 1;
+    if (this.idleCompactionFailures >= AgentDO.MAINTENANCE_MAX_FAILURES) {
+      this.setMaintenanceMarker("last_idle_compacted_seq", seq);
+      this.clearMaintenanceFailure("idle_compact");
+      console.warn(`${label} skipped for seq after repeated failures`, {
+        agentId,
+        seq,
+        failures: AgentDO.MAINTENANCE_MAX_FAILURES,
+        error,
+      });
+      return;
+    }
+    const delay = AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS[
+      Math.min(this.idleCompactionFailures - 1, AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS.length - 1)
+    ]!;
+    this.idleCompactionRetryAfter = Date.now() + delay;
+    this.persistMaintenanceFailure("idle_compact");
+    console.warn("Idle alarm compaction errored", {
+      agentId,
+      failures: this.idleCompactionFailures,
+      retryInMs: delay,
+      error,
+    });
+  }
+
   private async runDreamJob(): Promise<void> {
     if (this.destroying) return;
     const cfg = this.readConfigOrNull();
@@ -2238,13 +2396,14 @@ export class AgentDO extends DurableObject<Env> {
     if (this.destroying) return;
     try {
       await this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
+      this.clearMaintenanceFailure("dream");
       if (latest && !this.destroying) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
     } catch (err) {
-      // Marker stays put, so the next periodic tick retries.
-      console.warn("Dream consolidation job errored", {
-        agentId: cfg.id,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (!this.destroying) {
+        this.recordMaintenanceFailure("dream", cfg.id, latest ? latest.seq : null, err);
+      }
+    } finally {
+      if (!this.destroying) await this.scheduleNextAlarm().catch(() => {});
     }
   }
 
@@ -2262,12 +2421,14 @@ export class AgentDO extends DurableObject<Env> {
     }
     try {
       await this.trackAuxiliaryWork(() => this.ensurePiEngine().runIdleCompaction(cfg, latestAt));
+      this.clearMaintenanceFailure("idle_compact");
       if (Number.isFinite(latestSeq) && !this.destroying) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
     } catch (err) {
-      console.warn("Idle alarm compaction errored", {
-        agentId: cfg.id,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (!this.destroying) {
+        this.recordMaintenanceFailure("idle_compact", cfg.id, Number.isFinite(latestSeq) ? latestSeq : null, err);
+      }
+    } finally {
+      if (!this.destroying) await this.scheduleNextAlarm().catch(() => {});
     }
   }
 
@@ -2367,7 +2528,8 @@ export class AgentDO extends DurableObject<Env> {
         if (
           latestMsg &&
           latestMsg.seq > this.lastDreamedSeq &&
-          now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000
+          now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
+          !((latestMsg.seq === this.dreamFailedSeq || this.dreamFailedSeq === 0) && now < this.dreamRetryAfter)
         ) {
           // The marker advances inside the job, only on success.
           await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
@@ -2388,7 +2550,8 @@ export class AgentDO extends DurableObject<Env> {
         if (
           state &&
           state.latestSeq > this.lastIdleCompactedSeq &&
-          now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000
+          now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000 &&
+          !((state.latestSeq === this.idleCompactionFailedSeq || this.idleCompactionFailedSeq === 0) && now < this.idleCompactionRetryAfter)
         ) {
           const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
           if (state.activeTokens >= minTokens) {
@@ -3743,6 +3906,12 @@ export class AgentDO extends DurableObject<Env> {
       this.runKeyScopes.clear();
       this.lastDreamedSeq = 0;
       this.lastIdleCompactedSeq = 0;
+      this.dreamFailures = 0;
+      this.dreamFailedSeq = 0;
+      this.dreamRetryAfter = 0;
+      this.idleCompactionFailures = 0;
+      this.idleCompactionFailedSeq = 0;
+      this.idleCompactionRetryAfter = 0;
       this.lastEventSeq = 0;
       this.eventSeqReservedUntil = 0;
       this.eventSeqLoaded = false;

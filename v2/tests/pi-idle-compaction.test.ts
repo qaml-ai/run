@@ -750,6 +750,39 @@ export class AgentDO extends RuntimeAgentDO {
     await this.alarm();
     return this.inspectIdleAlarm();
   }
+
+  async simulateCompactionFailures(
+    attempts: number,
+    simulateEviction = false,
+  ): Promise<{ alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null }> {
+    const self = this as any;
+    if (simulateEviction) {
+      self.sqlReady = false;
+      self.idleCompactionFailures = 0;
+      self.idleCompactionFailedSeq = 0;
+      self.idleCompactionRetryAfter = 0;
+      self.ensureSql();
+    }
+    const engine = self.ensurePiEngine();
+    const state = await engine.getIdleCompactionState(self.readConfigOrNull());
+    const orig = engine.runIdleCompaction.bind(engine);
+    engine.runIdleCompaction = async () => {
+      throw new Error("MCP server 'bot' HTTP 403: forbidden");
+    };
+    try {
+      for (let i = 0; i < attempts; i++) {
+        await self.runIdleCompactionJob({ latestAt: state.latestAt, latestSeq: state.latestSeq });
+      }
+    } finally {
+      engine.runIdleCompaction = orig;
+    }
+    const failureRow =
+      this.ctx.storage.sql
+        .exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'maintenance_failure:idle_compact' LIMIT 1")
+        .toArray()[0]?.v ?? null;
+    const inspected = await this.inspectIdleAlarm();
+    return { ...inspected, retryAfter: self.idleCompactionRetryAfter, failureRow };
+  }
 }
 
 export default {
@@ -760,6 +793,14 @@ export default {
     if (busy) {
       const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(decodeURIComponent(busy[1]!)));
       return Response.json(await stub.runMaintenanceWhileBusy(busy[2]!));
+    }
+    const failCompact = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/fail-compact$/);
+    if (failCompact) {
+      const agentId = decodeURIComponent(failCompact[1]!);
+      const count = Number(url.searchParams.get("attempts") ?? "1");
+      const evict = url.searchParams.get("evict") === "1";
+      const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId));
+      return Response.json(await stub.simulateCompactionFailures(count, evict));
     }
     const match = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/(inspect|alarm)$/);
     if (match) {
@@ -1308,5 +1349,54 @@ export default {
       assert.equal(out.marker, null, `${kind}: marker must not advance when the job is deferred`);
       assert.ok(out.job && out.job.time > Date.now() + 30_000, `${kind}: job must be rescheduled ~60s out: ${JSON.stringify(out)}`);
     }
+  });
+
+  // =========================================================================
+  // 6. Repeated idle-compaction errors back off exponentially instead of
+  //    spinning every 250ms, and stop retrying a poison seq after 5 failures.
+  // =========================================================================
+  await t.test("6. failing idle compaction backs off >=60s and skips poison seq after 5 failures", async () => {
+    const upsert = await api("/v2/agents/idle-backoff", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "openai/gpt-idle-test",
+        compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 1, keepRecentTokens: 1 },
+      }),
+    });
+    assert.equal(upsert.status, 201, JSON.stringify(upsert));
+    const agentId = upsert.json.id as string;
+    const r1 = await api("/v2/agents/idle-backoff/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: "trigger compaction", wait: true }),
+    });
+    assert.equal(r1.status, 200);
+
+    // First failure: alarm must back off >= 60s (never 250ms spin), marker stays unset, and failure state persists.
+    const started = Date.now();
+    const first = (await (
+      await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=1`)
+    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null };
+    assert.equal(first.lastIdleCompactedSeq, null);
+    assert.ok(first.alarm !== null && first.alarm >= started + 55_000, `expected >=60s alarm backoff, got alarm=${first.alarm} now=${started}`);
+    assert.ok(first.failureRow, "expected maintenance_failure:idle_compact persisted in runtime_kv");
+    assert.equal((JSON.parse(first.failureRow) as { failures: number }).failures, 1);
+
+    // Simulate DO eviction between alarms, then 2nd failure: backoff escalates to 5m (not reset to 60s).
+    const evictedStarted = Date.now();
+    const second = (await (
+      await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=1&evict=1`)
+    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null };
+    assert.equal(second.lastIdleCompactedSeq, null);
+    assert.ok(second.failureRow, "expected maintenance_failure:idle_compact updated in runtime_kv");
+    assert.equal((JSON.parse(second.failureRow) as { failures: number }).failures, 2);
+    assert.ok(second.alarm !== null && second.alarm >= evictedStarted + 290_000, `expected >=5m 2nd backoff after eviction, got alarm=${second.alarm} now=${evictedStarted}`);
+
+    // 3 more consecutive failures (5 total): advances last_idle_compacted_seq and clears failureRow.
+    const fifth = (await (
+      await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=3`)
+    ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null };
+    assert.ok(fifth.lastIdleCompactedSeq !== null && fifth.lastIdleCompactedSeq > 0, "5th failure must mark seq handled to stop spin loop");
+    assert.equal(fifth.failureRow, null, "expected maintenance_failure:idle_compact deleted after poison seq skipped");
+    assert.equal(fifth.retryAfter, 0);
   });
 });
