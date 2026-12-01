@@ -44,13 +44,19 @@ async function newMemory(h: Harness, apiKey: string, name: string, extra: Record
 
 const conv = (text: string) => [{ conversational: { role: "USER" as const, content: { text } } }];
 
+/**
+ * A class's Durable Object databases: the base `.sqlite` files only. An existing DO's `-wal`/`-shm` files come and go
+ * when SQLite checkpoints, which is not a new DO; a new `.sqlite` is.
+ */
+const doDatabases = (className: string) => world.doFiles(className).filter((f) => f.endsWith(".sqlite"));
+
 test("anonymous SigV4 requests with made-up access-key ids create no Durable Object storage", async () => {
   const h = await harness();
   const a = await createTenant(h, "sec-anon");
   const key = await mintKey(h, a.apiKey);
   const memoryId = await newMemory(h, a.apiKey, "anon_mem");
-  const before = { agentCore: world.doFiles("AgentCoreDO"), tenant: world.doFiles("TenantDO"), agent: world.doFiles("AgentDO") };
-  assert.ok(before.agentCore.length > 0, "the scan sees the real AgentCoreDO files");
+  const before = { agentCore: doDatabases("AgentCoreDO"), tenant: doDatabases("TenantDO"), agent: doDatabases("AgentDO") };
+  assert.ok(before.agentCore.length > 0, "the scan sees the real AgentCoreDO databases");
 
   const ids: string[] = [];
   for (let i = 0; i < 40; i++) ids.push(`CRAK_tnt_${hex(8)}_${hex(20)}`);
@@ -69,9 +75,9 @@ test("anonymous SigV4 requests with made-up access-key ids create no Durable Obj
   }
   assert.equal((await h.fetch(`/agentcore/memories/${memoryId}/actors`, { method: "POST", body: "{}" })).status, 403);
 
-  assert.deepEqual(world.doFiles("AgentCoreDO"), before.agentCore, "no AgentCoreDO was created or opened");
-  assert.deepEqual(world.doFiles("TenantDO"), before.tenant, "no TenantDO was created");
-  assert.deepEqual(world.doFiles("AgentDO"), before.agent);
+  assert.deepEqual(doDatabases("AgentCoreDO"), before.agentCore, "no AgentCoreDO was created");
+  assert.deepEqual(doDatabases("TenantDO"), before.tenant, "no TenantDO was created");
+  assert.deepEqual(doDatabases("AgentDO"), before.agent, "no AgentDO was created");
   // The real key still works.
   assert.equal((await signedFetch(h, `/agentcore/memories/${memoryId}/actors`, { accessKeyId: key.accessKeyId, secret: key.secretAccessKey })).status, 200);
 });
@@ -409,9 +415,9 @@ test("large datasets: a page materializes a page, every row is reachable, and se
   await data.send(new CreateEventCommand({ memoryId, actorId: "big-actor", sessionId: "other", eventTimestamp: new Date(), payload: conv("after") }));
 });
 
-/** Storage files per class, and which new TenantDO databases hold anything. */
+/** Durable Object databases per class (base `.sqlite` files; WAL/SHM files vanish on checkpoints). */
 function snapshot() {
-  return { agentCore: world.doFiles("AgentCoreDO"), agent: world.doFiles("AgentDO"), tenant: world.doFiles("TenantDO") };
+  return { agentCore: doDatabases("AgentCoreDO"), agent: doDatabases("AgentDO"), tenant: doDatabases("TenantDO") };
 }
 
 test("forged bearer API keys, agent tokens and channel ids for made-up tenants create no tables on any route", async (t) => {
@@ -451,9 +457,9 @@ test("forged bearer API keys, agent tokens and channel ids for made-up tenants c
     }
   }
   const after = snapshot();
-  assert.deepEqual(after.agentCore, before.agentCore, "no AgentCoreDO opened");
-  assert.deepEqual(after.agent, before.agent, "no AgentDO opened");
-  const fresh = after.tenant.filter((f) => !before.tenant.includes(f) && f.endsWith(".sqlite") && !f.endsWith("metadata.sqlite"));
+  assert.deepEqual(after.agentCore, before.agentCore, "no AgentCoreDO created");
+  assert.deepEqual(after.agent, before.agent, "no AgentDO created");
+  const fresh = after.tenant.filter((f) => !before.tenant.includes(f) && !f.endsWith("metadata.sqlite"));
   for (const f of fresh) assert.ok(sqliteIsEmpty(join(world.persistDir, f)), `${f} holds tables`);
   t.diagnostic(`forged tenants opened ${fresh.length} TenantDO files, all empty`);
   // The real tenant still works, its migrations still run.
