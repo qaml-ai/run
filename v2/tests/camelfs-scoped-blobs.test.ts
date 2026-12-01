@@ -35,7 +35,7 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
     vars: {
       ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault", DEFAULT_MODEL: "mock/default",
       CAMELFS_BACKEND: "cloudflare",
-      ALLOW_MOCK_MODELS: "1", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`,
+      ALLOW_MOCK_MODELS: "1", WARM_POOL_SIZE: "0", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`,
       CAMELFS_CONTAINER_TOKEN: "fixture-daemon-token",
       CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "0", CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES: "0",
       CAMELFS_LINEAGE_MAINTENANCE_MIN_BYTES: "0",

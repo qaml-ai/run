@@ -143,6 +143,21 @@ export interface CamelFsVmExecResult {
 }
 
 /** Idle seconds before the lineage reaper stops a VM nobody has run a command on. */
+/**
+ * CAMELFS_PREWARM=on|off (unset = on) turns both workspace prewarms on or off: the one at a run's start
+ * (`PiAgentEngine.prewarmVm`) and the one at Managed Agents session creation. With it off, a bash agent's first
+ * command boots its own VM, which claims a warm-pool container when one is ready. The older CAMELFS_VM_PREWARM=off
+ * still turns them off. Any other value is logged and leaves prewarm on.
+ */
+export function vmPrewarmEnabled(env: Pick<Env, "CAMELFS_PREWARM" | "CAMELFS_VM_PREWARM">): boolean {
+  if (env.CAMELFS_VM_PREWARM === "off") return false;
+  const v = env.CAMELFS_PREWARM?.trim().toLowerCase();
+  if (v === undefined || v === "" || v === "on") return true;
+  if (v === "off") return false;
+  console.error(JSON.stringify({ event: "camelfs_prewarm_config_invalid", value: v.slice(0, 40), using: "on" }));
+  return true;
+}
+
 export function defaultVmIdleTimeoutS(env: Pick<Env, "CAMELFS_VM_IDLE_TIMEOUT_S">): number {
   const n = Number(env.CAMELFS_VM_IDLE_TIMEOUT_S);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 60;

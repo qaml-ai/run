@@ -31,7 +31,7 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { randomId } from "../../crypto.ts";
 import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
-import { CamelFsClient } from "../../camelfs.ts";
+import { CamelFsClient, vmPrewarmEnabled } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
@@ -1670,7 +1670,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     if (resourceInputs.length > 0) timing.mark("resources");
     // A session's first message usually follows at once: start booting its workspace VM now, so a container cold start
     // (2–12 s) overlaps the client's round trips and the first model call instead of the first bash command.
-    if (config.builtins?.includes("bash")) {
+    if (config.builtins?.includes("bash") && vmPrewarmEnabled(cma.env)) {
       cma.exec.waitUntil(
         getAgentStub(cma.env, created.id).prewarmWorkspace().catch((err: unknown) => {
           console.warn(JSON.stringify({

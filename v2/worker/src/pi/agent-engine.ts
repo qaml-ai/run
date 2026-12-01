@@ -50,7 +50,7 @@ import {
 } from "../browser.ts";
 import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
-import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
+import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath, vmPrewarmEnabled } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
@@ -892,16 +892,6 @@ export class PiAgentEngine {
   }
 
   /**
-   * Boots this agent's workspace VM in parallel with a run's first model call, so the first bash command finds it
-   * running instead of paying the container cold start (2–15 s in production). Only for agents with the `bash`
-   * builtin, at most one boot in flight, and once per idle period: not again until an idle timeout has passed since
-   * the last prewarm or command, so a run that never uses bash does not keep a VM alive. Fire-and-forget: a failure is logged and the first command boots as before.
-   *
-   * MONEY: booting is not billed VM time. VM time is billed per command (`billableMs` of each exec); a prewarmed VM
-   * that is never used is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` at the platform's cost. `CAMELFS_VM_PREWARM=off`
-   * turns it off.
-   */
-  /**
    * The prewarm of `prewarmVm`, started before any run (`AgentDO.prewarmWorkspace`): when a Managed Agents session is
    * created, its first message usually follows within a second, and a container cold start takes 2–12 s, of which a
    * run-start prewarm only hides the first model call (about 1.1 s for Sonnet). Outside a run nothing has checked the
@@ -910,7 +900,7 @@ export class PiAgentEngine {
    */
   async prewarmWorkspace(cfg: AgentConfig): Promise<{ started: boolean; reason?: string }> {
     if (!(cfg.builtins ?? []).includes("bash")) return { started: false, reason: "no_bash" };
-    if (this.host.env.CAMELFS_VM_PREWARM === "off") return { started: false, reason: "disabled" };
+    if (!vmPrewarmEnabled(this.host.env)) return { started: false, reason: "disabled" };
     if (this.vmPrewarm || this.vmRecentlyWarm()) return { started: false, reason: "warm" };
     try {
       await this.assertVmComputeCredits(cfg);
@@ -927,8 +917,18 @@ export class PiAgentEngine {
     return Date.now() - this.vmWarmAt < defaultVmIdleTimeoutS(this.host.env) * 1000;
   }
 
+  /**
+   * Boots this agent's workspace VM in parallel with a run's first model call, so the first bash command finds it
+   * running instead of paying the container cold start (2–15 s in production). Only for agents with the `bash`
+   * builtin, at most one boot in flight, and once per idle period: not again until an idle timeout has passed since
+   * the last prewarm or command, so a run that never uses bash does not keep a VM alive. Fire-and-forget: a failure is logged and the first command boots as before.
+   *
+   * MONEY: booting is not billed VM time. VM time is billed per command (`billableMs` of each exec); a prewarmed VM
+   * that is never used is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` at the platform's cost. `CAMELFS_PREWARM=off`
+   * turns it off (`vmPrewarmEnabled`).
+   */
   private prewarmVm(cfg: AgentConfig): void {
-    if (!(cfg.builtins ?? []).includes("bash") || this.host.env.CAMELFS_VM_PREWARM === "off") return;
+    if (!(cfg.builtins ?? []).includes("bash") || !vmPrewarmEnabled(this.host.env)) return;
     if (this.vmPrewarm) return;
     if (this.vmRecentlyWarm()) return;
     const startedAt = Date.now();
