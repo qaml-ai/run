@@ -10,6 +10,7 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    "PUBLIC_HOSTNAMES": "run-v2-pilot.camelai.dev",
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
     "NEW_TENANT_QUOTAS_ENABLED": "false",
