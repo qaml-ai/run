@@ -7,3 +7,5 @@ Code written for Claude Managed Agents runs against camelRun with the official A
 Two `/v2` agent features come with it: custom tools with `client: true`, which pause the run until the caller returns the result through the inputs API, and `approvalRequired`, which asks for approval before builtin, custom or MCP tools run. A denial's `message` reaches the model.
 
 The user guide is `docs/guides/migrate-from-claude-managed-agents.md`; the coverage table is `v2/docs/compat/anthropic-managed-agents.md`.
+
+`claude-*` models on the Managed Agents API go straight to Anthropic (`anthropic/<id>`, prompt-cached) when the account has its own Anthropic key or camelRun has a platform Anthropic key, and through OpenRouter otherwise. The route is fixed when a session is created.

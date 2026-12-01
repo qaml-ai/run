@@ -8,7 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
-import { camelModelFor } from "../worker/src/compat/anthropic/mapping.ts";
+import { camelModelFor, modelRouteFor } from "../worker/src/compat/anthropic/mapping.ts";
 import { eventsToMessages } from "../worker/src/compat/anthropic/importer.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
@@ -118,12 +118,33 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
   let fakeAnthropic: Server;
   let fakeAnthropicUrl: string;
   const fakeRequests: Array<{ path: string; apiKey: string | undefined; beta: string | undefined }> = [];
+  /** Messages API calls a tenant's own Anthropic key (base URL `<fake>/byok`) made. */
+  const messagesCalls: Array<{ apiKey: string | undefined; body: Record<string, unknown> }> = [];
   let client: Anthropic;
   let tenantKey: string;
 
   before(async () => {
     fakeAnthropic = createServer((req: IncomingMessage, res) => {
       const url = new URL(req.url ?? "/", "http://fake");
+      if (url.pathname === "/byok/v1/messages") {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+          messagesCalls.push({ apiKey: req.headers["x-api-key"] as string | undefined, body });
+          const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            ev("message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: String(body.model ?? ""), stop_reason: null, usage: { input_tokens: 12, output_tokens: 0, cache_read_input_tokens: 3000, cache_creation_input_tokens: 400 } } }) +
+              ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+              ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "direct to anthropic" } }) +
+              ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
+              ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 7 } }) +
+              ev("message_stop", { type: "message_stop" }),
+          );
+        });
+        return;
+      }
       fakeRequests.push({ path: url.pathname, apiKey: req.headers["x-api-key"] as string | undefined, beta: req.headers["anthropic-beta"] as string | undefined });
       const send = (body: unknown, status = 200) => {
         res.writeHead(status, { "content-type": "application/json" });
@@ -205,6 +226,17 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(camelModelFor("claude-sonnet-4-5-20250929", false), "openrouter/anthropic/claude-sonnet-4.5");
     assert.equal(camelModelFor("claude-opus-5-5", true), "anthropic/claude-opus-5-5");
     assert.equal(camelModelFor("azure/gpt-6.1-terra", false), "azure/gpt-6.1-terra");
+    // Direct to Anthropic with the tenant's key (BYOK, no price needed) or the platform's key (the ref must be priced).
+    const priced = new Set(["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-4-5"]);
+    const isPriced = (ref: string) => priced.has(ref);
+    const tenant = modelRouteFor({ tenantHasKey: true, platformHasKey: false, isPriced });
+    const platform = modelRouteFor({ tenantHasKey: false, platformHasKey: true, isPriced });
+    const neither = modelRouteFor({ tenantHasKey: false, platformHasKey: false, isPriced });
+    assert.equal(camelModelFor("claude-unlisted-9", tenant), "anthropic/claude-unlisted-9");
+    assert.equal(camelModelFor("claude-haiku-5-5", platform), "anthropic/claude-haiku-5-5");
+    assert.equal(camelModelFor("claude-sonnet-4-5-20990101", platform), "anthropic/claude-sonnet-4-5", "an unpriced dated id uses its priced undated form");
+    assert.equal(camelModelFor("claude-unlisted-9", platform), "openrouter/anthropic/claude-unlisted-9", "an unpriced id goes through OpenRouter");
+    assert.equal(camelModelFor("claude-haiku-5-5", neither), "openrouter/anthropic/claude-haiku-5.5");
     const messages = eventsToMessages([
       ...SRC_EVENTS,
       { id: "sevt_b1", type: "user.message", content: [{ type: "text", text: "and order 43?" }], processed_at: "2026-10-03T00:01:00.000Z" },
@@ -455,5 +487,46 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     // The key only ever goes to the configured Anthropic origin: a base URL in the request is refused.
     assert.equal(badBase.status, 400);
     assert.match(((await badBase.json()) as { error: { message: string } }).error.message, /base_url is not accepted/);
+  });
+
+  it("sends claude-* models straight to Anthropic, prompt-cached, when the tenant has a key, else through OpenRouter", async () => {
+    // The catalog prices the direct ids, so a platform-billed run on them never fails with model_price_unknown.
+    const models = (await (await fetch(`${workerUrl}/v2/models?provider=anthropic`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as Array<{ id: string; cost: { input: number; output: number; cacheRead?: number } }>;
+    const haiku = models.find((m) => m.id === "anthropic/claude-haiku-5-5");
+    assert.ok(haiku && haiku.cost.input > 0 && haiku.cost.output > 0 && (haiku.cost.cacheRead ?? 0) > 0, JSON.stringify(haiku));
+
+    // This worker has no platform ANTHROPIC_API_KEY: a tenant without a key goes through OpenRouter.
+    const env = await client.beta.environments.create({ name: "claude-routing", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    const viaOpenRouter = await client.beta.agents.create({ name: "or", model: "claude-haiku-5-5" });
+    const orSession = await client.beta.sessions.create({ agent: viaOpenRouter.id, environment_id: env.id });
+    const orAgent = (await (await fetch(`${workerUrl}/v2/agents/cma_${orSession.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { model: string };
+    assert.equal(orAgent.model, "openrouter/anthropic/claude-haiku-5.5");
+
+    // A tenant with its own Anthropic key: anthropic/<id>, with cache_control on the request.
+    const own = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-compat-byok", initialCreditsUsd: 5 });
+    const put = await fetch(`${workerUrl}/v2/providers/anthropic`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${own.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ apiKey: "sk-ant-tenant-own-key", baseUrl: `${fakeAnthropicUrl}/byok` }),
+    });
+    assert.equal(put.status, 200, await put.clone().text());
+    const ownClient = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: own.apiKey, maxRetries: 0 });
+    const ownEnv = await ownClient.beta.environments.create({ name: "direct", config: { type: "cloud", networking: { type: "unrestricted" } } });
+    const direct = await ownClient.beta.agents.create({ name: "direct", model: "claude-haiku-5-5", system: "Be brief." });
+    const session = await ownClient.beta.sessions.create({ agent: direct.id, environment_id: ownEnv.id });
+    const camel = (await (await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${own.apiKey}` } })).json()) as { model: string };
+    assert.equal(camel.model, "anthropic/claude-haiku-5-5");
+
+    const stream = await ownClient.beta.sessions.events.stream(session.id);
+    await ownClient.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hi" }] }] });
+    const turn = await readUntilIdle(stream as never);
+    const reply = turn.find((e) => e.type === "agent.message") as unknown as { content: Array<{ text: string }> } | undefined;
+    assert.equal(reply?.content[0]?.text, "direct to anthropic", JSON.stringify(turn));
+    assert.equal(stopReason(turn.at(-1)!), "end_turn");
+    const call = messagesCalls.at(-1);
+    assert.ok(call, "the tenant's key reached the Messages API");
+    assert.equal(call.apiKey, "sk-ant-tenant-own-key");
+    assert.equal(call.body.model, "claude-haiku-5-5");
+    assert.match(JSON.stringify(call.body), /"cache_control":\{"type":"ephemeral"/, "prompt caching is on for the direct path");
   });
 });

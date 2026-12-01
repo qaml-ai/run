@@ -262,15 +262,41 @@ export function normalizeMetadata(raw: unknown, base: Record<string, string> = {
 }
 
 /**
+ * How a session's `claude-*` model is served. `anthropicDirect` is true when the tenant has its own Anthropic key or
+ * the platform has `ANTHROPIC_API_KEY`. `isPriced` (platform-billed only) says whether camelRun can price a model ref;
+ * with it, a direct id camelRun cannot price falls back to its undated form, then to OpenRouter.
+ */
+export interface ModelRoute {
+  anthropicDirect: boolean;
+  isPriced?: (ref: string) => boolean;
+}
+
+/**
+ * Straight to Anthropic when the tenant has its own Anthropic key (BYOK, billed by Anthropic) or the platform has
+ * `ANTHROPIC_API_KEY` (billed at the catalog price, so the ref must be priced); otherwise through OpenRouter.
+ */
+export function modelRouteFor(input: { tenantHasKey: boolean; platformHasKey: boolean; isPriced: (ref: string) => boolean }): ModelRoute {
+  if (input.tenantHasKey) return { anthropicDirect: true };
+  if (input.platformHasKey) return { anthropicDirect: true, isPriced: input.isPriced };
+  return { anthropicDirect: false };
+}
+
+/**
  * Managed Agents model id → camelRun model ref. Ids containing `/` are camelRun-native and pass through
  * (`mock/echo`, `azure/gpt-6.1-terra`, `openrouter/...`), which is how a migrated agent switches provider.
- * `claude-*` uses the tenant's Anthropic key when one is configured, else the platform OpenRouter route.
+ * `claude-*` goes straight to Anthropic (`anthropic/<id>`, prompt-cached) when a key is there, else to the platform
+ * OpenRouter route.
  */
-export function camelModelFor(modelId: string, hasAnthropicKey: boolean): string {
+export function camelModelFor(modelId: string, route: boolean | ModelRoute): string {
   if (modelId.includes("/")) return modelId;
-  if (hasAnthropicKey) return `anthropic/${modelId}`;
-  // claude-opus-5-5 → anthropic/claude-opus-5.5; dated ids (claude-sonnet-4-5-20250929) drop the date.
+  const r: ModelRoute = typeof route === "boolean" ? { anthropicDirect: route } : route;
+  // claude-sonnet-4-5-20250929 → claude-sonnet-4-5.
   const undated = modelId.replace(/-\d{8}$/, "");
+  if (r.anthropicDirect) {
+    if (!r.isPriced || r.isPriced(`anthropic/${modelId}`)) return `anthropic/${modelId}`;
+    if (undated !== modelId && r.isPriced(`anthropic/${undated}`)) return `anthropic/${undated}`;
+  }
+  // claude-opus-5-5 → anthropic/claude-opus-5.5 on OpenRouter.
   return `openrouter/anthropic/${undated.replace(/-(\d+)-(\d+)$/, "-$1.$2")}`;
 }
 
@@ -283,7 +309,7 @@ const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
 };
 
 /** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
-export function camelConfigFor(agent: Json, opts: { hasAnthropicKey: boolean }): AgentUpsertInput {
+export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentUpsertInput {
   const builtins = new Set<BuiltinSuite>();
   const approvalRequired: string[] = [];
   const tools: CustomToolSpec[] = [];
@@ -334,7 +360,7 @@ export function camelConfigFor(agent: Json, opts: { hasAnthropicKey: boolean }):
   const model = agent.model as Json;
   const effort = (model.effort as { type?: string } | undefined)?.type;
   const out: AgentUpsertInput = {
-    model: camelModelFor(model.id as string, opts.hasAnthropicKey),
+    model: camelModelFor(model.id as string, opts.model),
     instructions: (agent.system as string | null) ?? "",
     builtins: [...builtins],
     approvalRequired: [...new Set(approvalRequired)],
@@ -400,7 +426,7 @@ interface ToolClassifier {
 }
 
 export function toolClassifier(agent: Json): ToolClassifier {
-  const cfg = camelConfigFor(agent, { hasAnthropicKey: false });
+  const cfg = camelConfigFor(agent, { model: { anthropicDirect: false } });
   const customTools = new Set((cfg.tools ?? []).map((t) => t.name));
   const mcpServers = new Set(((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string));
   const approvals = cfg.approvalRequired ?? [];

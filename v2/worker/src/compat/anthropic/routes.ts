@@ -27,6 +27,7 @@ import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
 import { assertTenantScope, authenticateRequest } from "../../auth.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
+import { hasKnownModelPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import type { AuthContext, Env, RunRecord } from "../../types.ts";
 import { CompatError, errorResponse, invalid, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
@@ -51,6 +52,8 @@ import {
   type HistoryMessage,
   type Json,
   type LoggedEvent,
+  modelRouteFor,
+  type ModelRoute,
   type PendingInput,
 } from "./mapping.ts";
 
@@ -218,9 +221,14 @@ function boolParam(c: C, name: string): boolean {
   return v === "true" || v === "1";
 }
 
-async function hasAnthropicKey(cma: Cma): Promise<boolean> {
+/** Where this tenant's `claude-*` models go (`modelRouteFor`). */
+async function modelRoute(cma: Cma): Promise<ModelRoute> {
   const providers = await cma.tenant.listProviders().catch(() => []);
-  return providers.some((p) => p.provider === "anthropic");
+  return modelRouteFor({
+    tenantHasKey: providers.some((p) => p.provider === "anthropic"),
+    platformHasKey: Boolean(cma.env.ANTHROPIC_API_KEY),
+    isPriced: hasKnownModelPrice,
+  });
 }
 
 /** The runtime's SSRF guard for outbound URLs, applied to MCP server URLs when they are written. */
@@ -949,7 +957,7 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;
-    const config = camelConfigFor(snapshot, { hasAnthropicKey: await hasAnthropicKey(cma) });
+    const config = camelConfigFor(snapshot, { model: await modelRoute(cma) });
     const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
     const now = new Date().toISOString();
     const doc: SessionDoc = {
@@ -1080,7 +1088,7 @@ export function createAnthropicCompatApp(internal: InternalFetch): Hono<{ Bindin
       },
       createSession: async (session, messages) => {
         const camelKey = `cma_${session.id as string}`;
-        const config = camelConfigFor(session.agent as Json, { hasAnthropicKey: await hasAnthropicKey(cma) });
+        const config = camelConfigFor(session.agent as Json, { model: await modelRoute(cma) });
         const created = await v2<{ id: string }>(cma, "PUT", `/v2/agents/${encodeURIComponent(camelKey)}`, config);
         if (messages.length > 0) {
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });

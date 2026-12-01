@@ -36,8 +36,9 @@ key.
 
 ## Models
 
-- `claude-…` model ids use your own Anthropic key when the account has one ([Models and keys](models-and-keys.md)), and otherwise
-  camelRun's platform route to the same Claude model, billed from your camelRun credit.
+- `claude-…` model ids go straight to Anthropic, with prompt caching: on your own Anthropic key when the account has
+  one ([Models and keys](models-and-keys.md)), else on camelRun's Anthropic key, billed from your camelRun credit at
+  Anthropic's prices. Where camelRun has no Anthropic key they go to the same Claude model through OpenRouter.
 - Any camelRun model id works too (`azure/gpt-6.1-terra`, `openrouter/…`): change the agent's `model` and its
   sessions move to that provider.
 - `effort` maps to camelRun's thinking level (`xhigh` and `max` map to `high`).
