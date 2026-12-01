@@ -11,7 +11,7 @@ const hooks = registerHooks({
     if (specifier.endsWith("/tenant-do.ts") && context.parentURL?.includes("/worker/src/")) {
       return {
         url: `data:text/javascript,${encodeURIComponent(
-          "export function getTenantStub(env) { return env.testTenant; } export function platformCreditReserve() { return null; }",
+          "export async function assertByokInfraFunds() {} export function getTenantStub(env) { return env.testTenant; } export function platformCreditReserve() { return null; }",
         )}`,
         shortCircuit: true,
       };

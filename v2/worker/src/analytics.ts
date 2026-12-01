@@ -29,6 +29,7 @@ export interface CamelRunAnalyticsEvent {
   cacheWriteTokens?: number;
   costUsd?: number;
   vmMs?: number;
+  agentMs?: number;
   toolCallCount?: number;
   filesChangedCount?: number;
   imageCount?: number;
@@ -89,7 +90,7 @@ function finite(value: number | undefined): number {
  *            sanitized errorSummary, definitionSlug, billingMode.
  * double1..10: durationMs, inputTokens, outputTokens, cacheReadTokens,
  *              cacheWriteTokens, costUsd, vmMs, toolCallCount,
- *              filesChangedCount, imageCount.
+ *              filesChangedCount, imageCount, agentMs.
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
  * characters, at most 960 bytes). The full blob payload is under 1.8 KiB.
  */
@@ -125,6 +126,7 @@ export function recordCamelRunAnalytics(
         finite(input.toolCallCount),
         finite(input.filesChangedCount),
         finite(input.imageCount),
+        finite(input.agentMs),
       ],
     });
   } catch {

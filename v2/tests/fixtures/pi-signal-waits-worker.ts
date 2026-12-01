@@ -19,7 +19,7 @@ export class AgentDO extends RuntimeAgentDO {
       parked: rows("SELECT task_id, run_id, kind FROM parked_waits WHERE until_at > 0"),
       answered: rows("SELECT call_id FROM parked_waits WHERE until_at < 0").map((r) => String(r.call_id)),
       notifications: rows("SELECT run_id, parent_task_id, parent_agent_id, attempts FROM parent_notifications"),
-      runs: rows("SELECT id, status FROM runs ORDER BY started_at"),
+      runs: rows("SELECT id, status, agent_seg_started_at FROM runs ORDER BY started_at"),
       jobs: rows("SELECT id FROM camelrun_alarm_jobs").map((r) => String(r.id)),
       jobTimes: Object.fromEntries(rows("SELECT id, time FROM camelrun_alarm_jobs").map((r) => [String(r.id), Number(r.time)])),
       alarm: null as number | null,

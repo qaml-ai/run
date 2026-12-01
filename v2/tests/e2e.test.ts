@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -814,7 +815,9 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       agent.run("uncapped batch member"),
       agent.run("capped batch member", {
         actor: "sender",
-        spendLimitUsd: 0.00000001,
+        // Below one response's tokens (about $0.0000174) but above the agent time a run accrues before it answers:
+        // agent time counts toward the run's spend limit, and $0.00001 is 0.72s of it at $0.05/hour.
+        spendLimitUsd: 0.00001,
         idempotencyKey: "capped",
         throwOnError: false,
       }),
@@ -851,7 +854,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       input: capped.usage.inputTokens,
       output: capped.usage.outputTokens,
       cacheRead: 0,
-      cost: { usd: capped.usage.costUsd, source: "catalog" },
+      // The event is the response alone; the run total also carries agent time.
+      cost: { usd: Number((capped.usage.costUsd - calculateAgentTimeCostUsd(capped.usage.agentMs ?? 0)).toFixed(8)), source: "catalog" },
     });
     const failures = () => receivedWebhooks.filter(({ headers, body }) =>
       headers["x-camelrun-event"] === "run.failed" && JSON.parse(body).data.runId === capped.id);
@@ -1527,7 +1531,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(run.status, "completed");
     assert.match(run.text, /SSE upstream \(deployment-flash\) saw/);
     assert.equal(agent.model, model);
-    assert.equal(run.usage.costUsd, 0.0000174);
+    // Tokens $0.0000174 plus agent time (AGENT_TIME_USD_PER_HOUR of running wall clock).
+    assert.equal(run.usage.costUsd, Number((0.0000174 + calculateAgentTimeCostUsd(run.usage.agentMs ?? 0)).toFixed(8)));
 
     await camel.providers.set("azure", { apiKey: "rotated-key", baseUrl, modelAliases: {} });
     const unaliased = await agent.run("Use the upstream model name directly.");
@@ -1573,7 +1578,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(sseRun.usage.inputTokens, 18);
     assert.equal(sseRun.usage.outputTokens, 10);
     // 18 * $0.10/1M + 10 * $0.50/1M = $0.0000068
-    assert.equal(sseRun.usage.costUsd, 0.0000068);
+    assert.equal(sseRun.usage.costUsd, Number((0.0000068 + calculateAgentTimeCostUsd(sseRun.usage.agentMs ?? 0)).toFixed(8)));
     assert.deepEqual(lastProviderOptions, { data_collection: "deny" });
 
     const assets = await camel.repos.create({ name: "attachments" });

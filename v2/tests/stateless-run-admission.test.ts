@@ -146,6 +146,17 @@ test("POST /v2/runs is admitted like an agent run: balance gate, BYOK key with $
   await t.test("a BYOK tenant runs on its own key and the platform charge is $0", async () => {
     const providerRes = await api("/v2/providers/anthropic", { method: "PUT", body: { apiKey: "sk-ant-user-byok", baseUrl: upstreamUrl } });
     assert.equal(providerRes.status, 200, await providerRes.clone().text());
+    // BYOK still pays agent time and VM on platform infrastructure: no balance and no infra credit is refused.
+    const refused = await run({ model: BYOK_MODEL, input: "hello" });
+    assert.equal(refused.status, 402, await refused.clone().text());
+    assert.equal(((await refused.json()) as { error: { code: string } }).error.code, "insufficient_credits");
+    assert.equal(anthropicCalls, 0, "the user's key was never called");
+    const grant = await worker.fetch(`${origin}/v2/admin/ops/account/credits`, {
+      method: "POST",
+      headers: { "X-Admin-Key": ADMIN_KEY, "X-Ops-Viewer": "ops@test", "Content-Type": "application/json" },
+      body: JSON.stringify({ tenantId: owner.tenantId, amountUsd: 1, creditType: "infra", refId: "grant:stateless-byok", note: "test" }),
+    });
+    assert.equal(grant.status, 200, await grant.clone().text());
     const res = await run({ model: BYOK_MODEL, input: "hello" });
     assert.equal(res.status, 200, await res.clone().text());
     const out = (await res.json()) as { status: string; text: string; usage: { costUsd: number; byok?: boolean } };

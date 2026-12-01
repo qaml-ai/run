@@ -174,7 +174,7 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
   });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
-  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Pi recovery" });
+  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Pi recovery", initialCreditsUsd: 5 });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });

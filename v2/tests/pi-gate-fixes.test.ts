@@ -28,7 +28,8 @@ async function eventually(check: () => boolean | Promise<boolean>, description: 
 
 interface GateState {
   inputs: Array<{ id: string; status: string; expires_at: number }>;
-  run: { status: string; error_json: string | null } | null;
+  run: { status: string; error_json: string | null; usage_json: string; agent_seg_started_at: number | null } | null;
+  resumedSeg: number | null;
   events: string[];
   kv: Array<{ k: string; v: string }>;
 }
@@ -144,6 +145,12 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     const paused = await agent.run(`Refund [CALL:issueRefund {"amount":5}]`);
     assert.equal(paused.status, "input_required");
     const input = paused.inputs[0]!;
+    // Agent time: input_required closed the segment, so the wait below is never billed.
+    const waiting = (await gate<GateState>(agent.id, "gateState", paused.id)).run!;
+    assert.equal(waiting.agent_seg_started_at, null, "no open agent-time segment while waiting for input");
+    const agentMsAtPause = (JSON.parse(waiting.usage_json) as { agentMs?: number }).agentMs ?? 0;
+    await delay(1_500);
+    const expiredAt = Date.now() + 15 * 24 * HOUR;
 
     // The deadline passes in pi's clock. Both the pi:sleep job and camelRun's own periodic tick fire.
     await gate(agent.id, "advanceClock", 15 * 24 * HOUR);
@@ -161,6 +168,14 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     assert.equal(state.events.filter((e) => e === "run_failed").length, 0);
     assert.equal(state.events.filter((e) => e === "run_resumed").length, 1);
     assert.equal(ran, 0, "an expired approval is never given");
+    // MONEY: pi-owned expiry resumes the run through resumeRunAfterInput, which must reopen the agent-time segment
+    // (the marker was set, at the shifted clock, no earlier than the moment the deadline was moved), and the terminal
+    // path closed it again without billing the 1.5s the run sat waiting.
+    assert.ok(state.resumedSeg !== null && state.resumedSeg >= expiredAt - 5_000, `segment not reopened at resume: ${state.resumedSeg}`);
+    assert.equal(state.run?.agent_seg_started_at, null, "the terminal path closes the segment");
+    const usage = JSON.parse(state.run!.usage_json) as { agentMs?: number };
+    assert.ok((usage.agentMs ?? 0) >= agentMsAtPause, "agent time never goes backwards");
+    assert.ok((usage.agentMs ?? 0) < agentMsAtPause + 1_000, `the pause was billed: ${usage.agentMs} vs ${agentMsAtPause} at pause`);
     const record = await agent.getRun(paused.id);
     assert.equal(record.status, "completed", JSON.stringify(record.error));
     assert.equal(record.inputs[0]?.status, "expired");
@@ -192,6 +207,13 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
       "the third strike did not fail the run", 8_000);
     const state = await gate<GateState>(agent.id, "gateState", queued.id);
     assert.equal(JSON.parse(state.run!.error_json!).code, "recovery_crash_loop");
+    // MONEY: the crash-loop terminal path closes the agent-time segment (the run ran until then, and stops billing).
+    assert.equal(state.run!.agent_seg_started_at, null, "crash-loop failure closes the agent-time segment");
+    const loopAgentMs = (JSON.parse(state.run!.usage_json) as { agentMs?: number }).agentMs ?? 0;
+    assert.ok(loopAgentMs > 0, "the running time before the crash loop is billed");
+    await delay(700);
+    const later = (await gate<GateState>(agent.id, "gateState", queued.id)).run!;
+    assert.equal((JSON.parse(later.usage_json) as { agentMs?: number }).agentMs, loopAgentMs, "a failed run accrues nothing more");
     assert.ok(state.events.includes("run_failed"));
     assert.equal((await strikes(agent.id, queued.id)).sealed, true);
     const jobs = (await (await fetch(`${baseUrl}/test-wake/${agent.id}/state`)).json()) as { jobs: Array<{ id: string }> };

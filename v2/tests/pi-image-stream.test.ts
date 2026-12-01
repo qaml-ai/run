@@ -409,7 +409,7 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
-  const { tenantId, apiKey } = await CamelRun.createTenant({ baseUrl, adminKey, name: "Pi image streaming" });
+  const { tenantId, apiKey } = await CamelRun.createTenant({ baseUrl, adminKey, name: "Pi image streaming", initialCreditsUsd: 5 });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-image-provider", baseUrl: `${providerOrigin}/v1` });

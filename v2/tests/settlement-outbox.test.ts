@@ -112,6 +112,7 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     assert.equal(run.status, "completed", JSON.stringify(run.error));
     assert.equal(run.usage.inputTokens, INPUT_TOKENS);
     assert.ok(run.usage.costUsd > 0, "the priced model must produce a charge");
+    assert.ok((run.usage.agentMs ?? 0) > 0, "agent time is metered on the run");
     const refId = `run:${run.id}`;
 
     // Terminal state and the owed charge are both durable; the first delivery failed and is scheduled again.

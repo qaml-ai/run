@@ -115,7 +115,7 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     "inputs": [],
     "toolCalls": [{ "id": "...", "name": "...", "ok": true }],
     "filesChanged": [],
-    "usage": { "inputTokens": 0, "outputTokens": 0, "costUsd": 0, "vmMs": 0 },
+    "usage": { "inputTokens": 0, "outputTokens": 0, "costUsd": 0, "vmMs": 0, "agentMs": 0 },
     "error": null
   }
   ```

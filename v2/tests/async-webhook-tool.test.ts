@@ -253,7 +253,7 @@ test("an async webhook tool answers 202, parks, and a signed callback finishes t
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
-  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Async webhook" });
+  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Async webhook", initialCreditsUsd: 5 });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });

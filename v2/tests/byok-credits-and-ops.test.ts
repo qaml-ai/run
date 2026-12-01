@@ -384,7 +384,11 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
     usage: Array<{ model: string; runsCount: number; costUsd: number }>;
   };
   assert.equal(googleBilling1.balanceUsd, 0, "BYOK run must NOT debit balanceUsd or drive it negative");
-  assert.equal(googleBilling1.infraCreditUsd, 4.995, "BYOK VM infra cost must draw from infraCreditUsd");
+  // ...plus agent time (AGENT_TIME_USD_PER_HOUR of running wall clock, BYOK included): millionths of a dollar for this short run.
+  assert.ok(
+    googleBilling1.infraCreditUsd! <= 4.995 && googleBilling1.infraCreditUsd! > 4.99,
+    `BYOK VM + agent-time infra cost must draw from infraCreditUsd, got ${googleBilling1.infraCreditUsd}`,
+  );
   const byokUsageRow = googleBilling1.usage.find((u) => u.model === "anthropic/claude-sonnet-4");
   assert.ok(byokUsageRow, "BYOK run must still be recorded in usage_daily");
   assert.equal(byokUsageRow.runsCount, anthropicCalls, "each of the two BYOK model responses must be counted");

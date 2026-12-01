@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 
 test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tightens autoCompactThreshold", async (t) => {
   const recordedRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -393,7 +394,10 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     assert.equal(run.usage.inputTokens, 200_000);
     assert.equal(run.usage.outputTokens, 1_000);
     assert.equal(run.usage.cacheReadTokens, 180_000);
-    assert.equal(run.usage.costUsd, 0.068);
+    // $0.068 of tokens plus agent time (AGENT_TIME_USD_PER_HOUR of wall clock in `running`), itemized as usage.agentMs.
+    const agentCostUsd = calculateAgentTimeCostUsd(run.usage.agentMs ?? 0);
+    assert.ok((run.usage.agentMs ?? 0) > 0);
+    assert.equal(run.usage.costUsd, Number((0.068 + agentCostUsd).toFixed(8)));
 
     const azureCalls = recordedRequests.slice(beforeReqs).filter((r) => r.path === "/openai/v1/responses");
     assert.equal(azureCalls.length, 2);
@@ -413,8 +417,8 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     assert.equal(row.inputTokens, 200_000);
     assert.equal(row.outputTokens, 1_000);
     assert.equal(row.cacheReadTokens, 180_000);
-    assert.equal(row.costUsd, 0.068);
-    assert.equal(Number((5 - billing.balanceUsd).toFixed(8)), 0.068);
+    assert.equal(row.costUsd, run.usage.costUsd);
+    assert.equal(Number((5 - billing.balanceUsd).toFixed(8)), run.usage.costUsd);
 
     // Wait briefly for usage.recorded webhooks to deliver
     const deadline = Date.now() + 5_000;

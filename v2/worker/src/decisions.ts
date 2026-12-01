@@ -9,7 +9,7 @@ import {
   streamPiModel,
 } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
-import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
+import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, estimateTokens, type Env, type ProviderCredentials } from "./types.ts";
 
 export const DEFAULT_DECISION_MODEL_ID = "openai/gpt-4.1-mini";
@@ -867,6 +867,7 @@ async function resolveProviderContext(
   }
   const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   assertPlatformModelPriced(model, resolved.isByok);
+  if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
   if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
     const profile = await getTenantStub(env, tenantId).getProfile();
     if ((profile?.balanceUsd ?? 0) <= 0) {
