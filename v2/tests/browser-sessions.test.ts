@@ -4,7 +4,7 @@ import type { BrowserUsage } from "../worker/src/browser.ts";
 import { exactOrigin, parseRunBrowserCredentials, validateCredentialRecordUpsert, type OriginCredential } from "../worker/src/browser-session/origin-credentials.ts";
 import type { SessionDriver } from "../worker/src/browser-session/drivers.ts";
 import { kitesurfDriver } from "../worker/src/browser-session/drivers.ts";
-import { BrowserSessionManager, diffSnapshot, type ActionContext, type BrowserSessionSettings } from "../worker/src/browser-session/manager.ts";
+import { BrowserSessionManager, diffSnapshot, type ActionContext, type BrowserSessionSettings, type SessionBill } from "../worker/src/browser-session/manager.ts";
 import { pageCall, pageOpOf, seedStorageScript } from "../worker/src/browser-session/page-helper.ts";
 import { Redactor } from "../worker/src/browser-session/redact.ts";
 import { executeSessionTool, formatOutcome } from "../worker/src/browser-session/tools.ts";
@@ -40,7 +40,7 @@ const PAGES: Record<string, FakePage> = {
 interface Harness {
   manager: BrowserSessionManager;
   browser: FakeBrowser;
-  usage: Array<{ usage: BrowserUsage; ref: string; runId: string | null }>;
+  usage: Array<{ usage: BrowserUsage; ref: string; runId: string | null; bill: SessionBill }>;
   settings: BrowserSessionSettings;
   files: Map<string, string>;
   records: Map<string, OriginCredential>;
@@ -81,7 +81,9 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
     settings: () => settings,
     driver: async (provider, eng) => driver(provider, eng),
     credentialRecord: async (name) => records.get(name) ?? null,
-    onUsage: (u, ref, runId) => void usage.push({ usage: u, ref, runId }),
+    onUsage: (u, ref, bill) => void usage.push({ usage: u, ref, runId: bill.runId, bill }),
+    // A run named `anon_*` has no actor: its sessions keep no event identity.
+    usageIdentity: (runId) => (runId && !runId.startsWith("anon_") ? { actor: `actor-of-${runId}`, context: { thread: "t1" } } : null),
     scheduleReap: async (at) => void reaps.push(at),
     readWorkspaceFile: async (path) => {
       const b64 = files.get(path);
@@ -186,6 +188,56 @@ describe("browser sessions: lifecycle", () => {
     h.recorded.times = { startTime: 1_000, endTime: 6_000 };
     await executeSessionTool(h.manager, "browser_close", {}, { runId: "run_7", callId: "c" });
     assert.deepEqual(h.usage.map((u) => [u.runId, u.usage.browserMsUsed]), [["run_7", 5_000]]);
+  });
+
+  it("keeps the opening run's event identity on the session and says how it closed, wherever it closes", async () => {
+    const h = harness({ settings: { maxSessions: 4 } });
+    h.recorded.times = { startTime: 1_000, endTime: 11_000 };
+    await h.manager.open({ name: "later", idleTimeoutSeconds: 60 }, ctx);
+    await h.manager.open({ name: "temp", ephemeral: true }, ctx);
+    await h.manager.open({ name: "idle", idleTimeoutSeconds: 30 }, ctx);
+    await h.manager.open({ name: "deleted", idleTimeoutSeconds: 600 }, ctx);
+    assert.deepEqual(h.manager.store.get("later")?.usageIdentity, { actor: "actor-of-run_1", context: { thread: "t1" } });
+    await h.manager.onRunSettled("run_1");
+    // A later run uses (and closes) the session: the identity is still the opening run's.
+    await h.manager.snapshot("later", { runId: "run_2", callId: "c2" }, {});
+    await executeSessionTool(h.manager, "browser_close", { session: "later" }, { runId: "run_2", callId: "c3" });
+    h.clock.skew = 31_000;
+    await h.manager.reap();
+    await h.manager.closeAll("agent_deleted");
+    const bills = Object.fromEntries(h.usage.map((u) => [u.ref, u.bill]));
+    const identity = { actor: "actor-of-run_1", context: { thread: "t1" } };
+    assert.deepEqual(bills, {
+      "session:temp": { runId: null, ownerRunId: "run_1", identity, closedBy: "run_end" },
+      "session:later": { runId: "run_2", ownerRunId: "run_1", identity, closedBy: "close" },
+      "session:idle": { runId: null, ownerRunId: "run_1", identity, closedBy: "idle" },
+      "session:deleted": { runId: null, ownerRunId: "run_1", identity, closedBy: "agent_delete" },
+    });
+    assert.equal(h.usage.length, 4, "each session is billed once");
+  });
+
+  it("carries the identity and close reason through a bill that waits for Browser Run, billing it once", async () => {
+    const h = harness();
+    await h.manager.open({ name: "w", idleTimeoutSeconds: 30 }, ctx);
+    h.clock.skew = 31_000;
+    await h.manager.reap();
+    assert.equal(h.usage.length, 0, "the bill waits for Browser Run's recorded end time");
+    h.recorded.times = { startTime: 1_000, endTime: 21_000 };
+    h.clock.skew = 31_000 + 60_000;
+    await h.manager.reap();
+    await h.manager.reap();
+    await h.manager.closeAll("agent_deleted");
+    assert.equal(h.usage.length, 1);
+    assert.equal(h.usage[0]!.usage.browserMsUsed, 20_000);
+    assert.deepEqual(h.usage[0]!.bill, { runId: null, ownerRunId: "run_1", identity: { actor: "actor-of-run_1", context: { thread: "t1" } }, closedBy: "idle" });
+  });
+
+  it("keeps no event identity for a session opened by a run without an actor", async () => {
+    const h = harness({ engine: "cdp" });
+    await h.manager.open({ name: "anon" }, { runId: "anon_1", callId: "c" });
+    assert.equal(h.manager.store.get("anon")?.usageIdentity, null);
+    await h.manager.closeByTool("anon", {}, "anon_1");
+    assert.deepEqual(h.usage.map((u) => u.bill), [{ runId: "anon_1", ownerRunId: "anon_1", identity: null, closedBy: "close" }]);
   });
 
   it("refuses an engine switch on a cdp browser and never picks another engine", async () => {

@@ -23,7 +23,28 @@ import { credentialCookieParams, credentialHeaderNames, credentialSecrets, type 
 import type { BrowserSessionEnv, SessionDriver } from "./drivers.ts";
 import { pageCall, seedStorageScript, type PageOp } from "./page-helper.ts";
 import { Redactor } from "./redact.ts";
-import { BrowserSessionStore, type BrowserEmulation, type SessionRow } from "./store.ts";
+import { BrowserSessionStore, type BrowserEmulation, type SessionRow, type SessionUsageIdentity } from "./store.ts";
+
+/** How a session came to close, as its `usage.tool_recorded` event's `closedBy` says. */
+export type SessionClosedBy = "close" | "idle" | "run_end" | "agent_delete";
+
+/** A billed session's close: the closing run (null outside a run), the opening run and its stored event identity. */
+export interface SessionBill {
+  /** The run the session closed in, or null (the idle reaper, agent delete, a retried bill). */
+  runId: string | null;
+  /** The run that opened the session: it funds the session and names its event. */
+  ownerRunId: string | null;
+  identity: SessionUsageIdentity | null;
+  closedBy: SessionClosedBy;
+}
+
+/** A close reason as the event's `closedBy`: a failed open is closed by camelRun as browser_close would be. */
+export function sessionClosedBy(reason: string | null | undefined): SessionClosedBy {
+  if (reason === "idle_timeout") return "idle";
+  if (reason === "run_ended") return "run_end";
+  if (reason === "agent_deleted") return "agent_delete";
+  return "close";
+}
 
 export const SESSION_LIMITS = Object.freeze({
   defaultMaxSessions: 3,
@@ -84,7 +105,12 @@ export interface SessionManagerHost {
    * The opening run determines funding. The closing run, if any, determines whether the charge
    * can join the owner's in-flight settlement. Both identities survive deferred billing.
    */
-  onUsage(usage: BrowserUsage, ref: string, runId: string | null, ownerRunId: string | null): void;
+  onUsage(usage: BrowserUsage, ref: string, bill: SessionBill): void;
+  /**
+   * The opening run's event identity (actor, context, key scope), stored on the session when it opens; null when the
+   * run has no actor (or there is no run), so its close sends no event.
+   */
+  usageIdentity?(runId: string | null): SessionUsageIdentity | null;
   admitPaidBrowser?(): Promise<void>;
   /** Arm the AgentDO alarm for the next reap. */
   scheduleReap(at: number): Promise<void>;
@@ -94,6 +120,14 @@ export interface SessionManagerHost {
   allowLoopback?: boolean;
   /** Tests only: the idle time after which a connection is closed (default `SESSION_LIMITS.connectionIdleMs`). */
   connectionIdleMs?: number;
+}
+
+/** A session bill waiting for Browser Run's recorded times (rows written before `closedBy` existed lack it). */
+interface PendingBillInput {
+  row: SessionRow;
+  closedAt: number;
+  runId?: string | null;
+  closedBy?: SessionClosedBy;
 }
 
 export interface ActionContext {
@@ -392,6 +426,7 @@ export class BrowserSessionManager {
       snapshot: null,
       cleanup: [],
       refFloor: 0,
+      usageIdentity: this.host.usageIdentity?.(ctx.runId) ?? null,
     };
     this.store.insert(row);
     await this.armReap();
@@ -522,7 +557,7 @@ export class BrowserSessionManager {
         // the browser closes itself after its keep-alive
       }
     }
-    await this.bill(row, closedAt, 0, opts.runId ?? null);
+    await this.bill(row, closedAt, 0, opts.runId ?? null, sessionClosedBy(reason));
     await this.armReap();
     return { closed: true, ...(profileSaved !== undefined ? { profileSaved } : {}), ...(note ? { note } : {}) };
   }
@@ -542,7 +577,8 @@ export class BrowserSessionManager {
    * `browser_session_ms_measured`. Kitesurf ($0) and a tenant's CDP browser ($0, the tenant's own bill) are recorded
    * with the measured wall time.
    */
-  private async bill(row: SessionRow, closedAt: number, attempts: number, runId: string | null): Promise<void> {
+  private async bill(row: SessionRow, closedAt: number, attempts: number, runId: string | null, closedBy: SessionClosedBy): Promise<void> {
+    const bill: SessionBill = { runId, ownerRunId: row.runId, identity: row.usageIdentity ?? null, closedBy };
     const measured = Math.max(0, closedAt - row.acquiredAt);
     const usage = (ms: number): BrowserUsage => ({ provider: row.provider, billing: row.provider === "cdp" ? "tenant" : "platform", engine: row.engine, browserMsUsed: ms });
     if (row.provider === "cloudflare" && row.engine === "chromium" && row.remoteId) {
@@ -555,17 +591,17 @@ export class BrowserSessionManager {
       }
       if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
         this.store.deletePendingBill(row.id);
-        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`, runId, row.runId);
+        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`, bill);
         return;
       }
       if (attempts < SESSION_LIMITS.pendingBillAttempts) {
-        this.store.putPendingBill(row.id, { row: { ...row, sealedState: null, snapshot: null }, closedAt, runId }, closedAt + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
+        this.store.putPendingBill(row.id, { row: { ...row, sealedState: null, snapshot: null }, closedAt, runId, closedBy }, closedAt + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
         return;
       }
       console.warn(JSON.stringify({ event: "browser_session_ms_measured", sessionId: row.id, engine: row.engine, ms: measured, reason: "Browser Run did not report the session's end time" }));
     }
     this.store.deletePendingBill(row.id);
-    this.host.onUsage(usage(measured), `session:${row.id}`, runId, row.runId);
+    this.host.onUsage(usage(measured), `session:${row.id}`, bill);
   }
 
   /** Closes the ephemeral sessions of a run that ended, and takes its credentials out of the others. */
@@ -588,8 +624,8 @@ export class BrowserSessionManager {
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) await this.close(row.id, reason).catch(() => {});
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
-      const { row, closedAt, runId } = bill.input as { row: SessionRow; closedAt: number; runId?: string | null };
-      await this.bill(row, closedAt, SESSION_LIMITS.pendingBillAttempts, runId ?? null).catch(() => {});
+      const { row, closedAt, runId, closedBy } = bill.input as PendingBillInput;
+      await this.bill(row, closedAt, SESSION_LIMITS.pendingBillAttempts, runId ?? null, closedBy ?? "close").catch(() => {});
     }
   }
 
@@ -602,8 +638,8 @@ export class BrowserSessionManager {
       if (lastUsed + row.idleMs <= now) await this.close(row.id, "idle_timeout").catch(() => {});
     }
     for (const bill of this.store.duePendingBills(now)) {
-      const { row, closedAt, runId } = bill.input as { row: SessionRow; closedAt: number; runId?: string | null };
-      await this.bill(row, closedAt, bill.attempts, runId ?? null).catch(() => {});
+      const { row, closedAt, runId, closedBy } = bill.input as PendingBillInput;
+      await this.bill(row, closedAt, bill.attempts, runId ?? null, closedBy ?? "close").catch(() => {});
     }
     this.store.deleteExpiredClosed(now);
     return this.store.nextDueAt();

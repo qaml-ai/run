@@ -153,8 +153,8 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
    * The run's events of `kind` delivered to `path`, once `count` distinct ones arrived; a tool event's first delivery to
    * /hook-tool fails, so each is waited for until it was redelivered.
    */
-  async function eventsOf(runId: string, kind: string, count: number, path = kind === "response" ? "/hook-usage" : "/hook-tool"): Promise<Delivery[]> {
-    const deadline = Date.now() + 20_000;
+  async function eventsOf(runId: string, kind: string, count: number, path = kind === "response" ? "/hook-usage" : "/hook-tool", timeoutMs = 20_000): Promise<Delivery[]> {
+    const deadline = Date.now() + timeoutMs;
     for (;;) {
       const mine = deliveries.filter((d) => d.path === path && d.event.data.runId === runId && d.event.data.kind === kind);
       const ids = new Set(mine.map((d) => d.event.id));
@@ -388,6 +388,8 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       assert.equal(typeof ev.data.browserMs, "number");
       assert.equal(ev.data.billingMode, "byok");
       assert.equal(ev.data.costUsd, 0);
+      assert.equal(ev.data.closedBy, "close");
+      assert.equal(ev.data.closedInRunId, undefined, "closed in the run that opened it");
       // The session tools themselves bill nothing per call: the close is the run's only browser event.
       await new Promise((r) => setTimeout(r, 1_000));
       assert.equal(new Set(deliveries.filter((d) => d.event.data.runId === run.id && d.event.data.kind === "browser").map((d) => d.event.id)).size, 1);
@@ -400,6 +402,93 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       assert.doesNotMatch(st.data.callId as string, /^session:/);
       assert.equal(st.data.browserMs, 40000);
       assert.equal(st.data.costUsd, 0.001);
+    } finally {
+      await other.close();
+      await served.close();
+    }
+  });
+
+  it("sends one event for a session closed outside the run that opened it, on the opening run's identity", async () => {
+    const sessionBrowser = new FakeSessionBrowser({
+      persistent: false,
+      pages: { "https://app.test/home": { title: "Home", elements: [{ role: "button", name: "Go", ref: true }] } },
+    });
+    const served = await serveFakeBrowser(sessionBrowser);
+    const { apiKey: otherKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "usage-tool-events-late-sessions", initialCreditsUsd: 5 });
+    const other = new CamelRun({ baseUrl: workerUrl, apiKey: otherKey });
+    try {
+      await other.webhooks.create({ url: `${fakeUrl}/hook-tool`, events: [TOOL_EVENT] });
+      const put = await fetch(`${workerUrl}/v2/providers/cdp`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${otherKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ baseUrl: served.url }),
+      });
+      assert.equal(put.status, 200, await put.clone().text());
+      const spec = { model: "mock/default", builtins: ["browser"], browser: { provider: "cdp" as const }, toolIdentity: { subject: "owner", context: CONTEXT } };
+      const agent = await other.agents.upsert("late-sessions", spec);
+      const sessionEvents = (name: string) => deliveries.filter((d) => d.event.type === TOOL_EVENT && d.event.data.callId === `session:${name}`);
+
+      // The opening run (actor user-7) keeps three sessions open past its end: one is ephemeral, one idles out.
+      const opener = await agent.run(
+        '[CALL:browser_open({"url":"https://app.test/home","name":"later"})] [CALL:browser_open({"url":"https://app.test/home","name":"idler","idleTimeoutSeconds":30})] [CALL:browser_open({"url":"https://app.test/home","name":"eph","ephemeral":true})]',
+        { actor: "user-7" },
+      );
+      assert.equal(opener.status, "completed", JSON.stringify(opener.error));
+      const identity = { agentId: agent.id, runId: opener.id, actor: "user-7", context: CONTEXT, kind: "browser", model: "browser:cdp", provider: "cdp", engine: "cdp", billingMode: "byok", costUsd: 0 };
+      const expectEvent = (ev: Delivery["event"], name: string, extra: Record<string, unknown>) => {
+        assert.equal(ev.id, `evt_usage_browser_${encodeURIComponent(`session:${name}`)}_0_${opener.id}`, "the id a close in the opening run has");
+        assert.equal(typeof ev.data.browserMs, "number");
+        const { browserMs: _ms, ...rest } = ev.data;
+        assert.deepEqual(rest, { ...identity, callId: `session:${name}`, cost: { usd: 0, source: "catalog" }, ...extra });
+      };
+
+      // The ephemeral session closes at its run's end.
+      const eph = (await eventsOf(opener.id, "browser", 1)).filter((d) => d.event.data.callId === "session:eph");
+      expectEvent(single(eph), "eph", { closedBy: "run_end" });
+
+      // A later run with another actor closes a session: the event is the opening run's, naming the closing run.
+      const closer = await agent.run('[CALL:browser_close({"session":"later"})]', { actor: "user-8" });
+      assert.equal(closer.status, "completed", JSON.stringify(closer.error));
+      assert.match(closer.text, /Closed browser session 'later'/);
+      await eventsOf(opener.id, "browser", 2);
+      expectEvent(single(sessionEvents("later")), "later", { closedBy: "close", closedInRunId: closer.id });
+      assert.equal(deliveries.filter((d) => d.event.type === TOOL_EVENT && d.event.data.runId === closer.id).length, 0, "no event under the closing run's id");
+
+      // A session opened by a run without an actor sends no event, even when a run with one closes it.
+      const anon = await agent.run('[CALL:browser_open({"url":"https://app.test/home","name":"anon"})]');
+      assert.equal(anon.status, "completed", JSON.stringify(anon.error));
+      const anonCloser = await agent.run('[CALL:browser_close({"session":"anon"})]', { actor: "user-9" });
+      assert.match(anonCloser.text, /Closed browser session 'anon'/);
+
+      // The idle reaper closes the 30 s session.
+      await eventsOf(opener.id, "browser", 3, "/hook-tool", 75_000);
+      expectEvent(single(sessionEvents("idler")), "idler", { closedBy: "idle" });
+
+      // Agent delete closes what is still open: one event, sent although the agent's outbox goes with it. (Without the
+      // events queue it is delivered once, directly, so its first delivery is not made to fail here.)
+      const doomed = await other.agents.upsert("late-sessions-deleted", spec);
+      const doomedRun = await doomed.run('[CALL:browser_open({"url":"https://app.test/home","name":"gone"})]', { actor: "user-10" });
+      assert.equal(doomedRun.status, "completed", JSON.stringify(doomedRun.error));
+      failedOnce.add(`evt_usage_browser_${encodeURIComponent("session:gone")}_0_${doomedRun.id}`);
+      await doomed.delete();
+      const deadline = Date.now() + 20_000;
+      while (sessionEvents("gone").length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+      const gone = single(sessionEvents("gone"));
+      assert.equal(gone.id, `evt_usage_browser_${encodeURIComponent("session:gone")}_0_${doomedRun.id}`);
+      assert.equal(gone.data.runId, doomedRun.id);
+      assert.equal(gone.data.actor, "user-10");
+      assert.equal(gone.data.closedBy, "agent_delete");
+      assert.equal(gone.data.closedInRunId, undefined);
+
+      // No duplicates: each session is one event id, delivered once more only for the receiver's 500.
+      await new Promise((r) => setTimeout(r, 2_500));
+      for (const name of ["eph", "later", "idler"]) {
+        const mine = sessionEvents(name);
+        assert.equal(new Set(mine.map((d) => d.event.id)).size, 1, name);
+        assert.equal(mine.length, 2, `${name}: one failed delivery and its retry`);
+      }
+      assert.equal(sessionEvents("gone").length, 1);
+      assert.equal(sessionEvents("anon").length, 0, "no event for a session opened without an actor");
     } finally {
       await other.close();
       await served.close();
