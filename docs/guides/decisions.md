@@ -6,19 +6,23 @@
 
 These facts hold for v2 (2026-12-01); the rest of this page is v1's.
 
-- **The model** is the one you name, exactly, or `openai/gpt-4.1-mini` when you name none, whatever keys the runtime
-  has. Without a key for it the request fails with `missing_provider_key`; it never moves to another model.
-- **Jev.** `typesafe/jev-1.14` and `typesafe/jev-1.13` are accepted (short for `openrouter/typesafe/jev-1.14`, which
-  the answer's `model` says). They go to OpenRouter's System One API with your OpenRouter key (or your key scope's),
-  else the platform's, and are billed what OpenRouter reports, else $0.042 per million input tokens (output is free).
-  The structured shape (`state`, `questions`, `items`) and the `input` + `choices` shape both work; a `score` answer
-  from Jev has `score` and `confidence` but no `probabilities`. Jev is not the default yet.
+- **The model** is the one you name, exactly, or TypeSafe Jev 1.14 (`typesafe/jev-1.14`, canonical
+  `openrouter/typesafe/jev-1.14`) when you name none, whatever keys the runtime has. Jev runs on OpenRouter's System
+  One API with your OpenRouter key (or your key scope's), else the platform's; with none the request fails with
+  `missing_provider_key`. It never moves to another model.
+- **Jev.** `typesafe/jev-1.14` and `typesafe/jev-1.13` are accepted (the answer's `model` says the canonical id).
+  A call is billed what OpenRouter reports for it; only if a response reports no cost, its input tokens at Jev's list
+  price, $0.042 per million (output is free). The structured shape (`state`, `questions`, `items`) and the `input` +
+  `choices` shape both work; a `score` answer from Jev has `score` and `confidence` but no `probabilities`. Calls
+  take about 200 to 400 ms.
 - **Other models** (`openai/*`, `azure/*`, `openrouter/*`...) answer through a structured-output chat call: their
   probabilities are what the model writes, not calibrated logits.
 - **Errors.** A provider failure is a `502 model_error` with the provider's message (scrubbed, at most 500 characters)
   and `providerError` when known (see [Models and keys](models-and-keys.md#in-v2-v2)). A model with no price is
   refused on platform credits with `400 model_price_unknown`. Invalid JSON from a chat model is
-  `502 decision_failed`, and its tokens are still billed.
+  `502 decision_failed`, and a question it left without a usable answer (no probability, no scores) is
+  `502 decision_answer_missing` (in a batch, that item's `error.code`); its tokens are still billed. No answer is
+  ever filled in with a default or uniform probabilities.
 - **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00002 on Jev, about $0.0003 on
   `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
 

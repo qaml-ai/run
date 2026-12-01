@@ -67,7 +67,8 @@ function stubSystemOne(reply: (body: Record<string, any>) => Response): Captured
 
 test("the decision model is exactly the one named, else one fixed default", () => {
   const { env } = mockEnv({ extraEnv: { AZURE_OPENAI_LUNA_ENDPOINT: "https://x", AZURE_OPENAI_LUNA_API_KEY: "k" } });
-  // No key-dependent chain: without OPENAI_API_KEY the default is still gpt-4.1-mini (and fails with a clear error).
+  // No key-dependent chain: the default is always TypeSafe Jev 1.14 (no OpenRouter key fails with a clear error).
+  assert.equal(DEFAULT_DECISION_MODEL_ID, "openrouter/typesafe/jev-1.14");
   assert.equal(resolveDecisionModel(env), DEFAULT_DECISION_MODEL_ID);
   assert.equal(resolveDecisionModel({ DEFAULT_MODEL: "azure/gpt-6.1-terra" } as never), DEFAULT_DECISION_MODEL_ID);
   assert.equal(resolveDecisionModel(env, "azure/gpt-6-luna"), "azure/gpt-6-luna");
@@ -120,6 +121,26 @@ test("a structured decision on typesafe/jev-1.14 calls OpenRouter's System One A
   assert.equal(settlements.length, 1);
   assert.equal(settlements[0]!.costUsd, 0.000005);
   assert.equal(settlements[0]!.model, "openrouter/typesafe/jev-1.14");
+});
+
+test("a decision that names no model runs on Jev 1.14, and without an OpenRouter key fails with missing_provider_key", async () => {
+  const { env } = mockEnv({ extraEnv: { OPENROUTER_API_KEY: "platform-or-key" } });
+  const calls = stubSystemOne(() =>
+    Response.json({ answers: { spam: { type: "noul", noul: 0.2 } }, usage: { input_tokens: 10, output_tokens: 0, cost: 0.00000042, is_byok: false } }),
+  );
+  const out = (await runDecisionClassifier(env, "t_test", {
+    state: "hello",
+    questions: { spam: { type: "noul", instructions: "Spam?" } },
+  })) as { model: string; costUsd: number };
+  assert.equal(calls[0]!.body.model, "typesafe/jev-1.14");
+  assert.equal(out.model, "openrouter/typesafe/jev-1.14");
+  assert.equal(out.costUsd, 0.00000042);
+  const { env: noKey } = mockEnv({ extraEnv: { OPENAI_API_KEY: "sk-platform" } });
+  await assert.rejects(
+    () => runDecisionClassifier(noKey, "t_test", { state: "hello", questions: { spam: { type: "noul", instructions: "Spam?" } } }),
+    (err: unknown) => err instanceof ApiError && err.code === "missing_provider_key",
+    "never another model",
+  );
 });
 
 test("the legacy choices shape works on Jev; the tenant's OpenRouter key is used and billed $0", async () => {

@@ -12,7 +12,9 @@
   `:batch` variants, OpenRouter ids OpenRouter no longer lists, and retired OpenAI ids are no longer offered.
 - OpenRouter routers with a 0 or variable price are billed OpenRouter's reported cost, never $0.
 - `camelrun/default` is the runtime's `DEFAULT_MODEL`; `POST /v2/runs/text` without a model uses it too.
-- `/v2/decisions` accepts TypeSafe Jev (`typesafe/jev-1.14`, `typesafe/jev-1.13`) and defaults to
-  `openai/gpt-4.1-mini` every time, whatever keys are configured.
+- `/v2/decisions` runs on TypeSafe Jev 1.14 (`typesafe/jev-1.14`) when no model is named, every time, whatever keys
+  are configured (no OpenRouter key: `missing_provider_key`); `typesafe/jev-1.13` and any other model can be named.
+  A question the model leaves without a usable answer fails with `decision_answer_missing` instead of a made-up or
+  uniform probability.
 
 See `docs/guides/models-and-keys.md` and `docs/guides/decisions.md` ("In v2").

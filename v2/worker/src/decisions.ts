@@ -11,9 +11,10 @@ import { canonicalJevModel, classifyWithJev, type JevResult } from "./decision-c
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
-import { ApiError, estimateTokens, type Env, type ProviderCredentials } from "./types.ts";
+import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
 
-export const DEFAULT_DECISION_MODEL_ID = "openai/gpt-4.1-mini";
+/** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */
+export const DEFAULT_DECISION_MODEL_ID = "openrouter/typesafe/jev-1.14";
 export const MAX_STATE_CHARS = 64_000;
 export const MAX_QUESTIONS = 32;
 export const MAX_BATCH_ITEMS = 100;
@@ -91,7 +92,7 @@ export interface StructuredDecisionResponse {
 
 export type StructuredBatchItemResult =
   | { answers: Record<string, DecisionAnswer>; usage: DecisionUsage; costUsd: number }
-  | { error: { message: string } };
+  | { error: { code?: string; message: string } };
 
 export interface StructuredDecisionBatchResponse {
   model: string;
@@ -203,10 +204,10 @@ function normalizeScoreMap(
 }
 
 /**
- * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID, whatever keys this runtime
- * has (a missing key is a clear missing_provider_key error, never another model). A Jev short id
+ * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID (TypeSafe Jev 1.14), whatever
+ * keys this runtime has (no OpenRouter key is a clear missing_provider_key error, never another model). A Jev short id
  * (`typesafe/jev-1.14`) is its canonical `openrouter/typesafe/jev-1.14`. The one exception is a test runtime whose
- * DEFAULT_MODEL is a `mock/*` model: decisions use it there too.
+ * DEFAULT_MODEL is a `mock/*` model (mock models are refused in production): decisions use it there too.
  */
 export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
   if (rawModel !== undefined) {
@@ -233,7 +234,8 @@ async function runJev(
   signal: AbortSignal | undefined,
 ): Promise<JevResult> {
   const byok = prefetchedCredentials?.openrouter ?? null;
-  const apiKey = byok?.apiKey || (keyScope ? "" : env.OPENROUTER_API_KEY || "");
+  // A tenant record supplies its own key only; a key scope never falls back to the platform key.
+  const apiKey = byok ? byok.apiKey || "" : keyScope ? "" : env.OPENROUTER_API_KEY || "";
   if (!apiKey) {
     throw new ApiError(
       keyScope ? 400 : 503,
@@ -645,6 +647,15 @@ function parseJsonObject(rawText: string): Record<string, unknown> | null {
   }
 }
 
+/** A decision model gave no usable answer for a question: never filled with a default or uniform probabilities. */
+function answerMissing(qid: string, what: string): ApiError {
+  return new ApiError(502, "decision_answer_missing", `The decision model returned no ${what} for question '${qid}'`);
+}
+
+function positiveSum(values: number[]): boolean {
+  return values.every((v) => Number.isFinite(v) && v >= 0) && values.reduce((a, b) => a + b, 0) > 0;
+}
+
 function normalizeStructuredAnswers(
   rawParsed: Record<string, unknown>,
   questions: Record<string, DecisionQuestion>,
@@ -658,47 +669,14 @@ function normalizeStructuredAnswers(
     const raw = container[qid];
 
     if (q.type === "noul") {
-      let rawNum = NaN;
-      if (typeof raw === "number") {
-        rawNum = raw;
-      } else if (isPlainObject(raw)) {
-        const candidate = raw.noul ?? raw.probability ?? raw.value ?? raw.score;
-        rawNum = Number(candidate);
-      } else if (typeof raw === "boolean") {
-        rawNum = raw ? 1 : 0;
-      }
-      const noul = Number.isFinite(rawNum) ? clamp01(rawNum) : 0.5;
-      answers[qid] = { type: "noul", noul };
+      const rawNum = typeof raw === "number" ? raw : isPlainObject(raw) && typeof raw.noul === "number" ? raw.noul : NaN;
+      if (!Number.isFinite(rawNum)) throw answerMissing(qid, "noul probability");
+      answers[qid] = { type: "noul", noul: clamp01(rawNum) };
     } else if (q.type === "choice") {
       const keys = Object.keys(q.criteria);
-      let rawMap: Record<string, unknown> | null = null;
-      let fallbackChoice: string | null = null;
-
-      if (isPlainObject(raw)) {
-        if (isPlainObject(raw.probabilities)) {
-          rawMap = raw.probabilities;
-        } else if (isPlainObject(raw.scores)) {
-          rawMap = raw.scores;
-        } else if (keys.some((k) => k in raw)) {
-          rawMap = raw;
-        }
-        if (typeof raw.choice === "string" && keys.includes(raw.choice)) {
-          fallbackChoice = raw.choice;
-        }
-      } else if (typeof raw === "string" && keys.includes(raw)) {
-        fallbackChoice = raw;
-      }
-
-      let rawValues = keys.map((k) => {
-        const v = Number(rawMap?.[k] ?? 0);
-        return Number.isFinite(v) && v >= 0 ? v : 0;
-      });
-      if (rawValues.reduce((a, b) => a + b, 0) <= 0 && fallbackChoice) {
-        rawValues = keys.map((k) =>
-          k === fallbackChoice ? 0.9 : 0.1 / Math.max(1, keys.length - 1),
-        );
-      }
-
+      const rawMap = isPlainObject(raw) && isPlainObject(raw.probabilities) ? raw.probabilities : null;
+      const rawValues = keys.map((k) => (rawMap && typeof rawMap[k] === "number" ? (rawMap[k] as number) : NaN));
+      if (!rawMap || !positiveSum(rawValues)) throw answerMissing(qid, "choice probabilities");
       const normalized = normalizeProbabilitiesArray(rawValues);
       const probabilities: Record<string, number> = {};
       let bestChoice = keys[0]!;
@@ -712,58 +690,16 @@ function normalizeStructuredAnswers(
           bestChoice = key;
         }
       }
-      answers[qid] = {
-        type: "choice",
-        choice: bestChoice,
-        confidence: bestProb,
-        probabilities,
-      };
+      answers[qid] = { type: "choice", choice: bestChoice, confidence: bestProb, probabilities };
     } else {
       const len = q.criteria.length;
-      let rawValues: number[] = new Array(len).fill(0);
-
-      if (Array.isArray(raw)) {
-        rawValues = Array.from({ length: len }, (_, i) => Number(raw[i] ?? 0));
-      } else if (isPlainObject(raw)) {
-        if (Array.isArray(raw.probabilities)) {
-          rawValues = Array.from({ length: len }, (_, i) =>
-            Number((raw.probabilities as unknown[])[i] ?? 0),
-          );
-        } else if (isPlainObject(raw.probabilities)) {
-          const map = raw.probabilities;
-          rawValues = Array.from({ length: len }, (_, i) => Number(map[String(i)] ?? 0));
-        } else if (typeof raw.score === "number" && Number.isFinite(raw.score)) {
-          const clamped = Math.max(0, Math.min(len - 1, raw.score));
-          const lo = Math.floor(clamped);
-          const hi = Math.ceil(clamped);
-          if (lo === hi) {
-            rawValues[lo] = 1;
-          } else {
-            rawValues[hi] = clamped - lo;
-            rawValues[lo] = 1 - (clamped - lo);
-          }
-        }
-      } else if (typeof raw === "number" && Number.isFinite(raw)) {
-        const clamped = Math.max(0, Math.min(len - 1, raw));
-        const lo = Math.floor(clamped);
-        const hi = Math.ceil(clamped);
-        if (lo === hi) {
-          rawValues[lo] = 1;
-        } else {
-          rawValues[hi] = clamped - lo;
-          rawValues[lo] = 1 - (clamped - lo);
-        }
-      }
-
+      const list = isPlainObject(raw) && Array.isArray(raw.probabilities) ? (raw.probabilities as unknown[]) : null;
+      const rawValues = list && list.length === len ? list.map((v) => (typeof v === "number" ? v : NaN)) : [];
+      if (rawValues.length !== len || !positiveSum(rawValues)) throw answerMissing(qid, "score probabilities");
       const probabilities = normalizeProbabilitiesArray(rawValues);
       const score = Number(probabilities.reduce((acc, p, i) => acc + i * p, 0).toFixed(6));
       const confidence = Math.max(...probabilities);
-      answers[qid] = {
-        type: "score",
-        score,
-        confidence,
-        probabilities,
-      };
+      answers[qid] = { type: "score", score, confidence, probabilities };
     }
   }
 
@@ -1083,17 +1019,13 @@ async function runLegacyDecisionClassifier(
         choice?: string;
         scores?: Record<string, unknown>;
       } | null;
-      if (parsed?.scores && isPlainObject(parsed.scores)) {
-        scores = normalizeScoreMap(parsed.scores, choices);
-      } else if (parsed?.choice && choices.includes(parsed.choice)) {
-        const raw: Record<string, number> = {};
-        for (const c of choices) {
-          raw[c] = c === parsed.choice ? 0.9 : 0.1 / Math.max(1, choices.length - 1);
-        }
-        scores = normalizeScoreMap(raw, choices);
-      } else {
-        scores = computeDeterministicScores(req.input, choices, req.instructions);
+      // Only the model's own scores count: no made-up or uniform probabilities when they are missing.
+      const rawScores = parsed?.scores && isPlainObject(parsed.scores) ? parsed.scores : null;
+      const values = choices.map((c) => (rawScores && typeof rawScores[c] === "number" ? (rawScores[c] as number) : NaN));
+      if (!rawScores || !positiveSum(values)) {
+        throw new ApiError(502, "decision_answer_missing", "The decision model returned no scores for the choices");
       }
+      scores = normalizeScoreMap(rawScores, choices);
     }
 
     costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
@@ -1302,8 +1234,9 @@ async function runStructuredBatchDecision(
             costUsd: evaluated.costUsd,
           };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          results[idx] = { error: { message } };
+          const api = extractApiError(err);
+          const message = api?.message ?? (err instanceof Error ? err.message : String(err));
+          results[idx] = { error: { ...(api ? { code: api.code } : {}), message } };
         }
       }
     });
