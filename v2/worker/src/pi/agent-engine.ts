@@ -3767,7 +3767,9 @@ export class PiAgentEngine {
     await this.ensureStarted();
     await this.refreshModels(cfg);
     await this.ensureRoot(cfg);
-    await this.ensureMcpExtensionReady(cfg);
+    // Idle compaction only summarizes existing conversation history via the LLM and never invokes MCP tools
+    // (matching `compactHistory()`), so MCP discovery stays lazy on run/input/tool calls and unreachable or
+    // revoked MCP servers cannot break idle compaction.
 
     const conv = await this.getRootConversation();
     if (!conv) return false;

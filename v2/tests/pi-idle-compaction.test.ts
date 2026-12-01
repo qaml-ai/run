@@ -1404,4 +1404,82 @@ export default {
     assert.equal(fifth.failureRow, null, "expected maintenance_failure:idle_compact deleted after poison seq skipped");
     assert.equal(fifth.retryAfter, 0);
   });
+
+  // =========================================================================
+  // 7. Idle compaction never contacts MCP servers (even deferred: false 403),
+  //    so a revoked/broken MCP server cannot cause an alarm error loop.
+  // =========================================================================
+  await t.test("7. idle compaction completes cleanly without contacting MCP servers (e.g. 403 revoked builder)", async (t2) => {
+    let mcpHits = 0;
+    const mcpServer: Server = createServer((_req, res) => {
+      mcpHits++;
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "forbidden", message: "This builder is not active on v2" } }));
+    });
+    await new Promise<void>((resolve) => mcpServer.listen(0, "127.0.0.1", resolve));
+    t2.after(async () => {
+      mcpServer.closeAllConnections();
+      await new Promise<void>((resolve) => mcpServer.close(() => resolve()));
+    });
+    const mcpAddr = mcpServer.address() as { port: number };
+    const brokenMcpUrl = `http://127.0.0.1:${mcpAddr.port}/mcp`;
+
+    const upsert = await api("/v2/agents/idle-no-mcp", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "openai/gpt-idle-test",
+        instructions: "You are a helpful assistant.",
+        compactOnIdle: { enabled: true, idleSeconds: 1, minTokens: 400, keepRecentTokens: 120 },
+      }),
+    });
+    assert.equal(upsert.status, 201, JSON.stringify(upsert));
+    const agentId = upsert.json.id as string;
+
+    const r1 = await api("/v2/agents/idle-no-mcp/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: largeTurn1Prompt, wait: true }),
+    });
+    assert.equal(r1.status, 200);
+    const r2 = await api("/v2/agents/idle-no-mcp/runs", {
+      method: "POST",
+      body: JSON.stringify({ prompt: smallTurn2Prompt, wait: true }),
+    });
+    assert.equal(r2.status, 200);
+
+    // Attach a non-deferred MCP server returning HTTP 403 before the idle alarm fires.
+    // If runIdleCompaction called ensureMcpExtensionReady(), discovery would hit brokenMcpUrl and throw 502.
+    const withBrokenMcp = await api("/v2/agents/idle-no-mcp", {
+      method: "PUT",
+      body: JSON.stringify({
+        mcpServers: [{ name: "broken", url: brokenMcpUrl, deferred: false }],
+      }),
+    });
+    assert.equal(withBrokenMcp.status, 200, JSON.stringify(withBrokenMcp));
+    mcpHits = 0;
+
+    const beforeCompactIdx = llm.captured.length;
+    const deadline = Date.now() + 4_000;
+    while (llm.captured.length === beforeCompactIdx && Date.now() < deadline) {
+      await sleep(100);
+    }
+    await sleep(250);
+
+    assert.equal(mcpHits, 0, "runIdleCompaction must never contact MCP servers");
+    const compactCalls = llm.captured.slice(beforeCompactIdx);
+    assert.equal(compactCalls.length, 1, `Expected 1 compaction call, got ${compactCalls.length}`);
+    assert.equal(compactCalls[0]!.isPrefixCompaction, true);
+
+    const afterAlarm = await inspectAlarm(agentId);
+    assert.ok(
+      typeof afterAlarm.lastIdleCompactedSeq === "number" && afterAlarm.lastIdleCompactedSeq > 0,
+      `Expected last_idle_compacted_seq to advance, got ${afterAlarm.lastIdleCompactedSeq}`,
+    );
+
+    const eventsRes = await api("/v2/agents/idle-no-mcp/events?after=0");
+    assert.equal(eventsRes.status, 200);
+    const compacted = (eventsRes.json.events as Array<{ type: string; data: Record<string, unknown> }>)
+      .filter((e) => e.type === "context_compacted");
+    assert.equal(compacted.length, 1);
+    assert.equal(compacted[0]!.data.reason, "idle");
+  });
 });
