@@ -353,6 +353,16 @@ export function getProviderLookupCandidates(
   return { isMock: false, modelId, explicitProvider, candidates: [...new Set(candidates)] };
 }
 
+/**
+ * A tenant record that authenticates with its own headers (an AI gateway) has no API key, but pi-ai insists on one.
+ * It gets this non-secret placeholder, which the stream wrapper strips before the request leaves (never a platform key).
+ */
+export const HEADER_AUTH_PLACEHOLDER = "camelrun-header-auth";
+
+function headerAuthPlaceholder(byok: ProviderCredentials | null | undefined): string | undefined {
+  return byok && !byok.apiKey && hasCustomAuthHeaders(byok.headers) ? HEADER_AUTH_PLACEHOLDER : undefined;
+}
+
 function hasCustomAuthHeaders(headers?: Record<string, string>): boolean {
   return Boolean(headers && Object.keys(headers).length > 0);
 }
@@ -945,6 +955,8 @@ export function wrapStreamsWithOverrides(
       ? (input, init) => {
           const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
           headers.delete("authorization");
+          if (headers.get("x-api-key") === HEADER_AUTH_PLACEHOLDER) headers.delete("x-api-key");
+          if (headers.get("x-goog-api-key") === HEADER_AUTH_PLACEHOLDER) headers.delete("x-goog-api-key");
           return baseFetch(input, { ...init, headers });
         }
       : options?.fetch;
@@ -1660,8 +1672,10 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }
     try {
       return await tenantStub(env, tenantId).getProviderSecret(provider, scope);
-    } catch {
-      return null;
+    } catch (error) {
+      // Treating a failed lookup as "no tenant key" would silently switch a BYOK tenant onto platform keys.
+      console.error({ message: "provider key lookup failed", provider, error: error instanceof Error ? error.message : String(error) });
+      throw new ApiError(503, "provider_key_lookup_failed", `Could not read the ${provider} key for this account; try again`);
     }
   };
 
@@ -1776,11 +1790,10 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
           const configured = Boolean(byok || anyPlatformAzure);
           if (!configured) return undefined;
           return {
-            apiKey:
-              byok?.apiKey ||
-              env.AZURE_OPENAI_SOL_API_KEY ||
-              env.AZURE_OPENAI_LUNA_API_KEY ||
-              undefined,
+            // A tenant record supplies its own credentials only: never a platform key.
+            apiKey: byok
+              ? byok.apiKey || undefined
+              : env.AZURE_OPENAI_SOL_API_KEY || env.AZURE_OPENAI_LUNA_API_KEY || undefined,
             headers: byok?.headers,
           };
         }),
@@ -1817,7 +1830,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openai");
-      const apiKey = byok?.apiKey || (normScope ? "" : env.OPENAI_API_KEY || "");
+      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENAI_API_KEY || "");
       const baseUrl = (byok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
       return {
         apiKey,
@@ -1836,9 +1849,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         baseUrl: defaultBaseUrl,
         auth: createLazyAuth("OpenAI API key", async () => {
           const byok = await getSecret("openai");
-          const apiKey = byok?.apiKey || (normScope ? "" : env.OPENAI_API_KEY || "");
+          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENAI_API_KEY || "");
           const baseUrl = (byok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-          return { apiKey: apiKey || undefined, headers: byok?.headers, baseUrl };
+          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
         }),
         models: list,
         api: {
@@ -1864,7 +1877,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("anthropic");
-      const apiKey = byok?.apiKey || (normScope ? "" : env.ANTHROPIC_API_KEY || "");
+      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.ANTHROPIC_API_KEY || "");
       const baseUrl = (byok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
       return {
         apiKey,
@@ -1883,9 +1896,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         baseUrl: defaultBaseUrl,
         auth: createLazyAuth("Anthropic API key", async () => {
           const byok = await getSecret("anthropic");
-          const apiKey = byok?.apiKey || (normScope ? "" : env.ANTHROPIC_API_KEY || "");
+          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.ANTHROPIC_API_KEY || "");
           const baseUrl = (byok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
-          return { apiKey: apiKey || undefined, headers: byok?.headers, baseUrl };
+          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
         }),
         models: list,
         api: {
@@ -1914,7 +1927,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("gemini");
-      const apiKey = byok?.apiKey || (normScope ? "" : env.GEMINI_API_KEY || "");
+      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.GEMINI_API_KEY || "");
       const baseUrl = (
         byok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
       ).replace(/\/+$/, "");
@@ -1935,11 +1948,11 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         baseUrl: defaultBaseUrl,
         auth: createLazyAuth("Gemini API key", async () => {
           const byok = await getSecret("gemini");
-          const apiKey = byok?.apiKey || (normScope ? "" : env.GEMINI_API_KEY || "");
+          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.GEMINI_API_KEY || "");
           const baseUrl = (
             byok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
           ).replace(/\/+$/, "");
-          return { apiKey: apiKey || undefined, headers: byok?.headers, baseUrl };
+          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
         }),
         models: list,
         api: {
@@ -1964,7 +1977,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openrouter");
-      const apiKey = byok?.apiKey || (normScope ? "" : env.OPENROUTER_API_KEY || "");
+      const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENROUTER_API_KEY || "");
       const baseUrl = (byok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
       return {
         apiKey,
@@ -1983,9 +1996,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         baseUrl: defaultBaseUrl,
         auth: createLazyAuth("OpenRouter API key", async () => {
           const byok = await getSecret("openrouter");
-          const apiKey = byok?.apiKey || (normScope ? "" : env.OPENROUTER_API_KEY || "");
+          const apiKey = (byok ? byok.apiKey || "" : normScope ? "" : env.OPENROUTER_API_KEY || "");
           const baseUrl = (byok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-          return { apiKey: apiKey || undefined, headers: byok?.headers, baseUrl };
+          return { apiKey: apiKey || headerAuthPlaceholder(byok), headers: byok?.headers, baseUrl };
         }),
         models: list,
         api: {

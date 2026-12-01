@@ -293,8 +293,8 @@ export async function handleTranscriptionRequest(
 
   const tenantStub = getTenantStub(env, tenantId);
   const cred = await tenantStub.getProviderSecret("openai");
-  const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
-  const platformKey = !cred?.apiKey;
+  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
+  const platformKey = !cred;
   const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
 
   if (useUpstream && audioBytes.byteLength === 0) {
@@ -431,8 +431,8 @@ export async function handleSpeechRequest(
   const mediaId = randomId("tts", 8);
 
   const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
-  const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
-  const platformKey = !cred?.apiKey;
+  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
+  const platformKey = !cred;
   const useUpstream = Boolean(apiKey) && !model.startsWith("mock");
 
   if (useUpstream && platformKey) {
@@ -535,8 +535,8 @@ export async function handleImageGenerateRequest(
   const imageId = randomId("img", 8);
   const tenantStub = getTenantStub(env, tenantId);
   const cred = await tenantStub.getProviderSecret("openai");
-  const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
-  const platformKey = !cred?.apiKey;
+  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
+  const platformKey = !cred;
   const isCustomBaseUrl = Boolean(cred?.baseUrl);
   const model =
     !requestedModel || (!isCustomBaseUrl && requestedModel === "gpt-image-1")
@@ -787,7 +787,7 @@ export async function handleImageModerationRequest(
   }
 
   const cred = await getTenantStub(env, tenantId).getProviderSecret("openai");
-  const apiKey = cred?.apiKey || env.OPENAI_API_KEY;
+  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
   if (!apiKey) {
     throw new ApiError(503, "missing_provider_key", "OpenAI API key is not configured for image moderation");
   }
@@ -917,7 +917,7 @@ export async function handleVoiceSearchRequest(
   }
 
   const cred = await getTenantStub(env, tenantId).getProviderSecret("elevenlabs");
-  const apiKey = cred?.apiKey || env.ELEVENLABS_API_KEY;
+  const apiKey = cred ? cred.apiKey : env.ELEVENLABS_API_KEY; // a tenant record never borrows the platform key
   if (!apiKey) {
     throw new ApiError(503, "missing_provider_key", "ElevenLabs API key is not configured for voice search");
   }
