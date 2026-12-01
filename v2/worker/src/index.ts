@@ -85,6 +85,19 @@ import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from ".
 import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
+import {
+  claimV1Migrations,
+  loadV1ExportIndex,
+  loadV1ExportTenant,
+  matchV1Tenants,
+  planV1Migration,
+  v1IdentityKeys,
+  v1MatchesExcluded,
+  v1MigrationEnabled,
+  v1ProactiveIdentityKeys,
+  type V1ClaimOutcome,
+  type V1Match,
+} from "./v1-migration.ts";
 import { handleLanggraphImport } from "./compat/langgraph/import.ts";
 import { handleAgentCore, isAgentCorePath } from "./compat/agentcore/routes.ts";
 import {
@@ -2246,12 +2259,26 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     assertSignupEmailAllowed(c.env, email);
     if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
   }
+  // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
+  // matches an excluded v1 account gets no starter grant. A new tenant is not created without that answer.
+  let v1Matches: V1Match[] = [];
+  if (v1MigrationEnabled(c.env)) {
+    try {
+      const index = await loadV1ExportIndex(c.env);
+      if (index) v1Matches = matchV1Tenants(index, await v1IdentityKeys({ provider, externalId, verifiedEmails }));
+    } catch (error) {
+      if (!existing) throw new ApiError(503, "v1_migration_unavailable", "Account setup is temporarily unavailable. Please retry sign-in shortly.");
+      console.warn({ code: "v1_migration_index_unavailable", message: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  const v1Excluded = v1MatchesExcluded(v1Matches);
   const tenantId = existing?.tenantId ?? await claimSignupTenant(c.env, { kind: "oauth", email: email!, provider, externalId }, randomId("tnt", 8));
   const displayName = name || login || email || `${provider}-${externalId}`;
   // Platform LLM starter credit is GitHub-only (anti-abuse parity with v1).
   // Every new self-serve tenant receives $5 BYOK infra-only credit, granted atomically with the tenant itself.
-  const initialCreditsUsd = !existing && provider === "github" ? GITHUB_STARTER_PLATFORM_CREDIT_USD : 0;
-  const initialInfraCreditUsd = !existing ? SELF_SERVE_INFRA_CREDIT_USD : 0;
+  // A sign-in matching an excluded (abuse) v1 account gets neither.
+  const initialCreditsUsd = !existing && provider === "github" && !v1Excluded ? GITHUB_STARTER_PLATFORM_CREDIT_USD : 0;
+  const initialInfraCreditUsd = !existing && !v1Excluded ? SELF_SERVE_INFRA_CREDIT_USD : 0;
   if (!existing && signupSource) {
     // Recorded before the account exists: a failure fails this sign-up before anything is committed, and the
     // console's retry redoes the whole thing. Nothing here is swallowed.
@@ -2336,9 +2363,19 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     login: saved.login,
     ...(saved.created && signupSource ? { signupSource } : {}),
   });
+  let v1Migration: V1ClaimOutcome[] = [];
+  if (v1Matches.length) {
+    try {
+      v1Migration = await claimV1Migrations(c.env, { v2Tenant: saved.tenantId, matches: v1Matches, fetchSelf: selfFetcher(c) });
+    } catch (error) {
+      // The claim keeps its row and released its lease: the next sign-in retries what is left. Sign-in proceeds.
+      console.error({ code: "v1_migration_failed", tenantId: saved.tenantId, message: error instanceof Error ? error.message : String(error) });
+    }
+  }
   return c.json({
     tenantId: saved.tenantId,
     apiKey: resolvedApiKey,
+    ...(v1Migration.some(outcome => outcome.result === "migrated") ? { v1Migrated: true } : {}),
     email: saved.email ?? email,
     login: saved.login,
     name: saved.name,
@@ -2552,6 +2589,110 @@ app.post("/v2/admin/console/link", async (c) => {
     createdAt: targetProfile.createdAt,
   });
   return c.json({ ok: true, ...linked });
+});
+
+// ---- v1 account migration (worker/src/v1-migration.ts, docs/V1_MIGRATION.md) ----
+
+function selfFetcher(c: { env: Env; executionCtx: Parameters<typeof app.fetch>[2] }) {
+  return (request: Request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx));
+}
+
+// "Link a previous camelRun account": the console proves another provider identity while signed in; the same claim
+// runs into the signed-in tenant. Only stable provider ids and provider-verified emails match, never a username.
+app.post("/v2/admin/console/v1-link", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  if (!v1MigrationEnabled(c.env)) throw new ApiError(409, "v1_migration_off", "Linking previous camelRun accounts is not enabled on this deployment.");
+  const body = (await c.req.json().catch(() => ({}))) as { tenantId?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown };
+  const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+  const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
+  const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
+  if (!tenantId || !provider || !externalId) throw new ApiError(400, "invalid_request", "`tenantId`, `provider` and `externalId` are required");
+  if (!(await getTenantStub(c.env, tenantId).getProfile())) throw new ApiError(404, "tenant_not_found", "Tenant not found");
+  const verifiedEmails = Array.isArray(body.verifiedEmails)
+    ? body.verifiedEmails.map(normalizeConsoleEmail).filter((value): value is string => value !== null)
+    : [];
+  const index = await loadV1ExportIndex(c.env);
+  const matches = index ? matchV1Tenants(index, await v1IdentityKeys({ provider, externalId, verifiedEmails })) : [];
+  const outcomes = matches.length ? await claimV1Migrations(c.env, { v2Tenant: tenantId, matches, fetchSelf: selfFetcher(c) }) : [];
+  // Excluded accounts look the same as no match to the person.
+  const visible = outcomes.filter(outcome => outcome.result !== "excluded");
+  return c.json({ matched: visible.length, results: visible.map(outcome => outcome.result) });
+});
+
+app.get("/v2/me/v1-migration", async (c) => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth);
+  const notice = await getTenantStub(c.env, auth.tenantId).getV1MigrationNotice();
+  return c.json({ notice: notice && !notice.dismissedAt && notice.entries.length ? notice : null }, 200, { "Cache-Control": "no-store" });
+});
+
+app.post("/v2/me/v1-migration/dismiss", async (c) => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth);
+  return c.json({ dismissed: await getTenantStub(c.env, auth.tenantId).dismissV1MigrationNotice() });
+});
+
+async function v1MigrationTarget(env: Env, keys: string[]): Promise<string | null> {
+  if (!keys.length) return null;
+  const account = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).lookupConsoleAccount({ identityKeys: keys });
+  return account?.tenantId ?? null;
+}
+
+// Dry run: what claiming this v1 account would migrate, and into which v2 tenant. Changes nothing.
+app.get("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  const v1Tenant = c.req.param("v1tenant");
+  const record = await loadV1ExportTenant(c.env, v1Tenant);
+  if (!record) throw new ApiError(404, "not_found", `No v1 export for '${v1Tenant}'`);
+  const claim = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).getV1Migration(v1Tenant);
+  return c.json({
+    v1Tenant,
+    status: record.status,
+    staff: record.staff === true,
+    claim,
+    existingV2Tenant: await v1MigrationTarget(c.env, v1ProactiveIdentityKeys(record)),
+    plan: await planV1Migration(record, c.env),
+  }, 200, { "Cache-Control": "no-store" });
+});
+
+// Runs the claim for a named v1 account: into `v2TenantId`, else the v2 account its provider identity already
+// signs in to, else a new tenant linked to that identity (so the owner's first sign-in lands in it).
+app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
+  if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  const v1Tenant = c.req.param("v1tenant");
+  const body = (await c.req.json().catch(() => ({}))) as { v2TenantId?: unknown };
+  const record = await loadV1ExportTenant(c.env, v1Tenant);
+  if (!record) throw new ApiError(404, "not_found", `No v1 export for '${v1Tenant}'`);
+  if (record.status !== "eligible") throw new ApiError(409, "v1_account_not_eligible", `v1 account '${v1Tenant}' is ${record.status}`);
+  const keys = v1ProactiveIdentityKeys(record);
+  let v2Tenant = typeof body.v2TenantId === "string" && body.v2TenantId.trim() ? body.v2TenantId.trim() : await v1MigrationTarget(c.env, keys);
+  let created = false;
+  if (v2Tenant) {
+    if (!(await getTenantStub(c.env, v2Tenant).getProfile())) throw new ApiError(404, "tenant_not_found", `Tenant '${v2Tenant}' not found`);
+  } else {
+    const providerKeys = keys.filter(key => key.startsWith("google:") || key.startsWith("github:"));
+    if (!providerKeys.length) {
+      throw new ApiError(409, "v1_account_needs_sign_in", "This v1 account has no provider identity to link; it is claimed when its owner signs in with a verified email.");
+    }
+    v2Tenant = randomId("tnt", 8);
+    const displayName = record.identity.githubLogin ?? v1Tenant;
+    const verifiedEmail = record.identity.emails.find(e => e.source === "google")?.email.toLowerCase() ?? null;
+    const { sealedConsoleKey } = await ensureTenantConsoleKey(c.env, v2Tenant, displayName, null, 0, SELF_SERVE_INFRA_CREDIT_USD);
+    await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).linkConsoleAccountToTenant({
+      tenantId: v2Tenant, identityKeys: keys, email: verifiedEmail, login: record.identity.githubLogin ?? verifiedEmail, name: displayName, sealedConsoleKey,
+    });
+    await recordOpsTenantRegistration(c.env, {
+      tenantId: v2Tenant, name: displayName, kind: "self_serve",
+      signIn: record.identity.googleSub ? "google" : "github", email: verifiedEmail, login: record.identity.githubLogin ?? verifiedEmail,
+    });
+    created = true;
+  }
+  const outcomes = await claimV1Migrations(c.env, {
+    v2Tenant,
+    matches: [{ v1Tenant, matchedBy: "operator", status: "eligible" }],
+    fetchSelf: selfFetcher(c),
+  });
+  return c.json({ v1Tenant, v2Tenant, created, outcomes });
 });
 
 registerOpsRoutes(app);

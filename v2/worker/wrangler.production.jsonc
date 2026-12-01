@@ -11,6 +11,8 @@
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
     "SIGNUP_MODE": "open",
+    // v1 account claims at console sign-in (docs/V1_MIGRATION.md). "claim" turns them on; the export is in MEDIA_BUCKET.
+    "V1_MIGRATION": "off",
     "NEW_TENANT_QUOTAS_ENABLED": "false",
     "AUTO_SUSPEND_ENABLED": "true",
     "AUTO_SUSPEND_MODE": "log",

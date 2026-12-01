@@ -7,6 +7,7 @@ import { RunLogo } from "@/components/ui/logo";
 import { Separator } from "@/components/ui/separator";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { BillingBalance, BillingBanner } from "@/components/billing-banner";
+import { V1MigrationBanner } from "@/components/v1-migration";
 import { ErrorAlert, PageErrorBoundary } from "@/components/common";
 import { ConsoleNav } from "@/components/console-nav";
 import { SignedInAs } from "@/components/signed-in-as";
@@ -189,6 +190,7 @@ function Console({ me }: { me: Me }) {
       </aside>
       <main className="min-w-0 flex-1">
         <BillingBanner billing={billing.data} hide={active === "billing" || active === "start"} />
+        <V1MigrationBanner />
         <div className={cn("px-4 md:px-10 md:py-8", section === "agents" && rest[0] ? "py-3" : "py-6")}>
           <div className="mx-auto max-w-6xl">
             {tabs && <SectionTabs group={tabs} active={active} />}

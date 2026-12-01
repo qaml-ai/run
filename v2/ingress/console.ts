@@ -96,7 +96,42 @@ interface OAuthSignupContext {
   provider: "github" | "google";
   state: string;
   inviteCode?: string;
+  /** "Link a previous camelRun account": the signed-in tenant the proven identity's v1 accounts migrate into. */
+  link?: { tenantId: string };
   exp: number;
+}
+
+/** The signed-in tenant for a link start (POST only, so the same-origin check applies), or a refusal. */
+async function v1LinkStart(request: Request, env: ConsoleEnv, input: Record<string, unknown>): Promise<{ tenantId: string } | Response | null> {
+  if (input.link !== "v1") return null;
+  if (request.method !== "POST") return jsonError(405, "method_not_allowed", "Start account linking from the console");
+  const raw = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
+  const session = raw && env.CONSOLE_SESSION_SECRET ? await openConsoleSession(raw, env.CONSOLE_SESSION_SECRET) : null;
+  if (!session?.tenantId) return jsonError(401, "unauthorized", "Sign in before linking a previous account");
+  return { tenantId: session.tenantId };
+}
+
+/** Finishes a link: runs the v1 claim into the still-signed-in tenant and returns to the account page. */
+async function finishV1Link(
+  env: ConsoleEnv,
+  url: URL,
+  request: Request,
+  clear: string[],
+  link: { tenantId: string },
+  identity: { provider: "github" | "google"; externalId: string; verifiedEmails: string[] },
+): Promise<Response> {
+  const raw = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
+  const session = raw ? await openConsoleSession(raw, env.CONSOLE_SESSION_SECRET!) : null;
+  if (session?.tenantId !== link.tenantId) return failAuthRedirect("Your session changed while linking; sign in and try again", clear, "/console/account");
+  const result = await callV2AdminAccount<{ matched: number; results: string[] }>(env, url.origin, "/v2/admin/console/v1-link", {
+    tenantId: link.tenantId, ...identity,
+  });
+  const status = !result.ok
+    ? "error"
+    : result.data.results.some(r => r === "migrated" || r === "already" || r === "premigrated") ? "linked"
+      : result.data.results.includes("elsewhere") ? "elsewhere"
+        : "none";
+  return redirectWithCookies(`/console/account?v1link=${status}`, clear);
 }
 
 async function sealOAuthSignup(context: OAuthSignupContext, secret: string): Promise<string> {
@@ -501,6 +536,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
       return failAuthRedirect("GitHub sign-in is not configured");
     }
+    const link = await v1LinkStart(request, env, input);
+    if (link instanceof Response) return link;
     const state = randomBase64Url(24);
     const authorize = new URL("/login/oauth/authorize", env.GITHUB_WEB_URL ?? "https://github.com");
     authorize.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
@@ -519,7 +556,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       buildCookie(SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
     ];
     cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
-      type: "oauth_signup", provider: "github", state,
+      type: "oauth_signup", provider: "github", state, ...(link ? { link } : {}),
       inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
       exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
     }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
@@ -595,6 +632,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       const primary = emails.find(e => e.primary === true && e.verified === true && typeof e.email === "string");
       const verifiedEmail = primary?.email ?? null;
       const verifiedEmails = emails.filter(e => e.verified === true && typeof e.email === "string").map(e => e.email!);
+      if (signupContext?.link) {
+        return await finishV1Link(env, url, request, clear, signupContext.link, { provider: "github", externalId: String(user.id), verifiedEmails });
+      }
 
       const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {
         provider: "github",
@@ -659,6 +699,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
       return failAuthRedirect("Google sign-in is not configured");
     }
+    const link = await v1LinkStart(request, env, input);
+    if (link instanceof Response) return link;
     try {
       const issuer = env.GOOGLE_ISSUER ?? GOOGLE_DEFAULT_ISSUER;
       const oidc = await discoverGoogleOidc(issuer);
@@ -688,7 +730,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         buildCookie(SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
       ];
       cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
-        type: "oauth_signup", provider: "google", state,
+        type: "oauth_signup", provider: "google", state, ...(link ? { link } : {}),
         inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
         exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
       }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
@@ -773,6 +815,9 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       }
       if (claims.email_verified !== true || typeof claims.email !== "string" || typeof claims.sub !== "string") {
         throw new Error("Sign in with a Google account whose email address is verified");
+      }
+      if (signupContext?.link) {
+        return await finishV1Link(env, url, request, clear, signupContext.link, { provider: "google", externalId: claims.sub, verifiedEmails: [claims.email] });
       }
 
       const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {

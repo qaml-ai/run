@@ -40,7 +40,10 @@ export async function createWebhookRecord(
   input: { url: string; events?: string[]; secret?: string },
 ): Promise<WebhookView & { secret: string }> {
   assertSafeWebhookUrl(input.url, env);
-  return getTenantStub(env, tenantId).createWebhook(input);
+  // No id from callers here, so a new webhook (and its secret) is always created.
+  const created = await getTenantStub(env, tenantId).createWebhook({ url: input.url, events: input.events, secret: input.secret });
+  if (!created.secret) throw new Error("Webhook was created without a signing secret");
+  return { ...created, secret: created.secret };
 }
 
 export async function listWebhookRecords(env: Env, tenantId: string): Promise<WebhookView[]> {
