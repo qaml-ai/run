@@ -190,3 +190,68 @@ test("a System One failure is a 502 model_error with the provider's message; no 
     (err: unknown) => err instanceof ApiError && err.code === "missing_provider_key",
   );
 });
+
+test("decision hosts: cloudflare/* runs on the AI binding with its own price, pinned to its version", async () => {
+  const calls: Array<{ model: string; input: any }> = [];
+  let reported = "jev-1.14.0";
+  const AI = {
+    async run(model: string, input: unknown) {
+      calls.push({ model, input: input as never });
+      return {
+        model: model.startsWith("@cf/") ? model : reported,
+        answers: { spam: { type: "noul", noul: 0.7 } },
+        usage: { input_tokens: 1000, output_tokens: 0 },
+      };
+    },
+  };
+  const { env, settlements } = mockEnv({ extraEnv: { AI } });
+  globalThis.fetch = (async () => {
+    throw new Error("no HTTP: Workers AI goes through the binding");
+  }) as typeof fetch;
+  const ask = (model: string) =>
+    runDecisionClassifier(env, "t_test", { model, state: "x", questions: { spam: { type: "noul", instructions: "Spam?" } } }) as Promise<{
+      model: string; host: string; costUsd: number; answers: Record<string, unknown>;
+    }>;
+  const jev = await ask("cloudflare/typesafe/jev-1.14.0");
+  assert.equal(calls[0]!.model, "typesafe/jev-1.14.0", "the exact id, no gateway alias");
+  assert.equal(calls[0]!.input.questions.spam.type, "noul");
+  assert.equal(jev.model, "cloudflare/typesafe/jev-1.14.0");
+  assert.equal(jev.host, "cloudflare");
+  assert.equal(jev.costUsd, Number((1000 * 0.042 / 1e6).toFixed(8)));
+  const clef = await ask("cloudflare/clef-flash");
+  assert.equal(calls[1]!.model, "@cf/cloudflare/clef-flash");
+  assert.equal(clef.costUsd, Number((1000 * 0.038 / 1e6).toFixed(8)));
+  assert.equal(settlements.at(-1)!.model, "cloudflare/clef-flash");
+  // The pin is checked: Workers AI answering 1.13 for the 1.14 id fails, never passes as 1.14.
+  reported = "jev-1.13.0";
+  await assert.rejects(() => ask("cloudflare/typesafe/jev-1.14.0"), (e: unknown) => e instanceof ApiError && e.code === "decision_model_mismatch");
+  // No binding at all: unavailable, never another host.
+  const { env: noAi } = mockEnv();
+  await assert.rejects(
+    () => runDecisionClassifier(noAi, "t_test", { model: "cloudflare/clef", state: "x", questions: { spam: { type: "noul", instructions: "Spam?" } } }),
+    (e: unknown) => e instanceof ApiError && e.code === "decision_model_unavailable",
+  );
+});
+
+test("fallbackModels: only when asked, reported in fallbackFrom; the OpenRouter default never needs AI", async () => {
+  const AI = { async run(model: string) { return { model, answers: { spam: { type: "noul", noul: 0.4 } }, usage: { input_tokens: 10, output_tokens: 0 } }; } };
+  // No OpenRouter key: the default (Jev on OpenRouter) fails with missing_provider_key...
+  const { env } = mockEnv({ extraEnv: { AI } });
+  const q = { state: "x", questions: { spam: { type: "noul" as const, instructions: "Spam?" } } };
+  await assert.rejects(() => runDecisionClassifier(env, "t_test", q), (e: unknown) => e instanceof ApiError && e.code === "missing_provider_key");
+  // ...and runs on a fallback only when the caller lists one.
+  const out = (await runDecisionClassifier(env, "t_test", { ...q, fallbackModels: ["cloudflare/clef-flash"] })) as {
+    model: string; host: string; fallbackFrom?: Array<{ model: string; code: string }>;
+  };
+  assert.equal(out.model, "cloudflare/clef-flash");
+  assert.equal(out.host, "cloudflare");
+  assert.deepEqual(out.fallbackFrom?.map((f) => [f.model, f.code]), [["openrouter/typesafe/jev-1.14", "missing_provider_key"]]);
+  // A served request without a fallback says so by omission.
+  const direct = (await runDecisionClassifier(env, "t_test", { ...q, model: "cloudflare/clef-flash" })) as { fallbackFrom?: unknown; host: string };
+  assert.equal(direct.fallbackFrom, undefined);
+  // Validation errors never fall back.
+  await assert.rejects(
+    () => runDecisionClassifier(env, "t_test", { state: "x", questions: {}, fallbackModels: ["cloudflare/clef-flash"] }),
+    (e: unknown) => e instanceof ApiError && e.code === "invalid_request",
+  );
+});

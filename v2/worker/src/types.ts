@@ -55,10 +55,11 @@ export interface Env {
    */
   BROWSER: BrowserRun;
   /**
-   * Workers AI. The code assumes it is bound and uses only `websearch` (Cloudflare Web Search), all of it in
-   * `worker/src/bindings/ai-search.ts`; self-hosters bind the search shim in `v2/self-host/` in its place.
+   * Workers AI. The code assumes it is bound and uses `websearch` (Cloudflare Web Search, all of it in
+   * `worker/src/bindings/ai-search.ts`) and `run` (Cloudflare-hosted decision models, all of it in `runWorkersAi` in
+   * `worker/src/decision-classifiers.ts`); self-hosters bind the shim in `v2/self-host/` in its place.
    */
-  AI: Pick<Ai, "websearch">;
+  AI: Pick<Ai, "websearch" | "run">;
   /** The AI Gateway `env.AI.websearch` runs through (optional; unset: `default`, which every Cloudflare account has). */
   CF_AI_GATEWAY_ID?: string;
   SVG_RENDERER?: Fetcher;

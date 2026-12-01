@@ -15,6 +15,21 @@ These facts hold for v2 (2026-12-01); the rest of this page is v1's.
   price, $0.042 per million (output is free). The structured shape (`state`, `questions`, `items`) and the `input` +
   `choices` shape both work; a `score` answer from Jev has `score` and `confidence` but no `probabilities`. Calls
   take about 200 to 400 ms.
+- **Hosts.** The model id names where it runs, each at its own price, and nothing moves it elsewhere:
+
+  | Model | Host | Price per million input tokens (output free) |
+  | --- | --- | --- |
+  | `openrouter/typesafe/jev-1.14` (default; `typesafe/jev-1.14`), `openrouter/typesafe/jev-1.13` | OpenRouter's System One API, your OpenRouter key else the platform's | $0.042, billed as OpenRouter reports |
+  | `cloudflare/typesafe/jev-1.14.0` | Cloudflare Workers AI (zero data retention), the platform's binding | $0.042 |
+  | `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` | Cloudflare Workers AI | $0.24, $0.15, $0.038 |
+
+  Workers AI reports no cost, so those bill their input tokens at the list price. The pinned Jev id must be answered by
+  that version (`502 decision_model_mismatch` otherwise); a deployment without the Workers AI binding answers `503
+  decision_model_unavailable`. The OpenRouter default does not use Workers AI.
+- **Fallback, only when asked.** `fallbackModels` (or `fallback_models`): up to 3 model ids to try in order when the
+  model fails on its host (`model_error`, `decision_model_unavailable`, `decision_model_mismatch`,
+  `missing_provider_key`, `model_cost_unresolved`). Without it nothing falls back. Every answer says `model`, `host`
+  and `costUsd`, and `fallbackFrom` (each failed model with its error code) when a fallback answered.
 - **Other models** (`openai/*`, `azure/*`, `openrouter/*`...) answer through a structured-output chat call: their
   probabilities are what the model writes, not calibrated logits.
 - **Errors.** A provider failure is a `502 model_error` with the provider's message (scrubbed, at most 500 characters)

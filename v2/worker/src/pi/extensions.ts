@@ -1380,7 +1380,7 @@ export function createCamelRunBillingExtension(
                             : {};
                         return {
                           ...rec,
-                          provider: { ...existingProvider, data_collection: "deny" },
+                          provider: { ...existingProvider, data_collection: "deny", allow_fallbacks: false },
                         };
                       },
                     }

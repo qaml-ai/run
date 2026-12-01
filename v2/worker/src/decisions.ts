@@ -9,7 +9,7 @@ import {
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
-import { canonicalJevModel, classifyWithJev, type JevResult } from "./decision-classifiers.ts";
+import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { settleUsageNow } from "./settlement.ts";
@@ -38,7 +38,16 @@ export interface DecisionRequest {
   maxUsd?: number;
 }
 
-export interface DecisionResponse {
+/** Every decision response says which model answered, on which host, and what it cost. */
+export interface DecisionServedBy {
+  model: string;
+  /** The model's host: `openrouter`, `cloudflare` (Workers AI), or the chat model's provider. */
+  host: string;
+  /** Present only when `fallbackModels` was given and an earlier model failed: what failed, in order. */
+  fallbackFrom?: Array<{ model: string; code: string; message: string }>;
+}
+
+export interface DecisionResponse extends Partial<DecisionServedBy> {
   choice: string;
   confidence: number;
   scores: Record<string, number>;
@@ -65,6 +74,13 @@ export type DecisionAnswer =
 
 export interface DecisionCommonOptions {
   model?: string;
+  /**
+   * Opt-in: models to try, in order, when `model` (or the default) fails on its host (model_error,
+   * decision_model_unavailable, decision_model_mismatch, missing_provider_key, model_cost_unresolved). Never used
+   * unless given. Also accepted as `fallback_models`.
+   */
+  fallbackModels?: string[];
+  fallback_models?: string[];
   keyScope?: string;
   context?: unknown;
   subject?: string;
@@ -85,7 +101,7 @@ export interface DecisionUsage {
   outputTokens: number;
 }
 
-export interface StructuredDecisionResponse {
+export interface StructuredDecisionResponse extends Partial<Omit<DecisionServedBy, "model">> {
   model: string;
   answers: Record<string, DecisionAnswer>;
   usage: DecisionUsage;
@@ -97,7 +113,7 @@ export type StructuredBatchItemResult =
   | { answers: Record<string, DecisionAnswer>; usage: DecisionUsage; costUsd: number }
   | { error: { code?: string; message: string } };
 
-export interface StructuredDecisionBatchResponse {
+export interface StructuredDecisionBatchResponse extends Partial<Omit<DecisionServedBy, "model">> {
   model: string;
   results: StructuredBatchItemResult[];
   usage: DecisionUsage;
@@ -236,6 +252,12 @@ async function runJev(
   questions: Record<string, DecisionQuestion>,
   signal: AbortSignal | undefined,
 ): Promise<JevResult> {
+  const canonical = canonicalJevModel(model)!;
+  if (decisionModelSpec(canonical)?.host === "cloudflare") {
+    return mapDecisionHostError(signal, () =>
+      classifyWithJev({ canonicalModel: canonical, env, state, questions, ...(signal ? { signal } : {}) }),
+    );
+  }
   const byok = prefetchedCredentials?.openrouter ?? null;
   // A tenant record supplies its own key only; a key scope never falls back to the platform key.
   const apiKey = byok ? byok.apiKey || "" : keyScope ? "" : env.OPENROUTER_API_KEY || "";
@@ -246,18 +268,25 @@ async function runJev(
       `No API key configured for provider 'openrouter' (${model} runs on OpenRouter's System One API)`,
     );
   }
-  try {
-    return await classifyWithJev({
-      canonicalModel: canonicalJevModel(model)!,
+  return mapDecisionHostError(signal, () =>
+    classifyWithJev({
+      canonicalModel: canonical,
       apiKey,
       ...(byok?.baseUrl ? { baseUrl: byok.baseUrl } : {}),
       ...(byok?.headers ? { headers: byok.headers } : {}),
       state,
       questions,
       ...(signal ? { signal } : {}),
-    });
+    }),
+  );
+}
+
+/** A host failure is a 502 model_error with the provider's message; our own errors (unavailable, mismatch) stay. */
+async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
   } catch (err) {
-    if (signal?.aborted) throw err;
+    if (signal?.aborted || err instanceof ApiError) throw err;
     const shape = modelErrorFromProvider(err instanceof Error ? err.message : String(err));
     throw new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
   }
@@ -864,7 +893,10 @@ async function resolveProviderContext(
     assertMockModelAllowed(env, model);
     return { isByok: false };
   }
-  const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
+  // A Cloudflare-hosted decision model runs on the platform's Workers AI binding: there is no tenant key for it.
+  const resolved = decisionModelSpec(model)?.host === "cloudflare"
+    ? { isByok: false, prefetchedProvider: undefined }
+    : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
   assertPlatformModelPriced(model, resolved.isByok, env);
   await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
@@ -1309,6 +1341,51 @@ export async function runDecisionClassifier(
   if (!isPlainObject(req)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
+  const fallbacks = parseFallbackModels(req as DecisionCommonOptions);
+  const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
+  for (let attempt = 0; ; attempt++) {
+    const attemptReq = (attempt === 0 ? req : { ...req, model: fallbacks[attempt - 1] }) as DecisionEndpointRequest;
+    const model = resolveDecisionModel(env, (attemptReq as DecisionCommonOptions).model);
+    try {
+      const out = await runDecisionOnce(env, tenantId, attemptReq, signal);
+      return {
+        ...out,
+        model,
+        host: decisionModelSpec(model)?.host ?? parsePiModelRef(model, env).provider,
+        ...(failed.length ? { fallbackFrom: failed } : {}),
+      } as DecisionEndpointResponse;
+    } catch (err) {
+      const api = extractApiError(err);
+      if (attempt >= fallbacks.length || signal?.aborted || !api || !FALLBACK_ELIGIBLE.has(api.code)) throw err;
+      failed.push({ model, code: api.code, message: api.message });
+    }
+  }
+}
+
+/** Host failures a caller's `fallbackModels` may cover; validation, billing and spend errors never fall back. */
+const FALLBACK_ELIGIBLE = new Set([
+  "model_error",
+  "decision_model_unavailable",
+  "decision_model_mismatch",
+  "missing_provider_key",
+  "model_cost_unresolved",
+]);
+
+function parseFallbackModels(req: DecisionCommonOptions): string[] {
+  const raw = req.fallbackModels ?? req.fallback_models;
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 3 || raw.some((m) => typeof m !== "string" || !m.trim())) {
+    throw new ApiError(400, "invalid_request", "`fallbackModels` must be a list of at most 3 model ids");
+  }
+  return raw.map((m) => m.trim());
+}
+
+function runDecisionOnce(
+  env: Env,
+  tenantId: string,
+  req: DecisionEndpointRequest,
+  signal?: AbortSignal,
+): Promise<DecisionEndpointResponse> {
   if ("items" in req && req.items !== undefined) {
     return runStructuredBatchDecision(env, tenantId, req as StructuredDecisionBatchRequest, signal);
   }

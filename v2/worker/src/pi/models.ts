@@ -2443,9 +2443,11 @@ export function createProviderRequestHook(
         next.provider && typeof next.provider === "object" && !Array.isArray(next.provider)
           ? (next.provider as Record<string, unknown>)
           : {};
+      // Provider routing never falls back to another host: the request runs where OpenRouter routes it, or fails.
       next.provider = {
         ...existingProvider,
         data_collection: "deny",
+        allow_fallbacks: false,
       };
     }
 

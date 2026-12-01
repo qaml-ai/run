@@ -1587,7 +1587,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(sseRun.usage.outputTokens, 10);
     // 18 * $0.10/1M + 10 * $0.50/1M = $0.0000068
     assert.equal(sseRun.usage.costUsd, Number((0.0000068 + calculateAgentTimeCostUsd(sseRun.usage.agentMs ?? 0)).toFixed(8)));
-    assert.deepEqual(lastProviderOptions, { data_collection: "deny" });
+    assert.deepEqual(lastProviderOptions, { data_collection: "deny", allow_fallbacks: false });
 
     const assets = await camel.repos.create({ name: "attachments" });
     const originalImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="; // a valid 1x1 PNG (chunk CRCs checked): damaged images are now left out
