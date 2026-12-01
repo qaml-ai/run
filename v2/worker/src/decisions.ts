@@ -801,6 +801,7 @@ async function evaluateStructuredItem(params: {
   let cacheReadTokens = 0;
   let costUsd = 0;
   let answers: Record<string, DecisionAnswer>;
+  let responseCostUsd: number | undefined;
 
   if (model === "mock" || model.startsWith("mock/")) {
     answers = computeDeterministicStructuredAnswers(item.stateText, item.questions, item.questionIds);
@@ -834,10 +835,11 @@ async function evaluateStructuredItem(params: {
         inputTokens = chunk.inputTokens;
         outputTokens = chunk.outputTokens;
         cacheReadTokens = chunk.cacheReadTokens ?? 0;
+        responseCostUsd = chunk.costUsd;
       }
     }
 
-    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     if (gotDone) {
       onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
     }
@@ -954,6 +956,7 @@ async function runLegacyDecisionClassifier(
   let gotUsage = false;
   let succeeded = false;
   let costUsd = 0;
+  let responseCostUsd: number | undefined;
   try {
     if (model === "mock" || model.startsWith("mock/")) {
       scores = computeDeterministicScores(req.input, choices, req.instructions);
@@ -999,6 +1002,7 @@ async function runLegacyDecisionClassifier(
           inputTokens = chunk.inputTokens;
           outputTokens = chunk.outputTokens;
           cacheReadTokens = chunk.cacheReadTokens ?? 0;
+          responseCostUsd = chunk.costUsd;
         }
       }
 
@@ -1019,13 +1023,13 @@ async function runLegacyDecisionClassifier(
       }
     }
 
-    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     succeeded = true;
   } finally {
     if (gotUsage) {
       const settledCostUsd = succeeded
         ? costUsd
-        : calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+        : (responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens));
       const settle = settleDecisionUsage({
         env,
         tenantId,

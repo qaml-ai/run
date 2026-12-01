@@ -60,7 +60,6 @@ import { FILE_LIMITS } from "../lib/limits.ts";
 import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
-import { lookupCatalogModel } from "../model-catalog-data.ts";
 import {
   discoverMcpTools,
   invokeMcpTool,
@@ -91,7 +90,7 @@ import type {
 } from "../types.ts";
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
-import { calculatePiCostUsd } from "./models.ts";
+import { responseCostUsd } from "./models.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -1146,21 +1145,9 @@ export function buildBillingUsageEvent(
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
-  const reportedCost = message.usage?.cost?.total ?? 0;
-  const qualifiedModel = `${message.provider}/${message.model}`;
-  // Uncatalogued OpenRouter models: OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is
-  // authoritative; otherwise tokens x the fetched price table (calculatePiCostUsd). Other uncatalogued providers keep
-  // using the pi-ai computed total as before.
-  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
-  const calculated = () =>
-    calculatePiCostUsd(qualifiedModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
-  const costUsd = lookupCatalogModel(qualifiedModel)
-    ? calculated()
-    : providerBilled
-      ? reportedCost
-      : message.provider === "openrouter" || reportedCost <= 0
-        ? calculated()
-        : reportedCost;
+  // OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is authoritative for uncatalogued and
+  // 0-or-variable-priced OpenRouter models; otherwise tokens x price. See responseCostUsd.
+  const costUsd = responseCostUsd(`${message.provider}/${message.model}`, message);
 
   return {
     conversationId: api.conversationId,

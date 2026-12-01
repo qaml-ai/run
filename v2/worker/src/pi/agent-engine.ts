@@ -4507,17 +4507,7 @@ export class PiAgentEngine {
     });
 
     const finalDoc = completion.text.trim() || "# Consolidated Agent Memory\n";
-    const cacheWriteTokens = completion.message.usage?.cacheWrite ?? 0;
-    const dreamCostUsd = isByok
-      ? 0
-      : calculatePiCostUsd(
-          cfg.model,
-          completion.inputTokens,
-          completion.outputTokens,
-          0,
-          completion.cacheReadTokens,
-          cacheWriteTokens,
-        );
+    const dreamCostUsd = isByok ? 0 : completion.costUsd;
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
       // MONEY: record the charge immediately after the LLM call, BEFORE cfs.write(),
       // so a write conflict or transient storage error never drops spent LLM usage.

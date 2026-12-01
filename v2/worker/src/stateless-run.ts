@@ -237,7 +237,7 @@ export async function executeStatelessRun(
         } else if (chunk.type === "done") {
           responseCount += 1;
           const cacheRead = chunk.cacheReadTokens ?? 0;
-          addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead);
+          addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
           if (cacheRead) onCacheRead?.(cacheRead);
           assistantMessage = chunk.message;
         }

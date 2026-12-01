@@ -64,7 +64,12 @@ import {
   type RpcStub,
   type RunUsage,
 } from "../types.ts";
-import { ensureOpenRouterPrices, getDynamicOpenRouterPrice, type DynamicOpenRouterPrice } from "./openrouter-prices.ts";
+import {
+  ensureOpenRouterPrices,
+  getDynamicOpenRouterPrice,
+  getOpenRouterListing,
+  type DynamicOpenRouterPrice,
+} from "./openrouter-prices.ts";
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
 import { readStoredPiImage } from "./image-storage.ts";
@@ -217,10 +222,70 @@ export function calculatePiCostUsd(
  * `calculatePiCostUsd` still falls back to $0.50/$2 per Mtok for anything else, which is fine for BYOK (billed $0)
  * but a billing hole on the platform key, so platform-billed admission uses `assertPlatformModelPriced`.
  */
-export function hasKnownModelPrice(rawModel: string): boolean {
+/**
+ * How a platform-billed call to the model is priced:
+ * - `priced`: a positive token price (pi-ai, the static catalog or OpenRouter's table);
+ * - `free`: genuinely free, only an `openrouter/...:free` id whose price is 0 in the catalog and in OpenRouter's live
+ *   list when one is cached;
+ * - `cost_reported`: any other OpenRouter model priced 0 or variable (`openrouter/auto`, `typesafe/jev-router`,
+ *   `openrouter/free`; OpenRouter lists -1): billed what OpenRouter reports charging (`usage.cost`), never $0 at the
+ *   catalog price;
+ * - `unknown`: no price, or a 0 price with no reported cost to bill from. Refused on platform credits.
+ */
+export type ModelPriceStatus = "priced" | "free" | "cost_reported" | "unknown";
+
+export function modelPriceStatus(rawModel: string): ModelPriceStatus {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
-  if (resolved === "mock" || resolved.startsWith("mock/")) return true;
-  return Boolean(lookupPiAiModel(resolved) ?? lookupCatalogModel(resolved) ?? lookupDynamicOpenRouter(resolved));
+  if (resolved === "mock" || resolved.startsWith("mock/")) return "priced";
+  const ref = parsePiModelRef(resolved);
+  const isOpenRouter = ref.provider === "openrouter";
+  const live = isOpenRouter ? getOpenRouterListing(ref.modelId) : undefined;
+  const cost = lookupPiAiModel(resolved)?.cost ?? lookupCatalogModel(resolved)?.cost ?? lookupDynamicOpenRouter(resolved);
+  if (!cost) return isOpenRouter && live === "variable" ? "cost_reported" : "unknown";
+  if (cost.input > 0 || cost.output > 0) return "priced";
+  if (!isOpenRouter) return "unknown";
+  if (ref.modelId.endsWith(":free") && (live === undefined || live === "free")) return "free";
+  return "cost_reported";
+}
+
+export function hasKnownModelPrice(rawModel: string): boolean {
+  return modelPriceStatus(rawModel) !== "unknown";
+}
+
+/**
+ * Per-Mtok rate for a `cost_reported` model whose response unexpectedly carries no OpenRouter cost. Never $0; set at
+ * a frontier model's price so an unreported router call is not billed below what it may have cost.
+ */
+export const UNREPORTED_COST_FALLBACK_PRICE = { input: 15, output: 75 } as const;
+
+/**
+ * USD for one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
+ * `/v2/runs`, `/v2/decisions` and memory consolidation. Catalogued models bill tokens x price; OpenRouter's own
+ * reported cost wins for uncatalogued and `cost_reported` models.
+ */
+export function responseCostUsd(rawModel: string, message: AssistantMessage): number {
+  const uncachedInputTokens = message.usage?.input ?? 0;
+  const outputTokens = message.usage?.output ?? 0;
+  const cacheReadTokens = message.usage?.cacheRead ?? 0;
+  const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
+  const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
+  const reportedCost = message.usage?.cost?.total ?? 0;
+  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
+  const calculated = () =>
+    calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
+  if (modelPriceStatus(rawModel) === "cost_reported") {
+    if (providerBilled) return reportedCost;
+    console.warn(JSON.stringify({ event: "model_cost_unreported", model: rawModel, inputTokens, outputTokens }));
+    return Number(
+      (
+        (inputTokens * UNREPORTED_COST_FALLBACK_PRICE.input + outputTokens * UNREPORTED_COST_FALLBACK_PRICE.output) /
+        1_000_000
+      ).toFixed(8),
+    );
+  }
+  if (lookupCatalogModel(VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel)) return calculated();
+  if (providerBilled) return reportedCost;
+  return message.provider === "openrouter" || reportedCost <= 0 ? calculated() : reportedCost;
 }
 
 /**
@@ -248,6 +313,8 @@ export function addModelUsage(
   output: number,
   cacheRead = 0,
   cacheWrite = 0,
+  /** The response's own cost (responseCostUsd) when known; else tokens x price. */
+  costUsd?: number,
 ): void {
   const clampedCacheRead = Math.max(0, Math.min(input, cacheRead));
   usage.inputTokens += input;
@@ -255,9 +322,8 @@ export function addModelUsage(
   if (clampedCacheRead > 0) {
     usage.cacheReadTokens = (usage.cacheReadTokens ?? 0) + clampedCacheRead;
   }
-  usage.costUsd = Number(
-    (usage.costUsd + calculatePiCostUsd(model, input, output, 0, clampedCacheRead, cacheWrite)).toFixed(8),
-  );
+  const added = costUsd ?? calculatePiCostUsd(model, input, output, 0, clampedCacheRead, cacheWrite);
+  usage.costUsd = Number((usage.costUsd + added).toFixed(8));
 }
 
 export function getModelContextWindow(rawModel: string): number {
@@ -2220,6 +2286,8 @@ export type PiModelStreamChunk =
       outputTokens: number;
       stopReason: string;
       cacheReadTokens?: number;
+      /** Platform-credit USD for this response (responseCostUsd); the caller bills 0 for BYOK. */
+      costUsd: number;
       message: AssistantMessage;
     };
 
@@ -2361,6 +2429,7 @@ export async function* streamPiModel(
     outputTokens,
     cacheReadTokens,
     stopReason: finalMessage.stopReason,
+    costUsd: responseCostUsd(req.model, finalMessage),
     message: finalMessage,
   };
 }
@@ -2372,6 +2441,7 @@ export async function completePiModel(
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  costUsd: number;
   message: AssistantMessage;
 }> {
   let text = "";
@@ -2391,6 +2461,7 @@ export async function completePiModel(
     inputTokens: doneChunk.inputTokens,
     outputTokens: doneChunk.outputTokens,
     cacheReadTokens: doneChunk.cacheReadTokens ?? 0,
+    costUsd: doneChunk.costUsd,
     message: doneChunk.message,
   };
 }
