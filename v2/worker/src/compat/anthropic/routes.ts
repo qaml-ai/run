@@ -33,6 +33,7 @@ import type { AuthContext, Env, RunRecord } from "../../types.ts";
 import { CompatError, errorResponse, invalid, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import {
+  advanceTail,
   buildSessionEvents,
   callIdFromEventId,
   camelConfigFor,
@@ -51,6 +52,7 @@ import {
   sumUsage,
   toolResultAnswer,
   type HistoryMessage,
+  type HistoryTail,
   type Json,
   type LoggedEvent,
   modelRouteFor,
@@ -394,7 +396,7 @@ async function readHistory(cma: Cma, doc: SessionDoc, after = 0): Promise<{ mess
   const messages: HistoryMessage[] = [];
   let cursor = after;
   for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
-    const res = await stub.getHistory({ after: cursor, limit: HISTORY_PAGE });
+    const res = await stub.getHistory({ after: cursor, limit: HISTORY_PAGE, usage: true });
     for (const m of res.messages) messages.push(m as HistoryMessage);
     if (res.messages.length < HISTORY_PAGE || res.nextAfter <= cursor) break;
     cursor = res.nextAfter;
@@ -403,9 +405,10 @@ async function readHistory(cma: Cma, doc: SessionDoc, after = 0): Promise<{ mess
   return { messages, maxSeq };
 }
 
-async function newestSeq(cma: Cma, doc: SessionDoc): Promise<number> {
-  const res = await getAgentStub(cma.env, doc.camelAgentId).getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 1 });
-  return res.messages[0]?.seq ?? 0;
+/** Where the history ends now: enough of its newest messages to know the open tool calls of the last turn. */
+async function historyTail(cma: Cma, doc: SessionDoc): Promise<HistoryTail | null> {
+  const res = await getAgentStub(cma.env, doc.camelAgentId).getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
+  return advanceTail(null, res.messages as HistoryMessage[]);
 }
 
 function isActive(state: SessionState): boolean {
@@ -592,7 +595,14 @@ async function allSessionEvents(cma: Cma, doc: SessionDoc): Promise<Json[]> {
   // Runs first, then history: a run that reads as finished already has its messages persisted.
   const state = await readSessionState(cma, doc);
   const { messages } = await readHistory(cma, doc);
-  return buildSessionEvents({ history: messages, runs: state.runs, pending: state.pending, logged: doc.logged, agent: doc.session.agent as Json });
+  return buildSessionEvents({
+    history: messages,
+    runs: state.runs,
+    pending: state.pending,
+    logged: doc.logged,
+    agent: doc.session.agent as Json,
+    sessionId: doc.session.id as string,
+  });
 }
 
 // ---- Live stream ----
@@ -629,8 +639,9 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
   const sessionId = doc.session.id as string;
   const stub = getAgentStub(cma.env, doc.camelAgentId);
   const sinceMs = Date.now();
-  const [initialState, startSeq] = await Promise.all([readSessionState(cma, doc), newestSeq(cma, doc)]);
-  // What already happened is not replayed: seed with every event derivable now without new history.
+  const [initialState, startTail] = await Promise.all([readSessionState(cma, doc), historyTail(cma, doc)]);
+  // What already happened is not replayed: seed with every event derivable now without new history (including a
+  // model request already in flight).
   const seen = new Set(
     buildSessionEvents({
       history: [],
@@ -638,10 +649,13 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       pending: initialState.pending,
       logged: doc.logged,
       agent: doc.session.agent as Json,
+      sessionId,
       sinceMs: 0,
+      tail: startTail,
     }).map((e) => e.id as string),
   );
-  let cursor = startSeq;
+  let tail = startTail;
+  let cursor = startTail?.seq ?? 0;
   let active = isActive(initialState);
 
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
@@ -712,8 +726,11 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc): Promise<Response>
       pending: state.pending,
       logged: fresh.logged,
       agent: fresh.session.agent as Json,
+      sessionId,
       sinceMs,
+      tail,
     });
+    tail = advanceTail(tail, history.messages);
     for (const ev of events) {
       const id = ev.id as string;
       if (seen.has(id)) continue;

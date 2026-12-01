@@ -89,8 +89,9 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
 - **No session resources** (mounted files or repositories) and no `user.tool_result` or `system.message` events.
 - **Text messages.** Image and document blocks in `user.message` are refused.
-- **The stream has no deltas.** `agent.message` arrives whole; there are no `span.*`, `session.usage` or
-  `agent.thinking` events.
+- **The stream has no deltas.** `agent.message` arrives whole, and there are no `agent.thinking` events. The rest of
+  Anthropic's sequence is there: session and thread status, `span.model_request_start` and `span.model_request_end`
+  around each model call, and `session.usage` at the end of each turn.
 - **Coarse file tool permissions.** Enabling any of read, write, edit, glob or grep enables all five. Asking for
   write or edit also asks before camelRun's other file-writing tools.
 - **Usage** on a session covers its last 64 turns.

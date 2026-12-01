@@ -8,7 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
-import { camelModelFor, modelRouteFor, sumUsage } from "../worker/src/compat/anthropic/mapping.ts";
+import { advanceTail, buildSessionEvents, camelModelFor, modelRouteFor, sumUsage, type HistoryMessage } from "../worker/src/compat/anthropic/mapping.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 import { eventsToMessages } from "../worker/src/compat/anthropic/importer.ts";
 import { CamelRun } from "../sdk/src/index.ts";
@@ -52,6 +52,13 @@ async function readUntilIdle(
 }
 
 const stopReason = (ev: StreamEvent) => (ev.stop_reason as { type: string; event_ids?: string[] }).type;
+
+/** One text turn as Anthropic streams it. */
+const TEXT_TURN = [
+  "session.status_running", "session.thread_status_running", "user.message",
+  "span.model_request_start", "agent.message", "span.model_request_end",
+  "session.thread_status_idle", "session.usage", "session.status_idle",
+];
 
 // ---- A fake Anthropic API for the importer ----
 
@@ -269,6 +276,33 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     });
   });
 
+  it("opens a model span while the model works, and closes it with an error when the run ends first", () => {
+    const agent = { name: "a", model: { id: "mock/echo" }, tools: [], mcp_servers: [] };
+    const run = (status: RunRecord["status"]): RunRecord =>
+      ({ id: "run_1", startedAt: 1_000, endedAt: status === "running" ? undefined : 2_000, status, toolCalls: [], usage: { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0 }, error: status === "failed" ? { code: "provider_error", message: "boom" } : null }) as unknown as RunRecord;
+    const user: HistoryMessage = { seq: 7, runId: "run_1", role: "user", content: { text: "hi" }, createdAt: 1_100 };
+    const working = buildSessionEvents({ history: [user], runs: [run("running")], pending: [], logged: [], agent, sessionId: "sesn_01X" });
+    assert.deepEqual(working.map((e) => [e.type, e.id]), [
+      ["session.status_running", "sevt_sr_run_1"],
+      ["session.thread_status_running", "sevt_hr_run_1"],
+      ["user.message", "sevt_u_run_1"],
+      ["span.model_request_start", "sevt_ps7"],
+    ]);
+    // The answer, read later (the stream's next batch after `tail`), reuses the start id: no duplicate.
+    const answer: HistoryMessage = { seq: 8, runId: "run_1", role: "assistant", content: { text: "hello", usage: { input: 3, output: 2, cacheRead: 10, cacheWrite: 0 }, stopReason: "stop" }, createdAt: 1_200 };
+    const later = buildSessionEvents({ history: [answer], runs: [run("completed")], pending: [], logged: [], agent, sessionId: "sesn_01X", sinceMs: 0, tail: advanceTail(null, [user]) });
+    assert.deepEqual(later.slice(0, 3).map((e) => e.id), ["sevt_ps7", "sevt_m8", "sevt_pe8"]);
+    assert.deepEqual(later[2]!.model_usage, { cache_creation_input_tokens: 0, cache_read_input_tokens: 10, input_tokens: 3, output_tokens: 2 });
+    const failed = buildSessionEvents({ history: [user], runs: [run("failed")], pending: [], logged: [], agent, sessionId: "sesn_01X" });
+    assert.deepEqual(failed.map((e) => e.type), [
+      "session.status_running", "session.thread_status_running", "user.message",
+      "span.model_request_start", "span.model_request_end", "session.error",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
+    assert.equal(failed[4]!.is_error, true);
+    assert.equal(failed[4]!.model_request_start_id, "sevt_ps7");
+  });
+
   it("rejects requests without a camelRun key in Anthropic's error shape", async () => {
     const anon = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: "sk-ant-not-a-camelrun-key", maxRetries: 0 });
     await assert.rejects(anon.beta.agents.list(), (err: unknown) => err instanceof Anthropic.AuthenticationError);
@@ -339,10 +373,26 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const sent = await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "hello there" }] }] });
     assert.equal(sent.data?.[0]?.type, "user.message");
     const turn1 = await readUntilIdle(stream as never);
-    assert.deepEqual(turn1.map((e) => e.type), ["user.message", "session.status_running", "agent.message", "session.status_idle"]);
-    assert.equal(turn1[0]!.id, sent.data?.[0]?.id, "stream and send agree on the user.message id");
-    assert.deepEqual((turn1[2] as unknown as { content: unknown }).content, [{ text: "hello there", type: "text" }]);
-    assert.equal(stopReason(turn1[3]!), "end_turn");
+    // Anthropic's order: running before the user.message echo, a span around the model request, usage before idle.
+    assert.deepEqual(turn1.map((e) => e.type), TEXT_TURN);
+    const byType = (events: StreamEvent[], type: string) => events.find((e) => e.type === type)!;
+    assert.equal(byType(turn1, "user.message").id, sent.data?.[0]?.id, "stream and send agree on the user.message id");
+    assert.deepEqual((byType(turn1, "agent.message") as unknown as { content: unknown }).content, [{ text: "hello there", type: "text" }]);
+    assert.equal(stopReason(turn1.at(-1)!), "end_turn");
+    const threadRunning = byType(turn1, "session.thread_status_running") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSessionThreadStatusRunningEvent;
+    assert.equal(threadRunning.agent_name, "Order helper");
+    assert.equal(threadRunning.session_thread_id, `sthr_${session.id.slice("sesn_".length)}`);
+    const threadIdle = byType(turn1, "session.thread_status_idle") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSessionThreadStatusIdleEvent;
+    assert.equal(threadIdle.stop_reason.type, "end_turn");
+    const spanStart = byType(turn1, "span.model_request_start");
+    const spanEnd = byType(turn1, "span.model_request_end") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSpanModelRequestEndEvent;
+    assert.equal(spanEnd.model_request_start_id, spanStart.id);
+    assert.equal(spanEnd.is_error, false);
+    assert.deepEqual(Object.keys(spanEnd.model_usage).sort(), ["cache_creation_input_tokens", "cache_read_input_tokens", "input_tokens", "output_tokens"]);
+    assert.ok(spanEnd.model_usage.output_tokens > 0);
+    const usage1 = byType(turn1, "session.usage") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsSessionUsageEvent;
+    assert.ok((usage1.usage.output_tokens ?? 0) >= spanEnd.model_usage.output_tokens);
+    assert.equal(typeof usage1.usage.active_seconds, "number");
 
     // Turn 2: the model calls the client-executed custom tool; the session idles with requires_action.
     stream = await client.beta.sessions.events.stream(session.id);
@@ -352,6 +402,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const turn2a = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
     const toolUse = turn2a.find((e) => e.type === "agent.custom_tool_use") as unknown as Anthropic.Beta.Sessions.BetaManagedAgentsAgentCustomToolUseEvent;
     assert.ok(toolUse, JSON.stringify(turn2a));
+    // As at Anthropic: the span closes before the tool use, and the pause is thread idle, usage, session idle.
+    assert.deepEqual(turn2a.map((e) => e.type).slice(-6), [
+      "span.model_request_start", "span.model_request_end", "agent.custom_tool_use",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
     assert.equal(toolUse.name, "lookup_order");
     assert.deepEqual(toolUse.input, { id: "42" });
     assert.deepEqual((turn2a.at(-1)!.stop_reason as { event_ids: string[] }).event_ids, [toolUse.id]);
@@ -363,7 +418,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     });
     const turn2b = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
     const types2b = turn2b.map((e) => e.type);
-    assert.ok(types2b.includes("user.custom_tool_result") && types2b.includes("agent.message"), JSON.stringify(types2b));
+    assert.deepEqual(types2b, [
+      "user.custom_tool_result", "session.status_running", "session.thread_status_running",
+      "span.model_request_start", "agent.message", "span.model_request_end",
+      "session.thread_status_idle", "session.usage", "session.status_idle",
+    ]);
     const reply = turn2b.find((e) => e.type === "agent.message") as unknown as { content: Array<{ text: string }> };
     assert.match(reply.content[0]!.text, /order 42 shipped/);
 
@@ -396,7 +455,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const ids = all.map((e) => e.id);
     for (const ev of [...turn1, ...turn2a, ...turn2b, ...turn3a, ...turn3b]) assert.ok(ids.includes(ev.id), `listed events include ${ev.type} ${ev.id}`);
     assert.equal(new Set(ids).size, ids.length, "no duplicate ids");
-    assert.equal(all[0]!.type, "user.message");
+    assert.deepEqual(all.slice(0, TEXT_TURN.length).map((e) => e.type), TEXT_TURN, "the list has the stream's sequence");
+    assert.deepEqual(all.slice(0, TEXT_TURN.length).map((e) => e.id), turn1.map((e) => e.id), "and the same ids");
     assert.equal(all.at(-1)!.type, "session.status_idle");
     assert.ok(all.some((e) => e.type === "user.tool_confirmation" && e.result === "deny"));
     const onlyMessages: StreamEvent[] = [];
@@ -483,13 +543,17 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     for await (const ev of client.beta.sessions.events.list(SRC_SESSION.id)) history.push(ev as StreamEvent);
     assert.deepEqual(
       history.map((e) => e.type),
-      ["user.message", "agent.message", "agent.custom_tool_use", "session.status_idle", "user.custom_tool_result", "session.status_running", "agent.message"],
+      // Imported turns have no camelRun run: no status running/idle of their own, spans or usage.
+      [
+        "user.message", "agent.message", "agent.custom_tool_use", "session.thread_status_idle", "session.status_idle",
+        "user.custom_tool_result", "session.status_running", "session.thread_status_running", "agent.message",
+      ],
     );
 
     const stream = await client.beta.sessions.events.stream(SRC_SESSION.id);
     await client.beta.sessions.events.send(SRC_SESSION.id, { events: [{ type: "user.message", content: [{ type: "text", text: "thanks" }] }] });
     const turn = await readUntilIdle(stream as never);
-    assert.deepEqual(turn.map((e) => e.type), ["user.message", "session.status_running", "agent.message", "session.status_idle"]);
+    assert.deepEqual(turn.map((e) => e.type), TEXT_TURN);
 
     // Importing again skips what already exists.
     const again = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {

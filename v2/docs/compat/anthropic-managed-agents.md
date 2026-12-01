@@ -74,15 +74,33 @@ Both are ordinary `/v2` agent config, usable without the facade (`v2/docs/API_V2
   Asking for `write` or `edit` also asks for camelRun's other writing file tools (`delete_file`, `repo_restore`,
   `repo_checkpoint`). A direct tool call of a gated or client tool is refused (`409 tool_requires_input`).
 
-### Event ids
+### Events and their ids
+
+Each turn has Anthropic's sequence: `session.status_running`, `session.thread_status_running`, the `user.message`
+echo, then per model request `span.model_request_start`, `agent.message` (when the model wrote text),
+`span.model_request_end` and the request's tool uses and results, and at the end `session.thread_status_idle`,
+`session.usage` and `session.status_idle`. A pause for a custom tool result or a confirmation ends the same way with
+`stop_reason: requires_action`, and the answer is followed by `session.status_running` and
+`session.thread_status_running`. A session has one thread, `sthr_<session id suffix>`, named after the agent.
+
+`span.model_request_end.model_usage` is that request's usage as the model reported it (`input_tokens` uncached). It
+is `is_error: true` when the request failed or was interrupted; a run that ends while the model is working closes
+its span with an error and zero usage. `session.usage` is the session's cumulative usage at the end of the turn
+(see Usage below). Imported turns have no camelRun run, so they have no running and idle status of their own, no
+spans and no `session.usage`.
 
 Ids come from camelRun identifiers, so the stream, the list and the `send` response always agree:
 
 - `sevt_u_<runId>` for user.message
 - `sevt_m<seq>` for agent.message
 - `sevt_t<call>` for tool uses and `sevt_r<call>` for tool results
-- `sevt_sr_<runId>`, `sevt_si_<runId>` and `sevt_se_<runId>` for running, idle and error
-- `sevt_sa<call>` and `sevt_sc<call>` for the idle (`requires_action`) / running pair around each custom tool or confirmation
+- `sevt_ps<seq>` for span.model_request_start, keyed by the message the request answers (the prompt or the last
+  tool result), so the stream can send it while the model is still working; `sevt_pe<seq>` (the assistant message)
+  or `sevt_pf<seq>` (a request the run ended) for span.model_request_end
+- `sevt_sr_<runId>` / `sevt_hr_<runId>` for session / thread running, and `sevt_hi_<runId>`, `sevt_ui_<runId>`,
+  `sevt_si_<runId>` for thread idle, session.usage and session idle; `sevt_se_<runId>` for session.error
+- `sevt_ha<call>`, `sevt_ua<call>`, `sevt_sa<call>` and `sevt_sc<call>`, `sevt_hc<call>` for the idle
+  (`requires_action`) / running pairs around each custom tool or confirmation
 
 The SDK's `stop_reason.event_ids` then point at the right `agent.custom_tool_use` or `agent.tool_use`.
 
@@ -114,6 +132,8 @@ frame: every 30 s while the session is idle, every 5 s while a run is active or 
 at the same pace). An idle open stream therefore costs two pings and one read a minute.
 
 Deltas (`event_deltas`) are not sent: `agent.message` arrives whole once the model's message is persisted.
+`span.model_request_start` is sent as soon as a rebuild sees the request in flight (the run is running and its
+newest message is the prompt or the last tool result), so a client sees it before the model answers.
 
 ## Importing from Anthropic
 
@@ -191,7 +211,7 @@ containers have unrestricted egress`. Do not rely on it for isolation. `packages
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
-| `GET /v1/sessions/:id/events/stream` | Partial | No deltas; no `span.*`, `session.usage` or `agent.thinking` events |
+| `GET /v1/sessions/:id/events/stream` | Partial | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*` and `session.usage`. No deltas and no `agent.thinking` events |
 | `/v1/sessions/:id/resources`, `/threads` | Not supported | |
 | `/v1/vaults`, `/v1/memory_stores`, `/v1/files`, `/v1/skills` | Not supported | Clear 400. Use camelRun repos, skills, MCP headers and provider keys |
 | Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | Clear 400. camelRun has its own `delegate`, workflows, schedules and webhooks |

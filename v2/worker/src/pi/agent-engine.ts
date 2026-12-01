@@ -3764,6 +3764,8 @@ export class PiAgentEngine {
     after?: number;
     before?: number;
     limit?: number;
+    /** Adds assistant model usage and stop reason (see `readPiHistoryPage`). */
+    usage?: boolean;
   }): Promise<MappedHistoryResult | null> {
     if (!this.rootReady && !this.hasPiRootConversation()) {
       return null;

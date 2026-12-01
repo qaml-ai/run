@@ -3195,7 +3195,7 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
-  async getHistory(opts?: { after?: number; before?: number; limit?: number }): Promise<{
+  async getHistory(opts?: { after?: number; before?: number; limit?: number; usage?: boolean }): Promise<{
     messages: Array<{
       seq: number;
       runId: string | null;
