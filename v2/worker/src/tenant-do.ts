@@ -661,6 +661,18 @@ export class TenantDO extends DurableObject<Env> {
     sql.exec(`DELETE FROM agent_usage_daily WHERE day < ?1`, oldestDay);
   }
 
+  /**
+   * True when this object never held a tenant (no tenant_profile table). It only reads sqlite_master, so credential
+   * checks addressed to a made-up tenant id (forged API keys and agent tokens on any route) return without creating
+   * the schema. A real tenant's object has the table, and its checks still run ensureSql and its migrations.
+   */
+  private neverInitialized(): boolean {
+    if (this.schemaReady) return false;
+    return this.ctx.storage.sql
+      .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tenant_profile' LIMIT 1`)
+      .toArray().length === 0;
+  }
+
   private readProfileOrNull(): TenantProfile | null {
     this.ensureSql();
     const row = this.ctx.storage.sql
@@ -802,6 +814,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async getProfile(): Promise<TenantProfile | null> {
+    if (this.neverInitialized()) return null;
     return this.readProfileOrNull();
   }
 
@@ -1172,6 +1185,7 @@ export class TenantDO extends DurableObject<Env> {
   async verifyApiKey(
     keyHash: string,
   ): Promise<{ tenantId: string; keyId: string; scopes: string[] } | null> {
+    if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
     return this.verifyApiKeySync(profile, keyHash);
@@ -1201,6 +1215,7 @@ export class TenantDO extends DurableObject<Env> {
     agentId: string,
     tokenHash: string,
   ): Promise<{ tenantId: string; agentId: string } | null> {
+    if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
     return this.verifyAgentTokenSync(profile, agentId, tokenHash);
@@ -2652,7 +2667,7 @@ export class TenantDO extends DurableObject<Env> {
     slotAcquired: boolean;
     prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   }> {
-    const profile = this.readProfileOrNull();
+    const profile = this.neverInitialized() ? null : this.readProfileOrNull();
     if (!profile) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
     }
@@ -2867,7 +2882,7 @@ export class TenantDO extends DurableObject<Env> {
     prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
     modelIndexUpdates?: true;
   }> {
-    const profile = this.readProfileOrNull();
+    const profile = this.neverInitialized() ? null : this.readProfileOrNull();
     if (!profile) {
       throw new ApiError(
         401,

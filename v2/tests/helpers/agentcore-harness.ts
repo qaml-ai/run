@@ -8,6 +8,7 @@ import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { BedrockAgentCoreClient } from "@aws-sdk/client-bedrock-agentcore";
@@ -51,6 +52,16 @@ function loadDirModules(dir: string) {
   return modules;
 }
 
+/** True when a SQLite file holds no tables at all (an object that was opened but never written). */
+export function sqliteIsEmpty(file: string): boolean {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return Number((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get() as { n: number }).n) === 0;
+  } finally {
+    db.close();
+  }
+}
+
 export function walkFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
@@ -63,6 +74,7 @@ export function walkFiles(dir: string): string[] {
 }
 
 export interface Harness {
+  mf: Miniflare;
   origin: string;
   persistDir: string;
   logs: string[];
@@ -115,6 +127,7 @@ export class AgentCoreWorld {
             AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
             VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
             AGENTCORE_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentCoreDO" },
+            MEDIA_BUCKET: { type: "r2", name: "agentcore-media" },
           },
         },
         ...(outbound ? { dev: { outboundService: { type: "fetcher", handler: outbound as never } } } : {}),
@@ -123,7 +136,7 @@ export class AgentCoreWorld {
     const url = await mf.ready;
     const origin = url.origin;
     const h: Harness = {
-      origin, persistDir: this.persistDir, logs,
+      mf, origin, persistDir: this.persistDir, logs,
       fetch(path, init = {}) {
         const headers = new Headers(init.headers);
         if (init.bearer) headers.set("authorization", `Bearer ${init.bearer}`);
