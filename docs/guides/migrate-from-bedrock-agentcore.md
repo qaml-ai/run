@@ -138,8 +138,9 @@ Options:
   variable names are listed, and their values are never copied.
 - Gateway `mcpServer` targets as MCP servers on every imported definition.
 - Each memory, with the same id, in camelRun's AgentCore Memory API: events (ids kept) and long-term records.
-- One keyed agent per memory session, `agentcore.<memory>.<actor>.<session>`, with the conversation as history. It
-  understands the Strands session-manager format, including tool calls.
+- One keyed agent per memory session, `agentcore.<memory name>.<hash>`, with the conversation as history. The hash
+  covers the memory's full ARN (account, region, memory id), the actor and the session, so two AWS accounts or regions
+  never share an agent. It understands the Strands session-manager format, including tool calls.
 - A skill `agentcore/memory-<name>` with the long-term records as notes, one file per namespace. It is not attached
   to any agent, because the records of all your users share it. Attach it only where that is acceptable.
 
@@ -152,7 +153,7 @@ The import is idempotent: run it again and sessions already imported are left al
 - `manualSteps`: models without a mapping, environment variables to re-enter as provider keys or MCP headers,
   credentials for MCP targets, JWT authorizers.
 - `errors`: per resource, with AWS error types. One failure does not stop the rest.
-- `truncated`: what was cut by `limits`.
+- `truncated`: what was cut by `limits`, by a size budget, or because AWS repeated a `nextToken`.
 
 The credentials are used only during the request. They are never stored, logged or returned, and the importer talks
 only to `https://*.amazonaws.com`.
@@ -186,7 +187,10 @@ HTTP clients can send `Authorization: Bearer <camelRun API key>` instead of sign
 
 **Differences from AWS:**
 
-- `RetrieveMemoryRecords` ranks by words in common (BM25), not by embeddings.
+- `RetrieveMemoryRecords` ranks by words in common (full-text search with BM25 and stemming), not by embeddings. It
+  searches every record that passes your filters.
+- `x-amz-security-token`, presigned URLs and unsigned or streaming payloads are refused: sign the body with a
+  camelRun access key.
 - camelRun does not run AgentCore's extraction strategies, so new long-term records come only from
   `BatchCreateMemoryRecords`. You can write them yourself, or let camelRun [dreaming](dreaming.md) keep `MEMORY.md`
   per agent.

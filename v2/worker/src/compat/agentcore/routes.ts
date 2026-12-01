@@ -7,7 +7,10 @@
  *                           AWS_ENDPOINT_URL_BEDROCK_AGENTCORE_CONTROL=https://run.camelai.com/agentcore/control
  *   /v2/agentcore/access-keys      mint/list/revoke SigV4 access keys (camelRun bearer auth)
  *   /v2/import/agentcore           the migration importer (camelRun bearer auth)
-
+ *
+ * `AGENTCORE_COMPAT_ENABLED=false` (also 0/off/no) answers 404 on all of these; unset means enabled. That is the
+ * forward-recovery switch: AgentCoreDO's class export, binding and migration stay, only the routes go away
+ * (v2/docs/compat/agentcore.md, "Recovery").
  *
  * Every other AgentCore operation is answered by name with an AWS-style `NotImplementedException`.
  * InvokeAgentRuntime is deliberately not emulated: AgentCore Runtime runs the customer's own container, and
@@ -37,6 +40,18 @@ export const CONTROL_PREFIX = "/agentcore/control";
 const MAX_BODY = 2 * 1024 * 1024;
 /** POST /v2/agentcore/access-keys takes `{ name, scopes }`; nothing legitimate is near this. */
 const MAX_ACCESS_KEY_BODY = 8 * 1024;
+
+/** The kill switch for every AgentCore route. Unset (the default) means enabled. */
+export function agentCoreEnabled(env: Env): boolean {
+  const v = env.AGENTCORE_COMPAT_ENABLED;
+  return v === undefined || !/^(false|0|off|no)$/i.test(v.trim());
+}
+
+/** True for every path the AgentCore compat layer owns. */
+export function isAgentCorePath(pathname: string): boolean {
+  return pathname === DATA_PREFIX || pathname.startsWith(`${DATA_PREFIX}/`) || pathname === "/v2/agentcore" ||
+    pathname.startsWith("/v2/agentcore/") || pathname === "/v2/import/agentcore";
+}
 
 interface CompiledOp {
   name: string;
@@ -286,6 +301,8 @@ async function handleImport(request: Request, env: Env, ctx: ExecutionContext, i
 /** Returns a Response for AgentCore paths, or null to let the main app handle the request. */
 export function handleAgentCore(request: Request, env: Env, ctx: ExecutionContext, internal: InternalFetch): Promise<Response> | null {
   const { pathname } = new URL(request.url);
+  if (!isAgentCorePath(pathname)) return null;
+  if (!agentCoreEnabled(env)) return Promise.resolve(errorResponse(404, "not_found", "Not found"));
   if (pathname === "/v2/import/agentcore") return handleImport(request, env, ctx, internal);
   if (pathname === "/v2/agentcore/access-keys") return handleAccessKeys(request, env, ctx, internal, null);
   const key = /^\/v2\/agentcore\/access-keys\/([A-Za-z0-9_-]{1,128})$/.exec(pathname);

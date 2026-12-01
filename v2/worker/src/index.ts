@@ -86,7 +86,7 @@ import { getTenantStub, isScanLoginTenantId, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
 import { handleLanggraphImport } from "./compat/langgraph/import.ts";
-import { handleAgentCore } from "./compat/agentcore/routes.ts";
+import { handleAgentCore, isAgentCorePath } from "./compat/agentcore/routes.ts";
 import {
   handleAdminElevenLabsDiagnostics,
   handleAdminElevenLabsReset,
@@ -2566,7 +2566,8 @@ export default {
     const pathname = new URL(request.url).pathname;
     if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
     if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
-    if (pathname.startsWith("/agentcore") || pathname.startsWith("/v2/agentcore/") || pathname === "/v2/import/agentcore") {
+    // AWS Bedrock AgentCore compatibility; AGENTCORE_COMPAT_ENABLED=false turns every route into a 404.
+    if (isAgentCorePath(pathname)) {
       const agentCore = handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c));
       if (agentCore) return agentCore;
     }

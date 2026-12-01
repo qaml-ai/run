@@ -192,27 +192,42 @@ including as camelRun webhook tools.
 **Minting a key.** `POST /v2/agentcore/access-keys` mints a camelRun API key through `POST /v2/tokens`, with the
 scopes in the request (default `agentcore:*`; the caller must be able to grant them). It returns:
 
-- `accessKeyId`: `CRAK_<tenantId>_<12 hex>`
+- `accessKeyId`: `CRAK_<tenantId>_<16 hex random><24 hex tag>`. The tag is an HMAC over the tenant id and the
+  random part, keyed from `VAULT_SECRET`.
 - `secretAccessKey`: 240 random bits
 
-The tenant's `AgentCoreDO` stores `{secret, apiKey}`, AES-GCM sealed with `VAULT_SECRET`. The secret is shown once.
+The tenant's `AgentCoreDO` stores `{v, tenantId, accessKeyId, secret, apiKey}`, AES-GCM sealed with `VAULT_SECRET`
+(format `b1.`). The version, tenant id and access key id are the AES-GCM additional data, so a sealed value copied to
+another record does not open, and the decrypted identity is checked against the record. Records in the earlier `v1.`
+format (unbound) still open. The secret is shown once.
 
-**Verifying a request** (`sigv4.ts`):
+**Verifying a request** (`caller.ts`, `sigv4.ts`):
 
-1. Route by the tenant id in the access key id.
-2. Unseal the secret.
-3. Recompute the signature over the canonical request. The canonical URI is the wire path, each segment encoded
-   again. The query is re-encoded and sorted, and only the signed headers are used. The body is hashed.
-4. Check that `X-Amz-Date` is signed and within 15 minutes, and that the scope's service is `bedrock-agentcore`.
-5. Reject `UNSIGNED-PAYLOAD` and presigned URLs.
-6. Authenticate the wrapped API key like a bearer token. Deleting the access key or the API key revokes it at once.
+1. Refuse presigned URLs (`X-Amz-Signature` and friends in the query) and `X-Amz-Security-Token`: camelRun access
+   keys have no session token.
+2. Parse `Authorization` strictly: exactly `Credential`, `SignedHeaders` and `Signature`, once each. Two
+   `Authorization` headers arrive comma-joined and fail here. The credential date must be a real calendar date, and
+   `SignedHeaders` lowercase, sorted, unique and including `host` and `x-amz-date`.
+3. Check the access key id's tag. A made-up id, or a real id with another tenant id swapped in, is refused here,
+   before any Durable Object is addressed, so anonymous traffic creates no storage.
+4. Read the access key record (a read; it creates no schema and writes nothing) and unseal it.
+5. Recompute the signature over the canonical request. The canonical URI is the wire path, each segment encoded
+   again. The query is re-encoded and sorted, and only the signed headers are used. The payload hash is always the
+   SHA-256 we compute over the body. If `x-amz-content-sha256` is sent, it must be that same lowercase 64-hex digest:
+   empty values, `UNSIGNED-PAYLOAD` and `STREAMING-*` are refused, so one signature never covers two bodies.
+6. Check that `X-Amz-Date` is a valid time within 15 minutes, matches the scope date, and that the scope's service is
+   `bedrock-agentcore`.
+7. Authenticate the wrapped API key like a bearer token. Deleting the access key or the API key revokes it at once.
+8. Only then record `last_used_at` (at most once a minute), so failed signatures never mark a key as used.
 
 **Known gaps:**
 
 - A captured request can be replayed within the 15-minute window, as with AWS.
 - The tenant id is visible in the access key id.
 
-**Scopes.** Reads need `agentcore:read`; writes need `agentcore:write`. Agent tokens are refused.
+**Scopes.** Reads need `agentcore:read`; writes need `agentcore:write`. Only tenant API keys reach the facade, key
+management and the importer: agent tokens, OAuth tokens and the admin key are refused. Minting an access key needs
+`tokens:write`, and `POST /v2/tokens` refuses scopes the caller does not hold.
 
 **Errors** follow rest-json: `X-Amzn-ErrorType`, plus a body `{"__type", "message"}` that adds `reason` for
 `ValidationException`. The SDKs raise them as typed exceptions (`ResourceNotFoundException`, `ValidationException`,
@@ -224,18 +239,18 @@ The tenant's `AgentCoreDO` stores `{secret, apiKey}`, AES-GCM sealed with `VAULT
 |---|---|---|
 | **Data plane: Memory** | | |
 | CreateEvent | yes | payload validated (1–100 items, one of conversational/blob/json); `clientToken` idempotent; branches; metadata |
-| ListEvents | yes | newest first; `includePayloads`; `filter.branch` (+ parents); `filter.eventMetadata` (EQUALS_TO, EXISTS, NOT_EXISTS); pagination |
+| ListEvents | yes | newest first; `includePayloads`; `filter.branch` (+ parents); `filter.eventMetadata` (EQUALS_TO, EXISTS, NOT_EXISTS); keyset pagination |
 | GetEvent, DeleteEvent | yes | |
 | ListActors, ListSessions | yes | `ListSessions.filter` ignored |
 | BatchCreateMemoryRecords, BatchUpdateMemoryRecords, BatchDeleteMemoryRecords | yes | per-record success/failure; `recordExpirySpecification` ignored |
 | ListMemoryRecords | yes | `namespace` (exact, or prefix if it ends in `/`), `namespacePath` (hierarchical), strategy and metadata filters |
-| RetrieveMemoryRecords | partial | lexical BM25 ranking, scores normalized to (0, 1]; **no embeddings**, so paraphrases without shared words do not match |
+| RetrieveMemoryRecords | partial | lexical: SQLite FTS5 (porter stemming, BM25) over every record that passes the filters, scores normalized to (0, 1]; **no embeddings**, so paraphrases without shared words do not match |
 | GetMemoryRecord, DeleteMemoryRecord | yes | |
 | IngestData, StartMemoryExtractionJob, ListMemoryExtractionJobs | no | camelRun runs no managed extraction strategies |
 | **Control plane: Memory** | | |
 | CreateMemory | yes | `memoryId` = `<name>-<10 chars>`; strategies stored with ids and default namespaces; ARNs use a stable fake account id per tenant; KMS, role and stream settings ignored |
 | GetMemory, ListMemories, DeleteMemory | yes | |
-| UpdateMemory | partial | description, expiry, add/delete strategies |
+| UpdateMemory | partial | description, expiry, add/modify/delete strategies (description and namespaces) |
 | **Runtime, Harness** | no (501) | by design; import and use `/v2/agents/:key/runs` |
 | **Gateway, Identity, Code Interpreter, Browser, Policy, Evaluations, Registry, Payments, Web Search, the remaining control plane** | no (501) | the importer moves gateway MCP targets; see the guide for the camelRun equivalents |
 | Unknown paths | 404 `UnknownOperationException` | |
@@ -249,8 +264,8 @@ Importer translation:
 | Harness | definition `agentcore-harness-<name>` | system prompt → instructions; model through `modelMap`; `remote_mcp` → `mcpServers` (headers only with `copyMcpHeaders`); browser → `browser`; code interpreter → `bash` and `files`; gateway → its imported MCP targets; inline functions, hooks, skills reported |
 | Gateway `mcpServer` target | MCP server, attached to every imported definition | OAuth/API-key credentials reported (not exportable) |
 | Gateway OpenAPI, Smithy, Lambda, API Gateway, HTTP targets | not moved | reported with what to do instead |
-| Memory | facade memory with the same id and strategies | events keep their AWS ids; re-import does not duplicate |
-| Memory session (conversational events) | keyed agent `agentcore.<memory>.<actor>.<session>` on `sessionDefinition` (or the only imported definition), history via `import-history` | plain text turns and the Strands JSON encoding (toolUse/toolResult → tool calls and results); branches other than main are not replayed |
+| Memory | facade memory with the same id and strategies | events keep their AWS ids; re-import does not duplicate; a memory id that already exists from another source (account or region) is refused with `SourceCollision`, never merged |
+| Memory session (conversational events) | keyed agent `agentcore.<memory name>.<hash>`, the hash over the source memory ARN, actor and session, on `sessionDefinition` (or the only imported definition), history via `import-history` | plain text turns and the Strands JSON encoding (toolUse/toolResult → tool calls and results); branches other than main are not replayed |
 | Memory records | facade records, plus skill `agentcore/memory-<name>` (one reference file per namespace, ≤ 480 KiB) | the skill is **not attached** to agents, because records of different end users share it |
 | Credential providers, runtime sessions, CloudWatch | not moved | |
 
@@ -262,20 +277,43 @@ Importer translation:
 - **Never kept.** Credentials stay in the request's memory. They are not stored, logged or returned. Every error
   string from AWS is scrubbed of the credentials, of anything shaped like an access key id, and of long base64 runs.
 - **Egress.** `region` must match `^[a-z]{2}(-[a-z]+)+-\d{1,2}$`. Each URL is built as
-  `https://<service>.<region>.amazonaws.com` and checked again. Redirects are not followed, responses are capped at
-  16 MiB, and each call times out after 30 s.
+  `https://<service>.<region>.amazonaws.com` and checked again. Redirects are not followed, and each call times out
+  after 30 s.
+- **Bounded reads.** Every body is read with a byte cap enforced while streaming (a declared `Content-Length` over
+  the cap is refused unread; a chunked body is cancelled as soon as it passes the cap): the import request 64 KiB,
+  an access-key request 8 KiB, an AWS JSON response 16 MiB, an STS response 64 KiB. One session's events and one
+  memory's records stop at 24 MiB of responses each. Pagination stops at `limits.pages` and when AWS repeats a
+  `nextToken`; both are reported in `truncated`.
+- **Imported data is validated** like data written through the API: event and record metadata, namespaces,
+  strategies and sizes. What fails is skipped and counted in `warnings`.
 - **Test coverage.** The fake AWS in the test echoes the secret and session token in an error. The test then checks
   that neither appears in the responses, in the Durable Object files on disk, or in the worker logs.
 - **Size limits:**
   - request body: 64 KiB
   - Memory API body: 2 MiB
-  - event payload: 256 KiB
+  - event: 256 KiB of UTF-8 for payload, metadata and branch together
+  - metadata: events take `stringValue` (up to 15 keys); records take `stringValue`, `stringListValue` (20 strings),
+    `numberValue` and `dateTimeValue` (up to 20 keys); strings up to 256 characters; unknown members are refused;
+    8 KiB per event, 16 KiB per record
+  - record: 48 KiB for text, metadata, namespace and strategy together, checked again after `BatchUpdateMemoryRecords`
+  - memory resource: 6 strategies, 6 namespaces and templates per strategy (1,024 characters each), 64 KiB in all,
+    checked again after `UpdateMemory`
   - per tenant: 100 memories, 20 access keys
   - per memory: 500,000 events and 100,000 records
   - per session: 20,000 events
   - import: `limits.sessions` (200), `limits.eventsPerSession` (1,000), `limits.records` (5,000) and
     `limits.pages` (50); anything cut is listed in `truncated`
-- **Tenant isolation.** The `AgentCoreDO` name is derived from the authenticated tenant id only. Importer writes go
+- **Reads are bounded.** Filters, ordering and keyset pagination run in SQLite; payloads are only read when returned.
+  A page reads about one row per item returned (measured: `ListEvents` with `maxResults: 1` over 2,000 events of
+  8 KiB reads 2 rows and 220 bytes; each 100-event page reads 102 rows). A metadata filter on events scans the
+  session's rows in SQLite (no payloads). Retrieval reads rows in proportion to the records that contain a query term
+  (a term in all 21,000 records: about 63,000 rows read, 770 bytes returned for `topK: 5`); nothing is skipped.
+- **Expiry.** Events expire `eventExpiryDuration` days after they were stored, records at `expiresAt`. Expired rows
+  never count toward quotas, never deduplicate a `clientToken`, and are never returned. Each write first deletes up
+  to 500 expired events of its memory; `AgentCoreDO`'s own alarm (every 6 hours while it holds data, every 30 s while
+  a backlog remains) deletes the rest 2,000 rows at a time. It is not `AgentDO`, so it does not use `AlarmJobs`.
+- **Tenant isolation.** The `AgentCoreDO` name is derived from the authenticated tenant id only. The object creates
+  its schema on the first write, after authentication. Importer writes go
   through the caller's own `/v2` routes, so the usual scopes and admission checks apply.
 - **The sandbox has no egress allowlist.** Imported definitions can call any MCP URL. The `bash`/`browser` builtins
   that stand in for Code Interpreter and Browser reach the open internet, unlike a VPC-mode AgentCore runtime.
@@ -287,3 +325,17 @@ Importer translation:
 - The ingress forwards `run.camelai.com/agentcore/*` unchanged. Host and path are part of the signature.
 - Dev dependencies `@aws-sdk/client-bedrock-agentcore` and `@aws-sdk/client-bedrock-agentcore-control` (Apache-2.0)
   are used by the tests only.
+
+### Recovery
+
+Cloudflare does not allow rolling a Worker back to a version from before a Durable Object migration, and deleting
+`AgentCoreDO` to undo it would destroy its data. So recovery from a bad release goes forward:
+
+1. Keep the `AgentCoreDO` class export, the `AGENTCORE_DO` binding and the `agentcore-compat-v1` migration in every
+   config. Never remove them in a recovery deploy.
+2. Set `AGENTCORE_COMPAT_ENABLED=false` (also `0`, `off`, `no`) as a Worker variable. Every AgentCore route then
+   answers 404: `/agentcore/*`, `/agentcore/control/*`, `/v2/agentcore/*` and `/v2/import/agentcore`. Unset means
+   enabled. The rest of `/v2` is unaffected, and the data stays where it is.
+3. Fix forward and deploy, then remove the variable. The cleanup alarm keeps running while the routes are off.
+
+`tests/agentcore-expiry.test.ts` turns the switch off and on across restarts and checks the data survives.

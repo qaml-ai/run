@@ -10,3 +10,8 @@ The unmodified AWS SDKs reach it through an endpoint override, signing with SigV
 `POST /v2/agentcore/access-keys`. Runtime and the other AgentCore APIs answer `NotImplementedException`. Deploying
 adds the `AgentCoreDO` Durable Object (migration `agentcore-compat-v1`). Guide:
 `docs/guides/migrate-from-bedrock-agentcore.md`.
+
+Recovery: rolling back across the `AgentCoreDO` migration is not possible, so a bad release is fixed forward. Keep the
+class export, binding and migration, and set `AGENTCORE_COMPAT_ENABLED=false` on the Worker: every AgentCore route
+(`/agentcore/*`, `/v2/agentcore/*`, `/v2/import/agentcore`) answers 404 and the data stays. Unset means enabled. See
+`v2/docs/compat/agentcore.md`, "Recovery".
