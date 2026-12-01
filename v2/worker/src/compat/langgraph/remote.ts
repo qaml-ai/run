@@ -18,13 +18,15 @@ export class AgentServerClient {
   readonly origin: string;
   private readonly basePath: string;
   private requests = 0;
+  private readonly apiKey: string;
+  private readonly env: WebhookUrlEnv;
+  private readonly maxRequests: number;
 
-  constructor(
-    rawUrl: unknown,
-    private readonly apiKey: string,
-    private readonly env: WebhookUrlEnv,
-    private readonly maxRequests: number,
-  ) {
+  // No parameter properties: tests load this file under Node's strip-only TypeScript.
+  constructor(rawUrl: unknown, apiKey: string, env: WebhookUrlEnv, maxRequests: number) {
+    this.apiKey = apiKey;
+    this.env = env;
+    this.maxRequests = maxRequests;
     let base: URL;
     try {
       base = assertSafeWebhookUrl(rawUrl, env);
