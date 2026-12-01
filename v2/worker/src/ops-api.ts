@@ -1278,8 +1278,8 @@ function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
     status: missingRequired.length ? "bad" : missingPending.length ? "warn" : "ok",
     value: missingRequired.length ? `${missingRequired.length} required missing` : missingPending.length ? `${missingPending.length} pending` : "Complete",
     detail: missingRequired.length || missingPending.length
-      ? `Missing: ${[...missingRequired, ...missingPending].join(", ")} (worker/src/config-manifest.ts).`
-      : "Every required and pending secret and var in worker/src/config-manifest.ts is set.",
+      ? `Missing: ${[...missingRequired, ...missingPending].join(", ")} (production, in v2/config/settings.json).`
+      : "Every secret and var config/settings.json marks required or pending for production is set.",
   });
   const absent = Object.entries(deep.bindings).filter(([, present]) => !present).map(([name]) => name);
   checks.push({

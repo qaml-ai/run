@@ -5,25 +5,26 @@ without their own key, `web_search` returned nothing, and nothing alerted. Four 
 
 | Check | Where | Catches |
 |---|---|---|
-| Config manifest and deploy gate | `worker/src/config-manifest.ts`, `scripts/check-deployed-config.ts`, deploy.yml | a secret or var that code reads and production lacks, before a deploy |
+| Production config and deploy gate | `production` in `config/settings.json`, `scripts/check-deployed-config.ts`, deploy.yml | a secret or var that code reads and production lacks, before a deploy |
 | Deep health | `GET /v2/health/deep`, the ops Health tab | a key that is set but rejected, out of credit, or pointing at a missing deployment |
 | Synthetic canary | `worker/src/canary.ts`, cron every 15 minutes | a customer-visible path that fails, end to end |
 | Analytics alerts | `worker/src/canary.ts`, same cron | real tenants' runs failing on platform keys |
 
-## Config manifest and deploy gate
+## Production config and deploy gate
 
-`worker/src/config-manifest.ts` lists every secret and var of `camelrun-v2-prod`, `camelrun-v2-ingress`,
-`camelrun-v2-codemode-sandbox` and `camelrun-v2-svg-renderer`: required or optional, what it powers, and where its
-value lives. It has names only, never values.
+`v2/config/settings.json` lists every secret, var and binding the Workers read (`tests/config-docs.test.ts` fails on a
+name the code reads that it does not list, and on an entry no code reads). An entry's `production` says what camelRun's
+own deployment needs, per Worker (`api` is `camelrun-v2-prod`, `ingress` is `camelrun-v2-ingress`): `required` (a
+deploy without it fails), `pending` (missing now: a warning, with why and when it becomes required) and `source`
+(where the value lives, when it is not a Cloudflare-only secret or a config var). Names only, never values. A new
+`env.X` therefore needs a settings entry in the same change, and a `production` need when production must have it.
+`worker/src/production-config.ts` reads it for the gate and for deep health; `tests/production-config.test.ts` checks it.
 
-- `tests/config-manifest.test.ts` scans each Worker's sources for `env.X` and the `Env` interfaces. It fails when
-  code reads a name the manifest does not list (and the Wrangler config does not bind), and when the manifest lists a
-  name no code mentions. A new `env.X` therefore needs a manifest entry in the same change.
 - Before any Worker ships, deploy.yml runs `scripts/check-deployed-config.ts` for each Worker it is about to deploy.
   The script reads the deployed secret and var names with the deploy's `CLOUDFLARE_API_TOKEN`
   (`GET /accounts/:account/workers/scripts/:name/settings`: the secrets `wrangler secret list` shows plus the
   dashboard vars that `keep_vars` keeps) and adds the config's `vars`. A missing required name fails the deploy
-  (`::error::`). A missing optional entry with `pending` is a `::warning::`. A name that is set but unread is a
+  (`::error::`). A missing `pending` name is a `::warning::`. A name that is set but unread is a
   `::notice::`, as is a test-only setting present in production.
 - Run it by hand with a read-only token: `cd v2 && CLOUDFLARE_ACCOUNT_ID=85bbd288051330fb51ee1c86031a299b node
   --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress`.
@@ -206,4 +207,4 @@ LIMIT 500
 
 Set it: `aws secretsmanager get-secret-value --region us-west-2 --secret-id camel-bots/CF_ANALYTICS_API_TOKEN
 --query SecretString --output text | npx wrangler secret put CF_ANALYTICS_API_TOKEN -c worker/wrangler.production.jsonc`.
-Thresholds live in `ANALYTICS_ALERT_THRESHOLDS` (`worker/src/canary.ts`).
+Thresholds live in `ANALYTICS_ALERT_THRESHOLDS` (`worker/src/canary.ts`). The query runs on account `CF_ANALYTICS_ACCOUNT_ID` (default camelRun's, `85bbd288051330fb51ee1c86031a299b`).

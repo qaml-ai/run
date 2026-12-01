@@ -1,5 +1,5 @@
 {
-  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main).",
+  "$comment": "Every setting, secret and binding the camelRun Workers read. Kept in step with the code, the wrangler configs and docs/operations/deploy-your-own-cloudflare.md by tests/config-docs.test.ts. Fields: kind (secret | var | binding | deploy), binding (its type), workers, required (required | feature | optional | internal | test-only | self-host), feature, default (null: none), doc (where it is documented), status (coming:<branch> while not on main). production: what camelRun's own deployment needs, per Worker (api = camelrun-v2-prod, ingress = camelrun-v2-ingress): required (set in production, and a deploy without it fails: scripts/check-deployed-config.ts), pending (not set yet: a warning, with why), source (where the value lives when not a Cloudflare-only secret or a config var). Mark a name required only once production has it. /v2/health/deep reports the api Worker's missing required and pending names.",
   "settings": [
     {
       "name": "TENANT_DO",
@@ -261,7 +261,17 @@
       "feature": "core",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Admin and bootstrap key (X-Admin-Key); the same value on both Workers"
+      "note": "Admin and bootstrap key (X-Admin-Key); the same value on both Workers",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        },
+        "ingress": {
+          "required": true,
+          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        }
+      }
     },
     {
       "name": "VAULT_SECRET",
@@ -273,7 +283,13 @@
       "feature": "core",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Seals provider keys and other stored secrets; missing on a production runtime: vault_secret_missing. Changing it makes them unreadable"
+      "note": "Seals provider keys and other stored secrets; missing on a production runtime: vault_secret_missing. Changing it makes them unreadable",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        }
+      }
     },
     {
       "name": "CONSOLE_SESSION_SECRET",
@@ -286,7 +302,15 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Seals console session cookies; the same value on both Workers"
+      "note": "Seals console session cookies; the same value on both Workers",
+      "production": {
+        "api": {
+          "pending": "missing: scan login on this Worker stays off without it although SCAN_LOGIN_* are set"
+        },
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "TOOL_IDENTITY_PRIVATE_JWK",
@@ -298,7 +322,13 @@
       "feature": "tool-identity",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Ed25519 private JWK (with kid) that signs webhook tool and MCP runtime-identity tokens"
+      "note": "Ed25519 private JWK (with kid) that signs webhook tool and MCP runtime-identity tokens",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        }
+      }
     },
     {
       "name": "CAMELFS_SIGNING_KEY",
@@ -310,7 +340,13 @@
       "feature": "workspaces",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets",
-      "note": "Ed25519 key for tokens to an external camelfsd (CAMELFS_BACKEND=http only)"
+      "note": "Ed25519 key for tokens to an external camelfsd (CAMELFS_BACKEND=http only)",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "AWS Secrets Manager camelrun/v2/production/worker (us-west-2)"
+        }
+      }
     },
     {
       "name": "TOOL_IDENTITY_ISSUER",
@@ -322,7 +358,12 @@
       "feature": "tool-identity",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "https://<host>/v2: the iss of tool identity tokens"
+      "note": "https://<host>/v2: the iss of tool identity tokens",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "VOICE_PUBLIC_URL",
@@ -334,7 +375,12 @@
       "feature": "core",
       "default": "the request origin",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "Public origin: OAuth issuer, Stripe return URLs, voice callbacks"
+      "note": "Public origin: OAuth issuer, Stripe return URLs, voice callbacks",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "PUBLIC_HOSTNAMES",
@@ -372,7 +418,12 @@
       "feature": "workspaces",
       "default": "cloudflare when the camelFS DO and bucket are bound and CAMELFS_URL is unset",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "cloudflare (native) or http (an external camelfsd)"
+      "note": "cloudflare (native) or http (an external camelfsd)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "CAMELFS_CONTAINER_INSTANCE",
@@ -456,7 +507,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Platform OpenAI key (openai/* models, transcription, speech, images, moderation)"
+      "note": "Platform OpenAI key (openai/* models, transcription, speech, images, moderation)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "ANTHROPIC_API_KEY",
@@ -468,7 +524,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Platform Anthropic key (anthropic/* and Managed Agents claude-* models)"
+      "note": "Platform Anthropic key (anthropic/* and Managed Agents claude-* models)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "GEMINI_API_KEY",
@@ -480,7 +541,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Platform Google Gemini key"
+      "note": "Platform Google Gemini key",
+      "production": {
+        "api": {
+          "pending": "set on 2026-12-01; make required once gemini/* is offered on platform credit"
+        }
+      }
     },
     {
       "name": "OPENROUTER_API_KEY",
@@ -492,7 +558,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Platform OpenRouter key (openrouter/* models and the default decision model)"
+      "note": "Platform OpenRouter key (openrouter/* models and the default decision model)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AZURE_OPENAI_SOL_ENDPOINT",
@@ -504,7 +575,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Azure OpenAI resource serving gpt-6.1-terra and gpt-6.2-sol"
+      "note": "Azure OpenAI resource serving gpt-6.1-terra and gpt-6.2-sol",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AZURE_OPENAI_SOL_API_KEY",
@@ -516,7 +592,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Its key"
+      "note": "Its key",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AZURE_OPENAI_LUNA_ENDPOINT",
@@ -528,7 +609,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Azure OpenAI resource serving gpt-6-luna"
+      "note": "Azure OpenAI resource serving gpt-6-luna",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AZURE_OPENAI_LUNA_API_KEY",
@@ -540,7 +626,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Its key"
+      "note": "Its key",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "ELEVENLABS_API_KEY",
@@ -552,7 +643,12 @@
       "feature": "models",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#model-provider-keys",
-      "note": "Platform ElevenLabs key (voice agents, voice search)"
+      "note": "Platform ElevenLabs key (voice agents, voice search)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AZURE_OPENAI_REALTIME_ENDPOINT",
@@ -612,7 +708,12 @@
       "feature": "voice",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
-      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AGENT_PRICE_ELEVENLABS_LLM_MINUTE_USD",
@@ -624,7 +725,12 @@
       "feature": "voice",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
-      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AGENT_PRICE_ELEVENLABS_GEMINI_3_1_LLM_MINUTE_USD",
@@ -636,7 +742,12 @@
       "feature": "voice",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
-      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD",
@@ -648,7 +759,12 @@
       "feature": "voice",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#voice",
-      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)"
+      "note": "USD per minute billed for ElevenLabs calls; unset leaves that call unpriced (refused)",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "WEB_SEARCH_DEFAULT_PROVIDER",
@@ -684,7 +800,12 @@
       "feature": "web-search",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#web-search",
-      "note": "Platform key for the exa provider"
+      "note": "Platform key for the exa provider",
+      "production": {
+        "api": {
+          "pending": "missing (account out of credit): search falls through to Brave; make required once Exa has credit"
+        }
+      }
     },
     {
       "name": "BRAVE_SEARCH_API_KEY",
@@ -833,7 +954,15 @@
       "feature": "signup",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
-      "note": "Turnstile widget site key (public)"
+      "note": "Turnstile widget site key (public)",
+      "production": {
+        "api": {
+          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+        },
+        "ingress": {
+          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+        }
+      }
     },
     {
       "name": "TURNSTILE_SECRET",
@@ -846,7 +975,15 @@
       "feature": "signup",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
-      "note": "Turnstile widget secret; without both keys challenges are skipped (logged turnstile_unconfigured)"
+      "note": "Turnstile widget secret; without both keys challenges are skipped (logged turnstile_unconfigured)",
+      "production": {
+        "api": {
+          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+        },
+        "ingress": {
+          "pending": "set on 2026-12-01; make required once signup depends on Turnstile"
+        }
+      }
     },
     {
       "name": "AUTH_RATE_LIMIT_ENABLED",
@@ -1074,7 +1211,13 @@
       "feature": "signup",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#sign-up-and-abuse-controls",
-      "note": "Operator tenant whose webhooks get abuse alerts"
+      "note": "Operator tenant whose webhooks get abuse alerts",
+      "production": {
+        "api": {
+          "pending": "missing: no alert is delivered anywhere; make required once the ops alert tenant exists",
+          "source": "Cloudflare dashboard var (keep_vars)"
+        }
+      }
     },
     {
       "name": "OPS_INTERNAL_DOMAINS",
@@ -1098,7 +1241,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "GitHub OAuth app for console sign-in"
+      "note": "GitHub OAuth app for console sign-in",
+      "production": {
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "GITHUB_CLIENT_SECRET",
@@ -1110,7 +1258,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Its secret"
+      "note": "Its secret",
+      "production": {
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "GOOGLE_CLIENT_ID",
@@ -1122,7 +1275,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Google OAuth client for console sign-in"
+      "note": "Google OAuth client for console sign-in",
+      "production": {
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "GOOGLE_CLIENT_SECRET",
@@ -1134,7 +1292,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Its secret"
+      "note": "Its secret",
+      "production": {
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "OPS_ALLOWED_EMAILS",
@@ -1146,7 +1309,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Verified emails allowed into /ops (comma separated)"
+      "note": "Verified emails allowed into /ops (comma separated)",
+      "production": {
+        "ingress": {
+          "source": "unset: code default"
+        }
+      }
     },
     {
       "name": "AGENT_ADMIN_EMAILS",
@@ -1158,7 +1326,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Same as OPS_ALLOWED_EMAILS (both are read)"
+      "note": "Same as OPS_ALLOWED_EMAILS (both are read)",
+      "production": {
+        "ingress": {
+          "source": "unset: code default"
+        }
+      }
     },
     {
       "name": "OPS_ALLOWED_GITHUB",
@@ -1170,7 +1343,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "GitHub logins allowed into /ops"
+      "note": "GitHub logins allowed into /ops",
+      "production": {
+        "ingress": {
+          "source": "unset: code default"
+        }
+      }
     },
     {
       "name": "OPS_ALLOWED_EMAIL_DOMAINS",
@@ -1194,7 +1372,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Cloudflare Access team URL for /ops"
+      "note": "Cloudflare Access team URL for /ops",
+      "production": {
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AGENT_ADMIN_ACCESS_AUD",
@@ -1206,7 +1389,12 @@
       "feature": "console",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#console-and-ops",
-      "note": "Cloudflare Access application AUD for /ops"
+      "note": "Cloudflare Access application AUD for /ops",
+      "production": {
+        "ingress": {
+          "required": true
+        }
+      }
     },
     {
       "name": "AGENT_OPENAI_APPS_CHALLENGE",
@@ -1230,7 +1418,13 @@
       "feature": "billing",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
-      "note": "Stripe secret or restricted key"
+      "note": "Stripe secret or restricted key",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "AWS Secrets Manager camelai/agent-runtime/stripe (us-west-2) secretKey"
+        }
+      }
     },
     {
       "name": "STRIPE_WEBHOOK_SECRET",
@@ -1242,7 +1436,13 @@
       "feature": "billing",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
-      "note": "Signing secret of the /v2/billing/stripe/webhook endpoint"
+      "note": "Signing secret of the /v2/billing/stripe/webhook endpoint",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "AWS Secrets Manager camelai/agent-runtime/stripe (us-west-2) webhookSecret"
+        }
+      }
     },
     {
       "name": "STRIPE_MODE",
@@ -1254,7 +1454,12 @@
       "feature": "billing",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
-      "note": "test or live; must match the key"
+      "note": "test or live; must match the key",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "STRIPE_BILLING_URL",
@@ -1266,7 +1471,12 @@
       "feature": "billing",
       "default": "/console/billing on VOICE_PUBLIC_URL",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
-      "note": "Console billing page for Stripe return URLs"
+      "note": "Console billing page for Stripe return URLs",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
     },
     {
       "name": "BUILDER_CUTOVER_CREDIT_TENANT_ID",
@@ -1278,7 +1488,13 @@
       "feature": "first-party",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
-      "note": "camelAI's Camel Bots tenant (credit replenishment)"
+      "note": "camelAI's Camel Bots tenant (credit replenishment)",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "Cloudflare dashboard var (keep_vars)"
+        }
+      }
     },
     {
       "name": "APP_RUNTIME_CREDIT_TENANT_IDS",
@@ -1290,7 +1506,13 @@
       "feature": "first-party",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#first-party-and-internal",
-      "note": "camelAI's first-party app tenants"
+      "note": "camelAI's first-party app tenants",
+      "production": {
+        "api": {
+          "required": true,
+          "source": "Cloudflare dashboard var (keep_vars)"
+        }
+      }
     },
     {
       "name": "SCAN_LOGIN_SECRET",
@@ -1751,6 +1973,53 @@
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
       "note": "Loopback Slack Web API stub (refused off loopback and in production)"
+    },
+    {
+      "name": "CANARY_TENANT_KEY",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "monitoring",
+      "default": null,
+      "doc": "v2/docs/MONITORING.md#synthetic-canary",
+      "note": "API key of the synthetic canary tenant; unset, the 15-minute canary does not run",
+      "production": {
+        "api": {
+          "pending": "missing until the canary tenant is created (v2/docs/MONITORING.md); then required"
+        }
+      }
+    },
+    {
+      "name": "CF_ANALYTICS_API_TOKEN",
+      "kind": "secret",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "monitoring",
+      "default": null,
+      "doc": "v2/docs/MONITORING.md#analytics-alerts",
+      "note": "Cloudflare API token (Account Analytics: Read) for the analytics alerts; unset, they do not run",
+      "production": {
+        "api": {
+          "pending": "missing: analytics spike alerts are off until it is set",
+          "source": "AWS Secrets Manager camel-bots/CF_ANALYTICS_API_TOKEN (us-west-2)"
+        }
+      }
+    },
+    {
+      "name": "CF_ANALYTICS_ACCOUNT_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "monitoring",
+      "default": "85bbd288051330fb51ee1c86031a299b",
+      "doc": "v2/docs/MONITORING.md#analytics-alerts",
+      "note": "Cloudflare account whose Analytics Engine the analytics alerts query"
     }
   ]
 }

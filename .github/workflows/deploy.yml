@@ -205,7 +205,7 @@ jobs:
         run: npm --prefix v2 ci --prefer-offline --no-audit --no-fund
 
       # Fails before anything ships when a Worker about to deploy lacks a required secret or var
-      # (v2/worker/src/config-manifest.ts); a pending optional one is a warning on the run.
+      # (production.<worker>.required in v2/config/settings.json); a pending one is a warning on the run.
       - name: Check Worker config
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         working-directory: v2

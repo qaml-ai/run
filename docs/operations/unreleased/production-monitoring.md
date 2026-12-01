@@ -2,9 +2,9 @@
 
 Production ran for days without its OpenRouter key and nothing said so. Now:
 
-- `v2/worker/src/config-manifest.ts` lists every secret and var each production Worker reads, required or optional.
-  A test fails when code reads a name it does not list, and the deploy fails before anything ships when a Worker
-  lacks a required one (a pending optional one is a warning).
+- `v2/config/settings.json` (the settings list) now also says what camelRun's own production needs per Worker
+  (`production`: required, pending, where the value lives). The deploy fails before anything ships when a Worker
+  lacks a required one (a pending one is a warning).
 - `GET /v2/health/deep` (admin) reports each provider family's key as configured or not, a cheap live check with
   status and latency (cached 10 minutes), the bindings present and the missing config. The ops Health tab shows it.
 - A cron every 15 minutes runs a canary tenant through one tiny call per model alias and provider, `/v2/decisions`

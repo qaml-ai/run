@@ -335,7 +335,7 @@ export function analyticsSpikes(rows: Array<{ code?: unknown; summary?: unknown;
 export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
   const token = env.CF_ANALYTICS_API_TOKEN?.trim();
   if (!token) return [];
-  const account = env.CLOUDFLARE_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
+  const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
   let rows: Array<Record<string, unknown>>;
   try {
     const res = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${account}/analytics_engine/sql`, {

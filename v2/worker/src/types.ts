@@ -49,6 +49,8 @@ export interface Env {
   CANARY_TENANT_KEY?: string;
   /** Account Analytics: Read, for the analytics alerts in `canary.ts`; unset, they do not run. */
   CF_ANALYTICS_API_TOKEN?: string;
+  /** The account whose Analytics Engine the analytics alerts query (default camelRun's). */
+  CF_ANALYTICS_ACCOUNT_ID?: string;
   ANALYTICS?: AnalyticsEngineDataset;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;

@@ -2,12 +2,12 @@
  * `GET /v2/health/deep` (X-Admin-Key): per provider family, whether the platform key is configured and whether a
  * cheap live call with it works (a models list, or a 16-token Azure response so a missing deployment shows), with
  * status and latency; the bindings present; the production Worker's missing config names
- * (`config-manifest.ts`). Names and statuses only: no key, no upstream body.
+ * (`production`, in `config/settings.json`). Names and statuses only: no key, no upstream body.
  *
  * The probes run at most once per 10 minutes per isolate (a forced refresh at most once a minute), concurrent callers
  * share one run, and nothing calls them on ordinary requests. The ops Health tab shows the same report as checks.
  */
-import { missingWorkerConfig } from "./config-manifest.ts";
+import { missingWorkerConfig } from "./production-config.ts";
 import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
 import type { Env } from "./types.ts";
 

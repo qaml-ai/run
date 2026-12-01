@@ -1,6 +1,7 @@
 /**
- * Deploy gate (`.github/workflows/deploy.yml`): fails when a Worker about to deploy lacks a required secret or var
- * from `worker/src/config-manifest.ts`, warns on a pending optional one. Run from `v2/`:
+ * Deploy gate (`.github/workflows/deploy.yml`): fails when a Worker about to deploy lacks a secret or var that
+ * `config/settings.json` marks `production.<worker>.required`, warns on a `pending` one (`worker/src/production-config.ts`).
+ * Run from `v2/`:
  *
  *   node --experimental-strip-types scripts/check-deployed-config.ts camelrun-v2-prod camelrun-v2-ingress
  *
@@ -10,7 +11,8 @@
  * deploy applies them.
  */
 import { readFileSync } from "node:fs";
-import { CONFIG_MANIFEST, checkWorkerConfig, parseJsonc } from "../worker/src/config-manifest.ts";
+import { checkWorkerConfig, PRODUCTION_WORKERS } from "../worker/src/production-config.ts";
+import { parseJsonc } from "./check-worker-config.ts";
 
 const NAMED_TYPES = new Set(["secret_text", "plain_text", "json"]);
 
@@ -33,9 +35,9 @@ if (!account || !token) {
 }
 let failed = false;
 for (const worker of process.argv.slice(2)) {
-  const manifest = CONFIG_MANIFEST[worker];
-  if (!manifest) {
-    console.log(`::error::${worker} is not in worker/src/config-manifest.ts`);
+  const target = PRODUCTION_WORKERS[worker];
+  if (!target) {
+    console.log(`::error::${worker} is not a production Worker (worker/src/production-config.ts)`);
     failed = true;
     continue;
   }
@@ -44,7 +46,7 @@ for (const worker of process.argv.slice(2)) {
     console.log(`::warning::${worker} is not deployed yet; its config was not checked`);
     continue;
   }
-  const config = parseJsonc(readFileSync(manifest.config, "utf8"));
+  const config = parseJsonc(readFileSync(target.config, "utf8"));
   const vars = Object.keys((config.vars as Record<string, unknown> | undefined) ?? {});
   const { errors, warnings, notices } = checkWorkerConfig(worker, [...names, ...vars]);
   for (const line of notices) console.log(`::notice::${line}`);
