@@ -76,11 +76,12 @@ type persistentShell struct {
 	stdout          *bufio.Reader
 	stderr          *bufio.Reader
 	baseDir         string
+	home            string // HOME; the workspace unless that is read-only
 	initEnv         map[string]string
 }
 
 func newPersistentShell(baseDir string, initEnv map[string]string) *persistentShell {
-	return &persistentShell{baseDir: baseDir, initEnv: initEnv}
+	return &persistentShell{baseDir: baseDir, home: baseDir, initEnv: initEnv}
 }
 
 func (p *persistentShell) ensureStartedLocked() error {
@@ -116,7 +117,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 
 	cmd := exec.Command("bash", "--noprofile", "--norc")
 	cmd.Dir = p.baseDir
-	configureTenantCommand(cmd, p.baseDir, p.initEnv)
+	configureTenantCommand(cmd, p.home, p.initEnv)
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -463,6 +464,9 @@ type mountRequest struct {
 	VMID string                  `json:"vmId"`
 	Tree []cfcontainer.TreeEntry `json:"tree"`
 	Env  map[string]string       `json:"env"`
+	// ReadOnly makes the whole workspace read-only; ReadOnlyPaths only those subtrees.
+	ReadOnly      bool     `json:"readOnly"`
+	ReadOnlyPaths []string `json:"readOnlyPaths"`
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
@@ -482,6 +486,11 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid vmId")
 		return
 	}
+	access, err := cfcontainer.NormalizeAccess(cfcontainer.WorkspaceAccess{ReadOnly: req.ReadOnly, ReadOnlyPaths: req.ReadOnlyPaths})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	// A retried mount returns the existing session, including its dirty workspace
 	// and shell. Serialize creation and unmount cleanup so retries cannot replace
 	// an active workspace or race removal of an earlier session's directory.
@@ -492,6 +501,11 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	occupied := len(d.sessions) != 0
 	if existing != nil {
 		d.mu.Unlock()
+		if !existing.fuse.Access().Equal(access) {
+			// A retry must not change what the session may write; the Worker boots a new VM instead.
+			writeErr(w, http.StatusConflict, "access_mismatch", "vm session is mounted with another read-only policy")
+			return
+		}
 		writeMountResponse(w, existing)
 		return
 	}
@@ -528,8 +542,19 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	shell := newPersistentShell(mountDir, req.Env)
+	if access.ReadOnly {
+		// Tools expect a writable HOME (git, npm, pip caches). It lives beside the workspace,
+		// on the container's disk, and is never checkpointed.
+		if shell.home, err = prepareScratchHome(baseDir); err != nil {
+			_ = os.RemoveAll(baseDir)
+			writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+	}
+
 	fetcher := &httpBlobFetcher{client: d.httpCli}
-	mnt, err := cfcontainer.MountBestOwned(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner())
+	mnt, err := cfcontainer.MountBestOwnedAccess(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(), access)
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
 		writeErr(w, http.StatusInternalServerError, "fuse_mount_failed", err.Error())
@@ -541,7 +566,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		baseDir:  baseDir,
 		mountDir: mountDir,
 		fuse:     mnt,
-		shell:    newPersistentShell(mountDir, req.Env),
+		shell:    shell,
 	}
 	d.mu.Lock()
 	delete(d.mounting, req.VMID)
@@ -558,6 +583,7 @@ func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 		"vmId":     sess.vmID,
 		"mountDir": sess.mountDir,
 		"fsMode":   sess.fuse.ModeName(),
+		"access":   sess.fuse.Access(),
 		"stats":    sess.fuse.Server.Stats(),
 	})
 }
@@ -634,6 +660,10 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		delta, err = sess.fuse.CollectDelta()
 	}
 	if err != nil {
+		if errors.Is(err, cfcontainer.ErrReadOnly) {
+			writeErr(w, http.StatusConflict, "workspace_read_only", err.Error())
+			return
+		}
 		if errors.Is(err, safepath.ErrFileTooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", err.Error())
 			return
@@ -751,6 +781,10 @@ func (d *daemonServer) handleApplyOps(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if err := sess.fuse.ApplyOps(ops); err != nil {
+		if errors.Is(err, cfcontainer.ErrReadOnly) {
+			writeErr(w, http.StatusForbidden, "workspace_read_only", err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "apply_ops_failed", err.Error())
 		return
 	}

@@ -104,3 +104,16 @@ func prepareSessionDirs(baseDir string) (stateDir, mountDir string, err error) {
 	}
 	return stateDir, mountDir, nil
 }
+
+// prepareScratchHome makes a tenant-owned HOME next to a read-only workspace.
+func prepareScratchHome(baseDir string) (string, error) {
+	home := filepath.Join(baseDir, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return "", err
+	}
+	owner := tenantFileOwner()
+	if err := os.Chown(home, int(owner.UID), int(owner.GID)); err != nil {
+		return "", err
+	}
+	return home, nil
+}

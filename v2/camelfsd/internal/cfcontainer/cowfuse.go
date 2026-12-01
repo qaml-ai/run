@@ -133,6 +133,8 @@ type MountConfig struct {
 	ForceFusermount bool
 	ReadOnly        bool
 	Owner           *FileOwner
+	// Access is enforced per FUSE request (EROFS), on top of any read-only kernel mount.
+	Access WorkspaceAccess
 }
 
 // TreeEntry describes one immutable file, directory, or symlink in a snapshot manifest.
@@ -439,6 +441,9 @@ type MountSession struct {
 	ovSeqCounter uint64
 	ovPending    pendingSet
 	ovInspect    *overlayInspect // optional test hook for whiteouts/opaque dirs without CAP_MKNOD
+
+	access  WorkspaceAccess
+	roBinds []string // read-only bind mounts over the overlay, unmounted (in reverse) before it
 }
 
 // Mount mounts CowFuseServer at mountDir using unprivileged fusermount3 (no CAP_SYS_ADMIN!).
@@ -464,12 +469,12 @@ func MountWithConfig(ctx context.Context, manifest []TreeEntry, fetcher BlobFetc
 			dev, err = mountViaFusermount(fmPath, mountDir)
 			usedFuser = true
 		} else {
-			dev, err = mountDirect(mountDir, cfg.ReadOnly)
+			dev, err = mountDirect(mountDir, cfg.ReadOnly || cfg.Access.ReadOnly)
 		}
 	} else if os.Geteuid() == 0 {
 		// When running as root with CAP_SYS_ADMIN (e.g. Cloudflare Containers microVM),
 		// direct /dev/fuse + mount(2) avoids fusermount3 subprocess overhead and socketpair quirks.
-		dev, err = mountDirect(mountDir, cfg.ReadOnly)
+		dev, err = mountDirect(mountDir, cfg.ReadOnly || cfg.Access.ReadOnly)
 		if err != nil {
 			if fmPath, lkErr := exec.LookPath("fusermount3"); lkErr == nil {
 				dev, err = mountViaFusermount(fmPath, mountDir)
@@ -483,7 +488,7 @@ func MountWithConfig(ctx context.Context, manifest []TreeEntry, fetcher BlobFetc
 		dev, err = mountViaFusermount(fmPath, mountDir)
 		usedFuser = true
 	} else {
-		dev, err = mountDirect(mountDir, cfg.ReadOnly)
+		dev, err = mountDirect(mountDir, cfg.ReadOnly || cfg.Access.ReadOnly)
 	}
 	if err != nil {
 		return nil, err
@@ -501,6 +506,7 @@ func MountWithConfig(ctx context.Context, manifest []TreeEntry, fetcher BlobFetc
 		cancel:    cancel,
 		serveDone: make(chan error, 1),
 		usedFuser: usedFuser,
+		access:    cfg.Access,
 	}
 	srv.pollHackLookup.Store(true)
 	go func() {
@@ -610,6 +616,11 @@ func mountDirect(mountDir string, readOnly bool) (*os.File, error) {
 func (s *MountSession) Close() error {
 	var firstErr error
 	fuseTarget := s.MountDir
+	for i := len(s.roBinds) - 1; i >= 0; i-- {
+		if err := unix.Unmount(s.roBinds[i], unix.MNT_DETACH); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("unmount read-only bind %s: %w", s.roBinds[i], err)
+		}
+	}
 	if s.overlayMode {
 		if err := unix.Unmount(s.MountDir, 0); err != nil {
 			if err2 := unix.Unmount(s.MountDir, unix.MNT_DETACH); err2 != nil {
@@ -1154,6 +1165,9 @@ func (s *CowFuseServer) HandlePacket(ctx context.Context, req []byte) []byte {
 
 	if nodeid == pollHackIno {
 		return s.handlePollHackNode(opcode, unique, body)
+	}
+	if reply := s.denyMutation(opcode, unique, nodeid, body); reply != nil {
+		return reply
 	}
 
 	switch opcode {
