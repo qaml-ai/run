@@ -127,6 +127,9 @@ export interface CompactOnIdleConfig {
 export type AgentEngine = "pi";
 
 /** Where the browser tools run: Cloudflare Browser Run (`engine` sets the default engine), or the account's own CDP browser (`PUT /v2/providers/cdp`). */
+/** web_search's provider and an opt-in fallback list (tried in order only after `provider` fails). */
+export type SearchProvider = "cloudflare-ceramic" | "cloudflare-exa" | "cloudflare-linkup" | "exa" | "brave" | "parallel";
+export interface SearchConfig { provider?: SearchProvider; fallback?: SearchProvider[]; }
 export type BrowserConfig = { provider: "cloudflare"; engine?: "kitesurf" | "chromium" } | { provider: "cdp" };
 
 export interface AgentConfig {
@@ -149,6 +152,7 @@ export interface AgentConfig {
   compactOnIdle?: CompactOnIdleConfig | null;
   dreaming?: DreamingConfig;
   browser?: BrowserConfig | null;
+  search?: SearchConfig | null;
 }
 export type UpsertAgentInput = AgentConfig;
 export type DefinitionConfig = Omit<AgentConfig, "tools" | "definition" | "toolIdentity"> & { name?: string; tools?: ToolDefinition[]; };
@@ -209,6 +213,7 @@ export interface AgentSummary {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
   browser?: BrowserConfig;
+  search?: SearchConfig;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
   messageCount?: number;

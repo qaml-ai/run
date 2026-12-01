@@ -721,16 +721,20 @@ it is made from (whose builtins it then has):
   reduced to readable text, 20,000 characters by default, at most 100,000), or
   saves any other content (a PDF, an image) to the workspace. Pages that are
   only a JavaScript shell are rendered when a Firecrawl key is available.
-- `web_search` (`{query, count?, freshness?}`) returns `{query, provider,
-  results: [{title, url, date?, content | snippet}]}`, trying search providers
-  in order (Exa, Brave, Parallel; a definition can pin its own with
-  `"webSearch": {"providers": ["brave"]}`). Your own key for a provider
-  (`PUT /v1/providers/<provider>/key`) is used first; otherwise the platform's,
-  charged per search on prepaid credit. Saving a definition or an agent with
-  `web_search` when none of its providers has a key answers with `warnings`
-  saying which keys would set it up, and the console shows them; a search then
-  fails with the same text ("Web search isn't available for this account: add
-  an Exa, Brave or Parallel key under Models & keys").
+- `web_search` (`{query, limit?}`, up to 10 results) returns `{query, provider,
+  results: [{title, url, snippet | highlight, published?}]}` from one named
+  provider: the agent's `search.provider`, else the deployment's default
+  (`cloudflare-ceramic`, Cloudflare Web Search with Ceramic, on run.camelai.com).
+  The providers are `cloudflare-ceramic` ($0.00025 a search),
+  `cloudflare-exa` ($0.007), `cloudflare-linkup` ($0.005), and the providers'
+  own APIs `exa` ($0.007), `brave` ($0.005) and `parallel` ($0.001). There is
+  no automatic chain: a failing provider fails the call with
+  `search_provider_failed` (naming the provider and its error), unless the
+  agent lists a fallback, `"search": {"provider": "exa", "fallback": ["brave"]}`;
+  then the result also has `fallbackFrom`, the providers that failed first. Your
+  own Exa, Brave or Parallel key (`PUT /v2/providers/exa`, or a key scope's) is
+  used for that provider and the search costs nothing; a key scope never uses the
+  platform's key.
 - `x_search` (`{query, allowedHandles?, excludedHandles?, fromDate?, toDate?}`)
   searches X through Grok and returns a summary, source citations, and usage.
   It works with any main model. Set an xAI key under Models & keys

@@ -92,7 +92,7 @@ import {
 } from "./custom-tool-parks.ts";
 import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
 import { filterEnabledToolEntries, normalizeCheckpointRef } from "./workflow-guards.ts";
-import { webSearch, type SearchProviderId } from "./web-search.ts";
+import { resolveSearchPlan, webSearch, type SearchProviderId } from "./web-search.ts";
 import {
   createCamelRunBillingExtension,
   createCamelRunBrowserExtension,
@@ -1223,7 +1223,7 @@ export class PiAgentEngine {
       defineTool({
         name: "web_search",
         description:
-          "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known); read a page further with web_fetch.",
+          "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known) and the provider that answered; read a page further with web_fetch.",
         parameters: obj(
           {
             query: str({ description: "Search query" }),
@@ -1232,14 +1232,23 @@ export class PiAgentEngine {
           { open: true },
         ),
         execute: async (args, api, context) => {
-          // Throws WebSearchError (the model sees its message) when no provider is configured or all of them failed.
-          const outcome = await webSearch(this.host.env, args, { signal: context.abortSignal });
+          // One named provider (the agent's search.provider, else WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic),
+          // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
+          // message) when the listed providers failed.
+          const plan = resolveSearchPlan(this.host.env, this.host.getConfig().search);
+          const outcome = await webSearch(this.host.env, args, plan, { signal: context.abortSignal });
           this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId);
           return {
             output: [
               {
                 type: "text",
-                text: JSON.stringify({ query: outcome.query, provider: outcome.provider, results: outcome.results }),
+                text: JSON.stringify({
+                  query: outcome.query,
+                  provider: outcome.provider,
+                  ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
+                  ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
+                  results: outcome.results,
+                }),
               },
             ],
           };

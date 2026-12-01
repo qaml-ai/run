@@ -10,6 +10,7 @@
  * Exit code 1 when any config has an error. Output is one block per config; `--json` prints the reports as JSON.
  */
 import { readFileSync } from "node:fs";
+import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
 
 export interface ConfigReport {
   config: string;
@@ -79,6 +80,25 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
       ? `Workers AI: bound as AI, gateway "${gateway}" (create it in the account before deploying)`
       : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
   );
+  const configured = str("WEB_SEARCH_DEFAULT_PROVIDER");
+  if (configured && !isSearchProviderId(configured)) {
+    report.errors.push(`WEB_SEARCH_DEFAULT_PROVIDER is "${configured}", not one of ${SEARCH_PROVIDERS.join(", ")}`);
+  } else {
+    const provider = (configured || DEFAULT_SEARCH_PROVIDER) as (typeof SEARCH_PROVIDERS)[number];
+    const how = configured ? "WEB_SEARCH_DEFAULT_PROVIDER" : "the built-in default";
+    if (isDirectSearchProvider(provider)) {
+      report.notes.push(`web_search default: ${provider} (${how}); needs secret ${SEARCH_KEY_ENV[provider]}, which this check cannot see`);
+    } else if (ai && gateway) {
+      report.notes.push(`web_search default: ${provider} (${how}), Cloudflare Web Search through gateway "${gateway}"`);
+    } else if (configured) {
+      report.errors.push(`WEB_SEARCH_DEFAULT_PROVIDER is ${provider}, which needs the AI binding and CF_AI_GATEWAY_ID`);
+    } else {
+      report.notes.push(
+        `web_search default: ${provider} (${how}), but there is no AI binding or gateway: searches fail with search_not_configured until AI is bound, or set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel`,
+      );
+    }
+  }
+
   const browser = binding(config, "browser");
   if (browser && browser !== "BROWSER") report.errors.push(`the browser binding must be named "BROWSER" (it is "${browser}")`);
   const engine = str("BROWSER_DEFAULT_ENGINE");

@@ -2674,8 +2674,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search">> & {
       browser?: AgentConfig["browser"] | null;
+      search?: AgentConfig["search"] | null;
       id: string;
       tenantId: string;
       key: string;
@@ -2755,6 +2756,9 @@ export class AgentDO extends DurableObject<Env> {
       },
       ...((incoming.browser !== undefined ? incoming.browser : existing?.browser)
         ? { browser: (incoming.browser !== undefined ? incoming.browser : existing?.browser)! }
+        : {}),
+      ...((incoming.search !== undefined ? incoming.search : existing?.search)
+        ? { search: (incoming.search !== undefined ? incoming.search : existing?.search)! }
         : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -3084,6 +3088,7 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
       dreaming: cfg.dreaming,
       ...(cfg.browser ? { browser: cfg.browser } : {}),
+      ...(cfg.search ? { search: cfg.search } : {}),
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,

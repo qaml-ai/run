@@ -29,7 +29,9 @@
     "AGENT_PRICE_ELEVENLABS_HAIKU_LLM_MINUTE_USD": "0.003",
     // The AI Gateway that Cloudflare Web Search (`env.AI.websearch`) runs through. Create it in the account
     // (AI > AI Gateway) before deploying; every account also has one named "default".
-    "CF_AI_GATEWAY_ID": "camelrun-v2"
+    "CF_AI_GATEWAY_ID": "camelrun-v2",
+    // web_search's default provider: Cloudflare Web Search with Ceramic (agents can pick another with `search`).
+    "WEB_SEARCH_DEFAULT_PROVIDER": "cloudflare-ceramic"
   },
   "images": { "binding": "IMAGES" },
   "browser": { "binding": "BROWSER" },

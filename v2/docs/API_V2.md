@@ -90,6 +90,14 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
     `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
     which `provider` and `engine` answered. A definition can set it too.
+  - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,
+    `cloudflare-exa`, `cloudflare-linkup` (Cloudflare Web Search), or `exa`, `brave`, `parallel` (their own APIs). The
+    default is the deployment's `WEB_SEARCH_DEFAULT_PROVIDER` (`cloudflare-ceramic` in production, and when unset).
+    A search goes to that provider only; `fallback` (up to 5, opt-in) is tried in order after it fails, and the result
+    then has `fallbackFrom: [{ provider, code, message }]`. With nothing left the tool fails with a coded message:
+    `search_provider_failed` (the provider answered an error or timed out; its message, scrubbed of the query and
+    secrets), `search_provider_not_configured` (no key for a direct provider), `search_not_configured` (Cloudflare
+    Web Search needs the `AI` binding and `CF_AI_GATEWAY_ID`, or `WEB_SEARCH_DEFAULT_PROVIDER` is not a provider).
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
@@ -145,8 +153,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
-  A run that searched has `webSearches` and `webSearchUsd` (Exa $0.007, Brave $0.005, Parallel $0.001 a search,
-  included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
+  A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
+  `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
+  tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
   Run reported) and `browserUsd` (Chromium $0.09 per browser-hour, Kitesurf $0 in beta; included in `costUsd`).
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`

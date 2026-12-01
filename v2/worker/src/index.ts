@@ -67,6 +67,7 @@ import {
 } from "./hosted-mcp.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
+import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
 import { recordOpsTenantRegistration, registerOpsRoutes } from "./ops-api.ts";
@@ -677,6 +678,11 @@ app.put("/v2/definitions/:slug", async (c) => {
     if (normalized === null) delete config.browser;
     else config.browser = normalized;
   }
+  if (config.search !== undefined) {
+    const normalized = normalizeSearchConfig(config.search);
+    if (normalized === null) delete config.search;
+    else config.search = normalized;
+  }
   if (config.compactOnIdle !== undefined) {
     const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
     if (normalized === null || normalized === undefined) {
@@ -1245,6 +1251,9 @@ app.put("/v2/agents/:key", async (c) => {
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
+  if (input.search !== undefined) {
+    input.search = normalizeSearchConfig(input.search);
+  }
   if (input.compactThresholdTokens !== undefined) {
     if (
       typeof input.compactThresholdTokens !== "number" ||
@@ -1362,6 +1371,12 @@ app.put("/v2/agents/:key", async (c) => {
             ? input.browser
             : defCfg?.browser !== undefined && defCfg.browser !== null
               ? normalizeBrowserConfig(defCfg.browser)
+              : undefined,
+        search:
+          input.search !== undefined
+            ? input.search
+            : defCfg?.search !== undefined && defCfg.search !== null
+              ? normalizeSearchConfig(defCfg.search)
               : undefined,
       },
       hasInitialPrompt
