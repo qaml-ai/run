@@ -4,9 +4,10 @@ In a few minutes you'll have an agent running on camelRun v2 that calls a tool
 in your own process and answers you. The runtime keeps the agent's model loop,
 history and files. Your tools stay in your code, with your credentials.
 
-This page covers the v2 API at `https://run.camelai.com/v2`. The v1 API
-(`/v1`, the `Agents` SDK and the `camelai-run` Python package) was retired on
-2026-11-21 and answers `410 V1_OPERATION_RETIRED`.
+This page covers the v2 API at `https://run.camelai.com/v2` and its clients:
+`@camelai/run` 2.x (npm), `camelai-run` 2.x (PyPI) and the `@camelai/camelrun`
+2.x CLI. The v1 API (`/v1`, and the 0.x releases of those packages) was retired
+on 2026-11-21 and answers `410 V1_OPERATION_RETIRED`.
 
 **Through MCP.** Connect a coding agent to the hosted MCP server. Signing in
 creates your account:
@@ -58,6 +59,8 @@ Install the v2 TypeScript SDK (`CamelRun`) and use Node.js 22.21 or later.
 npm install @camelai/run@^2
 ```
 
+`@camelai/run` 2.x speaks `/v2`. The 0.x releases were the retired v1 client.
+
 Save this as `quickstart.mjs` and run `node quickstart.mjs`.
 
 ```js
@@ -88,6 +91,25 @@ try {
 }
 ```
 
+### The same in Python
+
+```sh
+pip install camelai-run
+```
+
+```python
+from camelai_run import CamelRun
+
+with CamelRun() as client:  # reads CAMELRUN_API_KEY
+    agent = client.agents.upsert("quickstart", model="azure/gpt-6-luna", instructions="You are a concise assistant.")
+    run = agent.run("Write a haiku about durable agents.")
+    print(run["status"], run["text"])
+```
+
+The Python SDK covers agents, runs, streaming, history, decisions and webhook
+verification (`AsyncCamelRun` for asyncio); tools that run in your process are
+TypeScript-only for now. From a terminal: `npx @camelai/camelrun run quickstart "Hello"`.
+
 ## 4. Stream it
 
 `run()` waits for the whole run. To watch it as it happens, read the agent's
@@ -98,7 +120,9 @@ curl -N "$BASE/v2/agents/quickstart/events?after=0" -H "$AUTH" -H "Accept: text/
 ```
 
 ```ts
-for await (const event of agent.eventStream({ after: 0 })) console.log(event.seq, event.type);
+const stream = agent.stream("Now one about forks.");
+for await (const event of stream) if (event.type === "text_delta") process.stdout.write((event.data as { delta: string }).delta);
+console.log((await stream.result).status);
 ```
 
 The run record is the source of truth, and events are for display. Fetch a run

@@ -1,8 +1,0 @@
-{
-  "compilerOptions": {
-    "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler", "strict": true,
-    "declaration": true, "outDir": "dist", "rootDir": "src", "skipLibCheck": true, "types": [], "lib": ["ES2022", "DOM"],
-    "paths": { "@camelai/run/chat": ["../../sdk/dist/clients/chat.d.ts"] }
-  },
-  "include": ["./src/**/*.ts"]
-}

@@ -1,0 +1,21 @@
+# Changelog
+
+## 2.0.0
+
+The v2 SDK: a new client for the camelRun v2 API (`/v2`), replacing the v1 client that was 0.x.
+
+- `CamelRun`: `agents` (upsert by key, run, stream, history, events, inputs, fork, schedules), `runs`, `decisions`,
+  `models`, `tokens`, `webhooks`, `definitions`, `skills`, `repos`, `providers`, `billing`, `channels`, `media`,
+  `images`. Local tools (`defineTool`) run in your process over the agent's WebSocket.
+- `verifyWebhook` (and `client.webhooks.verify`) checks `X-CamelRun-Signature`.
+- `apiKey` defaults to `CAMELRUN_API_KEY`, and `baseUrl` to `CAMELRUN_URL`, else `https://run.camelai.com`. A missing
+  key throws `missing_api_key`.
+- ESM and CommonJS builds with types. No dependencies. Node 22+.
+
+Breaking: nothing from 0.x carries over (`Agents`, `tool`, `schema`, `@camelai/run/server`, `/chat`, `/watch` and the
+other subpaths are gone). 0.x only worked against the v1 API, which was retired on 2026-11-21 and answers `410`.
+Install it as `@camelai/run@legacy-v1` if you need the old code.
+
+## 0.23.1 and earlier
+
+The v1 client, built from `clients/` and `sdk/` (removed from the repository with 2.0.0). See the git history.

@@ -1,50 +1,26 @@
 # @camelai/camelrun
 
-The camelRun CLI: deploy and manage agents on [camelRun](https://run.camelai.com)
-from a terminal, a script or CI, and give a coding agent the same powers over MCP.
+The camelRun CLI for the v2 API: manage agents on [camelRun](https://run.camelai.com) from a terminal, a script or
+CI.
 
 ```sh
-npm install -g @camelai/camelrun
-camelrun login                   # an API key from the console's API tokens page
-camelrun init support            # writes agent.yaml
-camelrun deploy                  # the definition, and the agents it lists
+npm install -g @camelai/camelrun        # or: npx @camelai/camelrun <command>
+camelrun login                           # an API key (cr_live_…) from https://run.camelai.com/console
+camelrun agents upsert support --instructions "Answer support questions briefly." --builtins web_search
 camelrun run support "Which tickets look urgent?"
+camelrun stream support "Summarize them"   # the reply as it is written
+camelrun history support --limit 20
+camelrun models
+camelrun keys create --name ci
 ```
 
-`agent.yaml` keeps an agent's configuration in your repository; deploying again makes a new
-revision only when it changed, and `--apply` moves live agents to it between their turns:
+`agents upsert --config agent.json` takes the whole `PUT /v2/agents/:key` body (see the
+[API](https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md)); flags override its fields.
 
-```yaml
-key: support
-systemPromptFile: prompts/support.md
-builtins: [web_search, ask_user]
-mcpServers:
-  - name: app
-    url: https://app.example.com/mcp
-    auth: { type: bearer, token: "${APP_MCP_TOKEN}" }
-agents:
-  - key: support
-```
+Output is JSON when stdout is not a terminal (or with `--json`; `stream --json` prints one event per line, then
+`{"type":"run","run":…}`). Exit code 2 means the run waits on a person.
 
-A one-off question needs no agent: `camelrun run --stateless "Ship on Friday?" --prompt "Vote yes or no."`
-answers with nothing carried over and no agent kept (`--definition` takes a definition's configuration).
+Coding agents and MCP clients need no install: connect them to the hosted MCP server, `https://run.camelai.com/mcp`
+(`claude mcp add --transport http camelrun https://run.camelai.com/mcp`).
 
-Output is JSON when stdout is not a terminal (or with `--json`); exit code 2 means a run waits
-on a person (`camelrun inputs`, `camelrun answer`).
-
-## For coding agents
-
-The hosted MCP server needs nothing installed; sign in when the client asks:
-
-```sh
-claude mcp add --transport http camelrun https://run.camelai.com/mcp
-```
-
-Or run it locally, where its `deploy` also reads your repository's manifests:
-
-```sh
-claude mcp add camelrun -- npx -y @camelai/camelrun mcp
-```
-
-Every command, the manifest's fields and the MCP tools:
-[CLI and MCP server](https://run.camelai.com/docs/reference/cli.md).
+> 2.x is for the v2 API. 0.x (`@camelai/camelrun@legacy-v1`) was the v1 CLI; the v1 API was retired on 2026-11-21.

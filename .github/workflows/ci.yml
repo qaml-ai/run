@@ -117,7 +117,8 @@ jobs:
           wasm_count=$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l)
           echo "worker wasm count: $wasm_count"
           test "$wasm_count" -eq 0
-          (cd sdk && npm run build)
+          (cd sdk && npm run build && npm test)
+          npm --prefix ../packages/cli test
 
   v2-tests:
     needs: changes

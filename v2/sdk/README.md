@@ -1,63 +1,86 @@
 # @camelai/run
 
-TypeScript SDK for camelRun v2. Create durable agents by key, run prompts, stream events, and serve tools from your own process. Requires Node.js 22.21 or later for the examples below.
-
-## Install and run
-
-Create a `cr_live_…` API key in the [camelRun console](https://run.camelai.com/console/tokens) and set `CAMELRUN_API_KEY` in your server environment.
+The TypeScript SDK for [camelRun](https://run.camelai.com) v2: durable keyed agents, runs, streaming, history,
+stateless runs, decisions and webhooks. No dependencies. ESM and CommonJS, with types. Node 22+, Bun, Deno,
+browsers and Workers (anything with `fetch`; local tools need a `WebSocket`).
 
 ```sh
 npm install @camelai/run
 ```
 
-Save this as `quickstart.mjs` and run `node quickstart.mjs`.
+> **2.x speaks the v2 API (`/v2`).** `@camelai/run` 0.x was the v1 client. The v1 API was retired on 2026-11-21 and
+> answers `410 V1_OPERATION_RETIRED`, so 0.x no longer works. It stays installable as `@camelai/run@legacy-v1`.
 
-```js
-import { CamelRun } from "@camelai/run";
+## Quickstart
 
-const apiKey = process.env.CAMELRUN_API_KEY;
-if (!apiKey) throw new Error("Set CAMELRUN_API_KEY");
+```ts
+import { CamelRun, defineTool } from "@camelai/run";
 
-const client = new CamelRun({ apiKey });
-try {
-  const agent = await client.agents.upsert("quickstart", {
-    model: "azure/gpt-6-luna",
-    instructions: "Reply in one sentence.",
-  });
-  const run = await agent.run("How does a durable agent remember a conversation?");
-  console.log(run.status, run.text);
-} finally {
-  client.close();
-}
-```
+const client = new CamelRun(); // reads CAMELRUN_API_KEY (and CAMELRUN_URL, default https://run.camelai.com)
 
-The client defaults to `https://run.camelai.com`. Pass `baseUrl` as the server origin for self-hosting. An upsert reuses the agent and its conversation when you pass the same key. The example uses the starter-credit model. To select another model, see the [model catalog and provider keys](https://camelai.com/docs/camelrun/models-and-keys).
-
-## Local tools and streaming
-
-Add `defineTool` to the import above and replace the code inside `try` with the following. The SDK serves your tool over a WebSocket for as long as the client is open.
-
-```js
-const lookupOrder = defineTool({
-  name: "lookup_order",
-  description: "Look up a demo order by ID",
-  parameters: {
-    type: "object",
-    properties: { id: { type: "string" } },
-    required: ["id"],
-  },
-  execute: ({ id }) => ({ id, status: "shipped" }),
+// A local tool runs here, in your process. The SDK serves it over the agent's WebSocket.
+const weather = defineTool({
+  name: "weather",
+  description: "Today's weather in a city",
+  parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+  execute: ({ city }: { city: string }) => ({ city, forecast: "sunny", highC: 24 }),
 });
 
-const agent = await client.agents.upsert("order-demo", {
-  model: "azure/gpt-6-luna",
-  instructions: "Use lookup_order to answer questions about orders.",
-  tools: [lookupOrder],
-});
-const stream = agent.stream("What is the status of order 42?");
-for await (const event of stream) console.log(event.type, event.data);
-const run = await stream.result;
+// PUT upserts by key: the same key is the same agent, with its history, every time.
+const agent = await client.agents.upsert("quickstart", { instructions: "You are a concise assistant.", tools: [weather] });
+
+const run = await agent.run("Should I bring an umbrella in Lisbon today?");
 console.log(run.status, run.text);
+
+// Stream the next run's events; `result` is its final RunRecord.
+const stream = agent.stream("And tomorrow?");
+for await (const event of stream) {
+  if (event.type === "text_delta") process.stdout.write(String((event.data as { delta: string }).delta));
+}
+console.log((await stream.result).status);
+
+console.log(await agent.history({ limit: 20 }));
+client.close();
 ```
 
-Use `agent.run(prompt, { wait: false })` and `agent.getRun(run.id)` when you want to check the result later. See the [camelRun documentation](https://camelai.com/docs/camelrun/overview) for authentication, events, and the REST API.
+Create an API key (`cr_live_…`) in the console at <https://run.camelai.com/console>. It controls every agent in the
+account: keep it on your server. A browser gets the agent's own token (`agent.agentToken`) instead.
+
+An agent that names no `model` uses the account's default. A new account's starter credit is for
+`azure/gpt-6-luna`; to use another model, see [models and provider keys](https://camelai.com/docs/camelrun/models-and-keys).
+
+## What's in it
+
+| | |
+|---|---|
+| `client.agents` | `upsert(key, config)`, `get`, `list`, `delete`. An `AgentHandle` has `run`, `submit`, `steer`, `stream`, `getRun`, `history`, `events`, `eventStream`, `answerInput`, `abort`, `fork`, `compact`, `resetContext`, `schedules`, `runWorkflow` |
+| `client.runs.create` | one stateless run (`POST /v2/runs`) |
+| `client.decisions.decide` | a choice with confidence and scores (`POST /v2/decisions`) |
+| `client.models.list` | the models the account can use (`{ includeUnavailable: true }` for all) |
+| `client.tokens` | API keys: `create`, `list`, `delete` |
+| `client.webhooks` | `create`, `list`, `delete`, and `verify` (also exported as `verifyWebhook`) |
+| also | `definitions`, `skills`, `repos`, `providers`, `billing`, `channels`, `media`, `images`, `me()` |
+
+Errors are `CamelRunError` with the API's `code` and the HTTP `status`.
+
+## Verifying webhooks
+
+```ts
+import { verifyWebhook } from "@camelai/run";
+
+const event = await verifyWebhook({
+  payload: await request.text(), // the raw body
+  signature: request.headers.get("X-CamelRun-Signature"),
+  secret: process.env.CAMELRUN_WEBHOOK_SECRET!,
+});
+```
+
+It checks the HMAC-SHA256 `t=…,v1=…` signature and a 5-minute timestamp window, and throws `CamelRunError`
+(`webhook_signature_invalid`) otherwise.
+
+## Links
+
+- API reference: <https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md>
+- Python: `pip install camelai-run` (2.x is the v2 client)
+- CLI: `npx @camelai/camelrun --help`
+- Source: <https://github.com/qaml-ai/run/tree/main/v2/sdk> (MIT)

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { Loader2, Paperclip, Square } from "lucide-react";
-import { AgentMarkdown } from "../../../packages/registry/src/agent-chat/agent-markdown";
+import { AgentMarkdown } from "@/components/agent-markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

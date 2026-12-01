@@ -1,0 +1,21 @@
+# Changelog
+
+## 2.0.0
+
+A new client for camelRun's v2 API. It shares only the package name with 0.x.
+
+- `CamelRun` (sync, httpx) and `AsyncCamelRun` (async) speaking `/v2` only. The API key comes from
+  `api_key=` or `CAMELRUN_API_KEY`; without one the constructor raises `CamelRunError(code="missing_api_key")`.
+- Keyed agents: `agents.upsert/get/list/delete`, and on the handle `run` (waits and polls until the run
+  settles), `submit`, `stream` (server-sent events of one run, ending at its terminal event, with the final
+  `RunRecord` as `.result`), `get_run`, `events`, `history`, `abort`, `answer_input`, `fork`, `delete`.
+  `run`, `submit` and `stream` take `browser_credentials=` (a run's short-lived browser-session credentials).
+- `runs.create` (stateless runs), `decisions.decide`, `models.list`, `tokens.*`, `webhooks.*`, `me()`.
+- `verify_webhook` (also `client.webhooks.verify`) checks `X-CamelRun-Signature` (`t=...,v1=...`,
+  HMAC-SHA256), rejects stale timestamps and returns the parsed envelope.
+- Typed results (`TypedDict`s) and `py.typed`.
+
+### Breaking
+
+- 0.x (last release 0.18.1) was the client for the retired v1 API and works only against `/v1`.
+  Nothing from 0.x carries over; see the README for the new API.

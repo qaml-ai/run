@@ -1,7 +1,8 @@
 {
   "compilerOptions": {
     "target": "ES2024", "module": "NodeNext", "moduleResolution": "NodeNext", "strict": true, "noEmit": true,
-    "allowImportingTsExtensions": true, "skipLibCheck": true, "types": ["node"], "lib": ["ES2024", "DOM"]
+    "allowImportingTsExtensions": true, "skipLibCheck": true, "types": ["node"], "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "paths": { "@camelai/run": ["../../v2/sdk/src/index.ts"] }
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts"]
 }

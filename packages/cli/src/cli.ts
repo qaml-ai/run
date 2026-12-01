@@ -1,106 +1,78 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { Api, ApiError, enc } from "./api.ts";
+import { CamelRun, CamelRunError, type AgentConfig, type AgentEvent, type RunOptions, type RunRecord } from "@camelai/run";
 import { DEFAULT_URL, forget, resolve, save } from "./config.ts";
-import { DEFAULT_FILES, template } from "./manifest.ts";
-import { findManifest, loadManifests } from "./manifest-files.ts";
-import * as ops from "./ops.ts";
 import { VERSION } from "./version.ts";
 
-
-const HELP = `camelrun: deploy and manage agents on camelRun
+const HELP = `camelrun: manage agents on camelRun v2 from a terminal
 
 Usage: camelrun <command> [options]
 
 Setup
-  login [--api-key art_…]          Save an API key (checked against the runtime)
+  login [--api-key cr_live_…]      Save an API key (checked against the runtime)
   logout                           Forget the saved key
-  whoami                           The tenant the key belongs to, and its default model
-  models [--available]             Models, or only those your account can use
-  init [key] [--model m]           Write an agent.yaml manifest here
+  whoami                           The account the key belongs to, and its balance
+  models [--all] [--provider p]    Models the account can use (--all adds the unavailable ones)
 
-Deploy
-  apply file.json [--dry-run]      Atomically provision keyed resources
-  deploy [file…] [--apply] [--dry-run]
-                                   Upsert each manifest's definition by its key and make its agents;
-                                   --apply also moves live agents to the new revision between turns
-
-Agents (an agent is its key or its id, client_…)
+Agents (an agent is its key or its id, agt_…)
   agents list
-  agents get <agent>               Configuration, definition revision and tool sources
-  agents create <key> [--definition key|id] [--model m] [--prompt text] [--name n] [--metadata JSON]
-  agents configure <agent> [--model m] [--prompt text] [--prompt-append text] [--thinking level]
-  agents fork <agent> [--key k] [--name n] [--at message]
-                                   A new agent with its configuration, history and files; --at ends the
-                                   history at a message index or a request id (default: the last turn
-                                   that ended). With --key it lives until deleted, without it a day
-  agents reset-context <agent> [--summary text] [--keep n]
-                                   Replace its model context with its system message, a summary and its
-                                   last n history messages (0 to 20, default 0), without loading the old
-                                   one: for an agent whose runs fail with context_too_large. Its history
-                                   and files stay
-  agents delete <agent> --yes      Stop it and purge its history and files
-  run <agent> <message…> [--wait s] [--no-wait] [--from user] [--end-user user] [--steer] [--allow-disconnected]
-  runs get <agent> <requestId> [--wait s]
+  agents get <agent>
+  agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json]
+                                   Create the agent, or bring it to this configuration
+  agents delete <agent> --yes      Delete it with its history and files
+  run <agent> <prompt…> [--no-wait] [--steer] [--idempotency-key k] [--max-steps n] [--spend-limit usd]
+                                   Run and print the reply
+  stream <agent> <prompt…>         Run and print the reply as it is written
+  history <agent> [--limit n] [--after seq]
 
-Stateless runs (a configuration and a message in, the result out; nothing carried over, no agent kept)
-  run --stateless <message…> [--definition key|id] [--model m] [--prompt text] [--thinking level]
-                  [--request-id key] [--wait s] [--no-wait]
-  runs get <runId> [--wait s]
-  usage [--by agent,model] [--days n] [--rollup]
-  run-log <runId>
-  history <agent> [--limit n]
-  abort <agent>
-  inputs [agent]                   Questions and approvals waiting on someone
-  inbox-answer <json>              Batch {requestId, answers} with agents, input IDs and versions
-  answer <agent> <inputId> <value> true/false, text, JSON, or "decline"
-  triggers list|add|delete|rotate|deliveries <agent> [triggerId] [--input JSON]
-  monitors list|add|get|stop|checks <agent> [monitor] [--input JSON]
-  schedules list <agent>
-  schedules add <agent> --text t (--in s | --at iso | --cron expr --time-zone zone) [--every s]
-  schedules run <agent> <scheduleId>
-  schedules delete <agent> <scheduleId>
-
-Definitions (a definition is its key or its id, def_…)
-  definitions list
-  definitions get <definition>
-  definitions agents <definition>  Its agents and the revision each has
-  definitions delete <definition> --yes
-
-MCP
-  mcp                              Serve these commands as an MCP server over stdio
-                                   (or connect clients to the hosted one: https://run.camelai.com/mcp)
+API keys
+  keys list
+  keys create [--name n]           Prints the new key once
+  keys delete <id> --yes
 
 Options
   --json                           Print JSON (the default when stdout is not a terminal)
   --api-key <key>, --url <url>     Instead of CAMELRUN_API_KEY / CAMELRUN_URL / the saved login
 
-Docs: https://run.camelai.com/llms.txt`;
+Exit codes: 0 done, 1 error, 2 the run waits on a person (answer it in the console or the API).
+MCP clients: connect to the hosted server, https://run.camelai.com/mcp (no install).
+API: https://github.com/qaml-ai/run/blob/main/v2/docs/API_V2.md`;
 
 const OPTIONS = {
-  cursor: { type: "string" }, by: { type: "string" }, days: { type: "string" }, rollup: { type: "boolean" },
   json: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" },
-  "api-key": { type: "string" }, url: { type: "string" },
-  apply: { type: "boolean" }, "dry-run": { type: "boolean" }, available: { type: "boolean" }, force: { type: "boolean" }, yes: { type: "boolean", short: "y" },
-  model: { type: "string" }, prompt: { type: "string" }, "prompt-append": { type: "string" }, thinking: { type: "string" }, name: { type: "string" }, metadata: { type: "string" }, definition: { type: "string" },
-  wait: { type: "string" }, "no-wait": { type: "boolean" }, from: { type: "string" }, "end-user": { type: "string" }, steer: { type: "boolean" }, "allow-disconnected": { type: "boolean" }, "request-id": { type: "string" },
-  limit: { type: "string" }, key: { type: "string" }, text: { type: "string" }, in: { type: "string" }, at: { type: "string" }, every: { type: "string" }, history: { type: "string" },
-  input: { type: "string" },
-  cron: { type: "string" }, "time-zone": { type: "string" }, "session-mode": { type: "string" }, "spend-limit": { type: "string" },
-  stateless: { type: "boolean" }, summary: { type: "string" }, keep: { type: "string" },
+  "api-key": { type: "string" }, url: { type: "string" }, yes: { type: "boolean", short: "y" },
+  all: { type: "boolean" }, provider: { type: "string" },
+  model: { type: "string" }, instructions: { type: "string" }, builtins: { type: "string" }, config: { type: "string" },
+  "no-wait": { type: "boolean" }, steer: { type: "boolean" }, "idempotency-key": { type: "string" },
+  "max-steps": { type: "string" }, "spend-limit": { type: "string" },
+  limit: { type: "string" }, after: { type: "string" }, name: { type: "string" },
 } as const;
 
 type Flags = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>["values"];
+type Print = (value: unknown, human?: () => string) => void;
 
 export interface Io {
-  out: (text: string) => void; err: (text: string) => void; tty: boolean; env: NodeJS.ProcessEnv; cwd: string;
+  out: (text: string) => void;
+  err: (text: string) => void;
+  /** Write without a newline (streamed text). */
+  write: (text: string) => void;
+  tty: boolean;
+  env: NodeJS.ProcessEnv;
 }
 
 class UsageError extends Error {}
 
+const defaultIo: Io = {
+  out: text => process.stdout.write(text + "\n"),
+  err: text => process.stderr.write(text + "\n"),
+  write: text => process.stdout.write(text),
+  tty: !!process.stdout.isTTY,
+  env: process.env,
+};
+
 /** Run the CLI; resolves with its exit code: 0, 1 for an error, 2 when a run waits on a person. */
-export async function main(argv: string[], io: Io = { out: text => process.stdout.write(text + "\n"), err: text => process.stderr.write(text + "\n"), tty: !!process.stdout.isTTY, env: process.env, cwd: process.cwd() }): Promise<number> {
+export async function main(argv: string[], io: Io = defaultIo): Promise<number> {
   let parsed;
   try { parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true }); }
   catch (error) { io.err(`${(error as Error).message}\n\nRun camelrun --help for usage.`); return 1; }
@@ -109,15 +81,15 @@ export async function main(argv: string[], io: Io = { out: text => process.stdou
   const [command, ...args] = positionals;
   if (!command || flags.help || command === "help") { io.out(HELP); return 0; }
   const json = flags.json || !io.tty;
-  const print = (value: unknown, human?: () => string) => io.out(json || !human ? JSON.stringify(value, null, 2) : human());
-  const api = () => new Api(resolve({ apiKey: flags["api-key"], url: flags.url }, io.env));
+  const print: Print = (value, human) => io.out(json || !human ? JSON.stringify(value, null, 2) : human());
+  let client: CamelRun | undefined;
+  const api = () => {
+    const credentials = resolve({ apiKey: flags["api-key"], url: flags.url }, io.env);
+    client ??= new CamelRun({ apiKey: credentials.apiKey, baseUrl: credentials.url });
+    return client;
+  };
   try {
     switch (command) {
-      case "mcp": {
-        const { serve } = await import("./mcp.ts");
-        await serve(() => api(), { cwd: io.cwd });
-        return 0;
-      }
       case "login": return await login(flags, io, print);
       case "logout": {
         const path = forget(io.env);
@@ -125,332 +97,209 @@ export async function main(argv: string[], io: Io = { out: text => process.stdou
         return 0;
       }
       case "whoami": {
-        const client = api();
-        const me = await client.me();
-        print({ ...me, url: client.url }, () => `${me.login ?? me.tenant} (tenant ${me.tenant}) on ${client.url}\nDefault model: ${me.defaultModel}`);
-        return 0;
-      }
-      case "usage": {
-        const query = new URLSearchParams();
-        if (flags.by) query.set("groupBy", flags.by);
-        if (flags.days) query.set("days", String(flags.days));
-        if (flags.limit) query.set("limit", flags.limit);
-        if (flags.cursor) query.set("cursor", flags.cursor);
-        if (flags.by && flags.rollup) query.set("rollup", "true");
-        const result = await api().get(`/v1/usage?${query}`);
-        print(result, () => JSON.stringify(result, null, 2));
+        const me = await api().me();
+        print({ ...me, url: api().baseUrl }, () => `${me.name} (tenant ${me.tenantId}) on ${api().baseUrl}\nBalance: $${me.balanceUsd.toFixed(2)}, tier ${me.tier}`);
         return 0;
       }
       case "models": {
-        const models: any[] = await api().get(`/v1/models${flags.available ? "?available=true" : ""}`);
-        print(models.map(({ id, name, available, contextWindow, reasoning, cost, toolCallStreaming }) => ({ id, name, available, contextWindow, reasoning, cost, toolCallStreaming })),
-          () => table(models, ["id", "available", "contextWindow", "reasoning", "toolCallStreaming"]));
+        const models = await api().models.list({ includeUnavailable: flags.all, provider: flags.provider });
+        print(models, () => table(models.map(m => ({ id: m.id, provider: m.provider, available: m.available ? "yes" : m.unavailableReason ?? "no" })), ["id", "provider", "available"]));
         return 0;
-      }
-      case "init": {
-        const key = args[0] ?? io.cwd.split("/").pop()!.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 80);
-        const path = `${io.cwd}/agent.yaml`;
-        if (DEFAULT_FILES.some(name => existsSync(`${io.cwd}/${name}`)) && !flags.force) throw new UsageError("A manifest is already here (--force overwrites agent.yaml)");
-        writeFileSync(path, template(key, flags.model));
-        print({ file: path, key }, () => `Wrote ${path}. Edit it, then: camelrun deploy`);
-        return 0;
-      }
-      case "apply": {
-        if (args.length !== 1) throw new UsageError("Usage: camelrun apply file.json [--dry-run]");
-        const manifest = JSON.parse(readFileSync(args[0], "utf8"));
-        print(await api().call("POST", "/v1/apply", { ...manifest, ...(flags["dry-run"] ? { dryRun: true } : {}) }));
-        return 0;
-      }
-      case "deploy": {
-        const files = args.length ? args : [findManifest(io.cwd)];
-        const manifests = files.flatMap(file => loadManifests(file.startsWith("/") ? file : `${io.cwd}/${file}`, io.env));
-        const results = await ops.deploy(api(), manifests, { apply: flags.apply, dryRun: flags["dry-run"] });
-        if (flags["dry-run"] && json) print(results.map((result, index) => ({ ...result, definition: ops.redact(manifests[index].definition) })));
-        else print(results, () => results.map(describeDeploy).join("\n"));
-        return results.some(result => result.agents.some(agent => agent.status === "failed") || result.applied?.some(applied => applied.status === "failed")) ? 1 : 0;
       }
       case "agents": return await agents(args, flags, api, print);
-      case "definitions": return await definitions(args, flags, api, print);
       case "run": {
-        if (flags.stateless) {
-          if (!args.length) throw new UsageError("Usage: camelrun run --stateless <message…> [--definition d] [--model m] [--prompt text]");
-          return printRun(await ops.statelessRun(api(), args.join(" "), { wait: waitSeconds(flags), requestId: flags["request-id"], definition: flags.definition, model: flags.model, prompt: flags.prompt, thinking: flags.thinking, from: flags.from }), print, io);
-        }
         const [agent, ...words] = args;
-        if (!agent || !words.length) throw new UsageError("Usage: camelrun run <agent> <message…>");
-        const result = await ops.run(api(), agent, words.join(" "), { wait: waitSeconds(flags), from: flags.from, endUser: flags["end-user"], steer: flags.steer, allowDisconnected: flags["allow-disconnected"], requestId: flags["request-id"] });
-        return printRun(result, print, io);
+        if (!agent || !words.length) throw new UsageError("Usage: camelrun run <agent> <prompt…>");
+        const handle = await api().agents.get(agent);
+        const options = runOptions(flags);
+        const run = flags.steer ? await handle.steer(words.join(" "), options)
+          : flags["no-wait"] ? await handle.submit(words.join(" "), options)
+          : await handle.run(words.join(" "), { ...options, throwOnError: false });
+        return printRun(run, print);
       }
-      case "run-log": {
-        if (!args[0]) throw new UsageError("Usage: camelrun run-log <runId>");
-        const query = new URLSearchParams();
-        if (flags.limit) query.set("limit", flags.limit);
-        if (flags.cursor) query.set("cursor", flags.cursor);
-        const result = await api().get(`/v1/runs/${encodeURIComponent(args[0])}/log?${query}`);
-        print(result, () => JSON.stringify(result, null, 2));
-        return 0;
-      }
-      case "runs": {
-        const [sub, agent, requestId] = args;
-        // A stateless run is its id alone.
-        if (sub === "get" && agent?.startsWith("run_") && !requestId) {
-          const client = api(), wait = flags.wait ? Number(flags.wait) : 0;
-          let run = await client.get(`/v1/runs/${enc(agent)}${wait ? `?wait=${Math.min(25, wait)}` : ""}`);
-          for (const deadline = Date.now() + wait * 1000; run.status === "running" && Date.now() < deadline;) run = await client.get(`/v1/runs/${enc(agent)}?wait=${Math.max(1, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)))}`);
-          return printRun(ops.statelessSummary(run), print, io);
+      case "stream": {
+        const [agent, ...words] = args;
+        if (!agent || !words.length) throw new UsageError("Usage: camelrun stream <agent> <prompt…>");
+        const handle = await api().agents.get(agent);
+        const stream = handle.stream(words.join(" "), runOptions(flags));
+        let wrote = false;
+        for await (const event of stream) {
+          if (json) { io.out(JSON.stringify(event)); continue; }
+          const delta = textDelta(event);
+          if (delta) { io.write(delta); wrote = true; }
+          else if (event.type === "tool_call_start") io.err(`[${String(field(event, "name") ?? "tool")}]`);
         }
-        if (sub !== "get" || !agent || !requestId) throw new UsageError("Usage: camelrun runs get <agent> <requestId> [--wait s], or camelrun runs get <runId> [--wait s]");
-        const client = api();
-        return printRun(await ops.waitFor(client, await client.agentId(agent), requestId, flags.wait ? Number(flags.wait) : 0), print, io);
+        const run = await stream.result;
+        if (wrote) io.write("\n");
+        if (json) io.out(JSON.stringify({ type: "run", run }));
+        else if (run.status !== "completed") io.err(`Run ${run.id}: ${run.status}${run.error ? `: ${errorText(run)}` : ""}`);
+        return exitCode(run);
       }
       case "history": {
-        if (!args[0]) throw new UsageError("Usage: camelrun history <agent> [--limit n]");
-        const page = await ops.history(api(), args[0], flags.limit ? Number(flags.limit) : 20);
-        print(page, () => page.messages.map((message: any) => {
-          const head = message.role === "toolResult" ? `[${message.tool} →]` : `${message.role}${"from" in message ? ` (${message.from})` : ""}:`;
-          const calls = "toolCalls" in message ? (message.toolCalls as any[]).map(call => `\n  → ${call.name}(${JSON.stringify(call.arguments).slice(0, 200)})`).join("") : "";
-          return `${head} ${message.text ?? ""}${calls}`;
-        }).join("\n\n") || "(no messages)");
+        if (!args[0]) throw new UsageError("Usage: camelrun history <agent> [--limit n] [--after seq]");
+        const handle = await api().agents.get(args[0]);
+        const messages = await handle.history({ limit: num(flags.limit, "--limit"), after: num(flags.after, "--after") });
+        print(messages, () => messages.map(m => `#${m.seq ?? "?"} ${m.role}: ${contentText(m.content)}`).join("\n") || "No messages");
         return 0;
       }
-      case "abort": {
-        if (!args[0]) throw new UsageError("Usage: camelrun abort <agent>");
-        const client = api();
-        const id = await client.agentId(args[0]);
-        print(await client.call("POST", `/v1/agents/${enc(id)}/abort`, {}), () => `Aborted the running turn of ${args[0]}`);
-        return 0;
-      }
-      case "inputs": {
-        const client = api();
-        const result = args[0] ? await client.get(`/v1/agents/${enc(await client.agentId(args[0]))}/inputs?state=pending`) : await client.get("/v1/inbox");
-        const inputs: any[] = Array.isArray(result) ? result : result.items;
-        print(result, () => inputs.length ? inputs.map(input => `${input.inputId ?? input.id}  ${input.agent}  ${input.kind}: ${input.message ?? JSON.stringify(input.detail).slice(0, 200)}`).join("\n") : "Nothing is waiting");
-        return 0;
-      }
-      case "inbox-answer": {
-        if (!args[0]) throw new UsageError(`Usage: camelrun inbox-answer '{"requestId":"key","answers":[{"agent":"...","id":"...","version":1,"action":"accept"}]}'`);
-        const result = await api().call("POST", "/v1/inbox/answers", JSON.parse(args[0]));
-        print(result, () => JSON.stringify(result));
-        return 0;
-      }
-      case "answer": {
-        const [agent, inputId, ...rest] = args;
-        if (!agent || !inputId || !rest.length) throw new UsageError("Usage: camelrun answer <agent> <inputId> <value>");
-        const raw = rest.join(" ");
-        let value: unknown = raw;
-        try { value = JSON.parse(raw); } catch { /* text */ }
-        const result = await ops.answer(api(), agent, inputId, value, { from: flags.from, wait: waitSeconds(flags) });
-        return "requestId" in result ? printRun(result, print, io) : (print(result, () => result.note ?? "Decision answered."), 0);
-      }
-      case "triggers": return await triggers(args, flags, api, print);
-      case "monitors": return await monitors(args, flags, api, print);
-      case "schedules": return await schedules(args, flags, api, print, io.err);
-      default: throw new UsageError(`Unknown command: ${command}. Run camelrun --help`);
+      case "keys": return await keys(args, flags, api, print);
+      case "mcp":
+        throw new UsageError("camelrun mcp was removed in 2.0. Connect your MCP client to the hosted server instead: https://run.camelai.com/mcp");
+      default:
+        throw new UsageError(`Unknown command ${command}. Run camelrun --help for usage.`);
     }
   } catch (error) {
-    const message = (error as Error).message + (error instanceof ApiError && error.cliHint ? ` (${error.cliHint})` : "");
-    io.err(json && !(error instanceof UsageError) ? JSON.stringify({ error: message, ...("status" in (error as object) ? { status: (error as any).status, code: (error as any).code } : {}) }) : `Error: ${message}`);
+    if (error instanceof UsageError) { io.err(error.message); return 1; }
+    if (error instanceof CamelRunError) {
+      io.err(`${error.message}${error.status ? ` (${error.status}${error.code ? ` ${error.code}` : ""})` : ""}`);
+      if (error.status === 401) io.err("Check your API key: camelrun login");
+      return 1;
+    }
+    io.err((error as Error).message ?? String(error));
     return 1;
+  } finally {
+    client?.close();
   }
 }
 
-async function login(flags: Flags, io: Io, print: (value: unknown, human?: () => string) => void) {
-  let apiKey = flags["api-key"] || io.env.CAMELRUN_API_KEY || io.env.CAMELAI_API_KEY;
+async function login(flags: Flags, io: Io, print: Print) {
+  let apiKey = flags["api-key"];
   if (!apiKey) {
-    if (!process.stdin.isTTY) throw new UsageError("Pass --api-key art_… (or set CAMELRUN_API_KEY). Create one at https://run.camelai.com/console/tokens. Coding agents: read https://run.camelai.com/SKILL.md");
-    const prompt = createInterface({ input: process.stdin, output: process.stderr });
-    apiKey = (await prompt.question("API key (create one at https://run.camelai.com/console/tokens): ")).trim();
-    prompt.close();
+    if (!process.stdin.isTTY) throw new UsageError("Usage: camelrun login --api-key cr_live_… (or run it in a terminal to paste the key)");
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    try { apiKey = (await rl.question("API key (create one at https://run.camelai.com/console): ")).trim(); } finally { rl.close(); }
   }
-  const url = flags.url || io.env.CAMELRUN_URL || io.env.CAMELAI_BASE_URL || io.env.CAMELAI_URL || DEFAULT_URL;
-  const me = await new Api({ apiKey, url }).me();
-  const path = save({ apiKey, url }, io.env);
-  print({ tenant: me.tenant, url, saved: path }, () => `Logged in as ${me.login ?? me.tenant} on ${url} (key saved to ${path})`);
-  return 0;
+  if (!apiKey) throw new UsageError("No API key given");
+  const url = flags.url || io.env.CAMELRUN_URL || DEFAULT_URL;
+  const client = new CamelRun({ apiKey, baseUrl: url });
+  try {
+    const me = await client.me();
+    const path = save({ apiKey, url }, io.env);
+    print({ tenantId: me.tenantId, name: me.name, url, saved: path }, () => `Logged in as ${me.name} (tenant ${me.tenantId}) on ${url}. Saved to ${path}`);
+    return 0;
+  } finally { client.close(); }
 }
 
-async function agents(args: string[], flags: Flags, api: () => Api, print: (value: unknown, human?: () => string) => void) {
+async function agents(args: string[], flags: Flags, api: () => CamelRun, print: Print) {
   const [sub, target] = args;
-  const client = api();
   switch (sub) {
-    case "list": case undefined: {
-      const filters = flags.metadata ? JSON.parse(flags.metadata) as Record<string, string> : {};
-      const query = new URLSearchParams(Object.entries(filters).map(([key, value]) => [`metadata.${key}`, value]));
-      const list: any[] = await client.get(`/v1/agents?${query}`);
-      print(list, () => list.length ? table(list, ["key", "id", "model", "running", "connected"]) : "No agents yet: camelrun deploy, or camelrun agents create <key>");
+    case "list": {
+      const list = await api().agents.list();
+      print(list, () => list.length ? table(list.map(a => ({ key: a.key, id: a.id, model: a.model ?? "" })), ["key", "id", "model"]) : "No agents");
       return 0;
     }
     case "get": {
       if (!target) throw new UsageError("Usage: camelrun agents get <agent>");
-      const detail = await client.get(`/v1/agents/${enc(await client.agentId(target))}`);
-      print(detail);
+      const handle = await api().agents.get(target);
+      print(handle.summary, () => JSON.stringify(handle.summary, null, 2));
       return 0;
     }
-    case "create": {
-      if (!target) throw new UsageError("Usage: camelrun agents create <key> [--definition d] [--model m] [--prompt text]");
-      const created = await ops.upsertAgent(client, target, { definition: flags.definition, model: flags.model, systemPrompt: flags.prompt, systemPromptAppend: flags["prompt-append"], name: flags.name, ...(flags.metadata ? { metadata: JSON.parse(flags.metadata) } : {}) });
-      print(created, () => `${created.key}: ${created.id}${created.reconfigured ? " (reconfigured)" : ""}`);
-      return 0;
-    }
-    case "configure": {
-      if (!target) throw new UsageError("Usage: camelrun agents configure <agent> [--model m] [--prompt text] [--prompt-append text] [--thinking level]");
-      const changes = Object.fromEntries(Object.entries({ model: flags.model, systemPrompt: flags.prompt, systemPromptAppend: flags["prompt-append"], thinkingLevel: flags.thinking, ...(flags.metadata ? { metadata: JSON.parse(flags.metadata) } : {}) }).filter(([, value]) => value !== undefined));
-      if (!Object.keys(changes).length) throw new UsageError("Nothing to change: pass --model, --prompt, --prompt-append or --thinking");
-      const result = await ops.configure(client, target, changes);
-      print(result, () => result.status === "failed" ? `Failed: ${result.error?.message}` : result.status === "running" ? `Queued behind its current run (request ${result.requestId})` : `Configured ${target}`);
-      return result.status === "failed" ? 1 : 0;
-    }
-    case "fork": {
-      if (!target) throw new UsageError("Usage: camelrun agents fork <agent> [--key k] [--name n] [--at message]");
-      const at = flags.at === undefined ? undefined : /^\d+$/.test(flags.at) ? Number(flags.at) : flags.at;
-      const forked = await client.call("POST", `/v1/agents/${enc(await client.agentId(target))}/fork`, { ...(flags.key ? { key: flags.key } : {}), ...(flags.name ? { name: flags.name } : {}), ...(at !== undefined ? { atMessage: at } : {}) });
-      const { token: _token, ...shown } = forked;
-      print(shown, () => `${flags.key ?? "Fork"}: ${forked.id} (from ${target}${forked.forkedFrom.atMessage === null ? ", no history" : ` through message ${forked.forkedFrom.atMessage}`})`);
-      return 0;
-    }
-    case "reset-context": {
-      if (!target) throw new UsageError("Usage: camelrun agents reset-context <agent> [--summary text] [--keep n]");
-      if (flags.keep !== undefined && !/^\d+$/.test(flags.keep)) throw new UsageError("--keep is a number of messages, 0 to 20");
-      const reset = await client.call("POST", `/v1/agents/${enc(await client.agentId(target))}/context/reset`, { ...(flags.summary !== undefined ? { summary: flags.summary } : {}), ...(flags.keep !== undefined ? { keepMessages: Number(flags.keep) } : {}) });
-      print(reset, () => reset.reset ? `Reset ${target}'s context: ${reset.before.bytes} bytes to ${reset.after.bytes}, keeping ${reset.keptMessages} messages` : `${target} has no context yet; nothing to reset`);
+    case "upsert": {
+      if (!target) throw new UsageError("Usage: camelrun agents upsert <key> [--model m] [--instructions text] [--builtins a,b] [--config file.json]");
+      const config: AgentConfig = flags.config ? JSON.parse(readFileSync(flags.config, "utf8")) as AgentConfig : {};
+      if (flags.model) config.model = flags.model;
+      if (flags.instructions !== undefined) config.instructions = flags.instructions;
+      if (flags.builtins !== undefined) config.builtins = flags.builtins.split(",").map(b => b.trim()).filter(Boolean) as AgentConfig["builtins"];
+      const handle = await api().agents.upsert(target, config);
+      print(handle.summary, () => `${handle.created ? "Created" : "Updated"} ${handle.key} (${handle.id})${handle.model ? `, model ${handle.model}` : ""}`);
       return 0;
     }
     case "delete": {
       if (!target) throw new UsageError("Usage: camelrun agents delete <agent> --yes");
-      if (!flags.yes) throw new UsageError(`Deleting ${target} stops it and purges its history and files. Pass --yes to go ahead.`);
-      const id = await client.agentId(target);
-      print(await client.call("DELETE", `/v1/agents/${enc(id)}`), () => `Deleted ${target} (${id})`);
+      if (!flags.yes) throw new UsageError(`This deletes ${target} with its history and files. Add --yes to confirm.`);
+      const result = await api().agents.delete(target);
+      print(result, () => result.deleted ? `Deleted ${target}` : `${target} was not deleted`);
       return 0;
     }
-    default: throw new UsageError(`Unknown: agents ${sub}. Run camelrun --help`);
+    default: throw new UsageError("Usage: camelrun agents list|get|upsert|delete");
   }
 }
 
-async function definitions(args: string[], flags: Flags, api: () => Api, print: (value: unknown, human?: () => string) => void) {
-  const [sub, target] = args;
-  const client = api();
-  switch (sub) {
-    case "list": case undefined: {
-      const list: any[] = await client.get("/v1/definitions");
-      print(list, () => list.length ? table(list, ["id", "name", "revision", "model"]) : "No definitions yet: camelrun init, then camelrun deploy");
-      return 0;
-    }
-    case "get": case "agents": case "delete": {
-      if (!target) throw new UsageError(`Usage: camelrun definitions ${sub} <definition>`);
-      const id = await client.definitionId(target);
-      if (sub === "get") print(await client.get(`/v1/definitions/${id}`));
-      else if (sub === "agents") {
-        const list: any[] = await client.get(`/v1/definitions/${id}/agents`);
-        print(list, () => list.length ? table(list, Object.keys(list[0]).slice(0, 5)) : "No agents");
-      } else {
-        if (!flags.yes) throw new UsageError(`Pass --yes to delete ${target}; its agents are left as they are`);
-        print(await client.call("DELETE", `/v1/definitions/${id}`), () => `Deleted ${target} (${id})`);
-      }
-      return 0;
-    }
-    default: throw new UsageError(`Unknown: definitions ${sub}. Run camelrun --help`);
-  }
-}
-
-async function schedules(args: string[], flags: Flags, api: () => Api, print: (value: unknown, human?: () => string) => void, warn: (text: string) => void) {
-  const [sub, agent, scheduleId] = args;
-  if (!agent) throw new UsageError("Usage: camelrun schedules list|add|run|delete <agent> …");
-  const client = api();
-  const id = await client.agentId(agent);
+async function keys(args: string[], flags: Flags, api: () => CamelRun, print: Print) {
+  const [sub, id] = args;
   switch (sub) {
     case "list": {
-      const list: any[] = await client.get(`/v1/agents/${enc(id)}/schedules`);
-      print(list, () => list.length ? list.map(item => `${item.id}  ${new Date(item.dueAt).toISOString()}${item.everySeconds ? ` every ${item.everySeconds}s` : ""}  ${item.text ?? item.code}`).join("\n") : "No schedules");
+      const list = await api().tokens.list();
+      print(list, () => list.length ? table(list.map(t => ({ id: t.id, name: t.name ?? "", prefix: t.prefix ?? "" })), ["id", "name", "prefix"]) : "No API keys");
       return 0;
     }
-    case "add": {
-      if (!flags.text || (!flags.in && !flags.at && !flags.cron)) throw new UsageError("Usage: camelrun schedules add <agent> --text t (--in seconds | --at iso | --cron expr --time-zone zone) [--every seconds]");
-      // Deprecated and ignored: every wake-up sees the agent's history.
-      if (flags.history !== undefined) warn("Warning: --history is deprecated and ignored: every wake-up sees the agent's history.");
-      const body = { text: flags.text, ...(flags.cron ? {cron:{expression:flags.cron,timeZone:flags["time-zone"] ?? "UTC"}} : {}), ...(flags["session-mode"] ? {sessionMode:flags["session-mode"]} : {}), ...(flags["spend-limit"] ? {spendLimit:{usd:Number(flags["spend-limit"])}} : {}), ...(flags.in ? { inSeconds: Number(flags.in) } : { at: flags.at }), ...(flags.every ? { everySeconds: Number(flags.every) } : {}) };
-      const created = await client.call("POST", `/v1/agents/${enc(id)}/schedules`, body);
-      print(created, () => `${created.id}: due ${new Date(created.dueAt).toISOString()}`);
-      return 0;
-    }
-    case "run": {
-      if (!scheduleId) throw new UsageError("Give a schedule id");
-      print(await client.call("POST", `/v1/agents/${enc(id)}/schedules/${enc(scheduleId)}/run`, {}));
+    case "create": {
+      const token = await api().tokens.create(flags.name ? { name: flags.name } : {});
+      const secret = token.apiKey ?? token.token;
+      print(token, () => `Created ${token.id}. Save this key now; it is not shown again:\n${secret}`);
       return 0;
     }
     case "delete": {
-      if (!scheduleId) throw new UsageError("Usage: camelrun schedules delete <agent> <scheduleId>");
-      print(await client.call("DELETE", `/v1/agents/${enc(id)}/schedules/${enc(scheduleId)}`), () => `Deleted ${scheduleId}`);
+      if (!id) throw new UsageError("Usage: camelrun keys delete <id> --yes");
+      if (!flags.yes) throw new UsageError(`This revokes API key ${id}. Add --yes to confirm.`);
+      const result = await api().tokens.delete(id);
+      print(result, () => result.deleted ? `Deleted ${id}` : `${id} was not deleted`);
       return 0;
     }
-    default: throw new UsageError(`Unknown: schedules ${sub}. Run camelrun --help`);
+    default: throw new UsageError("Usage: camelrun keys list|create|delete");
   }
 }
 
-function waitSeconds(flags: Flags) {
-  if (flags["no-wait"]) return 0;
-  if (flags.wait === undefined) return undefined;
-  const seconds = Number(flags.wait);
-  if (!Number.isFinite(seconds) || seconds < 0) throw new UsageError("--wait is a number of seconds");
-  return seconds;
+function runOptions(flags: Flags): RunOptions {
+  const spend = flags["spend-limit"] === undefined ? undefined : Number(flags["spend-limit"]);
+  if (spend !== undefined && !(spend >= 0)) throw new UsageError("--spend-limit takes a number of USD, 0 or more");
+  return {
+    ...(flags["idempotency-key"] ? { idempotencyKey: flags["idempotency-key"] } : {}),
+    ...(flags["max-steps"] ? { maxSteps: num(flags["max-steps"], "--max-steps") } : {}),
+    ...(spend !== undefined ? { spendLimitUsd: spend } : {}),
+  };
 }
 
-function printRun(result: ops.RunSummary, print: (value: unknown, human?: () => string) => void, io: Io) {
-  print(result, () => {
-    switch (result.status) {
-      case "running": return `Still running: camelrun runs get ${result.agent ? `${result.agent} ` : ""}${result.requestId} --wait 60`;
-      case "paused": return `Paused: budget_reached (${result.limit ?? "spend"}). ${result.error?.message ?? "Raise the limit to continue."}`;
-      case "failed": return `Failed (${result.error?.code}): ${result.error?.message}`;
-      case "input_required": return [result.text, ...(result.inputs ?? []).map(input => `Waiting on ${input.kind} ${input.id}: ${input.message ?? JSON.stringify(input.detail)}\n  camelrun answer ${result.agent} ${input.id} <value>`)].filter(Boolean).join("\n");
-      default: return [result.output !== undefined ? JSON.stringify(result.output, null, 2) : result.text || "(no reply)", ...(result.toolErrors ?? []).map(error => `tool error: ${JSON.stringify(error)}`)].join("\n");
-    }
+function num(value: string | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) throw new UsageError(`${name} takes a whole number`);
+  return n;
+}
+
+function field(event: AgentEvent, name: string): unknown {
+  const data = event.data && typeof event.data === "object" ? (event.data as Record<string, unknown>) : {};
+  return data[name] ?? event[name];
+}
+
+function textDelta(event: AgentEvent): string | undefined {
+  if (event.type !== "text_delta") return undefined;
+  const delta = field(event, "delta");
+  return typeof delta === "string" ? delta : undefined;
+}
+
+function errorText(run: RunRecord) {
+  return typeof run.error === "string" ? run.error : run.error?.message ?? run.error?.code ?? "";
+}
+
+function exitCode(run: RunRecord) {
+  return run.status === "input_required" ? 2 : run.status === "failed" || run.status === "cancelled" ? 1 : 0;
+}
+
+function printRun(run: RunRecord, print: Print) {
+  print(run, () => {
+    if (run.status === "completed") return run.text ?? "";
+    if (run.status === "input_required") return `Run ${run.id} waits on a person: ${JSON.stringify(run.inputs ?? [])}`;
+    if (run.status === "failed") return `Run ${run.id} failed: ${errorText(run)}`;
+    return `Run ${run.id}: ${run.status}`;
   });
-  if (result.status === "failed" || result.status === "paused") return 1;
-  if (result.status === "input_required") { if (io.tty) io.err("(the run waits on the input above)"); return 2; }
-  return 0;
+  return exitCode(run);
 }
 
-function table(rows: any[], columns: string[]) {
-  const cell = (value: unknown) => value === null || value === undefined ? "-" : typeof value === "object" ? JSON.stringify(value) : String(value);
-  const widths = columns.map(column => Math.max(column.length, ...rows.map(row => cell(row[column]).length)));
-  const line = (values: string[]) => values.map((value, index) => value.padEnd(widths[index])).join("  ").trimEnd();
-  return [line(columns), ...rows.map(row => line(columns.map(column => cell(row[column]))))].join("\n");
-}
-
-function describeDeploy(result: ops.DeployResult) {
-  const lines = [`${result.key}: ${result.status}${result.status === "planned" ? ` (now at revision ${result.revision || "none"})` : ` (${result.id}, revision ${result.revision})`}`];
-  for (const source of (result.toolSources ?? []) as any[]) lines.push(`  tools from ${source.name}: ${source.status === "error" ? `error: ${source.error}` : `${source.tools?.length ?? 0} tools`}`);
-  for (const applied of result.applied ?? []) lines.push(`  applied to ${applied.agent}: ${applied.status}${applied.error ? ` (${applied.error})` : ""}`);
-  if (result.status === "updated" && !result.applied) lines.push("  live agents keep their revision; deploy with --apply to move them");
-  for (const agent of result.agents) lines.push(`  agent ${agent.key}: ${agent.status}${agent.id ? ` (${agent.id})` : ""}${agent.reconfigured ? ", reconfigured between its turns" : ""}${agent.error ? `: ${agent.error}` : ""}`);
-  return lines.join("\n");
-}
-
-
-async function triggers(args:string[],flags:Flags,api:()=>Api,print:(value:unknown)=>void) {
- const [sub,agent,id]=args;
- if(!agent)throw new UsageError("Usage: camelrun triggers list|add|delete|rotate|deliveries <agent> [triggerId] [--input JSON]");
- const client=api(), resolved=await client.agentId(agent),base=`/v1/agents/${enc(resolved)}/triggers`;
- if(sub==='list')return (print(await client.get(base)),0);
- if(sub==='add'){if(!flags.input)throw new UsageError("Use --input with a trigger JSON object");return (print(await client.call('POST',base,JSON.parse(String(flags.input)))),0);}
- if(!id)throw new UsageError("A trigger id is required");
- if(sub==='delete')return (print(await client.call('DELETE',`${base}/${enc(id)}`)),0);
- if(sub==='rotate')return (print(await client.call('POST',`${base}/${enc(id)}/rotate`,{})),0);
- if(sub==='deliveries')return (print(await client.get(`${base}/${enc(id)}/deliveries`)),0);
- throw new UsageError("Unknown trigger command");
-}
-
-async function monitors(args: string[], flags: Flags, api: () => Api, print: (value: unknown) => void) {
-  const [sub, agent, monitor] = args;
-  if (!agent) throw new UsageError("Usage: camelrun monitors list|add|get|stop|checks <agent> [monitor] [--input JSON]");
-  const client = api(), base = `/v1/agents/${enc(await client.agentId(agent))}/monitors`;
-  if (sub === "list") return (print(await client.get(base)), 0);
-  if (sub === "add") {
-    if (!flags.input) throw new UsageError('Use --input with a monitor JSON object: {"name", "code", "everySeconds"?, "mode"?, "expiresInSeconds"?, "budget"?}');
-    return (print(await client.call("POST", base, JSON.parse(String(flags.input)))), 0);
+/** The text of a history message's content, whatever its shape. */
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(contentText).filter(Boolean).join(" ");
+  if (content && typeof content === "object") {
+    const obj = content as Record<string, unknown>;
+    if (typeof obj.text === "string") return obj.text;
+    if ("content" in obj) return contentText(obj.content);
   }
-  if (!monitor) throw new UsageError("A monitor id or name is required");
-  if (sub === "get") return (print(await client.get(`${base}/${enc(monitor)}`)), 0);
-  if (sub === "stop") return (print(await client.call("DELETE", `${base}/${enc(monitor)}`)), 0);
-  if (sub === "checks") return (print(await client.get(`${base}/${enc(monitor)}/checks`)), 0);
-  throw new UsageError("Unknown monitor command");
+  return "";
+}
+
+function table(rows: Record<string, string>[], columns: string[]) {
+  const widths = columns.map(column => Math.max(column.length, ...rows.map(row => (row[column] ?? "").length)));
+  const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd();
+  return [line(columns), ...rows.map(row => line(columns.map(column => row[column] ?? "")))].join("\n");
 }

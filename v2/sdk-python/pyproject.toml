@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "camelai-run"
+version = "2.0.0"
+description = "Python SDK for the camelRun v2 API: durable keyed agents, runs, streaming events, decisions and webhooks."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "camelAI" }]
+keywords = ["camelrun", "camelai", "agents", "llm", "sdk"]
+dependencies = ["httpx>=0.27,<1"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "mypy>=1.10"]
+
+[project.urls]
+Homepage = "https://run.camelai.com"
+Repository = "https://github.com/qaml-ai/run"
+Source = "https://github.com/qaml-ai/run/tree/main/v2/sdk-python"
+Changelog = "https://github.com/qaml-ai/run/blob/main/v2/sdk-python/CHANGELOG.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/camelai_run"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/camelai_run", "tests", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
