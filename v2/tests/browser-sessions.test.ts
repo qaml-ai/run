@@ -183,7 +183,7 @@ describe("browser sessions: lifecycle", () => {
   it("bills an explicit browser_close to the run it was called in", async () => {
     const h = harness();
     await h.manager.open({}, ctx);
-    h.recorded.times = { startTime: 0, endTime: 5_000 };
+    h.recorded.times = { startTime: 1_000, endTime: 6_000 };
     await executeSessionTool(h.manager, "browser_close", {}, { runId: "run_7", callId: "c" });
     assert.deepEqual(h.usage.map((u) => [u.runId, u.usage.browserMsUsed]), [["run_7", 5_000]]);
   });

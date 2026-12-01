@@ -79,12 +79,17 @@ describe("browser sessions in a run (workerd, the account's cdp browser)", () =>
     const after = await agent.run('[CALL:browser_snapshot({"session":"s1"})]');
     assert.match(after.text, /browser_session_closed/);
 
-    // A session outlives its run by default: the next run (a chat's next message) keeps using it.
+    // A session outlives its run by default: the next run (a chat's next message) finds it open. The object holds no
+    // socket between runs, so the account's CDP browser (like Kitesurf) is rebuilt at the last URL, and old refs go.
+    const before = browser.connections;
     const first = await agent.run('[CALL:browser_open({"url":"https://app.test/login","name":"chat"})]');
     assert.match(first.text, /kept across runs/);
-    const second = await agent.run('[CALL:browser_type({"session":"chat","ref":"e1","text":"Bo"})] [CALL:browser_close({"session":"chat"})]');
-    assert.match(second.text, /Typed 2 character\(s\) into textbox "Name"/);
+    const second = await agent.run('[CALL:browser_type({"session":"chat","ref":"e1","text":"Bo"})] [CALL:browser_snapshot({"session":"chat"})] [CALL:browser_close({"session":"chat"})]');
+    assert.match(second.text, /browser_stale_ref/);
+    assert.match(second.text, /This session was rebuilt/);
+    assert.match(second.text, /textbox "Name" \[ref=e\d+\]/);
     assert.match(second.text, /Closed browser session 'chat'/);
+    assert.equal(browser.connections, before + 2);
 
     // Run credentials: validated up front, never echoed.
     const bad = await api(`/v2/agents/sessions/runs`, { method: "POST", body: JSON.stringify({ prompt: "x", browserCredentials: [{ origin: "https://app.test/path", headers: { "X-Key": "secret-value-1" } }] }) });
