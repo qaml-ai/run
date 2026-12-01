@@ -86,7 +86,13 @@ await check("ws+schedule", async () => {
   assert(opened, "WebSocket did not open");
   ws.send(JSON.stringify({ type: "ping" }));
   const marker = `scheduled-${Date.now()}`;
-  await agent.schedules.create({ runAt: Date.now() + 3_000, prompt: marker });
+  // The SDK's schedule type has no one-shot `runAt` yet; the API takes it.
+  const created = await fetch(`${baseUrl}/v2/agents/${agent.id}/schedules`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ runAt: Date.now() + 3_000, prompt: marker }),
+  });
+  assert(created.status === 201, `schedule ${created.status}: ${await created.text()}`);
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline && !frames.some((f) => f.includes(marker) && f.includes("mock/"))) await sleep(250);
   ws.close();

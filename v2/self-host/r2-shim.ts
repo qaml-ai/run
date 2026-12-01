@@ -43,8 +43,8 @@ function rowMeta(row: Row): StoredMeta {
   };
 }
 
-export class R2ShimDO extends DurableObject {
-  constructor(ctx: DurableObjectState, env: unknown) {
+export class R2ShimDO extends DurableObject<Record<string, unknown>> {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, env);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS r2_objects(
       key TEXT PRIMARY KEY, size INTEGER NOT NULL, etag TEXT NOT NULL, version TEXT NOT NULL,

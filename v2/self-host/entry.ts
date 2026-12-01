@@ -10,7 +10,7 @@
  * binding `R2_SHIM` (class `R2ShimDO`, SQLite). See v2/self-host/workerd/.
  */
 import app, * as runtime from "../worker/src/index.ts";
-import type { Env } from "../worker/src/types.ts";
+import type { Env, QueueMessagePayload } from "../worker/src/types.ts";
 import { R2ShimBucket, R2ShimDO } from "./r2-shim.ts";
 
 type ShimEnv = Env & { R2_SHIM?: DurableObjectNamespace<R2ShimDO>; R2_SHIM_BUCKETS?: string };
@@ -64,7 +64,7 @@ export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {
     return app.fetch(request, withSelfHostShims(env), ctx);
   },
-  queue(batch: MessageBatch<never>, env: Env, ctx: ExecutionContext) {
+  queue(batch: MessageBatch<QueueMessagePayload>, env: Env, ctx: ExecutionContext) {
     return app.queue(batch, withSelfHostShims(env), ctx);
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<Env, QueueMessagePayload>;

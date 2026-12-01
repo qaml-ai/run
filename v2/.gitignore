@@ -7,3 +7,5 @@ dist/
 camelfsd/bin/
 .DS_Store
 self-host/workerd/data/
+.celld/
+.dev.vars
