@@ -26,7 +26,7 @@ export default {
         await (stub as unknown as CamelfsContainerDO).initializeLineage(vmId, network ?? null);
         return Response.json({ ok: true });
       } catch (err) {
-        const e = err instanceof ApiError ? err : null;
+        const e = extractApiError(err);
         return Response.json({ error: { code: e?.code ?? "error", message: String(err) } }, { status: e?.status ?? 500 });
       }
     }
