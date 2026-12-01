@@ -539,6 +539,9 @@ export class PiAgentEngine {
                 const realContextWindow =
                   this.currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow ??
                   getModelContextWindow(modelStr);
+                if (!realContextWindow) {
+                  throw new ApiError(400, "model_context_unknown", `Model '${modelStr}' has no declared context window`);
+                }
                 const minThreshold = 8_000;
                 const maxThreshold = Math.max(minThreshold, Math.floor(realContextWindow * 0.8));
                 const effectiveThreshold = Math.min(

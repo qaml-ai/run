@@ -10,7 +10,8 @@ import { CamelRun } from "../sdk/src/index.ts";
 
 const ADMIN_KEY = "fixture-stateless-admission-admin";
 const PLATFORM_MODEL = "azure/gpt-6.2-sol";
-const BYOK_MODEL = "anthropic/claude-sonnet-4";
+// A catalogued id: a model the catalog does not know needs a declared context window (model_context_unknown).
+const BYOK_MODEL = "anthropic/claude-sonnet-4-0";
 
 function azureSse(text: string): string {
   const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;

@@ -389,7 +389,10 @@ test("beforeCompact: prefix-preserving cache hit, exact sessionId, fallbacks, sp
     assert.equal(newUsage[0]!.inputTokens, 1280); // 80 uncached + 1200 cacheRead
     assert.equal(newUsage[0]!.outputTokens, 60);
     assert.equal(newUsage[0]!.cacheReadTokens, 1200);
-    assert.ok(newUsage[0]!.costUsd > 0);
+    // testprov/gpt-cache-test has no camelRun price: its cost is unknown, never guessed (platform admission refuses
+    // such a model; on a tenant's own key nothing is billed).
+    assert.equal(newUsage[0]!.costUsd, 0);
+    assert.equal(newUsage[0]!.costUnknown, true);
 
     const usageDoc = await harness.snapshot(UsageDoc, conv.id, BG);
     const modelUsage = usageDoc?.models["testprov/gpt-cache-test"];
@@ -926,6 +929,8 @@ export default {
       apiKey: "sk-test-idle",
       baseUrl: llm.baseUrl,
       apiStyle: "openai-chat",
+      // A test model the catalog does not know: declared, never a guessed window.
+      models: { "gpt-idle-test": { contextWindow: 128_000, maxTokens: 32_768 } },
     }),
   });
   assert.equal(provRes.status, 200, JSON.stringify(provRes));

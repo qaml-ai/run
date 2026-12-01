@@ -29,6 +29,7 @@ import {
   type AuthContext,
   type ChannelWebhookSettings,
   type Env,
+  type DeclaredModelSpec,
   type ProviderApiStyle,
   type ProviderCredentials,
 } from "./types.ts";
@@ -258,6 +259,7 @@ type SealedProviderRow = {
   model_aliases_json: string | null;
   sealed_headers_json?: string | null;
   api_style?: string | null;
+  model_specs_json?: string | null;
   scope?: string | null;
 };
 
@@ -567,6 +569,13 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (!providerColumns.some(({ name }) => name === "api_style")) {
       this.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN api_style TEXT");
+    }
+    if (!providerColumns.some(({ name }) => name === "model_specs_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN model_specs_json TEXT");
+    }
+    const scopedColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(scoped_provider_keys)").toArray();
+    if (!scopedColumns.some(({ name }) => name === "model_specs_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE scoped_provider_keys ADD COLUMN model_specs_json TEXT");
     }
     const agentColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agents_index)").toArray();
     if (!agentColumns.some(({ name }) => name === "model_revision")) {
@@ -1521,6 +1530,7 @@ export class TenantDO extends DurableObject<Env> {
       scope?: string | null;
       headers?: Record<string, string> | null;
       apiStyle?: ProviderApiStyle | null;
+      models?: Record<string, DeclaredModelSpec>;
     },
   ): Promise<{
     provider: string;
@@ -1543,9 +1553,10 @@ export class TenantDO extends DurableObject<Env> {
     const now = Date.now();
     if (scope) {
       this.ctx.storage.sql.exec(
-        `INSERT INTO scoped_provider_keys (scope, provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        `INSERT INTO scoped_provider_keys (scope, provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style, model_specs_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11)
          ON CONFLICT(scope, provider) DO UPDATE SET
+           model_specs_json = coalesce(excluded.model_specs_json, scoped_provider_keys.model_specs_json),
            sealed_api_key = excluded.sealed_api_key,
            base_url = excluded.base_url,
            updated_at = excluded.updated_at,
@@ -1562,12 +1573,14 @@ export class TenantDO extends DurableObject<Env> {
         apiStyle ?? null,
         options?.headers !== undefined ? 1 : 0,
         options?.apiStyle !== undefined ? 1 : 0,
+        options?.models === undefined ? null : JSON.stringify(options.models),
       );
     } else {
       this.ctx.storage.sql.exec(
-        `INSERT INTO provider_keys (provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        `INSERT INTO provider_keys (provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style, model_specs_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10)
          ON CONFLICT(provider) DO UPDATE SET
+           model_specs_json = coalesce(excluded.model_specs_json, provider_keys.model_specs_json),
            sealed_api_key = excluded.sealed_api_key,
            base_url = excluded.base_url,
            updated_at = excluded.updated_at,
@@ -1583,6 +1596,7 @@ export class TenantDO extends DurableObject<Env> {
         apiStyle ?? null,
         options?.headers !== undefined ? 1 : 0,
         options?.apiStyle !== undefined ? 1 : 0,
+        options?.models === undefined ? null : JSON.stringify(options.models),
       );
     }
     return {
@@ -1612,6 +1626,7 @@ export class TenantDO extends DurableObject<Env> {
       ...(row.model_aliases_json && { modelAliases: JSON.parse(row.model_aliases_json) as Record<string, string> }),
       ...(headers && Object.keys(headers).length > 0 && { headers }),
       ...(row.api_style && { apiStyle: row.api_style as ProviderApiStyle }),
+      ...(row.model_specs_json && { models: JSON.parse(row.model_specs_json) as Record<string, DeclaredModelSpec> }),
       ...(row.scope && { scope: row.scope }),
     };
   }
@@ -1622,6 +1637,7 @@ export class TenantDO extends DurableObject<Env> {
       baseUrl: string | null;
       apiStyle: ProviderApiStyle | null;
       modelAliases?: Record<string, string>;
+      models?: Record<string, DeclaredModelSpec>;
       updatedAt: number;
     }>
   > {
@@ -1629,14 +1645,14 @@ export class TenantDO extends DurableObject<Env> {
     const normScope = scope?.trim() || null;
     const rows = normScope
       ? this.ctx.storage.sql
-        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; updated_at: number }>(
-          `SELECT provider, base_url, api_style, model_aliases_json, updated_at FROM scoped_provider_keys WHERE scope = ?1 ORDER BY provider ASC`,
+        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; model_specs_json: string | null; updated_at: number }>(
+          `SELECT provider, base_url, api_style, model_aliases_json, model_specs_json, updated_at FROM scoped_provider_keys WHERE scope = ?1 ORDER BY provider ASC`,
           normScope,
         )
         .toArray()
       : this.ctx.storage.sql
-        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; updated_at: number }>(
-          `SELECT provider, base_url, api_style, model_aliases_json, updated_at FROM provider_keys ORDER BY provider ASC`,
+        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; model_specs_json: string | null; updated_at: number }>(
+          `SELECT provider, base_url, api_style, model_aliases_json, model_specs_json, updated_at FROM provider_keys ORDER BY provider ASC`,
         )
         .toArray();
     return rows.map((r) => ({
@@ -1644,6 +1660,7 @@ export class TenantDO extends DurableObject<Env> {
       baseUrl: r.base_url,
       apiStyle: (r.api_style as ProviderApiStyle | null) ?? null,
       ...(r.model_aliases_json ? { modelAliases: JSON.parse(r.model_aliases_json) as Record<string, string> } : {}),
+      ...(r.model_specs_json ? { models: JSON.parse(r.model_specs_json) as Record<string, DeclaredModelSpec> } : {}),
       updatedAt: r.updated_at,
     }));
   }
@@ -2881,7 +2898,7 @@ export class TenantDO extends DurableObject<Env> {
       for (const candidate of candidates) {
         const row = this.ctx.storage.sql
           .exec<SealedProviderRow>(
-            `SELECT scope, provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style
+            `SELECT scope, provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style, model_specs_json
              FROM scoped_provider_keys WHERE scope = ?1 AND provider = ?2 LIMIT 1`,
             normScope,
             candidate.toLowerCase(),
@@ -2894,7 +2911,7 @@ export class TenantDO extends DurableObject<Env> {
     for (const candidate of candidates) {
       const row = this.ctx.storage.sql
         .exec<SealedProviderRow>(
-          `SELECT provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style
+          `SELECT provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style, model_specs_json
            FROM provider_keys WHERE provider = ?1 LIMIT 1`,
           candidate.toLowerCase(),
         )

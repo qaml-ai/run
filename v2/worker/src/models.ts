@@ -11,7 +11,12 @@ import type { Env } from "./types.ts";
 
 export { V2_MODEL_CATALOG, type ModelCostSpec, type ModelCostTier, type ModelUnavailableReason, type V2ModelCatalogEntry };
 
-export interface V2ModelView extends V2ModelCatalogEntry {
+export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" | "maxTokens" | "cost"> {
+  /** Null only for a tenant's alias it declared nothing about. */
+  contextWindow: number | null;
+  maxTokens: number | null;
+  /** Null for a tenant's own alias: camelRun does not bill it. */
+  cost: ModelCostSpec | null;
   available: boolean;
   unavailableReason?: ModelUnavailableReason;
 }
@@ -46,16 +51,20 @@ export async function listV2Models(
       const id = `${tp.provider}/${alias}`;
       if (seen.has(id)) continue;
       seen.add(id);
+      // A tenant's own alias: listed with what the tenant declared about it (`models`), nothing guessed. Without a
+      // declaration it cannot run (model_context_unknown), so it is listed as unavailable.
+      const declared = tp.models?.[alias];
       models.push({
         id,
         provider: tp.provider,
         modelId: alias,
-        reasoning: false,
-        contextWindow: 128_000,
-        maxTokens: 32_768,
-        input: ["text", "image"],
-        cost: { input: 0.5, output: 2 },
-        available: true,
+        reasoning: declared?.reasoning ?? false,
+        contextWindow: declared?.contextWindow ?? null,
+        maxTokens: declared?.maxTokens ?? null,
+        input: declared?.input ?? ["text"],
+        cost: null,
+        available: Boolean(declared),
+        ...(declared ? {} : { unavailableReason: "context_unknown" as const }),
       });
     }
   }

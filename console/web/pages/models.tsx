@@ -152,6 +152,7 @@ const UNAVAILABLE_LABEL: Record<NonNullable<Model["unavailableReason"]>, string>
   not_offered_by_provider: "Not offered",
   batch_only: "Batch only",
   retired: "Retired",
+  context_unknown: "Not declared",
 };
 
 export function ModelsPage() {
@@ -405,8 +406,8 @@ function ModelCatalog({ models, loading }: { models?: Model[]; loading: boolean 
                   <TableCell className="hidden text-right font-mono tabular-nums md:table-cell">
                     {model.maxTokens ? formatNumber(model.maxTokens) : "—"}
                   </TableCell>
-                  <TableCell className="text-right font-mono tabular-nums">{perMillion(model.cost.input)}</TableCell>
-                  <TableCell className="text-right font-mono tabular-nums">{perMillion(model.cost.output)}</TableCell>
+                  <TableCell className="text-right font-mono tabular-nums">{model.cost ? perMillion(model.cost.input) : "—"}</TableCell>
+                  <TableCell className="text-right font-mono tabular-nums">{model.cost ? perMillion(model.cost.output) : "—"}</TableCell>
                   <TableCell className="text-right">
                     {model.available ? (
                       <Badge>Usable</Badge>

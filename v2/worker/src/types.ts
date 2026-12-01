@@ -565,11 +565,24 @@ export type ProviderApiStyle =
   | "anthropic"
   | "gemini";
 
+/**
+ * What a tenant declares about a model of its own provider (one the catalog does not know): its context window and
+ * longest reply, required to run it, and optionally its inputs, reasoning and price. Never guessed.
+ */
+export interface DeclaredModelSpec {
+  contextWindow: number;
+  maxTokens: number;
+  input?: Array<"text" | "image">;
+  reasoning?: boolean;
+}
+
 export interface ProviderCredentials {
   provider: string;
   apiKey: string;
   baseUrl?: string | null;
   modelAliases?: Record<string, string>;
+  /** Declared specs for models the catalog does not know, by model id. */
+  models?: Record<string, DeclaredModelSpec>;
   headers?: Record<string, string>;
   apiStyle?: ProviderApiStyle | null;
   scope?: string | null;

@@ -61,6 +61,7 @@ import {
   type LlmToolSchema,
   type ModelStreamChunk,
   type ProviderApiStyle,
+  type DeclaredModelSpec,
   type ProviderCredentials,
   type RpcStub,
   type RunUsage,
@@ -424,7 +425,8 @@ export function addModelUsage(
   usage.costUsd = Number((usage.costUsd + added).toFixed(8));
 }
 
-export function getModelContextWindow(rawModel: string): number {
+/** The declared context window (pi-ai, the static catalog, OpenRouter's table), or null: never guessed from the name. */
+export function getModelContextWindow(rawModel: string): number | null {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
   if (piModel && piModel.contextWindow > 0) return piModel.contextWindow;
@@ -432,28 +434,7 @@ export function getModelContextWindow(rawModel: string): number {
   if (catalogEntry) return catalogEntry.contextWindow;
   const dynamicEntry = lookupDynamicOpenRouter(resolved);
   if (dynamicEntry) return dynamicEntry.contextWindow;
-  const m = resolved.toLowerCase();
-  if (m === "azure/gpt-6.2-sol") return 1_050_000;
-  if (
-    m.includes("muse-ember") ||
-    m.includes("gemini-2.5") ||
-    m.includes("gemini-3") ||
-    m.includes("gemini-4") ||
-    m.includes("gpt-4.1")
-  ) {
-    return 1_048_576;
-  }
-  if (
-    m.includes("claude-") ||
-    m.includes("o1") ||
-    m.includes("o3") ||
-    m.includes("o4") ||
-    m.includes("gpt-5") ||
-    m.includes("gpt-6")
-  ) {
-    return 200_000;
-  }
-  return 128_000;
+  return null;
 }
 
 export function getProviderLookupCandidates(
@@ -809,13 +790,20 @@ export function resolveAzurePlatformConfig(
   };
 }
 
+/**
+ * The pi-ai model for an id outside pi-ai's own provider catalogs: the static catalog entry for exactly
+ * `provider/modelId`, else OpenRouter's fetched table (openrouter/* only), else what the tenant declared for it
+ * (`models` on its provider record). Undefined when none knows it: its context window, reply limit and inputs are
+ * never guessed (callers fail with model_context_unknown).
+ */
 function buildFallbackModel(
   provider: string,
   modelId: string,
   api: Api,
   baseUrl: string,
-): Model<Api> {
-  const cat = lookupCatalogModel(`${provider}/${modelId}`) ?? lookupCatalogModel(modelId);
+  declared?: DeclaredModelSpec,
+): Model<Api> | undefined {
+  const cat = lookupCatalogModel(`${provider}/${modelId}`);
   const dyn = cat || provider !== "openrouter" ? undefined : getDynamicOpenRouterPrice(modelId);
   if (dyn) {
     return {
@@ -837,37 +825,64 @@ function buildFallbackModel(
       maxTokens: Math.min(dyn.maxTokens, dyn.contextWindow),
     };
   }
-  const inputModalities: ("text" | "image")[] = cat?.input
-    ? cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image")
-    : ["text", "image"];
-  return {
-    id: modelId,
-    name: modelId,
-    api,
-    provider,
-    baseUrl,
-    reasoning: cat?.reasoning ?? false,
-    input: inputModalities.length > 0 ? inputModalities : ["text"],
-    cost: {
-      input: cat?.cost.input ?? 0.5,
-      output: cat?.cost.output ?? 2,
-      cacheRead: cat?.cost.cacheRead ?? 0,
-      cacheWrite: cat?.cost.cacheWrite ?? 0,
-      ...(cat?.cost.tiers
-        ? {
-            tiers: cat.cost.tiers.map((t) => ({
-              inputTokensAbove: t.inputTokensAbove,
-              input: t.input,
-              output: t.output,
-              cacheRead: t.cacheRead ?? 0,
-              cacheWrite: t.cacheWrite ?? 0,
-            })),
-          }
-        : {}),
-    },
-    contextWindow: cat?.contextWindow ?? 128_000,
-    maxTokens: cat?.maxTokens ?? 32_768,
-  };
+  if (cat) {
+    const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
+    return {
+      id: modelId,
+      name: modelId,
+      api,
+      provider,
+      baseUrl,
+      reasoning: cat.reasoning,
+      input: inputModalities.length > 0 ? inputModalities : ["text"],
+      cost: {
+        input: cat.cost.input,
+        output: cat.cost.output,
+        cacheRead: cat.cost.cacheRead ?? 0,
+        cacheWrite: cat.cost.cacheWrite ?? 0,
+        ...(cat.cost.tiers
+          ? {
+              tiers: cat.cost.tiers.map((t) => ({
+                inputTokensAbove: t.inputTokensAbove,
+                input: t.input,
+                output: t.output,
+                cacheRead: t.cacheRead ?? 0,
+                cacheWrite: t.cacheWrite ?? 0,
+              })),
+            }
+          : {}),
+      },
+      contextWindow: cat.contextWindow,
+      maxTokens: cat.maxTokens,
+    };
+  }
+  if (declared) {
+    // A tenant's own model on its own key: not billed by camelRun, so pi-ai's cost stays 0.
+    return {
+      id: modelId,
+      name: modelId,
+      api,
+      provider,
+      baseUrl,
+      reasoning: declared.reasoning ?? false,
+      input: declared.input ?? ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: declared.contextWindow,
+      maxTokens: declared.maxTokens,
+    };
+  }
+  return undefined;
+}
+
+/** The requested model, or model_context_unknown: an unknown model is never run on guessed limits. */
+function requireKnownModel(model: Model<Api> | undefined, provider: string, modelId: string): Model<Api> {
+  if (model) return model;
+  throw new ApiError(
+    400,
+    "model_context_unknown",
+    `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
+      `provider's \`models\` (contextWindow, maxTokens), or pick one from GET /v2/models`,
+  );
 }
 
 function createStaticAuth(
@@ -1973,11 +1988,16 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         keyScope: normScope,
       });
       azureCatalogModels.push(
-        buildFallbackModel(
+        requireKnownModel(
+          buildFallbackModel(
+            "azure",
+            requestedRef.modelId,
+            cfg?.api ?? "azure-openai-responses",
+            cfg?.baseUrl ?? "",
+            azureByok?.models?.[requestedRef.modelId],
+          ),
           "azure",
           requestedRef.modelId,
-          cfg?.api ?? "azure-openai-responses",
-          cfg?.baseUrl ?? "",
         ),
       );
     }
@@ -2055,7 +2075,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "openai" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openai");
@@ -2102,7 +2122,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "anthropic" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "anthropic", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("anthropic");
@@ -2152,7 +2172,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "gemini" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "gemini", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("gemini");
@@ -2199,10 +2219,10 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const defaultBaseUrl = (initialByok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
     const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-completions";
     const list: Model<Api>[] = V2_MODEL_CATALOG.filter((m) => m.provider === "openrouter").map(
-      (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl),
+      (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl)!,
     );
     if (requestedRef?.provider === "openrouter" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openrouter", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openrouter");
@@ -2247,7 +2267,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "openai-codex" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai-codex", requestedRef.modelId));
     }
     models.setProvider(
       createProvider({
@@ -2296,9 +2316,14 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       if (cat.provider === providerId) modelIds.add(cat.modelId);
     }
 
-    const list: Model<Api>[] = [...modelIds].map((id) =>
-      buildFallbackModel(providerId, id, api, baseUrl),
-    );
+    // Catalogued and declared ids only; the requested id must be one of them.
+    const list: Model<Api>[] = [...modelIds].flatMap((id) => {
+      const built = buildFallbackModel(providerId, id, api, baseUrl, byok?.models?.[id]);
+      if (!built && requestedRef?.provider === providerId && requestedRef.modelId === id) {
+        requireKnownModel(built, providerId, id);
+      }
+      return built ? [built] : [];
+    });
     models.setProvider(
       createProvider({
         id: providerId,

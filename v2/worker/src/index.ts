@@ -123,6 +123,7 @@ import {
   toApiErrorResponse,
   type AgentUpsertInput,
   type ChannelWebhookSettings,
+  type DeclaredModelSpec,
   type Env,
   type QueueMessagePayload,
   type StartRunInput,
@@ -454,6 +455,7 @@ function parseProviderUpsertBody(provider: string, body: {
   modelAliases?: unknown;
   headers?: unknown;
   apiStyle?: unknown;
+  models?: unknown;
 }) {
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
   const headersRaw = body.headers;
@@ -515,7 +517,31 @@ function parseProviderUpsertBody(provider: string, body: {
     modelAliases: aliases as Record<string, string> | undefined,
     headers,
     apiStyle,
+    models: parseDeclaredModels(body.models),
   };
+}
+
+/** `models`: `{ "<model id>": { contextWindow, maxTokens, input?, reasoning? } }` for models the catalog lacks. */
+function parseDeclaredModels(raw: unknown): Record<string, DeclaredModelSpec> | undefined {
+  if (raw === undefined) return undefined;
+  const bad = () => new ApiError(400, "invalid_request", "`models` must map model IDs to { contextWindow, maxTokens, input?, reasoning? } with positive integer contextWindow and maxTokens");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad();
+  const out: Record<string, DeclaredModelSpec> = {};
+  for (const [id, spec] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id.trim() || id !== id.trim() || !spec || typeof spec !== "object" || Array.isArray(spec)) throw bad();
+    const { contextWindow, maxTokens, input, reasoning } = spec as Record<string, unknown>;
+    const posInt = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+    if (!posInt(contextWindow) || !posInt(maxTokens) || (maxTokens as number) > (contextWindow as number)) throw bad();
+    if (input !== undefined && (!Array.isArray(input) || input.length === 0 || input.some((m) => m !== "text" && m !== "image"))) throw bad();
+    if (reasoning !== undefined && typeof reasoning !== "boolean") throw bad();
+    out[id] = {
+      contextWindow: contextWindow as number,
+      maxTokens: maxTokens as number,
+      ...(input ? { input: input as Array<"text" | "image"> } : {}),
+      ...(reasoning !== undefined ? { reasoning: reasoning as boolean } : {}),
+    };
+  }
+  return out;
 }
 
 app.put("/v2/providers/:provider", async (c) => {
@@ -531,6 +557,7 @@ app.put("/v2/providers/:provider", async (c) => {
     {
       ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
       ...(parsed.apiStyle !== undefined ? { apiStyle: parsed.apiStyle } : {}),
+      ...(parsed.models !== undefined ? { models: parsed.models } : {}),
     },
   );
   return c.json(out);
@@ -568,6 +595,7 @@ app.put("/v2/key-scopes/:scope/providers/:provider", async (c) => {
       scope,
       ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
       ...(parsed.apiStyle !== undefined ? { apiStyle: parsed.apiStyle } : {}),
+      ...(parsed.models !== undefined ? { models: parsed.models } : {}),
     },
   );
   return c.json(out);

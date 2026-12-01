@@ -12,7 +12,8 @@ import type { Env } from "./types.ts";
  * - `not_offered_by_provider`: the provider no longer lists the id (OpenRouter's live list), or refuses it on the
  *   platform's key;
  * - `batch_only`: an OpenRouter `:batch` variant, which chat/completions cannot use;
- * - `retired`: kept in the catalog only so existing usage still bills at its price.
+ * - `retired`: kept in the catalog only so existing usage still bills at its price;
+ * - `context_unknown`: a tenant's model alias with no declared context window (`models` on its provider record).
  */
 export type ModelUnavailableReason =
   | "no_tenant_key"
@@ -21,7 +22,8 @@ export type ModelUnavailableReason =
   | "unpriced"
   | "not_offered_by_provider"
   | "batch_only"
-  | "retired";
+  | "retired"
+  | "context_unknown";
 
 /**
  * Ids pi-ai 1.7.0 dropped, restored in STATIC_CATALOG_ROWS for billing only (model-catalog-data.ts). They still bill
