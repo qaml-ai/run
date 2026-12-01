@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { modelPriceStatus } from "../worker/src/pi/models.ts";
 
 test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1 model catalog", async (t) => {
   const captured: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -440,38 +441,66 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     });
     const headers = { Authorization: `Bearer ${owner.apiKey}` };
 
-    const openaiRes = await worker.fetch(`${origin}/v2/models?provider=openai`, { headers });
-    assert.equal(openaiRes.status, 200);
-    const openaiModels = (await openaiRes.json()) as Array<{ id: string; available: boolean }>;
-    assert.ok(openaiModels.length >= 41, `expected >= 41 OpenAI models, got ${openaiModels.length}`);
-    assert.ok(openaiModels.every((m) => m.available), "all OpenAI models should be available via platform OPENAI_API_KEY");
+    type View = { id: string; provider: string; available: boolean; unavailableReason?: string };
+    const list = async (query: string): Promise<View[]> => {
+      const res = await worker.fetch(`${origin}/v2/models${query}`, { headers });
+      assert.equal(res.status, 200);
+      return (await res.json()) as View[];
+    };
+
+    // Default: usable models only.
+    const openaiModels = await list("?provider=openai");
+    assert.ok(openaiModels.length >= 30, `expected >= 30 usable OpenAI models, got ${openaiModels.length}`);
+    assert.ok(openaiModels.every((m) => m.available && !m.unavailableReason), "the default lists usable models only");
     for (const id of ["openai/gpt-5", "openai/gpt-5.4", "openai/gpt-5-mini", "openai/gpt-5.3-codex", "openai/gpt-6.2-sol", "openai/o3", "openai/gpt-4.1"]) {
       assert.ok(openaiModels.some((m) => m.id === id), `missing ${id}`);
     }
+    // Retired ids keep their billing rows but are not offered; chat-latest is refused for the platform's key.
+    const allOpenai = await list("?provider=openai&include=unavailable");
+    for (const id of ["o1", "o1-pro", "o3-mini", "o4-mini", "gpt-4", "gpt-4-turbo", "gpt-4.1-nano", "gpt-4o-2024-05-13", "gpt-5-chat-latest", "gpt-5.3-codex-spark"]) {
+      assert.ok(!openaiModels.some((m) => m.id === `openai/${id}`), `openai/${id} must not be offered`);
+      const row = allOpenai.find((m) => m.id === `openai/${id}`);
+      assert.equal(row?.unavailableReason, "retired", `openai/${id}`);
+      assert.equal(row?.available, false);
+    }
+    const chatLatest = allOpenai.find((m) => m.id === "openai/chat-latest");
+    if (chatLatest) assert.equal(chatLatest.unavailableReason, "not_offered_by_provider");
+    assert.equal((await list("?provider=openai&available=false")).length, allOpenai.length, "available=false is include=unavailable");
+    assert.ok((await list("?provider=openai&available=true")).every((m) => m.available));
 
-    // ?provider=google maps cleanly to gemini catalog
-    const googleRes = await worker.fetch(`${origin}/v2/models?provider=google`, { headers });
-    assert.equal(googleRes.status, 200);
-    const googleModels = (await googleRes.json()) as Array<{ id: string; available: boolean }>;
+    // ?provider=google maps cleanly to gemini catalog; this runtime has no GEMINI_API_KEY.
+    const googleModels = await list("?provider=google&include=unavailable");
     assert.ok(googleModels.length >= 23, `expected >= 23 Google/Gemini models, got ${googleModels.length}`);
     assert.ok(googleModels.some((m) => m.id === "gemini/gemini-3.5-flash"));
     assert.ok(googleModels.some((m) => m.id === "gemini/gemini-4-carbon"));
+    assert.equal(googleModels.find((m) => m.id === "gemini/gemini-3.5-flash")?.unavailableReason, "platform_key_missing");
+    assert.equal((await list("?provider=google")).length, 0);
 
     // Azure: platform-deployed azure/gpt-6-luna, azure/gpt-6.1-terra, and azure/gpt-6.2-sol are available without BYOK azure key
-    const azureRes = await worker.fetch(`${origin}/v2/models?provider=azure`, { headers });
-    assert.equal(azureRes.status, 200);
-    const azureModels = (await azureRes.json()) as Array<{ id: string; available: boolean }>;
-    const availAzure = azureModels.filter((m) => m.available).map((m) => m.id).sort();
+    const availAzure = (await list("?provider=azure")).map((m) => m.id).sort();
     assert.deepEqual(availAzure, ["azure/gpt-6-luna", "azure/gpt-6.1-terra", "azure/gpt-6.2-sol"]);
+    const otherAzure = (await list("?provider=azure&include=unavailable")).find((m) => m.id === "azure/gpt-5");
+    if (otherAzure) assert.equal(otherAzure.unavailableReason, "no_tenant_key");
+
+    // A key scope never falls back to platform keys.
+    const scoped = await list("?provider=openai&include=unavailable&keyScope=nothing-here");
+    assert.equal(scoped.find((m) => m.id === "openai/gpt-5")?.unavailableReason, "scope_excludes_platform");
+    assert.equal((await list("?provider=openai&keyScope=nothing-here")).length, 0);
 
     // Full catalog includes xai, anthropic, openrouter, etc.
-    const allRes = await worker.fetch(`${origin}/v2/models`, { headers });
-    assert.equal(allRes.status, 200);
-    const allModels = (await allRes.json()) as Array<{ id: string; provider: string; available: boolean }>;
+    const allModels = await list("?include=unavailable");
     assert.ok(allModels.length >= 500, `expected full v1 catalog, got ${allModels.length}`);
     assert.equal(allModels.filter((m) => m.provider === "xai").length, 4);
     assert.ok(allModels.filter((m) => m.provider === "anthropic").length >= 19);
     assert.ok(allModels.some((m) => m.id === "anthropic/claude-sonnet-4-0"));
     assert.ok(allModels.some((m) => m.id === "anthropic/claude-fable-5-2"));
+    const batch = allModels.filter((m) => m.id.endsWith(":batch"));
+    assert.ok(batch.length > 0 && batch.every((m) => m.unavailableReason === "batch_only"));
+    assert.ok(allModels.filter((m) => m.provider === "xai").every((m) => m.unavailableReason === "no_tenant_key"));
+    const usable = await list("");
+    assert.ok(usable.every((m) => m.available));
+    assert.ok(!usable.some((m) => m.id.endsWith(":batch")));
+    // Guard: nothing offered on the platform key lacks a price to bill (item: zero-priced models).
+    for (const m of usable) assert.notEqual(modelPriceStatus(m.id), "unknown", m.id);
   });
 });

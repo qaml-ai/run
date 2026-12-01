@@ -633,7 +633,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
 
   it("sends claude-* models straight to Anthropic, prompt-cached, when the tenant has a key, else through OpenRouter", async () => {
     // The catalog prices the direct ids, so a platform-billed run on them never fails with model_price_unknown.
-    const models = (await (await fetch(`${workerUrl}/v2/models?provider=anthropic`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as Array<{ id: string; cost: { input: number; output: number; cacheRead?: number } }>;
+    const models = (await (await fetch(`${workerUrl}/v2/models?provider=anthropic&include=unavailable`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as Array<{ id: string; cost: { input: number; output: number; cacheRead?: number } }>;
     const haiku = models.find((m) => m.id === "anthropic/claude-haiku-5-5");
     assert.ok(haiku && haiku.cost.input > 0 && haiku.cost.output > 0 && (haiku.cost.cacheRead ?? 0) > 0, JSON.stringify(haiku));
 

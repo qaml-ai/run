@@ -140,6 +140,15 @@ export interface Model {
   input: string[];
   cost: { input: number; output: number };
   available: boolean;
+  /** Set when `available` is false; see GET /v2/models?include=unavailable. */
+  unavailableReason?:
+    | "no_tenant_key"
+    | "platform_key_missing"
+    | "scope_excludes_platform"
+    | "unpriced"
+    | "not_offered_by_provider"
+    | "batch_only"
+    | "retired";
 }
 
 export type BuiltinSuite =

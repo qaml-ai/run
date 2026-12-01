@@ -601,9 +601,12 @@ app.delete("/v2/key-scopes/:scope", async (c) => {
 app.get("/v2/models", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, ["models:read", "agent:read"]);
+  // Usable models only by default; `?include=unavailable` (or `?available=false`) adds the rest, each with its
+  // `unavailableReason`.
+  const include = (c.req.query("include") ?? "").split(",").map((v) => v.trim().toLowerCase());
   const filtered = await listV2Models(c.env, auth.tenantId, {
     provider: c.req.query("provider"),
-    availableOnly: c.req.query("available") === "true",
+    availableOnly: !include.includes("unavailable") && c.req.query("available") !== "false",
     keyScope: c.req.query("keyScope"),
   });
   return c.json(filtered);

@@ -144,6 +144,16 @@ function KeyDialog({
 
 const perMillion = (value: number) => (value ? `$${value.toFixed(2)}` : "—");
 
+const UNAVAILABLE_LABEL: Record<NonNullable<Model["unavailableReason"]>, string> = {
+  no_tenant_key: "Needs key",
+  platform_key_missing: "Needs key",
+  scope_excludes_platform: "Needs scope key",
+  unpriced: "Unpriced",
+  not_offered_by_provider: "Not offered",
+  batch_only: "Batch only",
+  retired: "Retired",
+};
+
 export function ModelsPage() {
   const [scopeInput, setScopeInput] = useState("");
   const [activeScope, setActiveScope] = useState("");
@@ -151,8 +161,8 @@ export function ModelsPage() {
     ? `/v2/key-scopes/${encodeURIComponent(activeScope)}/providers`
     : "/v2/providers";
   const modelsPath = activeScope
-    ? `/v2/models?keyScope=${encodeURIComponent(activeScope)}`
-    : "/v2/models";
+    ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(activeScope)}`
+    : "/v2/models?include=unavailable";
 
   const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath);
   const modelsRes = useApi<Model[]>(modelsPath);
@@ -315,7 +325,7 @@ export function ModelsPage() {
 function ModelCatalog({ models, loading }: { models?: Model[]; loading: boolean }) {
   const [provider, setProvider] = useState("all");
   const [query, setQuery] = useState("");
-  const [onlyAvailable, setOnlyAvailable] = useState(false);
+  const [onlyAvailable, setOnlyAvailable] = useState(true);
   const [showAll, setShowAll] = useState(false);
 
   const providers = useMemo(
@@ -332,7 +342,7 @@ function ModelCatalog({ models, loading }: { models?: Model[]; loading: boolean 
       ),
     [models, provider, onlyAvailable, query],
   );
-  const isFiltered = provider !== "all" || onlyAvailable || query.trim().length > 0;
+  const isFiltered = provider !== "all" || query.trim().length > 0;
   const visible = isFiltered || showAll ? shown : shown.slice(0, DEFAULT_VISIBLE_MODELS);
   const hiddenCount = shown.length - visible.length;
 
@@ -398,7 +408,11 @@ function ModelCatalog({ models, loading }: { models?: Model[]; loading: boolean 
                   <TableCell className="text-right font-mono tabular-nums">{perMillion(model.cost.input)}</TableCell>
                   <TableCell className="text-right font-mono tabular-nums">{perMillion(model.cost.output)}</TableCell>
                   <TableCell className="text-right">
-                    {model.available ? <Badge>Usable</Badge> : <Badge variant="outline">Needs key</Badge>}
+                    {model.available ? (
+                      <Badge>Usable</Badge>
+                    ) : (
+                      <Badge variant="outline">{UNAVAILABLE_LABEL[model.unavailableReason ?? "no_tenant_key"]}</Badge>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
