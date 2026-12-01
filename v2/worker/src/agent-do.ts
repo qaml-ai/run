@@ -67,7 +67,9 @@ import {
 import {
   deliverChannelReplyMessage,
   deliverWebhookMessage,
+  OPT_IN_WEBHOOK_EVENTS,
   WebhookRetryableError,
+  webhookSubscribes,
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
 
@@ -208,8 +210,8 @@ export class AgentDO extends DurableObject<Env> {
         broadcastEphemeralEvent: (runId, type, data) =>
           this.broadcastEphemeralEvent(runId, type, data),
         hasEventSubscribers: () => this.ctx.getWebSockets().length > 0 || this.activeRunStreamsToChannel(),
-        enqueueAppWebhook: (tenantId, eventType, payload) =>
-          this.enqueueAppWebhook(tenantId, eventType, payload),
+        enqueueAppWebhook: (tenantId, eventType, payload, options) =>
+          this.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId),
         scheduleNextAlarm: () => this.scheduleNextAlarm(),
         materializeRunRecord: (runId) => this.materializeRunRecord(runId),
         recordTerminalRunAnalytics: (runId) => this.recordTerminalRunAnalytics(runId),
@@ -571,22 +573,28 @@ export class AgentDO extends DurableObject<Env> {
   /**
    * Queues a webhook event on this agent's durable outbox. `required` deliveries (app turn
    * webhooks) retry on any non-2xx without a cap; others retry on 5xx/transport failures up to
-   * APP_WEBHOOK_MAX_ATTEMPTS and are then dropped with an error log.
+   * APP_WEBHOOK_MAX_ATTEMPTS and are then dropped with an error log. `"server_errors"` deliveries retry 5xx, 429 and
+   * transport failures without a cap but take any other 4xx as final (logged, not retried), so a receiver that refuses
+   * an event cannot pile up its deliveries.
+   *
+   * `eventId`, when given, is the event's stable id (the envelope's `id` and `X-CamelRun-Delivery`): enqueueing the
+   * same id again while it is still in the outbox adds nothing, and a receiver deduplicates a redelivery by it.
    */
   private enqueueAppWebhook(
     tenantId: string,
     eventType: string,
     payload: Record<string, unknown>,
-    required = true,
+    required: boolean | "server_errors" = true,
     hasAppSubscription = false,
+    eventId?: string,
   ): void {
     const event: Extract<QueueMessagePayload, { kind: "webhook" }> = {
-      kind: "webhook", tenantId, eventType, eventId: randomId("evt", 16), createdAt: Date.now(), payload,
+      kind: "webhook", tenantId, eventType, eventId: eventId ?? randomId("evt", 16), createdAt: Date.now(), payload,
     };
     const insert = () => {
       this.ctx.storage.sql.exec(
-        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
-        event.eventId, JSON.stringify(event), event.createdAt, required ? 1 : 0,
+        "INSERT OR IGNORE INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, ?)",
+        event.eventId, JSON.stringify(event), event.createdAt, required === "server_errors" ? 2 : required ? 1 : 0,
       );
     };
     if (hasAppSubscription) {
@@ -603,6 +611,8 @@ export class AgentDO extends DurableObject<Env> {
         .then(() => getTenantStub(this.env, tenantId).listEnabledWebhookTargets())
         .then(async (hooks) => {
           if (hooks.length === 0 || this.destroying || !this.sqlReady) return;
+          // An opt-in event type has no row unless an endpoint names it.
+          if (OPT_IN_WEBHOOK_EVENTS.has(eventType) && !hooks.some((hook) => webhookSubscribes(hook.events, eventType))) return;
           insert();
           await this.scheduleNextAlarm();
         })
@@ -2789,7 +2799,9 @@ export class AgentDO extends DurableObject<Env> {
         } catch (error) {
           if (stopping()) return;
           const delivery = { id, attempt: attempts + 1, code: extractApiError(error)?.code };
-          if (required !== 1 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
+          // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
+          // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
+          if (required === 0 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
             console.error({ message: "Outbound delivery dropped after retries", ...delivery });
             this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
             return;

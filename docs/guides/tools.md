@@ -735,7 +735,9 @@ it is made from (whose builtins it then has):
   own Exa, Brave or Parallel key (`PUT /v2/providers/exa`, or a key scope's) is
   used for that provider and the search costs nothing; a key scope never uses the
   platform's key for them. The `cloudflare-*` providers run on camelRun's
-  account for every agent, key-scoped ones included.
+  account for every agent, key-scoped ones included. Each answered search is a
+  `usage.tool_recorded` webhook event (`kind: "search"`, opt-in: subscribe to it
+  by name), as each browser call is (`kind: "browser"`).
 - `x_search` (`{query, allowedHandles?, excludedHandles?, fromDate?, toDate?}`)
   searches X through Grok and returns a summary, source citations, and usage.
   It works with any main model. Set an xAI key under Models & keys
