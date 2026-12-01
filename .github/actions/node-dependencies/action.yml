@@ -3,9 +3,9 @@ description: Install Node and restore lockfile-keyed dependencies, installing on
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v4
-      with: { node-version: 22, cache: npm }
-    - uses: actions/cache@v4
+    - uses: actions/setup-node@v6
+      with: { node-version: 22 }
+    - uses: actions/cache@v5
       id: dependencies
       with:
         path: node_modules

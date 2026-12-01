@@ -22,7 +22,7 @@ jobs:
     env:
       NPM_CONFIG_PROVENANCE: "true"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with: { fetch-depth: 0 }
       # Only what main has: a tag on a branch's commit publishes nothing.
       - name: Tagged commit is on main
@@ -31,7 +31,7 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       # No registry-url: that writes an .npmrc with a token (a placeholder), which npm then warns of as a token that
       # bypasses 2FA. Trusted publishing needs none; npm publishes to the public registry by default.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         # Node 24: the npm below needs a newer Node 22 than setup-node may pick.
         with: { node-version: 24, cache: npm }
       # Trusted publishing needs npm 11.5.1 or later; pinned, so a release never runs an npm it was not tried with.
@@ -40,7 +40,7 @@ jobs:
       - run: npm ci
       - run: npm ci
         working-directory: v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       # The tag names the version; the CLI is at it and depends on a range that includes it.
       - name: Check versions
