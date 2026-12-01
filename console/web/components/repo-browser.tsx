@@ -1,44 +1,58 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { ChevronRight, Download, Eye, File, FileText, Folder, Image, Loader2, Trash2, Upload } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { Download, Eye, File, FileText, Folder, FolderOpen, Image, Loader2, Trash2, Upload } from "lucide-react";
+import { AgentMarkdown } from "@/components/agent-markdown";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ConfirmButton, ErrorAlert } from "@/components/common";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
+import { RowMenu } from "@/components/row-menu";
 import { api, formatBytes, type RepoLsEntry, type RepoReadResult } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const folderOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 const joinPath = (dir: string, name: string) => (dir ? `${dir.replace(/\/$/, "")}/${name}` : name);
+const extOf = (path: string) => (nameOf(path).includes(".") ? path.slice(path.lastIndexOf(".") + 1).toLowerCase() : "");
+const PREVIEW_LIMIT = 128 * 1024;
 
-function guessMime(path: string): string {
-  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
-  const map: Record<string, string> = {
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    webp: "image/webp",
-    svg: "image/svg+xml",
-    pdf: "application/pdf",
-    json: "application/json",
-    md: "text/markdown",
-    txt: "text/plain",
-    ts: "text/typescript",
-    tsx: "text/typescript",
-    js: "text/javascript",
-    py: "text/x-python",
-    go: "text/x-go",
-    css: "text/css",
-    html: "text/html",
-    yaml: "text/yaml",
-    yml: "text/yaml",
-    csv: "text/csv",
-  };
-  return map[ext] ?? "application/octet-stream";
-}
+const MIME: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+  pdf: "application/pdf",
+  json: "application/json",
+  md: "text/markdown",
+  txt: "text/plain",
+  ts: "text/typescript",
+  tsx: "text/typescript",
+  js: "text/javascript",
+  py: "text/x-python",
+  go: "text/x-go",
+  css: "text/css",
+  html: "text/html",
+  yaml: "text/yaml",
+  yml: "text/yaml",
+  csv: "text/csv",
+};
+const guessMime = (path: string) => MIME[extOf(path)] ?? "application/octet-stream";
 
-function fileToBase64(file: File): Promise<string> {
+/** The language label a code preview shows, from the file's extension. */
+const LANGUAGES: Record<string, string> = {
+  ts: "typescript", tsx: "typescript", js: "javascript", py: "python", go: "go", json: "json", css: "css",
+  html: "html", yaml: "yaml", yml: "yaml", csv: "csv", sh: "shell", sql: "sql", txt: "text",
+};
+
+function fileToBase64(file: globalThis.File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -46,7 +60,7 @@ function fileToBase64(file: File): Promise<string> {
       const comma = result.indexOf(",");
       resolve(comma >= 0 ? result.slice(comma + 1) : result);
     };
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.onerror = () => reject(new Error(`Couldn't read ${file.name}`));
     reader.readAsDataURL(file);
   });
 }
@@ -54,7 +68,24 @@ function fileToBase64(file: File): Promise<string> {
 function FileIcon({ path, className }: { path: string; className?: string }) {
   const mime = guessMime(path);
   const Icon = mime.startsWith("image/") ? Image : mime.startsWith("text/") || mime === "application/json" ? FileText : File;
-  return <Icon className={cn("text-muted-foreground size-4 shrink-0", className)} />;
+  return <Icon className={cn("text-muted-foreground size-4 shrink-0", className)} aria-hidden="true" />;
+}
+
+/**
+ * Saves files into a folder of a repository as one new version (`/v2/repos/:repoId/write`). The agent's Files tab uses
+ * it too, for the first upload into a repository it has just made.
+ */
+export async function uploadFiles(repoId: string, refName: string, dir: string, files: globalThis.File[]) {
+  const puts = await Promise.all(files.map(async file => ({ path: joinPath(dir, file.name), base64: await fileToBase64(file) })));
+  await api(`/v2/repos/${encodeURIComponent(repoId)}/write`, {
+    method: "POST",
+    body: { ref: refName, message: `Upload ${files.map(f => f.name).join(", ")}`, puts },
+  });
+}
+
+/** "Upload files", or "Uploading 2 files…" while it's busy. */
+export function uploadLabel(uploading: number) {
+  return uploading ? `Uploading ${uploading === 1 ? "1 file" : `${uploading} files`}…` : "Upload files";
 }
 
 async function downloadFile(repoId: string, path: string, refName: string) {
@@ -84,102 +115,135 @@ function FilePreviewDialog({
   refName,
   entry,
   onClose,
+  onError,
 }: {
   repoId: string;
   refName: string;
   entry: RepoLsEntry;
   onClose: () => void;
+  onError: (message: string) => void;
 }) {
   const [content, setContent] = useState<RepoReadResult>();
   const [error, setError] = useState<string>();
+  const [view, setView] = useState<"preview" | "source">("preview");
   const mime = guessMime(entry.path);
+  const markdown = extOf(entry.path) === "md" || extOf(entry.path) === "markdown";
+  const isImage = mime.startsWith("image/") && mime !== "image/svg+xml";
+  const folder = folderOf(entry.path);
 
   useEffect(() => {
     let active = true;
     api<RepoReadResult>(
-      `/v2/repos/${encodeURIComponent(repoId)}/files?${new URLSearchParams({ path: entry.path, at: refName, limit: String(128 * 1024) })}`,
+      `/v2/repos/${encodeURIComponent(repoId)}/files?${new URLSearchParams({ path: entry.path, at: refName, limit: String(PREVIEW_LIMIT) })}`,
     )
       .then(res => { if (active) setContent(res); })
       .catch(caught => { if (active) setError((caught as Error).message); });
     return () => { active = false; };
   }, [repoId, refName, entry.path]);
 
-  const isImage = mime.startsWith("image/") && mime !== "image/svg+xml";
+  const text = content && !content.binary ? content.content ?? "" : undefined;
 
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent className="sm:max-w-4xl">
+      <DialogContent className="flex max-h-[85dvh] flex-col gap-4 sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle className="truncate font-mono text-sm">{entry.path}</DialogTitle>
-          <DialogDescription className="flex items-center gap-2">
-            {mime} · {formatBytes(entry.size)}
-            <Button size="xs" variant="outline" onClick={() => void downloadFile(repoId, entry.path, refName)}>
-              <Download />Download
-            </Button>
-          </DialogDescription>
+          <DialogTitle className="truncate font-mono">{nameOf(entry.path)}</DialogTitle>
+          <DialogDescription>{[folder ? `${folder}/` : undefined, formatBytes(entry.size)].filter(Boolean).join(" · ")}</DialogDescription>
         </DialogHeader>
-        <ErrorAlert error={error} />
-        {!content && !error ? (
-          <div className="flex justify-center py-8"><Loader2 className="animate-spin" /></div>
-        ) : content && isImage && content.base64 ? (
-          <img
-            src={`data:${mime};base64,${content.base64}`}
-            alt={nameOf(entry.path)}
-            className="mx-auto max-h-[70dvh] object-contain"
-          />
-        ) : content && !content.binary ? (
-          <pre className="bg-muted max-h-[70dvh] overflow-auto p-3 font-mono text-xs whitespace-pre-wrap">
-            {content.content ?? ""}
-          </pre>
-        ) : (
-          <p className="text-muted-foreground text-sm">Binary file ({formatBytes(entry.size)}). Download it to view.</p>
-        )}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {markdown && text !== undefined ? (
+            <ToggleGroup size="sm" value={[view]} onValueChange={value => setView(value[0] as typeof view)} aria-label="Show">
+              <ToggleGroupItem value="preview">Preview</ToggleGroupItem>
+              <ToggleGroupItem value="source">Source</ToggleGroupItem>
+            </ToggleGroup>
+          ) : <span />}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void downloadFile(repoId, entry.path, refName).catch(caught => onError((caught as Error).message))}
+          >
+            <Download data-icon="inline-start" />Download
+          </Button>
+        </div>
+        <ErrorAlert error={error} className="mb-0" />
+        <div className="-mx-5 min-h-0 flex-1 overflow-y-auto px-5">
+          {!content && !error ? (
+            <div className="grid gap-2 py-2">
+              <Skeleton className="h-4 w-2/3" />
+              <Skeleton className="h-4 w-1/2" />
+              <Skeleton className="h-4 w-3/5" />
+            </div>
+          ) : content && isImage && content.base64 ? (
+            <img
+              src={`data:${mime};base64,${content.base64}`}
+              alt={nameOf(entry.path)}
+              className="bg-card mx-auto max-h-[60dvh] border object-contain"
+            />
+          ) : text !== undefined ? (
+            text.length === 0 ? (
+              <p className="text-muted-foreground border border-dashed px-4 py-8 text-center text-sm/5">This file is empty.</p>
+            ) : markdown && view === "preview" ? (
+              <div className="bg-card border px-5 py-4">
+                <AgentMarkdown text={text} />
+              </div>
+            ) : (
+              <CodeBlock code={text} language={markdown ? "markdown" : LANGUAGES[extOf(entry.path)] ?? "text"} maxHeight={480} />
+            )
+          ) : content ? (
+            <p className="text-muted-foreground border border-dashed px-4 py-8 text-center text-sm/5">
+              This file can't be shown here. Download it to open it.
+            </p>
+          ) : null}
+          {text !== undefined && entry.size > PREVIEW_LIMIT && (
+            <p className="text-muted-foreground mt-2 text-xs/4">Showing the first {formatBytes(PREVIEW_LIMIT)}. Download the file for all of it.</p>
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   );
 }
 
 /**
- * CamelFS repository file browser backed by `/v2/repos/:repoId/ls`, `/files`, and `/write`.
+ * A repository's files, as the first thing in a tab: a `TabIntro` (one sentence and "Upload files"), the folder path
+ * once you're inside a folder, and a table of folders and files (drop files anywhere on it to upload them into the
+ * folder shown). Each upload or delete is saved as a new version of the repository. Backed by
+ * `/v2/repos/:repoId/ls`, `/files` and `/write`.
+ *
+ * `title` (optional) shows above it all, for pages that embed it without their own heading.
  */
 export function RepoBrowser({
   repoId,
   refName = "refs/heads/main",
-  title = "Files",
+  title,
+  intro = "Files your agents read and write. Each upload or delete saves a new version.",
   onChange,
 }: {
   repoId: string;
   refName?: string;
   title?: ReactNode;
+  /** The tab's one sentence, left of Upload files. */
+  intro?: ReactNode;
   onChange?: () => void;
 }) {
   const [dir, setDir] = useState("");
   const [entries, setEntries] = useState<RepoLsEntry[]>();
-  const [commit, setCommit] = useState<string>();
-  const [loading, setLoading] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [uploading, setUploading] = useState(0);
   const [error, setError] = useState<string>();
   const [preview, setPreview] = useState<RepoLsEntry>();
+  const [deleting, setDeleting] = useState<RepoLsEntry>();
   const [dragging, setDragging] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
     setError(undefined);
     try {
       const res = await api<{ commit: string; entries: RepoLsEntry[] }>(
         `/v2/repos/${encodeURIComponent(repoId)}/ls?${new URLSearchParams({ at: refName, recursive: "1" })}`,
       );
       setEntries(res.entries ?? []);
-      setCommit(res.commit);
     } catch (caught) {
-      if ((caught as { status?: number }).status === 404) {
-        setEntries([]);
-      } else {
-        setError((caught as Error).message);
-      }
-    } finally {
-      setLoading(false);
+      if ((caught as { status?: number }).status === 404) setEntries([]);
+      else setError((caught as Error).message);
     }
   }, [repoId, refName]);
 
@@ -189,29 +253,16 @@ export function RepoBrowser({
   async function upload(list: FileList | null) {
     const chosen = [...(list ?? [])];
     if (!chosen.length) return;
-    setUploading(true);
+    setUploading(chosen.length);
     setError(undefined);
     try {
-      const puts = await Promise.all(
-        chosen.map(async file => ({
-          path: joinPath(dir, file.name),
-          base64: await fileToBase64(file),
-        })),
-      );
-      await api(`/v2/repos/${encodeURIComponent(repoId)}/write`, {
-        method: "POST",
-        body: {
-          ref: refName,
-          message: `Upload ${chosen.map(f => f.name).join(", ")}`,
-          puts,
-        },
-      });
+      await uploadFiles(repoId, refName, dir, chosen);
       await load();
       onChange?.();
     } catch (caught) {
       setError((caught as Error).message);
     } finally {
-      setUploading(false);
+      setUploading(0);
     }
   }
 
@@ -241,131 +292,195 @@ export function RepoBrowser({
     if (slash < 0) here.push({ ...entry, path: normalized });
     else folders.set(rest.slice(0, slash), (folders.get(rest.slice(0, slash)) ?? 0) + 1);
   }
+  const sortedFolders = [...folders].sort(([a], [b]) => a.localeCompare(b));
+  here.sort((a, b) => nameOf(a.path).localeCompare(nameOf(b.path)));
   const crumbs = dir ? dir.split("/").filter(Boolean) : [];
+  const empty = !!entries && fileEntries.length === 0;
+  const pick = () => input.current?.click();
+  const uploadButton = (
+    <Button disabled={uploading > 0} onClick={pick}>
+      {uploading ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <Upload data-icon="inline-start" />}
+      {uploadLabel(uploading)}
+    </Button>
+  );
 
   return (
-    <Card
-      className={cn(dragging && "ring-primary ring-2")}
-      onDragOver={(event: DragEvent) => { event.preventDefault(); setDragging(true); }}
-      onDragLeave={() => setDragging(false)}
-      onDrop={(event: DragEvent) => { event.preventDefault(); setDragging(false); void upload(event.dataTransfer.files); }}
+    <div
+      data-slot="repo-browser"
+      className="flex min-w-0 flex-col gap-3"
+      onDragEnter={(event: DragEvent) => { if (event.dataTransfer.types.includes("Files")) setDragging(true); }}
+      onDragOver={(event: DragEvent) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+      onDragLeave={(event: DragEvent) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={(event: DragEvent) => {
+        event.preventDefault();
+        setDragging(false);
+        void upload(event.dataTransfer.files);
+      }}
     >
-      <CardHeader className="flex flex-row items-center justify-between gap-2">
-        <div className="min-w-0">
-          <CardTitle>{title}</CardTitle>
-          {commit && <p className="text-muted-foreground mt-0.5 font-mono text-[11px]">commit {commit.slice(0, 12)}</p>}
+      {title && <div className="text-[15px]/[22px] font-semibold">{title}</div>}
+      <input
+        ref={input}
+        type="file"
+        multiple
+        hidden
+        onChange={event => { void upload(event.target.files); event.target.value = ""; }}
+      />
+      {/* The action waits for the list, and stays out of the way while the empty state carries it. */}
+      <TabIntro className="pb-1" action={entries && !empty ? uploadButton : undefined}>{intro}</TabIntro>
+      {crumbs.length > 0 && (
+        <div className="flex min-h-8 min-w-0 items-center">
+          <Breadcrumb className="min-w-0">
+            <BreadcrumbList>
+              <BreadcrumbItem>
+                {crumbs.length ? (
+                  <BreadcrumbLink render={<button type="button" className="cursor-pointer" />} onClick={() => setDir("")}>All files</BreadcrumbLink>
+                ) : (
+                  <BreadcrumbPage>All files</BreadcrumbPage>
+                )}
+              </BreadcrumbItem>
+              {crumbs.map((crumb, index) => (
+                <Fragment key={index}>
+                  <BreadcrumbSeparator />
+                  <BreadcrumbItem>
+                    {index === crumbs.length - 1 ? (
+                      <BreadcrumbPage className="font-mono">{crumb}</BreadcrumbPage>
+                    ) : (
+                      <BreadcrumbLink
+                        render={<button type="button" className="cursor-pointer font-mono" />}
+                        onClick={() => setDir(crumbs.slice(0, index + 1).join("/"))}
+                      >
+                        {crumb}
+                      </BreadcrumbLink>
+                    )}
+                  </BreadcrumbItem>
+                </Fragment>
+              ))}
+            </BreadcrumbList>
+          </Breadcrumb>
         </div>
-        <input
-          ref={input}
-          type="file"
-          multiple
-          hidden
-          onChange={event => { void upload(event.target.files); event.target.value = ""; }}
-        />
-        <Button size="sm" variant="outline" disabled={uploading} onClick={() => input.current?.click()}>
-          {uploading ? <Loader2 className="animate-spin" /> : <Upload />}Upload
-        </Button>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        <ErrorAlert error={error} />
-        <div className="flex flex-wrap items-center gap-1 font-mono text-xs">
-          <button type="button" className="hover:underline" onClick={() => setDir("")}>/</button>
-          {crumbs.map((crumb, index) => (
-            <span key={index} className="inline-flex items-center gap-1">
-              <ChevronRight className="text-muted-foreground size-3" />
-              <button
-                type="button"
-                className="hover:underline"
-                onClick={() => setDir(crumbs.slice(0, index + 1).join("/"))}
-              >
-                {crumb}
-              </button>
-            </span>
-          ))}
-        </div>
-        {entries && !folders.size && !here.length ? (
-          <p className="text-muted-foreground border border-dashed px-4 py-8 text-center text-sm">
-            No files here. Drop files or click Upload to commit them to this repository.
-          </p>
-        ) : (
-          <div className="bg-card border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead>Size</TableHead>
-                  <TableHead className="hidden sm:table-cell">Hash</TableHead>
-                  <TableHead />
+      )}
+      <ErrorAlert error={error} className="mb-0" />
+      {!entries ? (
+        error ? null : (
+          <TableFrame>
+            {[0, 1, 2].map(row => (
+              <div key={row} className="flex h-11 items-center gap-3 border-b px-3 last:border-b-0">
+                <Skeleton className="size-4" />
+                <Skeleton className="h-4 w-48" />
+              </div>
+            ))}
+          </TableFrame>
+        )
+      ) : empty ? (
+        <EmptyState
+          icon={<FolderOpen />}
+          title="No files yet"
+          action={uploadButton}
+          docs="files"
+          docsLabel="Repositories docs"
+          className={cn(dragging && "border-foreground bg-muted/50")}
+        >
+          {dragging ? "Drop the files to upload them." : "Upload files or drop them here. Agents read and write these same files."}
+        </EmptyState>
+      ) : (
+        <TableFrame className={cn("transition-colors", dragging && "border-foreground")}>
+          <Table>
+            <TableHeader className="max-sm:hidden">
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Name</TableHead>
+                <TableHead numeric>Size</TableHead>
+                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {sortedFolders.map(([name, count]) => (
+                <TableRow key={`dir:${name}`} className="cursor-pointer" onClick={() => setDir(joinPath(dir, name))}>
+                  <TableCell className="max-sm:w-full max-sm:max-w-0">
+                    <button
+                      type="button"
+                      className="group/name focus-visible:ring-ring focus-visible:ring-offset-background flex max-w-full min-w-0 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+                      onClick={event => {
+                        event.stopPropagation();
+                        setDir(joinPath(dir, name));
+                      }}
+                    >
+                      <Folder className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
+                      <TableName className="underline-offset-4 group-hover/name:underline">{name}</TableName>
+                    </button>
+                    <TableMeta className="pl-6 sm:hidden">{count === 1 ? "1 file" : `${count} files`}</TableMeta>
+                  </TableCell>
+                  <TableCell numeric className="text-muted-foreground max-sm:hidden">{count === 1 ? "1 file" : `${count} files`}</TableCell>
+                  {/* Same height as a file row's … button, so every row is 44px or more. */}
+                  <TableCell><span aria-hidden="true" className="block size-7" /></TableCell>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {[...folders].map(([name, count]) => (
-                  <TableRow key={`dir:${name}`} className="cursor-pointer" onClick={() => setDir(joinPath(dir, name))}>
-                    <TableCell>
-                      <span className="inline-flex items-center gap-2 font-medium">
-                        <Folder className="text-muted-foreground size-4" />{name}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-muted-foreground text-xs">{count} {count === 1 ? "file" : "files"}</TableCell>
-                    <TableCell className="hidden sm:table-cell" />
-                    <TableCell />
-                  </TableRow>
-                ))}
-                {here.map(file => (
-                  <TableRow key={file.path}>
-                    <TableCell>
-                      <button
-                        type="button"
-                        className="inline-flex max-w-xs items-center gap-2 text-left hover:underline"
-                        onClick={() => setPreview(file)}
-                      >
-                        <FileIcon path={file.path} />
-                        <span className="truncate font-mono text-xs">{nameOf(file.path)}</span>
-                      </button>
-                    </TableCell>
-                    <TableCell className="text-xs">{formatBytes(file.size)}</TableCell>
-                    <TableCell className="text-muted-foreground hidden font-mono text-xs sm:table-cell">
-                      {file.hash.slice(0, 10)}
-                    </TableCell>
-                    <TableCell className="text-right whitespace-nowrap">
-                      <Button size="icon-sm" variant="ghost" aria-label="Preview" onClick={() => setPreview(file)}>
-                        <Eye />
-                      </Button>
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        aria-label="Download"
-                        onClick={() => void downloadFile(repoId, file.path, refName).catch(caught => setError((caught as Error).message))}
-                      >
-                        <Download />
-                      </Button>
-                      <ConfirmButton
-                        label=""
-                        icon={<Trash2 />}
-                        variant="ghost"
-                        size="xs"
-                        title={`Delete ${nameOf(file.path)}?`}
-                        description="Commits a deletion of this file on the current branch. Previous commits keep their copy."
-                        confirm="Delete"
-                        onConfirm={() => remove(file.path)}
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-        {loading && <div><Loader2 className="text-muted-foreground animate-spin" /></div>}
-      </CardContent>
+              ))}
+              {here.map(file => (
+                <TableRow key={file.path} className="cursor-pointer" onClick={() => setPreview(file)}>
+                  <TableCell className="max-sm:w-full max-sm:max-w-0">
+                    <button
+                      type="button"
+                      className="group/name focus-visible:ring-ring focus-visible:ring-offset-background flex max-w-full min-w-0 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+                      onClick={event => {
+                        event.stopPropagation();
+                        setPreview(file);
+                      }}
+                    >
+                      <FileIcon path={file.path} />
+                      <TableName className="underline-offset-4 group-hover/name:underline">{nameOf(file.path)}</TableName>
+                    </button>
+                    <TableMeta className="pl-6 sm:hidden">{formatBytes(file.size)}</TableMeta>
+                  </TableCell>
+                  <TableCell numeric className="text-muted-foreground max-sm:hidden">{formatBytes(file.size)}</TableCell>
+                  <TableCell className="text-right">
+                    <RowMenu
+                      label={`Actions for ${nameOf(file.path)}`}
+                      items={[
+                        { label: "Preview", icon: <Eye />, onSelect: () => setPreview(file) },
+                        {
+                          label: "Download",
+                          icon: <Download />,
+                          onSelect: () => void downloadFile(repoId, file.path, refName).catch(caught => setError((caught as Error).message)),
+                        },
+                        { label: "Delete file", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(file) },
+                      ]}
+                    />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          {dragging && (
+            <p className="text-foreground border-t px-3 py-2.5 text-[13px]/5 font-medium">
+              Drop to upload into {dir ? <span className="font-mono">{dir}/</span> : "the top folder"}.
+            </p>
+          )}
+        </TableFrame>
+      )}
       {preview && (
         <FilePreviewDialog
           repoId={repoId}
           refName={refName}
           entry={preview}
           onClose={() => setPreview(undefined)}
+          onError={setError}
         />
       )}
-    </Card>
+      <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {deleting ? nameOf(deleting.path) : "this file"}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Agents won't see it any more. Earlier versions keep it, so you can bring it back from the repository's history.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting.path); }}>Delete file</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
   );
 }

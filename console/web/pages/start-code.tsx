@@ -1,270 +1,310 @@
-import { useState, type FormEvent, type ReactNode } from "react";
-import { Check, KeyRound, Loader2, Play } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { AlertCircle, ArrowRight, Check, Info, KeyRound, Loader2 } from "lucide-react";
+import { AgentMarkdown } from "@/components/agent-markdown";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Eyebrow } from "@/components/ui/eyebrow";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { CodeBlock, CopyButton, ErrorAlert, LearnMore } from "@/components/common";
-import { api, canonicalApiOrigin, formatUsd, type AgentSummary, type Billing, type RunRecord } from "@/lib/api";
-import { PLAYGROUND_KEY, userTokens, type Step, type useOnboarding } from "@/lib/onboarding";
+import { CodeBlock, CopyButton, ErrorAlert } from "@/components/common";
+import { SecretReveal } from "@/components/secret-reveal";
+import { useAgentPreviews } from "@/lib/agent-previews";
+import { onStarterCredit, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
+import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, type RunRecord, type StoredMessage } from "@/lib/api";
+import { formatUsd, formatUsdPrecise } from "@/lib/format";
+import { FIRST_AGENT_KEY, PLAYGROUND_KEY } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
 
-/** A checklist that ticks itself off from the account's state; the done mark is the signal-blue success check. */
-export function Checklist({ steps, label }: { steps: Step[]; label: string }) {
-  const done = steps.filter(step => step.done).length;
-  return (
-    <div className="bg-card border p-4" aria-label={label}>
-      <div className="flex items-center justify-between gap-2">
-        <Eyebrow>{label}</Eyebrow>
-        <span className="text-muted-foreground font-mono text-xs">{done}/{steps.length}</span>
-      </div>
-      <ol className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-        {steps.map((step, index) => (
-          <li
-            key={step.id}
-            data-done={step.done || undefined}
-            className={cn("flex items-center gap-2 text-sm", step.done ? "text-foreground" : "text-muted-foreground")}
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "flex size-5 shrink-0 items-center justify-center border font-mono text-[10px]",
-                step.done && "border-[var(--chart-1)] text-[var(--chart-1)]",
-              )}
-            >
-              {step.done ? <Check className="size-3" /> : index + 1}
-            </span>
-            {step.label}
-            <span className="sr-only">{step.done ? " (done)" : " (to do)"}</span>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
+/** Get started's three step bodies: talk to the playground agent, create a key, call an agent from code. */
 
-export function StepCard({
-  n,
-  title,
-  description,
-  done,
-  children,
-}: {
-  n: number;
-  title: string;
-  description?: ReactNode;
-  done?: boolean;
-  children?: ReactNode;
-}) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <span
-            className={cn(
-              "flex size-5 items-center justify-center border font-mono text-[10px]",
-              done && "border-[var(--chart-1)] text-[var(--chart-1)]",
-            )}
-          >
-            {done ? <Check className="size-3" aria-label="done" /> : n}
-          </span>
-          {title}
-        </CardTitle>
-        {description && <CardDescription>{description}</CardDescription>}
-      </CardHeader>
-      {children && <CardContent className="flex flex-col gap-3">{children}</CardContent>}
-    </Card>
-  );
-}
+const LINK = "text-foreground underline underline-offset-4";
 
-/** Quickstart snippets targeting CamelRun v2 (`/v2/*`) and `cr_live_*` keys. */
-export function snippets(url: string, key?: string) {
-  const env = `export CAMELRUN_API_KEY=${key ?? "cr_live_...   # create a key in step 2"}`;
-  return {
-    install: {
-      typescript: env,
-      python: `pip install httpx\n${env}`,
-      rest: env,
-    },
-    typescript: `// agent.mjs: run with node agent.mjs
-const BASE = "${url}";
-const headers = {
-  Authorization: \`Bearer \${process.env.CAMELRUN_API_KEY}\`,
-  "Content-Type": "application/json",
-};
-
-// Upsert a keyed durable agent (uses azure/gpt-6-luna automatically on starter credit)
-const agentRes = await fetch(\`\${BASE}/v2/agents/quickstart\`, {
-  method: "PUT",
-  headers,
-  body: JSON.stringify({
-    instructions: "You are a concise assistant.",
-    builtins: ["files", "web_fetch"],
-  }),
-});
-const agent = await agentRes.json();
-if (!agentRes.ok) throw new Error(agent.error?.message ?? \`HTTP \${agentRes.status}\`);
-
-// Run a turn and wait for the completed result
-const runRes = await fetch(\`\${BASE}/v2/agents/\${agent.id}/runs\`, {
-  method: "POST",
-  headers,
-  body: JSON.stringify({
-    prompt: "Write a haiku about durable agents.",
-    wait: true,
-  }),
-});
-const run = await runRes.json();
-if (!runRes.ok || run.error) throw new Error(run.error?.message ?? \`HTTP \${runRes.status}\`);
-
-console.log(run.text);`,
-    python: `# agent.py: run with python agent.py
-import os, httpx
-
-BASE = "${url}"
-headers = {"Authorization": f"Bearer {os.environ['CAMELRUN_API_KEY']}"}
-
-with httpx.Client(base_url=BASE, headers=headers, timeout=120) as client:
-    agent_res = client.put("/v2/agents/quickstart", json={
-        "instructions": "You are a concise assistant.",
-        "builtins": ["files", "web_fetch"],
-    })
-    agent_res.raise_for_status()
-    agent = agent_res.json()
-
-    run_res = client.post(f"/v2/agents/{agent['id']}/runs", json={
-        "prompt": "Write a haiku about durable agents.",
-        "wait": True,
-    })
-    run_res.raise_for_status()
-    run = run_res.json()
-    if run.get("error"):
-        raise SystemExit(run["error"]["message"])
-    print(run["text"])`,
-    rest: `BASE=${url}; AUTH="Authorization: Bearer $CAMELRUN_API_KEY"
-
-# Upsert a keyed durable agent (uses azure/gpt-6-luna automatically on starter credit)
-curl -sS -X PUT $BASE/v2/agents/quickstart -H "$AUTH" -H "Content-Type: application/json" \\
-  -d '{"instructions": "You are a concise assistant.", "builtins": ["files", "web_fetch"]}' | jq .
-
-# Send a prompt and wait for completion
-curl -sS -X POST $BASE/v2/agents/quickstart/runs -H "$AUTH" -H "Content-Type: application/json" \\
-  -d '{"prompt": "Write a haiku about durable agents.", "wait": true}' | jq -r '.text // .error.message'`,
-  };
-}
-
-export const PLAYGROUND_PROMPT = "In three short sentences, explain what a durable agent is. Then write a haiku about one.";
-
-export function playgroundDescription(billing?: Billing): ReactNode {
-  const starterOnly = !!billing && billing.balanceUsd <= 0 && (billing.starterCreditUsd ?? 0) > 0;
-  if (starterOnly) {
-    const model = billing.starterCreditModel ?? "azure/gpt-6-luna";
-    return (
-      <>
-        No code: runs on <span className="font-mono">{model}</span> with your{" "}
-        <span className="font-mono">{formatUsd(billing.starterCreditUsd ?? 0)}</span> starter credit (hundreds of runs, no card needed).
-      </>
-    );
-  }
+/** "Add credit or use your own model key to run models.", with both ways out as links. */
+function CreditWays() {
   return (
     <>
-      No code: runs your prompt on a durable agent keyed <span className="font-mono">playground</span> on your account&apos;s default model.
+      <Link className={LINK} to="settings/billing?add=credit">Add credit</Link> or{" "}
+      <Link className={LINK} to="settings/models">use your own model key</Link> to run models.
     </>
   );
 }
 
-export function Playground({
-  billing,
-  agents,
-  onRan,
-}: {
-  billing?: Billing;
-  agents?: AgentSummary[];
-  onRan: () => void;
-}) {
-  const [draft, setDraft] = useState(PLAYGROUND_PROMPT);
-  const [busy, setBusy] = useState(false);
-  const [reply, setReply] = useState<string>();
-  const [agentId, setAgentId] = useState<string>();
-  const [error, setError] = useState<string>();
-  const starterOnly = !!billing && billing.balanceUsd <= 0 && (billing.starterCreditUsd ?? 0) > 0;
-  const starterModel = billing?.starterCreditModel ?? "azure/gpt-6-luna";
+function runError(error: unknown): ReactNode {
+  const code = error instanceof ApiError ? error.code : (error as { code?: string } | null)?.code;
+  if (code === "insufficient_credits") return <>You&apos;re out of credit. <CreditWays /></>;
+  const message = (error as { message?: string } | null)?.message;
+  return message ? `The agent couldn't answer: ${message}` : "The agent couldn't answer. Try again.";
+}
 
-  async function run(event: FormEvent) {
-    event.preventDefault();
+// ---- Step 1: talk to an agent
+
+/** The composer starts with the first; the chips offer the others, and send on a click. */
+export const STARTERS = ["Explain what you are in two sentences", "Write a haiku about agents that remember", "Tell me a fun fact about camels"];
+export const FOLLOW_UP = "What did I just ask you?";
+
+interface Exchange {
+  id: number;
+  prompt: string;
+  reply?: string;
+  error?: ReactNode;
+  costUsd?: number;
+}
+
+/** The latest prompt and its reply in an agent's history (the last reply, and the message that asked for it). */
+export function lastExchange(messages: StoredMessage[]): Exchange | undefined {
+  const said = messages.filter(message =>
+    (message.role === "user" || message.role === "assistant") && !!message.content?.text?.trim());
+  for (let at = said.length - 1; at > 0; at--) {
+    if (said[at].role !== "assistant") continue;
+    for (let before = at - 1; before >= 0; before--) {
+      const prompt = said[before];
+      if (prompt.role === "user") return { id: prompt.seq, prompt: prompt.content.text!, reply: said[at].content.text! };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+export type PlaygroundChat = ReturnType<typeof usePlayground>;
+
+/**
+ * Step 1's conversation with the account's `playground` agent (created on the first message). It lives with the page,
+ * not the step, so closing and reopening step 1 keeps it. With nothing said yet on this page, `loadLast` reads the
+ * playground's last exchange once (one history read), so a reload or a later visit still shows what was said.
+ */
+export function usePlayground({ agents, billing, onRan, onSettled }: {
+  agents?: AgentSummary[];
+  /** On starter credit, the playground is made on the one model that credit pays for. */
+  billing?: Billing;
+  /** A run started or finished: the steps can be read again. */
+  onRan: () => void;
+  /** The run finished (or failed) and what it cost is charged: the credit can be read again. */
+  onSettled?: () => void;
+}) {
+  const [draft, setDraft] = useState(STARTERS[0]);
+  const [exchanges, setExchanges] = useState<Exchange[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [agentId, setAgentId] = useState<string>();
+  const playgroundId = agentId ?? agents?.find(agent => agent.key === PLAYGROUND_KEY)?.id;
+  const said = useRef(0);
+  said.current = exchanges.length;
+  const read = useRef<string | undefined>(undefined);
+
+  const loadLast = useCallback(() => {
+    if (!playgroundId || said.current > 0 || read.current === playgroundId) return;
+    read.current = playgroundId;
+    void (async () => {
+      try {
+        const history = await api<{ messages: StoredMessage[] }>(
+          `/v2/agents/${encodeURIComponent(playgroundId)}/history?before=latest&limit=10`,
+        );
+        const last = lastExchange(history.messages ?? []);
+        if (!last) return;
+        setExchanges(list => (list.length ? list : [last]));
+        setAgentId(id => id ?? playgroundId);
+        // The starter prompt was for a first message; after one, the box starts empty.
+        setDraft(text => (text === STARTERS[0] ? "" : text));
+      } catch {
+        // Step 1 still works without it: only the earlier messages aren't shown.
+      }
+    })();
+  }, [playgroundId]);
+
+  async function send(text: string) {
+    const prompt = text.trim();
+    if (!prompt || busy) return;
+    const id = Date.now();
+    const update = (patch: Partial<Exchange>) =>
+      setExchanges(list => list.map(exchange => (exchange.id === id ? { ...exchange, ...patch } : exchange)));
     setBusy(true);
-    setError(undefined);
-    setReply(undefined);
+    setDraft("");
+    setExchanges(list => [...list, { id, prompt }]);
     try {
-      let id = agents?.find(agent => agent.key === PLAYGROUND_KEY)?.id;
-      if (!id) {
+      let agent = playgroundId;
+      if (!agent) {
         const created = await api<{ id: string }>(`/v2/agents/${PLAYGROUND_KEY}`, {
           method: "PUT",
           body: {
-            ...(starterOnly ? { model: starterModel } : {}),
+            ...(billing && onStarterCredit(billing) ? { model: billing.starterCreditModel ?? STARTER_MODEL } : {}),
             instructions: "You are a friendly, concise assistant answering in the camelRun console's playground.",
             builtins: [],
           },
         });
-        id = created.id;
+        agent = created.id;
       }
-      setAgentId(id);
-      let record = await api<RunRecord>(`/v2/agents/${encodeURIComponent(id)}/runs`, {
-        method: "POST",
-        body: { prompt: draft.trim(), wait: true },
-      });
+      setAgentId(agent);
+      const runs = `/v2/agents/${encodeURIComponent(agent)}/runs`;
+      let record = await api<RunRecord>(runs, { method: "POST", body: { prompt, wait: true } });
       onRan();
       while (record.status === "queued" || record.status === "running") {
         await new Promise(resolve => setTimeout(resolve, 1000));
-        record = await api<RunRecord>(`/v2/agents/${encodeURIComponent(id)}/runs/${encodeURIComponent(record.id)}`);
+        record = await api<RunRecord>(`${runs}/${encodeURIComponent(record.id)}`);
       }
-      if (record.error) setError(record.error.message);
-      if (!record.error || record.text) setReply(record.text ?? "");
+      update({
+        reply: record.error && !record.text ? undefined : record.text ?? "",
+        error: record.error ? runError(record.error) : undefined,
+        costUsd: record.usage?.costUsd,
+      });
+      if (record.error) setDraft(current => current || prompt);
       onRan();
+      onSettled?.();
     } catch (caught) {
-      setError((caught as Error).message);
+      update({ error: runError(caught) });
+      setDraft(current => current || prompt);
     } finally {
       setBusy(false);
     }
   }
 
+  return { draft, setDraft, exchanges, busy, agentId, send, loadLast };
+}
+
+/**
+ * Step 1: a small chat with the playground agent. Replies render with the agent chat's markdown. After the first reply
+ * a follow-up chip shows that the agent remembers.
+ */
+export function Playground({ chat, billing, onContinue }: {
+  chat: PlaygroundChat;
+  billing?: Billing;
+  /** Shown once the agent has replied here: closes this step and opens the next. */
+  onContinue?: () => void;
+}) {
+  const { draft, setDraft, exchanges, busy, agentId, send, loadLast } = chat;
+  const replied = exchanges.some(exchange => exchange.reply !== undefined);
+  const followedUp = exchanges.some(exchange => exchange.prompt === FOLLOW_UP);
+  // Starter credit still pays for the playground's model.
+  const onStarter = !!billing && onStarterCredit(billing);
+  const noCredit = !!billing && billing.balanceUsd <= 0 && !onStarter;
+  const last = exchanges.at(-1);
+  // Opening the step (again, or after a reload) shows the last thing said to the playground.
+  useEffect(() => loadLast(), [loadLast]);
+
+  const chips = !replied ? STARTERS.slice(1) : followedUp ? [] : [FOLLOW_UP];
+
   return (
-    <form onSubmit={run} className="flex flex-col gap-3">
-      <Label htmlFor="playground-prompt" className="sr-only">Prompt</Label>
-      <Textarea id="playground-prompt" rows={3} value={draft} onChange={event => setDraft(event.target.value)} />
-      <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" disabled={busy || !draft.trim()}>
-          {busy ? <Loader2 className="animate-spin" /> : <Play />}
-          {busy ? "Running…" : "Run"}
-        </Button>
-        {agentId && <Link className="text-sm underline underline-offset-4" to={`agents/${agentId}`}>Open the agent</Link>}
-      </div>
-      <ErrorAlert error={error} title="The run failed" className="mb-0" />
-      {reply !== undefined && (
-        <div className="bg-muted border p-3" aria-live="polite">
-          <Eyebrow>REPLY</Eyebrow>
-          <p className="mt-2 text-sm whitespace-pre-wrap">{reply || "(no text)"}</p>
+    <div className="flex flex-col gap-4">
+      {exchanges.length > 0 && (
+        <div className="flex flex-col gap-5" aria-live="polite">
+          {exchanges.map(exchange => (
+            <div key={exchange.id} className="flex flex-col gap-3">
+              <div className="flex justify-end">
+                <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm">
+                  <div className="text-muted-foreground mb-1 text-[11px] font-medium">You</div>
+                  <div className="whitespace-pre-wrap">{exchange.prompt}</div>
+                </div>
+              </div>
+              {exchange.reply !== undefined ? (
+                <div className="flex flex-col gap-2">
+                  <AgentMarkdown text={exchange.reply || "(No text in this reply.)"} />
+                  {exchange === last && !!exchange.costUsd && (
+                    <p className="text-muted-foreground text-xs">
+                      This reply cost <span className="font-mono">{formatUsdPrecise(exchange.costUsd)}</span>
+                      {billing && (onStarter
+                        ? <> from your <span className="font-mono">{formatUsd(starterCredit(billing))}</span> of starter credit</>
+                        : <> from your <span className="font-mono">{formatUsd(billing.balanceUsd)}</span> credit</>)}.
+                    </p>
+                  )}
+                </div>
+              ) : exchange.error ? (
+                <p role="alert" className="text-destructive flex items-start gap-2 text-[13px]/5">
+                  <AlertCircle aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                  <span>{exchange.error}</span>
+                </p>
+              ) : (
+                <p className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
+                  <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+                  Working…
+                </p>
+              )}
+            </div>
+          ))}
         </div>
       )}
-    </form>
+
+      {chips.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          {chips.map(chip => (
+            <Button key={chip} type="button" variant="outline" size="sm" disabled={busy} onClick={() => void send(chip)}>
+              {chip}
+            </Button>
+          ))}
+          {replied && <span className="text-muted-foreground text-[13px]/5">Agents remember. Try a follow-up.</span>}
+        </div>
+      )}
+
+      {noCredit && (
+        <p className="text-muted-foreground flex items-start gap-2 text-[13px]/5">
+          <Info aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+          <span><CreditWays /></span>
+        </p>
+      )}
+
+      <form
+        className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-background border transition-[border-color,box-shadow]"
+        onSubmit={(event: FormEvent) => {
+          event.preventDefault();
+          void send(draft);
+        }}
+      >
+        <label htmlFor="start-message" className="sr-only">Message</label>
+        <Textarea
+          id="start-message"
+          rows={2}
+          value={draft}
+          placeholder="Message the agent…"
+          onChange={event => setDraft(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void send(draft);
+            }
+          }}
+          className="min-h-14 rounded-none border-0 bg-transparent px-3 pt-2.5 pb-1 focus-visible:ring-0 dark:bg-transparent"
+        />
+        <div className="flex justify-end px-3 pb-2.5">
+          <Button type="submit" disabled={busy || !draft.trim()}>
+            {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
+            Send
+          </Button>
+        </div>
+      </form>
+
+      {replied && (agentId || onContinue) && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {agentId ? (
+            <Link className="text-muted-foreground hover:text-foreground text-[13px]/5 underline underline-offset-4" to={`agents/${agentId}`}>
+              Open the full chat
+            </Link>
+          ) : <span />}
+          {onContinue && (
+            <Button type="button" variant="outline" onClick={onContinue}>
+              Continue
+              <ArrowRight data-icon="inline-end" />
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
-function CreateKey({ count, created, onCreated }: { count: number; created?: string; onCreated: (token: string) => void }) {
-  const [name, setName] = useState("Quickstart");
+// ---- Step 2: create an API key
+
+/** One button: a key named "Quickstart". The key is shown once, here, and filled into step 3's code. */
+export function CreateKey({ count, created, onCreated, onContinue }: {
+  /** Keys the account already has. */
+  count: number;
+  created?: string;
+  onCreated: (token: string) => void;
+  /** Moves on to step 3: after creating a key, or to use a key the account already has. */
+  onContinue: () => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
-  async function create(event: FormEvent) {
-    event.preventDefault();
+  async function create() {
     setBusy(true);
     setError(undefined);
     try {
-      const res = await api<{ token: string }>("/v2/tokens", { method: "POST", body: { name: name.trim() } });
+      const res = await api<{ token: string }>("/v2/tokens", { method: "POST", body: { name: "Quickstart" } });
       onCreated(res.token);
     } catch (caught) {
       setError((caught as Error).message);
@@ -275,136 +315,239 @@ function CreateKey({ count, created, onCreated }: { count: number; created?: str
 
   if (created) {
     return (
-      <div className="bg-card border-foreground/40 border p-3">
-        <div className="flex items-center justify-between gap-2">
-          <Eyebrow>SHOWN ONCE</Eyebrow>
-          <CopyButton value={created} label="Copy key" />
+      <div className="flex flex-col gap-4">
+        <SecretReveal value={created} docs="authentication" docsLabel="API keys docs">
+          Keep it on your server, never in a browser or app.
+        </SecretReveal>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <Button type="button" variant="outline" onClick={onContinue}>
+            Continue
+            <ArrowRight data-icon="inline-end" />
+          </Button>
+          <span className="text-muted-foreground text-[13px]/5">It&apos;s filled into step 3&apos;s code until you leave this page.</span>
         </div>
-        <code className="mt-1 block font-mono text-xs leading-relaxed break-all">{created}</code>
-        <p className="text-muted-foreground mt-2 text-xs">
-          It&apos;s filled into the code below until you leave this page. Keep it on your backend: never ship it to a browser or mobile app.
-        </p>
       </div>
     );
   }
 
   return (
-    <form onSubmit={create} className="flex flex-col gap-2">
-      <ErrorAlert error={error} className="mb-0" />
-      <div className="flex flex-wrap items-end gap-2">
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="start-key-name">Key name</Label>
-          <Input id="start-key-name" className="w-56" value={name} onChange={event => setName(event.target.value)} />
-        </div>
-        <Button type="submit" disabled={busy || !name.trim()}>
-          {busy ? <Loader2 className="animate-spin" /> : <KeyRound />}Create API key
-        </Button>
-      </div>
+    <div className="flex flex-col gap-3">
+      <ErrorAlert error={error} title="The key wasn't created" className="mb-0" />
       {count > 0 && (
-        <p className="text-muted-foreground text-xs">
-          You have {count} key{count === 1 ? "" : "s"} already (<Link className="underline underline-offset-4" to="tokens">API keys</Link>). A key is shown only when created, so make one here to have it filled in below.
-        </p>
+        <p className="text-[13px]/5">Keys are only shown once, so create one here to fill in the code below.</p>
       )}
-    </form>
-  );
-}
-
-export function CodePath({
-  billing,
-  onboarding,
-  onBillingChange,
-}: {
-  billing?: Billing;
-  onboarding: ReturnType<typeof useOnboarding>;
-  onBillingChange?: () => void;
-}) {
-  const [key, setKey] = useState<string>();
-  const url = canonicalApiOrigin();
-  const code = snippets(url, key);
-  const [tryStep, keyStep, codeStep] = onboarding.code;
-  const reload = () => {
-    void onboarding.agents.reload();
-    void onboarding.usage.reload();
-    onBillingChange?.();
-  };
-
-  return (
-    <div className="flex flex-col gap-4">
-      <Checklist label="YOUR FIRST AGENT" steps={onboarding.code} />
-      <StepCard
-        n={1}
-        title={tryStep.label}
-        done={tryStep.done}
-        description={playgroundDescription(billing)}
-      >
-        <Playground billing={billing} agents={onboarding.agentList} onRan={reload} />
-      </StepCard>
-      <StepCard
-        n={2}
-        title={keyStep.label}
-        done={!!key || keyStep.done}
-        description={<>Your application uses a <span className="font-mono">cr_live_*</span> key to create and run agents. <LearnMore page="authentication" /></>}
-      >
-        <CreateKey
-          count={userTokens(onboarding.tokenList).length}
-          created={key}
-          onCreated={token => {
-            setKey(token);
-            void onboarding.tokens.reload();
-          }}
-        />
-      </StepCard>
-      <StepCard
-        n={3}
-        title={codeStep.label}
-        done={codeStep.done}
-        description="Every agent is addressed by key via PUT /v2/agents/:key. Run it again and the agent remembers its full conversation and Git-backed workspace."
-      >
-        <Tabs defaultValue="typescript">
-          <TabsList>
-            <TabsTrigger value="typescript">TypeScript</TabsTrigger>
-            <TabsTrigger value="python">Python</TabsTrigger>
-            <TabsTrigger value="rest">curl</TabsTrigger>
-          </TabsList>
-          <TabsContent value="typescript" className="flex min-w-0 flex-col gap-3 pt-3">
-            <CodeBlock language="shell" code={code.install.typescript} />
-            <CodeBlock language="ts" code={code.typescript} />
-          </TabsContent>
-          <TabsContent value="python" className="flex min-w-0 flex-col gap-3 pt-3">
-            <CodeBlock language="shell" code={code.install.python} />
-            <CodeBlock language="python" code={code.python} />
-          </TabsContent>
-          <TabsContent value="rest" className="flex min-w-0 flex-col gap-3 pt-3">
-            <CodeBlock language="shell" code={code.install.rest} />
-            <CodeBlock language="shell" code={code.rest} />
-          </TabsContent>
-        </Tabs>
-      </StepCard>
-      <NextSteps />
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="lg" disabled={busy} onClick={() => void create()}>
+          {busy ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <KeyRound data-icon="inline-start" />}
+          Create API key
+        </Button>
+        {count > 0 && (
+          <Button type="button" size="lg" variant="outline" onClick={onContinue}>Use a key I already have</Button>
+        )}
+      </div>
+      <p className="text-muted-foreground text-xs/4">
+        It&apos;s named Quickstart. Rename or revoke it any time in{" "}
+        <Link className={LINK} to="settings/api-keys">API keys</Link>.
+      </p>
     </div>
   );
 }
 
-export function NextSteps({ children }: { children?: ReactNode }) {
+// ---- Step 3: call your agent from code
+
+/**
+ * The quickstart in three languages, each at most 12 lines, matching docs/quickstart.md: `CAMELRUN_API_KEY`, a PUT
+ * that creates the agent, then a run that waits for the reply. Lines stay under about 88 characters so step 3's code
+ * shows whole on desktop (a real key makes the curl's first line about 90). No comment lines: pasted into zsh, `# …`
+ * prints "command not found". Failures print the API's error instead of `null`. TypeScript and Python read the key
+ * from the environment; `commands` holds the line that sets it and runs the file.
+ */
+export function snippets(origin: string, key?: string) {
+  const apiKey = key ?? "cr_live_...";
+  const agent = `${origin}/v2/agents/${FIRST_AGENT_KEY}`;
+  const instructions = "You are a concise assistant.";
+  const prompt = "Say hello.";
+  return {
+    curl: [
+      `export CAMELRUN_API_KEY=${apiKey}`,
+      `AGENT=${agent}`,
+      'AUTH="Authorization: Bearer $CAMELRUN_API_KEY"',
+      'JSON="Content-Type: application/json"',
+      "",
+      `curl -sS --fail-with-body -X PUT $AGENT -H "$AUTH" -H "$JSON" \\`,
+      `  -d '{"instructions": "${instructions}"}' > /dev/null &&`,
+      `curl -sS $AGENT/runs -H "$AUTH" -H "$JSON" \\`,
+      `  -d '{"prompt": "${prompt}", "wait": true}' | jq -r '.text // .error.message'`,
+    ].join("\n"),
+    // .mts runs as an ES module, so top-level await works under tsx (or Node 22.18+ on its own).
+    typescript: [
+      `const agent = "${agent}";`,
+      "const auth = `Bearer ${process.env.CAMELRUN_API_KEY}`;",
+      'const headers = { Authorization: auth, "Content-Type": "application/json" };',
+      "const call = async (url: string, method: string, body: object) => {",
+      "  const res = await fetch(url, { method, headers, body: JSON.stringify(body) });",
+      "  return res.ok ? res.json() : Promise.reject(new Error(await res.text()));",
+      "};",
+      "",
+      `await call(agent, "PUT", { instructions: "${instructions}" });`,
+      `const run = await call(\`\${agent}/runs\`, "POST", { prompt: "${prompt}", wait: true });`,
+      "console.log(run.text);",
+    ].join("\n"),
+    // Standard library only: nothing to install. urlopen raises on an error answer. It names its User-Agent:
+    // run.camelai.com refuses urllib's default one (Cloudflare error 1010).
+    python: [
+      "import json, os, urllib.request",
+      "",
+      `agent = "${agent}"`,
+      `headers = {"Authorization": f"Bearer {os.environ['CAMELRUN_API_KEY']}",`,
+      '           "Content-Type": "application/json", "User-Agent": "camelrun-quickstart"}',
+      "",
+      "def call(url, method, body):",
+      "    req = urllib.request.Request(url, json.dumps(body).encode(), headers, method=method)",
+      "    return json.load(urllib.request.urlopen(req))",
+      "",
+      `call(agent, "PUT", {"instructions": "${instructions}"})`,
+      `print(call(f"{agent}/runs", "POST", {"prompt": "${prompt}", "wait": True})["text"])`,
+    ].join("\n"),
+    commands: {
+      typescript: `CAMELRUN_API_KEY=${apiKey} npx tsx agent.mts`,
+      python: `CAMELRUN_API_KEY=${apiKey} python3 agent.py`,
+    },
+  };
+}
+
+/**
+ * How to run a saved file: one terminal line with the key in it, and its own copy button. With a real key the line is
+ * about 100 characters, so it wraps rather than hiding its end.
+ */
+function RunCommand({ file, command }: { file: string; command: string }) {
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>What&apos;s next</CardTitle>
-        <CardDescription>
-          Explore the rest of the camelRun v2 documentation, or read it in Markdown at <a className="underline underline-offset-4" href="/llms.txt">/llms.txt</a>.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <ul className="grid gap-2 text-sm sm:grid-cols-2">
-          {children}
-          <li><LearnMore page="tools">Tools</LearnMore>: custom webhooks, MCP servers and built-in suites</li>
-          <li><LearnMore page="channels">Channels</LearnMore>: Slack, email and HTTP inbound triggers</li>
-          <li><LearnMore page="definitions">Definitions</LearnMore>: reusable configuration slugs for agents</li>
-          <li><LearnMore page="models-and-keys">Models and keys</LearnMore>: choose a model, or bring your own key</li>
-          <li><LearnMore page="pricing">Pricing</LearnMore>: prepaid credits and metered usage</li>
-          <li><LearnMore page="production">Production checklist</LearnMore></li>
-        </ul>
-      </CardContent>
-    </Card>
+    <div className="flex flex-col gap-1.5">
+      <p className="text-muted-foreground text-[13px]/5">
+        Save it as <code className="text-foreground font-mono text-xs">{file}</code>, then run:
+      </p>
+      <div className="bg-muted flex min-h-9 w-full max-w-full min-w-0 items-start gap-2 border py-0.5 pr-0.5 pl-3.5 [contain:inline-size]">
+        <code className="min-w-0 flex-1 py-1.5 font-mono text-xs/5 break-all">{command}</code>
+        <CopyButton value={command} label="Copy command" className="hover:bg-accent" />
+      </div>
+    </div>
+  );
+}
+
+/** Step 3's code in 12px: at 13px a real key pushes the curl's first line past the box on desktop. */
+const SNIPPET = "[&_pre]:text-xs/5";
+
+/** Pill tabs over one snippet, then a live line that turns into the result once the code runs the agent. */
+export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true }: {
+  /** The key created in step 2 on this page, if any. */
+  apiKey?: string;
+  hasKeys: boolean;
+  done: boolean;
+  /** The agent the code ran (see `codeAgent`). */
+  agent?: AgentSummary;
+  /** The run was seen arriving from the snippet (see `RunResult`). */
+  fromCode?: boolean;
+}) {
+  const code = snippets(canonicalApiOrigin(), apiKey);
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="text-[13px]/5">
+        <p>
+          It creates an agent named <code className="font-mono text-xs">{FIRST_AGENT_KEY}</code> and sends it a message. Run it
+          again and the agent still remembers the first time.
+        </p>
+        {!apiKey && (
+          <p className="text-muted-foreground mt-1">
+            {hasKeys
+              ? <>Put one of your keys where it says <code className="font-mono text-xs">cr_live_...</code></>
+              : "Create a key in step 2 and it's filled in here."}
+          </p>
+        )}
+      </div>
+      <Tabs defaultValue="curl" className="min-w-0 gap-3">
+        <TabsList aria-label="Language">
+          <TabsTrigger value="curl">curl</TabsTrigger>
+          <TabsTrigger value="typescript">TypeScript</TabsTrigger>
+          <TabsTrigger value="python">Python</TabsTrigger>
+        </TabsList>
+        <TabsContent value="curl" className="flex min-w-0 flex-col gap-3">
+          <CodeBlock code={code.curl} language="terminal" className={SNIPPET} />
+          <p className="text-muted-foreground text-[13px]/5">
+            Paste it into a terminal. It prints the reply with <code className="text-foreground font-mono text-xs">jq</code>.
+          </p>
+        </TabsContent>
+        <TabsContent value="typescript" className="flex min-w-0 flex-col gap-3">
+          <CodeBlock code={code.typescript} filename="agent.mts" language="typescript" className={SNIPPET} />
+          <RunCommand file="agent.mts" command={code.commands.typescript} />
+        </TabsContent>
+        <TabsContent value="python" className="flex min-w-0 flex-col gap-3">
+          <CodeBlock code={code.python} filename="agent.py" language="python" className={SNIPPET} />
+          <RunCommand file="agent.py" command={code.commands.python} />
+        </TabsContent>
+      </Tabs>
+      <RunListener done={done} agent={agent} fromCode={fromCode} />
+    </div>
+  );
+}
+
+/** Past this long with no run, the waiting line says what to check. */
+const STUCK_MS = 45_000;
+
+function RunListener({ done, agent, fromCode }: { done: boolean; agent?: AgentSummary; fromCode: boolean }) {
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    if (done) return;
+    const timer = setTimeout(() => setStuck(true), STUCK_MS);
+    return () => clearTimeout(timer);
+  }, [done]);
+  return (
+    <div role="status" aria-live="polite">
+      {done && agent ? (
+        <RunResult agent={agent} fromCode={fromCode} />
+      ) : (
+        <>
+          <p className="text-muted-foreground flex min-h-8 items-center gap-2.5 text-[13px]/5">
+            <span aria-hidden="true" className="bg-chart-1 size-1.5 shrink-0 motion-safe:animate-pulse" />
+            Waiting for a run from your code…
+          </p>
+          {stuck && (
+            <p className="text-muted-foreground pl-4 text-[13px]/5">
+              Nothing yet? Check your terminal for an error. If it says the key is invalid, create a new one in step 2.
+            </p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * What step 3 waited for: the agent the code ran, its latest reply (one history read), and the way to it. Without
+ * `fromCode` (no run was seen arriving, and it isn't the snippet's agent) it only claims the agent ran most recently.
+ * `primary` makes Open agent the view's one primary action, as on the finished page.
+ */
+export function RunResult({ agent, fromCode = true, primary = false }: { agent: AgentSummary; fromCode?: boolean; primary?: boolean }) {
+  const previews = useAgentPreviews([agent]);
+  const reply = previews[agent.id];
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-3 text-[13px]/5">
+      <span className="flex min-w-0 flex-1 basis-60 items-start gap-2">
+        <Check aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+        <span className="min-w-0">
+          {fromCode
+            ? <>Your code ran <span className="font-mono">{agent.key}</span></>
+            : <><span className="font-mono">{agent.key}</span> ran most recently</>}
+          {reply ? <span className="text-muted-foreground line-clamp-2">{reply}</span> : "."}
+        </span>
+      </span>
+      <Button
+        variant={primary ? "default" : "outline"}
+        size={primary ? "default" : "sm"}
+        className="max-sm:ml-6"
+        render={<Link to={`agents/${agent.id}`} />}
+      >
+        Open agent
+      </Button>
+    </div>
   );
 }

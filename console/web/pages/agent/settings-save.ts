@@ -1,0 +1,112 @@
+import { api as defaultApi, ApiError, type AgentDetail, type BuiltinSuite } from "@/lib/api";
+
+/**
+ * Saving an agent's settings without losing anything the form doesn't show.
+ *
+ * How the API updates an agent (v2/worker/src/index.ts, agent-do.ts `initAgent`, tenant-do.ts
+ * `authorizeAndPrepareAgent`):
+ * - `PUT /v2/agents/:key` merges: every field the body leaves out keeps its stored value (`incoming.x ?? existing.x`),
+ *   and a definition is only applied when the body names one. So a PUT that carries just the changed
+ *   `instructions` / `builtins` is safe. It must go to the agent's key, never its id: the path segment is written back
+ *   as the agent's key. It has no "is it busy?" check, and a PUT for an unknown key creates a new agent, so the agent
+ *   is read first to make sure it still exists.
+ * - It never carries `tools` or `mcpServers`: reads redact their headers ("***"), so sending them back would
+ *   overwrite real secrets. Nor `model`: a PUT skips the engine's model switch, so the model goes through
+ *   `PATCH /v2/agents/:id/model`, which also refuses while a run is active and checks `expectedModel`.
+ * - The spend limit goes through `PATCH /v2/agents/:id/spend-limit` (idle only, checks the expected value).
+ *
+ * Order: the two PATCHes first (they're the ones a busy agent refuses), then the PUT. The first failure stops the
+ * save; whatever saved before it stays saved and is reported.
+ */
+
+export type SettingsField = "model" | "spendLimitUsd" | "instructions" | "builtins";
+
+/** The fields a person changed, already parsed. Leave a field out when it's unchanged. */
+export interface AgentEdits {
+  model?: string;
+  spendLimitUsd?: number;
+  instructions?: string;
+  builtins?: BuiltinSuite[];
+}
+
+export interface SaveStep {
+  fields: SettingsField[];
+  method: "PATCH" | "PUT";
+  path: string;
+  body: Record<string, unknown>;
+}
+
+export interface SaveResult {
+  saved: SettingsField[];
+  failed?: { fields: SettingsField[]; error: Error };
+}
+
+type AgentForSave = Pick<AgentDetail, "id" | "key" | "model" | "spendLimitUsd" | "instructions" | "builtins">;
+
+/** Same tools, whatever the order or repeats. */
+const sameTools = (a: readonly string[], b: readonly string[]) => {
+  const left = new Set(a);
+  const right = new Set(b);
+  return left.size === right.size && [...left].every(tool => right.has(tool));
+};
+
+/** Only the edits that differ from what the agent has now. */
+export function changedEdits(agent: AgentForSave, edits: AgentEdits): AgentEdits {
+  const out: AgentEdits = {};
+  const model = edits.model?.trim();
+  if (model && model !== agent.model) out.model = model;
+  if (edits.spendLimitUsd !== undefined && edits.spendLimitUsd !== agent.spendLimitUsd) out.spendLimitUsd = edits.spendLimitUsd;
+  if (edits.instructions !== undefined && edits.instructions !== agent.instructions) out.instructions = edits.instructions;
+  if (edits.builtins !== undefined && !sameTools(edits.builtins, agent.builtins)) out.builtins = edits.builtins;
+  return out;
+}
+
+/** The requests a save makes, in order. */
+export function planAgentSave(agent: AgentForSave, edits: AgentEdits): SaveStep[] {
+  const changed = changedEdits(agent, edits);
+  const byId = `/v2/agents/${encodeURIComponent(agent.id)}`;
+  const steps: SaveStep[] = [];
+  if (changed.model !== undefined) {
+    steps.push({ fields: ["model"], method: "PATCH", path: `${byId}/model`, body: { model: changed.model, expectedModel: agent.model } });
+  }
+  if (changed.spendLimitUsd !== undefined) {
+    steps.push({
+      fields: ["spendLimitUsd"],
+      method: "PATCH",
+      path: `${byId}/spend-limit`,
+      body: { spendLimitUsd: changed.spendLimitUsd, expectedSpendLimitUsd: agent.spendLimitUsd },
+    });
+  }
+  const put: Record<string, unknown> = {};
+  const putFields: SettingsField[] = [];
+  if (changed.instructions !== undefined) {
+    put.instructions = changed.instructions;
+    putFields.push("instructions");
+  }
+  if (changed.builtins !== undefined) {
+    put.builtins = changed.builtins;
+    putFields.push("builtins");
+  }
+  if (putFields.length) steps.push({ fields: putFields, method: "PUT", path: `/v2/agents/${encodeURIComponent(agent.key)}`, body: put });
+  return steps;
+}
+
+/** Run the plan. `call` is the API client (tests pass their own). */
+export async function saveAgentSettings(agent: AgentForSave, edits: AgentEdits, call: typeof defaultApi = defaultApi): Promise<SaveResult> {
+  const steps = planAgentSave(agent, edits);
+  const saved: SettingsField[] = [];
+  for (const step of steps) {
+    try {
+      if (step.method === "PUT") {
+        // A PUT to a name nobody has creates an agent; make sure this one is still there under the same name.
+        const current = await call<{ id: string; key: string }>(`/v2/agents/${encodeURIComponent(agent.id)}`);
+        if (current.key !== agent.key) throw new ApiError(409, "This agent's name changed. Reload the page and try again.", "key_changed");
+      }
+      await call(step.path, { method: step.method, body: step.body });
+      saved.push(...step.fields);
+    } catch (caught) {
+      return { saved, failed: { fields: step.fields, error: caught instanceof Error ? caught : new Error(String(caught)) } };
+    }
+  }
+  return { saved };
+}

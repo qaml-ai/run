@@ -1,88 +1,93 @@
-import { useState } from "react";
-import { Loader2, LogOut } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { useState, type ReactNode } from "react";
+import { Github, KeyRound, Loader2, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { TableFrame } from "@/components/ui/table";
 import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
-import { api, canonicalApiOrigin, formatUsd, type Me } from "@/lib/api";
-import { LinkPreviousAccount } from "@/components/v1-migration";
+import { accountName } from "@/components/signed-in-as";
+import { GoogleMark } from "@/components/brand";
+import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
+import { LinkPreviousAccount, LinkPreviousAccountResult } from "@/components/v1-migration";
+import { api, canonicalApiOrigin, type Me } from "@/lib/api";
+import { cn } from "@/lib/utils";
+
+const SIGN_IN: Record<NonNullable<Me["signIn"]>, { icon: ReactNode; label: string }> = {
+  github: { icon: <Github className="size-3.5" aria-hidden="true" />, label: "via GitHub" },
+  google: { icon: <GoogleMark className="size-3.5" />, label: "via Google" },
+  password: { icon: <KeyRound className="size-3.5" aria-hidden="true" />, label: "with a password" },
+};
+
+function Copyable({ value, label }: { value: string; label: string }) {
+  return (
+    <span className="flex min-w-0 items-center gap-1">
+      <code className="min-w-0 font-mono text-[13px] break-all">{value}</code>
+      <CopyButton value={value} label={label} className="shrink-0" />
+    </span>
+  );
+}
 
 export function AccountPage({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const apiBase = `${canonicalApiOrigin()}/v2`;
+  const address = me.email ?? me.login;
+  const via = me.signIn ? SIGN_IN[me.signIn] : undefined;
+
+  async function signOut() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api("/console/auth/logout", { method: "POST", body: {} });
+      location.assign("/console/");
+    } catch (caught) {
+      setError((caught as Error).message);
+      setBusy(false);
+    }
+  }
 
   return (
     <>
-      <PageHeader title="Settings" description="Tenant details, API endpoint, and console session." docs="overview" />
-      <section className="bg-card mb-6 border p-5">
-        <h2 className="mb-4 text-base font-semibold">Tenant</h2>
-        <dl className="grid gap-3 text-sm sm:grid-cols-[160px_1fr]">
-          <dt className="text-muted-foreground">Name</dt>
-          <dd className="font-medium">{me.name}</dd>
-          {(me.email || me.login) && (
-            <>
-              <dt className="text-muted-foreground">Signed in as</dt>
-              <dd className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-xs">{me.email ?? me.login}</span>
-                {me.signIn && <Badge variant="outline">{me.signIn}</Badge>}
-              </dd>
-            </>
-          )}
-          <dt className="text-muted-foreground">Tenant ID</dt>
-          <dd className="inline-flex items-center gap-1 font-mono text-xs">
-            {me.tenantId}
-            <CopyButton value={me.tenantId} label="Copy tenant ID" />
-          </dd>
-          <dt className="text-muted-foreground">Tier</dt>
-          <dd><Badge variant="secondary">{me.tier}</Badge></dd>
-          <dt className="text-muted-foreground">Balance</dt>
-          <dd className="font-mono">{formatUsd(me.balanceUsd)}</dd>
-          {(me.starterCreditUsd ?? 0) > 0 && (
-            <>
-              <dt className="text-muted-foreground">Starter credit</dt>
-              <dd className="font-mono">
-                {formatUsd(me.starterCreditUsd ?? 0)}
-                <span className="text-muted-foreground text-xs"> ({me.starterCreditModel ?? "azure/gpt-6-luna"})</span>
-              </dd>
-            </>
-          )}
-          <dt className="text-muted-foreground">Concurrency</dt>
-          <dd className="font-mono">{me.busyAgents.active} / {me.busyAgents.limit} busy agents</dd>
-          <dt className="text-muted-foreground">v2 API endpoint</dt>
-          <dd className="inline-flex items-center gap-1 font-mono text-xs">
-            {apiBase}
-            <CopyButton value={apiBase} label="Copy API endpoint" />
-          </dd>
-        </dl>
-      </section>
+      <PageHeader
+        title="Account"
+        info="Your code calls the API endpoint with an API key. Support may ask for your Account ID."
+        docs="quickstart"
+        description="Who you're signed in as, and the details your code needs."
+      />
+      <LinkPreviousAccountResult className="mb-6" />
+      <SettingsSections>
+        <SettingsSection title="Profile" description="Who you're signed in as.">
+          <SettingsRows>
+            <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>
+            {address && (
+              <SettingsRow label={me.email ? "Email" : "GitHub"}>
+                <span className="break-all">{address}</span>
+                {via && <span className="text-muted-foreground inline-flex items-center gap-1.5">{via.icon}{via.label}</span>}
+              </SettingsRow>
+            )}
+          </SettingsRows>
+        </SettingsSection>
 
-      <LinkPreviousAccount />
+        <SettingsSection title="For your code" description="Your code sends its requests to this endpoint. Support may ask for your Account ID.">
+          <SettingsRows>
+            <SettingsRow label="API endpoint"><Copyable value={apiBase} label="Copy API endpoint" /></SettingsRow>
+            <SettingsRow label="Account ID"><Copyable value={me.tenantId} label="Copy Account ID" /></SettingsRow>
+          </SettingsRows>
+        </SettingsSection>
 
-      <section className="bg-card border p-5">
-        <h2 className="text-base font-semibold">Console session</h2>
-        <p className="text-muted-foreground mt-1 mb-4 max-w-2xl text-sm">
-          Clears the encrypted console session cookie in this browser. Your API keys remain active and can be revoked under API keys.
-        </p>
-        <ErrorAlert error={error} />
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            setError(undefined);
-            try {
-              await api("/console/auth/logout", { method: "POST", body: {} });
-              location.assign("/console/");
-            } catch (caught) {
-              setError((caught as Error).message);
-              setBusy(false);
-            }
-          }}
-        >
-          {busy ? <Loader2 className="animate-spin" /> : <LogOut />}Sign out
-        </Button>
-      </section>
+        <SettingsSection title="Sign-in" description="Sign out of this browser, or bring in an account you used before.">
+          <SettingsRows>
+            <SettingsRow label="This browser" action>
+              <span>Your API keys keep working after you sign out.</span>
+              <Button variant="outline" disabled={busy} onClick={() => void signOut()}>
+                {busy ? <Loader2 className="animate-spin" /> : <LogOut />}Sign out
+              </Button>
+            </SettingsRow>
+            {/* Last and quiet: most accounts never had a previous one. */}
+            <SettingsRow label="Previous account" action><LinkPreviousAccount /></SettingsRow>
+          </SettingsRows>
+          <ErrorAlert error={error} title="Sign-out didn't finish" className="mb-0" />
+        </SettingsSection>
+      </SettingsSections>
     </>
   );
 }

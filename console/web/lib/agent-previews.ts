@@ -2,7 +2,18 @@ import { useEffect, useRef, useState } from "react";
 import { parseMarkdown, type Block, type Inline } from "@/lib/markdown";
 import { api, type AgentSummary, type StoredMessage } from "./api";
 
+/**
+ * A reply as one line of plain text: markdown marks, headings' #s and emphasis go, and so do tables and code blocks
+ * (flattened, they read as noise: "Queue Open billing 14 outage 3"), unless the reply is nothing else.
+ * Whitespace collapses; 240 characters at most.
+ */
 export function previewText(markdown: string): string {
+  const parsed = parseMarkdown(markdown);
+  const prose = plainText(parsed, false);
+  return prose || plainText(parsed, true);
+}
+
+function plainText(parsed: Block[], withTablesAndCode: boolean): string {
   const inline = (parts: Inline[]): string =>
     parts.map(part => ("children" in part ? inline(part.children) : part.type === "image" ? part.alt : "text" in part ? part.text : " ")).join("");
   const blocks = (parts: Block[]): string =>
@@ -14,14 +25,16 @@ export function previewText(markdown: string): string {
             : inline(part.children as Inline[])
           : part.type === "list"
             ? part.items.map(blocks).join(" ")
-            : part.type === "table"
-              ? [...part.head, ...part.rows.flat()].map(inline).join(" ")
-              : part.type === "code"
-                ? part.text
-                : "",
+            : !withTablesAndCode
+              ? ""
+              : part.type === "table"
+                ? [...part.head, ...part.rows.flat()].map(inline).join(" ")
+                : part.type === "code"
+                  ? part.text
+                  : "",
       )
       .join(" ");
-  return blocks(parseMarkdown(markdown)).replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 240);
+  return blocks(parsed).replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
 /** One page-level cache: read the latest message preview from GET /v2/agents/:id/history?before=latest&limit=6. */

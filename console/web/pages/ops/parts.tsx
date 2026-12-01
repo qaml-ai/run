@@ -15,10 +15,8 @@ import { cn } from "@/lib/utils";
 export function Hint({ children, label = "What this means" }: { children: ReactNode; label?: string }) {
   return (
     <Tooltip>
-      <TooltipTrigger asChild>
-        <button type="button" aria-label={label} className="text-muted-foreground hover:text-foreground inline-flex size-4 shrink-0 items-center justify-center align-middle">
-          <Info className="size-3.5" aria-hidden="true" />
-        </button>
+      <TooltipTrigger render={<button type="button" aria-label={label} className="text-muted-foreground hover:text-foreground inline-flex size-4 shrink-0 items-center justify-center align-middle" />}>
+        <Info className="size-3.5" aria-hidden="true" />
       </TooltipTrigger>
       <TooltipContent side="top" className="max-w-72 px-3 py-2 text-xs leading-relaxed">{children}</TooltipContent>
     </Tooltip>

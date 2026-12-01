@@ -172,7 +172,8 @@ export type BuiltinSuite =
   | "workflows"
   | "web_search"
   | "web_fetch"
-  | "human";
+  | "human"
+  | "skills";
 
 export interface CustomToolSpec {
   name: string;
@@ -252,6 +253,8 @@ export interface AgentDetail {
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
   builtins: BuiltinSuite[];
+  /** Skills the agent can load, by slug (`/v2/skills`). */
+  skills?: string[];
   queue: { mode: "each" | "batch"; windowMs: number };
   repoId: string | null;
   lineage: string | null;
@@ -296,6 +299,8 @@ export interface ScheduleRecord {
   id: string;
   intervalSeconds: number | null;
   cronExpr: string | null;
+  /** The IANA zone a cron schedule runs in; absent means UTC. */
+  timeZone?: string;
   prompt: string;
   nextDueAt: number;
   enabled: boolean;
@@ -308,6 +313,7 @@ export interface DefinitionConfig {
   keyScope?: string | null;
   instructions?: string;
   builtins?: BuiltinSuite[];
+  skills?: string[];
   mcpServers?: McpServerSpec[];
   tools?: CustomToolSpec[];
   spendLimitUsd?: number;
@@ -359,6 +365,18 @@ export interface RepoCommit {
   createdAt: number;
 }
 
+/** How an HTTP channel checks requests that come without an API key; set through the API. */
+export interface ChannelWebhookSettings {
+  signatureType?: "hmac-sha256" | "token";
+  signatureHeader?: string;
+  signaturePrefix?: string;
+  signatureEncoding?: "hex" | "base64";
+  promptPrefix?: string;
+  sender?: string;
+  idHeader?: string;
+  conversationKey?: string;
+}
+
 export type ChannelAdapter = "telegram" | "slack" | "email" | "http";
 export type ChannelScope = "thread" | "chat" | "user" | "shared" | "key";
 export type ChannelAccessMode = "owner" | "allowlist" | "workspace" | "anyone";
@@ -378,7 +396,7 @@ export interface Channel {
   name: string;
   definition: string | null;
   outboundUrl: string | null;
-  webhookSettings?: Record<string, unknown>;
+  webhookSettings?: ChannelWebhookSettings;
   createdAt: number;
   adapter?: ChannelAdapter;
   scope?: ChannelScope;
@@ -442,6 +460,8 @@ export interface ChannelTestResult {
   status: RunStatus;
   ms: number;
   runId: string;
+  agentKey?: string;
+  agentId?: string;
 }
 
 /** A legacy row (slack-webhook, email-webhook, or an http channel made without adapter fields). */
@@ -500,6 +520,7 @@ export interface Billing {
   starterCreditUsd?: number;
   starterCreditModel?: string;
   defaultModel?: string;
+  /** Free credit that pays only for agents on the account's own model key; absent when the account has none. */
   infraCreditUsd?: number;
   monthlyCapUsd: number;
   monthSpendUsd?: number;
@@ -518,30 +539,8 @@ export interface Billing {
   recent?: LedgerEntry[];
 }
 
-// ---- Formatting helpers ----
-
-export const formatUsd = (value: number) => {
-  const abs = Math.abs(value);
-  return `${value < 0 ? "−" : ""}$${abs === 0 || abs >= 0.01 ? abs.toFixed(2) : abs.toFixed(6).replace(/0+$/, "")}`;
-};
-
-export const formatNumber = (value: number) =>
-  new Intl.NumberFormat("en-US", { notation: value >= 100_000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(value);
-
-export const formatCost = (value: number) => `$${value === 0 || value >= 1 ? value.toFixed(2) : value.toFixed(4)}`;
-
-export function formatAgo(value: number | null | undefined, now = Date.now()) {
-  if (!value) return "—";
-  const seconds = Math.max(0, (now - value) / 1000);
-  if (seconds < 60) return "now";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-  if (seconds < 30 * 86400) return `${Math.floor(seconds / 86400)}d ago`;
-  return new Date(value).toLocaleDateString(undefined, { dateStyle: "medium" });
-}
-
-export const formatTime = (value?: number | null) =>
-  value ? new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—";
+// ---- Formatting ----
+// Everything else is in "@/lib/format".
 
 export const formatBytes = (value: number) => {
   const units = ["B", "KB", "MB", "GB"];

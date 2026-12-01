@@ -65,7 +65,7 @@ function InlineNode({ node }: { node: Inline }): ReactNode {
   switch (node.type) {
     case "text": return node.text;
     case "break": return <br />;
-    case "code": return <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">{node.text}</code>;
+    case "code": return <code className="bg-muted px-1 py-0.5 font-mono text-[0.85em]">{node.text}</code>;
     case "strong": return <strong className="font-semibold"><Inlines nodes={node.children} /></strong>;
     case "em": return <em><Inlines nodes={node.children} /></em>;
     case "del": return <del><Inlines nodes={node.children} /></del>;

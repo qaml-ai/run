@@ -1,14 +1,25 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Plus } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { CircleCheck, Info, Plus, TriangleAlert } from "lucide-react";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PixelButton } from "@/components/ui/pixel-button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ErrorAlert, LearnMore } from "@/components/common";
-import { api, formatCost, formatNumber, formatUsd, type Billing, type LedgerEntry, type Me, type useApi } from "@/lib/api";
-import { Link } from "@/lib/router";
+import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { onStarterCredit, STARTER_LOW_USD, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
+import { ErrorAlert, PageHeader } from "@/components/common";
+import { InfoTip } from "@/components/info-tip";
+import { SettingsEmpty, SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
+import { StatusBadge } from "@/components/status";
+import { api, useApi, type Billing, type LedgerEntry, type Me, type UsageResponse } from "@/lib/api";
+import { formatDateTime, formatUsd } from "@/lib/format";
+import { Link, useSearch } from "@/lib/router";
+import { planLabel } from "@/lib/status";
+import { cn } from "@/lib/utils";
 
 const KIND_LABELS: Record<string, string> = {
   grant: "Credit grant",
@@ -18,6 +29,16 @@ const KIND_LABELS: Record<string, string> = {
   adjustment: "Adjustment",
   refund: "Refund",
 };
+
+/** Under $2 the balance reads as low, as the sidebar's credit row does. */
+const LOW_USD = 2;
+const PRESETS = ["10", "25", "50", "100"];
+const SUPPORT = "support@camelai.com";
+/** Running time, billed while an agent works on a run (AGENT_TIME_USD_PER_HOUR in v2/worker/src/pi/models.ts). */
+const AGENT_HOUR = "$0.05";
+
+
+const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
 function AddCreditDialog({ onClose }: { onClose(): void }) {
   const [choice, setChoice] = useState("10");
@@ -37,6 +58,7 @@ function AddCreditDialog({ onClose }: { onClose(): void }) {
     working.current = true;
     setBusy(true);
     setError(undefined);
+    // The same amount retried keeps its request id, so a slow first attempt can't buy twice.
     if (attempt.current?.amount !== amount) attempt.current = { amount, requestId: crypto.randomUUID() };
     try {
       const result = await api<{ url: string }>("/v2/billing/checkout", { body: { amountUsd: amount, requestId: attempt.current.requestId } });
@@ -50,35 +72,38 @@ function AddCreditDialog({ onClose }: { onClose(): void }) {
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
-      <DialogContent>
-        <form onSubmit={submit} className="flex flex-col gap-4">
+      <DialogContent mobile="sheet">
+        <form onSubmit={submit} className="grid gap-5">
           <DialogHeader>
             <DialogTitle>Add credit</DialogTitle>
             <DialogDescription>Pay on Stripe's checkout page. Credit appears here after the payment is confirmed.</DialogDescription>
           </DialogHeader>
-          <ErrorAlert error={error} />
-          <div className="flex flex-wrap gap-2">
-            {[10, 25, 50, 100].map(value => (
-              <Button key={value} type="button" size="sm" variant={choice === String(value) ? "default" : "outline"}
-                disabled={busy} onClick={() => setChoice(String(value))}>${value}</Button>
-            ))}
-          </div>
-          <div className="flex flex-col gap-2">
+          <ErrorAlert error={error} title="Checkout didn't open" className="mb-0" />
+          <ToggleGroup
+            value={PRESETS.includes(choice) ? [choice] : []}
+            onValueChange={value => { if (value[0]) setChoice(value[0]); }}
+            disabled={busy}
+            aria-label="Amount"
+            className="w-full"
+          >
+            {PRESETS.map(value => <ToggleGroupItem key={value} value={value} className="flex-1 font-mono">${value}</ToggleGroupItem>)}
+          </ToggleGroup>
+          <div className="grid gap-2">
             <Label htmlFor="credit-amount">Amount (USD)</Label>
-            <Input id="credit-amount" disabled={busy} inputMode="decimal" value={choice}
+            <Input id="credit-amount" className="font-mono placeholder:font-sans" disabled={busy} inputMode="decimal" value={choice}
               onChange={event => setChoice(event.target.value.replace(/[^0-9.]/g, ""))} />
-            <p className="text-muted-foreground text-xs">Between $5.00 and $1,000.00, in whole cents.</p>
+            <p className="text-muted-foreground text-xs/4">From $5 to $1,000.</p>
           </div>
           {valid && (
-            <dl className="bg-muted grid grid-cols-[1fr_auto] gap-1 border p-3 text-sm tabular-nums">
-              <dt>Credit</dt><dd className="text-right font-mono">{formatUsd(amount)}</dd>
-              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className="text-muted-foreground text-right font-mono">{formatUsd(fee)}</dd>
-              <dt className="font-medium">Total</dt><dd className="text-right font-mono font-medium">{formatUsd(amount + fee)}</dd>
+            <dl className="bg-muted grid grid-cols-[1fr_auto] gap-y-1 border p-3 text-[13px]/5 tabular-nums">
+              <dt>Credit</dt><dd className="pl-4 text-right font-mono">{formatUsd(amount)}</dd>
+              <dt className="text-muted-foreground">Processing fee (5.5%)</dt><dd className="text-muted-foreground pl-4 text-right font-mono">{formatUsd(fee)}</dd>
+              <dt className="mt-1 border-t pt-2 font-medium">Total</dt><dd className="mt-1 border-t pt-2 pl-4 text-right font-mono font-medium">{formatUsd(amount + fee)}</dd>
             </dl>
           )}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!valid || busy}>{busy ? "Opening Stripe…" : "Continue to payment"}</Button>
+            <PixelButton type="submit" disabled={!valid || busy} loading={busy}>{busy ? "Opening Stripe…" : "Continue to payment"}</PixelButton>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -86,45 +111,137 @@ function AddCreditDialog({ onClose }: { onClose(): void }) {
   );
 }
 
-function Activity({ entries }: { entries: LedgerEntry[] }) {
+/** What a ledger entry says, once: its own note when it has one, else what kind of change it is. */
+const describe = (entry: LedgerEntry) =>
+  entry.kind === "usage" ? KIND_LABELS.usage : entry.note?.trim() || KIND_LABELS[entry.kind] || entry.kind;
+
+interface ActivityRow { id: string; at: number; kind: string; description: string; charges: number; amountUsd: number }
+
+const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString();
+
+/** Newest first. Usage is charged per model call, so a day's run of usage charges reads as one row. */
+function activityRows(entries: LedgerEntry[]): ActivityRow[] {
+  const rows: ActivityRow[] = [];
+  for (const entry of [...entries].sort((a, b) => b.createdAt - a.createdAt)) {
+    const last = rows.at(-1);
+    if (entry.kind === "usage" && last?.kind === "usage" && sameDay(last.at, entry.createdAt)) {
+      last.charges += 1;
+      last.amountUsd += entry.amountUsd;
+      continue;
+    }
+    rows.push({ id: entry.id, at: entry.createdAt, kind: entry.kind, description: describe(entry), charges: 1, amountUsd: entry.amountUsd });
+  }
+  return rows;
+}
+
+function Amount({ value }: { value: number }) {
   return (
-    <ul className="divide-y border-b">
-      {entries.map(entry => (
-        <li
-          key={entry.id}
-          className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 py-3 text-sm sm:grid-cols-[140px_minmax(0,1fr)_auto]"
-        >
-          <time
-            dateTime={new Date(entry.createdAt).toISOString()}
-            className="text-muted-foreground col-span-2 text-xs tabular-nums sm:col-span-1"
-          >
-            {new Date(entry.createdAt).toLocaleString(undefined, {
-              month: "short",
-              day: "numeric",
-              hour: "numeric",
-              minute: "2-digit",
-            })}
-          </time>
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-            <span>{KIND_LABELS[entry.kind] ?? entry.kind}</span>
-            {entry.note && <span className="text-muted-foreground break-words text-xs">{entry.note}</span>}
-          </div>
-          <span className={`text-right font-mono tabular-nums ${entry.amountUsd > 0 ? "font-semibold" : "text-muted-foreground"}`}>
-            {entry.amountUsd > 0 ? "+" : ""}{formatUsd(entry.amountUsd)}
-          </span>
-        </li>
-      ))}
-    </ul>
+    <span className={cn("font-mono tabular-nums", value > 0 ? "text-foreground font-medium" : "text-muted-foreground")}>
+      {value > 0 ? "+" : ""}{formatUsd(value)}
+    </span>
+  );
+}
+
+function Activity({ entries }: { entries: LedgerEntry[] }) {
+  const rows = activityRows(entries);
+  return (
+    <SettingsSection
+      title="Activity"
+      description={<>Credit added and spent, newest first. For spend by day and model, see <Link to="usage" className={LINK}>Usage</Link>.</>}
+    >
+      {rows.length === 0 ? (
+        <SettingsEmpty>Nothing yet. Credit you add, and what your agents spend, shows up here.</SettingsEmpty>
+      ) : (
+        <TableFrame>
+          <Table>
+            <TableHeader className="hidden sm:table-header-group">
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Description</TableHead>
+                <TableHead numeric className="w-44">Date</TableHead>
+                <TableHead numeric className="w-32">Amount</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(row => (
+                <TableRow key={row.id} className="max-sm:h-auto">
+                  <TableCell className="max-sm:py-2.5 max-sm:whitespace-normal sm:max-w-0">
+                    <TableName className="max-sm:break-words max-sm:whitespace-normal">
+                      {row.description}
+                      {row.charges > 1 && <span className="text-muted-foreground font-normal"> · {row.charges} charges</span>}
+                    </TableName>
+                    <span className="text-muted-foreground block text-[13px]/[18px] tabular-nums sm:hidden">{formatDateTime(row.at)}</span>
+                  </TableCell>
+                  <TableCell numeric className="text-muted-foreground hidden sm:table-cell">{formatDateTime(row.at)}</TableCell>
+                  <TableCell numeric className="max-sm:pt-2.5 max-sm:align-top"><Amount value={row.amountUsd} /></TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableFrame>
+      )}
+    </SettingsSection>
+  );
+}
+
+function CheckoutReturn({ result, onRefresh, onDismiss }: { result: "success" | "cancelled"; onRefresh: () => void; onDismiss: () => void }) {
+  return (
+    <Alert role="status" className="mb-6">
+      {result === "success" ? <CircleCheck /> : <Info />}
+      <AlertTitle>{result === "success" ? "Checkout complete" : "Checkout cancelled"}</AlertTitle>
+      <AlertDescription>
+        {result === "success" ? "Credit appears after Stripe confirms payment." : "Nothing was charged."}
+      </AlertDescription>
+      <AlertAction>
+        {result === "success" && <Button size="sm" variant="outline" onClick={onRefresh}>Refresh balance</Button>}
+        <Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button>
+      </AlertAction>
+    </Alert>
+  );
+}
+
+/**
+ * This UTC month's spend, counted the way the Usage page counts it: every usage row's cost. It reads /v2/usage because
+ * GET /v2/billing's `usage` holds only its latest 90 day-by-model rows, which leaves a busy account's month short.
+ */
+function spentThisMonth(usage: UsageResponse | undefined, now = Date.now()) {
+  if (!usage) return undefined;
+  const first = `${new Date(now).toISOString().slice(0, 7)}-01`;
+  return usage.days.filter(row => row.day >= first).reduce((sum, row) => sum + row.cost, 0);
+}
+
+/** What starter credit is, beside its figure. */
+function StarterTip({ model }: { model: string }) {
+  return (
+    <InfoTip label="About starter credit">
+      New accounts get starter credit to try camelRun. It pays for model calls and running time of agents on{" "}
+      <span className="font-mono">{model}</span>; other included models need credit you add.
+    </InfoTip>
   );
 }
 
 export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi<Billing>>; me: Me }) {
   const data = billing.data;
+  // The billing summary carries this month's spend. Older servers don't: then count it from usage, where 31 UTC days
+  // always reach back to the 1st of this month.
+  const usage = useApi<UsageResponse>(data && data.monthSpendUsd === undefined ? "/v2/usage?days=31" : undefined);
+  const search = useSearch();
   const [addingCredit, setAddingCredit] = useState(false);
   const [returned, setReturned] = useState(() => new URLSearchParams(window.location.search).get("checkout"));
   useEffect(() => {
     if (returned === "success") void billing.reload();
   }, [returned, billing.reload]);
+
+  // Every "Add credit" link in the console lands here with ?add=credit: open the dialog, then drop the param.
+  useEffect(() => {
+    const params = new URLSearchParams(search);
+    if (params.get("add") !== "credit") return;
+    setAddingCredit(true);
+    params.delete("add");
+    const query = params.toString();
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }, [search]);
+
   function dismissReturn() {
     const url = new URL(window.location.href);
     url.searchParams.delete("checkout");
@@ -132,128 +249,147 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
     window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
     setReturned(null);
   }
-  const monthPrefix = new Date().toISOString().slice(0, 7);
-  const fallbackMonthSpend = (data?.usage ?? [])
-    .filter(u => u.day.startsWith(monthPrefix))
-    .reduce((sum, u) => sum + u.costUsd, 0);
-  const monthSpend = data?.monthSpendUsd ?? fallbackMonthSpend;
-  const starterCredit = Math.max(0, data?.starterCreditUsd ?? 0);
-  const starterModel = data?.starterCreditModel ?? "azure/gpt-6-luna";
-  const infraCredit = Math.max(0, data?.infraCreditUsd ?? 0);
-  const starterHero = !!data && data.balanceUsd <= 0 && starterCredit > 0;
-  const formatCap = (usd: number) => `$${usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  const entries = data?.recent ?? [];
+
+  const monthSpend = data?.monthSpendUsd ?? spentThisMonth(usage.data);
   const tier = data?.tier ?? me.tier;
+  const infra = Math.max(0, data?.infraCreditUsd ?? 0);
+  const starter = data ? starterCredit(data) : 0;
+  const starterModel = data?.starterCreditModel ?? STARTER_MODEL;
+  // A new account with no credit of its own leads with its starter credit, as the sidebar does.
+  const onStarter = !!data && onStarterCredit(data);
+  const empty = !!data && data.balanceUsd <= 0 && !onStarter;
+  const low = onStarter ? starter <= STARTER_LOW_USD : !!data && data.balanceUsd > 0 && data.balanceUsd < LOW_USD;
+  const limit = data?.busyAgents.limit;
 
   return (
-    <div className="mx-auto max-w-[760px]">
-      <header className="mb-8">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
-          <Button onClick={() => setAddingCredit(true)}><Plus />Add credit</Button>
-        </div>
-        <p className="text-muted-foreground mt-2 text-sm">
-          Prepaid credit for model tokens, running agent time (<span className="font-mono">$0.05/hr</span> while active; idle is free), and sandboxes.{" "}
-          <LearnMore page="pricing" />
-        </p>
-      </header>
+    <>
+      <PageHeader
+        title="Billing"
+        info={<>
+          <p>You buy credit ahead, and your agents' usage draws it down. There's no subscription.</p>
+        </>}
+        docs="pricing"
+        description="Prepaid credit for your agents' model calls and running time."
+      />
       <ErrorAlert error={billing.error} />
       {addingCredit && <AddCreditDialog onClose={() => setAddingCredit(false)} />}
       {(returned === "success" || returned === "cancelled") && (
-        <p role="status" className="bg-muted mb-5 p-3 text-sm">
-          {returned === "cancelled" ? "Checkout cancelled." : "Checkout completed. Credit appears after Stripe confirms payment."}{" "}
-          {returned === "success" && <><button className="underline" onClick={() => void billing.reload()}>Refresh balance</button>{" · "}</>}
-          <button className="underline" onClick={dismissReturn}>Dismiss</button>
-        </p>
+        <CheckoutReturn result={returned} onRefresh={() => void billing.reload()} onDismiss={dismissReturn} />
       )}
       {!data ? (
-        <Skeleton className="h-64 w-full" />
+        billing.error ? null : <Skeleton className="h-48 w-full" />
       ) : (
-        <>
-          <section className="pb-6">
-            <h2 className="text-muted-foreground text-xs">{starterHero ? "Starter credit" : "Prepaid balance"}</h2>
-            <p className="mt-1 font-mono text-[44px] leading-tight font-medium tracking-tight">
-              {formatUsd(starterHero ? starterCredit : data.balanceUsd)}
-            </p>
-            <p className="text-muted-foreground mt-2 text-sm">
-              {starterHero ? (
-                <>
-                  Covers <span className="font-mono">{starterModel}</span> runs ·{" "}
-                  <span className="font-mono">{formatUsd(data.balanceUsd)}</span> prepaid balance ·{" "}
-                  <span className="font-mono">{formatCost(monthSpend)}</span> spent this month
-                </>
-              ) : (
-                <>
-                  <span className="font-mono">{formatCost(monthSpend)}</span> spent this month ·{" "}
-                  {data.monthlyCapUsd > 0 ? <>monthly cap <span className="font-mono">{formatCap(data.monthlyCapUsd)}</span></> : "no monthly cap"}
-                </>
+        <SettingsSections>
+          <SettingsSection
+            title="Credit"
+            description={<>
+              Model calls on included models bill at the prices in <Link to="settings/models" className={LINK}>Models</Link>;
+              running time is {AGENT_HOUR} an hour while an agent works, and nothing while it's idle.
+            </>}
+          >
+            <Card>
+              <CardContent className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-muted-foreground text-[13px]/[18px]">{onStarter ? "Starter credit" : "Credit balance"}</p>
+                  <p className="mt-1 flex flex-wrap items-baseline gap-x-3 font-mono text-[40px] leading-[48px] font-medium tracking-tight tabular-nums">
+                    {formatUsd(onStarter ? starter : data.balanceUsd)}
+                    {low && (
+                      <span className="text-muted-foreground flex items-center gap-1.5 self-center font-sans text-[13px]/5 font-normal tracking-normal">
+                        <span aria-hidden="true" className="bg-destructive size-1.5" />Running low
+                      </span>
+                    )}
+                  </p>
+                  {onStarter ? (
+                    <p className="mt-1 flex items-center gap-1 text-[13px]/5">
+                      <span>For agents on <span className="font-mono">{starterModel}</span></span>
+                      <StarterTip model={starterModel} />
+                    </p>
+                  ) : starter > 0 && (
+                    <p className="mt-1 flex items-center gap-1 text-[13px]/5">
+                      <span>
+                        <span className="font-mono tabular-nums">+{formatUsd(starter)}</span> starter credit for agents on{" "}
+                        <span className="font-mono">{starterModel}</span>
+                      </span>
+                      <StarterTip model={starterModel} />
+                    </p>
+                  )}
+                  {infra > 0 && (
+                    <p className="mt-1 flex items-center gap-1 text-[13px]/5">
+                      <span><span className="font-mono tabular-nums">+{formatUsd(infra)}</span> for agents using your own model key</span>
+                      <InfoTip label="About free credit">
+                        It pays for the running time of agents that call models with your own provider key. Included models still need credit.
+                      </InfoTip>
+                    </p>
+                  )}
+                  {empty && (
+                    <p role="status" className="mt-3 flex items-start gap-2 text-[13px]/5">
+                      {infra > 0
+                        ? <Info aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                        : <TriangleAlert aria-hidden="true" className="text-destructive mt-0.5 size-4 shrink-0" />}
+                      <span>
+                        {infra > 0
+                          ? "Included models need credit. Agents on your own model key still run."
+                          : `Your credit is ${formatUsd(0)}. Agents on included models can't run until you add credit.`}
+                      </span>
+                    </p>
+                  )}
+                  <div className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-1 text-[13px]/[18px]">
+                    {monthSpend !== undefined ? (
+                      <>
+                        <span><span className="font-mono tabular-nums">{formatUsd(monthSpend)}</span> spent this month</span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    ) : !usage.error && (
+                      <>
+                        <Skeleton className="h-3.5 w-32" />
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
+                    {data.monthlyCapUsd > 0 ? (
+                      <>
+                        <span>Monthly cap <span className="font-mono tabular-nums">{formatUsd(data.monthlyCapUsd)}</span></span>
+                        <InfoTip label="About the monthly cap">
+                          Once this month's spend reaches the cap, new runs stop until next month. To change it, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.
+                        </InfoTip>
+                      </>
+                    ) : (
+                      <span>No monthly cap</span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
+                  <Button onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>
+                  {empty && (
+                    <Link to="settings/models" className={cn(LINK, "text-[13px]/5")}>
+                      {infra > 0 ? "or add a model key" : "or use your own model key"}
+                    </Link>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </SettingsSection>
+          <SettingsSection
+            title="Plan and limits"
+            description={<>What your account can run. To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
+          >
+            <SettingsRows>
+              <SettingsRow label="Plan"><StatusBadge tone="outline">{planLabel(tier)}</StatusBadge></SettingsRow>
+              <SettingsRow label={<>
+                Running at once
+                <InfoTip label="About running at once">
+                  How many agents can work on a run at the same time. When all are busy, new runs wait in line.
+                </InfoTip>
+              </>}>
+                {limit == null ? "No limit" : `Up to ${limit}`}
+              </SettingsRow>
+              {data.rateLimitRpm !== undefined && (
+                <SettingsRow label="API requests">{data.rateLimitRpm.toLocaleString("en-US")} a minute</SettingsRow>
               )}
-            </p>
-          </section>
-
-          {(starterCredit > 0 || infraCredit > 0) && (
-            <section className="border-t py-6">
-              <h2 className="text-sm font-semibold">Included credits</h2>
-              <dl className="mt-3 divide-y">
-                {starterCredit > 0 && (
-                  <div className="flex items-baseline justify-between gap-4 py-3 text-sm first:pt-0 last:pb-0">
-                    <div className="min-w-0">
-                      <dt className="font-medium">Starter credit</dt>
-                      <dd className="text-muted-foreground mt-0.5 text-xs">
-                        Covers tokens, agent time, and sandboxes on <span className="font-mono">{starterModel}</span>. Add credit to unlock all platform models.
-                      </dd>
-                    </div>
-                    <dd className="shrink-0 font-mono text-sm font-medium tabular-nums">{formatUsd(starterCredit)}</dd>
-                  </div>
-                )}
-                {infraCredit > 0 && (
-                  <div className="flex items-baseline justify-between gap-4 py-3 text-sm first:pt-0 last:pb-0">
-                    <div className="min-w-0">
-                      <dt className="font-medium">Own-key compute credit</dt>
-                      <dd className="text-muted-foreground mt-0.5 text-xs">
-                        Covers running agent time and sandboxes when using your own provider key on{" "}
-                        <Link className="underline underline-offset-4" to="models">Models &amp; keys</Link>.
-                      </dd>
-                    </div>
-                    <dd className="shrink-0 font-mono text-sm font-medium tabular-nums">{formatUsd(infraCredit)}</dd>
-                  </div>
-                )}
-              </dl>
-            </section>
-          )}
-
-          <section className="border-t py-6">
-            <div className="flex items-center gap-3">
-              <h2 className="text-sm font-semibold">Usage tier</h2>
-              <Badge variant="secondary">{tier}</Badge>
-            </div>
-            <p className="mt-2 text-sm">
-              {data.busyAgents.limit === null
-                ? "No limit on agents busy at once"
-                : <>Up to {formatNumber(data.busyAgents.limit)} agents busy at once</>}
-              <span className="text-muted-foreground"> · {formatNumber(data.busyAgents.busy)} busy now</span>
-            </p>
-            {data.rateLimitRpm !== undefined && (
-              <p className="text-muted-foreground mt-2 text-xs">
-                Up to {formatNumber(data.rateLimitRpm)} requests per minute. Need higher limits or credits? Contact{" "}
-                <a className="underline" href="mailto:support@camelai.com">support@camelai.com</a>.
-              </p>
-            )}
-          </section>
-
-          <section className="border-t py-6">
-            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-              <h2 className="text-sm font-semibold">Activity</h2>
-              <p className="text-muted-foreground text-xs">Recent credit ledger entries</p>
-            </div>
-            {entries.length > 0 ? (
-              <Activity entries={entries} />
-            ) : (
-              <p className="text-muted-foreground border-b py-4 text-sm">No credit movements recorded yet.</p>
-            )}
-          </section>
-        </>
+            </SettingsRows>
+          </SettingsSection>
+          <Activity entries={data.recent ?? []} />
+        </SettingsSections>
       )}
-    </div>
+    </>
   );
 }

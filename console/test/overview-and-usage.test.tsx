@@ -1,16 +1,55 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { codeSteps, homeIsGetStarted } from "../web/lib/onboarding";
-import { summarizeUsage, utcDay } from "../web/lib/usage";
-import { OverviewPage, summarize } from "../web/pages/overview";
+import { tickIndices } from "../web/components/charts";
+import type { AgentSummary, UsageDay } from "../web/lib/api";
+import { formatDay } from "../web/lib/format";
+import { resetSetupMemory, skipSetup } from "../web/lib/onboarding";
+import { changeWords, percentChange, shortChange, summarizeUsage, usageCsv, utcDay } from "../web/lib/usage";
+import { OverviewPage } from "../web/pages/overview";
 import { UsagePage } from "../web/pages/usage";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
 const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+const usageRow = (overrides: Partial<UsageDay>): UsageDay => ({
+  day: utcDay(NOW),
+  model: "azure/gpt-6.2-sol",
+  kind: "turn",
+  cost: 0,
+  platformCost: 0,
+  responses: 0,
+  input: 0,
+  output: 0,
+  ...overrides,
+});
+
+const usageDays = [
+  usageRow({ model: "openai/gpt-5", cost: 3.25, platformCost: 3.25, responses: 7, input: 4200, output: 800 }),
+  usageRow({ model: "image:resvg", kind: "image", responses: 25 }),
+];
+
+function stubOverview(days: UsageDay[], agents: AgentSummary[]) {
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path.startsWith("/console/v2/usage?")) return json({ days });
+    if (path === "/console/v2/agents") return json({ agents });
+    throw new Error(`Unexpected fetch: ${path}`);
+  }));
+}
+
+function stubUsage(days: UsageDay[]) {
+  const fetch = vi.fn(async () => json({ days }));
+  vi.stubGlobal("fetch", fetch);
+  return fetch;
+}
+
+function figure(label: string) {
+  return within(screen.getByText(label, { selector: "dt" }).parentElement!);
+}
 
 beforeEach(() => {
   vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
   history.replaceState(null, "", "/console/");
+  resetSetupMemory();
+  localStorage.clear();
 });
 
 afterEach(() => {
@@ -20,137 +59,401 @@ afterEach(() => {
 });
 
 describe("overview & usage v2", () => {
-  it("routes home to Get started when there are no agents", () => {
-    expect(homeIsGetStarted("", 0)).toBe(true);
-    expect(homeIsGetStarted("?start=code", 2)).toBe(true);
-    expect(homeIsGetStarted("", 1)).toBe(false);
-  });
-
   it("summarizes 30-day spend and prior-period comparison", () => {
-    const res = summarize(
-      {
-        days: [
-          { day: utcDay(NOW, 0), model: "azure/gpt-6.2-sol", kind: "turn", cost: 4, platformCost: 4, responses: 12, input: 1000, output: 500 },
-          { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 25, input: 0, output: 0 },
-          { day: utcDay(NOW, 31), model: "azure/gpt-6.2-sol", kind: "turn", cost: 2, platformCost: 2, responses: 5, input: 500, output: 200 },
-        ],
-      },
-      NOW,
-    );
-    expect(res.spend).toBe(4);
-    expect(res.prior).toBe(2);
-    expect(res.responsesToday).toBe(12);
-    expect(res.totals.responses).toBe(12);
-  });
-
-  it("excludes image renders from aggregate totals.responses while preserving image rows, counts, costs, and tokens", () => {
     const summary = summarizeUsage(
       {
         days: [
-          { day: utcDay(NOW, 0), model: "azure/gpt-6.2-sol", kind: "turn", cost: 4, platformCost: 4, responses: 1, input: 1000, output: 500 },
-          { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0.25, platformCost: 0.25, responses: 25, input: 10, output: 20 },
-          { day: utcDay(NOW, 1), model: "legacy-model", kind: "", cost: 1, platformCost: 1, responses: 2, input: 100, output: 50 },
+          usageRow({ cost: 4, platformCost: 3, responses: 12 }),
+          usageRow({ day: utcDay(NOW, 29), cost: 1.5, responses: 2 }),
+          usageRow({ day: utcDay(NOW, 30), cost: 2, responses: 5 }),
+          usageRow({ day: utcDay(NOW, 59), cost: 0.5, responses: 5 }),
+          usageRow({ day: utcDay(NOW, 60), cost: 100, responses: 100 }),
         ],
       },
       30,
       NOW,
     );
-    expect(summary.responsesToday).toBe(1);
-    expect(summary.totals.responses).toBe(3);
-    expect(summary.totals.cost).toBe(5.25);
-    expect(summary.totals.input).toBe(1110);
-    expect(summary.totals.output).toBe(570);
-
-    const imageModel = summary.models.find(m => m.model === "image · image:resvg");
-    expect(imageModel).toEqual({
-      model: "image · image:resvg",
-      responses: 25,
-      input: 10,
-      output: 20,
-      cost: 0.25,
-    });
-    const imageRow = summary.rows.find(r => r.kind === "image");
-    expect(imageRow?.responses).toBe(25);
-    expect(imageRow?.cost).toBe(0.25);
+    expect(summary.range).toBe(30);
+    expect(summary.today).toBe(utcDay(NOW));
+    expect(summary.days).toHaveLength(30);
+    expect(summary.days[0]).toBe(utcDay(NOW, 29));
+    expect(summary.days[29]).toBe(summary.today);
+    expect(summary.totals).toEqual({ calls: 14, input: 0, output: 0, cost: 5.5 });
+    expect(summary.prior).toBe(2.5);
+    expect(summary.callsToday).toBe(12);
+    expect(summary.rows.map(row => row.day)).toEqual([summary.today, utcDay(NOW, 29)]);
   });
 
-  it("excludes image:resvg rows from onboarding ran-an-agent steps", () => {
-    const agents = [
-      { id: "agt_1", key: "research-bot", model: "azure/gpt-6.2-sol", repoId: null, branch: "refs/heads/main", definition: null, running: false, createdAt: NOW - 10000, updatedAt: NOW - 1000 },
-    ];
-    const imageOnly = codeSteps({
-      agents,
-      tokens: [],
-      usage: {
+  it("summarizes grouped spend lines and counts only model calls", () => {
+    const yesterday = utcDay(NOW, 1);
+    // Legacy API rows can omit kind.
+    const missingKind = {
+      day: yesterday, model: "legacy-model", responses: 3, input: 5, output: 7, cost: 0, platformCost: 0,
+    } as UsageDay;
+    const summary = summarizeUsage(
+      {
         days: [
-          { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
+          usageRow({ cost: 4, responses: 1, input: 1000, output: 500 }),
+          usageRow({ day: yesterday, model: "legacy-model", kind: "", cost: 1, responses: 2, input: 100, output: 50 }),
+          missingKind,
+          usageRow({ model: "image:resvg", kind: "image", cost: 0.25, responses: 25, input: 10, output: 20 }),
+          usageRow({
+            day: yesterday, model: "image:other", kind: "image", cost: 0.5, responses: 3, input: 4, output: 5,
+          }),
+          usageRow({ model: "firecracker", kind: "vm", cost: 2, responses: 1, input: 2, output: 3 }),
+          usageRow({ day: yesterday, model: "container", kind: "vm", cost: 0.5, responses: 2, input: 5, output: 7 }),
+          usageRow({ model: "azure/gpt-6.2-sol", kind: "batch", cost: 0.125, responses: 7, input: 1 }),
         ],
       },
-    });
-    expect(imageOnly.find(step => step.id === "try")?.done).toBe(false);
-    expect(imageOnly.find(step => step.id === "code")?.done).toBe(false);
-
-    const withTurn = codeSteps({
-      agents,
-      tokens: [],
-      usage: {
-        days: [
-          { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 10, input: 0, output: 0 },
-          { day: utcDay(NOW, 0), model: "azure/gpt-6.2-sol", kind: "turn", cost: 0.01, platformCost: 0.01, responses: 1, input: 10, output: 5 },
-        ],
+      2,
+      NOW,
+    );
+    expect(summary.callsToday).toBe(1);
+    expect(summary.totals).toEqual({ calls: 6, input: 1127, output: 592, cost: 8.375 });
+    expect(summary.daily.map(day => day.calls)).toEqual([5, 1]);
+    expect(summary.lines).toEqual([
+      {
+        key: "model:azure/gpt-6.2-sol", label: "azure/gpt-6.2-sol", kind: "model",
+        responses: 1, input: 1000, output: 500, cost: 4,
       },
-    });
-    expect(withTurn.find(step => step.id === "try")?.done).toBe(true);
-    expect(withTurn.find(step => step.id === "code")?.done).toBe(true);
+      {
+        key: "model:legacy-model", label: "legacy-model", kind: "model",
+        responses: 5, input: 105, output: 57, cost: 1,
+      },
+      { key: "image", label: "Image rendering", kind: "image", responses: 28, input: 14, output: 25, cost: 0.75 },
+      {
+        key: "batch:azure/gpt-6.2-sol", label: "azure/gpt-6.2-sol (batch)", kind: "other",
+        responses: 7, input: 1, output: 0, cost: 0.125,
+      },
+      // Running time isn't a model: it comes last, whatever it cost.
+      { key: "sandbox", label: "Running time", kind: "sandbox", responses: 3, input: 7, output: 10, cost: 2.5 },
+    ]);
   });
 
-  it("renders Overview from /console/v2/usage and /console/v2/agents", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (path: string) => {
-        if (path.startsWith("/console/v2/usage")) {
-          return json({
-            days: [
-              { day: utcDay(NOW, 0), model: "azure/gpt-6.2-sol", kind: "turn", cost: 12.5, platformCost: 12.5, responses: 42, input: 10000, output: 2000 },
-            ],
-          });
-        }
-        if (path === "/console/v2/agents") {
-          return json({
-            agents: [
-              { id: "agt_1", key: "research-bot", model: "azure/gpt-6.2-sol", repoId: "repo_1", branch: "refs/heads/main", definition: null, running: true, createdAt: NOW - 10000, updatedAt: NOW - 1000 },
-              { id: "agt_2", key: "helper", model: "openai/gpt-5", repoId: null, branch: "refs/heads/main", definition: null, running: false, createdAt: NOW - 20000, updatedAt: NOW - 5000 },
-            ],
-          });
-        }
-        return json({});
-      }),
+  it("summarizes daily usage with zero days and folds future rows into today", () => {
+    const first = usageRow({ day: utcDay(NOW, 2), cost: 4, responses: 1 });
+    const today = usageRow({ cost: 0.25, responses: 2, input: 4, output: 2 });
+    const image = usageRow({ model: "image:resvg", kind: "image", cost: 1, responses: 8, input: 1, output: 2 });
+    const future = usageRow({ day: utcDay(NOW, -1), cost: 0.5, responses: 3, input: 8, output: 3 });
+    const summary = summarizeUsage({ days: [today, first, future, image] }, 3, NOW);
+
+    expect(summary.days).toEqual([first.day, utcDay(NOW, 1), today.day]);
+    expect(summary.daily).toEqual([
+      {
+        day: first.day, calls: 1, input: 0, output: 0, cost: 4,
+        lines: [{
+          key: "model:azure/gpt-6.2-sol", label: "azure/gpt-6.2-sol", kind: "model",
+          responses: 1, input: 0, output: 0, cost: 4,
+        }],
+      },
+      { day: utcDay(NOW, 1), calls: 0, input: 0, output: 0, cost: 0, lines: [] },
+      {
+        day: today.day, calls: 5, input: 13, output: 7, cost: 1.75,
+        lines: [
+          { key: "image", label: "Image rendering", kind: "image", responses: 8, input: 1, output: 2, cost: 1 },
+          {
+            key: "model:azure/gpt-6.2-sol", label: "azure/gpt-6.2-sol", kind: "model",
+            responses: 5, input: 12, output: 5, cost: 0.75,
+          },
+        ],
+      },
+    ]);
+    expect(summary.totals).toEqual({ calls: 6, input: 13, output: 7, cost: 5.75 });
+    expect(summary.callsToday).toBe(2);
+    expect(summary.rows).toEqual([future, image, today, first]);
+  });
+
+  it("sorts spend lines by cost, responses, and label and omits all-zero lines", () => {
+    const summary = summarizeUsage(
+      {
+        days: [
+          usageRow({ model: "zero" }),
+          usageRow({ model: "output-only", output: 1 }),
+          usageRow({ model: "zeta", cost: 1, responses: 2 }),
+          usageRow({ model: "alpha", cost: 1, responses: 2 }),
+          usageRow({ model: "priciest", cost: 2 }),
+          usageRow({ model: "busiest", cost: 1, responses: 3 }),
+          usageRow({ model: "input-only", input: 1 }),
+        ],
+      },
+      1,
+      NOW,
+    );
+
+    const labels = ["priciest", "busiest", "alpha", "zeta", "input-only", "output-only"];
+    expect(summary.lines.map(line => line.label)).toEqual(labels);
+    expect(summary.daily[0].lines.map(line => line.label)).toEqual(labels);
+    expect(summary.rows).toHaveLength(7);
+  });
+
+  it("rounds signed percent changes and skips invalid comparisons", () => {
+    expect(percentChange(11, 9)).toBe(22);
+    expect(percentChange(6, 9)).toBe(-33);
+    expect(percentChange(9, 9)).toBe(0);
+    expect(percentChange(11, 0)).toBeUndefined();
+    expect(percentChange(11, -1)).toBeUndefined();
+    expect(percentChange(Infinity, 9)).toBeUndefined();
+    expect(percentChange(11, NaN)).toBeUndefined();
+  });
+
+  it("exports grouped model CSV with quoted labels and a trailing newline", () => {
+    const summary = summarizeUsage(
+      {
+        days: [
+          usageRow({ model: "openai/model, \"preview\"", responses: 2, input: 10, output: 4, cost: 1.2345678 }),
+          usageRow({ model: "image:resvg", kind: "image", responses: 3 }),
+        ],
+      },
+      1,
+      NOW,
+    );
+    expect(usageCsv(summary, "model")).toBe(
+      "model,responses,input,output,cost_usd\n"
+      + "\"openai/model, \"\"preview\"\"\",2,10,4,1.234568\n"
+      + "Image rendering,3,0,0,0.000000\n",
+    );
+  });
+
+  it("exports daily CSV with raw models and kinds and a trailing newline", () => {
+    const summary = summarizeUsage(
+      {
+        days: [
+          usageRow({ day: utcDay(NOW, 1), model: "legacy", kind: "", responses: 1, cost: 2 }),
+          usageRow({ model: "image:resvg\rfailed", kind: "image", responses: 3 }),
+          usageRow({ model: "worker", kind: "batch\nbeta", input: 2, output: 1, cost: 0.25 }),
+        ],
+      },
+      2,
+      NOW,
+    );
+    expect(usageCsv(summary, "day")).toBe(
+      "day,model,kind,responses,input,output,cost_usd\n"
+      + "2026-11-21,worker,\"batch\nbeta\",0,2,1,0.250000\n"
+      + "2026-11-21,\"image:resvg\rfailed\",image,3,0,0,0.000000\n"
+      + "2026-11-20,legacy,,1,0,0,2.000000\n",
+    );
+  });
+
+  it("keeps chart ticks within the target and aligns long ranges to today", () => {
+    expect(tickIndices(0, 8)).toEqual([]);
+    expect(tickIndices(7, 8)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(tickIndices(7, 4)).toEqual([0, 2, 4, 6]);
+    expect(tickIndices(30, 8)).toEqual([1, 8, 15, 22, 29]);
+    expect(tickIndices(90, 8)).toEqual([5, 19, 33, 47, 61, 75, 89]);
+  });
+
+  it("keeps each line's prior-period spend so a model can say how it moved", () => {
+    const summary = summarizeUsage(
+      {
+        days: [
+          usageRow({ model: "a", cost: 3 }),
+          usageRow({ model: "a", day: utcDay(NOW, 9), cost: 2 }),
+          usageRow({ model: "b", cost: 1 }),
+          usageRow({ model: "firecracker", kind: "vm", day: utcDay(NOW, 8), cost: 0.5 }),
+        ],
+      },
+      7,
+      NOW,
+    );
+    expect(summary.priorByLine).toEqual({ "model:a": 2, sandbox: 0.5 });
+    expect(shortChange(3, summary.priorByLine["model:a"])).toBe("↑ 50%");
+    expect(shortChange(1, summary.priorByLine["model:b"])).toBe("New");
+    expect(shortChange(1, 2)).toBe("↓ 50%");
+    expect(shortChange(2, 2)).toBe("±0%");
+    expect(shortChange(0, undefined)).toBe("–");
+  });
+
+  it("describes spend changes and yesterday's spend", () => {
+    expect(changeWords(11, 9, 30)).toBe("↑ 22% vs prior 30 days");
+    expect(changeWords(6, 9, 7)).toBe("↓ 33% vs prior 7 days");
+    expect(changeWords(9, 9, 30)).toBe("Same as the prior 30 days");
+    expect(changeWords(5, 0, 30)).toBe("No spend in the prior 30 days");
+    // Today isn't over, so a one-day range shows yesterday's figure instead of a misleading percentage.
+    expect(changeWords(1, 4.5, 1)).toBe("So far · yesterday $4.50");
+    expect(changeWords(1, 0, 1)).toBe("So far · no spend yesterday");
+  });
+
+  it("shows Overview spend, model calls, and running agents first", async () => {
+    stubOverview(
+      [usageRow({ cost: 12.5, platformCost: 12.5, responses: 42, input: 10000, output: 2000 })],
+      [
+        {
+          id: "agt_2", key: "helper", model: "openai/gpt-5", repoId: null, branch: "refs/heads/main",
+          definition: null, running: false, createdAt: NOW - 20000, updatedAt: NOW - 5000,
+        },
+        {
+          id: "agt_1", key: "research-bot", model: "azure/gpt-6.2-sol", repoId: "repo_1", branch: "refs/heads/main",
+          definition: null, running: true, createdAt: NOW - 10000, updatedAt: NOW - 1000,
+        },
+      ],
     );
 
     render(<OverviewPage billing={{ balanceUsd: 42.5, monthlyCapUsd: 1000, busyAgents: { busy: 1, limit: 25 }, usage: [] }} />);
-    expect((await screen.findAllByText("$12.50")).length).toBeGreaterThan(0);
-    expect((await screen.findAllByText("research-bot")).length).toBeGreaterThan(0);
-    expect(screen.getByText("of 2 agents · 25 busy at most")).toBeTruthy();
+    expect(await figure("Spend · 30 days").findByText("$12.50")).toBeTruthy();
+    expect(await figure("Model calls today").findByText("42")).toBeTruthy();
+    // "1 of 25", with the line under it saying what the 25 is.
+    const running = figure("Running now");
+    expect(await running.findByText("1")).toBeTruthy();
+    expect(running.getByText("of 25")).toBeTruthy();
+    expect(running.getByText("Your plan runs up to 25 at once")).toBeTruthy();
+
+    const agentsTable = within(await screen.findByRole("table"));
+    const agentLinks = agentsTable.getAllByRole("link");
+    expect(agentLinks).toEqual([
+      agentsTable.getByRole("link", { name: "research-bot" }),
+      agentsTable.getByRole("link", { name: "helper" }),
+    ]);
+    const researchBot = agentsTable.getByRole("row", { name: /research-bot/ });
+    expect(within(researchBot).getByText("Running")).toBeTruthy();
+    // An idle agent's status is muted text, never a blank cell.
+    expect(within(agentsTable.getByRole("row", { name: /helper/ })).getByText("Not running")).toBeTruthy();
+    expect(agentsTable.getByRole("columnheader", { name: "Last active" }).className).toContain("text-right");
+    expect(screen.getByRole("link", { name: "All agents" }).getAttribute("href")).toBe("/console/agents");
+    expect(screen.queryByText("$42.50")).toBeNull();
+    expect(screen.queryByText(/\b(?:credit|balance)\b/i)).toBeNull();
   });
 
-  it("renders Usage page from /console/v2/usage", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        json({
-          days: [
-            { day: utcDay(NOW, 0), model: "openai/gpt-5", kind: "turn", cost: 3.25, platformCost: 3.25, responses: 7, input: 4200, output: 800 },
-            { day: utcDay(NOW, 0), model: "image:resvg", kind: "image", cost: 0, platformCost: 0, responses: 25, input: 0, output: 0 },
-          ],
-        }),
-      ),
-    );
+  it("explains Overview in its InfoTip, not spend", async () => {
+    stubOverview([], []);
+    render(<OverviewPage />);
+    fireEvent.click(screen.getByRole("button", { name: "About overview" }));
+    const tip = await screen.findByText(/Figures cover all your agents/);
+    expect(tip.textContent).toContain("Usage breaks spend down by model and by day");
+    expect(tip.textContent).not.toMatch(/agent time/i);
+  });
+
+  it("lists running time last in Top models, apart from the models", async () => {
+    const models = ["a", "b", "c", "d", "e", "f", "g"].map((name, at) =>
+      usageRow({ model: `provider/${name}`, cost: 10 - at, platformCost: 10 - at, responses: 1 }));
+    stubOverview([usageRow({ model: "firecracker", kind: "vm", cost: 20, platformCost: 20 }), ...models], []);
+    render(<OverviewPage />);
+
+    const panel = within((await screen.findByText("Top models")).closest("[data-slot=card]") as HTMLElement);
+    const rows = panel.getAllByRole("listitem");
+    // Five rows of models (four and "3 more models"), then running time, under its rule, whatever it cost.
+    expect(rows).toHaveLength(6);
+    expect(rows[4].textContent).toContain("3 more models");
+    expect(rows[5].textContent).toContain("Running time · agents at work");
+    expect(rows[5].className).toContain("border-t");
+    expect(within(rows[5]).getByText("Running time", { exact: false }).className).not.toContain("font-mono");
+  });
+
+  it("offers to run a first agent on a quiet Overview with setup open", async () => {
+    stubOverview([], []);
+    render(<OverviewPage />);
+
+    expect(await screen.findByText("Nothing has run yet")).toBeTruthy();
+    const start = await screen.findByRole("link", { name: "Run your first agent" });
+    expect(start.getAttribute("href")).toBe("/console/start");
+    expect(screen.queryByText("Spend · 30 days")).toBeNull();
+  });
+
+  it("offers to create an agent on a quiet Overview with setup closed", async () => {
+    stubOverview([], []);
+    skipSetup();
+    render(<OverviewPage />);
+
+    expect(await screen.findByText("Nothing has run yet")).toBeTruthy();
+    const create = await screen.findByRole("link", { name: "New agent" });
+    expect(create.getAttribute("href")).toBe("/console/agents?new=1");
+  });
+
+  it("shows Usage by model with image renders excluded from model calls", async () => {
+    stubUsage(usageDays);
     render(<UsagePage />);
-    expect((await screen.findAllByText("openai/gpt-5")).length).toBeGreaterThan(0);
-    expect((await screen.findAllByText("image · image:resvg")).length).toBeGreaterThan(0);
-    expect((await screen.findAllByText("$3.25")).length).toBeGreaterThan(0);
-    expect(screen.queryByText("32")).toBeNull();
-    expect(screen.getAllByText("7").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("25")).toBeTruthy();
+
+    const panel = await screen.findByRole("tabpanel", { name: "By model" });
+    const table = within(within(panel).getByRole("table"));
+    expect(table.getByText("openai/gpt-5")).toBeTruthy();
+    const images = table.getByRole("row", { name: /Image rendering/ });
+    expect(within(images).getAllByText("25 images").length).toBeGreaterThan(0);
+    expect(figure("Model calls").getByText("7")).toBeTruthy();
+    expect(figure("Spend").getByText("$3.25")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export CSV" })).toBeTruthy();
+    expect(screen.getByText("Days are UTC.")).toBeTruthy();
+  });
+
+  it("ends Usage's model list with running time, set apart and with dashes where a model would have figures", async () => {
+    stubUsage([...usageDays, usageRow({ model: "firecracker", kind: "vm", cost: 9, platformCost: 9, responses: 2, input: 5 })]);
+    render(<UsagePage />);
+
+    const panel = await screen.findByRole("tabpanel", { name: "By model" });
+    const bodies = panel.querySelectorAll("tbody");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].className).toContain("border-strong");
+    const running = within(bodies[1] as HTMLElement).getByRole("row");
+    expect(running.textContent).toContain("Running time · agents at work");
+    expect(within(running).getAllByText("–", { exact: true }).length).toBeGreaterThanOrEqual(4);
+    expect(running.lastElementChild?.textContent).toContain("$9.00");
+  });
+
+  it("picks the Usage range from four short toggles and keeps it in the URL", async () => {
+    history.replaceState(null, "", "/console/usage");
+    stubUsage(usageDays);
+    render(<UsagePage />);
+
+    const range = within(await screen.findByRole("group", { name: "Range" }));
+    expect(range.getAllByRole("button").map(button => button.textContent)).toEqual(["Today", "7 days", "30 days", "90 days"]);
+    expect(range.getByRole("button", { name: "30 days" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(range.getByRole("button", { name: "7 days" }));
+    expect(new URLSearchParams(location.search).get("days")).toBe("7");
+  });
+
+  it("reads the Usage range and day tab from the URL and opens a day breakdown", async () => {
+    history.replaceState(null, "", "/console/usage?days=7&tab=day");
+    const fetch = stubUsage(usageDays);
+    render(<UsagePage />);
+
+    const dayTab = await screen.findByRole("tab", { name: "By day" });
+    expect(dayTab.getAttribute("aria-selected")).toBe("true");
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/v2/usage?days=14"), expect.anything());
+
+    const panel = within(screen.getByRole("tabpanel", { name: "By day" }));
+    const date = formatDay(utcDay(NOW));
+    const trigger = panel.getByRole("button", { name: name => name.startsWith(date) });
+    expect(within(trigger).getByText(date)).toBeTruthy();
+    expect(panel.queryByText("openai/gpt-5")).toBeNull();
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(await panel.findByText("openai/gpt-5")).toBeTruthy();
+  });
+
+  it("offers to run a first agent on Usage before any spend", async () => {
+    stubUsage([]);
+    render(<UsagePage />);
+
+    expect(await screen.findByText("No spend yet")).toBeTruthy();
+    const start = await screen.findByRole("link", { name: "Run your first agent" });
+    expect(start.getAttribute("href")).toBe("/console/start");
+    expect(screen.queryByRole("button", { name: "Export CSV" })).toBeNull();
+  });
+
+  it("says when an empty range last had spend and extends it to 90 days", async () => {
+    history.replaceState(null, "", "/console/usage?days=7");
+    const lastDay = utcDay(NOW, 40);
+    // The 14-day read is empty; the one-year look-back finds spend 40 days ago.
+    const fetch = vi.fn(async (path: string) =>
+      json({ days: path.includes("days=365") ? [usageRow({ day: lastDay, cost: 1, responses: 2 })] : [] }));
+    vi.stubGlobal("fetch", fetch);
+    skipSetup();
+    render(<UsagePage />);
+
+    expect(await screen.findByText("Nothing spent in the last 7 days")).toBeTruthy();
+    expect(screen.getByText(`Your agents last spent on ${formatDay(lastDay)}.`)).toBeTruthy();
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/v2/usage?days=365"), expect.anything());
+    fireEvent.click(await screen.findByRole("button", { name: "Show the last 90 days" }));
+    expect(new URLSearchParams(location.search).get("days")).toBe("90");
+  });
+
+  it("treats a range with no spend in the past year as a new account, even after setup is skipped", async () => {
+    history.replaceState(null, "", "/console/usage?days=7");
+    stubUsage([]);
+    skipSetup();
+    render(<UsagePage />);
+
+    expect(await screen.findByText("No spend yet")).toBeTruthy();
+    expect((await screen.findByRole("link", { name: "New agent" })).getAttribute("href")).toBe("/console/agents?new=1");
+    expect(screen.queryByRole("button", { name: "Export CSV" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Range" })).toBeNull();
   });
 });

@@ -40,8 +40,8 @@ export function AccountDialog({
       <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] gap-0 overflow-y-auto p-0 sm:max-w-3xl">
         <DialogHeader className="bg-popover sticky top-0 z-10 border-b px-5 pt-4 pb-3.5 pr-12">
           {/* In the header, so it stays in reach while the account scrolls under it. */}
-          <DialogClose asChild>
-            <Button variant="ghost" size="icon-sm" className="absolute top-2 right-2"><XIcon /><span className="sr-only">Close</span></Button>
+          <DialogClose render={<Button variant="ghost" size="icon-sm" className="absolute top-2 right-2" />}>
+            <XIcon /><span className="sr-only">Close</span>
           </DialogClose>
           <DialogTitle className="flex flex-wrap items-center gap-2 text-base font-semibold">
             <span className="min-w-0 break-all">{data?.account.name ?? shown}</span>

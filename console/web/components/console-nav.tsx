@@ -1,63 +1,104 @@
-import type { ReactNode } from "react";
-import { ArrowUpRight, BookOpen } from "lucide-react";
-import { Separator } from "@/components/ui/separator";
+import { ArrowLeft, ArrowUpRight, BookOpen } from "lucide-react";
+import { Eyebrow } from "@/components/ui/eyebrow";
+import { LinkTabs, PageHeader } from "@/components/page-header";
 import { DOCS } from "@/lib/docs";
-import { ACCOUNT_NAV, PRIMARY_NAV, START, groupOf, type NavItem } from "@/lib/nav";
+import { BUILD_NAV, SETTINGS_ITEM, SETTINGS_NAV, TABS, WATCH_NAV, type NavItem } from "@/lib/nav";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
+/**
+ * A sidebar row: 32px, 13px medium. The current place has the accent ground, ink text and a 2px ink rule
+ * on its left edge, so it reads in both themes without colour.
+ */
 export const navItem = (active: boolean) =>
   cn(
-    "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-ring flex shrink-0 items-center gap-2 px-2.5 py-1.5 text-sm transition-colors outline-none focus-visible:ring-2",
-    active ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium" : "text-muted-foreground",
+    "relative flex h-8 shrink-0 items-center gap-2.5 px-2.5 text-[13px] font-medium outline-none transition-colors",
+    "focus-visible:ring-ring focus-visible:ring-2 focus-visible:ring-inset",
+    active
+      ? "bg-accent text-foreground before:bg-foreground before:absolute before:inset-y-0 before:left-0 before:w-0.5"
+      : "text-muted-foreground hover:bg-muted hover:text-foreground",
   );
 
-/**
- * The sidebar: primary views, then the Account group (account-wide settings and resources),
- * then Docs and Get started. At narrow widths the groups run as one scrolling row.
- */
-export function ConsoleNav({
-  active,
-  start,
-}: {
-  active: string;
-  start: { place: "top" | "footer"; progress?: ReactNode };
-}) {
-  const current = groupOf(active)?.to;
-  const link = (item: NavItem, extra?: ReactNode) => {
-    const on = groupOf(item.to.split("/")[0])?.to === current;
-    return (
-      <Link key={item.to} to={item.to} aria-current={on ? "page" : undefined} className={navItem(on)}>
-        <item.icon aria-hidden="true" className="size-4" />
-        {item.label}
-        {extra}
-      </Link>
-    );
-  };
+function NavLink({ item, to = item.to, active }: { item: NavItem; to?: string; active: boolean }) {
   return (
-    <div className="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:gap-0.5 md:overflow-visible">
-      {start.place === "top" && link(START, start.progress)}
-      <nav aria-label="Primary" className="flex shrink-0 gap-1 md:flex-col md:gap-0.5">
-        {PRIMARY_NAV.map(item => link(item))}
-      </nav>
-      <Separator orientation="vertical" className="mx-1 h-auto md:hidden" />
-      <p
-        className="text-muted-foreground hidden px-2.5 pt-4 pb-1.5 text-[10px] uppercase tracking-[0.3em] md:block"
-        style={{ fontFamily: '"Silkscreen", monospace' }}
-      >
-        Account
-      </p>
-      <nav aria-label="Account" className="flex shrink-0 gap-1 md:flex-col md:gap-0.5">
-        {ACCOUNT_NAV.map(item => link(item))}
-      </nav>
-      <Separator className="my-2 hidden md:block" />
-      <Separator orientation="vertical" className="mx-1 h-auto md:hidden" />
+    <Link to={to} aria-current={active ? "page" : undefined} className={navItem(active)}>
+      <item.icon aria-hidden="true" className="size-4 shrink-0" />
+      {item.label}
+    </Link>
+  );
+}
+
+/**
+ * The main nav: what you watch (Overview, Agents, Usage), a rule, then the building blocks (Definitions,
+ * Repositories, Integrations). `current` is the `to` of the place shown; `overviewTo` is where Overview goes
+ * ("overview" while home is still Get started, so the item always opens the real Overview).
+ */
+export function MainNav({ current, overviewTo = "" }: { current?: string; overviewTo?: string }) {
+  return (
+    <nav aria-label="Main" className="flex flex-col gap-0.5">
+      {WATCH_NAV.map(item => (
+        <NavLink key={item.to} item={item} to={item.to === "" ? overviewTo : item.to} active={current === item.to} />
+      ))}
+      <div aria-hidden="true" className="bg-sidebar-border mx-2.5 my-2.5 h-px" />
+      {BUILD_NAV.map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
+    </nav>
+  );
+}
+
+/** Docs and Settings, at the foot of the main nav. */
+export function FootNav() {
+  return (
+    <div className="flex flex-col gap-0.5">
       <a href={`${DOCS}/overview`} target="_blank" rel="noreferrer" className={navItem(false)}>
-        <BookOpen aria-hidden="true" className="size-4" />
+        <BookOpen aria-hidden="true" className="size-4 shrink-0" />
         Docs
-        <ArrowUpRight className="ml-auto size-3" aria-hidden="true" />
+        <span className="sr-only"> (opens in a new tab)</span>
+        <ArrowUpRight aria-hidden="true" className="text-muted-foreground ml-auto size-3.5 shrink-0" />
       </a>
-      {start.place === "footer" && link(START)}
+      <NavLink item={SETTINGS_ITEM} active={false} />
     </div>
+  );
+}
+
+/** The Settings area's sidebar: the way back, the eyebrow, then its four pages. */
+export function SettingsNav({ current }: { current?: string }) {
+  return (
+    <div className="flex flex-col">
+      <Link to="" className={navItem(false)}>
+        <ArrowLeft aria-hidden="true" className="size-4 shrink-0" />
+        Back to console
+      </Link>
+      <div className="px-2.5 pt-5 pb-2">
+        <Eyebrow>Settings</Eyebrow>
+      </div>
+      <nav aria-label="Settings" className="flex flex-col gap-0.5">
+        {SETTINGS_NAV.map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}
+      </nav>
+    </div>
+  );
+}
+
+/** Underlined link tabs for a place made of several pages; each tab has its own URL. */
+export function SectionTabs({ group, active, label }: { group: keyof typeof TABS; active: string; label: string }) {
+  return <LinkTabs label={label} items={TABS[group].map(tab => ({ to: tab.to, label: tab.label, active: tab.to === active }))} />;
+}
+
+/**
+ * The top of Integrations, shared by its two tabs: one title (with its InfoTip and sentence), then the Channels ·
+ * Webhooks link tabs. Each tab's page starts under them with its own line and action (`TabIntro`), never a second
+ * title.
+ */
+export function IntegrationsHeader({ active }: { active: string }) {
+  return (
+    <>
+      <PageHeader
+        title="Integrations"
+        info="Channels bring messages in and start runs. Webhooks send events out to your server."
+        docs="channels"
+        docsLabel="Channels docs"
+        description="Connect your agents to Telegram, Slack, email, your own code and your servers."
+      />
+      <SectionTabs group="integrations" active={active} label="Integrations" />
+    </>
   );
 }

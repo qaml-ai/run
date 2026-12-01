@@ -1,11 +1,30 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import type { AgentSummary, ApiToken, UsageDay } from "../web/lib/api";
+import { resetSetupMemory } from "../web/lib/onboarding";
 
 vi.mock("react-dom/client", () => ({ createRoot: () => ({ render: vi.fn() }) }));
 vi.mock("../web/components/auth-layout", () => ({
   AuthLayout: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
+vi.mock("../web/pages/overview", () => ({ OverviewPage: () => <div>OVERVIEW_PAGE</div> }));
+vi.mock("../web/pages/start", () => ({ GetStartedPage: () => <div>GET_STARTED_PAGE</div> }));
+vi.mock("../web/pages/agents", () => ({ AgentsPage: () => <div>AGENTS_PAGE</div> }));
+vi.mock("../web/pages/agent", () => ({ AgentPage: ({ id }: { id: string }) => <div>AGENT_PAGE {id}</div> }));
+vi.mock("../web/pages/usage", () => ({ UsagePage: () => <div>USAGE_PAGE</div> }));
+vi.mock("../web/pages/definitions", () => ({ DefinitionsPage: () => <div>DEFINITIONS_PAGE</div> }));
+vi.mock("../web/pages/repos", () => ({
+  ReposPage: () => <div>REPOS_PAGE</div>,
+  RepoPage: ({ id }: { id: string }) => <div>REPO_PAGE {id}</div>,
+}));
+vi.mock("../web/pages/channels", () => ({ ChannelsPage: () => <div>CHANNELS_PAGE</div> }));
+vi.mock("../web/pages/webhooks", () => ({ WebhooksPage: () => <div>WEBHOOKS_PAGE</div> }));
+vi.mock("../web/pages/account", () => ({ AccountPage: () => <div>ACCOUNT_PAGE</div> }));
+vi.mock("../web/pages/tokens", () => ({ TokensPage: () => <div>API_KEYS_PAGE</div> }));
+vi.mock("../web/pages/models", () => ({ ModelsPage: () => <div>MODELS_PAGE</div> }));
+vi.mock("../web/pages/billing", () => ({ BillingPage: () => <div>BILLING_PAGE</div> }));
 import { App } from "../web/main";
 
 const json = (body: unknown, status = 200) =>
@@ -101,4 +120,230 @@ describe("console sign-in routing", () => {
       expect(location.pathname).toBe("/console/sign-in");
     },
   );
+});
+
+describe("console shell routing", () => {
+  function mockSession({ setup, balanceUsd = 47.83, infraCreditUsd }: {
+    setup: "new" | "done";
+    balanceUsd?: number;
+    infraCreditUsd?: number;
+  }) {
+    const done = setup === "done";
+    const tokens: ApiToken[] = done ? [
+      { id: "key_1", name: "Backend", prefix: "cr_live_x", scopes: ["*"], createdAt: 1, lastUsedAt: null },
+    ] : [];
+    const agents: AgentSummary[] = done ? ["playground", "support-bot"].map((key, index) => ({
+      id: `agt_${index + 1}`,
+      key,
+      model: "openai/gpt-5",
+      repoId: null,
+      branch: "main",
+      definition: null,
+      createdAt: 1,
+      updatedAt: 1,
+    })) : [];
+    const days: UsageDay[] = done ? [
+      { day: "2026-11-30", model: "openai/gpt-5", kind: "turn", cost: 0.01, platformCost: 0.01, responses: 2, input: 10, output: 5 },
+    ] : [];
+    const responses: Record<string, unknown> = {
+      "/console/v2/me": {
+        tenantId: "tnt_1",
+        tenant: "northwind",
+        name: "Maya Okafor",
+        balanceUsd,
+        tier: "scale",
+        busyAgents: { active: 0, limit: 10 },
+        email: "maya@example.com",
+        signIn: "github",
+        login: "mokafor",
+      },
+      "/console/v2/billing": {
+        balanceUsd,
+        monthlyCapUsd: 500,
+        busyAgents: { busy: 0, limit: 10 },
+        usage: [],
+        recent: [],
+        ...(infraCreditUsd ? { infraCreditUsd } : {}),
+      },
+      "/console/v2/tokens": { tokens },
+      "/console/v2/agents": { agents },
+      "/console/v2/usage?days=90": { days },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => (
+      Object.hasOwn(responses, path) ? json(responses[path]) : json({}, 404)
+    )));
+  }
+
+  function renderAt(path: string) {
+    history.replaceState(null, "", path);
+    render(<App />);
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    resetSetupMemory();
+  });
+
+  it("opens Get started at home for a new account", async () => {
+    mockSession({ setup: "new" });
+    renderAt("/console/");
+
+    expect(await screen.findByText("GET_STARTED_PAGE")).toBeTruthy();
+    expect(document.title).toBe("Get started · camelRun");
+    const link = screen.getByRole("link", { name: /Get started.*Next: Talk to an agent/ });
+    expect(link.getAttribute("href")).toBe("/console/start");
+    expect(link.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("opens Overview at home once setup is skipped, with no progress card", async () => {
+    mockSession({ setup: "new" });
+    localStorage.setItem("camelrun:setup:tnt_1", "skipped");
+    renderAt("/console/");
+
+    expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
+    expect(document.title).toBe("Overview · camelRun");
+    expect(screen.queryByText("Next: Talk to an agent")).toBeNull();
+    const link = screen.getByRole("link", { name: "Overview" });
+    expect(link.getAttribute("href")).toBe("/console/");
+    expect(link.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("opens Overview at home once every step is done, and remembers it", async () => {
+    mockSession({ setup: "done" });
+    renderAt("/console/");
+
+    expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
+    await waitFor(() => expect(localStorage.getItem("camelrun:setup:tnt_1")).toBe("done"));
+  });
+
+  it("Overview in the nav opens the real Overview during setup", async () => {
+    mockSession({ setup: "new" });
+    renderAt("/console/agents");
+
+    expect(await screen.findByText("AGENTS_PAGE")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Overview" }).getAttribute("href")).toBe("/console/overview");
+    expect(screen.getByRole("link", { name: "Agents" }).getAttribute("aria-current")).toBe("page");
+
+    cleanup();
+    renderAt("/console/overview");
+    expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
+    expect(screen.queryByText("GET_STARTED_PAGE")).toBeNull();
+  });
+
+  it("keeps ?start=code at home on Get started", async () => {
+    mockSession({ setup: "done" });
+    renderAt("/console/?start=code");
+
+    expect(await screen.findByText("GET_STARTED_PAGE")).toBeTruthy();
+  });
+
+  it("renders a not-found page for unknown paths", async () => {
+    mockSession({ setup: "done" });
+    renderAt("/console/nope");
+
+    expect(await screen.findByText("Page not found")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Back to console" }).getAttribute("href")).toBe("/console/");
+    expect(document.title).toBe("Page not found · camelRun");
+    expect(screen.queryByText("AGENTS_PAGE")).toBeNull();
+  });
+
+  it("redirects old URLs and keeps the query", async () => {
+    mockSession({ setup: "done" });
+    renderAt("/console/billing?checkout=success");
+
+    expect(await screen.findByText("BILLING_PAGE")).toBeTruthy();
+    expect(location.pathname).toBe("/console/settings/billing");
+    expect(location.search).toBe("?checkout=success");
+    expect(document.title).toBe("Billing · Settings · camelRun");
+    expect(screen.getByRole("link", { name: "Back to console" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Billing" }).getAttribute("aria-current")).toBe("page");
+
+    cleanup();
+    renderAt("/console/tokens");
+    expect(await screen.findByText("API_KEYS_PAGE")).toBeTruthy();
+    expect(location.pathname).toBe("/console/settings/api-keys");
+
+    cleanup();
+    renderAt("/console/channels");
+    expect(await screen.findByText("CHANNELS_PAGE")).toBeTruthy();
+    expect(location.pathname).toBe("/console/integrations/channels");
+  });
+
+  it("renders the agent page for each agent tab", async () => {
+    mockSession({ setup: "done" });
+
+    for (const tab of ["runs", "files", "schedules", "settings"]) {
+      renderAt(`/console/agents/agt_1/${tab}`);
+      expect(await screen.findByText("AGENT_PAGE agt_1")).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Agents" }).getAttribute("aria-current")).toBe("page");
+      expect(document.title).toBe("Agents · camelRun");
+      cleanup();
+    }
+  });
+
+  it("shows one Integrations title above the Channels and Webhooks tabs", async () => {
+    mockSession({ setup: "done" });
+    renderAt("/console/integrations/webhooks");
+
+    expect(await screen.findByText("WEBHOOKS_PAGE")).toBeTruthy();
+    expect(screen.getAllByRole("heading", { level: 1 }).map(heading => heading.textContent)).toEqual(["Integrations"]);
+    expect(screen.getByText("Connect your agents to Telegram, Slack, email, your own code and your servers.")).toBeTruthy();
+    expect(document.title).toBe("Webhooks · Integrations · camelRun");
+    const tabs = within(screen.getByRole("navigation", { name: "Integrations" }));
+    expect(tabs.getByRole("link", { name: "Channels" }).getAttribute("href")).toBe("/console/integrations/channels");
+    expect(tabs.getByRole("link", { name: "Webhooks" }).getAttribute("aria-current")).toBe("page");
+    expect(screen.getByRole("link", { name: "Integrations" }).getAttribute("aria-current")).toBe("page");
+  });
+
+  it("alerts when credit runs out, except on Billing", async () => {
+    mockSession({ setup: "done", balanceUsd: 0 });
+    renderAt("/console/agents");
+
+    const alert = within(await screen.findByRole("alert"));
+    expect(alert.getByText("You're out of credit")).toBeTruthy();
+    expect(alert.getByText("Agents on included models can't run until you add more.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Use your own model key" }).getAttribute("href")).toBe("/console/settings/models");
+    expect(screen.getAllByRole("link", { name: "Add credit" }).map(link => link.getAttribute("href")))
+      .toContain("/console/settings/billing?add=credit");
+
+    cleanup();
+    mockSession({ setup: "done", balanceUsd: 0, infraCreditUsd: 5 });
+    renderAt("/console/agents");
+    const infraAlert = within(await screen.findByRole("alert"));
+    expect(infraAlert.getByText("Included models need credit")).toBeTruthy();
+    expect(infraAlert.getByText("You also have $5.00 of free credit for agents that use your own model key.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Add a model key" })).toBeTruthy();
+
+    cleanup();
+    mockSession({ setup: "done", balanceUsd: 0 });
+    renderAt("/console/settings/billing");
+    expect(await screen.findByText("BILLING_PAGE")).toBeTruthy();
+    // Billing's own Credit panel is the one place to add credit: no page alert, and no button in the sidebar's credit row.
+    const sidebar = within(screen.getByRole("complementary"));
+    expect((await sidebar.findByRole("link", { name: /Credit/ })).getAttribute("href")).toBe("/console/settings/billing");
+    expect(sidebar.queryByRole("link", { name: "Add credit" })).toBeNull();
+    expect(screen.queryAllByRole("alert").some(element => element.textContent?.includes("can't run until you add more"))).toBe(false);
+  });
+
+  it("marks low credit in the sidebar only", async () => {
+    mockSession({ setup: "done", balanceUsd: 1.4 });
+    renderAt("/console/agents");
+
+    const sidebar = within(await screen.findByRole("complementary"));
+    expect(await sidebar.findByText("· low")).toBeTruthy();
+    expect(screen.queryAllByRole("alert").some(element => /credit/i.test(element.textContent ?? ""))).toBe(false);
+  });
+
+  it("opens the account menu with Settings, the guide and Sign out", async () => {
+    mockSession({ setup: "done" });
+    const user = userEvent.setup();
+    renderAt("/console/agents");
+
+    await user.click(await screen.findByRole("button", { name: "Maya Okafor" }));
+    const menu = within(await screen.findByRole("menu"));
+    expect(menu.getByRole("menuitem", { name: "Settings" })).toBeTruthy();
+    expect(menu.getByRole("menuitem", { name: "Get started guide" })).toBeTruthy();
+    expect(menu.getByRole("menuitem", { name: "Sign out" })).toBeTruthy();
+    expect(menu.getByText("maya@example.com")).toBeTruthy();
+  });
 });
