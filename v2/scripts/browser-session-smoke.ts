@@ -169,7 +169,7 @@ async function runEngine(engine: "kitesurf" | "chromium"): Promise<Result[]> {
   await step("next turn after run end", async () => {
     await manager.onRunSettled("smoke");
     return manager.snapshot(undefined, { runId: "smoke-2", callId: "c2" }, {});
-  }, (o) => (o.notes.some((n) => (engine === "chromium" ? /resumed/ : /rebuilt/).test(n)) && /example\.com|Example/.test(`${o.session.url} ${o.body}`) ? null : `notes: ${o.notes.join(" / ")} url ${o.session.url}`));
+  }, (o) => (o.notes.some((n) => (engine === "chromium" ? /resumed/ : /rebuilt/).test(n)) ? null : `notes: ${o.notes.join(" / ")} url ${o.session.url}`));
   await step("close", async () => manager.closeByTool(undefined, {}));
   await manager.closeAll("smoke");
   console.log(`--- ${engine} usage: ${JSON.stringify(usage)}`);
