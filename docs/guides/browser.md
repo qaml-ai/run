@@ -75,15 +75,20 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 ## The session model
 
 - A session belongs to one agent and lives in that agent's Durable Object: its Browser Run session id, provider,
-  engine, viewport and emulation, current tab, last snapshot and highest ref. The CDP connection is kept while the
-  object lives; any call that finds it gone reconnects, and the viewport and emulation are set again every time.
+  engine, viewport and emulation, current tab, last snapshot and highest ref, and (for Kitesurf and your own browser)
+  the state saved after every action: cookies, localStorage, the URL and the other tabs' URLs.
+- The agent's Durable Object holds the browser's connection only while it is being used: the connection closes when a
+  run ends and after 30 seconds without a browser call, and nothing pings it, so an open session does not keep the
+  object awake between turns. The next browser call reconnects, and sets the viewport and emulation again.
 - **Chromium** sessions are Browser Run sessions acquired with a keep-alive equal to the idle timeout (at most Browser
-  Run's 20 minutes; every command renews it). A reconnect resumes the same browser: tabs, cookies and page state
-  are where they were (the result says `resumed`).
-- **Kitesurf** sessions go through Browser Run's CDP endpoint. Kitesurf is stateless: a session is its connection, and
-  Browser Run accepts no keep-alive for it. While the connection is open it is pinged; if it is lost, the session is
-  rebuilt from what was saved after the last action (cookies, localStorage, URL) and the result says `rebuilt` and that
-  every earlier ref is stale.
+  Run's 20 minutes; every command renews it). A reconnect goes to the same Browser Run session by id and resumes it:
+  tabs, cookies, form input and page state are where they were (the result says `resumed`).
+- **Kitesurf** sessions exist only while connected: Browser Run's CDP endpoint is the only way in, with no keep-alive
+  and no reconnecting by session id. So **a Kitesurf session is rebuilt between turns** (and after 30 seconds without a
+  browser call): a new browser opens at the last URL with the saved cookies, localStorage, viewport and tabs, and the
+  result says `rebuilt` and that every earlier ref is stale. Anything that was only in the page (unsaved form input,
+  JavaScript memory, a scroll position) does not survive. An agent that needs it should open the session with
+  `engine: "chromium"`.
 - **Your own CDP browser** (`browser: { provider: "cdp" }`): as Kitesurf, unless the reconnect finds the session's tab
   again.
 - Sessions outlive the run that opened them: in a chat, where each user message is its own run, the browser is still
@@ -108,7 +113,7 @@ Measured against production Browser Run on 2026-12-01 (the smoke test, `v2/scrip
 | upload | text files only (binary: `browser_engine_unsupported`) | yes |
 | dialogs (alert, confirm, prompt) | no (the page's `alert()` is not implemented) | yes |
 | Live View and handoff | no (`browser_engine_unsupported`) | yes |
-| state across a lost connection | rebuilt from cookies, localStorage and URL | resumed |
+| state between turns (connection closed) | rebuilt from cookies, localStorage, URL and tabs; in-page state lost | resumed, in-page state kept |
 | price | $0 (beta) | $0.09 per browser-hour |
 
 Interactive Kitesurf sessions need the deployment's `BROWSER_RUN_ACCOUNT_ID` and the secret `BROWSER_RUN_API_TOKEN`

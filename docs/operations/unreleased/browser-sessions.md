@@ -4,9 +4,12 @@ Agents with the `browser` builtin can now drive a real browser across many tool 
 browser-use or Stagehand do. See `docs/guides/browser.md`.
 
 - **Sessions.** `browser_open` (engine, viewport and emulation, optional start URL, optional named profile),
-  `browser_close`, `browser_sessions`. A session's state lives in the agent's Durable Object; each call reconnects as
-  needed (Chromium resumes the same Browser Run session, kept alive up to its 20-minute keep-alive; Kitesurf is
-  stateless and is rebuilt from saved cookies, localStorage and URL, and the result says so). Viewport and emulation are
+  `browser_close`, `browser_sessions`. A session's state lives in the agent's Durable Object, which holds no browser connection
+  between turns (it closes at run end and after 30 s without a browser call, unpinged). Chromium reconnects to the same
+  Browser Run session by id and resumes, in-page state included (kept alive up to its 20-minute keep-alive). Kitesurf
+  sessions exist only while connected, so they are rebuilt between turns from saved cookies, localStorage, URL and
+  tabs, and the result says so: unsaved form input and JavaScript state do not survive; use `engine: "chromium"` for
+  that. Viewport and emulation are
   set again on every reconnect. Sessions persist across runs (each chat message is its own run) and close on
   `browser_close`, after `idleTimeoutSeconds` idle (default 600, reaped by the alarm), and when the agent is deleted;
   `ephemeral: true` also closes one when its run ends. `browser.maxSessions` caps open

@@ -50,7 +50,7 @@ interface Harness {
   recorded: { times: { startTime?: number; endTime?: number } | null };
 }
 
-function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" | "cdp"; unsupported?: string[]; settings?: Partial<BrowserSessionSettings> } = {}): Harness {
+function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" | "cdp"; unsupported?: string[]; settings?: Partial<BrowserSessionSettings>; connectionIdleMs?: number } = {}): Harness {
   const engine = opts.engine ?? "chromium";
   const persistent = opts.persistent ?? engine === "chromium";
   const browser = new FakeBrowser({ pages: structuredClone(PAGES), persistent, unsupported: opts.unsupported ?? (engine === "kitesurf" ? ["Cloudflare.getLiveView"] : []) });
@@ -92,6 +92,7 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
       files.set(path, b64);
       return path;
     },
+    ...(opts.connectionIdleMs !== undefined ? { connectionIdleMs: opts.connectionIdleMs } : {}),
   });
   return { manager, browser, usage, settings, files, records, clock, releases, reaps, recorded };
 }
@@ -377,6 +378,57 @@ describe("browser sessions: reconnect, engines, profiles, credentials, SSRF", ()
     assert.ok(h.browser.cookies.some((c) => c.name === "sid" && c.value === "abc"), "cookies restored into the new browser");
     assert.equal(await code(h.manager.liveView(undefined, ctx, {})), "browser_engine_unsupported");
     await h.manager.closeAll("t");
+  });
+
+  it("closes an idle Kitesurf socket (no pings) and rebuilds the session, tabs included, on the next call", async () => {
+    const h = harness({ engine: "kitesurf", connectionIdleMs: 150 });
+    const o = await h.manager.open({ url: "https://app.test/login" }, ctx);
+    await h.manager.tabs(undefined, ctx, { action: "new", url: "https://app.test/docs" });
+    await h.manager.tabs(undefined, ctx, { action: "select", index: 1 });
+    h.browser.cookies.push({ name: "sid", value: "k1", domain: "app.test", path: "/", secure: true, httpOnly: true });
+    await h.manager.type(undefined, ctx, { ref: refOf(o.snapshot!.text, "Name"), text: "unsaved" });
+    const sent = h.browser.commands.length;
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(h.browser.openConnections, 0, "the idle socket was closed");
+    assert.equal(h.browser.commands.slice(sent).some((c) => c.method === "Browser.getVersion"), false, "nothing pinged while idle");
+    assert.equal(h.manager.store.listOpen().length, 1, "the session stays logically open");
+    const next = await h.manager.snapshot(undefined, ctx, {});
+    assert.ok(next.notes.some((n) => /rebuilt/.test(n) && /engine: "chromium"/.test(n)), next.notes.join("\n"));
+    assert.match(next.session.url ?? "", /app\.test\/login/);
+    assert.doesNotMatch(next.body ?? "", /unsaved/, "in-page state is not carried over");
+    assert.ok(h.browser.cookies.some((c) => c.name === "sid" && c.value === "k1"));
+    assert.equal(h.browser.tabs.size, 2, "the other tab was reopened");
+    assert.ok([...h.browser.tabs.values()].some((t) => t.doc.url === "https://app.test/docs"));
+    assert.equal(await code(h.manager.type(undefined, ctx, { ref: refOf(o.snapshot!.text, "Name"), text: "x" })), "browser_stale_ref");
+    await h.manager.closeAll("t");
+  });
+
+  it("holds no socket between runs: Chromium reconnects to the same Browser Run session by id and resumes", async () => {
+    const h = harness();
+    const o = await h.manager.open({ url: "https://app.test/login", viewport: { width: 800, height: 600 } }, ctx);
+    await h.manager.type(undefined, ctx, { ref: refOf(o.snapshot!.text, "Name"), text: "kept" });
+    await h.manager.onRunSettled("run_1");
+    assert.equal(h.browser.openConnections, 0, "no socket held between runs");
+    assert.equal(h.manager.store.listOpen().length, 1);
+    const next = await h.manager.snapshot(undefined, { runId: "run_2", callId: "c" }, {});
+    assert.ok(next.notes.some((n) => /resumed/.test(n)));
+    assert.match(next.body ?? "", /"kept"/, "page state survived");
+    const conn = h.browser.connections;
+    assert.deepEqual(h.browser.commands.find((c) => c.conn === conn && c.method === "Emulation.setDeviceMetricsOverride")?.params, { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    // A profile is still saved at close although the connection had gone idle.
+    await h.manager.onRunSettled("run_2");
+    await h.manager.closeAll("t");
+  });
+
+  it("saves a disconnected Chromium session's profile by reconnecting at close", async () => {
+    const h = harness();
+    await h.manager.open({ url: "https://app.test/login", profile: "chrome" }, ctx);
+    h.browser.cookies.push({ name: "s", value: "1", domain: "app.test", path: "/", secure: true, httpOnly: true });
+    await h.manager.onRunSettled("run_1");
+    assert.equal(h.browser.openConnections, 0);
+    h.clock.skew = 11 * 60_000;
+    await h.manager.reap();
+    assert.equal(h.manager.list().profiles[0]?.cookies, 1);
   });
 
   it("names the action and suggests Chromium when Kitesurf lacks a CDP method", async () => {

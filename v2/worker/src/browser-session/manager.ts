@@ -48,10 +48,12 @@ export const SESSION_LIMITS = Object.freeze({
   maxProfileBytes: 512 * 1024,
   maxStorageCharsPerOrigin: 256 * 1024,
   maxDataUrlChars: 256 * 1024,
-  /** Kitesurf and cdp connections are pinged this often while open (their session is the connection). */
-  pingMs: 25_000,
-  /** A Chromium connection unused this long is dropped (the browser stays up until its keep-alive). */
-  chromiumConnectionIdleMs: 60_000,
+  /**
+   * A connection unused this long is closed, so the agent's Durable Object does not stay awake (and billed) holding a
+   * socket between turns: Chromium reconnects to its Browser Run session by id (its keep-alive keeps it up), Kitesurf
+   * and a cdp browser are rebuilt from the state saved after each action. Nothing pings an idle connection.
+   */
+  connectionIdleMs: 30_000,
   settleMs: 3_000,
   liveViewDefaultMs: 10 * 60_000,
   liveViewMaxMs: 60 * 60_000,
@@ -90,6 +92,8 @@ export interface SessionManagerHost {
   writeWorkspaceFile(path: string, base64: string, message: string): Promise<string>;
   /** Tests only: http://127.0.0.1 origins for credentials and the platform URL guard. */
   allowLoopback?: boolean;
+  /** Tests only: the idle time after which a connection is closed (default `SESSION_LIMITS.connectionIdleMs`). */
+  connectionIdleMs?: number;
 }
 
 export interface ActionContext {
@@ -177,7 +181,7 @@ interface Live {
   pendingSeed: Record<string, Record<string, string>>;
   seedScripts: Map<string, string>;
   blocked: string[];
-  timer: ReturnType<typeof setInterval> | null;
+  timer: ReturnType<typeof setTimeout> | null;
   lastUsedAt: number;
   connectedAt: number;
   refFloor: number;
@@ -187,6 +191,8 @@ interface SavedState {
   cookies: Array<Record<string, unknown>>;
   storage: Record<string, Record<string, string>>;
   url: string | null;
+  /** The other open tabs' URLs (reopened on a rebuild, after the current one). */
+  tabs?: string[];
 }
 
 class StaleRefError extends ApiError {
@@ -470,7 +476,12 @@ export class BrowserSessionManager {
   async close(id: string, reason: string, opts: { saveProfile?: boolean; runId?: string | null } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
     const row = this.store.get(id);
     if (!row || row.status !== "open") return { closed: false };
-    const live = this.live.get(id);
+    let live = this.live.get(id);
+    if ((!live || live.conn.closed) && row.profile && opts.saveProfile !== false) {
+      // A Chromium session is disconnected between calls: reconnect to its Browser Run session to read the profile.
+      const driver = await this.host.driver(row.provider, row.engine).catch(() => null);
+      if (driver?.persistent) live = await this.ensureLive(id, { runId: null, callId: "close" }, driver).catch(() => undefined);
+    }
     let profileSaved: boolean | undefined;
     let note: string | undefined;
     if (row.profile && opts.saveProfile !== false) {
@@ -516,7 +527,7 @@ export class BrowserSessionManager {
   private dropLive(id: string): void {
     const live = this.live.get(id);
     if (!live) return;
-    if (live.timer) clearInterval(live.timer);
+    if (live.timer) clearTimeout(live.timer);
     live.conn.close();
     this.live.delete(id);
   }
@@ -565,6 +576,8 @@ export class BrowserSessionManager {
       if (live && live.credRunId === runId) {
         await this.locked(row.id, () => this.applyCredentials(row.id, live, null)).catch(() => {});
       }
+      // Between turns the object holds no socket: the next call reconnects (Chromium) or rebuilds (Kitesurf, cdp).
+      if (this.live.has(row.id) && !this.locks.has(row.id)) this.dropLive(row.id);
     }
     this.store.deleteRunCredentials(runId);
   }
@@ -671,7 +684,17 @@ export class BrowserSessionManager {
         return out;
       });
     const row = this.store.get(id);
-    return { cookies, storage: live.storage, url: row?.url ?? null };
+    let tabs: string[] = [];
+    try {
+      const t = await this.cmd(live, "Target.getTargets", {}, { action: "save state" });
+      tabs = ((t.targetInfos as Array<{ targetId: string; type: string; url: string }> | undefined) ?? [])
+        .filter((x) => x.type === "page" && x.targetId !== live.current && /^(https?|data):/.test(x.url))
+        .map((x) => x.url)
+        .slice(0, 10);
+    } catch {
+      // best effort: the current tab is what matters
+    }
+    return { cookies, storage: live.storage, url: row?.url ?? null, tabs };
   }
 
   private async captureStorage(live: Live): Promise<void> {
@@ -760,8 +783,10 @@ export class BrowserSessionManager {
       let targetId: string;
       if (row.targetId && pages.some((p) => p.targetId === row.targetId)) {
         targetId = row.targetId;
-      } else if (row.targetId === null && pages.length > 0) {
+      } else if (pages.length > 0) {
+        // A fresh session's first page, or (the session's tab gone) the new browser's own page for the rebuild.
         targetId = pages[0]!.targetId;
+        if (row.targetId !== null) live.mode = "rebuilt";
       } else {
         const created = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action: "connect" });
         targetId = String(created.targetId ?? "");
@@ -777,6 +802,19 @@ export class BrowserSessionManager {
           const state = JSON.parse(await openSecret(row.sealedState, this.host.env.VAULT_SECRET)) as SavedState;
           await this.restoreState(live, state);
           if (state.url && /^(https?|data):/.test(state.url)) await this.navigateTo(id, live, state.url, SESSION_LIMITS.defaultActionTimeoutMs);
+          const current = live.current;
+          for (const url of state.tabs ?? []) {
+            try {
+              const created = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action: "rebuild tabs" });
+              const targetId = String(created.targetId ?? "");
+              await this.attach(live, targetId, row.emulation);
+              live.current = targetId;
+              await this.navigateTo(id, live, url, SESSION_LIMITS.defaultActionTimeoutMs);
+            } catch {
+              // a tab that cannot be reopened stays closed; the current tab is what the call acts on
+            }
+          }
+          live.current = current;
         } else if (row.url && /^(https?|data):/.test(row.url)) {
           await this.navigateTo(id, live, row.url, SESSION_LIMITS.defaultActionTimeoutMs);
         }
@@ -872,29 +910,22 @@ export class BrowserSessionManager {
     this.store.update(id, { cleanup: keep });
   }
 
+  /** Closes the connection after `connectionIdleMs` without a browser call (re-armed by every call). */
   private startTimer(id: string, live: Live): void {
-    if (live.timer) clearInterval(live.timer);
-    live.timer = setInterval(() => {
-      const row = this.store.get(id);
-      if (!row || row.status !== "open" || live.conn.closed) {
-        if (live.timer) clearInterval(live.timer);
+    if (live.timer) clearTimeout(live.timer);
+    live.timer = setTimeout(() => {
+      live.timer = null;
+      if (this.live.get(id) !== live || live.conn.closed) return;
+      if (this.locks.has(id)) {
+        this.startTimer(id, live);
         return;
       }
-      const idleFor = this.now() - live.lastUsedAt;
-      if (live.driver.persistent) {
-        // Chromium keeps its state: drop an unused connection so the object can rest; the next call resumes.
-        if (idleFor >= SESSION_LIMITS.chromiumConnectionIdleMs && !this.locks.has(id)) this.dropLive(id);
-        return;
-      }
-      if (idleFor >= row.idleMs) {
-        void this.close(id, "idle_timeout").catch(() => {});
-        return;
-      }
-      if (this.now() - live.conn.lastSentAt >= SESSION_LIMITS.pingMs) void live.conn.send("Browser.getVersion", {}, { timeoutMs: 10_000 }).catch(() => {});
-    }, Math.min(SESSION_LIMITS.pingMs, 10_000));
+      this.dropLive(id);
+    }, this.host.connectionIdleMs ?? SESSION_LIMITS.connectionIdleMs);
     // Node (tests) would wait on the timer; Workers ignore this.
     (live.timer as unknown as { unref?: () => void }).unref?.();
   }
+
 
   private onEvent(live: Live, ev: CdpEvent): void {
     const p = ev.params;
@@ -1247,7 +1278,7 @@ export class BrowserSessionManager {
     const notes = [...out.notes];
     if (live.mode === "rebuilt") {
       notes.push(
-        `This session's browser connection had been lost; ${live.driver.engine === "kitesurf" ? "Kitesurf sessions end with their connection, so" : ""} it was rebuilt: a new page at the last URL with the saved cookies and localStorage. Anything only in the old page (form input, in-memory state, other tabs) is gone and every earlier ref is stale.`,
+        `This session was rebuilt: ${live.driver.engine === "kitesurf" ? "a Kitesurf session lasts only while connected, and the connection closes between turns or after 30 s without a browser call, so" : "its browser connection had closed, so"} a new page was opened at the last URL with the saved cookies, localStorage, viewport and tabs. Anything only in the old page (unsaved form input, in-memory JavaScript state) is gone and every earlier ref is stale: use the refs in this result. A session that must keep in-page state needs engine: "chromium".`,
       );
     } else if (live.mode === "resumed" && live.connectedAt >= started) {
       notes.push("Reconnected to the same browser (resumed): tabs, cookies and page state are as they were; viewport and emulation were set again.");
@@ -1304,6 +1335,7 @@ export class BrowserSessionManager {
     }
     this.store.update(id, patch);
     await this.armReap();
+    this.startTimer(id, live);
     const tabs = [...live.tabs.keys()];
     return {
       summary: out.summary,
