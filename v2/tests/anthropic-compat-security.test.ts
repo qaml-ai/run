@@ -349,11 +349,12 @@ describe("Managed Agents facade security", () => {
       assert.ok(!text.includes("tok-should-be-dropped"), "unknown MCP fields are never stored");
     }
     assert.match((created.mcp_servers[0] as { url: string }).url, /api_key=\*\*\*&region=us/);
-    // The runtime still has the real URL.
+    // The native agent read masks the same credential (the runtime keeps the real URL: the resend above kept version 1).
     const native = (await (await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${tenantA.key}` } })).json()) as {
       mcpServers: Array<{ url: string; headers?: unknown }>;
     };
-    assert.equal(native.mcpServers[0]!.url, secretUrl);
+    assert.ok(!JSON.stringify(native).includes(MCP_SECRET), "the native agent read returned the MCP credential");
+    assert.match(native.mcpServers[0]!.url, /api_key=\*\*\*&region=us/);
   });
 
   it("bounds request bodies and says that limited networking is not enforced", async () => {

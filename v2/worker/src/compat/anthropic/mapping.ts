@@ -4,6 +4,8 @@
  * No I/O here: `routes.ts` reads camelRun state and passes it in.
  */
 import type { AgentUpsertInput, BuiltinSuite, CustomToolSpec, McpServerSpec, RunRecord } from "../../types.ts";
+import { REDACTED, redactUrl } from "../../lib/redact.ts";
+export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
 
 export type Json = Record<string, unknown>;
@@ -195,34 +197,6 @@ export function normalizeMcpServers(raw: unknown, assertUrl?: (url: string) => v
 }
 
 // ---- Redaction (every read) ----
-
-/** Query parameters whose values are credentials in MCP URLs people paste (`?api_key=…`, `?token=…`). */
-const SECRET_PARAM_RE = /(^|[_.-])(key|apikey|token|secret|password|passwd|pwd|auth|authorization|signature|sig|credential|credentials|code|session)s?$/i;
-export const REDACTED = "***";
-
-/** An MCP URL as reads return it: credential-looking query values and any userinfo masked. */
-export function redactUrl(raw: unknown): unknown {
-  if (typeof raw !== "string") return raw;
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return REDACTED;
-  }
-  let changed = false;
-  if (u.username || u.password) {
-    u.username = REDACTED;
-    u.password = "";
-    changed = true;
-  }
-  for (const k of [...new Set(u.searchParams.keys())]) {
-    if (SECRET_PARAM_RE.test(k) || /^(apikey|api_key|access_token|key|token)$/i.test(k)) {
-      u.searchParams.set(k, REDACTED);
-      changed = true;
-    }
-  }
-  return changed ? u.toString().replace(/%2A%2A%2A/g, REDACTED) : raw;
-}
 
 /** An agent (or a session's agent snapshot) as a read returns it. Writes never store more than these fields. */
 export function redactAgentForRead(agent: Json): Json {
