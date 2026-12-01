@@ -44,6 +44,7 @@ import {
   assertScreenshotPathExtension,
   BROWSER_TOOL_SCHEMAS,
   executeBrowserTool,
+  type BrowserProvider,
   type BrowserUsage,
 } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
@@ -1906,6 +1907,8 @@ export interface CamelRunBrowserExtensionOptions {
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
   /** MONEY: each Browser Run response of a tool call (its engine and reported browser time), for billing. */
   onBrowserUsage?: (usage: BrowserUsage, callId: string) => void;
+  /** The agent's browser provider (its `browser` setting), resolved per call; default Cloudflare Browser Run. */
+  getBrowserProvider?: () => Promise<BrowserProvider>;
 }
 
 export function createCamelRunBrowserExtension(
@@ -1917,12 +1920,14 @@ export function createCamelRunBrowserExtension(
       description: schema.description,
       parameters: schema.parameters,
       async execute(args, api, context) {
+        const provider = options.getBrowserProvider ? await options.getBrowserProvider() : undefined;
         const result = await executeBrowserTool(
           options.env,
           schema.name as Parameters<typeof executeBrowserTool>[1],
           (args ?? {}) as Record<string, unknown>,
           {
             signal: context.abortSignal,
+            ...(provider ? { provider } : {}),
             onUsage: (usage) => options.onBrowserUsage?.(usage, api.callId),
             saveScreenshot: async ({ path: rawPath, contentType, base64, url }) => {
               const path = normalizeRepoPath(rawPath);
@@ -1951,7 +1956,7 @@ export function createCamelRunBrowserExtension(
     name: "camelrun-browser",
     namespace: {
       name: "browser",
-      description: "Cloudflare Browser Run navigation, extraction, markdown, and screenshots",
+      description: "Browser navigation, extraction, markdown, and screenshots (Cloudflare Browser Run, or the account's own CDP browser)",
     },
     tools,
   });

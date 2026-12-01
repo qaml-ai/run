@@ -24,6 +24,11 @@ Standard error envelope:
 - `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit } }`
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }` (AES-GCM sealed with `VAULT_SECRET` in D1)
+  - `PUT /v2/providers/cdp` (or `/v2/key-scopes/:scope/providers/cdp`): the account's own browser, for agents with
+    `browser: { provider: "cdp" }`. `baseUrl` is its DevTools WebSocket URL (`wss://…/devtools/browser`, a public
+    host); `apiKey`, when given, replaces `{apiKey}` in that URL (`wss://connect.steel.dev?apiKey={apiKey}`) or is
+    sent as `Authorization: Bearer`; `headers` go on the WebSocket upgrade. Keep tokens in `apiKey` or `headers`
+    (sealed), not in `baseUrl` (listed by `GET /v2/providers`).
 - `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, usage: [...] }`
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
@@ -78,6 +83,13 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
+  - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
+    clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with the deployment's
+    default engine (`BROWSER_DEFAULT_ENGINE`, else Kitesurf); `engine` sets this agent's default, and a tool call's
+    own `engine` beats both. `cdp` uses the account's (or the run's key scope's) `cdp` provider record: the tenant
+    pays its browser vendor and camelRun bills no browser time. Without that record the tools fail with
+    `browser_provider_not_configured`; a failing tenant browser never falls back to Browser Run. Each result says
+    which `provider` and `engine` answered. A definition can set it too.
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with

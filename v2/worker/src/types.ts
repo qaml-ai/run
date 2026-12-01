@@ -8,6 +8,7 @@ import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
+import type { BrowserConfig } from "./browser.ts";
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
@@ -102,10 +103,6 @@ export interface Env {
   TOOL_IDENTITY_PRIVATE_JWK?: string;
   DEFAULT_MODEL?: string;
   BROWSER_DEFAULT_ENGINE?: string;
-  CLOUDFLARE_ACCOUNT_ID?: string;
-  CLOUDFLARE_BROWSER_RUN_TOKEN?: string;
-  CLOUDFLARE_API_TOKEN?: string;
-  CLOUDFLARE_BROWSER_RUN_BASE_URL?: string;
   OPENAI_API_KEY?: string;
   AZURE_OPENAI_SOL_ENDPOINT?: string;
   AZURE_OPENAI_SOL_API_KEY?: string;
@@ -335,6 +332,8 @@ export interface AgentConfig {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
   dreaming: DreamingConfig;
+  /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine) or the account's own `cdp` browser. */
+  browser?: BrowserConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -361,6 +360,8 @@ export interface AgentUpsertInput {
   compactThresholdTokens?: number;
   compactOnIdle?: Partial<CompactOnIdleConfig> | null;
   dreaming?: Partial<DreamingConfig>;
+  /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
+  browser?: BrowserConfig | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;

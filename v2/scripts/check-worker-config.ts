@@ -79,6 +79,15 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
       ? `Workers AI: bound as AI, gateway "${gateway}" (create it in the account before deploying)`
       : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
   );
+  const browser = binding(config, "browser");
+  if (browser && browser !== "BROWSER") report.errors.push(`the browser binding must be named "BROWSER" (it is "${browser}")`);
+  const engine = str("BROWSER_DEFAULT_ENGINE");
+  if (engine && engine !== "kitesurf" && engine !== "chromium") report.errors.push(`BROWSER_DEFAULT_ENGINE must be kitesurf or chromium (it is "${engine}")`);
+  report.notes.push(
+    browser
+      ? `Browser: Cloudflare Browser Run bound as BROWSER, default engine ${engine || "kitesurf"}`
+      : "Browser: not bound. The code assumes BROWSER is bound: browser tools on the cloudflare provider fail with browser_not_configured until it is (bind Browser Run, or the self-host BrowserShim)",
+  );
   return report;
 }
 

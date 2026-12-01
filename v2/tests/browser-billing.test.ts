@@ -30,10 +30,11 @@ describe("browser billing: prices and reported usage", () => {
     await browserMarkdown(env, { url: "https://example.com", engine: "chromium" }, { onUsage });
     await browserMarkdown(env, { url: "https://example.com" }, { onUsage });
     await assert.rejects(browserMarkdown(env, { url: "https://example.com", engine: "chromium" }, { onUsage }), /boom/);
+    const platform = { provider: "cloudflare", billing: "platform" } as const;
     assert.deepEqual(seen, [
-      { engine: "chromium", browserMsUsed: 1500 },
-      { engine: "kitesurf", browserMsUsed: undefined },
-      { engine: "chromium", browserMsUsed: 90 },
+      { ...platform, engine: "chromium", browserMsUsed: 1500 },
+      { ...platform, engine: "kitesurf", browserMsUsed: undefined },
+      { ...platform, engine: "chromium", browserMsUsed: 90 },
     ]);
   });
 });

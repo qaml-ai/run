@@ -126,6 +126,9 @@ export interface CompactOnIdleConfig {
 
 export type AgentEngine = "pi";
 
+/** Where the browser tools run: Cloudflare Browser Run (`engine` sets the default engine), or the account's own CDP browser (`PUT /v2/providers/cdp`). */
+export type BrowserConfig = { provider: "cloudflare"; engine?: "kitesurf" | "chromium" } | { provider: "cdp" };
+
 export interface AgentConfig {
   engine?: AgentEngine;
   model?: string;
@@ -145,6 +148,7 @@ export interface AgentConfig {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig | null;
   dreaming?: DreamingConfig;
+  browser?: BrowserConfig | null;
 }
 export type UpsertAgentInput = AgentConfig;
 export type DefinitionConfig = Omit<AgentConfig, "tools" | "definition" | "toolIdentity"> & { name?: string; tools?: ToolDefinition[]; };
@@ -204,6 +208,7 @@ export interface AgentSummary {
   skills?: string[];
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
+  browser?: BrowserConfig;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
   messageCount?: number;

@@ -35,7 +35,14 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { num, obj, opt, str } from "@earendil-works/pi-schema";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { browserCostUsd, type BrowserUsage } from "../browser.ts";
+import {
+  browserCostUsd,
+  cdpBrowserProvider,
+  cdpEndpointFromRecord,
+  cloudflareBrowserProvider,
+  type BrowserProvider,
+  type BrowserUsage,
+} from "../browser.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -408,6 +415,8 @@ export class PiAgentEngine {
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
+  /** The key scope the models were last built for (the run's, else the agent's); undefined until the first build. */
+  private currentKeyScope: string | null | undefined = undefined;
   private activeTracker: ActiveRunTracker | null = null;
   private rootReady = false;
   private historyIndexesReady = false;
@@ -1001,7 +1010,7 @@ export class PiAgentEngine {
     if (!cfg) return;
     const tracker = this.getOrRehydrateActiveTracker();
     const ms = usage.browserMsUsed;
-    if (ms === undefined) {
+    if (ms === undefined && usage.billing === "platform") {
       console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
       recordCamelRunAnalytics(this.host.env.ANALYTICS, {
         event: "browser_ms_unreported",
@@ -1010,7 +1019,8 @@ export class PiAgentEngine {
         model: `browser:${usage.engine}`,
       });
     }
-    const priceUsd = ms === undefined ? 0 : browserCostUsd(usage.engine, ms);
+    // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed.
+    const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms);
     if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
       const owed: OwedSettlement = {
         refId: `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`,
@@ -1039,6 +1049,36 @@ export class PiAgentEngine {
     }
     this.renewConcurrencySlotIfDue(tracker);
     this.persistTrackerProgress(tracker);
+  }
+
+  /**
+   * The agent's browser: Cloudflare Browser Run (default, with its `browser.engine` as the default engine), or with
+   * `browser: { provider: "cdp" }` the tenant's own `cdp` provider record (the key scope's when the run has one). A
+   * missing record is an error, never camelRun's browser in its place.
+   */
+  private async browserProviderFor(cfg: AgentConfig): Promise<BrowserProvider> {
+    const setting = cfg.browser;
+    if (!setting || setting.provider === "cloudflare") {
+      return cloudflareBrowserProvider(this.host.env, setting?.engine ? { defaultEngine: setting.engine } : {});
+    }
+    const scope = this.currentKeyScope !== undefined ? this.currentKeyScope : (cfg.keyScope ?? null);
+    let cred;
+    try {
+      cred = await getTenantStub(this.host.env, cfg.tenantId).getProviderSecret("cdp", scope);
+    } catch (error) {
+      console.error({ message: "cdp provider lookup failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
+      throw new ApiError(503, "browser_provider_lookup_failed", "browser_provider_lookup_failed: could not read this account's cdp browser record; try again");
+    }
+    if (!cred) {
+      const where = scope ? `key scope '${scope}'` : "this account";
+      const route = scope ? `/v2/key-scopes/${scope}/providers/cdp` : "/v2/providers/cdp";
+      throw new ApiError(
+        400,
+        "browser_provider_not_configured",
+        `browser_provider_not_configured: this agent's browser is provider "cdp", but ${where} has no cdp provider record (PUT ${route} with the browser's DevTools WebSocket URL as baseUrl). camelRun's own browser is not used in its place.`,
+      );
+    }
+    return cdpBrowserProvider(cdpEndpointFromRecord(cred, this.host.env));
   }
 
   private reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
@@ -1487,6 +1527,7 @@ export class PiAgentEngine {
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
           onBrowserUsage: (usage, callId) => this.recordBrowserUsage(usage, callId),
+          getBrowserProvider: () => this.browserProviderFor(this.host.getConfig()),
         }),
       );
     }
@@ -2146,6 +2187,7 @@ export class PiAgentEngine {
     },
   ): Promise<void> {
     const keyScope = opts?.keyScope !== undefined ? opts.keyScope : (cfg.keyScope ?? null);
+    this.currentKeyScope = keyScope;
     const prefetchedCredentials: Record<string, import("../types.ts").ProviderCredentials | null> = {};
     if (opts?.hints?.prefetchedProvider) {
       const ref = parsePiModelRef(opts.hints.prefetchedProvider.model, this.host.env);
