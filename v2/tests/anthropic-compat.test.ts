@@ -108,6 +108,12 @@ const SRC_SESSION = {
   updated_at: "2026-10-03T00:05:00.000Z",
   archived_at: null,
 };
+/** Not referenced by SRC_SESSION: a session_ids import leaves these alone. */
+const OTHER_AGENT = { ...SRC_AGENT_V1, id: "agent_011OTHER", name: "Unrelated agent", version: 1 };
+const OTHER_ENV = { ...SRC_ENV, id: "env_011OTHER", name: "staging" };
+const OTHER_SESSION = { ...SRC_SESSION, id: "sesn_011OTHER", agent: { ...OTHER_AGENT, type: "agent" }, environment_id: OTHER_ENV.id, vault_ids: [], title: "Other" };
+/** Archived at Anthropic, and listed anyway: imported only with include_archived. */
+const ARCHIVED_AGENT = { ...SRC_AGENT_V1, id: "agent_011ARCHIVED", name: "Old agent", archived_at: "2026-10-05T00:00:00.000Z" };
 const SRC_EVENTS = [
   { id: "sevt_a1", type: "user.message", content: [{ type: "text", text: "Where is order 42?" }], processed_at: "2026-10-03T00:00:01.000Z" },
   { id: "sevt_a2", type: "session.status_running", processed_at: "2026-10-03T00:00:01.100Z" },
@@ -161,12 +167,18 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       if (req.headers["x-api-key"] !== "sk-ant-test-key") return send({ type: "error", error: { type: "authentication_error", message: "bad key" } }, 401);
       const page = (data: unknown[]) => send({ data, next_page: null });
       switch (url.pathname) {
-        case "/v1/agents": return page([SRC_AGENT_V2]);
+        case "/v1/agents": return page([SRC_AGENT_V2, OTHER_AGENT, ARCHIVED_AGENT]);
+        case `/v1/agents/${SRC_AGENT_V1.id}`: return send(SRC_AGENT_V2);
         case `/v1/agents/${SRC_AGENT_V1.id}/versions`: return page([SRC_AGENT_V2, SRC_AGENT_V1]);
-        case "/v1/environments": return page([SRC_ENV]);
+        case `/v1/agents/${OTHER_AGENT.id}/versions`: return page([OTHER_AGENT]);
+        case `/v1/agents/${ARCHIVED_AGENT.id}/versions`: return page([ARCHIVED_AGENT]);
+        case "/v1/environments": return page([SRC_ENV, OTHER_ENV]);
+        case `/v1/environments/${SRC_ENV.id}`: return send(SRC_ENV);
         case "/v1/vaults": return page([{ id: "vlt_011PROD", display_name: "prod secrets" }]);
-        case "/v1/sessions": return page([SRC_SESSION]);
+        case "/v1/sessions": return page([SRC_SESSION, OTHER_SESSION]);
+        case `/v1/sessions/${SRC_SESSION.id}`: return send(SRC_SESSION);
         case `/v1/sessions/${SRC_SESSION.id}/events`: return page(SRC_EVENTS);
+        case `/v1/sessions/${OTHER_SESSION.id}/events`: return page([]);
         default: return send({ type: "error", error: { type: "not_found_error", message: url.pathname } }, 404);
       }
     });
@@ -506,6 +518,50 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     );
   });
 
+  it("imports exactly what its dry run reports, and with session_ids only those sessions and what they use", async () => {
+    const importAs = async (key: string, body: Record<string, unknown>) => {
+      const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
+        method: "POST",
+        headers: { "x-api-key": key, "content-type": "application/json" },
+        body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key", ...body }),
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      return (await res.json()) as Record<string, unknown> & { dry_run: boolean };
+    };
+    const withoutFlag = ({ dry_run: _, ...rest }: Record<string, unknown>) => rest;
+
+    // session_ids: the session, its agent (all versions) and its environment. Not the other agent, environment,
+    // session or the archived agent, and no account-wide vault listing.
+    const scoped = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "import-scoped", initialCreditsUsd: 1 });
+    const dry = await importAs(scoped.apiKey, { dry_run: true, session_ids: [SRC_SESSION.id, "sesn_011GONE"] });
+    assert.equal(dry.dry_run, true);
+    assert.deepEqual(dry.agents, { imported: [SRC_AGENT_V1.id], skipped: [] });
+    assert.deepEqual(dry.environments, { imported: [SRC_ENV.id], skipped: [] });
+    assert.deepEqual(dry.sessions, { imported: [{ id: SRC_SESSION.id, messages: 4 }], skipped: [], failed: [{ id: "sesn_011GONE", error: "not found at Anthropic" }] });
+    assert.deepEqual((dry.needs_reentry as Array<{ kind: string }>).map((r) => r.kind), ["session_vaults"]);
+    const scopedClient = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: scoped.apiKey, maxRetries: 0 });
+    await assert.rejects(scopedClient.beta.agents.retrieve(SRC_AGENT_V1.id), (err: unknown) => err instanceof Anthropic.NotFoundError, "a dry run writes nothing");
+    const real = await importAs(scoped.apiKey, { session_ids: [SRC_SESSION.id, "sesn_011GONE"] });
+    assert.equal(real.dry_run, false);
+    assert.deepEqual(withoutFlag(real), withoutFlag(dry), "the real run did what the dry run said");
+    const versions: number[] = [];
+    for await (const v of scopedClient.beta.agents.versions.list(SRC_AGENT_V1.id)) versions.push(v.version);
+    assert.deepEqual(versions, [2, 1]);
+    await assert.rejects(scopedClient.beta.agents.retrieve(OTHER_AGENT.id), (err: unknown) => err instanceof Anthropic.NotFoundError);
+    await assert.rejects(scopedClient.beta.environments.retrieve(OTHER_ENV.id), (err: unknown) => err instanceof Anthropic.NotFoundError);
+
+    // A whole-account import: the archived agent Anthropic listed is left out of both runs alike.
+    const whole = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "import-whole", initialCreditsUsd: 1 });
+    const wholeDry = await importAs(whole.apiKey, { dry_run: true });
+    assert.deepEqual((wholeDry.agents as { imported: string[] }).imported, [SRC_AGENT_V1.id, OTHER_AGENT.id]);
+    const wholeReal = await importAs(whole.apiKey, {});
+    assert.deepEqual(withoutFlag(wholeReal), withoutFlag(wholeDry));
+    // With include_archived it comes along.
+    const archived = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "import-archived", initialCreditsUsd: 1 });
+    const withArchived = await importAs(archived.apiKey, { dry_run: true, include_archived: true });
+    assert.deepEqual((withArchived.agents as { imported: string[] }).imported, [SRC_AGENT_V1.id, OTHER_AGENT.id, ARCHIVED_AGENT.id]);
+  });
+
   it("imports agents, environments and sessions from Anthropic and continues the session", async () => {
     const res = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
       method: "POST",
@@ -520,10 +576,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       needs_reentry: Array<{ kind: string; id: string }>;
       warnings: string[];
     };
-    assert.deepEqual(report.agents.imported, [SRC_AGENT_V1.id]);
-    assert.deepEqual(report.environments.imported, [SRC_ENV.id]);
+    assert.deepEqual(report.agents.imported, [SRC_AGENT_V1.id, OTHER_AGENT.id]);
+    assert.deepEqual(report.environments.imported, [SRC_ENV.id, OTHER_ENV.id]);
     assert.deepEqual(report.sessions.failed, []);
-    assert.deepEqual(report.sessions.imported, [{ id: SRC_SESSION.id, messages: 4 }]);
+    assert.deepEqual(report.sessions.imported, [{ id: SRC_SESSION.id, messages: 4 }, { id: OTHER_SESSION.id, messages: 0 }]);
     assert.ok(report.needs_reentry.some((r) => r.kind === "vault" && r.id === "vlt_011PROD"));
     assert.ok(report.needs_reentry.some((r) => r.kind === "session_vaults" && r.id === SRC_SESSION.id));
     assert.ok(report.warnings.some((w) => w.includes("pptx")));
@@ -562,8 +618,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       body: JSON.stringify({ anthropic_api_key: "sk-ant-test-key" }),
     });
     const againReport = (await again.json()) as { agents: { skipped: string[] }; sessions: { skipped: string[] } };
-    assert.deepEqual(againReport.agents.skipped, [SRC_AGENT_V1.id]);
-    assert.deepEqual(againReport.sessions.skipped, [SRC_SESSION.id]);
+    assert.deepEqual(againReport.agents.skipped, [SRC_AGENT_V1.id, OTHER_AGENT.id]);
+    assert.deepEqual(againReport.sessions.skipped, [SRC_SESSION.id, OTHER_SESSION.id]);
 
     const badBase = await fetch(`${workerUrl}/anthropic/v1/_camelrun/import`, {
       method: "POST",

@@ -134,6 +134,8 @@ describe("Managed Agents facade security", () => {
       switch (url.pathname) {
         case "/v1/agents": return page([SRC_AGENT]);
         case `/v1/agents/${SRC_AGENT.id}/versions`: return page([SRC_AGENT]);
+        case `/v1/agents/${SRC_AGENT.id}`: return send(SRC_AGENT);
+        case "/v1/sessions/sesn_011GOOD": return send(sessionOf("sesn_011GOOD"));
         case "/v1/environments": return page([]);
         case "/v1/vaults": return send({ type: "error", error: { type: "api_error", message: `vault backend rejected ${key}` } }, 500);
         case "/v1/sessions": return page([sessionOf("sesn_011GOOD"), sessionOf("sesn_011REDIRECT")]);
@@ -436,9 +438,11 @@ describe("Managed Agents facade security", () => {
 
     // Tenant B importing the same ids gets its own copies; tenant A's are not skipped or shared.
     const resB = await raw(tenantB.key, "POST", "/v1/_camelrun/import", { anthropic_api_key: ANTHROPIC_KEY, session_ids: ["sesn_011GOOD"] });
-    const reportB = (await resB.json()) as { agents: { imported: string[] }; sessions: { imported: Array<{ id: string }> } };
+    const reportB = (await resB.json()) as { agents: { imported: string[] }; sessions: { imported: Array<{ id: string }> }; warnings: string[] };
     assert.deepEqual(reportB.agents.imported, [SRC_AGENT.id]);
     assert.deepEqual(reportB.sessions.imported.map((s) => s.id), ["sesn_011GOOD"]);
+    // The session's environment is gone at Anthropic: a warning, not a failure, and the key is still not echoed.
+    assert.ok(reportB.warnings.some((w) => w.includes("env_011MISSING")), JSON.stringify(reportB.warnings));
 
     // Nothing the worker printed, and nothing it wrote to SQLite, holds either key.
     await delay(500);

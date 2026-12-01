@@ -151,6 +151,14 @@ so existing code and stored ids keep working:
 - sessions, with their transcript: `user.message`, `agent.message`, tool uses and their results go through
   `/v2/agents/:key/import-history`
 
+With `session_ids` it copies only those sessions (each read by id, archived or not; an id Anthropic does not know is
+listed under `sessions.failed`), plus the agents they run (all versions) and the environments they name, archived or
+not. It does not list the account's other agents, environments or vaults. Without `session_ids`, archived agents,
+environments and sessions are copied only with `include_archived: true`, whatever Anthropic's listing returns.
+
+`dry_run: true` makes the same reads and the same decisions and writes nothing, so its report is what the real run
+will report (unless the account changes in between).
+
 A session continues with full context on its next `user.message`. Tool uses still waiting at export time are
 dropped, so the transcript ends on a complete turn. Objects that already exist are skipped, so it is safe to
 re-run. MCP servers whose URL fails the SSRF guard are dropped with a warning.

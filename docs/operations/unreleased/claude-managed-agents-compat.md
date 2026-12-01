@@ -13,3 +13,5 @@ The user guide is `docs/guides/migrate-from-claude-managed-agents.md`; the cover
 Session `usage` on the Managed Agents API now follows Anthropic's definitions: `input_tokens` is the uncached input (cache reads and writes are reported apart), and `active_seconds` is camelRun's agent time. `server_tool_use` counts web searches and fetches.
 
 The Managed Agents event stream and event list now follow Anthropic's sequence per turn: `session.status_running` and `session.thread_status_running` before the `user.message` echo, `span.model_request_start` and `span.model_request_end` (with the request's token usage) around each model call, and `session.thread_status_idle` and `session.usage` before `session.status_idle`.
+
+The Managed Agents importer's `dry_run` now reports exactly what a real run copies, and `session_ids` copies only those sessions and the agents and environments they use (it used to copy every environment, and could copy unrelated agents).

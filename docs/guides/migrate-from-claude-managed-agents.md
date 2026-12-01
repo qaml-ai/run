@@ -73,7 +73,8 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
 
 - It copies every agent and its versions, every environment, and every session with its transcript (messages, tool
   uses and their results). An imported session continues with its context on its next message.
-- Options: `dry_run`, `include_archived`, `session_ids` (only these sessions). Running it again skips what exists.
+- Options: `dry_run` (reports exactly what a real run would copy, and copies nothing), `include_archived`, and
+  `session_ids`: only these sessions and the agents and environments they use. Running it again skips what exists.
 - Your Anthropic key is used for this one request, sent only to `https://api.anthropic.com`, and never stored,
   logged or returned.
 - The report lists what it imported, skipped and failed, what you must set up again (`needs_reentry`: vaults and
