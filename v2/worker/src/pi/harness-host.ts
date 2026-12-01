@@ -75,7 +75,13 @@ type SqliteStorage = Awaited<ReturnType<typeof openDurableObjectSqliteStorage>>;
 
 export type PiOperationResult =
   | { readonly operationId: string; readonly status: "done"; readonly text?: string }
-  | { readonly operationId: string; readonly status: "unanswered"; readonly reason: string };
+  | {
+      readonly operationId: string;
+      readonly status: "unanswered";
+      readonly reason: string;
+      /** pi's detail for the reason: the provider's error text for `model_error`. */
+      readonly detail?: string;
+    };
 
 export interface PiHarnessHostOptions {
   readonly ctx: DurableObjectState;
@@ -440,7 +446,13 @@ export class PiHarnessHost {
     if (!submission) return { operationId, status: "unanswered", reason: "not_found" };
     const settled: SettledSubmissionRecord = await submission.wait(BG);
     if (settled.status === "unanswered") {
-      return { operationId, status: "unanswered", reason: String((settled as { reason?: unknown }).reason ?? "") };
+      const { reason, detail } = settled as { reason?: unknown; detail?: unknown };
+      return {
+        operationId,
+        status: "unanswered",
+        reason: String(reason ?? ""),
+        ...(typeof detail === "string" && detail ? { detail } : {}),
+      };
     }
     if (settled.type === "write" || settled.answer === undefined) return { operationId, status: "done" };
     const page = await conversation.entries({ minEntryId: settled.answer, maxEntryId: settled.answer }, 1, undefined, BG);

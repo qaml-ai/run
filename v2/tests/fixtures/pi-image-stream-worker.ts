@@ -87,7 +87,7 @@ const adapters: Record<ProbeAdapter, { model: string; credentials: Omit<Provider
   azure: { model: "azure/gpt-6.2-sol", credentials: {
     apiKey: "fixture-key", baseUrl: "https://fake-provider.invalid/openai/v1",
   } },
-  anthropic: { model: "anthropic/claude-sonnet-4", credentials: {
+  anthropic: { model: "anthropic/claude-sonnet-4-0", credentials: {
     apiKey: "fixture-key", baseUrl: "https://fake-provider.invalid",
   } },
   gemini: { model: "gemini/gemini-3-flash-preview", credentials: {

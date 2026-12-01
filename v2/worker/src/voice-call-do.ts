@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
+import { testOverrideUrl } from "./lib/runtime-env.ts";
 import { timingSafeEqual } from "node:crypto";
 import { redactDetail } from "./lib/voice-socket.ts";
-import { NO_USAGE, REALTIME_VOICE_FOR, realtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
+import { NO_USAGE, realtimePrice, type RealtimePrice, type RealtimeUsage } from "./lib/realtime-provider.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { logSettlementFailure } from "./settlement.ts";
 import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -50,6 +51,8 @@ type VoiceCharge = {
 };
 
 type Row = {
+  /** The price at admission: a call is billed at the rate it started under (P9). Absent on rows from before. */
+  rate?: RealtimePrice;
   call: Call;
   tenant: string;
   v2AgentId: string;
@@ -95,26 +98,20 @@ function azureRealtimeBaseUrl(rawEndpoint: string): string {
   return `${trimmed}/openai/v1`;
 }
 
-function azureRealtimeEndpoint(env: Env, allowWithBaseOverride = false): { baseUrl: string; apiKey: string } | null {
+function azureRealtimeEndpoint(env: Env): { baseUrl: string; apiKey: string } | null {
   const dedicatedEndpoint = env.AZURE_OPENAI_REALTIME_ENDPOINT?.trim();
   const dedicatedKey = env.AZURE_OPENAI_REALTIME_API_KEY?.trim();
+  // Realtime has its own deployment: AZURE_OPENAI_REALTIME_ENDPOINT and _API_KEY. The Luna chat endpoint is never
+  // used in its place.
   if (dedicatedEndpoint && dedicatedKey) {
     return { baseUrl: azureRealtimeBaseUrl(dedicatedEndpoint), apiKey: dedicatedKey };
-  }
-  if (!allowWithBaseOverride && env.VOICE_OPENAI_BASE_URL?.trim()) {
-    return null;
-  }
-  const lunaEndpoint = env.AZURE_OPENAI_LUNA_ENDPOINT?.trim();
-  const lunaKey = env.AZURE_OPENAI_LUNA_API_KEY?.trim();
-  if (lunaEndpoint && lunaKey) {
-    return { baseUrl: azureRealtimeBaseUrl(lunaEndpoint), apiKey: lunaKey };
   }
   return null;
 }
 
 function resolveAzureRealtime(env: Env, model: string): { baseUrl: string; apiKey: string } | null {
   if (!azureRealtimeModels(env).includes(model)) return null;
-  return azureRealtimeEndpoint(env, false);
+  return azureRealtimeEndpoint(env);
 }
 
 const PENDING_MS = 45_000;
@@ -155,9 +152,14 @@ function computeVoiceCost(
   provider: string,
   model: string,
   charge: VoiceCharge,
+  snapshot?: RealtimePrice,
 ): number {
-  const rate = voicePrice(env, `${provider}/${model}`);
-  if (!rate) return 0;
+  // The rate snapshotted at admission; a row from before snapshots existed reads today's rate.
+  const rate = snapshot ?? voicePrice(env, `${provider}/${model}`);
+  if (!rate) {
+    // Never $0: the charge stays owed and is retried until a price exists.
+    throw new ApiError(500, "realtime_unpriced", `No realtime price for ${provider}/${model}`);
+  }
   const { usage, audioSeconds, duration } = charge;
   if ("perMinute" in rate) {
     return ((duration ?? audioSeconds) * rate.perMinute) / 60 / 1_000_000;
@@ -211,7 +213,7 @@ export class VoiceCallDO extends DurableObject<Env> {
     if (options?.azure) {
       return openaiCalls({ baseUrl: options.baseUrl, azure: true });
     }
-    return openaiCalls({ baseUrl: this.env.VOICE_OPENAI_BASE_URL });
+    return openaiCalls({ baseUrl: testOverrideUrl(this.env, this.env.VOICE_OPENAI_BASE_URL) });
   }
 
   private eleven(origin = "") {
@@ -253,7 +255,8 @@ export class VoiceCallDO extends DurableObject<Env> {
   ): Promise<{ apiKey: string; platform: boolean; azure?: boolean; baseUrl?: string } | null> {
     const tenantStub = getTenantStub(this.env, tenant);
     const cred = await tenantStub.getProviderSecret(provider, keyScope);
-    if (cred?.apiKey) return { apiKey: cred.apiKey, platform: false };
+    // A tenant record is used alone: one without an API key never borrows the platform's.
+    if (cred) return cred.apiKey ? { apiKey: cred.apiKey, platform: false } : null;
     if (keyScope) return null;
     if (provider === "openai" && model) {
       const azure = resolveAzureRealtime(this.env, model);
@@ -266,7 +269,7 @@ export class VoiceCallDO extends DurableObject<Env> {
 
   private async recordCharge(row: Row, charge: VoiceCharge): Promise<number> {
     const { tenant, call } = row;
-    const cost = computeVoiceCost(this.env, call.provider, call.model, charge);
+    const cost = computeVoiceCost(this.env, call.provider, call.model, charge, row.rate);
     const inputTokens = charge.usage.inputText + charge.usage.inputAudio;
     const outputTokens = charge.usage.outputText + charge.usage.outputAudio;
     const tenantStub = getTenantStub(this.env, tenant);
@@ -344,9 +347,12 @@ export class VoiceCallDO extends DurableObject<Env> {
         throw new ApiError(400, "realtime_voice", "Invalid ElevenLabs voice ID");
       }
       const requested = options.voice ?? "alloy";
-      const voice = eleven
-        ? eleven.voiceFor[requested] ?? requested
-        : [requested, REALTIME_VOICE_FOR[requested]].find((value) => openai.voices.includes(value)) ?? openai.voices[0];
+      // The requested voice exactly (ElevenLabs' named voices map to their ids). An OpenAI voice the realtime model
+      // does not have is refused, never swapped for another voice.
+      const voice = eleven ? eleven.voiceFor[requested] ?? requested : requested;
+      if (!eleven && !openai.voices.includes(voice)) {
+        throw new ApiError(400, "realtime_voice", `Unknown realtime voice '${requested}'; use one of ${openai.voices.join(", ")}`);
+      }
 
       const rate = voicePrice(this.env, `${provider}/${model}`);
       if (!rate) {
@@ -435,6 +441,7 @@ export class VoiceCallDO extends DurableObject<Env> {
         options,
         platform: key.platform,
         ...(key.azure ? { azure: true } : {}),
+        rate,
         trustedActor,
         createdAt: now,
         seq: 0,
@@ -942,7 +949,7 @@ export class VoiceCallDO extends DurableObject<Env> {
             usage: { ...NO_USAGE },
             audioSeconds: Math.ceil(authoritativeDuration),
             duration: authoritativeDuration,
-          }) * 1_000_000,
+          }, row.rate) * 1_000_000,
         ) / 1_000_000;
       const refundUsd = this.roundUsd(Math.max(0, this.priorSpeechCostUsd(row) - authoritativeCostUsd));
       refund = {
@@ -1000,7 +1007,7 @@ export class VoiceCallDO extends DurableObject<Env> {
       let hangupKey = "";
       try {
         if (row.azure) {
-          const azure = azureRealtimeEndpoint(this.env, true);
+          const azure = azureRealtimeEndpoint(this.env);
           if (!azure) throw new Error("No Azure OpenAI key for hanging up the voice call");
           hangupKey = azure.apiKey;
           await this.openai({ azure: true, baseUrl: azure.baseUrl }).hangup(row.providerCall, azure.apiKey);

@@ -184,7 +184,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
     fetch: fetcher as any,
   });
 
-  // Point tenant's openai provider at our local mock upstream so default `openai/gpt-4.1-mini` routes locally
+  // Point tenant's openai provider at our local mock upstream so `openai/gpt-4.1-mini` routes locally
   const setProv = await worker.fetch(`${origin}/v2/providers/openai`, {
     method: "PUT",
     headers: {
@@ -202,7 +202,8 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
         Authorization: `Bearer ${created.apiKey}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(payload),
+      // The default decision model is TypeSafe Jev (tests/decisions-jev.test.ts); these cases run on gpt-4.1-mini.
+      body: JSON.stringify({ model: "openai/gpt-4.1-mini", ...(payload as object) }),
     });
     const json = (await res.json()) as Record<string, any>;
     return { status: res.status, json };
@@ -223,7 +224,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
     assert.ok(Math.abs(sum - 1) < 1e-5, `expected legacy scores to sum to 1, got ${sum}`);
   }
 
-  // 2. Legacy shape with default model (routes to fast openai/gpt-4.1-mini, not slow azure/gpt-6.1-terra)
+  // 2. Legacy shape on openai/gpt-4.1-mini
   {
     captured.length = 0;
     const { status, json } = await postDecisions({
@@ -529,7 +530,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
           Authorization: `Bearer ${zeroTenant.apiKey}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ model: "openai/gpt-4.1-mini", ...(payload as object) }),
       });
       return { status: res.status, json: (await res.json()) as Record<string, any> };
     };

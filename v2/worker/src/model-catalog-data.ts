@@ -3,6 +3,7 @@
 // not present in `@earendil-works/pi-ai` live in static data below.
 
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { AMAZON_BEDROCK_MODELS } from "@earendil-works/pi-ai/providers/amazon-bedrock.models";
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { AZURE_MODELS } from "@earendil-works/pi-ai/providers/azure.models";
 import { BASETEN_MODELS } from "@earendil-works/pi-ai/providers/baseten.models";
@@ -83,6 +84,8 @@ const PI_AI_PROVIDER_CATALOGS: ReadonlyArray<readonly [provider: string, models:
   ["baseten", BASETEN_MODELS],
   ["nvidia", NVIDIA_MODELS],
   ["huggingface", HUGGINGFACE_MODELS],
+  // A tenant's own Bedrock key (BYOK): its models' windows and inputs come from pi-ai's catalog, never guessed.
+  ["amazon-bedrock", AMAZON_BEDROCK_MODELS],
 ];
 
 // Custom/legacy non-pi-ai entries + compact OpenRouter table (avoids 307 KiB openrouter.json bundle bloat).
@@ -574,18 +577,11 @@ function buildCatalog(): V2ModelCatalogEntry[] {
 export const V2_MODEL_CATALOG: V2ModelCatalogEntry[] = buildCatalog();
 
 const CATALOG_BY_ID = new Map<string, V2ModelCatalogEntry>();
-const CATALOG_BY_MODEL_ID = new Map<string, V2ModelCatalogEntry>();
 
 for (const entry of V2_MODEL_CATALOG) {
   CATALOG_BY_ID.set(entry.id.toLowerCase(), entry);
   if (entry.provider === "gemini") {
     CATALOG_BY_ID.set(`google/${entry.modelId}`.toLowerCase(), entry);
-  }
-  // Prefer direct first-party provider entries for bare modelId lookups over aggregator entries.
-  const bareKey = entry.modelId.toLowerCase();
-  const existing = CATALOG_BY_MODEL_ID.get(bareKey);
-  if (!existing || (existing.provider === "openrouter" && entry.provider !== "openrouter")) {
-    CATALOG_BY_MODEL_ID.set(bareKey, entry);
   }
 }
 
@@ -594,11 +590,23 @@ export function lookupCatalogModel(rawModel: string): V2ModelCatalogEntry | unde
   if (!lower) return undefined;
   const exact = CATALOG_BY_ID.get(lower);
   if (exact) return exact;
+  // OpenRouter routing variants (`:nitro`, `:floor`, `:online`, `:exacto`) are the same model with a routing
+  // preference: priced and sized as their base id. (`:free` and `:batch` are their own rows.)
+  const variant = /^(openrouter\/.+):(nitro|floor|online|exacto)$/.exec(lower);
+  if (variant) {
+    const base = CATALOG_BY_ID.get(variant[1]!);
+    if (base) return base;
+  }
+  // Explicit alias: ChatGPT sign-in (openai-codex) serves OpenAI's own models, priced and sized as OpenAI lists them.
+  if (lower.startsWith("openai-codex/")) {
+    const asOpenAi = CATALOG_BY_ID.get(`openai/${lower.slice("openai-codex/".length)}`);
+    if (asOpenAi) return asOpenAi;
+  }
   if (lower.startsWith("openai-responses/")) {
     const asOpenAi = CATALOG_BY_ID.get(`openai/${lower.slice("openai-responses/".length)}`);
     if (asOpenAi) return asOpenAi;
   }
-  const slash = lower.indexOf("/");
-  const bare = slash > 0 ? lower.slice(slash + 1) : lower;
-  return CATALOG_BY_MODEL_ID.get(bare);
+  // Exact provider/id only (plus the explicit google/ and openai-responses/ aliases above): a bare id, or an id under
+  // another provider, is never priced or sized as some other provider's model.
+  return undefined;
 }

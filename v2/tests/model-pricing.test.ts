@@ -8,7 +8,11 @@ import {
   calculatePiCostUsd,
   getModelContextWindow,
   hasKnownModelPrice,
+  modelPriceStatus,
+  responseCost,
+  responseCostUsd,
 } from "../worker/src/pi/models.ts";
+import { buildBillingUsageEvent } from "../worker/src/pi/extensions.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 // Providers camelRun can bill on the platform key (see `platformHas` in worker/src/models.ts).
@@ -49,11 +53,11 @@ test("platform model prices are pinned: a pi-ai bump that drops or reprices a mo
 
 test("every catalogued platform model resolves to a known, non-default price", () => {
   for (const m of V2_MODEL_CATALOG) {
-    assert.equal(hasKnownModelPrice(m.id), true, m.id);
+    const zero = m.cost.input <= 0 && m.cost.output <= 0;
+    assert.equal(hasKnownModelPrice(m.id), !zero || modelPriceStatus(m.id) !== "unknown", m.id);
     if (!PLATFORM_PROVIDERS.has(m.provider)) continue;
-    const free = m.cost.input === 0 && m.cost.output === 0;
     const cost = calculatePiCostUsd(m.id, 1_000_000, 1_000_000);
-    if (!free) assert.ok(cost > 0, `${m.id} priced at zero`);
+    if (!zero) assert.ok(cost > 0, `${m.id} priced at zero`);
     // 1M tokens in and out must cost exactly the catalogued per-Mtok rates, never the default fallback.
     if (m.cost.tiers) continue; // 1M tokens lands in a tier; tiers are pinned by the snapshot test
     assert.equal(cost, Number((m.cost.input + m.cost.output).toFixed(8)), `${m.id} does not bill at its catalogued rate`);
@@ -108,4 +112,88 @@ test("BYOK, mock, virtual aliases and catalogued models are not blocked by the p
   for (const model of ["mock", "mock/default", "camelrun/default", "camelrun/fast", "camelrun/strong", "muse-ember", "openai/o1-pro", "azure/gpt-6.1-terra"]) {
     assert.doesNotThrow(() => assertPlatformModelPriced(model, false), model);
   }
+});
+
+test("guard: no platform model bills $0 unless it is free (an openrouter :free id) or billed from reported cost", () => {
+  const offenders: string[] = [];
+  for (const m of V2_MODEL_CATALOG) {
+    if (!PLATFORM_PROVIDERS.has(m.provider)) continue;
+    if (m.cost.input > 0 || m.cost.output > 0) {
+      assert.equal(modelPriceStatus(m.id), "priced", m.id);
+      continue;
+    }
+    const status = modelPriceStatus(m.id);
+    if (status === "free" && m.provider === "openrouter" && m.modelId.endsWith(":free")) continue;
+    if (status === "cost_reported" && m.provider === "openrouter") continue;
+    if (status === "unknown") {
+      // Refused on platform credits rather than billed $0.
+      assert.throws(() => assertPlatformModelPriced(m.id, false), (e: unknown) => (e as ApiError).code === "model_price_unknown");
+      continue;
+    }
+    offenders.push(`${m.id} (${status})`);
+  }
+  assert.deepEqual(offenders, []);
+});
+
+test("0-priced and variable OpenRouter routers bill OpenRouter's reported cost, never $0", () => {
+  for (const model of ["openrouter/openrouter/auto", "openrouter/auto", "openrouter/openrouter/auto-beta",
+    "openrouter/typesafe/jev-router", "openrouter/openrouter/free"]) {
+    assert.equal(modelPriceStatus(model), "cost_reported", model);
+    assert.doesNotThrow(() => assertPlatformModelPriced(model, false), model);
+  }
+  const msg = (model: string, cost: Record<string, unknown>) =>
+    ({
+      provider: "openrouter",
+      model,
+      stopReason: "stop",
+      usage: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0, cost: { total: 0, ...cost } },
+    }) as never;
+  const api = { conversationId: 1, taskId: 1 } as never;
+  // Agent turns: the reported cost.
+  assert.equal(
+    buildBillingUsageEvent(msg("openrouter/auto", { total: 0.0042, totalFromProvider: true }), api, "response").costUsd,
+    0.0042,
+  );
+  // /v2/runs and /v2/decisions use the same rule.
+  assert.equal(responseCostUsd("openrouter/typesafe/jev-router", msg("typesafe/jev-router", { total: 0.01, totalFromProvider: true })), 0.01);
+  // No reported cost: nothing is guessed. The cost is pending on the generation id, read from OpenRouter afterwards.
+  const unreported = buildBillingUsageEvent({ ...(msg("openrouter/auto", {}) as object), responseId: "gen-123" } as never, api, "response");
+  assert.equal(unreported.costUsd, 0);
+  assert.deepEqual(unreported.costPending, { generationId: "gen-123" });
+  assert.deepEqual(responseCost("openrouter/openrouter/auto", msg("openrouter/auto", {})), { costUsd: 0, pending: { generationId: null } });
+  // A genuinely free :free model stays $0.
+  const freeModel = V2_MODEL_CATALOG.find((m) => m.provider === "openrouter" && m.modelId.endsWith(":free") && m.cost.input === 0);
+  assert.ok(freeModel);
+  assert.equal(modelPriceStatus(freeModel.id), "free");
+  assert.equal(responseCostUsd(freeModel.id, msg(freeModel.modelId, {})), 0);
+  // A 0-priced model off OpenRouter has no cost report to bill from: refused on platform credits.
+  const zeroElsewhere = V2_MODEL_CATALOG.find((m) => m.provider === "gemini" && m.cost.input === 0 && m.cost.output === 0);
+  if (zeroElsewhere) {
+    assert.equal(modelPriceStatus(zeroElsewhere.id), "unknown", zeroElsewhere.id);
+    assert.throws(() => assertPlatformModelPriced(zeroElsewhere.id, false));
+    assert.doesNotThrow(() => assertPlatformModelPriced(zeroElsewhere.id, true), "BYOK is unaffected");
+  }
+});
+
+test("no default price and no bare-id price: unknown is unknown", async () => {
+  assert.throws(() => calculatePiCostUsd("acme/not-a-model", 1000, 1000), (e: unknown) => (e as ApiError).code === "model_price_unknown");
+  assert.equal(calculatePiCostUsd("acme/not-a-model", 0, 0, 1000), Number((1 * 0.00005).toFixed(8)), "VM time alone is still costed");
+  // gpt-5 is OpenAI's: under another provider it is not priced as OpenAI's model.
+  assert.equal(lookupCatalogModel("acme/gpt-5"), undefined);
+  assert.equal(hasKnownModelPrice("acme/gpt-5"), false);
+  assert.equal(getModelContextWindow("acme/gpt-5"), null);
+  const msg = { provider: "acme", model: "x", stopReason: "stop", usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } as never;
+  assert.deepEqual(responseCost("acme/x", msg), { costUsd: 0, unknown: true });
+});
+
+test("OpenRouter's generation record is the exact cost of an unreported response", async () => {
+  const { fetchOpenRouterGenerationCost } = await import("../worker/src/pi/openrouter-generation.ts");
+  const seen: string[] = [];
+  const fake = (async (url: string, init?: RequestInit) => {
+    seen.push(`${url} ${new Headers(init?.headers).get("authorization")}`);
+    return url.includes("gen-ok") ? Response.json({ data: { total_cost: 0.00123 } }) : new Response("not yet", { status: 404 });
+  }) as unknown as typeof fetch;
+  assert.equal(await fetchOpenRouterGenerationCost("k", "gen-ok", fake), 0.00123);
+  assert.equal(await fetchOpenRouterGenerationCost("k", "gen-lagging", fake), null, "not recorded yet: retried later, never guessed");
+  assert.equal(seen[0], "https://openrouter.ai/api/v1/generation?id=gen-ok Bearer k");
 });

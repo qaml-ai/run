@@ -96,6 +96,8 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
     apiKey: "",
     baseUrl: `${upstreamBase}/gw/openrouter/v1`,
     headers: { "cf-aig-authorization": "Bearer cf-gw-secret", "HTTP-Referer": "https://camelai.dev" },
+    // A tenant model the catalog does not know runs on what the tenant declares (no guessed window).
+    models: { "openai/gpt-6-luna": { contextWindow: 400_000, maxTokens: 32_000 } },
   });
   assert.equal(rHosted.status, 200);
 
@@ -110,6 +112,7 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
     baseUrl: `${upstreamBase}/custom/v1`,
     apiStyle: "openai-responses",
     headers: { "x-custom-org": "org_a" },
+    models: { "my-llm": { contextWindow: 128_000, maxTokens: 8_192 } },
   })).status, 200);
 
   // 3. Org Codex with JWT carrying chatgpt_account_id
@@ -121,6 +124,7 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
     apiKey: fakeJwt,
     baseUrl: `${upstreamBase}/backend-api`,
     headers: { "x-codex-proxy": "proxy-ok" },
+    models: { "gpt-5.4-codex": { contextWindow: 400_000, maxTokens: 128_000 } },
   })).status, 200);
 
   // Verify listProviders for org_a
@@ -145,13 +149,13 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
 
   // Run 2: Org A BYOK Anthropic
   const a2 = await (await req("/v2/agents/org-a-agent", "PUT", {
-    model: "anthropic/claude-sonnet-4",
+    model: "anthropic/claude-sonnet-4-0",
     keyScope: "org_a",
     builtins: [],
   })).json() as { id: string };
   const run2 = await (await req(`/v2/agents/${a2.id}/runs`, "POST", { prompt: "hi", wait: true })).json() as { status: string; text: string };
   assert.equal(run2.status, "completed");
-  assert.equal(run2.text, "ok-anthropic:claude-sonnet-4");
+  assert.equal(run2.text, "ok-anthropic:claude-sonnet-4-0");
   assert.equal(captured.at(-1)?.headers["x-api-key"], "sk-ant-org-a");
 
   // Run 3: Org B (no key in org_b scope) MUST NOT fall back to env.ANTHROPIC_API_KEY
@@ -168,7 +172,7 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
   // Run 4: Switch org-a-agent model to custom/my-llm (apiStyle: openai-responses) via PATCH /model
   const patchRes = await req(`/v2/agents/${a2.id}/model`, "PATCH", {
     model: "custom/my-llm",
-    expectedModel: "anthropic/claude-sonnet-4",
+    expectedModel: "anthropic/claude-sonnet-4-0",
     keyScope: "org_a",
   });
   assert.equal(patchRes.status, 200);

@@ -217,6 +217,9 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
         DEFAULT_MODEL: "azure/gpt-6.2-sol",
         AZURE_OPENAI_SOL_ENDPOINT: mockUrl,
         AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",
+        // gpt-6-luna has its own deployment; it is never served from Sol's endpoint.
+        AZURE_OPENAI_LUNA_ENDPOINT: mockUrl,
+        AZURE_OPENAI_LUNA_API_KEY: "fixture-azure-key",
       },
       durable_objects: {
         bindings: [

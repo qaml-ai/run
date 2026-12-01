@@ -19,6 +19,7 @@ import {
   wrapStreamsWithOverrides,
   type BlockedImagesStore,
 } from "../worker/src/pi/models.ts";
+import { scrubProviderError } from "../worker/src/pi/provider-errors.ts";
 
 const TEST_MODEL: Model<Api> = {
   id: "gpt-6-luna",
@@ -401,7 +402,7 @@ for (const withStore of [false, true]) {
     assert.equal(h.seen.length, 1);
     assert.deepEqual(h.logs, [{
       event: "model_stream_error", tenantId: "ten_1", model: "azure/gpt-6-luna",
-      includedImages: 0, willRetry: false, error: message.slice(0, 500),
+      includedImages: 0, willRetry: false, error: scrubProviderError(message),
     }]);
     assert.equal(JSON.stringify(h.logs).includes("test-key"), false);
   });

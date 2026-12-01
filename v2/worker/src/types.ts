@@ -55,10 +55,11 @@ export interface Env {
    */
   BROWSER: BrowserRun;
   /**
-   * Workers AI. The code assumes it is bound and uses only `websearch` (Cloudflare Web Search), all of it in
-   * `worker/src/bindings/ai-search.ts`; self-hosters bind the search shim in `v2/self-host/` in its place.
+   * Workers AI. The code assumes it is bound and uses `websearch` (Cloudflare Web Search, all of it in
+   * `worker/src/bindings/ai-search.ts`) and `run` (Cloudflare-hosted decision models, all of it in `runWorkersAi` in
+   * `worker/src/decision-classifiers.ts`); self-hosters bind the shim in `v2/self-host/` in its place.
    */
-  AI: Pick<Ai, "websearch">;
+  AI: Pick<Ai, "websearch" | "run">;
   /** The AI Gateway `env.AI.websearch` runs through (optional; unset: `default`, which every Cloudflare account has). */
   CF_AI_GATEWAY_ID?: string;
   SVG_RENDERER?: Fetcher;
@@ -133,6 +134,10 @@ export interface Env {
    */
   COMPAT_ANTHROPIC_API_ORIGIN?: string;
   MEDIA_OPENAI_BASE_URL?: string;
+  /** "1" lets a production-like runtime (Cloudflare camelFS, live Stripe) serve mock/* models: tests only. */
+  ALLOW_MOCK_MODELS?: string;
+  /** Tests only (ignored in production): the pending-cost lookup's first retry delay in ms (default 2000). */
+  PENDING_COST_RETRY_BASE_MS?: string;
   VOICE_ELEVENLABS_BASE_URL?: string;
   VOICE_PUBLIC_URL?: string;
   AGENT_VOICE_SESSIONS_PER_TENANT?: string;
@@ -414,6 +419,11 @@ export interface RunUsage {
   browserMs?: number;
   browserUsd?: number;
   byok?: boolean;
+  /**
+   * Responses whose provider refused reasoning off and were retried once at "low" (same model and provider). The
+   * refused request carried no usage, so each counts once in the tokens and cost above.
+   */
+  reasoningRetries?: number;
 }
 
 export interface ToolCallSummary {
@@ -435,6 +445,11 @@ export interface PendingInputView {
 export interface RunErrorShape {
   code: string;
   message: string;
+  /**
+   * With code `model_error`: what the provider's error was, when recognisable (`rate_limited`, `context_length`,
+   * `content_filter`, `model_not_found`, `reasoning_required`, `auth`). See pi/provider-errors.ts.
+   */
+  providerError?: string;
 }
 
 export interface RunRecord {
@@ -555,11 +570,24 @@ export type ProviderApiStyle =
   | "anthropic"
   | "gemini";
 
+/**
+ * What a tenant declares about a model of its own provider (one the catalog does not know): its context window and
+ * longest reply, required to run it, and optionally its inputs, reasoning and price. Never guessed.
+ */
+export interface DeclaredModelSpec {
+  contextWindow: number;
+  maxTokens: number;
+  input?: Array<"text" | "image">;
+  reasoning?: boolean;
+}
+
 export interface ProviderCredentials {
   provider: string;
   apiKey: string;
   baseUrl?: string | null;
   modelAliases?: Record<string, string>;
+  /** Declared specs for models the catalog does not know, by model id. */
+  models?: Record<string, DeclaredModelSpec>;
   headers?: Record<string, string>;
   apiStyle?: ProviderApiStyle | null;
   scope?: string | null;
@@ -602,12 +630,15 @@ export type QueueMessagePayload =
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** With code `model_error`: the provider error's subtype, when known (RunErrorShape.providerError). */
+  readonly providerError?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, extra?: { providerError?: string }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    if (extra?.providerError) this.providerError = extra.providerError;
   }
 }
 
@@ -617,12 +648,17 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string } | null {
+): { status: number; code: string; message: string; providerError?: string } | null {
   if (err instanceof ApiError) {
-    return { status: err.status, code: err.code, message: err.message };
+    return {
+      status: err.status,
+      code: err.code,
+      message: err.message,
+      ...(err.providerError ? { providerError: err.providerError } : {}),
+    };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -631,6 +667,7 @@ export function extractApiError(
           typeof record.message === "string" && record.message.length > 0
             ? record.message
             : record.code,
+        ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),
       };
     }
   }
@@ -647,14 +684,14 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<
   });
 }
 
-export function errorResponse(status: number, code: string, message: string): Response {
-  return jsonResponse({ error: { code, message } }, status);
+export function errorResponse(status: number, code: string, message: string, providerError?: string): Response {
+  return jsonResponse({ error: { code, message, ...(providerError ? { providerError } : {}) } }, status);
 }
 
 export function toApiErrorResponse(err: unknown): Response {
   const apiErr = extractApiError(err);
   if (apiErr) {
-    return errorResponse(apiErr.status, apiErr.code, apiErr.message);
+    return errorResponse(apiErr.status, apiErr.code, apiErr.message, apiErr.providerError);
   }
   const message = err instanceof Error ? err.message : String(err);
   return errorResponse(500, "internal_error", message);

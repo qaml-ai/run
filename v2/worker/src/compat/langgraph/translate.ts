@@ -333,6 +333,8 @@ export interface DefinitionPlan {
   /** Repo paths holding SKILL.md folders. */
   skillSources: string[];
   notes: ReportNote[];
+  /** The assistant names no model and no defaultModel was given: it is not imported (langgraph_model_missing). */
+  modelMissing?: boolean;
 }
 
 const ALLOWED_EXTRA_BUILTINS = new Set<BuiltinSuite>(["bash", "web_search", "web_fetch", "browser", "codemode", "images", "human"]);
@@ -347,6 +349,7 @@ export function translateAssistant(
   const src: Obj = { ...configurable, ...(isObj(assistant.context) ? assistant.context : {}) };
   const slug = `${options.prefix}${slugPart(id)}`;
 
+  // An assistant without a model gets only an explicit defaultModel, never the runtime's default.
   const model = translateModel(src.model, options.modelMap) ?? options.defaultModel;
   const prompt = str(src.system_prompt) ?? str(src.systemPrompt) ?? str(src.instructions) ?? str(src.prompt) ?? "";
   const sections: string[] = [];
@@ -462,7 +465,7 @@ export function translateAssistant(
   if (subagents.length && (approvalRequired.size || subInterrupts)) {
     notes.push({ kind: "approval", id, reason: "approvals are set on the main definition only: delegated subagent runs do not stop for approval" });
   }
-  return { slug, config, subagents, skillSources, notes };
+  return { slug, config, subagents, skillSources, notes, ...(model ? {} : { modelMissing: true }) };
 }
 
 /** True when a graph's state schema can be imported (it has `messages`). Unknown schemas are tried. */

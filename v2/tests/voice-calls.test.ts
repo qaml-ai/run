@@ -1143,7 +1143,7 @@ test("openaiCalls Azure Realtime GA redacts both apiKey and ephemeralKey across 
   });
 });
 
-test("VoiceCallDO Azure OpenAI Realtime GA via AZURE_OPENAI_LUNA_* without OPENAI_API_KEY", async (t) => {
+test("VoiceCallDO Azure OpenAI Realtime GA via AZURE_OPENAI_REALTIME_* without OPENAI_API_KEY", async (t) => {
   const azureApiKey = "az-luna-realtime-secret-key";
   const ephemeralKey = "ek_azure_luna_ephemeral_123";
   let failStep2WithSecrets = false;
@@ -1265,9 +1265,10 @@ test("VoiceCallDO Azure OpenAI Realtime GA via AZURE_OPENAI_LUNA_* without OPENA
         ADMIN_SECRET: admin,
         VAULT_SECRET: "fixture-voice-vault-32-bytes-minimum",
         DEFAULT_MODEL: "mock/default",
-        // Intentionally NO OPENAI_API_KEY and NO VOICE_OPENAI_BASE_URL
-        AZURE_OPENAI_LUNA_ENDPOINT: mockAzureOrigin,
-        AZURE_OPENAI_LUNA_API_KEY: azureApiKey,
+        // Intentionally NO OPENAI_API_KEY and NO VOICE_OPENAI_BASE_URL. Realtime runs only on its own deployment
+        // (AZURE_OPENAI_REALTIME_*), never on the Luna chat endpoint.
+        AZURE_OPENAI_REALTIME_ENDPOINT: mockAzureOrigin,
+        AZURE_OPENAI_REALTIME_API_KEY: azureApiKey,
         VOICE_PUBLIC_URL: "https://voice-azure.test",
       },
       durable_objects: {

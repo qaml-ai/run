@@ -532,7 +532,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       method: "POST",
       headers: { Authorization: `Bearer ${created.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: "camelrun/default", input: "Call lookup before answering.",
+        // camelrun/default is this runtime's DEFAULT_MODEL (mock/default here), so name Azure Terra itself.
+        model: "azure/gpt-6.1-terra", input: "Call lookup before answering.",
         instructions,
         tools: [{ name: "lookup", url: `${auxUrl}/webhook` }],
       }),
@@ -578,7 +579,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       for (const fixture of fixtures) {
         const before = azureRequests.length;
         const agent = await client.agents.upsert(`tool-image-${fixture.name}`, {
-          model: "camelrun/default", ...fixture.options,
+          model: "azure/gpt-6.1-terra", ...fixture.options,
           ...(fixture.name === "repo" && { builtins: ["files" as const] }),
         });
         const stream = agent.stream(fixture.input);
@@ -610,7 +611,8 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const other = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "text denied" });
     const call = (input: string, timeoutMs: number, token = apiKey, key = crypto.randomUUID()) => fetch(workerUrl + "/v2/runs/text", {
       method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key },
-      body: JSON.stringify({ input, instructions: "Be brief.", outputSchema: { type: "object", additionalProperties: true }, timeoutMs }),
+      // A text run without a model takes DEFAULT_MODEL (mock/default here); Camel Bots' production default is Terra.
+      body: JSON.stringify({ input, model: "azure/gpt-6.1-terra", instructions: "Be brief.", outputSchema: { type: "object", additionalProperties: true }, timeoutMs }),
       signal: AbortSignal.timeout(5_000),
     });
     const before = azureRequests.length;
@@ -1481,19 +1483,25 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     });
     assert.ok(inbound);
 
-    // Media (R2 image generation + fetch, speech, transcription)
-    const img = await camel.media.generateImage({ prompt: "desert camel at sunset" });
+    // Media (R2 image generation + fetch, speech, transcription). This runtime has no OpenAI key: without one a media
+    // call is missing_provider_key (no placeholder), so the round trip uses mock/* models.
+    await assert.rejects(
+      () => camel.media.generateImage({ prompt: "no key" }),
+      (e: unknown) => (e as { code?: string }).code === "missing_provider_key",
+    );
+    const img = await camel.media.generateImage({ prompt: "desert camel at sunset", model: "mock/image" });
     assert.ok(img.id);
     const imgRec = await camel.media.getImage(img.id);
     assert.ok((imgRec.data?.byteLength ?? 0) > 0);
 
-    const speech = await camel.media.speech({ input: "Welcome to camelRun v2" });
+    const speech = await camel.media.speech({ input: "Welcome to camelRun v2", model: "mock/tts" });
     assert.ok((speech.audio?.byteLength ?? 0) > 0);
 
     const transcript = await camel.media.transcribe({
       file: new TextEncoder().encode("fake-audio-frame"),
       mimeType: "audio/wav",
       prompt: "camelRun",
+      model: "mock/whisper",
     });
     assert.equal(typeof transcript.text, "string");
 

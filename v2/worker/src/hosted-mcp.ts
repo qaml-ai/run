@@ -1140,7 +1140,7 @@ function createTenantMcpServer(
       available: z
         .boolean()
         .optional()
-        .describe("Only models available to this account (default true)"),
+        .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
       provider: z.string().min(1).optional().describe("Filter by provider, e.g. openai, anthropic, openrouter"),
       keyScope: z.string().min(1).optional().describe("Optional BYOK key scope"),
     },

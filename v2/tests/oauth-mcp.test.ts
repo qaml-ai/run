@@ -96,6 +96,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
         ADMIN_SECRET: ADMIN_KEY,
         VAULT_SECRET,
         CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
         VOICE_PUBLIC_URL: ORIGIN,
       },
       r2_buckets: [

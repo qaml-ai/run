@@ -1,4 +1,5 @@
 import { abuseMeteredBucket } from "../abuse-storage.ts";
+import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
 import { Buffer } from "node:buffer";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@earendil-works/pi-ai";
@@ -58,6 +59,7 @@ import {
   type AgentConfig,
   type AgentEventRecord,
   type Env,
+  type RunErrorShape,
   type RunFile,
   type RunRecord,
   type RunUsage,
@@ -137,12 +139,15 @@ import {
   calculatePiCostUsd,
   completePiModel,
   createProviderRequestExtension,
+  agentThinkingLevel,
+  assertModelCostResolved,
   getModelContextWindow,
   parsePiModelRef,
   PI_COMPACT_RESERVE_TOKENS,
   resolveTenantByokProvider,
   type BlockedImagesStore,
 } from "./models.ts";
+import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 
 // Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
 const SLOT_LEASE_TTL_MS = 600_000;
@@ -515,6 +520,7 @@ export class PiAgentEngine {
             rawModel: cfg.model,
             getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
             blockedImages: this.getBlockedImagesStore(),
+            onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
           });
         }
 
@@ -535,6 +541,9 @@ export class PiAgentEngine {
                 const realContextWindow =
                   this.currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow ??
                   getModelContextWindow(modelStr);
+                if (!realContextWindow) {
+                  throw new ApiError(400, "model_context_unknown", `Model '${modelStr}' has no declared context window`);
+                }
                 const minThreshold = 8_000;
                 const maxThreshold = Math.max(minThreshold, Math.floor(realContextWindow * 0.8));
                 const effectiveThreshold = Math.min(
@@ -973,9 +982,20 @@ export class PiAgentEngine {
    * still shown in the run's usage). Outside a run it is owed on its own.
    */
   private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string): void {
-    if (!Number.isFinite(priceUsd) || priceUsd < 0) return;
     const cfg = this.host.readConfigOrNull();
-    if (!cfg) return;
+    // $0 is a search on the tenant's own key (counted below, never billed); anything else not billable is logged.
+    if (!Number.isFinite(priceUsd) || priceUsd < 0 || !cfg) {
+      // Never silent: an answered search that is not billed is logged with why.
+      console.error(JSON.stringify({
+        event: "web_search_unbilled",
+        tenantId: cfg?.tenantId ?? "",
+        agentId: cfg?.id ?? "",
+        provider,
+        callId,
+        reason: !cfg ? "agent config missing" : `invalid price (${String(priceUsd)})`,
+      }));
+      return;
+    }
     const tracker = this.getOrRehydrateActiveTracker();
     if (priceUsd === 0) {
       // On the tenant's own key: counted, never billed.
@@ -1750,8 +1770,19 @@ export class PiAgentEngine {
       this.registry.install(createFitImagesExtension(createCloudflareImageProcessor(this.host.env.IMAGES)));
     }
     if (!snap.extension("camelrun-image-storage")) {
-      this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined));
+      this.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(this.host.env, "MEDIA_BUCKET", this.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET!) : undefined));
     }
+  }
+
+  /** T5: an image the model did not get is a visible run event, not only text in the request. */
+  private warnImagesOmitted(reasons: string[]): void {
+    const runId = this.activeTracker?.runId;
+    if (!runId) return;
+    this.host.recordAndBroadcastEvent(runId, "run_warning", {
+      runId,
+      code: "image_omitted",
+      message: `${reasons.length} image${reasons.length === 1 ? "" : "s"} left out of the model request: ${[...new Set(reasons)].join("; ")}`,
+    });
   }
 
   private async ensureMcpExtensionReady(cfg: AgentConfig): Promise<void> {
@@ -1760,6 +1791,7 @@ export class PiAgentEngine {
     if (mcpFp === this.installedMcpFingerprint) return;
     if ((cfg.mcpServers ?? []).length > 0) {
       let hadDiscoveryError = false;
+      const unreachable: Array<{ name: string; error: string }> = [];
       const mcpExt = await createCamelRunMcpExtension({
         env: this.host.env,
         agent: cfg,
@@ -1767,11 +1799,29 @@ export class PiAgentEngine {
         getActor: () => this.getOrRehydrateActiveTracker()?.actor,
         onInputRequired: (ev) => this.handleInputRequired(ev),
         onInputExpired: (inputId) => this.handleInputExpired(inputId),
-        onDiscoveryError: () => {
+        onDiscoveryError: (name, error) => {
           hadDiscoveryError = true;
+          unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 200) });
         },
         deferByDefault,
       });
+      // An unreachable MCP server is never silent. One the agent marks `deferred: false` (its tools are wanted up front)
+      // fails the run at its start; a deferred one (the default: its tools load on demand) is a visible run_warning
+      // naming it, and discovery is retried on the next run.
+      if (unreachable.length > 0) {
+        const servers = new Map((cfg.mcpServers ?? []).map((sv) => [sv.name, sv]));
+        const required = unreachable.filter((u) => servers.get(u.name)?.deferred === false);
+        const describe = (list: typeof unreachable) => list.map((u) => `'${u.name}' (${u.error})`).join(", ");
+        if (required.length > 0) {
+          throw new ApiError(502, "mcp_server_unavailable", `MCP server${required.length > 1 ? "s" : ""} unreachable: ${describe(required)}`);
+        }
+        this.host.recordAndBroadcastEvent(this.activeTracker?.runId ?? null, "run_warning", {
+          ...(this.activeTracker?.runId ? { runId: this.activeTracker.runId } : {}),
+          code: "mcp_server_unavailable",
+          servers: unreachable.map((u) => u.name),
+          message: `MCP server${unreachable.length > 1 ? "s" : ""} unreachable, ${unreachable.length > 1 ? "their" : "its"} tools are not available this run: ${describe(unreachable)}`,
+        });
+      }
       const existingToolsCount =
         this.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
       if (!hadDiscoveryError || (mcpExt.tools?.length ?? 0) > 0 || existingToolsCount === 0) {
@@ -1800,11 +1850,12 @@ export class PiAgentEngine {
       undefined,
       cfg.keyScope ?? null,
     );
-    assertPlatformModelPriced(cfg.model, resolved.isByok);
-    if (!cfg.model.startsWith("mock") && resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    assertPlatformModelPriced(cfg.model, resolved.isByok, this.host.env);
+    await assertModelCostResolved(this.host.env, cfg.tenantId, cfg.model, resolved.isByok);
+    if (!isMockModel(cfg.model) && resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       await assertByokInfraFunds(this.host.env, cfg.tenantId);
     }
-    if (!cfg.model.startsWith("mock") && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    if (!isMockModel(cfg.model) && !resolved.isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const profile = await getTenantStub(this.host.env, cfg.tenantId).getProfile();
       if ((profile?.balanceUsd ?? 0) <= 0) {
         throw new ApiError(
@@ -1854,8 +1905,14 @@ export class PiAgentEngine {
 
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
     const resolvedModel = this.currentModels?.getModel(modelRef.provider, modelRef.modelId);
-    const thinkingLevel: AgentChange["thinkingLevel"] =
-      cfg.thinkingLevel ?? (modelRef.provider === "azure" && resolvedModel?.reasoning ? "low" : null);
+    // A reasoning model with no thinking level gets "low", never "off": pi-ai sends "off" as `reasoning: none` (or
+    // thinking disabled), which about a third of OpenRouter's reasoning models and OpenAI's chat-latest refuse with a
+    // 400 ("Reasoning is mandatory"). An explicit "off" is kept; the provider wrapper retries it once at "low".
+    const thinkingLevel: AgentChange["thinkingLevel"] = agentThinkingLevel(
+      cfg.thinkingLevel,
+      `${modelRef.provider}/${modelRef.modelId}`,
+      resolvedModel?.reasoning,
+    );
 
     return buildAgentChangePayload({
       model: modelRef,
@@ -1900,6 +1957,30 @@ export class PiAgentEngine {
     }
   }
 
+  /**
+   * MONEY: a platform-billed response whose cost is pending (OpenRouter reported none) or unknown is owed through the
+   * outbox; TenantDO reads the exact cost afterwards, or alerts and pauses the model. Never billed at a guess.
+   */
+  private async owePendingCost(cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string): Promise<void> {
+    await this.owe({
+      refId: `cost:${cfg.id}:${key}`,
+      tenantId: cfg.tenantId,
+      kind: "pending_cost",
+      input: {
+        responseCount: 0,
+        model: `${ev.provider}/${ev.model}`,
+        inputTokens: 0,
+        outputTokens: 0,
+        vmMs: 0,
+        costUsd: 0,
+        generationId: ev.costPending?.generationId ?? null,
+        note: `Agent ${cfg.key} (${cfg.id}) ${ev.costPending?.generationId ? `generation ${ev.costPending.generationId}` : "unpriced response"}`,
+        agentId: cfg.id,
+        ...(actor ? { actor } : {}),
+      },
+    });
+  }
+
   private async handleBillingUsage(ev: BillingUsageEvent): Promise<void> {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) {
@@ -1915,6 +1996,7 @@ export class PiAgentEngine {
         cfg.keyScope ?? null,
       );
       const costUsd = isByok ? 0 : ev.costUsd;
+      if ((ev.costPending || ev.costUnknown) && !isByok) await this.owePendingCost(cfg, ev, `compaction:${ev.taskId}`);
       // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
       await this.owe({
         refId: `compaction:${cfg.id}:${ev.taskId}`,
@@ -1944,6 +2026,10 @@ export class PiAgentEngine {
       tracker.usage.cacheWriteTokens = (tracker.usage.cacheWriteTokens ?? 0) + ev.cacheWriteTokens;
     }
     tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
+    if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
+    if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
+      await this.owePendingCost(cfg, ev, `${tracker.runId}:${ev.taskId}`, tracker.actor);
+    }
 
     if (tracker.actor) {
       this.host.ctx.storage.transactionSync(() => {
@@ -2270,6 +2356,7 @@ export class PiAgentEngine {
       prefetchedCredentials: Object.keys(prefetchedCredentials).length > 0 ? prefetchedCredentials : undefined,
       getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
       blockedImages: this.getBlockedImagesStore(),
+      onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
     });
   }
 
@@ -2307,7 +2394,7 @@ export class PiAgentEngine {
 
     for (const f of verified) {
       if (!isImageAttachment(f)) continue;
-      const bucket = this.host.env.MEDIA_BUCKET ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET) : undefined;
+      const bucket = requireProductionBinding(this.host.env, "MEDIA_BUCKET", this.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(this.host.env, cfg.tenantId, this.host.env.MEDIA_BUCKET!) : undefined;
       if (f.resized && bucket) {
         blocks.push(storedPiImage(cfg.tenantId, f.resized));
         continue;
@@ -2729,7 +2816,22 @@ export class PiAgentEngine {
               ? { code: "cancelled", message: "Cancelled via abort" }
               : (() => {
                   const code = (result.status !== "done" ? result.reason : null) || "run_failed";
-                  return { code, message: `Run ended unanswered (${code})` };
+                  const detail = result.status !== "done" ? result.detail : undefined;
+                  // The provider's own message (scrubbed, truncated), not just the reason.
+                  if (code === "model_error") {
+                    const modelError = modelErrorFromProvider(detail);
+                    // An explicit "off" the provider refuses is the caller's setting, not retried at another level.
+                    if (modelError.providerError === "reasoning_required" && cfg.thinkingLevel === "off") {
+                      return { ...modelError, code: "reasoning_required" };
+                    }
+                    return modelError;
+                  }
+                  return {
+                    code,
+                    message: detail
+                      ? `Run ended unanswered (${code}): ${scrubProviderError(detail)}`
+                      : `Run ended unanswered (${code})`,
+                  };
                 })();
           this.finishTrackedRun(tracker, { status: isCancelled ? "cancelled" : "failed", error });
         }
@@ -2740,7 +2842,10 @@ export class PiAgentEngine {
         const apiErr = extractApiError(err);
         const code = apiErr?.code ?? "run_failed";
         const message = apiErr?.message ?? (err instanceof Error ? err.message : String(err));
-        this.finishTrackedRun(tracker, { status: "failed", error: { code, message } });
+        this.finishTrackedRun(tracker, {
+          status: "failed",
+          error: { code, message, ...(apiErr?.providerError ? { providerError: apiErr.providerError } : {}) },
+        });
         tracker.settled = true;
       } finally {
         if (tracker.watchHandle) {
@@ -2874,7 +2979,7 @@ export class PiAgentEngine {
   private finishTrackedRun(
     tracker: ActiveRunTracker,
     terminal: { status: "completed"; text: string; output: unknown; outputGrade?: OutputGrade } |
-      { status: "failed" | "cancelled"; error: { code: string; message: string } },
+      { status: "failed" | "cancelled"; error: RunErrorShape },
   ): void {
     const completed = terminal.status === "completed";
     const endedAt = Date.now();
@@ -3068,14 +3173,14 @@ export class PiAgentEngine {
       effectiveScope,
     );
 
-    if (!cfg.model.startsWith("mock") && !isByok && !hasKnownModelPrice(cfg.model)) {
+    if (!isMockModel(cfg.model) && !isByok && !hasKnownModelPrice(cfg.model, this.host.env)) {
       return failImmediately(
         "model_price_unknown",
         `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
       );
     }
 
-    if (!cfg.model.startsWith("mock") && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
           ? hints.prefetchedBalanceUsd
@@ -3090,7 +3195,7 @@ export class PiAgentEngine {
       }
     }
 
-    if (!cfg.model.startsWith("mock") && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+    if (!isMockModel(cfg.model) && !isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
       const balanceUsd =
         hints?.prefetchedBalanceUsd !== undefined
           ? hints.prefetchedBalanceUsd
@@ -3109,7 +3214,7 @@ export class PiAgentEngine {
         keyScope: params.keyScope,
         hints: prefetchedProvider ? { ...(hints ?? {}), prefetchedProvider } : hints,
       });
-      if (!cfg.model.startsWith("mock")) {
+      if (!isMockModel(cfg.model)) {
         const ref = parsePiModelRef(cfg.model, this.host.env);
         const providerObj = this.currentModels?.getProvider(ref.provider);
         const resolvedAuth = providerObj?.auth?.apiKey
@@ -4507,17 +4612,14 @@ export class PiAgentEngine {
     });
 
     const finalDoc = completion.text.trim() || "# Consolidated Agent Memory\n";
-    const cacheWriteTokens = completion.message.usage?.cacheWrite ?? 0;
-    const dreamCostUsd = isByok
-      ? 0
-      : calculatePiCostUsd(
-          cfg.model,
-          completion.inputTokens,
-          completion.outputTokens,
-          0,
-          completion.cacheReadTokens,
-          cacheWriteTokens,
-        );
+    const dreamCostUsd = isByok ? 0 : completion.costUsd;
+    if ((completion.costPending || completion.costUnknown) && !isByok) {
+      await this.owePendingCost(
+        cfg,
+        { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending } as BillingUsageEvent,
+        `dream:${randomId("drm", 8)}`,
+      );
+    }
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
       // MONEY: record the charge immediately after the LLM call, BEFORE cfs.write(),
       // so a write conflict or transient storage error never drops spent LLM usage.

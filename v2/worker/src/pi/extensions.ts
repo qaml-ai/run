@@ -60,7 +60,6 @@ import { FILE_LIMITS } from "../lib/limits.ts";
 import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
-import { lookupCatalogModel } from "../model-catalog-data.ts";
 import {
   discoverMcpTools,
   invokeMcpTool,
@@ -91,7 +90,7 @@ import type {
 } from "../types.ts";
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
-import { calculatePiCostUsd } from "./models.ts";
+import { responseCost, wasReasoningRetried } from "./models.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -1077,6 +1076,12 @@ export interface BillingUsageEvent {
   costUsd: number;
   stopReason: string;
   kind?: "response" | "compaction";
+  /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
+  reasoningRetried?: boolean;
+  /** The cost is read from OpenRouter afterwards (responseCost `pending`); `costUsd` is 0 until then. */
+  costPending?: { generationId: string | null };
+  /** The model has no price (responseCost `unknown`): fine on BYOK, an owed-unknown charge on platform credits. */
+  costUnknown?: true;
 }
 
 const PREFIX_PRESERVING_COMPACTION_PROMPT = `STOP. Do NOT call any tools. Do NOT continue the conversation or answer any pending questions.
@@ -1146,21 +1151,10 @@ export function buildBillingUsageEvent(
   const cacheReadTokens = message.usage?.cacheRead ?? 0;
   const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
-  const reportedCost = message.usage?.cost?.total ?? 0;
-  const qualifiedModel = `${message.provider}/${message.model}`;
-  // Uncatalogued OpenRouter models: OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is
-  // authoritative; otherwise tokens x the fetched price table (calculatePiCostUsd). Other uncatalogued providers keep
-  // using the pi-ai computed total as before.
-  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
-  const calculated = () =>
-    calculatePiCostUsd(qualifiedModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens);
-  const costUsd = lookupCatalogModel(qualifiedModel)
-    ? calculated()
-    : providerBilled
-      ? reportedCost
-      : message.provider === "openrouter" || reportedCost <= 0
-        ? calculated()
-        : reportedCost;
+  // OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is authoritative for uncatalogued and
+  // 0-or-variable-priced OpenRouter models; otherwise tokens x price. See responseCostUsd.
+  const cost = responseCost(`${message.provider}/${message.model}`, message);
+  const costUsd = cost.costUsd;
 
   return {
     conversationId: api.conversationId,
@@ -1174,6 +1168,9 @@ export function buildBillingUsageEvent(
     costUsd,
     stopReason: message.stopReason,
     kind,
+    ...(wasReasoningRetried(message) ? { reasoningRetried: true } : {}),
+    ...(cost.pending ? { costPending: cost.pending } : {}),
+    ...(cost.unknown ? { costUnknown: true as const } : {}),
   };
 }
 

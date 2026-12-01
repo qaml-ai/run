@@ -443,6 +443,7 @@ test("Fix 3 (unit): custom HTTP webhook tools block SSRF in prod, block redirect
 test("Fix 3 (unit): external MCP servers block SSRF in prod, block redirects, and bound response bodies", async (t) => {
   const prodEnv = {
     CAMELFS_BACKEND: "cloudflare",
+    ALLOW_MOCK_MODELS: "1",
     VAULT_SECRET,
   } as unknown as Env;
   const baseAgent = makeBaseAgentConfig();
@@ -1064,6 +1065,7 @@ export default {
         VAULT_SECRET,
         DEFAULT_MODEL: "mock/default",
         CAMELFS_BACKEND: "cloudflare",
+        ALLOW_MOCK_MODELS: "1",
         CAMELFS_CONTAINER_URL: daemonUrl,
         CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
       },

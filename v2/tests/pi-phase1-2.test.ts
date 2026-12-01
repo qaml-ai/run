@@ -213,7 +213,7 @@ function makeBaseEnv(overrides?: Partial<Env>): Env {
     BROWSER: undefined as unknown as Env["BROWSER"],
     AI: undefined as unknown as Env["AI"],
     ...overrides,
-  };
+  } as Env;
 }
 
 async function waitFor<T>(
@@ -554,6 +554,9 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
   assert.equal(lunaCfg.endpointKind, "luna");
   assert.equal(lunaCfg.baseUrl, "https://luna-resource.openai.azure.com/openai/v1");
   assert.equal(lunaCfg.apiKey, "luna-secret-key");
+
+  // Luna without its own endpoint is not served from Sol's.
+  assert.equal(resolveAzurePlatformConfig({ ...env, AZURE_OPENAI_LUNA_ENDPOINT: undefined, AZURE_OPENAI_LUNA_API_KEY: undefined }, "gpt-6-luna"), null);
 
   const terraCfg = resolveAzurePlatformConfig(env, "gpt-6.1-terra");
   assert.ok(terraCfg);

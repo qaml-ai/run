@@ -2,6 +2,71 @@
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 
+## In v2 (`/v2`)
+
+These facts hold for v2 (2026-12-01); the rest of this page is v1's.
+
+**Reasoning.** A reasoning model whose agent, definition or call sets no `thinkingLevel` runs at `low`, never off:
+pi-ai sends an unset level as reasoning off (`reasoning: {effort: "none"}`, or thinking disabled), and about a third
+of OpenRouter's reasoning models (Gemini 4 Carbon behind `camelrun/strong`, Claude Sonnet 5.5 and Opus 5.5, Fable 5,
+gpt-oss-120b, o3, Gemini 3.5 and 3.8 Flash, Grok 4.5) and OpenAI's `chat-latest` refuse that with a 400 "Reasoning
+is mandatory". This holds on OpenRouter, OpenAI, ChatGPT sign-in (`openai-codex`), Azure and Gemini, for agent runs,
+the Managed Agents and OpenAI facades, `/v2/runs` and `/v2/decisions`; on Anthropic, Amazon Bedrock and custom
+providers an unset level keeps the provider's own default, as before. An OpenRouter routing variant (`:nitro`,
+`:floor`, `:online`, `:exacto`) is its base model: the same price, window and reasoning. An
+explicit `"thinkingLevel": "off"` is sent as asked; if the provider refuses it, the run fails with
+`reasoning_required`, never raised to another level. Only a request whose level was never set (a model the catalog does
+not mark as reasoning) is retried once, on the same model at `low` and before any output, counted in the run's
+`usage.reasoningRetries`; the refused request carries no tokens, so the call is billed once.
+
+**Which models you can use.** `GET /v2/models` lists the models you can use now: your keys, your key scope's, or the
+platform's. `?include=unavailable` (or `?available=false`) adds the rest, each with `available: false` and an
+`unavailableReason`:
+
+| `unavailableReason` | |
+| --- | --- |
+| `no_tenant_key` | the platform has no key for the provider; add your own |
+| `platform_key_missing` | the platform would serve it, but this runtime has no key for the provider |
+| `scope_excludes_platform` | you asked for a key scope, and a scope never falls back to the platform's keys |
+| `unpriced` | only the platform's key could serve it, and it has no price to bill (Gemma on Gemini) |
+| `not_offered_by_provider` | OpenRouter's live model list no longer has it, or the provider refuses it on the platform's key (`openai/chat-latest`; Gemini 2.5 Flash, which Google says is "no longer available to new users", and 2.5 Flash-Lite and Pro with it) |
+| `batch_only` | an OpenRouter `:batch` variant, which chat completions cannot use |
+| `retired` | kept only so existing usage bills at its price: o1, o1-pro, o3-mini, o4-mini, gpt-4, gpt-4-turbo, gpt-4.1-nano, gpt-4o-2024-05-13, gpt-5-chat-latest, gpt-5.3-codex-spark (OpenAI and Azure), two Gemini previews |
+| `context_unknown` | your own model alias with no declared context window (`models` on its provider record) |
+
+On production's keys that is 348 usable models of 794 catalogued (OpenAI 40, Anthropic 20, Gemini 19, Azure 3,
+OpenRouter 266). The console's model pickers offer the usable ones.
+
+**Price 0 or variable.** OpenRouter's routers (`openrouter/openrouter/auto`, `auto-beta`, `typesafe/jev-router`,
+`openrouter/openrouter/free`) list a variable price (-1) or 0. On platform credits they are billed what OpenRouter
+reports charging for the call, never $0. A response without a reported cost is looked up afterwards in OpenRouter's
+generation record (`GET /api/v1/generation`, retried while it lags) and settled then; if it still cannot be read
+after a few minutes, the call is recorded as owed, alerted, and the model answers `503 model_cost_unresolved` for your
+account until the cost is settled. Only an `openrouter/...:free` id that OpenRouter prices at 0 is free. A model with
+no price at all is refused on platform credits with `400 model_price_unknown`: prices are looked up by exact
+`provider/model-id` only (plus `google/` for `gemini/`), never from another provider's model of the same name or a
+default rate.
+
+**No guesses about a model.** A bare id with no provider (`my-model`) is `400 model_provider_required` (an exact
+OpenAI catalog id such as `gpt-5`, and `claude-`, `gemini-`, `gemma-` and `grok-` ids still name their provider).
+Only `camelrun/*` and `muse-ember` are aliases; `meta/muse-ember` is the `meta` provider's model. A model the catalog
+does not know runs only with what you declare for it on your provider record (`PUT /v2/providers/:provider` with
+`models: {"<id>": {"contextWindow": 131072, "maxTokens": 8192, "input": ["text"], "reasoning": false}}`); without
+it a run fails with `400 model_context_unknown`, and `GET /v2/models` lists such an alias with
+`unavailableReason: "context_unknown"`. `azure/gpt-6-luna` needs its own Azure deployment: without it,
+`model_key_missing` (it is not served from Sol's). `mock/*` models are test models: on a deployed runtime only operator-made accounts may run them; others get
+`mock_model_disabled`.
+
+**Errors.** A failed model call reports code `model_error` with the provider's own message (secret-shaped values
+removed, at most 500 characters) and, when it is recognisable, `providerError`: `rate_limited`, `context_length`,
+`content_filter`, `model_not_found`, `reasoning_required` or `auth`. It is the same in `run_failed`, the run's
+`error`, the Managed Agents `session.error`, the OpenAI facade's turn `error` (`rate_limited` as
+`rate_limit_exceeded`, `context_length` as `context_length_exceeded`), and the 502 body of `/v2/runs` and
+`/v2/decisions` (which said `provider_error` before).
+
+**The default model.** An agent, run or text run that names no model gets the runtime's `DEFAULT_MODEL`
+(`azure/gpt-6.1-terra` on run.camelai.com), and `camelrun/default` names that same model.
+
 ## Your own keys and credit
 
 A run on your own provider key (BYOK) costs nothing in model tokens from camelRun, but it still uses
@@ -53,8 +118,8 @@ unreachable before any copy was cached) a run on platform credits is refused wit
 `model_price_unknown`, never billed at a guess. With your own OpenRouter key (BYOK) the
 call is not billed to credits and needs no price.
 If OpenRouter has no such model, or lists no tool support for it, making the agent fails
-with a 400 that says so. If OpenRouter cannot be reached, the agent starts with defaults (a
-128,000-token window, 8,192-token replies) and OpenRouter's errors reach you at the call.
+with a 400 that says so. If OpenRouter cannot be reached and no copy of its list was ever cached, the run fails with
+`model_context_unknown`: no context window or reply limit is guessed.
 Such a model that takes reasoning always gets at least `low`: the lookup cannot say whether
 it can turn reasoning off, and a third of OpenRouter's models refuse that.
 
@@ -167,15 +232,8 @@ They take the same thinking levels, tools and structured output as OpenAI's
 Responses API. Naming one the operator has not deployed fails clearly: `PATCH
 /v1/agents/:id/configuration` refuses it, and a run on it fails with
 `model_key_missing`, before any call to Azure. Azure's own content filter may
-refuse a prompt OpenAI would answer; the run then fails with Azure's words.
-Where the operator names the same model on another provider for it
-(`AGENT_CONTENT_FILTER_FALLBACKS`: by default `azure/deepseek-v4.1-flash` on
-`openrouter/deepseek/deepseek-v4.1-flash-1017:nitro`) and the agent has a key for
-that provider (its key scope's, or the account's), a request the filter blocks is
-made there instead, once, within the same request: history keeps only that
-answer, and you pay for that answer alone. The blocked call is the platform's
-cost: its `usage.recorded` event says `superseded: "content_filter"`, and it is not
-charged. The next request goes to Azure again.
+refuse a prompt OpenAI would answer; the run then fails with Azure's words
+(`model_error`, `providerError: "content_filter"`). It is never sent to another model or provider.
 
 ### Output length and temperature
 

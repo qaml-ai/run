@@ -31,9 +31,14 @@ const RETRY_AFTER_FAILURE_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const CACHE_MAX_AGE_S = 7 * 24 * 60 * 60;
 
+/** How OpenRouter's live list prices a model id: 0 in and out, a positive price, or -1 / missing (variable). */
+export type OpenRouterListing = "free" | "priced" | "variable";
+
 interface Snapshot {
   fetchedAt: number;
   models: Record<string, DynamicOpenRouterPrice>;
+  /** Every id in the live list, router and free rows included. Absent in snapshots cached before it existed. */
+  listed?: Record<string, OpenRouterListing>;
 }
 
 let memo: Snapshot | null = null;
@@ -97,13 +102,16 @@ function parseRow(row: any): [string, DynamicOpenRouterPrice] | null {
   ];
 }
 
-function parseTable(json: any): Record<string, DynamicOpenRouterPrice> {
-  const out: Record<string, DynamicOpenRouterPrice> = {};
+function parseTable(json: any): Pick<Snapshot, "models" | "listed"> {
+  const models: Record<string, DynamicOpenRouterPrice> = {};
+  const listed: Record<string, OpenRouterListing> = {};
   for (const row of Array.isArray(json?.data) ? json.data : []) {
+    if (!row || typeof row.id !== "string") continue;
     const parsed = parseRow(row);
-    if (parsed) out[parsed[0]] = parsed[1];
+    if (parsed) models[parsed[0]] = parsed[1];
+    listed[row.id] = !parsed ? "variable" : parsed[1].input === 0 && parsed[1].output === 0 ? "free" : "priced";
   }
-  return out;
+  return { models, listed };
 }
 
 function workersCache(): Cache | null {
@@ -148,9 +156,9 @@ async function refresh(): Promise<void> {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`openrouter models ${res.status}`);
-    const models = parseTable(await res.json());
+    const { models, listed } = parseTable(await res.json());
     if (Object.keys(models).length === 0) throw new Error("openrouter models: empty table");
-    memo = { fetchedAt: Date.now(), models };
+    memo = { fetchedAt: Date.now(), models, listed };
     nextAttemptAt = 0;
     await writeEdgeCache(memo);
   } catch (err) {
@@ -173,11 +181,30 @@ export async function ensureOpenRouterPrices(): Promise<void> {
 
 /** Sync lookup against the warmed table; `openRouterModelId` is the id after `openrouter/` (e.g. `acme/foo-1`). */
 export function getDynamicOpenRouterPrice(openRouterModelId: string): DynamicOpenRouterPrice | undefined {
-  return memo?.models[openRouterModelId];
+  // A routing variant (`:nitro`, ...) is its base model with a routing preference.
+  return memo?.models[openRouterModelId] ?? memo?.models[openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "")];
+}
+
+/**
+ * How the warmed live list lists `openRouterModelId` (the id after `openrouter/`): its price kind, `null` when the
+ * list does not have it, `undefined` when no list with ids is cached (then nothing can be said). A routing variant
+ * (`:nitro`, `:floor`, `:online`, `:exacto`) is listed when its base id is; `:free` ids are their own rows.
+ */
+export function getOpenRouterListing(openRouterModelId: string): OpenRouterListing | null | undefined {
+  const listed = memo?.listed;
+  if (!listed) return undefined;
+  const exact = listed[openRouterModelId];
+  if (exact) return exact;
+  const base = openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "");
+  return base !== openRouterModelId ? (listed[base] ?? null) : null;
 }
 
 /** Test hook: seed the table directly. */
-export function seedOpenRouterPrices(models: Record<string, DynamicOpenRouterPrice>, fetchedAt = Date.now()): void {
-  memo = { fetchedAt, models };
+export function seedOpenRouterPrices(
+  models: Record<string, DynamicOpenRouterPrice>,
+  fetchedAt = Date.now(),
+  listed?: Record<string, OpenRouterListing>,
+): void {
+  memo = { fetchedAt, models, ...(listed ? { listed } : {}) };
 }
 

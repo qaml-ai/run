@@ -124,7 +124,8 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
     }
     if (pathname === "/v1/images/generations") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [{ b64_json: PNG_1X1_B64 }] }));
+      // Images are billed per token from the reported usage: 20 text tokens in, 1,000 image tokens out.
+      res.end(JSON.stringify({ data: [{ b64_json: PNG_1X1_B64 }], usage: { input_tokens: 20, output_tokens: 1000, input_tokens_details: { text_tokens: 20, image_tokens: 0 } } }));
       return;
     }
     res.writeHead(404);
@@ -178,7 +179,7 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   );
   assert.equal(reserveRes.status, 200);
   assert.equal(reserveSettlements.length, 1);
-  assert.equal(reserveSettlements[0]!.costUsd, 0.04);
+  assert.equal(reserveSettlements[0]!.costUsd, 0.0301);
   assert.equal(reserveSettlements[0]!.byok, undefined);
 
   // 3. $0 balance WITH BYOK key bypasses balance gate and settles costUsd: 0 + byok: true
@@ -203,7 +204,7 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   );
   assert.equal(byokImg.status, 200);
   const byokImgJson = (await byokImg.json()) as { costUsd: number };
-  assert.equal(byokImgJson.costUsd, 0.04, "catalog cost remains informational in JSON response");
+  assert.equal(byokImgJson.costUsd, 0.0301, "catalog cost remains informational in JSON response");
 
   const byokSpeech = await handleSpeechRequest(
     byokEnv,
@@ -237,7 +238,7 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   assert.equal(fundedSettlements.length, 2);
   assert.equal(fundedSettlements[0]!.costUsd, 0.003);
   assert.equal(fundedSettlements[0]!.byok, undefined);
-  assert.equal(fundedSettlements[1]!.costUsd, 0.04);
+  assert.equal(fundedSettlements[1]!.costUsd, 0.0301);
   assert.equal(fundedSettlements[1]!.byok, undefined);
 });
 

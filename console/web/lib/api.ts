@@ -136,10 +136,21 @@ export interface Model {
   provider: string;
   modelId: string;
   reasoning?: boolean;
-  maxTokens?: number;
+  maxTokens?: number | null;
   input: string[];
-  cost: { input: number; output: number };
+  /** Null for a tenant's own model alias, which camelRun does not bill. */
+  cost: { input: number; output: number } | null;
   available: boolean;
+  /** Set when `available` is false; see GET /v2/models?include=unavailable. */
+  unavailableReason?:
+    | "no_tenant_key"
+    | "platform_key_missing"
+    | "scope_excludes_platform"
+    | "unpriced"
+    | "not_offered_by_provider"
+    | "batch_only"
+    | "retired"
+    | "context_unknown";
 }
 
 export type BuiltinSuite =

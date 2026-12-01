@@ -124,7 +124,9 @@ Options:
 | Field | Meaning |
 |---|---|
 | `include` | `{runtimes, harnesses, memories, gateways}`: `true` (default), `false`, or a list of ids or names |
-| `modelMap` | AWS model id to camelRun model id; unmapped models fall back to `defaultModel`, else the account default |
+| `modelMap` | AWS model id to camelRun model id. A resource whose model is not in it uses `defaultModel` when you pass one, else it is not imported (`agentcore_model_unmapped` in `errors`) |
+| `defaultModel` | the model for resources whose AWS model `modelMap` lacks |
+| `placeholderInstructions` | `true` imports a resource that declares no system prompt with placeholder instructions; otherwise it is not imported (`agentcore_instructions_missing`) |
 | `sessionDefinition` | the definition that owns imported memory sessions (default: the only imported definition) |
 | `sessions` | `false` to skip creating session agents |
 | `copyMcpHeaders` | copy harness MCP headers (they often hold API keys); off by default |

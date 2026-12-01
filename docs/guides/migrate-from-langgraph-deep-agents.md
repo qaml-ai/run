@@ -105,8 +105,10 @@ curl -X POST https://run.camelai.com/v2/import/langgraph \
   `next`, call again with `threads: next.threads`. The store and crons come with the first page only, unless
   `include` says otherwise.
 - `include: { "assistants", "threads", "store", "crons" }` turns parts on or off.
-- `modelMap` and `defaultModel` set models; `builtins` adds builtins (for example `["bash", "web_search"]`) to
-  every imported definition; `prefix` (default `lg-`) prefixes slugs and agent keys.
+- `modelMap` and `defaultModel` set models. An assistant that names no model is imported only with `defaultModel`;
+  otherwise it, its threads and crons are skipped and the report says `langgraph_model_missing`. `builtins` adds
+  builtins (for example `["bash", "web_search"]`) to every imported definition; `prefix` (default `lg-`) prefixes
+  slugs and agent keys.
 - The call needs a tenant API key (`cr_live_...`). Everything it writes is in your tenant and goes through the same
   `/v2` routes, quotas and limits as your own calls. A rerun skips threads already imported.
 

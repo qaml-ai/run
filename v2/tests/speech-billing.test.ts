@@ -38,7 +38,8 @@ test("POST /v2/speech is billed per character on the platform key and surfaces u
     if (pathname === "/v1/images/generations") {
       upstreamCalls++;
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ data: [{ b64_json: PNG_1X1_B64 }] }));
+      // Billed per token from the reported usage: 20 text tokens in, 1,000 image tokens out ($0.0301).
+      res.end(JSON.stringify({ data: [{ b64_json: PNG_1X1_B64 }], usage: { input_tokens: 20, output_tokens: 1000, input_tokens_details: { text_tokens: 20, image_tokens: 0 } } }));
       return;
     }
     res.writeHead(404);
@@ -263,7 +264,7 @@ export default {
     });
     assert.equal(byokImg.status, 200, await byokImg.clone().text());
     const byokImgBody = (await byokImg.json()) as { id: string; costUsd: number };
-    assert.equal(byokImgBody.costUsd, 0.04);
+    assert.equal(byokImgBody.costUsd, 0.0301);
 
     const zeroBillingRes = await worker.fetch(`${origin}/v2/billing`, { headers: zeroHeaders });
     assert.equal(zeroBillingRes.status, 200);
@@ -295,8 +296,8 @@ export default {
     const afterFunded = await billing();
     assert.equal(
       Number((beforeFunded.balanceUsd - afterFunded.balanceUsd).toFixed(8)),
-      0.043,
-      "platform transcription ($0.003) + image ($0.04) must debit balanceUsd",
+      0.0331,
+      "platform transcription ($0.003) + image ($0.0301 from its tokens) must debit balanceUsd",
     );
   });
 });

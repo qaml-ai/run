@@ -33,10 +33,12 @@ const ELEVENLABS_LLM_RATES: Record<string, string | undefined> = {
 
 export function realtimePrice(reference: string, env: Record<string, string | undefined> = process.env): RealtimePrice | undefined {
   if (!reference.startsWith("elevenlabs/")) return REALTIME_PRICES[reference];
-  const llmRate = ELEVENLABS_LLM_RATES[reference] ?? "AGENT_PRICE_ELEVENLABS_OTHER_LLM_MINUTE_USD";
+  // An LLM without its own configured rate is unpriced (realtime_unpriced), never billed at a catch-all rate.
+  const llmRate = ELEVENLABS_LLM_RATES[reference];
+  if (!llmRate) return undefined;
   const names = ["AGENT_PRICE_ELEVENLABS_AGENTS_MINUTE_USD", llmRate] as const;
   const rates = names.map(name => {
-    const raw = env[name] ?? (name === "AGENT_PRICE_ELEVENLABS_OTHER_LLM_MINUTE_USD" ? "0.05" : undefined);
+    const raw = env[name];
     if (raw === undefined || raw === "") return undefined;
     const value = Number(raw);
     if (!Number.isFinite(value) || value <= 0 || !Number.isSafeInteger(micros(value)) || micros(value) <= 0) {
@@ -48,7 +50,4 @@ export function realtimePrice(reference: string, env: Record<string, string | un
   return { perMinute: rates[0]! + rates[1]!, perTextInput: 0 };
 }
 
-/** Nearest realtime voice mapping for OpenAI TTS voice names. */
-export const REALTIME_VOICE_FOR: Readonly<Record<string, string>> = Object.freeze({
-  nova: "marin", onyx: "cedar", fable: "ballad",
-});
+

@@ -6,6 +6,7 @@ import {
   calculatePiCostUsd,
   getModelContextWindow,
   hasKnownModelPrice,
+  modelPriceStatus,
   resolveTenantByokProvider,
 } from "../worker/src/pi/models.ts";
 import { resetOpenRouterPriceCache } from "../worker/src/pi/openrouter-prices.ts";
@@ -62,15 +63,20 @@ test("an unlisted OpenRouter model is admitted and billed at its fetched price",
   assert.equal(fetchCalls, 1, "fresh table is not refetched");
 });
 
-test("free and router (-1) rows: free is priced at $0, negative prices stay unknown", async () => {
+test("free and router (-1) rows: free is priced at $0, a variable price is billed from OpenRouter's reported cost", async () => {
   await admit("openrouter/acme/free-model:free");
   assert.equal(hasKnownModelPrice("openrouter/acme/free-model:free"), true);
+  assert.equal(modelPriceStatus("openrouter/acme/free-model:free"), "free");
   assert.equal(calculatePiCostUsd("openrouter/acme/free-model:free", 1e6, 1e6), 0);
   await admit("openrouter/acme/router-x");
-  assert.equal(hasKnownModelPrice("openrouter/acme/router-x"), false);
+  assert.equal(modelPriceStatus("openrouter/acme/router-x"), "cost_reported");
+  assert.equal(hasKnownModelPrice("openrouter/acme/router-x"), true);
+  // Not listed by OpenRouter at all: still unknown.
+  assert.equal(hasKnownModelPrice("openrouter/acme/gone-model"), false);
 });
 
-test("provider-reported OpenRouter cost wins over the table; without it the table prices the tokens", () => {
+test("provider-reported OpenRouter cost wins over the table; without it the table prices the tokens", async () => {
+  await admit("openrouter/acme/new-model-1");
   const usage = (cost: Record<string, unknown>) =>
     ({
       provider: "openrouter",

@@ -97,6 +97,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
             ADMIN_SECRET,
             VAULT_SECRET,
             CAMELFS_BACKEND: "cloudflare",
+            ALLOW_MOCK_MODELS: "1",
             CAMELFS_URL: "",
             // Tiny storage budgets so the maintenance pass actually prunes in test 1.
             CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES: "1",

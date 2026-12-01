@@ -2,6 +2,47 @@
 
 > **Retired v1 API.** This page documents the v1 API (`/v1`) and v1 SDKs, retired on 2026-11-21; production answers `410 V1_OPERATION_RETIRED`. For v2 see the [quickstart](../quickstart.md), [concepts](../concepts.md) and the [v2 API reference](../../v2/docs/API_V2.md).
 
+## In v2 (`POST /v2/decisions`)
+
+These facts hold for v2 (2026-12-01); the rest of this page is v1's.
+
+- **The model** is the one you name, exactly, or TypeSafe Jev 1.14 (`typesafe/jev-1.14`, canonical
+  `openrouter/typesafe/jev-1.14`) when you name none, whatever keys the runtime has. Jev runs on OpenRouter's System
+  One API with your OpenRouter key (or your key scope's), else the platform's; with none the request fails with
+  `missing_provider_key`. It never moves to another model.
+- **Jev.** `typesafe/jev-1.14` and `typesafe/jev-1.13` are accepted (the answer's `model` says the canonical id).
+  A call is billed what OpenRouter reports for it; only if a response reports no cost, its input tokens at Jev's list
+  price, $0.042 per million (output is free). The structured shape (`state`, `questions`, `items`) and the `input` +
+  `choices` shape both work; a `score` answer from Jev has `score` and `confidence` but no `probabilities`. Calls
+  take about 200 to 400 ms.
+- **Hosts.** The model id names where it runs, each at its own price, and nothing moves it elsewhere:
+
+  | Model | Host | Price per million input tokens (output free) |
+  | --- | --- | --- |
+  | `openrouter/typesafe/jev-1.14` (default; `typesafe/jev-1.14`), `openrouter/typesafe/jev-1.13` | OpenRouter's System One API, your OpenRouter key else the platform's | $0.042, billed as OpenRouter reports |
+  | `cloudflare/typesafe/jev-1.14.0` | Cloudflare Workers AI (zero data retention), the platform's binding | $0.042 |
+  | `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash` | Cloudflare Workers AI | $0.24, $0.15, $0.038 |
+
+  Workers AI reports no cost, so those bill their input tokens at the list price. The pinned Jev id must be answered by
+  that version (`502 decision_model_mismatch` otherwise); a deployment without the Workers AI binding answers `503
+  decision_model_unavailable`. The OpenRouter default does not use Workers AI.
+- **Fallback, only when asked.** `fallbackModels` (or `fallback_models`): up to 3 model ids to try in order when the
+  model fails on its host (`model_error`, `decision_model_unavailable`, `decision_model_mismatch`,
+  `missing_provider_key`, `model_cost_unresolved`). Without it nothing falls back. Every answer says `model`, `host`
+  and `costUsd`, and `fallbackFrom` (each failed model with its error code) when a fallback answered.
+- **Other models** (`openai/*`, `azure/*`, `openrouter/*`...) answer through a structured-output chat call: their
+  probabilities are what the model writes, not calibrated logits.
+- **Errors.** A provider failure is a `502 model_error` with the provider's message (scrubbed, at most 500 characters)
+  and `providerError` when known (see [Models and keys](models-and-keys.md#in-v2-v2)). A model with no price is
+  refused on platform credits with `400 model_price_unknown`. Invalid JSON from a chat model is
+  `502 decision_failed`, and a question it left without a usable answer (no probability, no scores) is
+  `502 decision_answer_missing` (in a batch, that item's `error.code`); its tokens are still billed. No answer is
+  ever filled in with a default or uniform probabilities.
+- **Cost.** A 3-question decision about a short message is about 450 tokens: about $0.00002 on Jev, about $0.0003 on
+  `openai/gpt-4.1-mini` ($0.40/$1.60 per million tokens, plus its prompt and JSON output).
+
+## v1 (retired)
+
 `POST /v1/decisions` answers typed questions about a state (a message, a record, a document) with a decision model:
 yes/no, one of a set of options, or a level on a scale, each with calibrated probabilities instead of text. It is
 fast (a few hundred milliseconds) and cheap (about $0.00002 for three questions about a short message), so it suits

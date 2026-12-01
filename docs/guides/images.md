@@ -232,7 +232,10 @@ An image to edit that is not one of those types is a 415 (`UNSUPPORTED_IMAGE`); 
 
 On the platform's key, images cost what OpenAI charges for `gpt-image-2.5-flare`: $5 per million text tokens in, $8 per
 million image tokens in (images given to edit) and $30 per million image tokens out. The tokens are those OpenAI
-reports for the request. One image costs:
+reports for the request; a platform-key image whose response reports no token usage fails with
+`502 image_cost_unreported` rather than being billed at a guess. The model is the one you name (`gpt-image-2.5-flare`
+when you name none), never rewritten; on the platform's key another model is `400 image_model_unsupported`. With no
+OpenAI key at all the request is `503 missing_provider_key` (there is no placeholder image). One image costs:
 
 | Quality | 1024x1024 | 1536x1024 or 1024x1536 |
 | --- | --- | --- |

@@ -242,8 +242,9 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
   });
 
   it("maps model ids and rebuilds well-formed transcripts", () => {
-    assert.equal(camelModelFor("claude-opus-5-5", false), "openrouter/anthropic/claude-opus-5.5");
-    assert.equal(camelModelFor("claude-sonnet-4-5-20250929", false), "openrouter/anthropic/claude-sonnet-4.5");
+    // No Anthropic key anywhere: refused, never quietly sent through OpenRouter.
+    assert.throws(() => camelModelFor("claude-opus-5-5", false), (e: unknown) => (e as { code?: string }).code === "anthropic_key_required");
+    assert.equal(camelModelFor("openrouter/anthropic/claude-opus-5.5", false), "openrouter/anthropic/claude-opus-5.5", "explicit opt-in");
     assert.equal(camelModelFor("claude-opus-5-5", true), "anthropic/claude-opus-5-5");
     assert.equal(camelModelFor("azure/gpt-6.1-terra", false), "azure/gpt-6.1-terra");
     // Direct to Anthropic with the tenant's key (BYOK, no price needed) or the platform's key (the ref must be priced).
@@ -254,9 +255,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const neither = modelRouteFor({ tenantHasKey: false, platformHasKey: false, isPriced });
     assert.equal(camelModelFor("claude-unlisted-9", tenant), "anthropic/claude-unlisted-9");
     assert.equal(camelModelFor("claude-haiku-5-5", platform), "anthropic/claude-haiku-5-5");
-    assert.equal(camelModelFor("claude-sonnet-4-5-20990101", platform), "anthropic/claude-sonnet-4-5", "an unpriced dated id uses its priced undated form");
-    assert.equal(camelModelFor("claude-unlisted-9", platform), "openrouter/anthropic/claude-unlisted-9", "an unpriced id goes through OpenRouter");
-    assert.equal(camelModelFor("claude-haiku-5-5", neither), "openrouter/anthropic/claude-haiku-5.5");
+    // On the platform's key the exact id must be priced: no undated or OpenRouter substitute.
+    assert.throws(() => camelModelFor("claude-sonnet-4-5-20990101", platform), (e: unknown) => (e as { code?: string }).code === "model_price_unknown");
+    assert.throws(() => camelModelFor("claude-unlisted-9", platform), (e: unknown) => (e as { code?: string }).code === "model_price_unknown");
+    assert.throws(() => camelModelFor("claude-haiku-5-5", neither), (e: unknown) => (e as { code?: string }).code === "anthropic_key_required");
     const messages = eventsToMessages([
       ...SRC_EVENTS,
       { id: "sevt_b1", type: "user.message", content: [{ type: "text", text: "and order 43?" }], processed_at: "2026-10-03T00:01:00.000Z" },
@@ -274,11 +276,12 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       // camelRun's inputTokens include cache reads and writes (34,404 with 34,384 read, as the production test saw).
       run({ inputTokens: 34_404, cacheReadTokens: 34_384, outputTokens: 135, agentMs: 2_500, costUsd: 0.0123 }),
       run({ inputTokens: 33_756, cacheReadTokens: 27_990, cacheWriteTokens: 5_746, outputTokens: 10, agentMs: 1_250, webSearches: 2 }, { toolCalls: [{ id: "c1", name: "web_fetch", ok: true }] }),
-      // A run from before agent time was metered counts its wall-clock span.
+      // A run from before agent time was metered has none: its wall-clock span is not agent time.
       run({ inputTokens: 5, outputTokens: 1 }, { startedAt: 0, endedAt: 4_000 }),
     ]);
+    assert.equal(sumUsage([run({ agentMs: 2_500 }), run({ agentMs: 1_250 })]).active_seconds, 3.75);
     assert.deepEqual(usage, {
-      active_seconds: 7.75,
+      active_seconds: null,
       cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 5_746 },
       cache_read_input_tokens: 62_374,
       input_tokens: 20 + 20 + 5,
@@ -633,13 +636,21 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
 
   it("sends claude-* models straight to Anthropic, prompt-cached, when the tenant has a key, else through OpenRouter", async () => {
     // The catalog prices the direct ids, so a platform-billed run on them never fails with model_price_unknown.
-    const models = (await (await fetch(`${workerUrl}/v2/models?provider=anthropic`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as Array<{ id: string; cost: { input: number; output: number; cacheRead?: number } }>;
+    const models = (await (await fetch(`${workerUrl}/v2/models?provider=anthropic&include=unavailable`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as Array<{ id: string; cost: { input: number; output: number; cacheRead?: number } }>;
     const haiku = models.find((m) => m.id === "anthropic/claude-haiku-5-5");
     assert.ok(haiku && haiku.cost.input > 0 && haiku.cost.output > 0 && (haiku.cost.cacheRead ?? 0) > 0, JSON.stringify(haiku));
 
-    // This worker has no platform ANTHROPIC_API_KEY: a tenant without a key goes through OpenRouter.
+    // This worker has no platform ANTHROPIC_API_KEY: a tenant without a key is refused, unless the agent names
+    // OpenRouter itself.
     const env = await client.beta.environments.create({ name: "claude-routing", config: { type: "cloud", networking: { type: "unrestricted" } } });
-    const viaOpenRouter = await client.beta.agents.create({ name: "or", model: "claude-haiku-5-5" });
+    await assert.rejects(
+      async () => {
+        const keyless = await client.beta.agents.create({ name: "keyless", model: "claude-haiku-5-5" });
+        await client.beta.sessions.create({ agent: keyless.id, environment_id: env.id });
+      },
+      (e: unknown) => /anthropic_key_required/.test(String((e as Error).message)),
+    );
+    const viaOpenRouter = await client.beta.agents.create({ name: "or", model: "openrouter/anthropic/claude-haiku-5.5" });
     const orSession = await client.beta.sessions.create({ agent: viaOpenRouter.id, environment_id: env.id });
     const orAgent = (await (await fetch(`${workerUrl}/v2/agents/cma_${orSession.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { model: string };
     assert.equal(orAgent.model, "openrouter/anthropic/claude-haiku-5.5");

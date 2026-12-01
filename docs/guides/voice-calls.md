@@ -71,7 +71,7 @@ Discord allows one voice connection per user and server: a second `POST` for the
 | `metadata` | anything, at most 4 KB of JSON, echoed in every `voice.*` event |
 | `notice` | the notice text (`{bot}` is the bot's id); by default "<@bot> is listening, transcribing speech and may speak in this channel. Audio is not stored." |
 | `bargeIn` | a person talking over the bot stops what it is saying, unless it is the bot's own voice coming back (default `true`; or `{minMs, confirmMs, resumeMs}`, see [barge-in](#barge-in)) |
-| `voice` | the bot's voice by OpenAI's names (`alloy`, the default, `coral`, `nova`…), mapped to the provider's nearest; `realtime.voice` names the provider's own |
+| `voice` | the bot's voice by the provider's own names (`alloy`, the default, `coral`…); a voice the realtime model does not have is refused (`realtime_voice`), never swapped for another |
 | `speakers` | names by Discord user id, for the model's note of who speaks (`{"400000000000000001": "Ana"}`); PATCH it as people join |
 | `brain` | `realtime` (the default): the model hears the call and answers; `listen`: muted, transcribed only (see [listening only](#listening-only)) |
 
@@ -293,9 +293,10 @@ await agents.voice.create({
 The runtime offers the providers its `AGENT_VOICE_REALTIME` lists (`openai`, `gemini`, `grok`, `elevenlabs`; OpenAI
 when unset). The account needs a key for the session's provider: your OpenAI key, your `google` key for Gemini, your
 `xai` key for Grok, or your `elevenlabs` key for ElevenLabs Agents, under Models & keys, else the platform's (400
-`REALTIME_UNAVAILABLE` without one). On the platform's OpenAI key, a hosted runtime may run the model on its own Azure
-OpenAI deployment of it (the same model, voices and price), falling back on OpenAI when Azure cannot take the session;
-your own key always goes to OpenAI.
+`REALTIME_UNAVAILABLE` without one). On the platform's OpenAI key, a hosted runtime with its own Azure OpenAI realtime
+deployment (`AZURE_OPENAI_REALTIME_ENDPOINT` and `AZURE_OPENAI_REALTIME_API_KEY`) runs the model there (the same
+model, voices and price); if Azure cannot take the session the call fails (`realtime_failed`), and it is never moved to
+OpenAI. Your own key always goes to OpenAI.
 
 How it works:
 

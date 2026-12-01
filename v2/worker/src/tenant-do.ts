@@ -11,6 +11,9 @@ import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { DEFAULT_MODEL_ID, getProviderLookupCandidates } from "./pi/models.ts";
+import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
+import { recordCamelRunAnalytics } from "./analytics.ts";
+import { isProductionRuntime } from "./lib/runtime-env.ts";
 import {
   compareSlug,
   normalizeAndValidateSkill,
@@ -27,6 +30,7 @@ import {
   type AuthContext,
   type ChannelWebhookSettings,
   type Env,
+  type DeclaredModelSpec,
   type ProviderApiStyle,
   type ProviderCredentials,
 } from "./types.ts";
@@ -246,6 +250,9 @@ export interface TenantOpsSnapshot {
   };
 }
 
+/** Failed generation-cost lookups (about 4 minutes of backoff) before a pending cost is unresolved and its model paused. */
+export const PENDING_COST_UNRESOLVED_ATTEMPTS = 7;
+
 type SealedProviderRow = {
   provider: string;
   sealed_api_key: string;
@@ -253,6 +260,7 @@ type SealedProviderRow = {
   model_aliases_json: string | null;
   sealed_headers_json?: string | null;
   api_style?: string | null;
+  model_specs_json?: string | null;
   scope?: string | null;
 };
 
@@ -562,6 +570,13 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (!providerColumns.some(({ name }) => name === "api_style")) {
       this.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN api_style TEXT");
+    }
+    if (!providerColumns.some(({ name }) => name === "model_specs_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE provider_keys ADD COLUMN model_specs_json TEXT");
+    }
+    const scopedColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(scoped_provider_keys)").toArray();
+    if (!scopedColumns.some(({ name }) => name === "model_specs_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE scoped_provider_keys ADD COLUMN model_specs_json TEXT");
     }
     const agentColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agents_index)").toArray();
     if (!agentColumns.some(({ name }) => name === "model_revision")) {
@@ -892,6 +907,15 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Whether this account may run mock/* models on a production runtime: only an operator-made account (created by an
+   * operator through the admin API, as the ops account report classifies it), e.g. the production smoke probe.
+   */
+  async mockModelsAllowed():Promise<boolean> {
+    if(!this.readProfileOrNull()) return false;
+    return (await this.ensureAbuseIdentity()).identityKind()==="operator_made";
+  }
+
   async getAbuseRegistration(tenantId:string):Promise<AbuseIdentity|null|undefined> {
     this.ensureConsoleAccountTables();
     const row=this.ctx.storage.sql.exec<{kind:string;email:string|null;sign_in:string|null}>("SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?",tenantId).toArray()[0];
@@ -1110,6 +1134,218 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
+    try {
+      await this.abuseAlarm();
+    } finally {
+      await this.resolvePendingCosts().catch((error: unknown) => {
+        console.error(JSON.stringify({ event: "pending_cost_resolve_failed", error: error instanceof Error ? error.message : String(error) }));
+      });
+    }
+  }
+
+  // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----
+
+  private ensurePendingCostTable(): void {
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_costs (
+      ref_id TEXT PRIMARY KEY,
+      model TEXT NOT NULL,
+      generation_id TEXT,
+      input_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      next_attempt_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      unresolved_at INTEGER
+    )`);
+  }
+
+  /**
+   * Owe a charge whose amount is not known yet: OpenRouter's response for a 0-priced or variable-priced model carried
+   * no usage.cost. The exact cost is read from OpenRouter's generation record (GET /api/v1/generation) by the alarm,
+   * with backoff, and settled under `refId`. Never guessed: after PENDING_COST_UNRESOLVED_ATTEMPTS failed lookups
+   * (or with no generation id at all) the row is marked unresolved, alerted, and the model is refused for this
+   * tenant (assertModelCostResolved) until it settles. Idempotent on refId.
+   */
+  async owePendingCost(input: {
+    refId: string;
+    model: string;
+    generationId: string | null;
+    note?: string;
+    agentId?: string;
+    actor?: string;
+  }): Promise<{ queued: true }> {
+    this.requireProfile();
+    this.ensurePendingCostTable();
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO pending_costs (ref_id, model, generation_id, input_json, created_at, next_attempt_at, attempts, unresolved_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)`,
+      input.refId,
+      input.model,
+      input.generationId,
+      JSON.stringify({ note: input.note, agentId: input.agentId, actor: input.actor }),
+      now,
+      input.generationId ? null : now,
+    );
+    if (!input.generationId) this.alertUnresolvedCost(input.refId, input.model, "no generation id");
+    await this.armPendingCosts(now + 1_000);
+    return { queued: true };
+  }
+
+  /** Refuse a model while a charge for it could not be resolved (see owePendingCost). */
+  async assertModelCostResolved(model: string): Promise<void> {
+    this.ensurePendingCostTable();
+    const row = this.ctx.storage.sql
+      .exec<{ ref_id: string }>("SELECT ref_id FROM pending_costs WHERE model = ?1 AND unresolved_at IS NOT NULL LIMIT 1", model)
+      .toArray()[0];
+    if (row) {
+      throw new ApiError(
+        503,
+        "model_cost_unresolved",
+        `Model '${model}' is paused for this account: the cost of an earlier call (${row.ref_id}) could not be read from the provider yet`,
+      );
+    }
+  }
+
+  private alertUnresolvedCost(refId: string, model: string, reason: string): void {
+    const tenantId = this.readProfileOrNull()?.id ?? "";
+    console.error(JSON.stringify({ event: "model_cost_unresolved", tenantId, refId, model, reason }));
+    if (this.env.ANALYTICS) {
+      try {
+        recordCamelRunAnalytics(this.env.ANALYTICS, {
+          event: "model_cost_unresolved", tenantId, agentId: "", model, errorCode: "model_cost_unresolved", errorSummary: `${refId}: ${reason}`,
+        });
+      } catch {}
+    }
+  }
+
+  private async armPendingCosts(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  private async resolvePendingCosts(): Promise<void> {
+    if (!this.readProfileOrNull()) return;
+    this.ensurePendingCostTable();
+    const now = Date.now();
+    const due = this.ctx.storage.sql
+      .exec<{ ref_id: string; model: string; generation_id: string | null; input_json: string; attempts: number; unresolved_at: number | null }>(
+        "SELECT ref_id, model, generation_id, input_json, attempts, unresolved_at FROM pending_costs WHERE generation_id IS NOT NULL AND next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT 20",
+        now,
+      )
+      .toArray();
+    for (const row of due) {
+      const apiKey = this.env.OPENROUTER_API_KEY;
+      const cost = apiKey ? await fetchOpenRouterGenerationCost(apiKey, row.generation_id!) : null;
+      if (cost !== null) {
+        const extra = JSON.parse(row.input_json) as { note?: string; agentId?: string; actor?: string };
+        await this.settleUsage({
+          refId: row.ref_id,
+          model: row.model,
+          inputTokens: 0,
+          outputTokens: 0,
+          vmMs: 0,
+          costUsd: cost,
+          responseCount: 0,
+          note: extra.note ?? `OpenRouter generation ${row.generation_id}`,
+          ...(extra.agentId ? { agentId: extra.agentId } : {}),
+          ...(extra.actor ? { actor: extra.actor } : {}),
+        });
+        this.ctx.storage.sql.exec("DELETE FROM pending_costs WHERE ref_id = ?1", row.ref_id);
+        if (row.unresolved_at !== null) console.warn(JSON.stringify({ event: "model_cost_resolved", refId: row.ref_id, model: row.model, costUsd: cost }));
+        continue;
+      }
+      const attempts = row.attempts + 1;
+      const next = now + Math.min(3_600_000, this.pendingCostRetryBaseMs() * 2 ** Math.min(attempts, 11));
+      const unresolved = row.unresolved_at === null && attempts >= PENDING_COST_UNRESOLVED_ATTEMPTS;
+      this.ctx.storage.sql.exec(
+        "UPDATE pending_costs SET attempts = ?1, next_attempt_at = ?2, unresolved_at = CASE WHEN ?3 = 1 THEN ?4 ELSE unresolved_at END WHERE ref_id = ?5",
+        attempts, next, unresolved ? 1 : 0, now, row.ref_id,
+      );
+      if (unresolved) this.alertUnresolvedCost(row.ref_id, row.model, `generation ${row.generation_id} has no cost after ${attempts} lookups`);
+    }
+    const nextDue = this.ctx.storage.sql
+      .exec<{ at: number | null }>("SELECT MIN(next_attempt_at) AS at FROM pending_costs WHERE generation_id IS NOT NULL")
+      .one().at;
+    if (nextDue !== null) await this.armPendingCosts(Math.max(nextDue, now + 1_000));
+  }
+
+  /** 2 s, doubling. Tests (never production) may shorten it with PENDING_COST_RETRY_BASE_MS. */
+  private pendingCostRetryBaseMs(): number {
+    const override = Number(this.env.PENDING_COST_RETRY_BASE_MS);
+    return !isProductionRuntime(this.env) && Number.isFinite(override) && override > 0 ? override : 2_000;
+  }
+
+  /** The charges owed with an amount not settled yet, for operators (ops pending-costs). */
+  async listPendingCosts(): Promise<Array<{
+    refId: string; model: string; generationId: string | null; createdAt: number; attempts: number; unresolvedAt: number | null;
+  }>> {
+    this.requireProfile();
+    this.ensurePendingCostTable();
+    return this.ctx.storage.sql
+      .exec<{ ref_id: string; model: string; generation_id: string | null; created_at: number; attempts: number; unresolved_at: number | null }>(
+        "SELECT ref_id, model, generation_id, created_at, attempts, unresolved_at FROM pending_costs ORDER BY created_at",
+      )
+      .toArray()
+      .map((r) => ({ refId: r.ref_id, model: r.model, generationId: r.generation_id, createdAt: r.created_at, attempts: r.attempts, unresolvedAt: r.unresolved_at }));
+  }
+
+  /**
+   * An operator settles a pending charge at an amount they established (e.g. from OpenRouter's dashboard) or clears it
+   * without charging. Either way the model is unpaused for the tenant, and the action is audited: a row in
+   * pending_cost_audit (who, why, what) and a structured log line.
+   */
+  async operatorResolvePendingCost(input: {
+    refId: string;
+    action: "settle" | "clear";
+    costUsd?: number;
+    reason: string;
+    operator: string;
+  }): Promise<{ refId: string; action: "settle" | "clear"; costUsd: number | null }> {
+    const profile = this.requireProfile();
+    this.ensurePendingCostTable();
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pending_cost_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, ref_id TEXT NOT NULL, model TEXT NOT NULL, action TEXT NOT NULL,
+      cost_usd REAL, reason TEXT NOT NULL, operator TEXT NOT NULL, at INTEGER NOT NULL
+    )`);
+    const row = this.ctx.storage.sql
+      .exec<{ model: string; generation_id: string | null; input_json: string }>(
+        "SELECT model, generation_id, input_json FROM pending_costs WHERE ref_id = ?1",
+        input.refId,
+      )
+      .toArray()[0];
+    if (!row) throw new ApiError(404, "pending_cost_not_found", `No pending charge '${input.refId}'`);
+    if (input.action === "settle") {
+      if (input.costUsd === undefined || !Number.isFinite(input.costUsd) || input.costUsd < 0) {
+        throw new ApiError(400, "invalid_request", "`costUsd` (a non-negative amount) is required to settle");
+      }
+      const extra = JSON.parse(row.input_json) as { agentId?: string; actor?: string };
+      await this.settleUsage({
+        refId: input.refId,
+        model: row.model,
+        inputTokens: 0,
+        outputTokens: 0,
+        vmMs: 0,
+        costUsd: input.costUsd,
+        responseCount: 0,
+        note: `Pending cost settled by ${input.operator}: ${input.reason}`,
+        ...(extra.agentId ? { agentId: extra.agentId } : {}),
+        ...(extra.actor ? { actor: extra.actor } : {}),
+      });
+    }
+    const now = Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM pending_costs WHERE ref_id = ?1", input.refId);
+    this.ctx.storage.sql.exec(
+      "INSERT INTO pending_cost_audit (ref_id, model, action, cost_usd, reason, operator, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      input.refId, row.model, input.action, input.action === "settle" ? input.costUsd! : null, input.reason, input.operator, now,
+    );
+    console.warn(JSON.stringify({
+      event: "pending_cost_operator_resolved", tenantId: profile.id, refId: input.refId, model: row.model,
+      action: input.action, costUsd: input.action === "settle" ? input.costUsd : null, operator: input.operator,
+    }));
+    return { refId: input.refId, action: input.action, costUsd: input.action === "settle" ? input.costUsd! : null };
+  }
+
+  private async abuseAlarm(): Promise<void> {
     if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
     let controls:TenantAbuseControls;
     try {
@@ -1380,6 +1616,7 @@ export class TenantDO extends DurableObject<Env> {
       scope?: string | null;
       headers?: Record<string, string> | null;
       apiStyle?: ProviderApiStyle | null;
+      models?: Record<string, DeclaredModelSpec>;
     },
   ): Promise<{
     provider: string;
@@ -1402,9 +1639,10 @@ export class TenantDO extends DurableObject<Env> {
     const now = Date.now();
     if (scope) {
       this.ctx.storage.sql.exec(
-        `INSERT INTO scoped_provider_keys (scope, provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        `INSERT INTO scoped_provider_keys (scope, provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style, model_specs_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?11)
          ON CONFLICT(scope, provider) DO UPDATE SET
+           model_specs_json = coalesce(excluded.model_specs_json, scoped_provider_keys.model_specs_json),
            sealed_api_key = excluded.sealed_api_key,
            base_url = excluded.base_url,
            updated_at = excluded.updated_at,
@@ -1421,12 +1659,14 @@ export class TenantDO extends DurableObject<Env> {
         apiStyle ?? null,
         options?.headers !== undefined ? 1 : 0,
         options?.apiStyle !== undefined ? 1 : 0,
+        options?.models === undefined ? null : JSON.stringify(options.models),
       );
     } else {
       this.ctx.storage.sql.exec(
-        `INSERT INTO provider_keys (provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        `INSERT INTO provider_keys (provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style, model_specs_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10)
          ON CONFLICT(provider) DO UPDATE SET
+           model_specs_json = coalesce(excluded.model_specs_json, provider_keys.model_specs_json),
            sealed_api_key = excluded.sealed_api_key,
            base_url = excluded.base_url,
            updated_at = excluded.updated_at,
@@ -1442,6 +1682,7 @@ export class TenantDO extends DurableObject<Env> {
         apiStyle ?? null,
         options?.headers !== undefined ? 1 : 0,
         options?.apiStyle !== undefined ? 1 : 0,
+        options?.models === undefined ? null : JSON.stringify(options.models),
       );
     }
     return {
@@ -1471,6 +1712,7 @@ export class TenantDO extends DurableObject<Env> {
       ...(row.model_aliases_json && { modelAliases: JSON.parse(row.model_aliases_json) as Record<string, string> }),
       ...(headers && Object.keys(headers).length > 0 && { headers }),
       ...(row.api_style && { apiStyle: row.api_style as ProviderApiStyle }),
+      ...(row.model_specs_json && { models: JSON.parse(row.model_specs_json) as Record<string, DeclaredModelSpec> }),
       ...(row.scope && { scope: row.scope }),
     };
   }
@@ -1481,6 +1723,7 @@ export class TenantDO extends DurableObject<Env> {
       baseUrl: string | null;
       apiStyle: ProviderApiStyle | null;
       modelAliases?: Record<string, string>;
+      models?: Record<string, DeclaredModelSpec>;
       updatedAt: number;
     }>
   > {
@@ -1488,14 +1731,14 @@ export class TenantDO extends DurableObject<Env> {
     const normScope = scope?.trim() || null;
     const rows = normScope
       ? this.ctx.storage.sql
-        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; updated_at: number }>(
-          `SELECT provider, base_url, api_style, model_aliases_json, updated_at FROM scoped_provider_keys WHERE scope = ?1 ORDER BY provider ASC`,
+        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; model_specs_json: string | null; updated_at: number }>(
+          `SELECT provider, base_url, api_style, model_aliases_json, model_specs_json, updated_at FROM scoped_provider_keys WHERE scope = ?1 ORDER BY provider ASC`,
           normScope,
         )
         .toArray()
       : this.ctx.storage.sql
-        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; updated_at: number }>(
-          `SELECT provider, base_url, api_style, model_aliases_json, updated_at FROM provider_keys ORDER BY provider ASC`,
+        .exec<{ provider: string; base_url: string | null; api_style: string | null; model_aliases_json: string | null; model_specs_json: string | null; updated_at: number }>(
+          `SELECT provider, base_url, api_style, model_aliases_json, model_specs_json, updated_at FROM provider_keys ORDER BY provider ASC`,
         )
         .toArray();
     return rows.map((r) => ({
@@ -1503,6 +1746,7 @@ export class TenantDO extends DurableObject<Env> {
       baseUrl: r.base_url,
       apiStyle: (r.api_style as ProviderApiStyle | null) ?? null,
       ...(r.model_aliases_json ? { modelAliases: JSON.parse(r.model_aliases_json) as Record<string, string> } : {}),
+      ...(r.model_specs_json ? { models: JSON.parse(r.model_specs_json) as Record<string, DeclaredModelSpec> } : {}),
       updatedAt: r.updated_at,
     }));
   }
@@ -1999,6 +2243,8 @@ export class TenantDO extends DurableObject<Env> {
     actor?: string;
     byok?: boolean;
     skipLedger?: boolean;
+    /** pending_cost rows only (owePendingCost): the OpenRouter generation whose cost is settled. Ignored here. */
+    generationId?: string | null;
     /** Individual model responses; auxiliary metering passes zero. Omitted by legacy callers. */
     responseCount?: number;
   }): Promise<{ settled: true; infraCoveredUsd?: number }> {
@@ -2738,7 +2984,7 @@ export class TenantDO extends DurableObject<Env> {
       for (const candidate of candidates) {
         const row = this.ctx.storage.sql
           .exec<SealedProviderRow>(
-            `SELECT scope, provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style
+            `SELECT scope, provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style, model_specs_json
              FROM scoped_provider_keys WHERE scope = ?1 AND provider = ?2 LIMIT 1`,
             normScope,
             candidate.toLowerCase(),
@@ -2751,7 +2997,7 @@ export class TenantDO extends DurableObject<Env> {
     for (const candidate of candidates) {
       const row = this.ctx.storage.sql
         .exec<SealedProviderRow>(
-          `SELECT provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style
+          `SELECT provider, sealed_api_key, base_url, model_aliases_json, sealed_headers_json, api_style, model_specs_json
            FROM provider_keys WHERE provider = ?1 LIMIT 1`,
           candidate.toLowerCase(),
         )
@@ -2912,6 +3158,7 @@ export class TenantDO extends DurableObject<Env> {
         defCfg?.model ??
         existing?.model ??
         params.defaultModel ??
+        this.env.DEFAULT_MODEL ??
         DEFAULT_MODEL_ID;
       const keyScope =
         params.input.keyScope !== undefined
@@ -2933,6 +3180,12 @@ export class TenantDO extends DurableObject<Env> {
           throw new ApiError(404, "repo_not_found", `Repository '${repoId}' not found`);
         }
         lineage = repoRow.lineage;
+      }
+
+      // A builtin whose binding this runtime lacks is refused at upsert, not silently left out of the agent's tools.
+      const requestedBuiltins = params.input.builtins ?? defCfg?.builtins;
+      if (Array.isArray(requestedBuiltins) && requestedBuiltins.includes("codemode") && !this.env.CODEMODE_SANDBOX) {
+        throw new ApiError(400, "builtin_unavailable", "Builtin 'codemode' is not available on this runtime (no CODEMODE_SANDBOX binding)");
       }
 
       const hasExplicitFeatures =

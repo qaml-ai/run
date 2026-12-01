@@ -1,4 +1,5 @@
 import { DAY_MS, utcDate } from "../../../shared/ops-types.ts";
+import { isMockModel } from "./lib/runtime-env.ts";
 import type { OAuthGrantRecord } from "./oauth.ts";
 import type { StoredSignupSource } from "./ops-metadata.ts";
 import type { OpsRegisteredTenant, TenantOpsSnapshot } from "./tenant-do.ts";
@@ -217,7 +218,7 @@ export function sliceV1OpsTenant(
         ...row,
         // Preserve the older snapshot's BYOK inference before retired provider keys
         // are removed. Current v2 providers must not reclassify historical responses.
-        ownKeyRuns: row.ownKeyRuns ?? (row.costUsd === 0 && !row.model.startsWith("mock") &&
+        ownKeyRuns: row.ownKeyRuns ?? (row.costUsd === 0 && !isMockModel(row.model) &&
           row.runsCount > 0 && tenant.snapshot.providers.length > 0 ? row.runsCount : 0),
       })),
       agentsRanCurrent,

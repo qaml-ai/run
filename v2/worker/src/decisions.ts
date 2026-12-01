@@ -1,18 +1,23 @@
 import { randomId } from "./crypto.ts";
 import {
-  DEFAULT_MODEL_ID,
   calculateCostUsd,
   isReasoningModel,
   parsePiModelRef,
   assertPlatformModelPriced,
+  assertModelCostResolved,
+  owePendingModelCost,
   resolveTenantByokProvider,
   streamPiModel,
 } from "./pi/models.ts";
+import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult } from "./decision-classifiers.ts";
+import { modelErrorFromProvider } from "./pi/provider-errors.ts";
+import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
-import { ApiError, estimateTokens, type Env, type ProviderCredentials } from "./types.ts";
+import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
 
-export const DEFAULT_DECISION_MODEL_ID = "openai/gpt-4.1-mini";
+/** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */
+export const DEFAULT_DECISION_MODEL_ID = "openrouter/typesafe/jev-1.14";
 export const MAX_STATE_CHARS = 64_000;
 export const MAX_QUESTIONS = 32;
 export const MAX_BATCH_ITEMS = 100;
@@ -33,7 +38,16 @@ export interface DecisionRequest {
   maxUsd?: number;
 }
 
-export interface DecisionResponse {
+/** Every decision response says which model answered, on which host, and what it cost. */
+export interface DecisionServedBy {
+  model: string;
+  /** The model's host: `openrouter`, `cloudflare` (Workers AI), or the chat model's provider. */
+  host: string;
+  /** Present only when `fallbackModels` was given and an earlier model failed: what failed, in order. */
+  fallbackFrom?: Array<{ model: string; code: string; message: string }>;
+}
+
+export interface DecisionResponse extends Partial<DecisionServedBy> {
   choice: string;
   confidence: number;
   scores: Record<string, number>;
@@ -55,10 +69,18 @@ export interface DecisionItem {
 export type DecisionAnswer =
   | { type: "noul"; noul: number }
   | { type: "choice"; choice: string; confidence: number; probabilities: Record<string, number> }
-  | { type: "score"; score: number; confidence: number; probabilities: number[] };
+  /** `probabilities` is absent on a Jev answer: System One reports the score and its confidence only. */
+  | { type: "score"; score: number; confidence: number; probabilities?: number[] };
 
 export interface DecisionCommonOptions {
   model?: string;
+  /**
+   * Opt-in: models to try, in order, when `model` (or the default) fails on its host (model_error,
+   * decision_model_unavailable, decision_model_mismatch, missing_provider_key, model_cost_unresolved). Never used
+   * unless given. Also accepted as `fallback_models`.
+   */
+  fallbackModels?: string[];
+  fallback_models?: string[];
   keyScope?: string;
   context?: unknown;
   subject?: string;
@@ -79,7 +101,7 @@ export interface DecisionUsage {
   outputTokens: number;
 }
 
-export interface StructuredDecisionResponse {
+export interface StructuredDecisionResponse extends Partial<Omit<DecisionServedBy, "model">> {
   model: string;
   answers: Record<string, DecisionAnswer>;
   usage: DecisionUsage;
@@ -89,9 +111,9 @@ export interface StructuredDecisionResponse {
 
 export type StructuredBatchItemResult =
   | { answers: Record<string, DecisionAnswer>; usage: DecisionUsage; costUsd: number }
-  | { error: { message: string } };
+  | { error: { code?: string; message: string } };
 
-export interface StructuredDecisionBatchResponse {
+export interface StructuredDecisionBatchResponse extends Partial<Omit<DecisionServedBy, "model">> {
   model: string;
   results: StructuredBatchItemResult[];
   usage: DecisionUsage;
@@ -200,24 +222,74 @@ function normalizeScoreMap(
   return out;
 }
 
+/**
+ * The model a decision runs on: exactly the one named, else DEFAULT_DECISION_MODEL_ID (TypeSafe Jev 1.14), whatever
+ * keys this runtime has (no OpenRouter key is a clear missing_provider_key error, never another model). A Jev short id
+ * (`typesafe/jev-1.14`) is its canonical `openrouter/typesafe/jev-1.14`. The one exception is a test runtime whose
+ * DEFAULT_MODEL is a `mock/*` model (mock models are refused in production): decisions use it there too.
+ */
 export function resolveDecisionModel(env: Env, rawModel?: unknown): string {
   if (rawModel !== undefined) {
     if (typeof rawModel !== "string" || !rawModel.trim()) {
       throw new ApiError(400, "invalid_request", "`model` must be a non-empty string");
     }
-    return rawModel.trim();
+    return canonicalJevModel(rawModel) ?? rawModel.trim();
   }
   const envDefault = env.DEFAULT_MODEL?.trim();
   if (envDefault && (envDefault === "mock" || envDefault.startsWith("mock/"))) {
     return envDefault;
   }
-  if (env.OPENAI_API_KEY) {
-    return DEFAULT_DECISION_MODEL_ID;
+  return DEFAULT_DECISION_MODEL_ID;
+}
+
+/** One Jev classification with the tenant's (or scope's) OpenRouter key, else the platform's. */
+async function runJev(
+  env: Env,
+  model: string,
+  keyScope: string | null,
+  prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined,
+  state: unknown,
+  questions: Record<string, DecisionQuestion>,
+  signal: AbortSignal | undefined,
+): Promise<JevResult> {
+  const canonical = canonicalJevModel(model)!;
+  if (decisionModelSpec(canonical)?.host === "cloudflare") {
+    return mapDecisionHostError(signal, () =>
+      classifyWithJev({ canonicalModel: canonical, env, state, questions, ...(signal ? { signal } : {}) }),
+    );
   }
-  if (env.AZURE_OPENAI_LUNA_ENDPOINT && env.AZURE_OPENAI_LUNA_API_KEY) {
-    return "azure/gpt-6-luna";
+  const byok = prefetchedCredentials?.openrouter ?? null;
+  // A tenant record supplies its own key only; a key scope never falls back to the platform key.
+  const apiKey = byok ? byok.apiKey || "" : keyScope ? "" : env.OPENROUTER_API_KEY || "";
+  if (!apiKey) {
+    throw new ApiError(
+      keyScope ? 400 : 503,
+      "missing_provider_key",
+      `No API key configured for provider 'openrouter' (${model} runs on OpenRouter's System One API)`,
+    );
   }
-  return (envDefault || DEFAULT_MODEL_ID).trim();
+  return mapDecisionHostError(signal, () =>
+    classifyWithJev({
+      canonicalModel: canonical,
+      apiKey,
+      ...(byok?.baseUrl ? { baseUrl: byok.baseUrl } : {}),
+      ...(byok?.headers ? { headers: byok.headers } : {}),
+      state,
+      questions,
+      ...(signal ? { signal } : {}),
+    }),
+  );
+}
+
+/** A host failure is a 502 model_error with the provider's message; our own errors (unavailable, mismatch) stay. */
+async function mapDecisionHostError<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    if (signal?.aborted || err instanceof ApiError) throw err;
+    const shape = modelErrorFromProvider(err instanceof Error ? err.message : String(err));
+    throw new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
+  }
 }
 
 function validateCommonOptions(req: DecisionCommonOptions): {
@@ -607,6 +679,16 @@ function parseJsonObject(rawText: string): Record<string, unknown> | null {
   }
 }
 
+/** A decision model gave no usable answer for a question: never filled with a default or uniform probabilities. */
+function answerMissing(qid: string, what: string): ApiError {
+  return new ApiError(502, "decision_answer_missing", `The decision model returned no ${what} for question '${qid}'`);
+}
+
+/** Every value the model gave is a number (negatives count as 0, like out-of-range noul is clamped), and some are > 0. */
+function positiveSum(values: number[]): boolean {
+  return values.every((v) => Number.isFinite(v)) && values.reduce((a, b) => a + Math.max(0, b), 0) > 0;
+}
+
 function normalizeStructuredAnswers(
   rawParsed: Record<string, unknown>,
   questions: Record<string, DecisionQuestion>,
@@ -620,47 +702,14 @@ function normalizeStructuredAnswers(
     const raw = container[qid];
 
     if (q.type === "noul") {
-      let rawNum = NaN;
-      if (typeof raw === "number") {
-        rawNum = raw;
-      } else if (isPlainObject(raw)) {
-        const candidate = raw.noul ?? raw.probability ?? raw.value ?? raw.score;
-        rawNum = Number(candidate);
-      } else if (typeof raw === "boolean") {
-        rawNum = raw ? 1 : 0;
-      }
-      const noul = Number.isFinite(rawNum) ? clamp01(rawNum) : 0.5;
-      answers[qid] = { type: "noul", noul };
+      const rawNum = typeof raw === "number" ? raw : isPlainObject(raw) && typeof raw.noul === "number" ? raw.noul : NaN;
+      if (!Number.isFinite(rawNum)) throw answerMissing(qid, "noul probability");
+      answers[qid] = { type: "noul", noul: clamp01(rawNum) };
     } else if (q.type === "choice") {
       const keys = Object.keys(q.criteria);
-      let rawMap: Record<string, unknown> | null = null;
-      let fallbackChoice: string | null = null;
-
-      if (isPlainObject(raw)) {
-        if (isPlainObject(raw.probabilities)) {
-          rawMap = raw.probabilities;
-        } else if (isPlainObject(raw.scores)) {
-          rawMap = raw.scores;
-        } else if (keys.some((k) => k in raw)) {
-          rawMap = raw;
-        }
-        if (typeof raw.choice === "string" && keys.includes(raw.choice)) {
-          fallbackChoice = raw.choice;
-        }
-      } else if (typeof raw === "string" && keys.includes(raw)) {
-        fallbackChoice = raw;
-      }
-
-      let rawValues = keys.map((k) => {
-        const v = Number(rawMap?.[k] ?? 0);
-        return Number.isFinite(v) && v >= 0 ? v : 0;
-      });
-      if (rawValues.reduce((a, b) => a + b, 0) <= 0 && fallbackChoice) {
-        rawValues = keys.map((k) =>
-          k === fallbackChoice ? 0.9 : 0.1 / Math.max(1, keys.length - 1),
-        );
-      }
-
+      const rawMap = isPlainObject(raw) && isPlainObject(raw.probabilities) ? raw.probabilities : null;
+      const rawValues = keys.map((k) => (rawMap && typeof rawMap[k] === "number" ? (rawMap[k] as number) : NaN));
+      if (!rawMap || !positiveSum(rawValues)) throw answerMissing(qid, "choice probabilities");
       const normalized = normalizeProbabilitiesArray(rawValues);
       const probabilities: Record<string, number> = {};
       let bestChoice = keys[0]!;
@@ -674,58 +723,16 @@ function normalizeStructuredAnswers(
           bestChoice = key;
         }
       }
-      answers[qid] = {
-        type: "choice",
-        choice: bestChoice,
-        confidence: bestProb,
-        probabilities,
-      };
+      answers[qid] = { type: "choice", choice: bestChoice, confidence: bestProb, probabilities };
     } else {
       const len = q.criteria.length;
-      let rawValues: number[] = new Array(len).fill(0);
-
-      if (Array.isArray(raw)) {
-        rawValues = Array.from({ length: len }, (_, i) => Number(raw[i] ?? 0));
-      } else if (isPlainObject(raw)) {
-        if (Array.isArray(raw.probabilities)) {
-          rawValues = Array.from({ length: len }, (_, i) =>
-            Number((raw.probabilities as unknown[])[i] ?? 0),
-          );
-        } else if (isPlainObject(raw.probabilities)) {
-          const map = raw.probabilities;
-          rawValues = Array.from({ length: len }, (_, i) => Number(map[String(i)] ?? 0));
-        } else if (typeof raw.score === "number" && Number.isFinite(raw.score)) {
-          const clamped = Math.max(0, Math.min(len - 1, raw.score));
-          const lo = Math.floor(clamped);
-          const hi = Math.ceil(clamped);
-          if (lo === hi) {
-            rawValues[lo] = 1;
-          } else {
-            rawValues[hi] = clamped - lo;
-            rawValues[lo] = 1 - (clamped - lo);
-          }
-        }
-      } else if (typeof raw === "number" && Number.isFinite(raw)) {
-        const clamped = Math.max(0, Math.min(len - 1, raw));
-        const lo = Math.floor(clamped);
-        const hi = Math.ceil(clamped);
-        if (lo === hi) {
-          rawValues[lo] = 1;
-        } else {
-          rawValues[hi] = clamped - lo;
-          rawValues[lo] = 1 - (clamped - lo);
-        }
-      }
-
+      const list = isPlainObject(raw) && Array.isArray(raw.probabilities) ? (raw.probabilities as unknown[]) : null;
+      const rawValues = list && list.length === len ? list.map((v) => (typeof v === "number" ? v : NaN)) : [];
+      if (rawValues.length !== len || !positiveSum(rawValues)) throw answerMissing(qid, "score probabilities");
       const probabilities = normalizeProbabilitiesArray(rawValues);
       const score = Number(probabilities.reduce((acc, p, i) => acc + i * p, 0).toFixed(6));
       const confidence = Math.max(...probabilities);
-      answers[qid] = {
-        type: "score",
-        score,
-        confidence,
-        probabilities,
-      };
+      answers[qid] = { type: "score", score, confidence, probabilities };
     }
   }
 
@@ -787,6 +794,8 @@ async function evaluateStructuredItem(params: {
   item: ValidatedDecisionItem;
   signal?: AbortSignal;
   onUsage?: (usage: DecisionItemUsage) => void;
+  /** Platform-billed: a cost OpenRouter did not report is owed for TenantDO to read afterwards. */
+  isByok?: boolean;
 }): Promise<{
   answers: Record<string, DecisionAnswer>;
   inputTokens: number;
@@ -795,17 +804,28 @@ async function evaluateStructuredItem(params: {
   costUsd: number;
 }> {
   const { env, tenantId, model, keyScope, prefetchedCredentials, item, signal, onUsage } = params;
+  let pendingCost: { model: string; generationId: string | null } | undefined;
   const est = estimateStructuredItemTokens(item);
   let inputTokens = est.inputTokens;
   let outputTokens = est.outputTokens;
   let cacheReadTokens = 0;
   let costUsd = 0;
   let answers: Record<string, DecisionAnswer>;
+  let responseCostUsd: number | undefined;
 
   if (model === "mock" || model.startsWith("mock/")) {
     answers = computeDeterministicStructuredAnswers(item.stateText, item.questions, item.questionIds);
     costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
+  } else if (canonicalJevModel(model)) {
+    const questions: Record<string, DecisionQuestion> = {};
+    for (const qid of item.questionIds) questions[qid] = item.questions[qid]!;
+    const jev = await runJev(env, model, keyScope, prefetchedCredentials, item.stateForPrompt, questions, signal);
+    inputTokens = jev.inputTokens;
+    outputTokens = jev.outputTokens;
+    costUsd = jev.costUsd;
+    onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
+    answers = jev.answers;
   } else {
     const outputSchema = buildStructuredOutputSchema(item.questions, item.questionIds);
     const userPayload = JSON.stringify({
@@ -834,10 +854,17 @@ async function evaluateStructuredItem(params: {
         inputTokens = chunk.inputTokens;
         outputTokens = chunk.outputTokens;
         cacheReadTokens = chunk.cacheReadTokens ?? 0;
+        responseCostUsd = chunk.costUsd;
+        if (chunk.costPending || chunk.costUnknown) {
+          pendingCost = { model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null };
+        }
       }
     }
+    if (pendingCost && !params.isByok) {
+      await owePendingModelCost(env, tenantId, { refId: `cost:dec:${randomId("d", 8)}`, ...pendingCost, note: "POST /v2/decisions" });
+    }
 
-    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     if (gotDone) {
       onUsage?.({ inputTokens, outputTokens, cacheReadTokens, costUsd });
     }
@@ -863,10 +890,15 @@ async function resolveProviderContext(
 }> {
   const ref = parsePiModelRef(model, env);
   if (ref.provider === "mock") {
+    await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
     return { isByok: false };
   }
-  const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
-  assertPlatformModelPriced(model, resolved.isByok);
+  // A Cloudflare-hosted decision model runs on the platform's Workers AI binding: there is no tenant key for it.
+  const resolved = decisionModelSpec(model)?.host === "cloudflare"
+    ? { isByok: false, prefetchedProvider: undefined }
+    : await resolveTenantByokProvider(env, tenantId, model, undefined, keyScope);
+  assertPlatformModelPriced(model, resolved.isByok, env);
+  await assertModelCostResolved(env, tenantId, model, resolved.isByok);
   if (resolved.isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId);
   if (!resolved.isByok && !platformCreditReserve(env, tenantId)) {
     const profile = await getTenantStub(env, tenantId).getProfile();
@@ -954,10 +986,37 @@ async function runLegacyDecisionClassifier(
   let gotUsage = false;
   let succeeded = false;
   let costUsd = 0;
+  let responseCostUsd: number | undefined;
   try {
     if (model === "mock" || model.startsWith("mock/")) {
       scores = computeDeterministicScores(req.input, choices, req.instructions);
       gotUsage = true;
+    } else if (canonicalJevModel(model)) {
+      // One System One choice question over the choices; the input is the state.
+      const jev = await runJev(
+        env,
+        model,
+        keyScope,
+        prefetchedCredentials,
+        { input: req.input },
+        {
+          choice: {
+            type: "choice",
+            instructions: req.instructions || "Classify the input into exactly one of the allowed choices.",
+            criteria: Object.fromEntries(choices.map((c) => [c, c])),
+          },
+        },
+        signal,
+      );
+      gotUsage = true;
+      inputTokens = jev.inputTokens;
+      outputTokens = jev.outputTokens;
+      responseCostUsd = jev.costUsd;
+      const answer = jev.answers.choice;
+      if (answer?.type !== "choice") {
+        throw new ApiError(502, "model_error", "System One API returned no choice answer");
+      }
+      scores = normalizeScoreMap(answer.probabilities, choices);
     } else {
       const props: Record<string, Record<string, unknown>> = {};
       for (const c of choices) {
@@ -999,6 +1058,15 @@ async function runLegacyDecisionClassifier(
           inputTokens = chunk.inputTokens;
           outputTokens = chunk.outputTokens;
           cacheReadTokens = chunk.cacheReadTokens ?? 0;
+          responseCostUsd = chunk.costUsd;
+          if ((chunk.costPending || chunk.costUnknown) && !isByok) {
+            await owePendingModelCost(env, tenantId, {
+              refId: `cost:dec:${randomId("d", 8)}`,
+              model: `${chunk.message.provider}/${chunk.message.model}`,
+              generationId: chunk.costPending?.generationId ?? null,
+              note: "POST /v2/decisions",
+            });
+          }
         }
       }
 
@@ -1006,26 +1074,22 @@ async function runLegacyDecisionClassifier(
         choice?: string;
         scores?: Record<string, unknown>;
       } | null;
-      if (parsed?.scores && isPlainObject(parsed.scores)) {
-        scores = normalizeScoreMap(parsed.scores, choices);
-      } else if (parsed?.choice && choices.includes(parsed.choice)) {
-        const raw: Record<string, number> = {};
-        for (const c of choices) {
-          raw[c] = c === parsed.choice ? 0.9 : 0.1 / Math.max(1, choices.length - 1);
-        }
-        scores = normalizeScoreMap(raw, choices);
-      } else {
-        scores = computeDeterministicScores(req.input, choices, req.instructions);
+      // Only the model's own scores count: no made-up or uniform probabilities when they are missing.
+      const rawScores = parsed?.scores && isPlainObject(parsed.scores) ? parsed.scores : null;
+      const values = choices.map((c) => (rawScores && typeof rawScores[c] === "number" ? (rawScores[c] as number) : NaN));
+      if (!rawScores || !positiveSum(values)) {
+        throw new ApiError(502, "decision_answer_missing", "The decision model returned no scores for the choices");
       }
+      scores = normalizeScoreMap(rawScores, choices);
     }
 
-    costUsd = calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+    costUsd = responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
     succeeded = true;
   } finally {
     if (gotUsage) {
       const settledCostUsd = succeeded
         ? costUsd
-        : calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens);
+        : (responseCostUsd ?? calculateCostUsd(model, inputTokens, outputTokens, 0, cacheReadTokens));
       const settle = settleDecisionUsage({
         env,
         tenantId,
@@ -1093,6 +1157,7 @@ async function runStructuredDecision(
       model,
       keyScope,
       prefetchedCredentials,
+      isByok,
       item,
       signal,
       onUsage: (u) => {
@@ -1207,6 +1272,7 @@ async function runStructuredBatchDecision(
             model,
             keyScope,
             prefetchedCredentials,
+            isByok,
             item: validated,
             signal,
             onUsage: (u) => {
@@ -1225,8 +1291,9 @@ async function runStructuredBatchDecision(
             costUsd: evaluated.costUsd,
           };
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          results[idx] = { error: { message } };
+          const api = extractApiError(err);
+          const message = api?.message ?? (err instanceof Error ? err.message : String(err));
+          results[idx] = { error: { ...(api ? { code: api.code } : {}), message } };
         }
       }
     });
@@ -1274,6 +1341,51 @@ export async function runDecisionClassifier(
   if (!isPlainObject(req)) {
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
+  const fallbacks = parseFallbackModels(req as DecisionCommonOptions);
+  const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
+  for (let attempt = 0; ; attempt++) {
+    const attemptReq = (attempt === 0 ? req : { ...req, model: fallbacks[attempt - 1] }) as DecisionEndpointRequest;
+    const model = resolveDecisionModel(env, (attemptReq as DecisionCommonOptions).model);
+    try {
+      const out = await runDecisionOnce(env, tenantId, attemptReq, signal);
+      return {
+        ...out,
+        model,
+        host: decisionModelSpec(model)?.host ?? parsePiModelRef(model, env).provider,
+        ...(failed.length ? { fallbackFrom: failed } : {}),
+      } as DecisionEndpointResponse;
+    } catch (err) {
+      const api = extractApiError(err);
+      if (attempt >= fallbacks.length || signal?.aborted || !api || !FALLBACK_ELIGIBLE.has(api.code)) throw err;
+      failed.push({ model, code: api.code, message: api.message });
+    }
+  }
+}
+
+/** Host failures a caller's `fallbackModels` may cover; validation, billing and spend errors never fall back. */
+const FALLBACK_ELIGIBLE = new Set([
+  "model_error",
+  "decision_model_unavailable",
+  "decision_model_mismatch",
+  "missing_provider_key",
+  "model_cost_unresolved",
+]);
+
+function parseFallbackModels(req: DecisionCommonOptions): string[] {
+  const raw = req.fallbackModels ?? req.fallback_models;
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 3 || raw.some((m) => typeof m !== "string" || !m.trim())) {
+    throw new ApiError(400, "invalid_request", "`fallbackModels` must be a list of at most 3 model ids");
+  }
+  return raw.map((m) => m.trim());
+}
+
+function runDecisionOnce(
+  env: Env,
+  tenantId: string,
+  req: DecisionEndpointRequest,
+  signal?: AbortSignal,
+): Promise<DecisionEndpointResponse> {
   if ("items" in req && req.items !== undefined) {
     return runStructuredBatchDecision(env, tenantId, req as StructuredDecisionBatchRequest, signal);
   }

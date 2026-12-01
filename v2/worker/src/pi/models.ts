@@ -51,6 +51,7 @@ import {
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { lookupJevCost } from "../decision-classifiers.ts";
 import { lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import {
@@ -60,13 +61,21 @@ import {
   type LlmToolSchema,
   type ModelStreamChunk,
   type ProviderApiStyle,
+  type DeclaredModelSpec,
   type ProviderCredentials,
   type RpcStub,
   type RunUsage,
 } from "../types.ts";
-import { ensureOpenRouterPrices, getDynamicOpenRouterPrice, type DynamicOpenRouterPrice } from "./openrouter-prices.ts";
+import {
+  ensureOpenRouterPrices,
+  getDynamicOpenRouterPrice,
+  getOpenRouterListing,
+  type DynamicOpenRouterPrice,
+} from "./openrouter-prices.ts";
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
+import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
+import { assertMockModelAllowed } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 
 function tenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
@@ -104,7 +113,62 @@ export function isReasoningModel(rawModel: string): boolean {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
   if (piModel) return Boolean(piModel.reasoning);
-  return Boolean(lookupCatalogModel(resolved)?.reasoning);
+  const cat = lookupCatalogModel(resolved);
+  if (cat) return Boolean(cat.reasoning);
+  return Boolean(lookupDynamicOpenRouter(resolved)?.reasoning);
+}
+
+/**
+ * The thinking level a call gets when none was asked for: "low" for a reasoning model, else none (null). pi-ai
+ * sends an unset level as "off" (`reasoning: {effort: "none"}` on OpenRouter and OpenAI, thinking disabled on
+ * Anthropic and Gemini), and about 31% of OpenRouter's reasoning models (Gemini 4 Carbon, Claude Sonnet 5.5, o3,
+ * gpt-oss-120b...) and OpenAI's chat-latest refuse that with a 400 "Reasoning is mandatory".
+ */
+export function defaultThinkingLevel(reasoning: boolean, provider?: string): "low" | null {
+  return reasoning && (provider === undefined || LOW_BY_DEFAULT_PROVIDERS.has(provider)) ? "low" : null;
+}
+
+/**
+ * Where an unset level is sent as an explicit reasoning-off that reasoning models refuse: OpenRouter and OpenAI
+ * (`effort: "none"`), Azure and ChatGPT sign-in (same API), Gemini (thinking budget 0). Elsewhere (Anthropic direct,
+ * Amazon Bedrock, custom providers) an unset level keeps the provider's own default, as before.
+ */
+const LOW_BY_DEFAULT_PROVIDERS: ReadonlySet<string> = new Set(["openrouter", "openai", "openai-codex", "azure", "gemini"]);
+
+/**
+ * The thinking level an agent run (and so the Managed Agents and OpenAI facades) uses: the configured one, else
+ * `defaultThinkingLevel` for the model. `reasoning` is the built model's flag when known.
+ */
+export function agentThinkingLevel<T extends string>(
+  configured: T | null | undefined,
+  rawModel: string,
+  reasoning?: boolean,
+): T | "low" | null {
+  return configured ?? defaultThinkingLevel(reasoning ?? isReasoningModel(rawModel), parsePiModelRef(rawModel).provider);
+}
+
+/**
+ * A provider 400 that says the model cannot run with reasoning off. OpenRouter: "Reasoning is mandatory for this
+ * endpoint and cannot be disabled."; OpenAI: "Unsupported value: 'reasoning.effort' does not support 'none' with
+ * this model."; Anthropic and Gemini word it as thinking being required.
+ */
+/** `AssistantMessage.diagnostics` type of a response that was retried at "low" after a reasoning-off refusal. */
+export const REASONING_RETRY_DIAGNOSTIC = "camelrun_reasoning_retry";
+
+/** Whether a response needed the reasoning retry (see wrapStreamsWithOverrides). */
+export function wasReasoningRetried(message: Pick<AssistantMessage, "diagnostics"> | undefined): boolean {
+  return Boolean(message?.diagnostics?.some((d) => d.type === REASONING_RETRY_DIAGNOSTIC));
+}
+
+export function isReasoningRequiredError(message: string | undefined): boolean {
+  if (!message) return false;
+  return (
+    /reasoning[^.]{0,60}\b(mandatory|required|cannot be disabled|can ?not be turned off)/i.test(message) ||
+    /reasoning[._ ]effort[^.]{0,80}(does not support|not supported|unsupported)[^.]{0,40}none/i.test(message) ||
+    /unsupported value[^.]{0,40}reasoning/i.test(message) ||
+    /thinking[^.]{0,60}\b(mandatory|is required|must be enabled|cannot be disabled)/i.test(message) ||
+    /only works in thinking mode/i.test(message)
+  );
 }
 
 /** Container (VM) exec time, USD per second. */
@@ -192,16 +256,28 @@ export function calculatePiCostUsd(
     }
     return cost;
   };
-  const dynamicEntry = catalogEntry ? undefined : lookupDynamicOpenRouter(resolved);
+  const jevEntry = catalogEntry ? undefined : lookupJevCost(resolved);
+  const dynamicEntry = catalogEntry || jevEntry ? undefined : lookupDynamicOpenRouter(resolved);
   const pricing =
     resolved === "azure/gpt-6.2-sol" && inputTokens > 272_000
       ? { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }
       : catalogEntry
         ? pickTier(catalogEntry.cost)
-        : dynamicEntry
-          ? pickTier(dynamicEntry)
-          : { input: 0.5, output: 2.0 };
-  const cacheReadRate = pricing.cacheRead ?? pricing.input * 0.1;
+        : jevEntry
+          ? jevEntry
+          : dynamicEntry
+            ? pickTier(dynamicEntry)
+            : null;
+  if (!pricing) {
+    // No price is never a default price: only a call with no tokens (VM time alone) can be costed.
+    if (inputTokens > 0 || outputTokens > 0) {
+      throw new ApiError(400, "model_price_unknown", `Model '${model}' has no known price`);
+    }
+    return Number(vmCost.toFixed(8));
+  }
+  // A model with no listed cache price bills cached tokens at its input price (as OpenRouter's table does): never an
+  // assumed discount.
+  const cacheReadRate = pricing.cacheRead ?? pricing.input;
   const cacheWriteRate = pricing.cacheWrite ?? pricing.input;
   const tokenCost =
     (uncachedInput * pricing.input +
@@ -217,18 +293,114 @@ export function calculatePiCostUsd(
  * `calculatePiCostUsd` still falls back to $0.50/$2 per Mtok for anything else, which is fine for BYOK (billed $0)
  * but a billing hole on the platform key, so platform-billed admission uses `assertPlatformModelPriced`.
  */
-export function hasKnownModelPrice(rawModel: string): boolean {
+/**
+ * How a platform-billed call to the model is priced:
+ * - `priced`: a positive token price (pi-ai, the static catalog or OpenRouter's table);
+ * - `free`: genuinely free, only an `openrouter/...:free` id whose price is 0 in the catalog and in OpenRouter's live
+ *   list when one is cached;
+ * - `cost_reported`: any other OpenRouter model priced 0 or variable (`openrouter/auto`, `typesafe/jev-router`,
+ *   `openrouter/free`; OpenRouter lists -1): billed what OpenRouter reports charging (`usage.cost`), never $0 at the
+ *   catalog price;
+ * - `unknown`: no price, or a 0 price with no reported cost to bill from. Refused on platform credits.
+ */
+export type ModelPriceStatus = "priced" | "free" | "cost_reported" | "unknown";
+
+export function modelPriceStatus(rawModel: string): ModelPriceStatus {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
-  if (resolved === "mock" || resolved.startsWith("mock/")) return true;
-  return Boolean(lookupPiAiModel(resolved) ?? lookupCatalogModel(resolved) ?? lookupDynamicOpenRouter(resolved));
+  if (resolved === "mock" || resolved.startsWith("mock/")) return "priced";
+  const ref = parsePiModelRef(resolved);
+  const isOpenRouter = ref.provider === "openrouter";
+  const live = isOpenRouter ? getOpenRouterListing(ref.modelId) : undefined;
+  const cost =
+    lookupPiAiModel(resolved)?.cost ??
+    lookupCatalogModel(resolved)?.cost ??
+    lookupJevCost(resolved) ??
+    lookupDynamicOpenRouter(resolved);
+  if (!cost) return isOpenRouter && live === "variable" ? "cost_reported" : "unknown";
+  if (cost.input > 0 || cost.output > 0) return "priced";
+  if (!isOpenRouter) return "unknown";
+  if (ref.modelId.endsWith(":free") && (live === undefined || live === "free")) return "free";
+  return "cost_reported";
+}
+
+/** With `env`, `camelrun/default` is priced as the model it runs on (env.DEFAULT_MODEL); see expandModelAlias. */
+export function hasKnownModelPrice(rawModel: string, env?: Pick<Env, "DEFAULT_MODEL">): boolean {
+  return modelPriceStatus(env ? expandModelAlias(rawModel, env) : rawModel) !== "unknown";
+}
+
+/**
+ * The cost of one provider response on platform credits: agent turns and compaction (buildBillingUsageEvent),
+ * `/v2/runs`, `/v2/decisions` and memory consolidation. Catalogued models bill tokens x price; OpenRouter's own
+ * reported cost wins for uncatalogued and `cost_reported` models. Nothing is guessed:
+ * - a `cost_reported` response without `usage.cost` is `pending` on its generation id: its exact cost is read from
+ *   OpenRouter afterwards and settled then (TenantDO.owePendingCost);
+ * - a model with no price at all is `unknown` (admission refuses those on platform credits, so on a BYOK call this
+ *   only means the informational cost is 0).
+ */
+export interface ResponseCost {
+  costUsd: number;
+  /** Set when the cost must be looked up afterwards: OpenRouter's generation id (null when the response had none). */
+  pending?: { generationId: string | null };
+  unknown?: true;
+}
+
+export function responseCost(rawModel: string, message: AssistantMessage): ResponseCost {
+  const uncachedInputTokens = message.usage?.input ?? 0;
+  const outputTokens = message.usage?.output ?? 0;
+  const cacheReadTokens = message.usage?.cacheRead ?? 0;
+  const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
+  const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
+  const reportedCost = message.usage?.cost?.total ?? 0;
+  const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
+  // A mock model's cost is the one it reports (mockCostPerCallUsd in tests).
+  if (message.provider === "mock") return { costUsd: Math.max(0, reportedCost) };
+  const status = modelPriceStatus(rawModel);
+  if (status === "cost_reported") {
+    if (providerBilled) return { costUsd: reportedCost };
+    return { costUsd: 0, pending: { generationId: message.responseId || null } };
+  }
+  if (providerBilled && !lookupCatalogModel(VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel)) return { costUsd: reportedCost };
+  if (status === "unknown") return { costUsd: 0, unknown: true };
+  return { costUsd: calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens) };
+}
+
+/** `responseCost(...).costUsd`: the amount known now (0 while a cost is pending or unknown). */
+export function responseCostUsd(rawModel: string, message: AssistantMessage): number {
+  return responseCost(rawModel, message).costUsd;
+}
+
+/**
+ * A platform-billed response whose cost is not known yet (pending) or at all (unknown): owe it to TenantDO, which
+ * reads the exact cost from OpenRouter and settles it, or marks it unresolved, alerts and pauses the model.
+ */
+export async function owePendingModelCost(
+  env: Env,
+  tenantId: string,
+  input: { refId: string; model: string; generationId: string | null; note: string; agentId?: string; actor?: string },
+): Promise<void> {
+  await tenantStub(env, tenantId).owePendingCost(input);
+}
+
+/** Refuse a cost_reported model on platform credits while an earlier call's cost for it is unresolved. */
+export async function assertModelCostResolved(
+  env: Env,
+  tenantId: string,
+  rawModel: string,
+  isByok: boolean,
+): Promise<void> {
+  if (isByok) return;
+  const ref = parsePiModelRef(rawModel, env);
+  const model = `${ref.provider}/${ref.modelId}`;
+  if (modelPriceStatus(model) !== "cost_reported") return;
+  await tenantStub(env, tenantId).assertModelCostResolved(model);
 }
 
 /**
  * Fail closed before a platform-billed (non-BYOK) model call when the model has no known price, so a model that
  * pi-ai renamed or dropped is never silently billed at the default rate. BYOK runs are billed $0 and skip this.
  */
-export function assertPlatformModelPriced(rawModel: string, isByok: boolean): void {
-  if (isByok || hasKnownModelPrice(rawModel)) return;
+export function assertPlatformModelPriced(rawModel: string, isByok: boolean, env?: Pick<Env, "DEFAULT_MODEL">): void {
+  if (isByok || hasKnownModelPrice(rawModel, env)) return;
   throw new ApiError(
     400,
     "model_price_unknown",
@@ -248,6 +420,8 @@ export function addModelUsage(
   output: number,
   cacheRead = 0,
   cacheWrite = 0,
+  /** The response's own cost (responseCostUsd) when known; else tokens x price. */
+  costUsd?: number,
 ): void {
   const clampedCacheRead = Math.max(0, Math.min(input, cacheRead));
   usage.inputTokens += input;
@@ -255,12 +429,12 @@ export function addModelUsage(
   if (clampedCacheRead > 0) {
     usage.cacheReadTokens = (usage.cacheReadTokens ?? 0) + clampedCacheRead;
   }
-  usage.costUsd = Number(
-    (usage.costUsd + calculatePiCostUsd(model, input, output, 0, clampedCacheRead, cacheWrite)).toFixed(8),
-  );
+  const added = costUsd ?? calculatePiCostUsd(model, input, output, 0, clampedCacheRead, cacheWrite);
+  usage.costUsd = Number((usage.costUsd + added).toFixed(8));
 }
 
-export function getModelContextWindow(rawModel: string): number {
+/** The declared context window (pi-ai, the static catalog, OpenRouter's table), or null: never guessed from the name. */
+export function getModelContextWindow(rawModel: string): number | null {
   const resolved = VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
   const piModel = lookupPiAiModel(resolved);
   if (piModel && piModel.contextWindow > 0) return piModel.contextWindow;
@@ -268,28 +442,7 @@ export function getModelContextWindow(rawModel: string): number {
   if (catalogEntry) return catalogEntry.contextWindow;
   const dynamicEntry = lookupDynamicOpenRouter(resolved);
   if (dynamicEntry) return dynamicEntry.contextWindow;
-  const m = resolved.toLowerCase();
-  if (m === "azure/gpt-6.2-sol") return 1_050_000;
-  if (
-    m.includes("muse-ember") ||
-    m.includes("gemini-2.5") ||
-    m.includes("gemini-3") ||
-    m.includes("gemini-4") ||
-    m.includes("gpt-4.1")
-  ) {
-    return 1_048_576;
-  }
-  if (
-    m.includes("claude-") ||
-    m.includes("o1") ||
-    m.includes("o3") ||
-    m.includes("o4") ||
-    m.includes("gpt-5") ||
-    m.includes("gpt-6")
-  ) {
-    return 200_000;
-  }
-  return 128_000;
+  return null;
 }
 
 export function getProviderLookupCandidates(
@@ -303,7 +456,7 @@ export function getProviderLookupCandidates(
   candidates: string[];
 } {
   const candidateModel = (rawModel || env.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
-  const model = VIRTUAL_MODEL_ALIASES[candidateModel] ?? candidateModel;
+  const model = expandModelAlias(candidateModel, env);
 
   if (model === "mock" || model.startsWith("mock/")) {
     return { isMock: true, modelId: model, explicitProvider: null, candidates: [] };
@@ -441,12 +594,25 @@ async function resolveTenantByokProviderInner(
   };
 }
 
+/**
+ * A virtual model's real id. `camelrun/default` is the runtime's configured default (env.DEFAULT_MODEL, else
+ * DEFAULT_MODEL_ID), the same model an agent that names none gets; the others are fixed.
+ */
+export function expandModelAlias(rawModel: string, env?: Pick<Env, "DEFAULT_MODEL">): string {
+  if (rawModel === "camelrun/default") {
+    const configured = env?.DEFAULT_MODEL?.trim();
+    const target = configured && configured !== "camelrun/default" ? configured : DEFAULT_MODEL_ID;
+    return VIRTUAL_MODEL_ALIASES[target] ?? target;
+  }
+  return VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel;
+}
+
 const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
   "camelrun/default": DEFAULT_MODEL_ID,
   "camelrun/fast": "openrouter/meta/muse-ember",
   "camelrun/strong": "openrouter/google/gemini-4-carbon",
+  // Only camelrun/* and the bare name: a provider/ id is never aliased to another provider.
   "muse-ember": "openrouter/meta/muse-ember",
-  "meta/muse-ember": "openrouter/meta/muse-ember",
 };
 
 const OPENAI_COMPAT_DEFAULTS: Record<string, { api: Api; baseUrl: string }> = {
@@ -506,7 +672,7 @@ export function parsePiModelRef(
   env?: Pick<Env, "DEFAULT_MODEL">,
 ): ModelRef {
   const candidate = (rawModel || env?.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
-  const expanded = VIRTUAL_MODEL_ALIASES[candidate] ?? candidate;
+  const expanded = expandModelAlias(candidate, env);
 
   if (expanded === "mock" || expanded.startsWith("mock/")) {
     return {
@@ -533,7 +699,13 @@ export function parsePiModelRef(
     return { provider: "gemini", modelId: expanded };
   }
   if (expanded.startsWith("grok-")) return { provider: "xai", modelId: expanded };
-  return { provider: "openai", modelId: expanded };
+  if (Object.hasOwn(OPENAI_MODELS, expanded)) return { provider: "openai", modelId: expanded };
+  // A bare id names no provider: never guess one (it used to become openai/<id>).
+  throw new ApiError(
+    400,
+    "model_provider_required",
+    `Model '${expanded}' names no provider; use provider/model-id, e.g. openai/${expanded} (see GET /v2/models)`,
+  );
 }
 
 export interface ResolvedAzureEndpoint {
@@ -607,9 +779,8 @@ export function resolveAzurePlatformConfig(
     return null;
   }
 
-  const useLuna =
-    modelId === "gpt-6-luna" &&
-    Boolean(env.AZURE_OPENAI_LUNA_ENDPOINT && env.AZURE_OPENAI_LUNA_API_KEY);
+  // Luna has its own deployment: without AZURE_OPENAI_LUNA_* it is not served (never sent to Sol's endpoint).
+  const useLuna = modelId === "gpt-6-luna";
 
   const endpoint = useLuna ? env.AZURE_OPENAI_LUNA_ENDPOINT : env.AZURE_OPENAI_SOL_ENDPOINT;
   const apiKey = useLuna ? env.AZURE_OPENAI_LUNA_API_KEY : env.AZURE_OPENAI_SOL_API_KEY;
@@ -626,13 +797,20 @@ export function resolveAzurePlatformConfig(
   };
 }
 
+/**
+ * The pi-ai model for an id outside pi-ai's own provider catalogs: the static catalog entry for exactly
+ * `provider/modelId`, else OpenRouter's fetched table (openrouter/* only), else what the tenant declared for it
+ * (`models` on its provider record). Undefined when none knows it: its context window, reply limit and inputs are
+ * never guessed (callers fail with model_context_unknown).
+ */
 function buildFallbackModel(
   provider: string,
   modelId: string,
   api: Api,
   baseUrl: string,
-): Model<Api> {
-  const cat = lookupCatalogModel(`${provider}/${modelId}`) ?? lookupCatalogModel(modelId);
+  declared?: DeclaredModelSpec,
+): Model<Api> | undefined {
+  const cat = lookupCatalogModel(`${provider}/${modelId}`);
   const dyn = cat || provider !== "openrouter" ? undefined : getDynamicOpenRouterPrice(modelId);
   if (dyn) {
     return {
@@ -654,37 +832,64 @@ function buildFallbackModel(
       maxTokens: Math.min(dyn.maxTokens, dyn.contextWindow),
     };
   }
-  const inputModalities: ("text" | "image")[] = cat?.input
-    ? cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image")
-    : ["text", "image"];
-  return {
-    id: modelId,
-    name: modelId,
-    api,
-    provider,
-    baseUrl,
-    reasoning: cat?.reasoning ?? false,
-    input: inputModalities.length > 0 ? inputModalities : ["text"],
-    cost: {
-      input: cat?.cost.input ?? 0.5,
-      output: cat?.cost.output ?? 2,
-      cacheRead: cat?.cost.cacheRead ?? 0,
-      cacheWrite: cat?.cost.cacheWrite ?? 0,
-      ...(cat?.cost.tiers
-        ? {
-            tiers: cat.cost.tiers.map((t) => ({
-              inputTokensAbove: t.inputTokensAbove,
-              input: t.input,
-              output: t.output,
-              cacheRead: t.cacheRead ?? 0,
-              cacheWrite: t.cacheWrite ?? 0,
-            })),
-          }
-        : {}),
-    },
-    contextWindow: cat?.contextWindow ?? 128_000,
-    maxTokens: cat?.maxTokens ?? 32_768,
-  };
+  if (cat) {
+    const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
+    return {
+      id: modelId,
+      name: modelId,
+      api,
+      provider,
+      baseUrl,
+      reasoning: cat.reasoning,
+      input: inputModalities.length > 0 ? inputModalities : ["text"],
+      cost: {
+        input: cat.cost.input,
+        output: cat.cost.output,
+        cacheRead: cat.cost.cacheRead ?? 0,
+        cacheWrite: cat.cost.cacheWrite ?? 0,
+        ...(cat.cost.tiers
+          ? {
+              tiers: cat.cost.tiers.map((t) => ({
+                inputTokensAbove: t.inputTokensAbove,
+                input: t.input,
+                output: t.output,
+                cacheRead: t.cacheRead ?? 0,
+                cacheWrite: t.cacheWrite ?? 0,
+              })),
+            }
+          : {}),
+      },
+      contextWindow: cat.contextWindow,
+      maxTokens: cat.maxTokens,
+    };
+  }
+  if (declared) {
+    // A tenant's own model on its own key: not billed by camelRun, so pi-ai's cost stays 0.
+    return {
+      id: modelId,
+      name: modelId,
+      api,
+      provider,
+      baseUrl,
+      reasoning: declared.reasoning ?? false,
+      input: declared.input ?? ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: declared.contextWindow,
+      maxTokens: declared.maxTokens,
+    };
+  }
+  return undefined;
+}
+
+/** The requested model, or model_context_unknown: an unknown model is never run on guessed limits. */
+function requireKnownModel(model: Model<Api> | undefined, provider: string, modelId: string): Model<Api> {
+  if (model) return model;
+  throw new ApiError(
+    400,
+    "model_context_unknown",
+    `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
+      `provider's \`models\` (contextWindow, maxTokens), or pick one from GET /v2/models`,
+  );
 }
 
 function createStaticAuth(
@@ -753,6 +958,8 @@ export interface BlockedImagesStore {
 }
 
 interface RequestImageStorage {
+  /** Called with the reasons when a request leaves images out (the model sees "[image omitted: ...]"). */
+  onImagesOmitted?: (reasons: string[]) => void;
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
@@ -799,7 +1006,7 @@ function imageBlockId(block: ImageContent, stored: Omit<ImageReference, "nonce">
 function prepareRequestImages(
   model: Model<Api>,
   context: TranscriptContext,
-  { tenantId, mediaBucket, blockedImages }: RequestImageStorage,
+  { tenantId, mediaBucket, blockedImages, onImagesOmitted }: RequestImageStorage,
   extraBlocked?: ReadonlySet<string>,
   includedImageIds: string[] = [],
 ): { context: TranscriptContext; allowed: Set<string>; includedImageIds: string[] } {
@@ -810,13 +1017,19 @@ function prepareRequestImages(
   let count = 0;
   let bytes = 0;
   let messages: PiAiMessage[] | undefined;
+  // The model sees why an image is missing; the run also gets a visible run_warning (onImagesOmitted).
+  const omitted: string[] = [];
+  const omit = (reason: string): TextContent => {
+    omitted.push(reason);
+    return { type: "text", text: `[image omitted: ${reason}]` };
+  };
 
   const prepareBlock = (block: ImageContent): ImageContent | TextContent => {
     if (typeof block.data !== "string") {
-      return { type: "text", text: "[image omitted: invalid image data]" };
+      return omit("invalid image data");
     }
     if (parseMarker(block.data)) {
-      return { type: "text", text: "[image omitted: reserved request marker]" };
+      return omit("reserved request marker");
     }
     let stored: Omit<ImageReference, "nonce"> | undefined;
     try {
@@ -826,7 +1039,7 @@ function prepareRequestImages(
       // local identity so the retry can omit it without reading that key.
       const invalidId = `invalid:${createHash("sha256").update(JSON.stringify(block)).digest("hex").slice(0, 32)}`;
       if (extraBlocked?.has(invalidId) || blockedImages?.isBlocked(invalidId)) {
-        return { type: "text", text: "[image omitted: rejected by model policy]" };
+        return omit("rejected by model policy");
       }
       includedImageIds.push(invalidId);
       throw err;
@@ -835,7 +1048,7 @@ function prepareRequestImages(
     if (block.mimeType === "application/pdf") return block;
     const imgId = imageBlockId(block, stored);
     if (extraBlocked?.has(imgId) || blockedImages?.isBlocked(imgId)) {
-      return { type: "text", text: "[image omitted: rejected by model policy]" };
+      return omit("rejected by model policy");
     }
     if (!mediaBucket) {
       if (stored) throw new Error("MEDIA_BUCKET is required to read stored images");
@@ -844,7 +1057,7 @@ function prepareRequestImages(
     }
     const size = stored ? 4 * Math.ceil(stored.size / 3) : block.data.length;
     if (count >= imageLimit || bytes + size > FILE_LIMITS.requestImageBase64Bytes) {
-      return { type: "text", text: "[image omitted: request image budget exceeded]" };
+      return omit("request image budget exceeded");
     }
     count++;
     bytes += size;
@@ -874,6 +1087,11 @@ function prepareRequestImages(
       messages ??= context.messages.slice();
       messages[index] = { ...message, content };
     }
+  }
+  if (omitted.length > 0) {
+    try {
+      onImagesOmitted?.(omitted);
+    } catch {}
   }
   return { context: messages ? { ...context, messages } : context, allowed, includedImageIds };
 }
@@ -1034,12 +1252,12 @@ export function wrapStreamsWithOverrides(
           model: `${model.provider}/${model.id}`,
           includedImages: included.length,
           willRetry,
-          error: errMsg.slice(0, 500),
+          error: scrubProviderError(errMsg),
         }));
         recordModelAnalytics("model_stream_error", errMsg);
       };
       const recordModelAnalytics = (
-        event: "model_stream_error" | "poisoned_image_quarantined",
+        event: "model_stream_error" | "poisoned_image_quarantined" | "model_reasoning_retry",
         errorSummary: string,
       ) => {
         if (!imageStorage.analytics) return;
@@ -1050,26 +1268,32 @@ export function wrapStreamsWithOverrides(
             tenantId: imageStorage.tenantId,
             agentId: imageStorage.agentId ?? "",
             runId: imageStorage.getRunId?.(),
-            status: event === "model_stream_error" ? "error" : "quarantined",
+            status: event === "poisoned_image_quarantined" ? "quarantined" : "error",
             model: `${model.provider}/${model.id}`,
             errorCode: "model_error",
             errorSummary,
             definitionSlug: imageStorage.definitionSlug,
             billingMode: imageStorage.getBillingMode?.(),
-            imageCount: event === "model_stream_error" ? attemptIncluded.length : included.length,
+            imageCount: event === "poisoned_image_quarantined" ? included.length : attemptIncluded.length,
           });
         } catch {}
       };
 
+      // One retry at "low" when the provider refuses reasoning off (see isReasoningRequiredError). It happens only
+      // before any output streamed, and the refused request carried no usage, so the call is billed once.
+      let reasoningRetried = false;
+      let reasoningRetryError: string | undefined;
+      let attemptModel = model;
+      let attemptOptions = options;
       try {
-        for (let attempt = 0; attempt < 2; attempt++) {
+        for (let attempt = 0; attempt < 2; ) {
           attemptIncluded = attempt === 0 ? included : [];
           let failure: Extract<AssistantMessageEvent, { type: "error" }> | undefined;
           let done: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
           let finalMsg: AssistantMessage | undefined;
           try {
             const adapted = await adapt(
-              model, context, options,
+              attemptModel, context, attemptOptions,
               attempt === 0 ? undefined : new Set(included),
               attemptIncluded,
             );
@@ -1093,7 +1317,8 @@ export function wrapStreamsWithOverrides(
                 emittedOutput = true;
                 flushHeld();
               }
-              if (attempt === 0 && imageStorage.blockedImages && included.length > 0 && !emittedOutput) {
+              // Hold the preamble (start) until output arrives, so a retried request emits it once.
+              if (!emittedOutput) {
                 held.push(ev);
               } else {
                 out.push(ev);
@@ -1113,12 +1338,35 @@ export function wrapStreamsWithOverrides(
             const errMsg = failure.error.errorMessage ?? "";
             const aborted = options?.signal?.aborted || failure.reason === "aborted" ||
               failure.error.stopReason === "aborted";
+            const requested = (attemptOptions as SimpleStreamOptions | undefined)?.reasoning;
+            if (
+              // Only a level that was never set: a reasoning model with no level already runs at "low"
+              // (agentThinkingLevel), so no `reasoning` on a reasoning model means an explicit "off", which is
+              // never overridden (the run fails with reasoning_required).
+              mode === "streamSimple" && !reasoningRetried && !emittedOutput && !aborted &&
+              requested === undefined && !attemptModel.reasoning && isReasoningRequiredError(errMsg)
+            ) {
+              reasoningRetried = true;
+              reasoningRetryError = errMsg;
+              attemptModel = { ...attemptModel, reasoning: true };
+              attemptOptions = { ...(attemptOptions ?? {}), reasoning: "low" } as SimpleStreamOptions;
+              held.length = 0;
+              console.warn(JSON.stringify({
+                event: "model_reasoning_retry",
+                tenantId: imageStorage.tenantId,
+                model: `${model.provider}/${model.id}`,
+                error: scrubProviderError(errMsg),
+              }));
+              recordModelAnalytics("model_reasoning_retry", errMsg);
+              continue;
+            }
             const willRetry = attempt === 0 && Boolean(imageStorage.blockedImages) &&
               included.length > 0 && !emittedOutput && !aborted && isRetryableWithoutImagesError(errMsg);
             if (!aborted) logError(errMsg, willRetry);
             if (willRetry) {
               retryReason = errMsg;
               held.length = 0;
+              attempt++;
               continue;
             }
             if (attempt === 1 && !aborted) {
@@ -1127,7 +1375,7 @@ export function wrapStreamsWithOverrides(
                 tenantId: imageStorage.tenantId,
                 model: `${model.provider}/${model.id}`,
                 includedImages: included.length,
-                error: errMsg.slice(0, 500),
+                error: scrubProviderError(errMsg),
               }));
             }
             flushHeld();
@@ -1144,9 +1392,25 @@ export function wrapStreamsWithOverrides(
               tenantId: imageStorage.tenantId,
               model: `${model.provider}/${model.id}`,
               count: included.length,
-              error: retryReason.slice(0, 240),
+              error: scrubProviderError(retryReason, 240),
             }));
             recordModelAnalytics("poisoned_image_quarantined", retryReason);
+          }
+          if (reasoningRetried && reasoningRetryError !== undefined) {
+            // Same model, same provider, reasoning raised from off to low: recorded on the response so usage
+            // (RunUsage.reasoningRetries) shows it.
+            for (const msg of new Set([done?.message, finalMsg])) {
+              if (!msg) continue;
+              msg.diagnostics = [
+                ...(msg.diagnostics ?? []),
+                {
+                  type: REASONING_RETRY_DIAGNOSTIC,
+                  timestamp: Date.now(),
+                  error: { message: reasoningRetryError.slice(0, 500) },
+                  details: { from: "off", to: "low" },
+                },
+              ];
+            }
           }
           flushHeld();
           if (done) out.push(done);
@@ -1624,6 +1888,8 @@ export type ProviderCredentialLookup = (
 export const PI_COMPACT_RESERVE_TOKENS = 16_384;
 
 export interface BuildPiModelsOptions {
+  /** A request left images out: agent runs record a visible run_warning. */
+  onImagesOmitted?: (reasons: string[]) => void;
   env: Env;
   tenantId: string;
   keyScope?: string | null;
@@ -1658,6 +1924,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     getRunId: options.getRunId,
     getBillingMode: options.getBillingMode,
     ...(options.blockedImages ? { blockedImages: options.blockedImages } : {}),
+    ...(options.onImagesOmitted ? { onImagesOmitted: options.onImagesOmitted } : {}),
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
@@ -1713,9 +1980,14 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     return null;
   };
 
+  // Mock models are canned test output: refused on a production runtime (unless ALLOW_MOCK_MODELS=1).
+  if (requestedRef?.provider === "mock") {
+    await assertMockModelAllowed(env, `mock/${requestedRef.modelId}`, () => tenantStub(env, tenantId).mockModelsAllowed());
+  }
+
   const models = createModels();
 
-  // 1. Mock provider (always registered for tests)
+  // 1. Mock provider (registered for tests; a production runtime refuses mock models above)
   models.setProvider(
     createMockProvider({
       extraModelIds: requestedRef?.provider === "mock" ? [requestedRef.modelId] : [],
@@ -1744,11 +2016,16 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         keyScope: normScope,
       });
       azureCatalogModels.push(
-        buildFallbackModel(
+        requireKnownModel(
+          buildFallbackModel(
+            "azure",
+            requestedRef.modelId,
+            cfg?.api ?? "azure-openai-responses",
+            cfg?.baseUrl ?? "",
+            azureByok?.models?.[requestedRef.modelId],
+          ),
           "azure",
           requestedRef.modelId,
-          cfg?.api ?? "azure-openai-responses",
-          cfg?.baseUrl ?? "",
         ),
       );
     }
@@ -1769,7 +2046,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       if (!cfg) {
         throw new ApiError(
           503,
-          "missing_provider_key",
+          PLATFORM_AZURE_MODELS.has(model.id) ? "model_key_missing" : "missing_provider_key",
           `Azure deployment for '${model.id}' is not configured`,
         );
       }
@@ -1826,7 +2103,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "openai" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openai");
@@ -1873,7 +2150,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "anthropic" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "anthropic", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("anthropic");
@@ -1923,7 +2200,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "gemini" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "gemini", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("gemini");
@@ -1970,10 +2247,10 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const defaultBaseUrl = (initialByok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
     const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-completions";
     const list: Model<Api>[] = V2_MODEL_CATALOG.filter((m) => m.provider === "openrouter").map(
-      (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl),
+      (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl)!,
     );
     if (requestedRef?.provider === "openrouter" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openrouter", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openrouter");
@@ -2018,7 +2295,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "openai-codex" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl));
+      list.push(requireKnownModel(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai-codex", requestedRef.modelId));
     }
     models.setProvider(
       createProvider({
@@ -2067,9 +2344,14 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       if (cat.provider === providerId) modelIds.add(cat.modelId);
     }
 
-    const list: Model<Api>[] = [...modelIds].map((id) =>
-      buildFallbackModel(providerId, id, api, baseUrl),
-    );
+    // Catalogued and declared ids only; the requested id must be one of them.
+    const list: Model<Api>[] = [...modelIds].flatMap((id) => {
+      const built = buildFallbackModel(providerId, id, api, baseUrl, byok?.models?.[id]);
+      if (!built && requestedRef?.provider === providerId && requestedRef.modelId === id) {
+        requireKnownModel(built, providerId, id);
+      }
+      return built ? [built] : [];
+    });
     models.setProvider(
       createProvider({
         id: providerId,
@@ -2220,8 +2502,19 @@ export type PiModelStreamChunk =
       outputTokens: number;
       stopReason: string;
       cacheReadTokens?: number;
+      /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
+      costUsd: number;
+      /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
+      costPending?: { generationId: string | null };
+      costUnknown?: true;
       message: AssistantMessage;
     };
+
+/** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
+function modelApiError(raw: string | undefined): ApiError {
+  const shape = modelErrorFromProvider(raw);
+  return new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
+}
 
 export async function* streamPiModel(
   req: StreamPiModelRequest,
@@ -2280,17 +2573,14 @@ export async function* streamPiModel(
     (model.api === "azure-openai-responses" ||
       model.api === "openai-responses" ||
       (model.api === "openai-completions" && model.provider === "openai"));
-  const defaultAzureReasoning =
-    model.provider === "azure" && model.reasoning && model.api === "azure-openai-responses"
-      ? ("low" as const)
-      : undefined;
+  const defaultReasoning = defaultThinkingLevel(model.reasoning, model.provider) ?? undefined;
 
   const eventStream = models.streamSimple(model, piContext, {
     ...(req.signal ? { signal: req.signal } : {}),
     ...(req.temperature !== undefined && !omitTemperature ? { temperature: req.temperature } : {}),
     ...(req.maxOutputTokens !== undefined ? { maxTokens: req.maxOutputTokens } : {}),
     ...(req.promptCacheKey ? { sessionId: req.promptCacheKey.slice(0, 64) } : {}),
-    ...(defaultAzureReasoning ? { reasoning: defaultAzureReasoning } : {}),
+    ...(defaultReasoning ? { reasoning: defaultReasoning } : {}),
     onPayload: async (payload, payloadModel) => {
       const res = await requestHook(
         { model: payloadModel, payload } as Parameters<typeof requestHook>[0],
@@ -2325,11 +2615,7 @@ export async function* streamPiModel(
           ? req.signal.reason
           : new DOMException("Request was aborted", "AbortError");
       }
-      throw new ApiError(
-        502,
-        "provider_error",
-        ev.error.errorMessage || "Model provider returned an error",
-      );
+      throw modelApiError(ev.error.errorMessage);
     }
   }
 
@@ -2342,11 +2628,7 @@ export async function* streamPiModel(
         ? req.signal.reason
         : new DOMException("Request was aborted", "AbortError");
     }
-    throw new ApiError(
-      502,
-      "provider_error",
-      finalMessage.errorMessage || "Model provider returned an error",
-    );
+    throw modelApiError(finalMessage.errorMessage);
   }
 
   const uncachedInput = finalMessage.usage?.input ?? 0;
@@ -2361,6 +2643,14 @@ export async function* streamPiModel(
     outputTokens,
     cacheReadTokens,
     stopReason: finalMessage.stopReason,
+    ...(() => {
+      const cost = responseCost(`${ref.provider}/${ref.modelId}`, finalMessage);
+      return {
+        costUsd: cost.costUsd,
+        ...(cost.pending ? { costPending: cost.pending } : {}),
+        ...(cost.unknown ? { costUnknown: true as const } : {}),
+      };
+    })(),
     message: finalMessage,
   };
 }
@@ -2372,6 +2662,9 @@ export async function completePiModel(
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  costUsd: number;
+  costPending?: { generationId: string | null };
+  costUnknown?: true;
   message: AssistantMessage;
 }> {
   let text = "";
@@ -2384,13 +2677,16 @@ export async function completePiModel(
     }
   }
   if (!doneChunk) {
-    throw new ApiError(502, "provider_error", "Model stream ended without a terminal message");
+    throw new ApiError(502, "model_error", "Model stream ended without a terminal message");
   }
   return {
     text,
     inputTokens: doneChunk.inputTokens,
     outputTokens: doneChunk.outputTokens,
     cacheReadTokens: doneChunk.cacheReadTokens ?? 0,
+    costUsd: doneChunk.costUsd,
+    ...(doneChunk.costPending ? { costPending: doneChunk.costPending } : {}),
+    ...(doneChunk.costUnknown ? { costUnknown: true as const } : {}),
     message: doneChunk.message,
   };
 }
