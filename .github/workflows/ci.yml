@@ -83,7 +83,7 @@ jobs:
         id: v2-deps
         with:
           path: v2/node_modules
-          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-22-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
       - if: steps.v2-deps.outputs.cache-hit != 'true'
         name: Install v2 dependencies
         working-directory: v2
@@ -136,7 +136,7 @@ jobs:
         id: v2-deps
         with:
           path: v2/node_modules
-          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-22-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
       - if: steps.v2-deps.outputs.cache-hit != 'true'
         name: Install v2 dependencies
         working-directory: v2

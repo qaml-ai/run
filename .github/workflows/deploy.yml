@@ -205,14 +205,14 @@ jobs:
       - uses: actions/setup-node@v6
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         with:
-          node-version: 22
+          node-version: 24
 
       - uses: actions/cache@v5
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true'
         id: v2-deps
         with:
           path: v2/node_modules
-          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-22-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
 
       - name: Install v2 dependencies
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.any == 'true' && steps.v2-deps.outputs.cache-hit != 'true'

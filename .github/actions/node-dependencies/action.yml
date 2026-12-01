@@ -4,12 +4,12 @@ runs:
   using: composite
   steps:
     - uses: actions/setup-node@v6
-      with: { node-version: 22 }
+      with: { node-version: 24 }
     - uses: actions/cache@v5
       id: dependencies
       with:
         path: node_modules
-        key: node-modules-${{ runner.os }}-${{ runner.arch }}-22-${{ hashFiles('package-lock.json', 'package.json', '.npmrc') }}
+        key: node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('package-lock.json', 'package.json', '.npmrc') }}
     - if: steps.dependencies.outputs.cache-hit != 'true'
       shell: bash
       run: npm ci
