@@ -1,6 +1,6 @@
 {
   "name": "@camelai/run",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "TypeScript SDK for camelRun v2: durable keyed agents, runs, streaming, decisions and webhooks. Zero dependencies.",
   "license": "MIT",
   "type": "module",

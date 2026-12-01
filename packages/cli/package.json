@@ -1,6 +1,6 @@
 {
   "name": "@camelai/camelrun",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "camelRun CLI for the v2 API: agents, runs, streaming, history, API keys and models from a terminal or a script.",
   "type": "module",
   "license": "MIT",
