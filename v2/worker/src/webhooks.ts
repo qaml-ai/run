@@ -110,6 +110,20 @@ export async function processEventsQueueBatch(
   }
 }
 
+/**
+ * Event types an endpoint gets only by naming one in its `events`: never through `*` or an empty list (which means
+ * `*`), so adding one never changes what an existing endpoint receives.
+ */
+export const OPT_IN_WEBHOOK_EVENTS: ReadonlySet<string> = new Set(["usage.tool_recorded"]);
+
+/** Whether an endpoint subscribed to `events` gets `eventType` (`agent.run.completed` and `run_completed` name `run.completed`). */
+export function webhookSubscribes(events: string[] | undefined, eventType: string): boolean {
+  const subscribed = events?.length ? events : ["*"];
+  const norm = (s: string) => s.replace(/^agent\./, "").replaceAll(".", "_");
+  if (subscribed.some((s) => s === eventType || norm(s) === norm(eventType))) return true;
+  return !OPT_IN_WEBHOOK_EVENTS.has(eventType) && subscribed.includes("*");
+}
+
 export async function deliverWebhookMessage(
   env: Env,
   item: Extract<QueueMessagePayload, { kind: "webhook" }>,
@@ -128,14 +142,7 @@ export async function deliverWebhookMessage(
 
   await Promise.all(
     hooks.map(async (hook) => {
-      const subscribed = hook.events?.length ? hook.events : ["*"];
-      const norm = (s: string) => s.replace(/^agent\./, "").replaceAll(".", "_");
-      if (
-        !subscribed.includes("*") &&
-        !subscribed.some((s) => s === item.eventType || norm(s) === norm(item.eventType))
-      ) {
-        return;
-      }
+      if (!webhookSubscribes(hook.events, item.eventType)) return;
       const safeUrl = assertSafeWebhookUrl(hook.url, env).toString();
       const secret = await openSecret(hook.sealedSecret, env.VAULT_SECRET);
       const { signature, timestamp } = await signWebhookPayload(envelope, secret);
@@ -152,6 +159,10 @@ export async function deliverWebhookMessage(
         },
         body: envelope,
       });
+      if (!res.ok && !required && res.status < 500 && res.status !== 429) {
+        // A client error on a delivery that is not required is final: it is not retried.
+        console.warn({ message: "Webhook delivery refused; not retried", webhookId: hook.id, eventType: item.eventType, eventId: item.eventId, status: res.status });
+      }
       if (!res.ok && (required || res.status >= 500 || res.status === 429)) {
         const retryAfterMs =
           res.status === 429 || res.status === 503

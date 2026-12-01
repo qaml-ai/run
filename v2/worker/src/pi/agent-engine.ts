@@ -106,7 +106,7 @@ import {
   webSearch,
   WebSearchError,
   type SearchCredentialResolver,
-  type SearchProviderId,
+  type SearchOutcome,
 } from "./web-search.ts";
 import {
   createCamelRunBillingExtension,
@@ -236,7 +236,16 @@ export interface PiAgentHost {
     data: Record<string, unknown>,
   ): AgentEventRecord;
   hasEventSubscribers(): boolean;
-  enqueueAppWebhook(tenantId: string, eventType: string, payload: Record<string, unknown>): void;
+  /**
+   * `options.eventId`: a stable event id, so enqueueing the same event twice delivers it once. `options.retry`:
+   * `"server_errors"` retries 5xx/429/transport failures only, a 4xx being final (default: any non-2xx). See AgentDO.
+   */
+  enqueueAppWebhook(
+    tenantId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+    options?: { eventId?: string; retry?: "server_errors" },
+  ): void;
   scheduleNextAlarm(): Promise<void>;
   materializeRunRecord(runId: string): RunRecord;
   recordTerminalRunAnalytics(runId: string): void;
@@ -1025,12 +1034,48 @@ export class PiAgentEngine {
   }
 
   /**
+   * One `usage.tool_recorded` event for a tool's own usage (a web search, a browser call): an opt-in type (only
+   * endpoints that name it get it, never `*`), on the outbox and signing model responses' `usage.recorded` use, with
+   * their run identity (gated on the run's actor, as those are). Retried on 5xx/429/transport failures; a 4xx is the
+   * receiver's final answer. Its id is stable (`evt_usage_<key>_<runId>`, the key naming the tool call), so a
+   * re-executed call or a retried delivery is one event a receiver counts once. `cost.usd` repeats `costUsd`.
+   */
+  private enqueueToolUsageEvent(
+    cfg: AgentConfig,
+    tracker: ActiveRunTracker,
+    key: string,
+    fields: Record<string, unknown> & { costUsd: number },
+  ): void {
+    if (!tracker.actor) return;
+    const keyScope = tracker.billingKeyScope;
+    this.host.enqueueAppWebhook(
+      cfg.tenantId,
+      "usage.tool_recorded",
+      {
+        agentId: cfg.id,
+        runId: tracker.runId,
+        actor: tracker.actor,
+        context: cfg.toolIdentity?.context,
+        ...(keyScope ? { keyScope } : {}),
+        ...fields,
+        cost: { usd: fields.costUsd, source: "catalog" },
+      },
+      { eventId: `evt_usage_${key}_${tracker.runId}`, retry: "server_errors" },
+    );
+  }
+
+  /**
    * MONEY: one answered web search on the platform's key, at its provider's price. It is a platform cost whatever the
    * run's model billing is: in a platform-billed run it joins the run's `costUsd` (settled with the run, counted by its
    * spend limit); a BYOK run's settlement bills only VM and agent time, so there it is owed as its own settlement (and
    * still shown in the run's usage). Outside a run it is owed on its own.
    */
-  private recordWebSearch(provider: SearchProviderId, priceUsd: number, callId: string, tracker: ActiveRunTracker | null): void {
+  private recordWebSearch(
+    outcome: Pick<SearchOutcome, "provider" | "billing" | "priceUsd" | "fallbackFrom">,
+    callId: string,
+    tracker: ActiveRunTracker | null,
+  ): void {
+    const { provider, priceUsd } = outcome;
     const cfg = this.host.readConfigOrNull();
     // $0 is a search on the tenant's own key (counted below, never billed); anything else not billable is logged.
     if (!Number.isFinite(priceUsd) || priceUsd < 0 || !cfg) {
@@ -1044,6 +1089,20 @@ export class PiAgentEngine {
         reason: !cfg ? "agent config missing" : `invalid price (${String(priceUsd)})`,
       }));
       return;
+    }
+    if (tracker) {
+      this.enqueueToolUsageEvent(cfg, tracker, `search_${callId ? encodeURIComponent(callId) : randomId("call", 8)}`, {
+        kind: "search",
+        model: `web_search:${provider}`,
+        provider,
+        ...(outcome.fallbackFrom?.length
+          ? { fallbackFrom: outcome.fallbackFrom.map((failure) => ({ provider: failure.provider, code: failure.code })) }
+          : {}),
+        searches: 1,
+        billingMode: outcome.billing === "tenant" ? "byok" : "platform",
+        costUsd: priceUsd,
+        callId,
+      });
     }
     if (priceUsd === 0) {
       // On the tenant's own key: counted, never billed.
@@ -1085,9 +1144,16 @@ export class PiAgentEngine {
    * Cloudflare reported (`X-Browser-Ms-Used`). It is a platform cost whatever the run's model billing is, settled the way
    * a web search is: in a platform-billed run it joins `costUsd`; a BYOK run (or no run) owes it as its own settlement.
    * A response without the header is billed nothing and reported as `browser_ms_unreported`: browser time is never
-   * guessed.
+   * guessed. An interactive session's time (`opts` given, `callId` is `session:<id>`) is billed once, at its close; it joins
+   * (and is an event of) only the run that opened it, when closed there.
+   * Each one with a run is also a `usage.tool_recorded` browser event (`response` numbers a call's responses).
    */
-  private recordBrowserUsage(usage: BrowserUsage, callId: string, opts?: { runId: string | null; ownerRunId: string | null }): void {
+  private recordBrowserUsage(
+    usage: BrowserUsage,
+    callId: string,
+    response = 0,
+    opts?: { runId: string | null; ownerRunId: string | null },
+  ): void {
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
     const active = this.toolTracker();
@@ -1106,6 +1172,19 @@ export class PiAgentEngine {
     }
     // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed.
     const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms);
+    if (tracker) {
+      this.enqueueToolUsageEvent(cfg, tracker, `browser_${callId ? encodeURIComponent(callId) : randomId("call", 8)}_${response}`, {
+        kind: "browser",
+        model: `browser:${usage.engine}`,
+        provider: usage.provider,
+        engine: usage.engine,
+        // null: Browser Run did not report this call's browser time (billed nothing, never guessed).
+        browserMs: ms ?? null,
+        billingMode: usage.billing === "tenant" ? "byok" : "platform",
+        costUsd: priceUsd,
+        callId,
+      });
+    }
     if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
       const owner = opts?.ownerRunId ? readRunBilling(this.host.ctx.storage.sql, opts.ownerRunId) : null;
       const owed: OwedSettlement = {
@@ -1211,7 +1290,7 @@ export class PiAgentEngine {
       keyScope: () => this.toolKeyScope(this.host.getConfig()),
       admitPaidBrowser: () => this.admitPaidTool(),
       cdpEndpoint: () => this.cdpEndpointFor(this.host.getConfig()),
-      onUsage: (usage, ref, runId, ownerRunId) => this.recordBrowserUsage(usage, ref, { runId, ownerRunId }),
+      onUsage: (usage, ref, runId, ownerRunId) => this.recordBrowserUsage(usage, ref, 0, { runId, ownerRunId }),
       ensureRepo: () => this.host.ensureAgentRepository(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),
@@ -1417,7 +1496,7 @@ export class PiAgentEngine {
             admitPlatform: price => this.admitPaidTool(price),
             credentials: this.searchCredentials(this.host.getConfig()),
           });
-          this.recordWebSearch(outcome.provider, outcome.priceUsd, api.callId, tracker);
+          this.recordWebSearch(outcome, api.callId, tracker);
           return {
             output: [
               {
@@ -1722,7 +1801,7 @@ export class PiAgentEngine {
           ensureRepo: () => this.host.ensureAgentRepository(),
           onFilesChanged: (files) => this.recordFilesChanged(files),
           onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
-          onBrowserUsage: (usage, callId) => this.recordBrowserUsage(usage, callId),
+          onBrowserUsage: (usage, callId, response) => this.recordBrowserUsage(usage, callId, response),
           getBrowserProvider: () => this.browserProviderFor(this.host.getConfig()),
           sessions: {
             getManager: () => this.browserSessions(),

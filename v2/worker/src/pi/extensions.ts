@@ -1911,8 +1911,11 @@ export interface CamelRunBrowserExtensionOptions {
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   onFilesChanged?: (files: string[]) => void;
   onRepoCommit?: (repoId: string, commit: string) => void | Promise<void>;
-  /** MONEY: each Browser Run response of a tool call (its engine and reported browser time), for billing. */
-  onBrowserUsage?: (usage: BrowserUsage, callId: string) => void;
+  /**
+   * MONEY: each Browser Run response of a tool call (its engine and reported browser time), for billing. `response`
+   * numbers the call's responses from 0 (a browser tool makes one), so each has a stable id.
+   */
+  onBrowserUsage?: (usage: BrowserUsage, callId: string, response: number) => void;
   /** The agent's browser provider (its `browser` setting), resolved per call; default Cloudflare Browser Run. */
   getBrowserProvider?: () => Promise<BrowserProvider>;
   /** Interactive sessions (`browser_open` and the rest, `browser-session/`); without it only the stateless tools exist. */
@@ -1934,6 +1937,7 @@ export function createCamelRunBrowserExtension(
           if (viaSession) return textOutput(viaSession);
         }
         const provider = options.getBrowserProvider ? await options.getBrowserProvider() : undefined;
+        let response = 0;
         const result = await executeBrowserTool(
           options.env,
           schema.name as Parameters<typeof executeBrowserTool>[1],
@@ -1941,7 +1945,7 @@ export function createCamelRunBrowserExtension(
           {
             signal: context.abortSignal,
             ...(provider ? { provider } : {}),
-            onUsage: (usage) => options.onBrowserUsage?.(usage, api.callId),
+            onUsage: (usage) => options.onBrowserUsage?.(usage, api.callId, response++),
             saveScreenshot: async ({ path: rawPath, contentType, base64, url }) => {
               const path = normalizeRepoPath(rawPath);
               assertScreenshotPathExtension(path, contentType);
