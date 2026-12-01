@@ -1,0 +1,776 @@
+/**
+ * `POST /v2/import/agentcore`: copy an AWS Bedrock AgentCore account into the calling camelRun tenant.
+ *
+ * It reads, with customer-supplied short-lived credentials (an STS session, or long-term keys used for exactly one
+ * STS AssumeRole call), the control plane (`bedrock-agentcore-control`) and the Memory data plane
+ * (`bedrock-agentcore`), then recreates what camelRun can hold:
+ *   agent runtime  → camelRun definition (model and instructions when declared in env vars; the code is not moved)
+ *   harness        → camelRun definition (model, system prompt, remote MCP tools)
+ *   gateway target → MCP server (mcpServer targets) attached to the imported definitions
+ *   memory         → AgentCore Memory facade (same ids), plus one keyed agent per memory session with its
+ *                    conversation as history, plus a tenant skill holding the long-term records as notes
+ * and returns a report of everything that cannot move.
+ *
+ * Credential hygiene: credentials live only in this request's memory. They are never written to storage, logs,
+ * the report or error messages (every outbound error string is scrubbed). Outbound calls go only to
+ * `https://<service>.<region>.amazonaws.com`, without redirects.
+ */
+import type { Env } from "../../types.ts";
+import { AwsError, validation } from "./errors.ts";
+import { agentCoreStub } from "./caller.ts";
+import { signSigV4, type AwsCredentials } from "./sigv4.ts";
+import { newEventId, type Json, type JsonObject, type MemoryResource, type StoredEvent, type StoredRecord } from "./store.ts";
+import { parseTimestamp } from "./memory.ts";
+
+export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
+
+const REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
+const MAX_BODY = 64 * 1024;
+const DEFAULT_LIMITS = { sessions: 200, eventsPerSession: 1000, records: 5000, pages: 50 };
+const SKILL_BYTES = 480 * 1024;
+
+interface ImportOptions {
+  region: string;
+  credentials: AwsCredentials;
+  assumeRole?: { roleArn: string; externalId?: string };
+  include: { runtimes: Selector; harnesses: Selector; memories: Selector; gateways: Selector };
+  modelMap: Record<string, string>;
+  defaultModel?: string;
+  sessionDefinition?: string;
+  sessions: boolean;
+  copyMcpHeaders: boolean;
+  dryRun: boolean;
+  limits: typeof DEFAULT_LIMITS;
+}
+type Selector = boolean | string[];
+
+export interface ImportReport {
+  dryRun: boolean;
+  region: string;
+  source: { accountId?: string; credentialKind: "sts-session" | "assumed-role" };
+  created: {
+    definitions: Array<{ slug: string; from: string; model?: string; mcpServers: string[]; instructionsFrom: string }>;
+    memories: Array<{ memoryId: string; name: string; events: number; records: number; strategies: number }>;
+    sessions: Array<{ key: string; agentId?: string; memoryId: string; actorId: string; sessionId: string; messages: number; alreadyImported?: boolean }>;
+    skills: Array<{ slug: string; memoryId: string; records: number }>;
+    mcpServers: Array<{ name: string; url: string; from: string; attachedTo: string[] }>;
+  };
+  cannotMove: Array<{ resource: string; what: string; reason: string }>;
+  manualSteps: string[];
+  warnings: string[];
+  errors: Array<{ step: string; type: string; message: string }>;
+  truncated: string[];
+}
+
+// ---------------- secret hygiene ----------------
+
+class Scrubber {
+  private readonly secrets: string[] = [];
+  add(...values: Array<string | undefined>) {
+    for (const v of values) if (v && v.length >= 8) this.secrets.push(v);
+  }
+  clean(text: string): string {
+    let out = text;
+    for (const s of this.secrets) out = out.split(s).join("[REDACTED]");
+    // Any AWS access key id or long base64 blob that slipped into an upstream message.
+    return out.replace(/\b(AKIA|ASIA|AROA|AIDA)[A-Z0-9]{12,}\b/g, "[REDACTED]").replace(/[A-Za-z0-9/+=]{120,}/g, "[REDACTED]").slice(0, 500);
+  }
+}
+
+// ---------------- AWS client ----------------
+
+export function assertAwsUrl(url: URL): void {
+  if (url.protocol !== "https:" || url.username || url.password || url.port || !/^[a-z0-9.-]+\.amazonaws\.com$/.test(url.hostname)) {
+    throw new AwsError(400, "ValidationException", "The importer only calls https://*.amazonaws.com", "FieldValidationFailed");
+  }
+}
+
+class AwsCallError extends Error {
+  constructor(readonly status: number, readonly type: string, message: string) {
+    super(message);
+  }
+}
+
+class AwsClient {
+  constructor(private creds: AwsCredentials, private readonly region: string, private readonly scrub: Scrubber) {}
+
+  setCredentials(creds: AwsCredentials) {
+    this.creds = creds;
+  }
+
+  async call(host: "control" | "data", method: string, path: string, opts: { query?: Record<string, string | undefined>; body?: unknown } = {}): Promise<JsonObject> {
+    const service = host === "control" ? "bedrock-agentcore-control" : "bedrock-agentcore";
+    const url = new URL(`https://${service}.${this.region}.amazonaws.com${path}`);
+    for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
+    assertAwsUrl(url);
+    const body = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+    const headers = await signSigV4({
+      method, url, body, credentials: this.creds, region: this.region, service: "bedrock-agentcore",
+      headers: body === undefined ? { accept: "application/json" } : { accept: "application/json", "content-type": "application/json" },
+    });
+    return this.send(url, method, headers, body);
+  }
+
+  async assumeRole(roleArn: string, externalId?: string): Promise<AwsCredentials> {
+    const url = new URL(`https://sts.${this.region}.amazonaws.com/`);
+    assertAwsUrl(url);
+    const form = new URLSearchParams({ Action: "AssumeRole", Version: "2011-06-15", RoleArn: roleArn, RoleSessionName: "camelrun-agentcore-import", DurationSeconds: "900" });
+    if (externalId) form.set("ExternalId", externalId);
+    const body = form.toString();
+    const headers = await signSigV4({ method: "POST", url, body, credentials: this.creds, region: this.region, service: "sts", headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" } });
+    const res = await this.fetchOnce(url, "POST", headers, body);
+    const text = await res.text();
+    if (!res.ok) {
+      const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? `HTTP${res.status}`;
+      const msg = /<Message>([^<]*)<\/Message>/.exec(text)?.[1] ?? "AssumeRole failed";
+      throw new AwsCallError(res.status, code, this.scrub.clean(msg));
+    }
+    const pick = (tag: string) => new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(text)?.[1];
+    const accessKeyId = pick("AccessKeyId");
+    const secretAccessKey = pick("SecretAccessKey");
+    const sessionToken = pick("SessionToken");
+    if (!accessKeyId || !secretAccessKey || !sessionToken) throw new AwsCallError(502, "MalformedResponse", "STS AssumeRole returned no credentials");
+    this.scrub.add(accessKeyId, secretAccessKey, sessionToken);
+    return { accessKeyId, secretAccessKey, sessionToken };
+  }
+
+  private async fetchOnce(url: URL, method: string, headers: Record<string, string>, body?: string): Promise<Response> {
+    try {
+      return await fetch(url.toString(), { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+    } catch {
+      throw new AwsCallError(502, "NetworkError", `Could not reach ${url.hostname}`);
+    }
+  }
+
+  private async send(url: URL, method: string, headers: Record<string, string>, body?: string): Promise<JsonObject> {
+    const res = await this.fetchOnce(url, method, headers, body);
+    const text = await res.text();
+    if (res.status >= 300 && res.status < 400) throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
+    if (text.length > 16 * 1024 * 1024) throw new AwsCallError(502, "ResponseTooLarge", "AWS response over 16 MiB");
+    let json: JsonObject = {};
+    try {
+      json = text ? (JSON.parse(text) as JsonObject) : {};
+    } catch {
+      if (res.ok) throw new AwsCallError(502, "MalformedResponse", "AWS returned non-JSON");
+    }
+    if (!res.ok) {
+      const type = (res.headers.get("x-amzn-errortype") ?? String(json.__type ?? json.code ?? `HTTP${res.status}`)).split(":")[0]!.split("#").pop()!;
+      const message = String(json.message ?? json.Message ?? "AWS request failed");
+      throw new AwsCallError(res.status, this.scrub.clean(type), this.scrub.clean(message));
+    }
+    return json;
+  }
+}
+
+// ---------------- request parsing ----------------
+
+function selector(v: unknown, field: string): Selector {
+  if (v === undefined) return true;
+  if (typeof v === "boolean") return v;
+  if (Array.isArray(v) && v.length <= 100 && v.every((s) => typeof s === "string" && s.length > 0 && s.length <= 256)) return v as string[];
+  throw validation(`include.${field} must be a boolean or a list of ids`);
+}
+
+function selected(sel: Selector, ...ids: Array<string | undefined>): boolean {
+  if (sel === true) return true;
+  if (sel === false) return false;
+  return ids.some((id) => id !== undefined && sel.includes(id));
+}
+
+export function parseImportRequest(raw: unknown): ImportOptions {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw validation("Body must be a JSON object", "CannotParse");
+  const b = raw as Record<string, unknown>;
+  const region = typeof b.region === "string" && REGION_RE.test(b.region) ? b.region : null;
+  if (!region) throw validation("`region` must be an AWS region such as us-east-1");
+  const c = b.credentials as Record<string, unknown> | undefined;
+  if (!c || typeof c !== "object") throw validation("`credentials` is required: { accessKeyId, secretAccessKey, sessionToken }");
+  const accessKeyId = typeof c.accessKeyId === "string" && /^[A-Z0-9]{16,128}$/.test(c.accessKeyId) ? c.accessKeyId : null;
+  const secretAccessKey = typeof c.secretAccessKey === "string" && c.secretAccessKey.length >= 16 && c.secretAccessKey.length <= 256 ? c.secretAccessKey : null;
+  const sessionToken = c.sessionToken === undefined ? undefined : typeof c.sessionToken === "string" && c.sessionToken.length <= 8192 ? c.sessionToken : null;
+  if (!accessKeyId || !secretAccessKey || sessionToken === null) throw validation("`credentials` must hold accessKeyId, secretAccessKey and optionally sessionToken");
+  let assumeRole: ImportOptions["assumeRole"];
+  if (b.assumeRole !== undefined) {
+    const a = b.assumeRole as Record<string, unknown>;
+    if (!a || typeof a.roleArn !== "string" || !/^arn:aws(-[a-z]+)?:iam::\d{12}:role\/[\w+=,.@/-]{1,512}$/.test(a.roleArn)) throw validation("`assumeRole.roleArn` must be an IAM role ARN");
+    if (a.externalId !== undefined && (typeof a.externalId !== "string" || a.externalId.length > 1224)) throw validation("`assumeRole.externalId` must be a string");
+    assumeRole = { roleArn: a.roleArn, externalId: a.externalId as string | undefined };
+  }
+  // Long-term keys (no session token) are accepted only to make one AssumeRole call.
+  if (!sessionToken && !assumeRole) {
+    throw validation("Send temporary credentials (an STS session with sessionToken), or long-term keys together with `assumeRole` so they are used for a single 15-minute AssumeRole call.");
+  }
+  const inc = (b.include ?? {}) as Record<string, unknown>;
+  const modelMap: Record<string, string> = {};
+  if (b.modelMap !== undefined) {
+    if (!b.modelMap || typeof b.modelMap !== "object" || Array.isArray(b.modelMap)) throw validation("`modelMap` must map AWS model ids to camelRun model ids");
+    for (const [k, v] of Object.entries(b.modelMap as Record<string, unknown>)) {
+      if (typeof v !== "string" || !v || v.length > 200) throw validation(`modelMap['${k}'] must be a camelRun model id`);
+      modelMap[k] = v;
+    }
+  }
+  const lim = (b.limits ?? {}) as Record<string, unknown>;
+  const limit = (k: keyof typeof DEFAULT_LIMITS, max: number) => {
+    const v = lim[k];
+    if (v === undefined) return DEFAULT_LIMITS[k];
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > max) throw validation(`limits.${k} must be an integer from 0 to ${max}`);
+    return v;
+  };
+  const slug = (v: unknown, f: string) => {
+    if (v === undefined) return undefined;
+    if (typeof v !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(v)) throw validation(`\`${f}\` must be a definition slug`);
+    return v;
+  };
+  return {
+    region,
+    credentials: { accessKeyId, secretAccessKey, sessionToken },
+    assumeRole,
+    include: { runtimes: selector(inc.runtimes, "runtimes"), harnesses: selector(inc.harnesses, "harnesses"), memories: selector(inc.memories, "memories"), gateways: selector(inc.gateways, "gateways") },
+    modelMap,
+    defaultModel: typeof b.defaultModel === "string" && b.defaultModel ? b.defaultModel : undefined,
+    sessionDefinition: slug(b.sessionDefinition, "sessionDefinition"),
+    sessions: b.sessions !== false,
+    copyMcpHeaders: b.copyMcpHeaders === true,
+    dryRun: b.dryRun === true,
+    limits: { sessions: limit("sessions", 2000), eventsPerSession: limit("eventsPerSession", 10_000), records: limit("records", 50_000), pages: limit("pages", 500) },
+  };
+}
+
+// ---------------- translation helpers (pure, exported for tests and docs) ----------------
+
+export function definitionSlug(kind: "runtime" | "harness", name: string): string {
+  const base = name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "agent";
+  return kind === "runtime" ? `agentcore-${base}` : `agentcore-harness-${base}`;
+}
+
+const MODEL_ENV = /^(BEDROCK_)?(MODEL|MODEL_ID|LLM_MODEL|MODEL_NAME|LLM_MODEL_ID|AGENT_MODEL)$/i;
+const PROMPT_ENV = /^(SYSTEM_PROMPT|INSTRUCTIONS|AGENT_INSTRUCTIONS|AGENT_SYSTEM_PROMPT|PROMPT)$/i;
+
+export function inferFromEnv(env: Record<string, string> | undefined): { model?: string; instructions?: string; otherNames: string[] } {
+  const out: { model?: string; instructions?: string; otherNames: string[] } = { otherNames: [] };
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (MODEL_ENV.test(k) && !out.model) out.model = v;
+    else if (PROMPT_ENV.test(k) && !out.instructions) out.instructions = v;
+    else out.otherNames.push(k);
+  }
+  return out;
+}
+
+/** camelRun agent keys for imported memory sessions. Long or unusual ids are hashed. */
+export async function sessionAgentKey(memoryName: string, actorId: string, sessionId: string): Promise<string> {
+  const plain = `agentcore.${memoryName}.${actorId}.${sessionId}`;
+  if (plain.length <= 120 && /^[A-Za-z0-9._-]+$/.test(plain)) return plain;
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${memoryName}\u0000${actorId}\u0000${sessionId}`)));
+  return `agentcore.${memoryName.slice(0, 40)}.${[...digest.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+interface HistoryMessage {
+  seq: number;
+  runId: null;
+  role: "user" | "assistant" | "tool";
+  content: { text?: string; toolCalls?: Array<{ id: string; name: string; argumentsJson: string; args: Record<string, unknown> }>; toolCallId?: string; toolName?: string; isError?: boolean; meta?: Record<string, unknown> };
+  tokensEst: number;
+  createdAt: number;
+}
+
+/**
+ * Turn AgentCore conversational events (oldest first) into camelRun history. Understands plain text turns and the
+ * Strands session-manager encoding (a JSON SessionMessage in the text, with toolUse/toolResult blocks).
+ */
+export function eventsToHistory(events: StoredEvent[]): HistoryMessage[] {
+  const out: HistoryMessage[] = [];
+  const toolNames = new Map<string, string>();
+  const push = (m: Omit<HistoryMessage, "seq" | "runId" | "tokensEst">) => {
+    const size = JSON.stringify(m.content).length;
+    out.push({ seq: out.length + 1, runId: null, tokensEst: Math.ceil(size / 4), ...m });
+  };
+  for (const ev of events) {
+    for (const item of ev.payload) {
+      const conv = (item as JsonObject)?.conversational as JsonObject | undefined;
+      if (!conv) continue;
+      const role = String(conv.role);
+      const text = String((conv.content as JsonObject)?.text ?? "");
+      const meta = { agentcore: { eventId: ev.eventId } };
+      let strands: { role?: string; content?: Array<Record<string, unknown>> } | null = null;
+      if (text.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(text) as { message?: { role?: string; content?: Array<Record<string, unknown>> } };
+          if (parsed?.message && Array.isArray(parsed.message.content)) strands = parsed.message;
+        } catch {
+          strands = null;
+        }
+      }
+      if (!strands) {
+        if (role === "USER") push({ role: "user", content: { text, meta }, createdAt: ev.eventTimestamp });
+        else if (role === "ASSISTANT") push({ role: "assistant", content: { text, meta }, createdAt: ev.eventTimestamp });
+        else if (role === "TOOL") push({ role: "user", content: { text: `[tool output]\n${text}`, meta }, createdAt: ev.eventTimestamp });
+        continue;
+      }
+      const texts: string[] = [];
+      const calls: NonNullable<HistoryMessage["content"]["toolCalls"]> = [];
+      const results: Array<{ id: string; text: string; isError: boolean }> = [];
+      for (const block of strands.content ?? []) {
+        if (typeof block.text === "string") texts.push(block.text);
+        const tu = block.toolUse as { toolUseId?: string; name?: string; input?: unknown } | undefined;
+        if (tu?.toolUseId && tu.name) {
+          const args = tu.input && typeof tu.input === "object" ? (tu.input as Record<string, unknown>) : {};
+          calls.push({ id: tu.toolUseId, name: tu.name, argumentsJson: JSON.stringify(args), args });
+          toolNames.set(tu.toolUseId, tu.name);
+        }
+        const tr = block.toolResult as { toolUseId?: string; status?: string; content?: Array<Record<string, unknown>> } | undefined;
+        if (tr?.toolUseId) {
+          const t = (tr.content ?? []).map((c) => (typeof c.text === "string" ? c.text : c.json !== undefined ? JSON.stringify(c.json) : "")).join("\n");
+          results.push({ id: tr.toolUseId, text: t, isError: tr.status === "error" });
+        }
+      }
+      const r = strands.role === "assistant" ? "assistant" : "user";
+      if (results.length > 0) {
+        for (const res of results) {
+          push({ role: "tool", content: { toolCallId: res.id, toolName: toolNames.get(res.id) ?? "tool", text: res.text, isError: res.isError, meta }, createdAt: ev.eventTimestamp });
+        }
+        if (texts.length) push({ role: "user", content: { text: texts.join("\n"), meta }, createdAt: ev.eventTimestamp });
+      } else if (r === "assistant") {
+        push({ role: "assistant", content: { ...(texts.length ? { text: texts.join("\n") } : {}), ...(calls.length ? { toolCalls: calls } : {}), meta }, createdAt: ev.eventTimestamp });
+      } else if (texts.length) {
+        push({ role: "user", content: { text: texts.join("\n"), meta }, createdAt: ev.eventTimestamp });
+      }
+    }
+  }
+  // A tool call without a result cannot be replayed; drop the dangling calls at the tail.
+  const answered = new Set(out.filter((m) => m.role === "tool").map((m) => m.content.toolCallId));
+  for (const m of out) if (m.content.toolCalls) m.content.toolCalls = m.content.toolCalls.filter((c) => answered.has(c.id));
+  return out.filter((m) => m.role !== "assistant" || m.content.text || (m.content.toolCalls && m.content.toolCalls.length > 0)).map((m, i) => ({ ...m, seq: i + 1 }));
+}
+
+/** Render long-term records into skill markdown + per-namespace reference files, within the skill size cap. */
+export function recordsToSkill(memory: { id: string; name: string }, records: StoredRecord[]): { markdown: string; files: Record<string, string>; included: number } {
+  const byNs = new Map<string, StoredRecord[]>();
+  for (const r of records) {
+    const ns = r.namespaces[0] ?? "/";
+    if (!byNs.has(ns)) byNs.set(ns, []);
+    byNs.get(ns)!.push(r);
+  }
+  const files: Record<string, string> = {};
+  let bytes = 0;
+  let included = 0;
+  const index: string[] = [];
+  let n = 0;
+  for (const [ns, list] of [...byNs.entries()].sort()) {
+    if (n >= 49) break;
+    const lines: string[] = [`# Namespace ${ns}`, ""];
+    for (const r of list) {
+      const line = `- ${r.content.text.replace(/\s+/g, " ").trim()} (record ${r.memoryRecordId}, strategy ${r.memoryStrategyId}, ${new Date(r.createdAt).toISOString().slice(0, 10)})`;
+      if (bytes + line.length + 1 > SKILL_BYTES) break;
+      lines.push(line);
+      bytes += line.length + 1;
+      included++;
+    }
+    const file = `references/ns-${String(++n).padStart(2, "0")}.md`;
+    files[file] = `${lines.join("\n")}\n`;
+    index.push(`- \`${ns}\`: ${list.length} records, in ${file}`);
+  }
+  const markdown = [
+    "---",
+    `name: agentcore-memory-${memory.name}`.slice(0, 120),
+    `description: Long-term memory records imported from AgentCore Memory ${memory.id}. Search before answering questions about past users, preferences or facts.`,
+    "tags: [agentcore, memory, imported]",
+    "---",
+    "",
+    `# AgentCore memory ${memory.name}`,
+    "",
+    "Records imported from AWS Bedrock AgentCore. Each namespace is one reference file. Namespaces under `/actors/<id>/` or",
+    "`/actor/<id>/` belong to one end user: only use them for that user.",
+    "",
+    ...index,
+    "",
+  ].join("\n");
+  return { markdown, files, included };
+}
+
+// ---------------- the import ----------------
+
+interface Ctx {
+  env: Env;
+  exec: ExecutionContext;
+  internal: InternalFetch;
+  origin: string;
+  bearer: string;
+  tenantId: string;
+}
+
+async function camel(ctx: Ctx, method: string, path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
+  const res = await ctx.internal(new Request(`${ctx.origin}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${ctx.bearer}`, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }), ctx.env, ctx.exec);
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const err = (json.error ?? {}) as { code?: string; message?: string };
+    throw new AwsCallError(res.status, `camelRun.${err.code ?? res.status}`, err.message ?? "camelRun call failed");
+  }
+  return { status: res.status, json };
+}
+
+async function paginate(aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken?: string) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
+  const items: JsonObject[] = [];
+  let next: string | undefined;
+  for (let page = 0; page < limits.pages; page++) {
+    const res = await fetchPage(next);
+    for (const it of (res[key] as JsonObject[] | undefined) ?? []) items.push(it);
+    next = typeof res.nextToken === "string" && res.nextToken ? res.nextToken : undefined;
+    if (!next) return items;
+  }
+  report.truncated.push(`${label}: stopped after ${limits.pages} pages`);
+  void aws;
+  return items;
+}
+
+function modelFor(opts: ImportOptions, awsModel: string | undefined, report: ImportReport, resource: string): string | undefined {
+  if (awsModel && opts.modelMap[awsModel]) return opts.modelMap[awsModel];
+  if (awsModel) report.manualSteps.push(`${resource}: model '${awsModel}' has no camelRun mapping; ${opts.defaultModel ? `used defaultModel ${opts.defaultModel}` : "the tenant default model is used"}. Pass modelMap to choose one.`);
+  return opts.defaultModel;
+}
+
+export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<ImportReport> {
+  const opts = parseImportRequest(rawBody);
+  const scrub = new Scrubber();
+  scrub.add(opts.credentials.accessKeyId, opts.credentials.secretAccessKey, opts.credentials.sessionToken);
+  const report: ImportReport = {
+    dryRun: opts.dryRun, region: opts.region,
+    source: { credentialKind: opts.assumeRole ? "assumed-role" : "sts-session" },
+    created: { definitions: [], memories: [], sessions: [], skills: [], mcpServers: [] },
+    cannotMove: [], manualSteps: [], warnings: [], errors: [], truncated: [],
+  };
+  const aws = new AwsClient(opts.credentials, opts.region, scrub);
+  const fail = (step: string, err: unknown) => {
+    if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
+    else if (err instanceof AwsError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
+    else report.errors.push({ step, type: "InternalError", message: "Unexpected error" });
+  };
+
+  if (opts.assumeRole) {
+    try {
+      aws.setCredentials(await aws.assumeRole(opts.assumeRole.roleArn, opts.assumeRole.externalId));
+    } catch (err) {
+      fail("sts:AssumeRole", err);
+      return report;
+    }
+  }
+  const accountFrom = (arn: unknown) => {
+    const m = typeof arn === "string" ? /^arn:aws[^:]*:[^:]+:[^:]*:(\d{12}):/.exec(arn) : null;
+    if (m && !report.source.accountId) report.source.accountId = m[1];
+  };
+
+  // ---- gateways first, so their MCP servers can be attached to the definitions ----
+  const gatewayServers: Array<{ name: string; url: string; from: string; gatewayArn?: string; headers?: Record<string, string> }> = [];
+  if (opts.include.gateways !== false) {
+    try {
+      const gws = await paginate(aws, opts.limits, report, "ListGateways", (t) => aws.call("control", "GET", "/gateways/", { query: { maxResults: "100", nextToken: t } }), "items");
+      for (const gs of gws) {
+        const gwId = String(gs.gatewayId);
+        if (!selected(opts.include.gateways, gwId, String(gs.name))) continue;
+        try {
+          const gw = await aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/`);
+          accountFrom(gw.gatewayArn);
+          if (gw.gatewayUrl) {
+            report.manualSteps.push(`Gateway ${gw.name}: its own MCP endpoint ${gw.gatewayUrl} keeps working while it stays on AWS; add it as a camelRun MCP server with an auth header if you want every target at once (authorizer: ${gw.authorizerType}).`);
+          }
+          if (gw.policyEngineConfiguration) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "policy engine", reason: "AgentCore Policy (Cedar) has no camelRun equivalent; use tools with requiresApproval or MCP allowTools" });
+          if (gw.interceptorConfigurations) report.cannotMove.push({ resource: `gateway/${gw.name}`, what: "interceptors", reason: "Lambda interceptors run on AWS" });
+          const targets = await paginate(aws, opts.limits, report, `ListGatewayTargets ${gw.name}`, (t) => aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/`, { query: { maxResults: "100", nextToken: t } }), "items");
+          for (const ts of targets) {
+            const tgt = await aws.call("control", "GET", `/gateways/${encodeURIComponent(gwId)}/targets/${encodeURIComponent(String(ts.targetId))}/`);
+            const resource = `gateway/${gw.name}/target/${tgt.name}`;
+            const mcp = ((tgt.targetConfiguration as JsonObject | undefined)?.mcp ?? {}) as JsonObject;
+            const http = (tgt.targetConfiguration as JsonObject | undefined)?.http;
+            const creds = (tgt.credentialProviderConfigurations as JsonObject[] | undefined) ?? [];
+            const credTypes = creds.map((c) => String(c.credentialProviderType)).filter((t) => t !== "GATEWAY_IAM_ROLE");
+            const mcpServer = mcp.mcpServer as JsonObject | undefined;
+            if (mcpServer?.endpoint && typeof mcpServer.endpoint === "string" && mcpServer.endpoint.startsWith("https://")) {
+              const name = `${gw.name}-${tgt.name}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64);
+              gatewayServers.push({ name, url: mcpServer.endpoint, from: resource, gatewayArn: String(gw.gatewayArn ?? "") });
+              if (credTypes.length) report.manualSteps.push(`${resource}: the MCP server needs ${credTypes.join(", ")} credentials. Add them as MCP headers or a camelRun provider key; AgentCore Identity secrets cannot be exported.`);
+            } else if (mcp.openApiSchema) {
+              report.cannotMove.push({ resource, what: "OpenAPI target", reason: "camelRun has no OpenAPI-to-MCP gateway; serve the API through an MCP server, or declare the operations you need as camelRun custom tools (webhook tools) with their JSON schemas" });
+            } else if (mcp.smithyModel) {
+              report.cannotMove.push({ resource, what: "Smithy target", reason: "AWS-service tools are signed by the gateway's IAM role; wrap them in an MCP server or webhook tool that you host" });
+            } else if (mcp.lambda) {
+              report.cannotMove.push({ resource, what: "Lambda target", reason: "The Lambda stays on AWS. Front it with an HTTPS endpoint and register it as a camelRun webhook tool, or expose it as an MCP server" });
+            } else if (mcp.apiGateway) {
+              report.cannotMove.push({ resource, what: "API Gateway target", reason: "Register the API Gateway stage as webhook tools or an MCP server" });
+            } else if (http) {
+              report.cannotMove.push({ resource, what: "HTTP target", reason: "Runtime/passthrough targets point at AWS-hosted agents" });
+            } else {
+              report.cannotMove.push({ resource, what: "target", reason: "Unrecognized target type" });
+            }
+          }
+        } catch (err) {
+          fail(`gateway ${gwId}`, err);
+        }
+      }
+    } catch (err) {
+      fail("ListGateways", err);
+    }
+  }
+  const mcpSpecs = gatewayServers.map((s) => ({ name: s.name, url: s.url }));
+  const definitionSlugs: string[] = [];
+
+  const writeDefinition = async (slug: string, config: Record<string, unknown>, from: string, instructionsFrom: string) => {
+    if (!opts.dryRun) await camel(ctx, "PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config);
+    definitionSlugs.push(slug);
+    report.created.definitions.push({
+      slug, from, model: config.model as string | undefined, instructionsFrom,
+      mcpServers: ((config.mcpServers as Array<{ name: string }> | undefined) ?? []).map((m) => m.name),
+    });
+  };
+
+  // ---- runtimes ----
+  if (opts.include.runtimes !== false) {
+    try {
+      const runtimes = await paginate(aws, opts.limits, report, "ListAgentRuntimes", (t) => aws.call("control", "POST", "/runtimes/", { query: { maxResults: "100", nextToken: t } }), "agentRuntimes");
+      for (const rs of runtimes) {
+        const id = String(rs.agentRuntimeId);
+        if (!selected(opts.include.runtimes, id, String(rs.agentRuntimeName))) continue;
+        try {
+          const rt = await aws.call("control", "GET", `/runtimes/${encodeURIComponent(id)}/`);
+          accountFrom(rt.agentRuntimeArn);
+          const name = String(rt.agentRuntimeName ?? id);
+          const resource = `runtime/${name}`;
+          const env = inferFromEnv(rt.environmentVariables as Record<string, string> | undefined);
+          const artifact = (rt.agentRuntimeArtifact ?? {}) as JsonObject;
+          const container = (artifact.containerConfiguration as JsonObject | undefined)?.containerUri;
+          const code = artifact.codeConfiguration as JsonObject | undefined;
+          report.cannotMove.push({
+            resource, what: container ? `container image ${container}` : code ? `code package (${String(code.runtime)}, entry ${JSON.stringify(code.entryPoint)})` : "agent code",
+            reason: "camelRun does not run customer containers. Rebuild the agent's logic as this definition's instructions plus tools (MCP servers or webhook tools); see docs/guides/migrate-from-bedrock-agentcore.md",
+          });
+          const protocol = String(((rt.protocolConfiguration ?? {}) as JsonObject).serverProtocol ?? "HTTP");
+          if (protocol !== "HTTP") report.cannotMove.push({ resource, what: `${protocol} server protocol`, reason: protocol === "MCP" ? "The runtime is an MCP server: host it yourself and add it to an agent's mcpServers" : "camelRun agents speak the /v2 API, not A2A/AG-UI" });
+          if (rt.authorizerConfiguration) report.manualSteps.push(`${resource}: inbound JWT authorizer (${JSON.stringify(((rt.authorizerConfiguration as JsonObject).customJWTAuthorizer as JsonObject | undefined)?.discoveryUrl ?? "custom")}) does not move. Callers use camelRun API keys, agent tokens or OAuth; pass your end user's id as \`actor\`.`);
+          if (rt.networkConfiguration && ((rt.networkConfiguration as JsonObject).networkMode === "VPC")) report.cannotMove.push({ resource, what: "VPC network mode", reason: "camelRun agents run on the public internet; tools inside your VPC must be exposed (MCP over HTTPS) to be reachable" });
+          if (env.otherNames.length) report.manualSteps.push(`${resource}: environment variables not copied (values withheld; may hold secrets): ${env.otherNames.join(", ")}. Store keys as camelRun provider keys (PUT /v2/providers/:provider) or MCP headers.`);
+          const config: Record<string, unknown> = {
+            instructions: env.instructions ?? `You are the ${name} agent, migrated from AWS Bedrock AgentCore runtime ${id}. Replace these instructions with your agent's system prompt.`,
+          };
+          const model = modelFor(opts, env.model, report, resource);
+          if (model) config.model = model;
+          if (mcpSpecs.length) config.mcpServers = mcpSpecs;
+          if (!env.instructions) report.manualSteps.push(`${resource}: no SYSTEM_PROMPT-style env var; set the definition's instructions to your agent's prompt.`);
+          await writeDefinition(definitionSlug("runtime", name), config, `runtime ${id}`, env.instructions ? "environment" : "placeholder");
+        } catch (err) {
+          fail(`runtime ${id}`, err);
+        }
+      }
+    } catch (err) {
+      fail("ListAgentRuntimes", err);
+    }
+  }
+
+  // ---- harnesses (AgentCore's managed agent loop: the closest thing to a camelRun definition) ----
+  if (opts.include.harnesses !== false) {
+    try {
+      const list = await paginate(aws, opts.limits, report, "ListHarnesses", (t) => aws.call("control", "GET", "/harnesses", { query: { maxResults: "100", nextToken: t } }), "harnesses");
+      for (const hs of list) {
+        const id = String(hs.harnessId);
+        if (!selected(opts.include.harnesses, id, String(hs.harnessName))) continue;
+        try {
+          const h = ((await aws.call("control", "GET", `/harnesses/${encodeURIComponent(id)}`)).harness ?? {}) as JsonObject;
+          accountFrom(h.arn);
+          const name = String(h.harnessName ?? id);
+          const resource = `harness/${name}`;
+          const modelCfg = (h.model ?? {}) as JsonObject;
+          const firstModel = Object.values(modelCfg)[0] as JsonObject | undefined;
+          const system = ((h.systemPrompt as JsonObject[] | undefined) ?? []).map((b) => (typeof b.text === "string" ? b.text : "")).filter(Boolean).join("\n\n");
+          const mcpServers: Array<{ name: string; url: string; headers?: Record<string, string> }> = [];
+          const builtins = new Set<string>();
+          for (const tool of (h.tools as JsonObject[] | undefined) ?? []) {
+            const type = String(tool.type);
+            const cfg = (tool.config ?? {}) as JsonObject;
+            if (type === "remote_mcp" && cfg.remoteMcp) {
+              const r = cfg.remoteMcp as JsonObject;
+              const spec: { name: string; url: string; headers?: Record<string, string> } = { name: String(tool.name ?? `mcp${mcpServers.length + 1}`), url: String(r.url) };
+              const headers = r.headers as Record<string, string> | undefined;
+              if (headers && Object.keys(headers).length) {
+                if (opts.copyMcpHeaders) spec.headers = headers;
+                else report.manualSteps.push(`${resource}: MCP server ${spec.name} had headers ${Object.keys(headers).join(", ")} (values not copied; pass copyMcpHeaders: true or set them yourself).`);
+              }
+              if ((r.outboundAuth as JsonObject | undefined)?.awsIam) report.cannotMove.push({ resource, what: `MCP server ${spec.name} with AWS IAM auth`, reason: "camelRun cannot sign MCP calls with your IAM role" });
+              mcpServers.push(spec);
+            } else if (type === "agentcore_gateway") {
+              const arn = String(((cfg.agentCoreGateway ?? {}) as JsonObject).gatewayArn ?? "");
+              for (const s of gatewayServers.filter((g) => !arn || g.gatewayArn === arn)) mcpServers.push({ name: s.name, url: s.url });
+            } else if (type === "agentcore_browser") builtins.add("browser");
+            else if (type === "agentcore_code_interpreter") { builtins.add("bash"); builtins.add("files"); }
+            else if (type === "inline_function") report.cannotMove.push({ resource, what: `inline function tool ${String(tool.name)}`, reason: "Recreate it as a camelRun custom tool: a webhook tool (url) or an SDK-attached WebSocket tool" });
+          }
+          if (Array.isArray(h.skills) && h.skills.length) report.manualSteps.push(`${resource}: ${h.skills.length} harness skills (S3/git/path) were not fetched; upload them with PUT /v2/skills/:slug.`);
+          if (h.hooks) report.cannotMove.push({ resource, what: "hooks", reason: "Lambda lifecycle hooks run on AWS; use camelRun tools with requiresApproval, or webhooks" });
+          if (h.memory) report.manualSteps.push(`${resource}: harness memory configuration maps to the imported AgentCore memory; point your app at the camelRun Memory facade.`);
+          const config: Record<string, unknown> = {
+            instructions: system || `You are the ${name} agent, migrated from an AWS Bedrock AgentCore harness.`,
+          };
+          const model = modelFor(opts, firstModel?.modelId as string | undefined, report, resource);
+          if (model) config.model = model;
+          const merged = [...mcpServers, ...mcpSpecs.filter((g) => !mcpServers.some((m) => m.url === g.url))];
+          if (merged.length) config.mcpServers = merged;
+          if (builtins.size) config.builtins = [...builtins];
+          await writeDefinition(definitionSlug("harness", name), config, `harness ${id}`, system ? "systemPrompt" : "placeholder");
+        } catch (err) {
+          fail(`harness ${id}`, err);
+        }
+      }
+    } catch (err) {
+      fail("ListHarnesses", err);
+    }
+  }
+  for (const s of gatewayServers) report.created.mcpServers.push({ name: s.name, url: s.url, from: s.from, attachedTo: [...definitionSlugs] });
+  if (gatewayServers.length && definitionSlugs.length === 0) report.warnings.push("Gateway MCP servers were found but no definitions were imported to attach them to; add them to an agent's mcpServers yourself.");
+
+  // ---- memories ----
+  if (opts.include.memories !== false) {
+    let sessionDefinition = opts.sessionDefinition;
+    if (!sessionDefinition && definitionSlugs.length === 1) sessionDefinition = definitionSlugs[0];
+    try {
+      const store = agentCoreStub(ctx.env, ctx.tenantId);
+      const memories = await paginate(aws, opts.limits, report, "ListMemories", (t) => aws.call("control", "POST", "/memories/", { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memories");
+      for (const ms of memories) {
+        const memoryId = String(ms.id);
+        if (!selected(opts.include.memories, memoryId)) continue;
+        try {
+          const mem = ((await aws.call("control", "GET", `/memories/${encodeURIComponent(memoryId)}/details`, { query: { view: "full" } })).memory ?? {}) as JsonObject;
+          accountFrom(mem.arn);
+          const name = String(mem.name ?? memoryId.replace(/-[A-Za-z0-9]{10}$/, ""));
+          const now = Date.now();
+          const resource: MemoryResource = {
+            id: memoryId, arn: String(mem.arn ?? ""), name, description: typeof mem.description === "string" ? mem.description : undefined,
+            eventExpiryDuration: typeof mem.eventExpiryDuration === "number" ? mem.eventExpiryDuration : 90,
+            strategies: ((mem.strategies as JsonObject[] | undefined) ?? []), status: "ACTIVE", createdAt: now, updatedAt: now, importedFrom: String(mem.arn ?? memoryId),
+          };
+          if (!opts.dryRun) await store.createMemory(resource);
+          if (mem.encryptionKeyArn) report.warnings.push(`memory/${name}: was encrypted with KMS key ${mem.encryptionKeyArn}; in camelRun it is stored in Cloudflare Durable Object SQLite (encrypted at rest by Cloudflare).`);
+          if (resource.strategies.length) report.cannotMove.push({ resource: `memory/${name}`, what: `${resource.strategies.length} managed extraction strategies`, reason: "camelRun does not run AgentCore's LLM extraction; existing records are copied, new ones come from BatchCreateMemoryRecords or camelRun dreaming (MEMORY.md)" });
+
+          // events → facade + session history
+          let eventCount = 0;
+          let sessionCount = 0;
+          const actors = await paginate(aws, opts.limits, report, `ListActors ${name}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actors`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "actorSummaries");
+          outer: for (const a of actors) {
+            const actorId = String(a.actorId);
+            const sessions = await paginate(aws, opts.limits, report, `ListSessions ${name}/${actorId}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions`, { body: { maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "sessionSummaries");
+            for (const s of sessions) {
+              if (sessionCount >= opts.limits.sessions) { report.truncated.push(`memory/${name}: sessions capped at ${opts.limits.sessions}`); break outer; }
+              sessionCount++;
+              const sessionId = String(s.sessionId);
+              const raw: JsonObject[] = [];
+              let next: string | undefined;
+              do {
+                const page = await aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, { body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) } });
+                raw.push(...(((page.events as JsonObject[] | undefined) ?? [])));
+                next = typeof page.nextToken === "string" && page.nextToken ? page.nextToken : undefined;
+                if (raw.length >= opts.limits.eventsPerSession) { if (next) report.truncated.push(`memory/${name}/${actorId}/${sessionId}: events capped at ${opts.limits.eventsPerSession}`); break; }
+              } while (next);
+              const events: StoredEvent[] = raw.slice(0, opts.limits.eventsPerSession).map((e) => {
+                const ts = e.eventTimestamp === undefined ? Date.now() : parseTimestamp(e.eventTimestamp, "eventTimestamp");
+                const branch = e.branch as JsonObject | undefined;
+                return {
+                  memoryId, actorId, sessionId,
+                  eventId: typeof e.eventId === "string" && /^[0-9]+#[a-fA-F0-9]+$/.test(e.eventId) ? e.eventId : newEventId(ts),
+                  eventTimestamp: ts,
+                  payload: (Array.isArray(e.payload) ? e.payload : []) as Json[],
+                  ...(branch && branch.name && branch.name !== "main" ? { branch: { name: String(branch.name), ...(branch.rootEventId ? { rootEventId: String(branch.rootEventId) } : {}) } } : {}),
+                  ...(e.metadata && typeof e.metadata === "object" ? { metadata: e.metadata as JsonObject } : {}),
+                };
+              }).sort((x, y) => x.eventTimestamp - y.eventTimestamp);
+              if (!opts.dryRun && events.length) {
+                const put = await store.putEvents(events);
+                if (put.skipped) report.warnings.push(`memory/${name}: ${put.skipped} events in ${actorId}/${sessionId} were over a camelRun limit and skipped`);
+              }
+              eventCount += events.length;
+
+              if (!opts.sessions) continue;
+              const history = eventsToHistory(events.filter((e) => !e.branch));
+              if (history.length === 0) continue;
+              const key = await sessionAgentKey(name, actorId, sessionId);
+              const entry: ImportReport["created"]["sessions"][number] = { key, memoryId, actorId, sessionId, messages: history.length };
+              if (!sessionDefinition) {
+                report.created.sessions.push(entry);
+                continue;
+              }
+              if (!opts.dryRun) {
+                try {
+                  const agent = await camel(ctx, "PUT", `/v2/agents/${encodeURIComponent(key)}`, { definition: sessionDefinition });
+                  entry.agentId = String(agent.json.id);
+                  const imp = await camel(ctx, "POST", `/v2/agents/${encodeURIComponent(entry.agentId)}/import-history`, { messages: history, append: false });
+                  entry.alreadyImported = imp.json.alreadyImported === true;
+                } catch (err) {
+                  fail(`session ${actorId}/${sessionId}`, err);
+                  continue;
+                }
+              }
+              report.created.sessions.push(entry);
+            }
+          }
+          if (opts.sessions && !sessionDefinition && report.created.sessions.some((s) => s.memoryId === memoryId)) {
+            report.manualSteps.push(`memory/${name}: sessions were found but not turned into agents because no definition was chosen. Re-run with sessionDefinition set to the definition that should own them.`);
+          }
+
+          // long-term records
+          const prefixes = new Set<string>();
+          for (const st of resource.strategies) for (const ns of ((st.namespaces as string[] | undefined) ?? [])) prefixes.add(ns.split("{")[0] || "/");
+          if (prefixes.size === 0) prefixes.add("/");
+          const seen = new Map<string, StoredRecord>();
+          for (const prefix of prefixes) {
+            if (seen.size >= opts.limits.records) break;
+            const list = await paginate(aws, opts.limits, report, `ListMemoryRecords ${name} ${prefix}`, (t) => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/memoryRecords`, { body: { namespacePath: prefix, maxResults: 100, ...(t ? { nextToken: t } : {}) } }), "memoryRecordSummaries");
+            for (const r of list) {
+              if (seen.size >= opts.limits.records) { report.truncated.push(`memory/${name}: records capped at ${opts.limits.records}`); break; }
+              const text = String(((r.content ?? {}) as JsonObject).text ?? "");
+              if (!r.memoryRecordId || !text) continue;
+              const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
+              seen.set(String(r.memoryRecordId), {
+                memoryRecordId: String(r.memoryRecordId), memoryStrategyId: String(r.memoryStrategyId ?? "imported"),
+                namespaces: ((r.namespaces as string[] | undefined) ?? ["/"]).slice(0, 1), content: { text: text.slice(0, 16_000) },
+                createdAt, ...(r.timestamp !== undefined ? { timestamp: parseTimestamp(r.timestamp, "timestamp") } : {}),
+                ...(r.metadata && typeof r.metadata === "object" ? { metadata: r.metadata as JsonObject } : {}),
+              });
+            }
+          }
+          const records = [...seen.values()];
+          if (!opts.dryRun && records.length) {
+            for (let i = 0; i < records.length; i += 100) await store.putRecords(memoryId, records.slice(i, i + 100), "create");
+          }
+          if (records.length) {
+            const skillSlug = `agentcore/memory-${name.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`.slice(0, 128);
+            const skill = recordsToSkill({ id: memoryId, name }, records);
+            if (!opts.dryRun) await camel(ctx, "PUT", `/v2/skills/${skillSlug}`, { markdown: skill.markdown, files: skill.files });
+            report.created.skills.push({ slug: skillSlug, memoryId, records: skill.included });
+            if (skill.included < records.length) report.truncated.push(`skill ${skillSlug}: ${records.length - skill.included} records over the 512 KiB skill cap (all are in the Memory facade)`);
+            report.manualSteps.push(`memory/${name}: records are in skill ${skillSlug}, not attached to any agent because records of different end users share it. Attach it (skills: ["${skillSlug}"]) only to agents that may see all of them, or query per user with RetrieveMemoryRecords.`);
+          }
+          report.created.memories.push({ memoryId, name, events: eventCount, records: records.length, strategies: resource.strategies.length });
+        } catch (err) {
+          fail(`memory ${memoryId}`, err);
+        }
+      }
+    } catch (err) {
+      fail("ListMemories", err);
+    }
+  }
+
+  report.cannotMove.push({ resource: "identity", what: "credential providers and workload identities", reason: "AgentCore Identity does not export OAuth client secrets or API keys (only Secrets Manager ARNs). Re-enter them as camelRun provider keys, MCP headers, or MCP OAuth; camelRun signs tool calls with its own tool identity (GET /v2/.well-known/jwks.json)" });
+  report.cannotMove.push({ resource: "runtime sessions", what: "microVM state", reason: "AgentCore runtime sessions are ephemeral and have no history API; conversation history moves only from Memory" });
+  report.cannotMove.push({ resource: "observability", what: "CloudWatch traces and logs", reason: "Not read by the importer; camelRun keeps run events and usage per agent" });
+  return report;
+}
+
+export async function readImportBody(req: Request): Promise<unknown> {
+  const len = Number(req.headers.get("content-length") ?? 0);
+  if (len > MAX_BODY) throw validation(`Body over ${MAX_BODY} bytes`);
+  const text = await req.text();
+  if (text.length > MAX_BODY) throw validation(`Body over ${MAX_BODY} bytes`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw validation("Body must be JSON", "CannotParse");
+  }
+}

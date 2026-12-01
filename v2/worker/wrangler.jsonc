@@ -50,6 +50,7 @@
     },
     "bindings": [
       { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
+      { "name": "AGENTCORE_DO", "class_name": "AgentCoreDO" },
       {
         "name": "TENANT_DO",
         "class_name": "TenantDO"
@@ -78,6 +79,7 @@
       "tag": "v2",
       "new_sqlite_classes": ["VoiceCallDO"]
     },
-    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] }
+    { "tag": "signup-abuse-v1", "new_sqlite_classes": ["SignupGuardDO"] },
+    { "tag": "agentcore-compat-v1", "new_sqlite_classes": ["AgentCoreDO"] }
   ]
 }
