@@ -49,7 +49,7 @@ async function run(record: ProviderCredentials, modelId: string): Promise<{ req:
       tenantId: "t_bedrock",
       model: `amazon-bedrock/${modelId}`,
       prefetchedCredentials: { "amazon-bedrock": record },
-      messages: [{ role: "user", content: "Reply with exactly: pong" }],
+      messages: [{ role: "user", content: "Reply with exactly: pong", timestamp: 1 }],
       maxOutputTokens: 64,
     } as Parameters<typeof streamPiModel>[0])) {
       if (chunk.type === "text_delta") text += (chunk as { delta?: string }).delta ?? "";
