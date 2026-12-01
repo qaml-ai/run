@@ -141,7 +141,7 @@ Options:
 - One keyed agent per memory session, `agentcore.<memory name>.<hash>`, with the conversation as history. The hash
   covers the memory's full ARN (account, region, memory id), the actor and the session, so two AWS accounts or regions
   never share an agent. It understands the Strands session-manager format, including tool calls.
-- A skill `agentcore/memory-<name>` with the long-term records as notes, one file per namespace. It is not attached
+- A skill `agentcore/memory-<name>-<digest>` (the digest identifies the source memory) with the long-term records as notes, one file per namespace. It is not attached
   to any agent, because the records of all your users share it. Attach it only where that is acceptable.
 
 The import is idempotent: run it again and sessions already imported are left alone.

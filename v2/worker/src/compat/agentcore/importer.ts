@@ -311,6 +311,17 @@ export async function sessionAgentKey(memoryArn: string, memoryName: string, act
   return `agentcore.${label}.${[...digest.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+/**
+ * Skill slug for an imported memory's records: `agentcore/memory-<name>-<digest>`, the digest over the full source
+ * memory ARN. Two sources (or two memory names that normalize alike) never share or replace a skill; re-importing
+ * the same source writes the same skill.
+ */
+export async function memorySkillSlug(memoryArn: string, memoryName: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`agentcore-skill\u0000${memoryArn}`)));
+  const label = memoryName.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "memory";
+  return `agentcore/memory-${label}-${[...digest.slice(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
 /** The ARN of a source memory, from GetMemory or (if AWS omitted it) from what we know. */
 export function sourceMemoryArn(arn: unknown, region: string, accountId: string | undefined, memoryId: string): string {
   if (typeof arn === "string" && /^arn:aws[a-z-]*:bedrock-agentcore:[a-z0-9-]+:\d{12}:memory\/[A-Za-z0-9_-]+$/.test(arn)) return arn;
@@ -898,7 +909,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
             }
           }
           if (records.length) {
-            const skillSlug = `agentcore/memory-${name.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`.slice(0, 128);
+            const skillSlug = await memorySkillSlug(sourceArn, name);
             const skill = recordsToSkill({ id: memoryId, name }, records);
             if (!opts.dryRun) await camel(ctx, "PUT", `/v2/skills/${skillSlug}`, { markdown: skill.markdown, files: skill.files });
             report.created.skills.push({ slug: skillSlug, memoryId, records: skill.included });

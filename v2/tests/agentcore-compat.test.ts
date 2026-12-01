@@ -188,7 +188,7 @@ function fakeOtherRegion(region: string, host: string, method: string, p: string
       { memoryId: id, actorId: "user-1", sessionId: "sess-1", eventId: "1764000006000#bb02", eventTimestamp: 1764000006, payload: [{ conversational: { role: "ASSISTANT", content: { text: "West answer." } } }] },
       { memoryId: id, actorId: "user-1", sessionId: "sess-1", eventId: "1764000005000#bb01", eventTimestamp: 1764000005, payload: [{ conversational: { role: "USER", content: { text: "West coast question?" } } }] },
     ] });
-    if (p === `${mem}/memoryRecords`) return json({ memoryRecordSummaries: [] });
+    if (p === `${mem}/memoryRecords`) return json({ memoryRecordSummaries: [{ memoryRecordId: "mem-1111111111111111111111111111111111111", content: { text: "West user prefers SMS." }, memoryStrategyId: "facts", namespaces: ["/users/user-1/facts"], createdAt: 1764000020 }] });
   }
   if (region === "sa-east-1") {
     // Records pages of 100 x 16,000 characters (about 1.6 MB each), with a new cursor forever.
@@ -680,8 +680,8 @@ test("POST /v2/import/agentcore translates a fake AWS account, reports what cann
   // The session agent runs on the imported definition and continues the conversation.
   const run = await h.fetch(`/v2/agents/${session.agentId}/runs`, { method: "POST", bearer: a.apiKey, body: JSON.stringify({ prompt: "Thanks!", wait: true }) });
   assert.equal(((await run.json()) as { status: string }).status, "completed");
-  assert.equal(report.created.skills[0]!.slug, "agentcore/memory-support-mem");
-  const skill = (await (await h.fetch("/v2/skills/agentcore/memory-support-mem", { bearer: a.apiKey })).json()) as { files: Record<string, string> };
+  assert.match(report.created.skills[0]!.slug, /^agentcore\/memory-support-mem-[0-9a-f]{16}$/, "the slug carries a digest of the source memory ARN");
+  const skill = (await (await h.fetch(`/v2/skills/${report.created.skills[0]!.slug}`, { bearer: a.apiKey })).json()) as { files: Record<string, string> };
   assert.ok(Object.values(skill.files).join("\n").includes("User lives in Lisbon and ships to Porto."));
   const retrieved = await h.fetch("/agentcore/memories/support_mem-AbCdEf1234/retrieve", { method: "POST", bearer: a.apiKey, body: JSON.stringify({ namespace: "/users/user-1/facts", searchCriteria: { searchQuery: "how to contact by email" } }) });
   assert.equal(((await retrieved.json()) as { memoryRecordSummaries: Array<{ content: { text: string } }> }).memoryRecordSummaries[0]!.content.text, "User prefers email over phone.");
@@ -785,11 +785,19 @@ test("importer: two AWS sources with the same memory name, actor and session imp
   const history = async (agentId: string) => ((await (await h.fetch(`/v2/agents/${agentId}/history?after=0&limit=50`, { bearer: c.apiKey })).json()) as { messages: Array<{ content: { text?: string } }> }).messages.map((m) => m.content.text);
   assert.equal((await history(e.agentId!))[0], "Where is order 42?");
   assert.deepEqual(await history(w.agentId!), ["West coast question?", "West answer."]);
+  // Same memory name, different sources: two skills, neither replacing the other.
+  const eSkill = (east as Report & { created: { skills: Array<{ slug: string }> } }).created.skills[0]!.slug;
+  const wSkill = (west as Report & { created: { skills: Array<{ slug: string }> } }).created.skills[0]!.slug;
+  assert.notEqual(eSkill, wSkill);
+  const files = async (slug: string) => Object.values(((await (await h.fetch(`/v2/skills/${slug}`, { bearer: c.apiKey })).json()) as { files: Record<string, string> }).files).join("\n");
+  assert.ok((await files(eSkill)).includes("User lives in Lisbon") && !(await files(eSkill)).includes("West user"));
+  assert.ok((await files(wSkill)).includes("West user prefers SMS") && !(await files(wSkill)).includes("Lisbon"));
   // Re-importing the same source stays idempotent.
   const westAgain = await run("us-west-2");
   assert.equal(westAgain.created.sessions[0]!.key, w.key);
   assert.equal(westAgain.created.sessions[0]!.agentId, w.agentId);
   assert.equal(westAgain.created.sessions[0]!.alreadyImported, true);
+  assert.equal((westAgain as Report & { created: { skills: Array<{ slug: string }> } }).created.skills[0]!.slug, wSkill, "re-importing a source writes the same skill");
   // eu-west-1 serves a memory with east's id from another account: refused, nothing merged.
   const eu = await run("eu-west-1");
   assert.deepEqual(eu.errors.map((x) => [x.step, x.type]), [["memory support_mem-AbCdEf1234", "SourceCollision"]]);
