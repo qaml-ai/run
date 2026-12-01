@@ -418,7 +418,7 @@
       "feature": "workspaces",
       "default": "cloudflare when the camelFS DO and bucket are bound and CAMELFS_URL is unset",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "cloudflare (native) or http (an external camelfsd)",
+      "note": "cloudflare (native) or http (an external camelfsd). Limited networking (an agent's network policy) needs cloudflare",
       "production": {
         "api": {
           "required": true
@@ -1775,7 +1775,7 @@
       "feature": "tests",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#tests-only",
-      "note": "Local camelfs daemon instead of the container"
+      "note": "Local camelfs daemon instead of the container. Set, it refuses limited-network VMs (501 network_policy_unsupported)"
     },
     {
       "name": "CAMELFS_CONTAINER_TOKEN",
