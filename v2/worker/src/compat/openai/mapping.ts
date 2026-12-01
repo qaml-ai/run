@@ -614,10 +614,13 @@ export class ItemBuilder {
   private readonly calls = new Map<string, BuiltItem>();
   private lastTurn: string | null = null;
 
-  constructor(
-    private readonly functionNames: Set<string>,
-    private readonly mcpLabels: Set<string>,
-  ) {}
+  private readonly functionNames: Set<string>;
+  private readonly mcpLabels: Set<string>;
+
+  constructor(functionNames: Set<string>, mcpLabels: Set<string>) {
+    this.functionNames = functionNames;
+    this.mcpLabels = mcpLabels;
+  }
 
   /** The id the next item of `turnId` will get (the event stream names a message before it is committed). */
   nextId(turnId: string): { id: string; index: number } {

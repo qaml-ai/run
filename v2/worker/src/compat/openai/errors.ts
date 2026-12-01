@@ -17,15 +17,18 @@ export type OpenAIErrorType =
   | "server_error";
 
 export class OpenAICompatError extends Error {
-  constructor(
-    readonly status: number,
-    readonly type: OpenAIErrorType,
-    message: string,
-    readonly code: string | null = null,
-    readonly param: string | null = null,
-  ) {
+  readonly status: number;
+  readonly type: OpenAIErrorType;
+  readonly code: string | null;
+  readonly param: string | null;
+
+  constructor(status: number, type: OpenAIErrorType, message: string, code: string | null = null, param: string | null = null) {
     super(message);
     this.name = "OpenAICompatError";
+    this.status = status;
+    this.type = type;
+    this.code = code;
+    this.param = param;
   }
 }
 

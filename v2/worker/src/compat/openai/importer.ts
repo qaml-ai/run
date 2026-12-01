@@ -28,8 +28,13 @@ const IMPORT_CHUNK = 400;
 const SUPPORTED_TOOL_TYPES = new Set(["function", "mcp", "web_search", "tool_search", "programmatic_tool_calling"]);
 
 class UpstreamError extends Error {
-  constructor(readonly status: number, readonly what: string) {
+  readonly status: number;
+  readonly what: string;
+
+  constructor(status: number, what: string) {
     super(`OpenAI answered HTTP ${status} for ${what}`);
+    this.status = status;
+    this.what = what;
   }
 }
 

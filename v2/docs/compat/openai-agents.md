@@ -12,7 +12,9 @@ client = OpenAI(base_url="https://run.camelai.com/openai/v1", api_key=os.environ
 ```
 
 The contract is the SDK's own types (`openai` 7.66.0, `resources/beta/agents/**`). The E2E test
-(`v2/tests/openai-agents-compat.test.ts`) drives that SDK against the worker. Code: `v2/worker/src/compat/openai/`
+(`v2/tests/openai-agents-compat.test.ts`) drives that SDK against the worker. With `OPENAI_PYTHON` set to a Python
+that has `openai` 3.61.0 installed, it also runs `tests/fixtures/openai-agents-python-smoke.py`, which streams a turn
+with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/`
 (`routes.ts`, `mapping.ts`, `stream.ts`, `importer.ts`, `errors.ts`). The customer guide is
 `docs/guides/migrate-from-openai-agents.md`.
 

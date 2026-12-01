@@ -4,7 +4,7 @@
  * api.openai.com (the key never reaches SQLite, logs, responses or any other host).
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { Miniflare } from "miniflare";
 import OpenAI from "openai";
 
@@ -383,6 +384,18 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     for (const type of ["agent.session.turn.created", "agent.session.turn.item.done", "agent.session.turn.completed", "agent.session.idle"]) {
       assert.ok(seen.includes(type), `${type} in ${seen.join(",")}`);
     }
+  });
+
+  await t.test("the Python SDK (when OPENAI_PYTHON names a python with openai installed)", { skip: !process.env.OPENAI_PYTHON }, async () => {
+    const { stdout: out } = await promisify(execFile)(process.env.OPENAI_PYTHON!, [join(ROOT, "tests/fixtures/openai-agents-python-smoke.py")], {
+      env: { ...process.env, CAMELRUN_BASE: base, CAMELRUN_KEY: keyA },
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    const seen = JSON.parse(out.trim().split("\n").pop()!) as { calls: unknown[]; text: string; items: string[] };
+    assert.deepEqual(seen.calls, [{ a: 2, b: 3 }]);
+    assert.match(seen.text, /add=/);
+    assert.ok(seen.items.includes("function_call") && seen.items.includes("function_call_output"), seen.items.join(","));
   });
 
   await t.test("tenant isolation: another tenant's key sees none of it", async () => {
