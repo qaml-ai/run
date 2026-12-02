@@ -225,10 +225,15 @@ export function DefinitionSheet({
   const invalid = spendInvalid || serversInvalid;
 
   // Anything typed or picked is an edit: Escape, a click outside and the close button ask before dropping it.
-  const dirty = name !== startSlug || !!fromAgent || serversTouched || model !== (cfg.model ?? "")
-    || instructions.trim() !== (cfg.instructions ?? "").trim() || !sameItems(builtins, startTools)
-    || spend.trim() !== startSpend || keySet.trim() !== (cfg.keyScope ?? "");
-  const guard = useSheetGuard(dirty, onClose, mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : "Your new definition hasn't been saved.");
+  const edited = !!fromAgent || serversTouched || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
+    || !sameItems(builtins, startTools) || spend.trim() !== startSpend || keySet.trim() !== (cfg.keyScope ?? "");
+  const dirty = name !== startSlug || edited;
+  const guard = useSheetGuard(
+    dirty,
+    onClose,
+    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : "Your new definition hasn't been saved.",
+    { busy },
+  );
 
   /** Opening Advanced at the foot of a long form scrolls it up, so what opened is in view. */
   function openAdvanced(open: boolean) {
@@ -386,7 +391,7 @@ export function DefinitionSheet({
               {conflict ? (
                 <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">
                   A definition named {conflict.slug} already exists.{" "}
-                  <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => onEdit(conflict)}>Edit it</button>
+                  <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => (edited ? guard.confirm(() => onEdit(conflict)) : onEdit(conflict))}>Edit it</button>
                 </p>
               ) : checked && !name ? (
                 <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">Give it a name.</p>

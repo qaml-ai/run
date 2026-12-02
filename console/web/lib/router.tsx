@@ -114,6 +114,8 @@ export function useNavigationGuard(when: boolean, { allows, ...copy }: GuardCopy
       get description() { return latest.current.copy.description; },
       blocks: to => !latest.current.allows?.(to),
     };
+    // A page can tidy its address with replaceState (agents?new=1, a filter): a blocked Back puts back this one.
+    lastUrl = here();
     guards.add(guard);
     const beforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
