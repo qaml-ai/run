@@ -6,6 +6,7 @@ import { SetupBand } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
 import { DocsLink } from "@/components/info-tip";
 import { onStarterCredit, STARTER_MODEL } from "@/components/billing-banner";
+import { AGENT_IS, AGENT_PATTERNS_SHORT } from "@/lib/agents";
 import { type AgentSummary, type Billing } from "@/lib/api";
 import { type DocsPage } from "@/lib/docs";
 import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
@@ -16,11 +17,10 @@ import { CallFromCode, CreateKey, Playground, RunResult, usePlayground } from ".
 type StepId = "try" | "key" | "code";
 const ORDER: StepId[] = ["try", "key", "code"];
 /**
- * The band's sentence on what an agent is, to the rule New agent and the Agents intro follow: one ongoing conversation
- * with its own memory and files; one per job, or one per user or ticket when each needs its own memory. Short enough
- * to stay two lines in the band.
+ * The band's sentences on what an agent is, in the console's one wording (`lib/agents.ts`), the patterns in their short
+ * form so the band stays two lines.
  */
-const AGENT_LINE = "An agent is one ongoing conversation with its own memory and files. Make one per job, or one for each user or ticket.";
+const AGENT_LINE = `${AGENT_IS} ${AGENT_PATTERNS_SHORT}`;
 /** While step 3 is open and waiting, its steps refresh this often. */
 const WAIT_POLL_MS = 3_000;
 

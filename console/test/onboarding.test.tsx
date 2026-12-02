@@ -357,9 +357,9 @@ describe("Get started page", () => {
     expect(location.pathname).toBe("/console/start");
     expect(screen.getByRole("heading", { level: 1, name: "Run your first agent" })).toBeTruthy();
     expect(screen.getByText("GET STARTED · STEP 1 OF 3")).toBeTruthy();
-    // What an agent is: one ongoing conversation; one per job, or one per user or ticket.
+    // What an agent is, in the console's one wording (lib/agents.ts), its patterns in the short form.
     expect(screen.getByText(
-      "An agent is one ongoing conversation with its own memory and files. Make one per job, or one for each user or ticket.",
+      "An agent is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket.",
     )).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: true })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Create an API key/ })).toBeTruthy();

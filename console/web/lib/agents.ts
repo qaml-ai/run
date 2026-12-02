@@ -6,6 +6,8 @@ import type { Channel } from "@/lib/api";
  */
 export const AGENT_IS = "An agent is one ongoing conversation with its own memory and files.";
 export const AGENT_PATTERNS = "Make one per job, or one per user or ticket when each needs its own memory.";
+/** The same two patterns where the full sentence would wrap to a third line (Get started's band). */
+export const AGENT_PATTERNS_SHORT = "Make one per job, or one per user or ticket.";
 
 /**
  * The agent a channel's "Send a test message" runs on: `ch_<channel>_console-test_<hash>` (adapterAgentKey in
