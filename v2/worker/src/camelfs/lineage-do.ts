@@ -276,7 +276,7 @@ export const VM_BOOT_PHASES = [
   "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
   "execReadyMs", // double14: container.start to the first exec (the platform's own start)
   "mountMs", // double15: the daemon's mount (a pool hit also binds its slot here)
-  "outboxFlushMs", // double16
+  "containerHopMs", // double16: reaching the container DO (its creation, when not pretouched), inside containerStartMs
   "poolClaimMs", // double17
   "admitVmMs", // double18
   "parallelMs", // double19: wall time of the lease, flush, claim/start and admission step

@@ -65,15 +65,18 @@ replaced. The platform pays it: a pooled container is not VM time for any tenant
 A boot that does not claim a pool slot (a miss, the pool off, or a limited-network VM) used to run its steps one after
 another: admission, the outbox flush to R2, the lease, the pool claim, the VM's admission, and then `/mount`, which first
 created the container's Durable Object, started the container and only then mounted. On the pilot with the pool off,
-a cold boot now takes about 0.5 s more than the container start itself (2026-12-02 numbers are in the PR):
+a cold boot took 0.79 s at p50 and 1.14 s at p95 on 2026-12-02 (15 boots; limited-network: 0.83 s and 1.18 s), against
+1.46 s and 1.71 s before (limited-network: 1.96 s and 2.67 s):
 
 - **The container starts first.** `prestartContainer` (`CamelfsContainerDO.prestart`) binds the container to its VM,
   under its network policy, and starts it, while the VM's admission runs. `/mount` then finds it running
   (`prestarted`, no second binding). A refused VM's container is destroyed: it was never mounted.
-- **A unique-id container object.** The first call to an `idFromName` Durable Object waits for a global check that no
-  such object exists: 360-940 ms on the pilot, longer than the container start. A cold-booted VM's container is a
-  `newUniqueId()` object, and its VM id carries that id (`vm_<lineage>_u<64 hex>`, `containerObjectIdForVm`). A
-  lineage whose VM id would be longer than the daemon's 128 characters keeps the named object (`vm_<lineage>_<16 hex>`).
+- **The container object exists ahead of time.** The first call into a container Durable Object that does not exist
+  yet took 360-940 ms on the pilot, longer than the container start (a `newUniqueId()` object took as long, so it is
+  the object's creation, not the name lookup). A lineage creates its next cold boot's container object after it is
+  created and after each cold boot (`pretouchNextContainer` → `CamelfsContainerDO.pretouch`: nothing starts, nothing is
+  bound, it costs nothing idle), and the next cold boot takes that VM id once. A pretouched object minutes old still
+  takes about 300 ms on its first call (p50, pilot); `containerPretouched` in `camelfs_vm_boot` says which boots had one.
 - **No flush on the boot path.** The blob gateway asks the lineage for each blob (`readOwnedBlob`), and gets its bytes
   back when it is not in R2 yet (or is hot), so the outbox flush runs in the background.
 - **Limited networking.** The interception CA is installed by the container's readiness probe itself (`EGRESS_CA_PROBE`:
@@ -81,7 +84,7 @@ a cold boot now takes about 0.5 s more than the container start itself (2026-12-
   daemon's `/healthz` is polled while that probe runs.
 
 The `vm_boot` point carries the phases in `double12`.. (`VM_BOOT_PHASES` in `lineage-do.ts`: `containerStartMs`,
-`containerBootMs`, `execReadyMs`, `mountMs`, `outboxFlushMs`, `poolClaimMs`, `admitVmMs`, `parallelMs`,
+`containerBootMs`, `execReadyMs`, `mountMs`, `containerHopMs`, `poolClaimMs`, `admitVmMs`, `parallelMs`,
 `admissionMs`), since production logs are sampled:
 
 ```sql
