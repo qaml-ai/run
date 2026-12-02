@@ -606,6 +606,92 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     }
   });
 
+  await t.test("an open event stream that settles a turn keeps updates made while it was open (#1446)", async () => {
+    const session = await agents.sessions.create({ agent_id: agentId, environment: { type: "none" }, metadata: { stage: "before" } });
+    const controller = new AbortController();
+    // The stream reads the session once, here, and holds that copy.
+    const events = await agents.sessions.events.stream(session.id, {}, { signal: controller.signal });
+    const seen: string[] = [];
+    const reading = (async () => {
+      try {
+        for await (const ev of events) {
+          seen.push(ev.type);
+          if (ev.type === "agent.session.idle" && seen.includes("agent.session.turn.completed")) break;
+        }
+      } catch {
+        // aborted
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 300));
+    // While it is open: a $1 cap, new metadata, and a message under an idempotency key (kept in the session).
+    await agents.sessions.update(session.id, { spend_control: { limit: 1 }, metadata: { stage: "after" } });
+    const message = { type: "agent.session.input.message" as const, input: [{ role: "user" as const, content: [{ type: "input_text" as const, text: "Settle me" }] }] };
+    await agents.sessions.events.create(session.id, { events: [message], "Idempotency-Key": "settle-msg-1" });
+    // The turn ends: the stream records its cost.
+    await Promise.race([reading, new Promise((r) => setTimeout(r, 30_000))]);
+    controller.abort();
+    assert.ok(seen.includes("agent.session.turn.completed"), seen.join(","));
+    await new Promise((r) => setTimeout(r, 500));
+    const after = await agents.sessions.retrieve(session.id);
+    assert.equal(after.spend_control.limit, 1, "the cap set while the stream was open survives its cost record");
+    assert.deepEqual(after.metadata, { stage: "after" });
+    // The idempotency key survives too: a retry of the message is accepted, not applied again.
+    await agents.sessions.events.create(session.id, { events: [message], "Idempotency-Key": "settle-msg-1" });
+    await new Promise((r) => setTimeout(r, 500));
+    const turns = [];
+    for await (const turn of agents.sessions.turns.list(session.id)) turns.push(turn);
+    assert.equal(turns.length, 1, "one turn for one idempotency key");
+    // A second stream settles the same run again: its cost is counted once.
+    const usage = (await waitFor(() => agents.sessions.retrieve(session.id), (s) => s.status === "idle")).spend_control.consumed;
+    const again = new AbortController();
+    const second = await agents.sessions.events.stream(session.id, {}, { signal: again.signal });
+    void (async () => {
+      try {
+        for await (const _ of second) {
+          // nothing
+        }
+      } catch {
+        // aborted
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 500));
+    again.abort();
+    const final = await agents.sessions.retrieve(session.id);
+    assert.equal(final.spend_control.consumed, usage);
+    assert.equal(final.spend_control.limit, 1);
+    await agents.sessions.delete(session.id);
+  });
+
+  await t.test("sessions.list pages past a full storage page, unfiltered and by metadata (#1446)", async () => {
+    const agent = await agents.create({ model: "mock/default", name: "pager" });
+    const make = (grp: string) => agents.sessions.create({ agent_id: agent.id, environment: { type: "none" }, metadata: { grp } });
+    // 101 sessions in creation order: two "a", 98 "b", then one more "a" past the first storage page of 100.
+    const first = [await make("a"), await make("a")];
+    for (let i = 0; i < 98; i += 14) await Promise.all(Array.from({ length: Math.min(14, 98 - i) }, () => make("b")));
+    await new Promise((r) => setTimeout(r, 5));
+    const last = await make("a");
+    const page1 = await agents.sessions.list({ agent_id: agent.id, limit: 100, order: "asc" });
+    assert.equal(page1.data.length, 100);
+    assert.equal(page1.has_more, true, "row 101 exists");
+    assert.ok(page1.hasNextPage());
+    const page2 = await page1.getNextPage();
+    assert.deepEqual(page2.data.map((s) => s.id), [last.id]);
+    assert.equal(page2.has_more, false);
+    const seen: string[] = [];
+    for await (const s of agents.sessions.list({ agent_id: agent.id, limit: 100 })) seen.push(s.id);
+    assert.equal(seen.length, 101, "the SDK iterator reaches every session");
+    // Filtered: the next match is beyond the storage page the first page ended in.
+    const f1 = await agents.sessions.list({ agent_id: agent.id, limit: 2, order: "asc", metadata: { grp: "a" } });
+    assert.deepEqual(f1.data.map((s) => s.id).sort(), first.map((s) => s.id).sort());
+    assert.equal(f1.has_more, true, "a third match exists past the storage page");
+    const f2 = await f1.getNextPage();
+    assert.deepEqual(f2.data.map((s) => s.id), [last.id]);
+    assert.equal(f2.has_more, false);
+    const matches: string[] = [];
+    for await (const s of agents.sessions.list({ agent_id: agent.id, limit: 2, metadata: { grp: "a" } })) matches.push(s.id);
+    assert.equal(matches.length, 3);
+  });
+
   await t.test("the Python SDK (when OPENAI_PYTHON names a python with openai installed)", { skip: !process.env.OPENAI_PYTHON }, async () => {
     const { stdout: out } = await promisify(execFile)(process.env.OPENAI_PYTHON!, [join(ROOT, "tests/fixtures/openai-agents-python-smoke.py")], {
       env: { ...process.env, CAMELRUN_BASE: base, CAMELRUN_KEY: keyA },
@@ -935,7 +1021,14 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     const files = filesUnder(persist);
     assert.ok(files.length > 0, "Durable Object storage was persisted");
     for (const f of files) {
-      const bytes = readFileSync(f);
+      let bytes: Buffer;
+      try {
+        bytes = readFileSync(f);
+      } catch (err) {
+        // An object that closed meanwhile removes its SQLite -shm/-wal file: a file that is gone holds no key.
+        if ((err as NodeJS.ErrnoException).code === "ENOENT" && /\.sqlite-(shm|wal)$/.test(f)) continue;
+        throw err;
+      }
       assert.ok(!bytes.includes("IMPORTKEY"), `the key is not in ${f}`);
       assert.ok(!bytes.includes("WRONGKEY"), `the rejected key is not in ${f}`);
     }
