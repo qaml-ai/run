@@ -45,9 +45,9 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 
 | Tool | Inputs | Result |
 | --- | --- | --- |
-| `browser_open` | `url?`, `engine?` (`kitesurf` / `chromium`), `name?`, `viewport?` `{width,height}`, `deviceScaleFactor?`, `mobile?`, `userAgent?`, `colorScheme?`, `profile?`, `ephemeral?` (default false), `idleTimeoutSeconds?` (30-1200, default 600) | session id and the page's snapshot |
+| `browser_open` | `url?`, `engine?` (`kitesurf` / `chromium`), `name?`, `viewport?` `{width,height}`, `deviceScaleFactor?`, `mobile?`, `userAgent?`, `colorScheme?`, `profile?`, `ephemeral?` (default false), `idleTimeoutSeconds?` (30-1200, default 300) | session id and the page's snapshot |
 | `browser_close` | `session?`, `saveProfile?` | closed, profile saved |
-| `browser_sessions` | `deleteProfile?` | open and recent sessions, saved profiles, the limit |
+| `browser_sessions` | `deleteProfile?` | open and recent sessions (an open one's `idleClosesInSeconds` and `expiresAt`, its 4-hour maximum lifetime), saved profiles, the limit |
 | `browser_snapshot` | `session?`, `ref?` (a subtree), `offset?`, `maxChars?` | the accessibility snapshot |
 | `browser_click` | `ref`, `doubleClick?`, `button?`, `modifiers?`, `force?` | result + page changes |
 | `browser_type` | `ref`, `text`, `clear?`, `submit?`, `slowly?` | keyboard input, as a person types |
@@ -80,8 +80,8 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 - The agent's Durable Object holds the browser's connection only while it is being used: the connection closes when a
   run ends and after 30 seconds without a browser call, and nothing pings it, so an open session does not keep the
   object awake between turns. The next browser call reconnects, and sets the viewport and emulation again.
-- **Chromium** sessions are Browser Run sessions acquired with a keep-alive equal to the idle timeout (at most Browser
-  Run's 20 minutes; every command renews it). A reconnect goes to the same Browser Run session by id and resumes it:
+- **Chromium** sessions are Browser Run sessions acquired with Browser Run's longest keep-alive (20 minutes; every
+  command renews it); camelRun closes them at their own idle timeout, so Browser Run's close is only the backstop. A reconnect goes to the same Browser Run session by id and resumes it:
   tabs, cookies, form input and page state are where they were (the result says `resumed`).
 - **Kitesurf** sessions exist only while connected: Browser Run's CDP endpoint is the only way in, with no keep-alive
   and no reconnecting by session id. So **a Kitesurf session is rebuilt between turns** (and after 30 seconds without a
@@ -92,11 +92,20 @@ to snapshot again. Long pages are paged (`offset`); same-origin frames and open 
 - **Your own CDP browser** (`browser: { provider: "cdp" }`): as Kitesurf, unless the reconnect finds the session's tab
   again.
 - Sessions outlive the run that opened them: in a chat, where each user message is its own run, the browser is still
-  there on the next turn. They close on `browser_close`, after `idleTimeoutSeconds` unused (default 600; the alarm
-  reaps them), and when the agent is deleted. `ephemeral: true` opts a session into also closing when the run that
-  opened it ends.
-- An agent may have `browser.maxSessions` open at once (default 3, at most 10); one more is `browser_session_limit`,
-  naming the open ones.
+  there on the next turn. They close on `browser_close`, after `idleTimeoutSeconds` unused (default 300, from 30 to
+  1200; the agent's `browser.idleTimeoutSeconds` sets its default; the alarm reaps them), 4 hours after they opened
+  however busy (`SESSION_LIMITS.maxLifetimeMs`), and when the agent is deleted. `ephemeral: true` opts a session into
+  also closing when the run that opened it ends. `browser_live_view` raises the session's idle timeout to the link's
+  lifetime, up to 20 minutes, so it stays open while a person works in it.
+- A session past its 4 hours is closed by the alarm or, at the latest, by the next call on it, which fails with
+  `410 browser_session_expired` (as does every later one): it is never reopened behind the agent's back. Open a new one
+  (with the same `profile` to keep a login).
+- An agent may have `browser.maxSessions` open at once (default 3, at most 10); one more is `429
+  browser_session_limit`, naming the open ones.
+- An account may have 20 Chromium sessions open at once across all its agents (an operator can change it per account:
+  `browserSessionLimit` on `PATCH /v2/admin/ops/account`). One more is `429 browser_session_limit`, naming the
+  account's limit. Kitesurf sessions and your own CDP browser are not counted. The count is kept in the account's
+  TenantDO and freed when a session closes, however it closes.
 
 ## Engines
 
@@ -114,7 +123,7 @@ Measured against production Browser Run on 2026-12-01 (the smoke test, `v2/scrip
 | dialogs (alert, confirm, prompt) | no (the page's `alert()` is not implemented) | yes |
 | Live View and handoff | no (`browser_engine_unsupported`) | yes |
 | state between turns (connection closed) | rebuilt from cookies, localStorage, URL and tabs; in-page state lost | resumed, in-page state kept |
-| price | $0 (beta) | $0.09 per browser-hour |
+| price | $0 (beta), while connected | $0.12 per browser-hour, open to close |
 
 Interactive Kitesurf sessions need the deployment's `BROWSER_RUN_ACCOUNT_ID` and the secret `BROWSER_RUN_API_TOKEN`
 (an account API token with only the Browser Run Write permission); `npm run check:config` lists both. Without them `browser_open` on Kitesurf is
@@ -190,10 +199,22 @@ they answer. The link is a credential: anyone who has it can use the browser unt
 
 ## Billing
 
-Browser time is billed per session from the time Browser Run records for it (its start and end), on the same price
-table as the one-shot tools: Chromium $0.09 per browser-hour, Kitesurf $0 in beta, your own browser $0 (you pay your
-vendor). A session is billed by wall time while it is open, idle time included, until it is closed or its idle timeout
-closes it, so close sessions you are done with. The charge settles when the session closes: a `browser_close` the
+An open browser is billed until it closes; it closes after 5 idle minutes (configurable up to 20) or 4 hours.
+
+Prices are the one-shot tools': Chromium $0.12 per browser-hour, metered to the millisecond with no minimum; Kitesurf
+$0 while Cloudflare has not priced it; your own browser $0 (you pay your vendor). A session is billed at the price when
+it opened (the rate is kept on the session), so a price change never reprices a session that is already open.
+
+- **Chromium**: from the start and end Browser Run records for the session, idle time included, so close sessions you
+  are done with.
+- **Kitesurf**: only while connected. Its browser is torn down after 30 s without a browser call and between turns,
+  then rebuilt; each connection is a span from connect to teardown, and the session is billed on their sum, not on the
+  wall time it was open.
+- **Your own CDP browser**: recorded at the wall time it was open, at $0.
+
+A session's `usage.tool_recorded` event (and its settlement note) says how it closed (`closedBy`: `close`, `idle`,
+`run_end`, `agent_delete` or `max_lifetime`) and `idleMs`, its open time with no browser call in flight. The charge
+settles when the session closes: a `browser_close` the
 agent calls joins that run's usage (`browserCalls`, `browserMs`, `browserUsd`); a close outside a run (the idle
 reaper, an ephemeral session at run end, agent delete) is the agent's own settlement on the account, never added to
 another run that happens to be active. If Browser Run has not reported the end after a few minutes,
@@ -222,7 +243,7 @@ account the Worker deploys to, with no other permissions or zones, and create it
 
 What each engine needs:
 
-- **Chromium sessions**: the `BROWSER` binding only. Billed at $0.09 per browser-hour.
+- **Chromium sessions**: the `BROWSER` binding only. Billed at $0.12 per browser-hour.
 - **Kitesurf sessions**: `BROWSER_RUN_ACCOUNT_ID` and `BROWSER_RUN_API_TOKEN` (Kitesurf sessions exist only on Browser
   Run's CDP endpoint, which takes an API token; the binding has none). Free in beta. Without the two settings,
   `browser_open` on Kitesurf fails with `browser_engine_unsupported`, naming what is missing, and the Worker logs

@@ -495,7 +495,8 @@ pages for current rates.
   providers bill your key with them.
 - **Models**: your provider accounts.
 - **Limits**: a tenant's concurrent agents, rate limit and monthly cap are set per tenant (`POST /v2/tenants` takes
-  `concurrencyLimit`, `rateLimitRpm`, `monthlyCapUsd`). Containers have account-level instance limits; raise them
+  `concurrencyLimit`, `rateLimitRpm`, `monthlyCapUsd`); open Chromium browser sessions are capped at 20 per tenant
+  (`browserSessionLimit` on `PATCH /v2/admin/ops/account`). Containers have account-level instance limits; raise them
   with Cloudflare if many workspaces run at once.
 
 ## Upgrades

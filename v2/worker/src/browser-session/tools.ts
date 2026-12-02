@@ -64,14 +64,14 @@ export const SESSION_TOOL_SCHEMAS: LlmToolSchema[] = [
         colorScheme: { type: "string", enum: ["light", "dark"] },
         profile: { type: "string", description: "Named profile: its saved cookies and localStorage are loaded now and saved when the session closes (logins that survive between sessions)" },
         ephemeral: { type: "boolean", description: "Close the session when this run ends (default false: the session is kept across runs until browser_close or its idle timeout)" },
-        idleTimeoutSeconds: { type: "number", description: "Close after this long unused (30-1200, default 600)" },
+        idleTimeoutSeconds: { type: "number", description: "Close after this long unused (30-1200, default 300). Every session also closes 4 hours after it opened" },
         timeoutMs,
       },
     },
   },
   {
     name: "browser_close",
-    description: "Close a browser session (saving its profile, if it has one). Sessions stay open across runs until closed or idle for their timeout, and browser time is billed until then: close one you are done with.",
+    description: "Close a browser session (saving its profile, if it has one). Sessions stay open across runs until closed, idle for their timeout, or 4 hours old, and an open browser is billed until it closes: close one you are done with.",
     parameters: { type: "object", properties: { session, saveProfile: { type: "boolean", description: "Save the profile (default true when the session has one)" } } },
   },
   {

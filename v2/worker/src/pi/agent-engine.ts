@@ -1210,8 +1210,9 @@ export class PiAgentEngine {
         model: `browser:${usage.engine}`,
       });
     }
-    // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed.
-    const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms);
+    // A tenant's own (cdp) browser is the tenant's cost: recorded, never billed. A session is billed at the rate it
+    // opened at (captured on its row), never at a price set while it was open.
+    const priceUsd = ms === undefined || usage.billing !== "platform" ? 0 : browserCostUsd(usage.engine, ms, session?.usdPerHour);
     const fields = {
       kind: "browser",
       model: `browser:${usage.engine}`,
@@ -1241,7 +1242,7 @@ export class PiAgentEngine {
           outputTokens: 0,
           vmMs: 0,
           costUsd: priceUsd,
-          note: `Browser (${usage.engine}, ${ms} ms) ${cfg.key} (${cfg.id})`,
+          note: `Browser (${usage.engine}, ${ms} ms${session ? `, session closed by ${session.closedBy}, ${session.idleMs} ms idle` : ""}) ${cfg.key} (${cfg.id})`,
           agentId: cfg.id,
           ...(tracker?.actor ? { actor: tracker.actor } : {}),
         },
@@ -1262,7 +1263,8 @@ export class PiAgentEngine {
   /**
    * An interactive session's one `usage.tool_recorded` browser event, sent when its time is billed at close wherever that
    * is (the opening run, a later run, the idle reaper, the opening run's end, agent delete), on the identity stored when
-   * it opened: `runId` is the opening run, `closedInRunId` a later run it closed in, `closedBy` how it closed. Its id is
+   * it opened: `runId` is the opening run, `closedInRunId` a later run it closed in, `closedBy` how it closed, `idleMs`
+   * its open time with no action in flight. Its id is
    * the one a close in the opening run always had (`evt_usage_browser_session%3A<id>_0_<openingRunId>`), so a retried
    * bill or delivery is one event. A session opened by a run without an actor sends none, as that run's model responses.
    */
@@ -1281,6 +1283,7 @@ export class PiAgentEngine {
         ...(identity.keyScope ? { keyScope: identity.keyScope } : {}),
         ...fields,
         closedBy: session.closedBy,
+        idleMs: session.idleMs,
         cost: { usd: fields.costUsd, source: "catalog" },
       },
       {

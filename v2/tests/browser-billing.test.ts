@@ -9,12 +9,20 @@ import { CamelRun } from "../sdk/src/index.ts";
 import { BROWSER_PRICE_USD_PER_HOUR, browserCostUsd, browserMarkdown, type BrowserEnv, type BrowserUsage } from "../worker/src/browser.ts";
 
 describe("browser billing: prices and reported usage", () => {
-  it("prices Chromium at $0.09 per browser-hour and Kitesurf at $0", () => {
-    assert.deepEqual(BROWSER_PRICE_USD_PER_HOUR, { chromium: 0.09, kitesurf: 0 });
-    assert.equal(browserCostUsd("chromium", 3_600_000), 0.09);
-    assert.equal(browserCostUsd("chromium", 1_000), 0.000025);
+  it("prices Chromium at $0.12 per browser-hour to the millisecond with no minimum, and Kitesurf at $0", () => {
+    assert.deepEqual(BROWSER_PRICE_USD_PER_HOUR, { chromium: 0.12, kitesurf: 0 });
+    assert.equal(browserCostUsd("chromium", 3_600_000), 0.12);
+    // 15 minutes: a quarter of $0.12.
+    assert.equal(browserCostUsd("chromium", 15 * 60_000), 0.03);
+    assert.equal(browserCostUsd("chromium", 30_000), 0.001);
+    assert.equal(browserCostUsd("chromium", 1_000), 0.00003333);
+    // One millisecond is billed as one millisecond (no rounding up to a second or a minute).
+    assert.equal(browserCostUsd("chromium", 1), 0.00000003);
     assert.equal(browserCostUsd("kitesurf", 3_600_000), 0);
+    assert.equal(browserCostUsd("cdp", 3_600_000), 0);
     assert.equal(browserCostUsd("chromium", Number.NaN), 0);
+    // A session's captured rate wins over today's price.
+    assert.equal(browserCostUsd("chromium", 3_600_000, 0.09), 0.09);
   });
 
   it("reports each response's engine and X-Browser-Ms-Used, failed and unreported ones included", async () => {
@@ -65,12 +73,12 @@ describe("browser billing in a run", () => {
     t.after(() => camel.close());
     const agent = await camel.agents.upsert("browser", { model: "mock/default", builtins: ["browser"] });
 
-    // 40 s of Chromium: 40 × $0.000025 = $0.001.
-    const chromium = await agent.run('[CALL:browser_markdown {"url":"https://example.com/a?ms=40000","engine":"chromium"}]');
+    // 30 s of Chromium at $0.12 an hour: $0.001.
+    const chromium = await agent.run('[CALL:browser_markdown {"url":"https://example.com/a?ms=30000","engine":"chromium"}]');
     assert.equal(chromium.status, "completed", JSON.stringify(chromium.error));
     assert.match(chromium.text, /Rendered by chromium/);
     assert.equal(chromium.usage.browserCalls, 1);
-    assert.equal(chromium.usage.browserMs, 40000);
+    assert.equal(chromium.usage.browserMs, 30000);
     assert.equal(chromium.usage.browserUsd, 0.001);
     assert.ok(chromium.usage.costUsd >= 0.001, `costUsd ${chromium.usage.costUsd}`);
 

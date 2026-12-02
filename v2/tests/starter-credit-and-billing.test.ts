@@ -579,8 +579,18 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   await manager.reap();
   await state.drain();
   const after = await tenant.getBillingSummary();
+  // Opened before rates were captured (no usd_per_hour on the row): billed at the $0.09 they opened under.
   assert.equal(after.starterCreditUsd, before.starterCreditUsd - 0.09);
   assert.equal(after.balanceUsd, before.balanceUsd - 0.09);
+
+  // A session that captured $0.12 at open is billed at it: one reported hour, $0.12.
+  state.db.prepare(`INSERT INTO browser_sessions
+    (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at, usd_per_hour)
+    VALUES ('luna-new', 'cloudflare', 'chromium', 'luna-new', 'open', 'luna', '{}', 1000, 1, 1, 1, 0.12)`).run();
+  await manager.reap();
+  await state.drain();
+  const later = await tenant.getBillingSummary();
+  assert.equal(Number((after.starterCreditUsd - later.starterCreditUsd).toFixed(8)), 0.12);
 });
 
 test("standalone compaction settles the Terra request and its original key after a model PATCH", async t => {

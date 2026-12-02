@@ -18,6 +18,7 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { sendOpsAlert } from "./canary.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, reportFundingBlocked, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./browser.ts";
 import {
   compareSlug,
   normalizeAndValidateSkill,
@@ -47,6 +48,11 @@ export interface TenantProfile {
   monthlyCapUsd: number;
   concurrencyLimit: number;
   rateLimitRpm: number;
+  /**
+   * Open Chromium (Browser Run) sessions the tenant may hold across all its agents: the operator-set value, else
+   * `BROWSER_TENANT_SESSION_LIMIT_DEFAULT` (20). `browser_open` past it is `429 browser_session_limit`.
+   */
+  browserSessionLimit: number;
   createdAt: number;
   /**
    * `prepaid` (every self-serve and operator_made tenant): funding is checked before work starts. `internal`: one of
@@ -675,6 +681,13 @@ export class TenantDO extends DurableObject<Env> {
         acquired_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS browser_session_leases (
+        agent_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (agent_id, session_id)
+      );
       CREATE TABLE IF NOT EXISTS rate_buckets (
         bucket_key TEXT PRIMARY KEY,
         tokens REAL NOT NULL,
@@ -782,6 +795,10 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (!profileColumns.some(({ name }) => name === "limits_updated_at")) {
       this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN limits_updated_at INTEGER");
+    }
+    // Browser billing (2026-12-02): null is the default cap (BROWSER_TENANT_SESSION_LIMIT_DEFAULT).
+    if (!profileColumns.some(({ name }) => name === "browser_session_limit")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN browser_session_limit INTEGER");
     }
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS ops_audit (
@@ -944,6 +961,7 @@ export class TenantDO extends DurableObject<Env> {
         created_at: number;
         billing_mode: string | null;
         hard_monthly_cap: number | null;
+        browser_session_limit?: number | null;
       }>(`SELECT * FROM tenant_profile WHERE id = 1`)
       .toArray()[0];
     if (!row) return null;
@@ -956,6 +974,7 @@ export class TenantDO extends DurableObject<Env> {
       monthlyCapUsd: Number(row.monthly_cap_usd),
       concurrencyLimit: Number(row.concurrency_limit),
       rateLimitRpm: Number(row.rate_limit_rpm),
+      browserSessionLimit: row.browser_session_limit === null || row.browser_session_limit === undefined ? BROWSER_TENANT_SESSION_LIMIT_DEFAULT : Number(row.browser_session_limit),
       createdAt: Number(row.created_at),
       billingMode: row.billing_mode === "internal" ? "internal" : "prepaid",
       hardMonthlyCap: Number(row.hard_monthly_cap ?? 0) === 1,
@@ -2839,6 +2858,49 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * A lease on one open Chromium (Browser Run) session of `agentId`, counted against the tenant's
+   * `browserSessionLimit` across all its agents. Answers `ok: false` (nothing taken) at the cap; the same session
+   * asking again refreshes its lease. A lease lapses at `ttlMs` (the session's maximum lifetime plus a grace) if its
+   * release never arrives; every close releases it, and deleting the agent drops all of its leases.
+   */
+  async acquireBrowserSessionLease(agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> {
+    this.ensureSql();
+    const limit = this.readProfileOrNull()?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
+    const now = Date.now();
+    this.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, now);
+    const held = this.ctx.storage.sql
+      .exec(`SELECT 1 FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId)
+      .toArray().length > 0;
+    const open = this.openBrowserSessionCount();
+    if (!held && open >= limit) {
+      console.info(JSON.stringify({ event: "browser_session_limit", tenantId: this.readProfileOrNull()?.id, agentId, open, limit }));
+      return { ok: false, open, limit };
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO browser_session_leases (agent_id, session_id, opened_at, expires_at) VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(agent_id, session_id) DO UPDATE SET expires_at = excluded.expires_at`,
+      agentId, sessionId, now, now + Math.max(0, ttlMs),
+    );
+    return { ok: true, open: this.openBrowserSessionCount(), limit };
+  }
+
+  async releaseBrowserSessionLease(agentId: string, sessionId: string): Promise<void> {
+    this.ensureSql();
+    this.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId);
+  }
+
+  /** The tenant's open Chromium sessions (unexpired leases), across its agents. */
+  async openBrowserSessions(): Promise<{ open: number; limit: number }> {
+    this.ensureSql();
+    this.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, Date.now());
+    return { open: this.openBrowserSessionCount(), limit: this.readProfileOrNull()?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
+  }
+
+  private openBrowserSessionCount(): number {
+    return Number(this.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM browser_session_leases`).one().n);
+  }
+
   async claimTextRun(key: string): Promise<void> {
     if (!this.textRunSchemaReady) {
       this.ctx.storage.sql.exec(`
@@ -3481,7 +3543,7 @@ export class TenantDO extends DurableObject<Env> {
     preacquireRunId?: string;
     /**
      * A compat document written in the same transaction as the index row (a Managed Agents session), with the
-     * resolved agent id at `agentIdField` (`field` or `field.sub`). Refused (409) unless the agent is new.
+     * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
      */
     compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
   }): Promise<{
@@ -3651,12 +3713,7 @@ export class TenantDO extends DurableObject<Env> {
       if (params.compatPut) {
         if (!created) throw new ApiError(409, "agent_exists", `Agent '${params.key}' already exists`);
         const c = params.compatPut;
-        // `agentIdField` is a top-level field (`camelAgentId`) or one level down (`camel.agentId`).
-        const [field, sub] = c.agentIdField.split(".", 2) as [string, string | undefined];
-        const doc = sub === undefined
-          ? { ...c.doc, [field]: agentId }
-          : { ...c.doc, [field]: { ...((c.doc[field] ?? {}) as Record<string, unknown>), [sub]: agentId } };
-        this.compatPutSync(c.namespace, c.id, doc, c.parent);
+        this.compatPutSync(c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
       }
 
       let slotAcquired = false;
@@ -4067,6 +4124,8 @@ export class TenantDO extends DurableObject<Env> {
   async deleteAgentIndex(agentId: string): Promise<void> {
     if (!this.readProfileOrNull()) return;
     this.ctx.storage.sql.exec(`DELETE FROM agents_index WHERE id = ?1`, agentId);
+    // The agent's browser sessions were closed (each releasing its lease); drop any whose release never arrived.
+    this.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE agent_id = ?1`, agentId);
   }
 
   // ---- 6. Repos Directory (`repos`) ----
@@ -6224,6 +6283,8 @@ export class TenantDO extends DurableObject<Env> {
     name?: string;
     billingMode?: BillingMode;
     hardMonthlyCap?: boolean;
+    /** Open Chromium sessions across the tenant's agents; `null` puts it back to the default. */
+    browserSessionLimit?: number | null;
     audit?: { actor: string; reason?: string | null };
   }): Promise<TenantProfile> {
     const profile = this.requireProfile();
@@ -6240,6 +6301,13 @@ export class TenantDO extends DurableObject<Env> {
     const nextName = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : profile.name;
     const nextBilling: BillingMode = input.billingMode === "internal" || input.billingMode === "prepaid" ? input.billingMode : profile.billingMode;
     const nextHard = typeof input.hardMonthlyCap === "boolean" ? input.hardMonthlyCap : profile.hardMonthlyCap;
+    const storedBrowserLimit = this.ctx.storage.sql
+      .exec<{ v: number | null }>(`SELECT browser_session_limit AS v FROM tenant_profile WHERE id = 1`).one().v;
+    const nextBrowserLimit: number | null = input.browserSessionLimit === null
+      ? null
+      : input.browserSessionLimit !== undefined && Number.isInteger(input.browserSessionLimit) && input.browserSessionLimit >= 0
+        ? input.browserSessionLimit
+        : storedBrowserLimit;
 
     const changes: Array<[field: string, oldValue: unknown, newValue: unknown]> = (
       [
@@ -6250,6 +6318,7 @@ export class TenantDO extends DurableObject<Env> {
         ["rate_limit_rpm", profile.rateLimitRpm, nextRpm],
         ["billing_mode", profile.billingMode, nextBilling],
         ["hard_monthly_cap", profile.hardMonthlyCap, nextHard],
+        ["browser_session_limit", storedBrowserLimit, nextBrowserLimit],
       ] as Array<[string, unknown, unknown]>
     ).filter(([, before, after]) => before !== after);
     if (!changes.length) return profile;
@@ -6258,7 +6327,7 @@ export class TenantDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         `UPDATE tenant_profile
          SET name = ?1, tier = ?2, monthly_cap_usd = ?3, concurrency_limit = ?4, rate_limit_rpm = ?5,
-             billing_mode = ?6, hard_monthly_cap = ?7, limits_updated_at = ?8
+             billing_mode = ?6, hard_monthly_cap = ?7, limits_updated_at = ?8, browser_session_limit = ?9
          WHERE id = 1`,
         nextName,
         nextTier,
@@ -6268,6 +6337,7 @@ export class TenantDO extends DurableObject<Env> {
         nextBilling,
         nextHard ? 1 : 0,
         now,
+        nextBrowserLimit,
       );
       this.recordOpsAuditSync(changes.map(([field, oldValue, newValue]) => ({
         action: "update_limits", field, oldValue, newValue,

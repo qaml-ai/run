@@ -1879,6 +1879,7 @@ export async function buildAccountDetail(
       monthly_cap_usd: snapshot.profile.monthlyCapUsd,
       concurrency_limit: snapshot.profile.concurrencyLimit,
       rate_limit_rpm: snapshot.profile.rateLimitRpm,
+      browser_session_limit: snapshot.profile.browserSessionLimit,
       busy_agents: snapshot.busyAgents,
       ...(abuse ? { abuse } : {}),
       ...(funding ? { funding } : {}),
@@ -2496,6 +2497,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       billingMode?: unknown;
       concurrencyLimit?: unknown;
       rateLimitRpm?: unknown;
+      browserSessionLimit?: unknown;
       name?: unknown;
       confirm?: unknown;
       dryRun?: unknown;
@@ -2516,6 +2518,10 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const rateLimitRpm = body.rateLimitRpm !== undefined ? Number(body.rateLimitRpm) : undefined;
     if (rateLimitRpm !== undefined && (!Number.isInteger(rateLimitRpm) || rateLimitRpm < 1)) {
       throw new ApiError(400, "invalid_request", "`rateLimitRpm` must be a positive integer");
+    }
+    const browserSessionLimit = body.browserSessionLimit === null ? null : body.browserSessionLimit !== undefined ? Number(body.browserSessionLimit) : undefined;
+    if (browserSessionLimit !== undefined && browserSessionLimit !== null && (!Number.isInteger(browserSessionLimit) || browserSessionLimit < 0 || browserSessionLimit > 1000)) {
+      throw new ApiError(400, "invalid_request", "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default");
     }
     if (body.hardMonthlyCap !== undefined && typeof body.hardMonthlyCap !== "boolean") {
       throw new ApiError(400, "invalid_request", "`hardMonthlyCap` must be a boolean");
@@ -2555,6 +2561,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       monthlyCapUsd,
       concurrencyLimit,
       rateLimitRpm,
+      browserSessionLimit,
       name: typeof body.name === "string" ? body.name : undefined,
       billingMode,
       hardMonthlyCap,
