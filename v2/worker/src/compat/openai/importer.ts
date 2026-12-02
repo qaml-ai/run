@@ -14,6 +14,7 @@
  * returned, and errors from OpenAI are reported by HTTP status only (OpenAI's error text can echo a masked key).
  */
 import { randomId } from "../../crypto.ts";
+import { isVmSize, vmSizesSupported } from "../../lib/vm-size.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
@@ -291,9 +292,14 @@ function safeParse(s: string): unknown {
   }
 }
 
-function environmentFor(env: Json | undefined, what: string, warnings: string[]): Json {
+function environmentFor(env: Json | undefined, what: string, warnings: string[], sizes: boolean): Json {
   if (!env || env.type === "none") return { type: "none" };
   if (env.type === "openai_hosted") {
+    // The container size carries over where this deployment applies sizes; elsewhere the session runs at the
+    // deployment's instance type, and says so.
+    const size = isVmSize(env.container_size) ? env.container_size : null;
+    const sized = size && sizes ? { container_size: size } : {};
+    if (size && !sizes) warnings.push(`${what}: container_size '${size}' dropped (this deployment does not size VMs); the session runs at its default instance type`);
     if ((Array.isArray(env.files) && env.files.length) || (Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) {
       warnings.push(`${what}: environment files, skills and plugins were not copied`);
     }
@@ -305,10 +311,10 @@ function environmentFor(env: Json | undefined, what: string, warnings: string[])
           `${what}: network access '${network.access}'${network.access === "restricted" ? ` to ${network.allowed_domains.length} domain(s)` : ""} is enforced for the imported session`,
         );
       }
-      return { type: "openai_hosted", network };
+      return { type: "openai_hosted", network, ...sized };
     } catch {
       warnings.push(`${what}: network policy cannot be expressed in camelRun (blocked_domains or an invalid domain); the imported session has no network access`);
-      return { type: "openai_hosted", network: { access: "disabled" } };
+      return { type: "openai_hosted", network: { access: "disabled" }, ...sized };
     }
   }
   warnings.push(`${what}: ${String(env.type)} environment imported as 'none'`);
@@ -467,7 +473,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
           ctx,
           {
             agent: cfg,
-            environment: environmentFor(s.environment as Json | undefined, what, warnings),
+            environment: environmentFor(s.environment as Json | undefined, what, warnings, vmSizesSupported(ctx.env)),
             metadata: s.metadata ?? {},
             ...(spend && typeof spend.limit === "number" ? { spend_control: { limit: spend.limit } } : {}),
           },

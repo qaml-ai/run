@@ -287,6 +287,7 @@ All in the example configs; you only change resource names.
 | `DEFAULT_MODEL` | `azure/gpt-6.1-terra` | The model of agents that name none. Set one your keys serve |
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
+| `CAMELFS_VM_SIZES` | off | `on` starts the workspace of an agent with a `vmSize` (the OpenAI facade's `container_size`) at that size, a Containers custom instance (`small` 1 vCPU, 1 GiB; `medium` 2 vCPU, 4 GiB; `large` 4 vCPU, 12 GiB, 20 GB). Off, a size is `501 vm_size_unsupported` and OpenAI sessions report `container_size: null`. Leave it off on a self-hosted workerd (Docker containers) |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
 | `CAMELFS_PREWARM` | `on` | `off` stops booting a `bash` agent's workspace ahead of its first command (at run start, and when a Managed Agents session is created). Turn it off once the warm pool covers boots (`v2/docs/WARM_SANDBOXES.md`) |
 | `CAMELFS_VM_PREWARM` | on | The older switch: `off` turns both prewarms off |
@@ -490,7 +491,7 @@ pages for current rates.
   containers running all the time; set it to `0` for no idle cost.
 - **Running**: Workers requests and CPU, Durable Object requests and duration, and Containers while a workspace runs,
   billed for the instance type's memory, CPU and disk (`standard-1` by default; `CAMELFS_CONTAINER_INSTANCE` picks
-  another).
+  another; with `CAMELFS_VM_SIZES=on`, an agent's `vmSize` picks its own).
 - **Browser**: Browser Run browser-hours (Kitesurf is free while in beta; Chromium is billed per hour).
 - **Search**: AI Gateway credits for each Cloudflare Web Search (Ceramic is about $0.00025 a search); direct
   providers bill your key with them.

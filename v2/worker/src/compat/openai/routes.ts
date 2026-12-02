@@ -22,6 +22,7 @@ import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredIm
 import { CompatError } from "../anthropic/errors.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
+import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { importFromOpenAI } from "./importer.ts";
@@ -326,9 +327,25 @@ async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string, prefetc
     }
     const stored = prefetched !== undefined ? prefetched : await docGet(ctx, KIND_ENV, env.environment_id);
     if (!stored) throw notFound("environment", env.environment_id);
-    return stored.environment as EnvironmentResource;
+    return withContainerSize(ctx, stored.environment as EnvironmentResource, param);
   }
-  return normalizeHostedEnvironment(env, randomId("env", 12), param, { allowFiles: true });
+  return withContainerSize(ctx, normalizeHostedEnvironment(env, randomId("env", 12), param, { allowFiles: true }), param);
+}
+
+/**
+ * The session's effective `container_size`: the size asked for, else OpenAI's default (`medium`). Each becomes the
+ * session agent's `vmSize`, the size its VM starts at (lib/vm-size.ts). A deployment that cannot size VMs
+ * (`CAMELFS_VM_SIZES` off: a local or self-hosted daemon) refuses an explicit size with a 400, and reports an omitted
+ * one as `null` ("unknown", as OpenAI's type allows): the VM runs at the deployment's instance type.
+ */
+function withContainerSize(ctx: Ctx, env: EnvironmentResource, param: string): EnvironmentResource {
+  if (env.type !== "openai_hosted") return env;
+  const asked = env.container_size as string | null | undefined;
+  if (!vmSizesSupported(ctx.env)) {
+    if (asked) throw unsupported("`container_size` on this camelRun deployment (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)", `${param}.container_size`);
+    return { ...env, container_size: null };
+  }
+  return { ...env, container_size: asked ?? "medium" };
 }
 
 /** The inline `environment.files` of a session create body, ready to write (none for `environment_id` or `none`). */
@@ -1314,6 +1331,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       );
     }
     const resource = normalizeHostedEnvironment(env, randomId("env", 12), "environment");
+    // Checked now (an explicit size on a deployment without sizes is a 400); applied per session, as the session's.
+    withContainerSize(ctx, resource, "environment");
     await docPut(ctx, KIND_ENV, String(resource.id), { environment: resource });
     // Packages and setup commands build once, now: the environment is `pending` until then.
     return json(environmentInfo(resource, await environmentBuild(ctx, resource, { start: true })));

@@ -4,6 +4,7 @@ import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } fr
 import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
+import { isVmSize, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 import type { SandboxEnvironment, SandboxEnvStatus } from "../lib/sandbox-env.ts";
 
 declare global {
@@ -19,6 +20,8 @@ const NETWORK_KEY = "egress-allowed-hosts-v1";
 const STARTED_EGRESS_KEY = "egress-started-v1";
 /** The environment a VM's container boots from ({ envKey, snapshotId }), fixed by `initializeLineage`; absent: bare image. */
 const ENV_BIND_KEY = "env-bound-v1";
+/** The size a VM's container starts at (lib/vm-size.ts), fixed by `initializeLineage`; absent: CAMELFS_CONTAINER_INSTANCE. */
+const SIZE_BIND_KEY = "size-bound-v1";
 /** An environment holder's row (`environmentEnsure`): one per (account, environment). */
 const ENV_HOLDER_KEY = "env-holder-v1";
 /** The install's own deadline inside the daemon, and the build's (an alarm handler runs at most 15 minutes). */
@@ -252,7 +255,12 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * container's whole life (every start reads it); a pooled container was started with open egress, so it never takes
    * a limited VM.
    */
-  async initializeLineage(vmId: string, network?: NetworkPolicy | null, environment?: VmEnvironment | null): Promise<{ egressKey: string; envKey: string }> {
+  async initializeLineage(
+    vmId: string,
+    network?: NetworkPolicy | null,
+    environment?: VmEnvironment | null,
+    size?: VmSize | null,
+  ): Promise<{ egressKey: string; envKey: string; sizeKey: string }> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
     if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
@@ -269,9 +277,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (environment && vmPoolSlot(vmId)) {
       throw new ApiError(409, "pool_slot_environment", "A warm-pool container runs the bare image; an environment's VM boots from its snapshot");
     }
+    if (size !== undefined && size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_request", "size must be small, medium or large");
+    if (size && vmPoolSlot(vmId)) {
+      throw new ApiError(409, "pool_slot_size", "A warm-pool container starts at the deployment's instance type; a sized VM boots its own");
+    }
+    if (size && !vmSizesSupported(this.env)) {
+      throw new ApiError(501, "vm_size_unsupported", "This camelfs deployment cannot start a VM at a chosen size (CAMELFS_VM_SIZES is not on)");
+    }
     const boundEnv = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
     if (bound && (boundEnv?.envKey ?? "") !== (environment?.envKey ?? "")) {
       throw new ApiError(409, "vm_environment_changed", "A VM's environment cannot change; boot a new VM");
+    }
+    if (bound && size !== undefined && vmSizeKey(await this.boundSize()) !== vmSizeKey(size)) {
+      throw new ApiError(409, "vm_size_changed", "A VM's size cannot change; boot a new VM");
     }
     if (!bound && vmPoolSlot(vmId) && (await this.ctx.storage.get<string>(POOL_STATE_KEY)) !== "ready") {
       throw new ApiError(409, "pool_slot_not_ready", "This warm-pool container was not started by the pool");
@@ -284,11 +302,18 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
     if (!bound) {
-      await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts, ...(environment ? { [ENV_BIND_KEY]: environment } : {}) });
+      await this.ctx.storage.put({
+        "bound-vm-v1": vmId,
+        [POOL_STATE_KEY]: "claimed",
+        [NETWORK_KEY]: hosts,
+        ...(environment ? { [ENV_BIND_KEY]: environment } : {}),
+        ...(size ? { [SIZE_BIND_KEY]: size } : {}),
+      });
     }
-    // The egress and environment this container will start with, echoed so the caller can confirm them (lib/sandbox-policy.ts).
+    // The egress, environment and size this container will start with, echoed so the caller can confirm them
+    // (lib/sandbox-policy.ts). A caller that names no size (the mount of a pool hit) confirms only what it names.
     const env = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
-    return { egressKey: keyOf(await this.allowedHosts()), envKey: env?.envKey ?? "" };
+    return { egressKey: keyOf(await this.allowedHosts()), envKey: env?.envKey ?? "", sizeKey: vmSizeKey(await this.boundSize()) };
   }
 
   /**
@@ -298,9 +323,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * starts, so a limited VM's container never runs with open egress. Under the local daemon override (tests) it only
    * binds. A failed start destroys the container (`startContainer`).
    */
-  async prestart(vmId: string, network?: NetworkPolicy | null, environment?: VmEnvironment | null): Promise<{
+  async prestart(vmId: string, network?: NetworkPolicy | null, environment?: VmEnvironment | null, size?: VmSize | null): Promise<{
     egressKey: string;
     envKey: string;
+    sizeKey: string;
     coldStarted: boolean;
     bootMs: number;
     execReadyMs: number;
@@ -309,13 +335,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     initMs: number;
   }> {
     const enteredAt = Date.now();
-    const { egressKey, envKey } = await this.initializeLineage(vmId, network, environment);
+    const { egressKey, envKey, sizeKey } = await this.initializeLineage(vmId, network, environment, size);
     const initMs = Date.now() - enteredAt;
-    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, envKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
+    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, envKey, sizeKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
     await this.armOrphanAlarm();
     const { coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
     await this.armOrphanAlarm();
-    return { egressKey, envKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
+    return { egressKey, envKey, sizeKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
+  }
+
+  /** The size this VM's container starts at, or null for the deployment's instance type. */
+  private async boundSize(): Promise<VmSize | null> {
+    const size = await this.ctx.storage.get<string>(SIZE_BIND_KEY);
+    return isVmSize(size) ? size : null;
   }
 
   /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
@@ -593,8 +625,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       } else if (imageRef) {
         startOpts.image = imageRef;
       }
-      const instanceType = this.env.CAMELFS_CONTAINER_INSTANCE || "standard-1";
-      startOpts.instance = instanceType;
+      // A sized VM starts at its size (a Cloudflare custom instance, lib/vm-size.ts); any other at the deployment's type.
+      const { instance, label: instanceType } = vmStartInstance(await this.boundSize(), this.env.CAMELFS_CONTAINER_INSTANCE);
+      startOpts.instance = instance;
       container.start(startOpts as Parameters<Container["start"]>[0]);
       await this.ctx.storage.put(STARTED_EGRESS_KEY, egressKey);
 
@@ -1077,6 +1110,7 @@ export async function prestartContainer(
   vmId: string,
   network: NetworkPolicy | null,
   environment?: VmEnvironment | null,
+  size?: VmSize | null,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
@@ -1085,14 +1119,27 @@ export async function prestartContainer(
   if (environment && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "environment_unsupported", "This camelfs deployment cannot boot a VM from an environment's snapshot");
   }
+  if (size && (env.CAMELFS_CONTAINER_URL || !ns || !vmSizesSupported(env))) {
+    throw new ApiError(501, "vm_size_unsupported", "This camelfs deployment cannot start a VM at a chosen size (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
+  }
   if (!ns) return null;
   const calledAt = Date.now();
-  const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network, environment ?? null);
-  // A container DO from before environments ignores the environment and echoes none: refused, never the bare image.
-  assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "", ...(environment ? { envKey: environment.envKey } : {}) }, {
+  // Only a sized VM passes a size: a container DO from before sizes is never sent an argument it does not know.
+  const started = size
+    ? await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network, environment ?? null, size)
+    : await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network, environment ?? null);
+  // A container DO from before environments (or sizes) ignores the field and echoes none: refused, never the bare
+  // image or the default size.
+  assertSandboxPolicyConfirmed("the workspace container", {
+    networkKey: sandboxNetworkKey(network),
+    accessKey: "",
+    ...(environment ? { envKey: environment.envKey } : {}),
+    ...(size ? { sizeKey: vmSizeKey(size) } : {}),
+  }, {
     networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
     accessKey: "",
     envKey: (started as { envKey?: string } | undefined)?.envKey,
+    sizeKey: (started as { sizeKey?: string } | undefined)?.sizeKey,
   });
   return {
     coldStarted: started.coldStarted,

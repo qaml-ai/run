@@ -8,6 +8,7 @@ import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
+import type { VmSize } from "./lib/vm-size.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -131,6 +132,8 @@ export interface Env {
   /** Authentication for the local daemon override only; production uses a per-container DO token. */
   CAMELFS_CONTAINER_TOKEN?: string;
   CAMELFS_CONTAINER_INSTANCE?: string;
+  /** "on": an agent's `vmSize` starts its VM at that size (lib/vm-size.ts). Otherwise a size is 501. */
+  CAMELFS_VM_SIZES?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
@@ -405,6 +408,8 @@ export interface AgentConfig {
    * every VM boots from its snapshot. Absent: the bare image.
    */
   sandbox?: SandboxEnvironment;
+  /** The workspace VM's size (`lib/vm-size.ts`). Absent: the deployment's `CAMELFS_CONTAINER_INSTANCE`. */
+  vmSize?: VmSize;
   createdAt: number;
   updatedAt: number;
 }
@@ -443,6 +448,8 @@ export interface AgentUpsertInput {
   workspace?: WorkspaceAccess | null;
   /** `{ packages?, setup?, env?, files? }`; `null` returns to the bare image. */
   sandbox?: SandboxEnvironment | null;
+  /** `small`, `medium` or `large` (lib/vm-size.ts); `null` returns to the deployment's instance type. */
+  vmSize?: VmSize | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;

@@ -4,6 +4,7 @@ import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts"
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
 import { isRestricted, type WorkspaceAccess } from "./lib/workspace-access.ts";
+import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 
 export interface CamelFsLineageInfo {
   lineage: string;
@@ -106,6 +107,8 @@ export interface CamelFsVmInfo {
   networkKey?: string;
   accessKey?: string;
   envKey?: string;
+  /** `vmSizeKey` of the size its container started at (absent from code before sizes). */
+  sizeKey?: string;
   /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
   serverMs?: number;
 }
@@ -128,6 +131,8 @@ export interface CamelFsVmExecRequest {
   accessKey?: string;
   /** `sandboxEnvKey` of the environment the caller runs under ("" or absent: bare image); another answers 410 `vm_stopped`. */
   envKey?: string;
+  /** `vmSizeKey` of the size the caller runs at ("" or absent: the deployment's); another answers 410 `vm_stopped`. */
+  sizeKey?: string;
   commit?: {
     author?: string;
     message?: string;
@@ -195,6 +200,7 @@ export type CamelFsClientEnv = Pick<Env, "CAMELFS_URL" | "CAMELFS_SIGNING_KEY" |
       | "CAMELFS_CONTAINER_DO"
       | "CAMELFS_CONTAINER_URL"
       | "CAMELFS_CONTAINER_INSTANCE"
+      | "CAMELFS_VM_SIZES"
       | "CAMELFS_VM_IDLE_TIMEOUT_S"
       | "VAULT_SECRET"
     >
@@ -580,8 +586,13 @@ export class CamelFsClient {
     access?: WorkspaceAccess;
     /** The ready environment to boot from (its snapshot); absent: the bare image. */
     environment?: { envKey: string; snapshotId: string };
+    /** The VM's size (lib/vm-size.ts); absent: the deployment's instance type. Only Cloudflare Containers apply one. */
+    size?: VmSize;
   }): Promise<CamelFsVmInfo> {
     if (req.network) this.assertCanLimitNetwork();
+    if (req.size && (!this.nativeCloudflare || !vmSizesSupported(this.env))) {
+      throw new ApiError(501, "vm_size_unsupported", "This camelfs backend cannot start a VM at a chosen size (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
+    }
     if (req.environment && (!this.nativeCloudflare || this.env.CAMELFS_CONTAINER_URL)) {
       throw new ApiError(501, "environment_unsupported", "This camelfs backend cannot boot a VM from an environment's snapshot");
     }

@@ -438,6 +438,18 @@
       "note": "Cloudflare Containers instance type for workspaces"
     },
     {
+      "name": "CAMELFS_VM_SIZES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "on: an agent's vmSize (OpenAI container_size) starts its workspace at that size, a Cloudflare custom instance. Needs Cloudflare Containers; otherwise a size is 501"
+    },
+    {
       "name": "CAMELFS_VM_IDLE_TIMEOUT_S",
       "kind": "var",
       "workers": [

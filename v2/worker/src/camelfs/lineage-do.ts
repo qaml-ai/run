@@ -30,6 +30,7 @@ import {
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
+import { isVmSize, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
 import {
   accessFromKey,
@@ -109,6 +110,8 @@ interface VmRow {
   /** `sandboxNetworkKey` of the policy the VM was booted under ("" unrestricted). */
   network_key: string;
   env_key?: string;
+  /** `vmSizeKey` of the size the VM's container started at ("" the deployment's instance type). */
+  size_key?: string;
   /** `workspaceAccessKey` of the read-only policy the VM was mounted under ("" writable). */
   access_key: string;
 }
@@ -186,6 +189,8 @@ export interface BootVmInput {
   access?: WorkspaceAccess;
   /** The ready environment the VM boots from (its snapshot); absent: the bare image. Another environment is replaced. */
   environment?: VmEnvironment;
+  /** The size its container starts at (lib/vm-size.ts); absent: the deployment's instance type. Another is replaced. */
+  size?: VmSize;
 }
 
 const encoder = new TextEncoder();
@@ -291,7 +296,7 @@ function logVmBoot(
   boot: { vmId: string; tenantId: string; holder: string; reused: boolean },
   marks: Record<string, number>,
   totalMs: number,
-  warmPool?: "hit" | "miss" | "off" | "limited" | "environment",
+  warmPool?: "hit" | "miss" | "off" | "limited" | "environment" | "sized",
 ): void {
   const { vmId, reused } = boot;
   console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused, ...(warmPool ? { warmPool } : {}), ...marks, totalMs }));
@@ -504,6 +509,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("env_key")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN env_key TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!vmColumns.has("size_key")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN size_key TEXT NOT NULL DEFAULT ''`);
     }
   }
 
@@ -2049,13 +2057,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const accessKey = workspaceAccessKey(access);
     const environment = req.environment ?? null;
     const envKey = environment?.envKey ?? "";
+    const size = req.size ?? null;
+    if (size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_request", "size must be small, medium or large");
+    const sizeKey = vmSizeKey(size);
 
     await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
     lap("admissionMs");
     let existing = this.getRunningVmByRef(refName);
     if (
       existing && existing.holder === holder &&
-      ((existing.network_key ?? "") !== networkKey || (existing.access_key ?? "") !== accessKey || (existing.env_key ?? "") !== envKey)
+      ((existing.network_key ?? "") !== networkKey || (existing.access_key ?? "") !== accessKey || (existing.env_key ?? "") !== envKey ||
+        (existing.size_key ?? "") !== sizeKey)
     ) {
       // Booted under another network or workspace policy (running or paused for keep-warm): sync its workspace (a
       // read-only one has nothing to sync) and replace it. A VM's policy never changes in place.
@@ -2097,6 +2109,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             networkKey: existing.network_key ?? "",
             accessKey: existing.access_key ?? "",
             envKey: existing.env_key ?? "",
+            sizeKey: existing.size_key ?? "",
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2130,10 +2143,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
     const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
-    // A limited VM or an environment's VM (it boots from its snapshot) never claims a pool slot.
-    const warm = network ? ({ result: "limited" } as const) : environment ? ({ result: "environment" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
+    // A limited VM, an environment's VM (it boots from its snapshot) or a sized VM (pool slots start at the deployment's
+    // instance type) never claims a pool slot.
+    const warm = network ? ({ result: "limited" } as const)
+      : environment ? ({ result: "environment" } as const)
+      : size ? ({ result: "sized" } as const)
+      : await timed("poolClaimMs", () => claimWarmContainer(this.env));
     const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
-    const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment));
+    const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment, size));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
     const [admitted, started] = await Promise.allSettled([admitting, starting]);
     marks.parallelMs = Date.now() - parallelAt;
@@ -2204,8 +2221,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
-         idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key, access_key, env_key
-       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+         idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key, access_key, env_key,
+         size_key
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
       vmId,
       refName,
       holder,
@@ -2220,6 +2238,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       networkKey,
       accessKey,
       envKey,
+      sizeKey,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
@@ -2236,6 +2255,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       networkKey,
       accessKey,
       envKey,
+      sizeKey,
     };
   }
 
@@ -2335,6 +2355,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (req.envKey !== undefined && (vm.env_key ?? "") !== req.envKey) {
       throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs another sandbox environment`);
+    }
+    if (req.sizeKey !== undefined && (vm.size_key ?? "") !== req.sizeKey) {
+      throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs at another size`);
     }
     if (req.accessKey !== undefined && (vm.access_key ?? "") !== req.accessKey) {
       // The caller's read-only policy changed since this VM booted: it boots one under the new policy (ensureVm).

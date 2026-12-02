@@ -196,8 +196,14 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
     (`501 environment_unsupported`). Limits: 500 packages per manager, 50 setup commands of up to 64 KiB, 100
     variables, 100 files (768 KiB of base64), 1 MiB as JSON in all, a 12-minute install.
+  - `vmSize: "small" | "medium" | "large" | null` starts the agent's workspace VMs at that size, a Cloudflare custom
+    instance: `small` 1 vCPU, 1 GiB memory; `medium` 2 vCPU, 4 GiB; `large` 4 vCPU, 12 GiB (Cloudflare's per-instance
+    maximum); 8 GB disk (20 GB for `large`). Absent or `null`: the deployment's `CAMELFS_CONTAINER_INSTANCE`
+    (`standard-1` in production: 1/2 vCPU, 4 GiB, 8 GB). A sized VM never takes a warm-pool container and is never
+    reused at another size. Delegated children take the parent's size. A deployment without `CAMELFS_VM_SIZES=on` (Cloudflare Containers) answers
+    `501 vm_size_unsupported`. VM time is billed at the same rate whatever the size.
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
-    echo the `network`, `workspace` and `sandbox` environment they applied; a missing or different echo (code from before the policy,
+    echo the `network`, `workspace` and `sandbox` environment (and the container its `vmSize`) they applied; a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
     writable agent needs no echo.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,

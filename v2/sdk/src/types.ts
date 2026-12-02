@@ -197,7 +197,11 @@ export interface AgentConfig {
   workspace?: WorkspaceAccess | null;
   /** Packages and setup commands installed once as the sandbox user; every VM boots from the result. `null` clears it. */
   sandbox?: SandboxEnvironment | null;
+  /** The workspace VM's size (`small`: 1 vCPU, 1 GiB; `medium`: 2 vCPU, 4 GiB; `large`: 4 vCPU, 12 GiB); `null` clears it. */
+  vmSize?: VmSize | null;
 }
+/** A workspace VM size (see API_V2.md, `vmSize`). */
+export type VmSize = "small" | "medium" | "large";
 /** A sandbox environment (see API_V2.md, `sandbox`). */
 export interface SandboxEnvironment {
   packages?: { pip?: string[]; npm?: string[]; cargo?: string[]; go?: string[] };
@@ -304,6 +308,7 @@ export interface AgentSummary {
   workspace?: WorkspaceAccess;
   sandbox?: SandboxEnvironment;
   sandboxStatus?: SandboxEnvStatus;
+  vmSize?: VmSize;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
   messageCount?: number;

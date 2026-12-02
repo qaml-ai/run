@@ -2131,6 +2131,7 @@ async function upsertChildAgent(
     builtinTools?: string[];
     network?: AgentConfig["network"];
     workspace?: AgentConfig["workspace"];
+    vmSize?: AgentConfig["vmSize"];
     skills?: string[];
     compactThresholdTokens?: number;
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
@@ -2185,6 +2186,8 @@ async function upsertChildAgent(
     network: opts.network ?? null,
     // Nor more write access: on the parent's repo a writable child could change what the parent may not.
     workspace: isRestricted(opts.workspace) ? opts.workspace : null,
+    // Its VMs start at the parent's size (null clears a stale one).
+    vmSize: opts.vmSize ?? null,
     skills: opts.skills,
     compactThresholdTokens: opts.compactThresholdTokens,
     compactOnIdle: opts.compactOnIdle,
@@ -2197,6 +2200,10 @@ async function upsertChildAgent(
     lineage: opts.lineage,
     branch: opts.branch,
   });
+  if (opts.vmSize && result.config.vmSize !== opts.vmSize) {
+    // A child object still on code from before sizes drops the field: refused, never run at another size.
+    throw new ApiError(503, "sandbox_policy_unconfirmed", "The subagent's object did not store its VM size (a rollout is in progress); retry shortly");
+  }
   if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
 
   return { id, key };
@@ -2382,6 +2389,7 @@ export function createCamelRunDelegateExtension(
         ...(defCfg?.builtins ? {} : config.builtinTools ? { builtinTools: config.builtinTools } : {}),
         ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
         ...(isRestricted(config.workspace) ? { workspace: config.workspace } : isRestricted(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
+        ...(config.vmSize ? { vmSize: config.vmSize } : {}),
         skills: defCfg?.skills ?? config.skills,
         compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
         compactOnIdle:

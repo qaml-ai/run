@@ -31,7 +31,8 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
-import { assertSandboxPolicyConfirmed, SANDBOX_POLICY_VERSION, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, SANDBOX_ENV_POLICY_VERSION, SANDBOX_POLICY_VERSION, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
+import { assertVmSizesSupported, normalizeVmSize } from "./lib/vm-size.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
@@ -1440,6 +1441,10 @@ export async function upsertKeyedAgent(
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
   }
+  if (input.vmSize !== undefined) {
+    input.vmSize = normalizeVmSize(input.vmSize);
+    if (input.vmSize) assertVmSizesSupported(env);
+  }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
@@ -1529,6 +1534,7 @@ export async function upsertKeyedAgent(
   const wantNetwork = input.network !== undefined ? input.network : defCfg?.network !== undefined ? normalizeNetworkPolicy(defCfg.network) : undefined;
   const wantWorkspace = input.workspace !== undefined && input.workspace !== null && isRestricted(input.workspace) ? input.workspace : undefined;
   const wantSandbox = input.sandbox ?? undefined;
+  const wantVmSize = input.vmSize ?? undefined;
   const agentStub = getAgentStub(env, prep.agentId);
   const undoUnconfirmed = async () => {
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
@@ -1537,15 +1543,16 @@ export async function upsertKeyedAgent(
       await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
     }
   };
-  if (wantNetwork || wantWorkspace || wantSandbox) {
+  if (wantNetwork || wantWorkspace || wantSandbox || wantVmSize) {
     const support = await agentStub.sandboxPolicySupport().catch(() => null);
-    // Environments need version 2; network and workspace policies were version 1.
-    if (!support || !(support.version >= (wantSandbox ? SANDBOX_POLICY_VERSION : 1))) {
+    // Sizes need version 3, environments 2; network and workspace policies were version 1.
+    const needed = wantVmSize ? SANDBOX_POLICY_VERSION : wantSandbox ? SANDBOX_ENV_POLICY_VERSION : 1;
+    if (!support || !(support.version >= needed)) {
       await undoUnconfirmed();
       throw new ApiError(
         503,
         "sandbox_policy_unconfirmed",
-        `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${wantSandbox ? "sandbox environment" : wantNetwork ? "network" : "workspace"} ` +
+        `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${wantVmSize ? "VM size" : wantSandbox ? "sandbox environment" : wantNetwork ? "network" : "workspace"} ` +
           "policy cannot be applied; nothing was changed. Retry shortly",
       );
     }
@@ -1617,6 +1624,7 @@ export async function upsertKeyedAgent(
               : undefined,
         ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
         ...(input.sandbox !== undefined ? { sandbox: input.sandbox } : {}),
+        ...(input.vmSize !== undefined ? { vmSize: input.vmSize } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1663,6 +1671,9 @@ export async function upsertKeyedAgent(
       );
       if (wantSandbox && !stored.sandbox) {
         throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
+      }
+      if (wantVmSize && stored.vmSize !== wantVmSize) {
+        throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the VM size (a rollout is in progress); retry shortly");
       }
     } catch (err) {
       await undoUnconfirmed();

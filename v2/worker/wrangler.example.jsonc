@@ -28,6 +28,8 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // Each agent's vmSize (OpenAI container_size) starts its workspace at that size (a custom instance).
+    "CAMELFS_VM_SIZES": "on",
     // Warm sandboxes (v2/docs/WARM_SANDBOXES.md): containers kept ready (they bill while idle; 0 = none), seconds an
     // idle workspace stays paused before it stops, and the prewarm at run start and session creation.
     "WARM_POOL_SIZE": "2",

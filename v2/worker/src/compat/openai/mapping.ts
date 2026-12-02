@@ -11,6 +11,7 @@
 import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
+import { isVmSize, type VmSize } from "../../lib/vm-size.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
 
@@ -580,6 +581,7 @@ export interface CamelAgentBody extends Json {
   builtins: string[];
   network?: NetworkPolicy;
   sandbox?: SandboxEnvironment;
+  vmSize?: VmSize;
 }
 
 const THINKING: Record<string, string> = { none: "off", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh" };
@@ -623,8 +625,11 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   const effort = cfg.reasoning.effort;
   const network = environmentNetworkPolicy(environment);
   const sandbox = environmentSandbox(environment);
+  // The effective size (routes.ts `withContainerSize`); null: the deployment's instance type (no sizes there).
+  const vmSize = environment.type === "openai_hosted" && isVmSize(environment.container_size) ? environment.container_size : undefined;
   return {
     ...(sandbox ? { sandbox } : {}),
+    ...(vmSize ? { vmSize } : {}),
     model: camelModel(cfg.model),
     instructions: cfg.instructions ?? "",
     tools,

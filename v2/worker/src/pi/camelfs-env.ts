@@ -38,6 +38,7 @@ import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
+import { vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
@@ -156,6 +157,7 @@ export interface CamelFsClientLike {
     network?: NetworkPolicy;
     access?: WorkspaceAccess;
     environment?: { envKey: string; snapshotId: string };
+    size?: VmSize;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -187,6 +189,8 @@ export interface CamelFsExecutionEnvOptions {
    * throws on a failed one, never falls back to the bare image. Absent or resolving to null: the bare image.
    */
   resolveEnvironment?: () => Promise<{ envKey: string; snapshotId: string } | null>;
+  /** The agent's VM size (lib/vm-size.ts), read per command; absent: the deployment's instance type. */
+  getVmSize?: () => VmSize | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -1201,10 +1205,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         const access = opts.getWorkspaceAccess?.();
         const environment = (await opts.resolveEnvironment?.()) ?? null;
-        const vmAccess = { ...(isRestricted(access) ? { access } : {}), ...(environment ? { environment } : {}) };
+        const size = opts.getVmSize?.();
+        const vmAccess = { ...(isRestricted(access) ? { access } : {}), ...(environment ? { environment } : {}), ...(size ? { size } : {}) };
         // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-        const policy = sandboxPolicyKeys(network, access, environment?.envKey);
+        const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size));
         const policyKey = sandboxPolicyKey(policy);
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
@@ -1244,6 +1249,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           networkKey: sandboxNetworkKey(network),
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
+          sizeKey: vmSizeKey(size),
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,

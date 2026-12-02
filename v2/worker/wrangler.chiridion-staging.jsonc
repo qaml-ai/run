@@ -15,6 +15,8 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // Each agent's vmSize (OpenAI container_size) starts its workspace at that size (a custom instance).
+    "CAMELFS_VM_SIZES": "on",
     "DEFAULT_MODEL": "openrouter/openai/gpt-6-luna",
     "TOOL_IDENTITY_ISSUER": "https://camelrun-v2-chiridion-staging.miguel-85b.workers.dev/v2"
   },

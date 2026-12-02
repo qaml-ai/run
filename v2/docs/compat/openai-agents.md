@@ -35,6 +35,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
 | `environment: none` | No sandbox tools |
 | `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox. Inline `files` are written into the workspace |
+| `container_size` | The session agent's `vmSize`: its VM starts at that size, a Cloudflare custom instance (see Container size) |
 | `input_image` | A run attachment (an image the model sees), stored on the session lineage's `refs/oai/uploads` |
 | `reasoning.effort` | `thinkingLevel` (none→off, max→xhigh) |
 | `text.format: json_schema` | The run's `outputSchema` |
@@ -223,11 +224,47 @@ bare image.
   first turn; they are not part of the build (setup commands run in an empty scratch `/workspace`).
 - **Network:** the build runs under the environment's network. With `access: restricted`, packages are refused (the
   install could reach only `allowed_domains`); setup commands still run.
-- **`container_size`** is accepted and recorded; every session runs on the deployment's instance type
-  (`CAMELFS_CONTAINER_INSTANCE`, `standard-1` in production: 4 GiB memory, 8 GB disk). Cloudflare's sizes do
-  not match OpenAI's `small`/`medium`/`large`.
+- **`container_size`** sets the size of the session's VM (see Container size).
 - A backend without container snapshots (a local daemon override) refuses an environment with packages or setup
   commands with `501 environment_unsupported`.
+
+## Container size
+
+An `openai_hosted` environment's `container_size` becomes the session agent's `vmSize` (`v2/worker/src/lib/vm-size.ts`),
+and every VM of the session starts at that size: the container DO passes it to Cloudflare's
+`ctx.container.start({ instance })` as a custom instance (the `durable_object` scheduling policy chooses the size per
+start). Omitted, it is `medium`, OpenAI's default, and the session reports `container_size: "medium"`.
+
+| `container_size` | OpenAI | camelRun (Cloudflare custom instance) |
+| --- | --- | --- |
+| `small` | 1 vCPU, 1 GB | 1 vCPU, 1 GiB memory, 8 GB disk |
+| `medium` (default) | 2 vCPU, 4 GB | 2 vCPU, 4 GiB memory, 8 GB disk |
+| `large` | 4 vCPU, 16 GB | 4 vCPU, **12 GiB** memory, 20 GB disk |
+
+- **`large` has 12 GiB, not 16 GB.** 4 vCPU, 12 GiB and 20 GB are Cloudflare's per-instance maximum (an account
+  limit; Cloudflare can raise it). The CPU matches OpenAI; the memory is 4 GiB short.
+- **Named Cloudflare types do not fit OpenAI's tiers**, so camelRun uses custom instances. `basic` is 1/4 vCPU and
+  1 GiB (OpenAI's `small` is 1 vCPU). `standard-1`, every session's size before `container_size` was applied, is
+  1/2 vCPU and 4 GiB. `standard-2` is 1 vCPU and 6 GiB, `standard-3` 2 vCPU and 8 GiB, `standard-4` 4 vCPU and 12 GiB.
+- **Disk** is at least `standard-1`'s 8 GB, so an environment's snapshot (built on the deployment's instance type)
+  restores on every size. OpenAI does not publish its disk sizes.
+- **Memory includes the workspace's changes.** camelRun's workspace writes go to a 512 MiB tmpfs until they are
+  committed, so on `small` they share its 1 GiB with the processes.
+- **Confirmed, not assumed.** The size is part of the session VM's sandbox policy: the lineage and container Durable
+  Objects echo the size they applied, and a VM that cannot confirm it (code from before sizes, during a rollout) is
+  refused with `503 sandbox_policy_unconfirmed`. It never starts at another size. A sized VM never takes a warm-pool
+  container (the pool starts at the deployment's type), and a VM is never reused at another size.
+- **Subagents** (`multi_agent`) run in VMs of their own, at the session's size.
+- **Fixed per session**, as at OpenAI: chosen when the session is created. A stored environment's size applies to
+  every session that names it.
+- **Price.** camelRun bills VM time at one rate whatever the size.
+- **Deployments.** Sizes need Cloudflare Containers with `CAMELFS_VM_SIZES=on` (production). Elsewhere (a local or
+  self-hosted daemon) an explicit `container_size` is a 400 `unsupported_parameter` (`param:
+  environment.container_size`), and an omitted one is reported as `container_size: null`, the SDK's "unknown": the VM
+  runs at the deployment's instance type.
+- Sessions created before sizes were applied report what they recorded (`null` when omitted) and run at the
+  deployment's instance type; one that named a size starts at it once its configuration is next written (a session
+  update).
 
 ## Errors
 
@@ -282,6 +319,8 @@ It reads the customer's data through the real API (`OpenAI-Beta: agents=v1`), wi
   idle.
 - **Artifacts** are written into the session's repository: at most 5 MiB each and 50 MiB per import.
 - **Automations** are imported when they target an imported session.
+- **Container sizes** carry over (`large` is 12 GiB here, see Container size). A deployment without sizes drops them,
+  with a warning.
 - **Vaults** are listed with their credentials' names, types and MCP server URLs, each `needs_reentry: true`.
   Secrets cannot be exported. MCP servers that had credentials are listed in `needs_reentry` too.
 - **Assistants** are reported as not importable: the Assistants API was shut down on 2026-08-26.
@@ -334,8 +373,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
   produced; the stream has no `agent.session.subagent.created` or subagent turn events; traces use GenAI span
   conventions, not OpenAI's.
-- **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins,
-  `container_size` (recorded only); vaults; environment templates; network denylists; `new_session` automations;
+- **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins; vaults; environment templates; network denylists; `new_session` automations;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Steering:** a message sent while a turn runs steers it, and so does one sent while the turn waits for function
   results (OpenAI answers `202` there too). The message joins the parked turn (`whileRunning: "steer"` with

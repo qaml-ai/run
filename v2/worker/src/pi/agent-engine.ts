@@ -98,6 +98,7 @@ import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reco
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
+import { vmSizeKey } from "../lib/vm-size.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 
@@ -883,6 +884,7 @@ export class PiAgentEngine {
       // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
       getWorkspaceAccess: () => this.host.getConfig().workspace,
       resolveEnvironment: () => this.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
+      getVmSize: () => this.host.getConfig().vmSize,
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
@@ -986,8 +988,9 @@ export class PiAgentEngine {
         ...(cfg.network ? { network: cfg.network } : {}),
         ...(isRestricted(cfg.workspace) ? { access: cfg.workspace } : {}),
         ...(environment ? { environment } : {}),
+        ...(cfg.vmSize ? { size: cfg.vmSize } : {}),
       });
-      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined, environment?.envKey);
+      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined, environment?.envKey, vmSizeKey(cfg.vmSize));
       assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
       this.host.ctx.storage.sql.exec(
         `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)

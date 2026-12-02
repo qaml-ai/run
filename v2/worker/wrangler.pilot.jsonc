@@ -19,6 +19,8 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // Each agent's vmSize (OpenAI container_size) starts its workspace at that size (a custom instance).
+    "CAMELFS_VM_SIZES": "on",
     "DEFAULT_MODEL": "openrouter/meta/muse-ember"
   },
   "images": { "binding": "IMAGES" },

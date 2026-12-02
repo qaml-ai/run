@@ -34,6 +34,8 @@
     "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // Each agent's vmSize (OpenAI container_size) starts its workspace at that size (a custom instance).
+    "CAMELFS_VM_SIZES": "on",
     "DEFAULT_MODEL": "azure/gpt-6.1-terra",
     "TOOL_IDENTITY_ISSUER": "https://run.camelai.com/v2",
     "VOICE_PUBLIC_URL": "https://run.camelai.com",

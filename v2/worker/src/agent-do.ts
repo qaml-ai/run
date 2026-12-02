@@ -2980,9 +2980,11 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace" | "sandbox">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace" | "sandbox" | "vmSize">> & {
       /** `null` returns to the bare image. */
       sandbox?: AgentConfig["sandbox"] | null;
+      /** `null` returns to the deployment's instance type. */
+      vmSize?: AgentConfig["vmSize"] | null;
       builtinTools?: string[] | null;
       network?: AgentConfig["network"] | null;
       browser?: AgentConfig["browser"] | null;
@@ -3090,6 +3092,11 @@ export class AgentDO extends DurableObject<Env> {
         // Normalized by the Worker (normalizeSandboxEnvironment); stored as given.
         const sandbox = incoming.sandbox !== undefined ? incoming.sandbox : existing?.sandbox;
         return sandbox ? { sandbox } : {};
+      })(),
+      ...(() => {
+        // Normalized by the Worker (normalizeVmSize); stored as given.
+        const vmSize = incoming.vmSize !== undefined ? incoming.vmSize : existing?.vmSize;
+        return vmSize ? { vmSize } : {};
       })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -3462,6 +3469,7 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.search ? { search: cfg.search } : {}),
       ...(isRestricted(cfg.workspace) ? { workspace: cfg.workspace } : {}),
       ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
+      ...(cfg.vmSize ? { vmSize: cfg.vmSize } : {}),
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,
