@@ -21,13 +21,14 @@ export function verifiedCard(env: Env, tenantId: string, id: string, s: StripeOb
       !UUID.test(m.order) || s.client_reference_id !== m.order || typeof s.customer !== "string") throw billingError("card_session_not_found");
   if (s.status !== "complete" || (payment && s.payment_status !== "paid")) throw billingError("card_session_incomplete");
   const pm = (setup ? s.setup_intent : s.payment_intent)?.payment_method;
-  if (pm?.type !== "card" || !/^pm_[A-Za-z0-9]+$/.test(pm.id ?? "") || (pm.customer && pm.customer !== s.customer) ||
+  if (pm?.type !== "card" || !/^pm_[A-Za-z0-9]+$/.test(pm.id ?? "") ||
       !pm.card || typeof pm.card.brand !== "string" || !/^\d{4}$/.test(pm.card.last4) || !Number.isInteger(pm.card.exp_month) ||
       !Number.isInteger(pm.card.exp_year)) throw billingError("card_session_incomplete");
-  const fingerprint = pm.card.fingerprint ?? null;
+  const methodAttached = pm.customer === s.customer;
+  const fingerprint = methodAttached ? pm.card.fingerprint ?? null : null;
   if (fingerprint === null ? !payment : typeof fingerprint !== "string" || !fingerprint) throw billingError("card_session_incomplete");
   return { live, order: m.order, sessionId: id, customerId: s.customer,
-    paymentMethodId: pm.id, fingerprint, brand: pm.card.brand, last4: pm.card.last4, expMonth: pm.card.exp_month, expYear: pm.card.exp_year,
+    paymentMethodId: pm.id, ...(!methodAttached && { methodAttached }), fingerprint, brand: pm.card.brand, last4: pm.card.last4, expMonth: pm.card.exp_month, expYear: pm.card.exp_year,
     email: s.customer_details?.email ?? null, ...(setup ? { source: "setup" } : { source: "checkout", paymentIntentId: stripeId(s.payment_intent, "pi") }) };
 }
 

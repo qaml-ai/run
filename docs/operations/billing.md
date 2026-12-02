@@ -101,7 +101,7 @@ Only a card order started after a card pause can clear it. Recovery takes effect
 | Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
 | Expired card or missing payment method/customer | Pause with `card_expired` or `card_missing`. A renewed card with a future expiry clears an expiry pause. Saving any card clears a missing-card pause. |
 | Operator removes the cap | Set `no_cap` if no pause exists. Restoring a positive cap clears only `no_cap`. |
-| Automatic purchase refunded | Turn off on the first verified refund, even if the credit has yet to arrive. Stripe retries the debit after the receipt lands. |
+| Automatic purchase refunded | Turn off on the first verified refund, even if the credit has yet to arrive. The receipt applies the verified debit in the same transaction. |
 | Purchase disputed | The first opened or lost event forgets the saved card and turns off auto top-up. A lost close reverses the purchase once. If the account has card-protection state, an unavailable fingerprint blocks charging and Stripe retries. Otherwise the webhook records the disputed purchase and card setup resolves its fingerprint before creating an order. Redelivery removes a replacement with the disputed fingerprint. Saving the disputed fingerprint again returns `409 card_disputed` on sync. The webhook acknowledges the refused save and the new payment method is detached. Use a different card or email support@camelai.com. |
 
 For `needs_review`, find the tenant and attempt in `auto_top_up_reconcile_required` or `ops.auto_top_up_paused`.
@@ -131,11 +131,13 @@ The Billing page shows the pause reason. Failure email follows once v2 has an em
 
 With the var off, disputes follow the original purchase reversal path. Opened disputes are ignored and a lost close needs only the unexpanded PaymentIntent read. Turning the var off while cards are saved stops recording disputed cards. The emergency stop is to remove PaymentIntents (write).
 
-1. Give the restricted key: Customers (write), Checkout Sessions (write), SetupIntents (read), PaymentIntents (read), PaymentMethods (write, to detach a replaced card), Charges (read, for a disputed card's fingerprint).
+1. Give the restricted key: Customers (write), Checkout Sessions (write), SetupIntents (read), PaymentIntents (read), PaymentMethods (write, to detach a replaced card), Charges (read, for a disputed card's fingerprint), Disputes (read, for the backfill).
 2. Subscribe the webhook endpoint to `charge.dispute.created`, keeping the six existing events. Optionally add `payment_method.automatically_updated`.
 3. Set `STRIPE_AUTO_TOP_UP=on`.
-4. In the Dashboard, list every dispute that isn't closed and resend each one's `charge.dispute.created` event. Check each delivery returned 200.
+4. Run `POST /v2/admin/ops/auto-top-up/disputes/backfill` and check its counts: every open dispute is recorded or already recorded. (Stripe resends events for only 15 days from the Dashboard and 30 from the CLI, and a dispute can stay open longer.)
 5. Only then give the key PaymentIntents (write).
+
+For the backfill, supply admin credentials, your identity in `X-Ops-Viewer`, and a JSON body with a nonempty `reason`.
 
 Until step 5, a top-up attempt fails Stripe's permission check before it executes and is retried with the same key, so nothing is charged and nothing is lost.
 

@@ -8,6 +8,7 @@ type Json = Record<string, any>;
 const sessions = new Map<string, Json>(), intents = new Map<string, Json>();
 const lateIntents = new Map<string, Json>();
 const charges = new Map<string, Json>();
+let disputes: Json[] = [];
 const customers = new Set<string>();
 const cache = new Map<string, { signature: string; response: Promise<{ status: number; body: string; headers: Record<string, string> }> }>();
 const faults = new Map<string, Json[]>();
@@ -40,6 +41,7 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       return Response.json({});
     }
     if (path === "/_outcomes") { outcomes = await request.json(); return Response.json({}); }
+    if (path === "/_disputes") { disputes = await request.json(); return Response.json({}); }
     if (path === "/_event") { events.push(await request.json()); return Response.json({}); }
     if (path === "/_newerIntents") {
       const { customer, count } = await request.json() as Json;
@@ -50,7 +52,7 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       return Response.json({});
     }
     if (path === "/_session") {
-      const { session, status, fingerprint, expYear, last4 } = await request.json() as Json;
+      const { session, status, fingerprint, expYear, last4, methodCustomer } = await request.json() as Json;
       const saved = sessions.get(session)!;
       if (status) {
         saved.status = status;
@@ -61,7 +63,9 @@ export class StripeServer extends WorkerEntrypoint<Env> {
           pi.amount_received = status === "complete" ? pi.amount : 0;
         }
       }
-      const card = (saved.setup_intent ?? saved.payment_intent).payment_method.card;
+      const method = (saved.setup_intent ?? saved.payment_intent).payment_method;
+      if (methodCustomer !== undefined) method.customer = methodCustomer;
+      const card = method.card;
       if (fingerprint !== undefined) card.fingerprint = fingerprint;
       if (expYear) card.exp_year = expYear;
       if (last4) card.last4 = last4;
@@ -107,7 +111,21 @@ export class StripeServer extends WorkerEntrypoint<Env> {
     if (outcome.networkBefore) return networkFailure();
     if (outcome.http === 403) return Response.json({ error: { type: "invalid_request_error", code: "permission_denied" } }, { status: 403 });
     if (outcome.http === 429) return Response.json({}, { status: 429 });
+    if (path === "/v1/checkout/sessions" && params.expires_at &&
+        Number(params.expires_at) < Math.floor((Date.now() + (outcome.elapsedMs ?? 0)) / 1000) + 1800) {
+      return Response.json({ error: { type: "invalid_request_error", param: "expires_at",
+        message: "The `expires_at` timestamp must be at least 30 minutes from now." } }, { status: 400 });
+    }
     const execute = async () => {
+      if (path === "/v1/disputes" && request.method === "GET") {
+        const since = Number(url.searchParams.get("created[gte]"));
+        assert.ok(Math.abs(since - (Math.floor(Date.now() / 1000) - 120 * 86400)) < 5);
+        const matches = disputes.filter(d => d.created >= since);
+        const cursor = url.searchParams.get("starting_after");
+        const start = cursor ? matches.findIndex(d => d.id === cursor) + 1 : 0;
+        if (cursor) assert.ok(start > 0);
+        return Response.json({ data: matches.slice(start, start + 2), has_more: start + 2 < matches.length });
+      }
       const metadata = Object.fromEntries(Object.entries(params).filter(([k]) => k.startsWith("metadata[")).map(([k,v]) => [k.slice(9,-1),v]));
       if (outcome.assertHold) {
         const stub = this.env.TENANT_DO.getByName(metadata.tenant) as unknown as { holds(): Promise<Json[]> };
@@ -192,13 +210,20 @@ export class StripeServer extends WorkerEntrypoint<Env> {
         }
 
         if (outcome.http) return Response.json({}, { status: outcome.http });
-        if (request.method === "GET") return Response.json(url.search ? pi : { ...pi, payment_method: pi.payment_method?.id ?? null });
+        if (request.method === "GET") {
+          const response = Response.json(url.search ? pi : { ...pi, payment_method: pi.payment_method?.id ?? null });
+          if (outcome.race === "reviewAlarm") {
+            const tenant = this.env.TENANT_DO.getByName(pi.metadata.tenant) as unknown as { tick(): Promise<void> };
+            await tenant.tick();
+          }
+          return response;
+        }
         if (outcome.code || outcome.decline_code) {
           pi.status = "requires_payment_method";
           pi.amount_received = 0;
           pi.last_payment_error = { code: outcome.code, decline_code: outcome.decline_code };
           return Response.json({ error: { type: outcome.code === "resource_missing" ? "invalid_request_error" : "card_error",
-          code: outcome.code ?? "card_declined", decline_code: outcome.decline_code, payment_intent: { id: piId, status: "requires_payment_method" } } }, { status: 402 });
+          code: outcome.code ?? "card_declined", decline_code: outcome.decline_code, payment_intent: pi } }, { status: 402 });
         }
         pi.status = outcome.status ?? "succeeded";
         pi.amount_received = pi.status === "succeeded" ? pi.amount : 0;

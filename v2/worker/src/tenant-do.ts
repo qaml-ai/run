@@ -1,4 +1,4 @@
-import { TenantBilling, type SavedCardInput } from "./tenant-billing.ts";
+import { TenantBilling, type SavedCardInput, type StripeReversal } from "./tenant-billing.ts";
 import { billingError, billingRpcError, type BillingActor } from "./billing-controls.ts";
 import type { BillingPatch } from "../../sdk/src/types.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -675,9 +675,21 @@ export class TenantDO extends DurableObject<Env> {
   async prepareStripeCardSetupCustomer(input: Parameters<TenantBilling["prepareSetupCustomer"]>[0]) { return this.billing().prepareSetupCustomer(input); }
   async prepareConfirmedStripeCardSetup(input: Parameters<TenantBilling["prepareSetup"]>[0]) { return this.billing().prepareSetup(input); }
   async reserveStripeCardSetup(input: Parameters<TenantBilling["reserveSetup"]>[0]) { return this.billing().reserveSetup(input); }
+  async reserveReconciledStripeCardSetup(input: Parameters<TenantBilling["reserveSetup"]>[0]) {
+    const result = this.billing().reserveSetup(input, true);
+    if (result.ok) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, result.order.expiresAt!);
+    return result;
+  }
+  async recordStripeSetupSession(order: string, session: string) { this.billing().recordSetupSession(order, session); }
   async bindStripeOrderCustomer(order: string, key: string, customer: string) { return this.billing().bindOrderCustomer(order, key, customer); }
   async replaceMissingStripeCustomer(order: string, customer: string) {
-    const result = this.billing().replaceOrder(order, customer);
+    return this.replaceCheckoutOrder(order, customer, "missing_customer");
+  }
+  async replaceStaleStripeCheckout(order: string, customer: string) {
+    return this.replaceCheckoutOrder(order, customer, "stale_expiry");
+  }
+  private async replaceCheckoutOrder(order: string, customer: string, reason: "missing_customer" | "stale_expiry") {
+    const result = this.billing().replaceOrder(order, customer, reason);
     if (result.expiresAt) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, result.expiresAt);
     return result;
   }
@@ -685,6 +697,12 @@ export class TenantDO extends DurableObject<Env> {
   async unresolvedStripeDisputes(live: boolean) { return this.billing().unresolvedDisputes(live); }
   async recordStripeDispute(input: Parameters<TenantBilling["recordDispute"]>[0]) {
     const result = this.billing().recordDispute(input);
+    await this.billing().check();
+    return result;
+  }
+  async backfillStripeDispute(input: Parameters<TenantBilling["recordDispute"]>[0], operator: { actor: string; reason: string }) {
+    if (this.env.STRIPE_AUTO_TOP_UP !== "on") throw billingError("billing_settings_unavailable");
+    const result = this.billing().recordDispute(input, operator);
     await this.billing().check();
     return result;
   }
@@ -2895,10 +2913,11 @@ export class TenantDO extends DurableObject<Env> {
   private prepareCheckoutOrder(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string; saveCard?: boolean },
     recordsSession: boolean, confirmed = false) {
     this.requireProfile();
-    const billingReady = (input.saveCard || this.env.STRIPE_AUTO_TOP_UP === "on") && this.billing().checkoutStorage(input.saveCard === true);
+    const gated = this.env.STRIPE_AUTO_TOP_UP === "on";
+    const billingReady = gated && this.billing().checkoutStorage(input.saveCard === true);
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      if (input.saveCard && !confirmed && !sql.exec("SELECT 1 FROM stripe_checkout_orders WHERE request_id=? AND live=?",
+      if (gated && input.saveCard && !confirmed && !sql.exec("SELECT 1 FROM stripe_checkout_orders WHERE request_id=? AND live=?",
         input.requestId, Number(input.live)).toArray().length) {
         const preview = this.billing().paymentConfirmation(input.creditMicros);
         if (preview) return preview;
@@ -2909,10 +2928,12 @@ export class TenantDO extends DurableObject<Env> {
         `SELECT order_id, credit_micros, billing_url, created_at FROM stripe_checkout_orders WHERE request_id = ?1 AND live = ?2`, input.requestId, Number(input.live),
       ).one();
       if (row.credit_micros !== input.creditMicros) throw new ApiError(409, "checkout_conflict", "requestId was already used for another credit amount");
+      if (!inserted.rowsWritten) this.billing().assertCheckoutMode(row.order_id, gated && input.saveCard === true);
+      if (!gated && input.saveCard) throw billingError("auto_top_up_unavailable");
       // Stripe can forget idempotency keys after 24h. An ambiguous old create must never be repeated.
       if (Date.now() - row.created_at >= 23 * 60 * 60_000) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
-      if (billingReady) {
-        this.billing().bindCheckout(row.order_id, inserted.rowsWritten > 0, input.saveCard === true, input.live);
+      if (billingReady && inserted.rowsWritten && input.saveCard) {
+        this.billing().bindCheckout(row.order_id, input.live);
       }
       // A Worker predating the hold protocol cannot return an unrecorded URL. Its plain purchases still use this RPC.
       if (input.saveCard && !recordsSession && !this.billing().checkoutSessionRecorded(row.order_id)) throw billingError("billing_settings_unavailable");
@@ -2920,44 +2941,59 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
-  async reverseStripeCredit(input: { live?: boolean; fingerprint?: string; autoTopUpAttemptId?: string; paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+  async reverseStripeCredit(input: StripeReversal & { live?: boolean; fingerprint?: string; disputedCharge?: string; autoTopUpAttemptId?: string }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
     const dispute = input.refId.startsWith("stripe:dispute:");
     // Stop charges even when the lost-dispute event overtakes the original payment receipt.
     const protect = this.env.STRIPE_AUTO_TOP_UP === "on";
     if (protect && dispute) this.billing().recordDispute({ id: input.refId.slice("stripe:dispute:".length),
-      live: input.live ?? this.env.STRIPE_MODE === "live", intent: input.paymentIntent, charge: null, fingerprint: input.fingerprint });
+      live: input.live ?? this.env.STRIPE_MODE === "live", intent: input.paymentIntent, charge: input.disputedCharge ?? null, fingerprint: input.fingerprint });
     const sql = this.ctx.storage.sql;
     const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
     if (!paid) {
       if (protect) this.ctx.storage.transactionSync(() => {
-        this.billing().pendingReversal(input.paymentIntent, dispute ? "dispute" : "refund", input.refId);
+        this.billing().pendingReversal(input, dispute ? "dispute" : "refund");
         if (!dispute) this.billing().refunded(input.paymentIntent, input.refId, input.autoTopUpAttemptId);
       });
       throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
     }
-    let releasedRefund = false;
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
-    this.ctx.storage.transactionSync(() => {
-      if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
-      const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
+    const alarm = this.ctx.storage.transactionSync(() => {
       if (protect && !dispute) this.billing().refunded(input.paymentIntent, input.refId, input.autoTopUpAttemptId);
-      if (protect) releasedRefund = this.billing().reversalRecorded(input.paymentIntent);
-      if (existing) {
-        if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
-        return;
-      }
-      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
-      const proportional = (cents: number) => Number((BigInt(input.creditMicros) * BigInt(Math.min(cents, input.totalCents)) + BigInt(Math.floor(input.totalCents / 2))) / BigInt(input.totalCents));
-      const debitMicros = proportional(before + input.amountCents) - proportional(before);
-      sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, input.refId, input.paymentIntent, input.amountCents);
-      // A lost dispute overlapping a refund cannot remove more than the originally purchased credit.
-      sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
-        randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
-      sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
+      // An older object could have posted the receipt while these verified debits waited.
+      const pending = protect && this.applyPendingStripeDebits(input.paymentIntent, paid.amount_usd);
+      const releasedRefund = protect && this.billing().reversalRecorded(input.paymentIntent);
+      const debited = this.applyStripeReversal(input, paid.amount_usd);
+      if (protect && (debited || pending || releasedRefund || (dispute && input.fingerprint))) return this.billing().trigger();
     });
-    if (releasedRefund || (dispute && input.fingerprint)) await this.billing().check();
+    if (alarm !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, alarm);
     return { balanceUsd: this.requireProfile().balanceUsd };
+  }
+
+  private applyPendingStripeDebits(intent: string, paidUsd: number) {
+    const pending = this.billing().takePendingDebits(intent);
+    for (const debit of pending) this.applyStripeReversal(debit, paidUsd);
+    return pending.length > 0;
+  }
+
+  // Called in the balance transaction for either the reversal or its late purchase receipt.
+  private applyStripeReversal(input: StripeReversal, paidUsd: number) {
+    const sql = this.ctx.storage.sql;
+    if (Math.round(paidUsd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
+    const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
+    if (existing) {
+      if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
+      return false;
+    }
+    const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
+    const proportional = (cents: number) => Number((BigInt(input.creditMicros) * BigInt(Math.min(cents, input.totalCents)) + BigInt(Math.floor(input.totalCents / 2))) / BigInt(input.totalCents));
+    const debitMicros = proportional(before + input.amountCents) - proportional(before);
+    sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, input.refId, input.paymentIntent, input.amountCents);
+    // A lost dispute overlapping a refund cannot remove more than the originally purchased credit.
+    sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
+      randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
+    sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
+    return true;
   }
 
   async addCredits(input: {
@@ -3011,8 +3047,17 @@ export class TenantDO extends DurableObject<Env> {
           }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
         }
       }
+      const stripePurchase = kind === "topup" && refId.startsWith("stripe:pi_");
+      const debited = stripePurchase && this.env.STRIPE_AUTO_TOP_UP === "on" && this.applyPendingStripeDebits(refId.slice(7), input.amountUsd);
       if (input.autoTopUpAttemptId) return this.billing().succeeded(input.autoTopUpAttemptId, refId.slice("stripe:".length), input.amountUsd, input.autoTopUpCustomerId, input.autoTopUpLive, input.resolution);
-      if (kind === "topup" && refId.startsWith("stripe:pi_")) return { alarm: this.billing().purchaseCredited(refId.slice(7), input.savedCardOrder) };
+      if (stripePurchase) {
+        const alarm = this.billing().purchaseCredited(refId.slice(7), input.savedCardOrder);
+        if (debited) {
+          this.billing().reversalRecorded(refId.slice(7));
+          return { alarm: this.billing().trigger() ?? alarm };
+        }
+        return { alarm };
+      }
     });
     if (automatic?.alarm !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, automatic.alarm);
     return { balanceUsd: this.requireProfile().balanceUsd };

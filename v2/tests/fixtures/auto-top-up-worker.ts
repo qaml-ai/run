@@ -9,6 +9,7 @@ import { assertPlatformFunds } from "../../worker/src/starter-credit.ts";
 import { TENANT_AUTO_TOP_UP_JOB } from "../../worker/src/tenant-do.ts";
 import { ApiError, type Env } from "../../worker/src/types.ts";
 import { TenantBilling } from "../../worker/src/tenant-billing.ts";
+import { AlarmJobs } from "../../worker/src/lib/alarm-jobs.ts";
 import { reviewCases } from "./auto-top-up-review.ts";
 import { signedEvent } from "./auto-top-up-stripe.ts";
 export { SignupGuardDO } from "../../worker/src/index.ts";
@@ -50,6 +51,7 @@ export class LegacyTenantWithControlsDO extends LegacyTenantDO {
 }
 
 export class TenantDO extends BaseTenantDO {
+  protected override readonly alarmJobs = new AlarmJobs(this.ctx.storage, { now: () => Date.now() });
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, { ...env, OPS_ABUSE_ALERT_TENANT_ID: "ops", EVENTS_QUEUE: { send: (event: Json) => fake("_event", event) } as unknown as Queue });
   }
@@ -68,12 +70,34 @@ export class TenantDO extends BaseTenantDO {
   }
   private failRecord = false;
   failSessionRecording() { this.failRecord = true; }
-  override async recordStripeCheckoutSession(order: string, session: string) {
+  private checkRecording() {
     if (this.failRecord) {
       this.failRecord = false;
       throw new ApiError(503, "stripe_unavailable", "Stripe request failed; retry later");
     }
+  }
+  override async recordStripeSetupSession(order: string, session: string) {
+    this.checkRecording();
+    await super.recordStripeSetupSession(order, session);
+  }
+  override async recordStripeCheckoutSession(order: string, session: string) {
+    this.checkRecording();
     await super.recordStripeCheckoutSession(order, session);
+  }
+  private checkoutAge = 0;
+  ageNextCheckout(ms: number) { this.checkoutAge = ms; }
+  override async reserveStripePaymentCheckoutWithConfirmation(input: Parameters<BaseTenantDO["reserveStripePaymentCheckoutWithConfirmation"]>[0]) {
+    const result = await super.reserveStripePaymentCheckoutWithConfirmation(input);
+    if (this.checkoutAge && result.ok && result.order.expiresAt) {
+      result.order.expiresAt -= this.checkoutAge;
+      const { orderId, expiresAt } = result.order;
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("UPDATE stripe_order_customers SET expires_at=? WHERE order_id=?", expiresAt, orderId);
+        this.ctx.storage.sql.exec("UPDATE stripe_checkout_holds SET expires_at=?,next_check_at=? WHERE order_id=?", expiresAt, expiresAt, orderId);
+      });
+      this.checkoutAge = 0;
+    }
+    return result;
   }
   async tick() { await this.makeAlarmJobsDue(); await super.alarm(); }
   makeDue(age = 0, sinceTry = age) {
@@ -143,7 +167,7 @@ export class TenantDO extends BaseTenantDO {
   }
   legacySettings() { this.ctx.storage.sql.exec("UPDATE auto_top_up SET threshold_cents=2500,amount_cents=1000"); }
   previousBillingSchema() {
-    this.ctx.storage.sql.exec(`DROP TABLE stripe_unsaveable_sessions; ALTER TABLE auto_top_up_attempts DROP COLUMN fingerprint; DROP INDEX auto_top_up_failed_card; ALTER TABLE auto_top_up_attempts DROP COLUMN confirm_count; ALTER TABLE auto_top_up_attempts DROP COLUMN first_threshold_cents; DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
+    this.ctx.storage.sql.exec(`DROP INDEX IF EXISTS stripe_pending_debit_intent; DROP INDEX IF EXISTS auto_top_up_card_failure; DROP TABLE stripe_unsaveable_sessions; ALTER TABLE auto_top_up_attempts DROP COLUMN fingerprint; DROP INDEX auto_top_up_failed_card; ALTER TABLE auto_top_up_attempts DROP COLUMN confirm_count; ALTER TABLE auto_top_up_attempts DROP COLUMN first_threshold_cents; DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
       DROP TABLE stripe_pending_purchases; DROP TABLE stripe_pending_reversals; ALTER TABLE stripe_cards DROP COLUMN order_created_at;
       ALTER TABLE stripe_cards DROP COLUMN fingerprint; ALTER TABLE auto_top_up_attempts DROP COLUMN last_create_at;
       ALTER TABLE auto_top_up_attempts DROP COLUMN stripe_request_id; ALTER TABLE auto_top_up_attempts DROP COLUMN held_retry_at; ALTER TABLE auto_top_up_attempts DROP COLUMN first_cap_usd;
@@ -270,6 +294,7 @@ export default {
     const creation = (await calls("/v1/checkout/sessions")).at(-1);
     const order = session.metadata.order;
     assert.deepEqual(creation.params, { mode: "setup", customer: session.customer, currency: "usd", "payment_method_types[0]": "card",
+      expires_at: String(Math.floor((Number((await a.stub.order(order)).created_at) + 3600000) / 1000)),
       client_reference_id: order, success_url: "https://billing.test/console/billing?card=saved&session={CHECKOUT_SESSION_ID}",
       cancel_url: "https://billing.test/console/billing?card=cancelled", "metadata[purpose]": "agent-runtime-card",
       "setup_intent_data[metadata][purpose]": "agent-runtime-card", "metadata[order]": order, "setup_intent_data[metadata][order]": order,
@@ -468,8 +493,7 @@ export default {
     assert.deepEqual(thresholdPreview.effect.chargesNow, { topUps: 1, chargeUsd: 15.83 });
     assert.equal(thresholdPreview.effect.message, "Your credit is $10.00, under $11.00, so this charges $15.83 to your card now.");
     ok(await threshold.patch({ autoTopUp: { thresholdUsd: 11 }, confirm: true }));
-    error(await threshold.patch({ autoTopUp: { thresholdUsd: 12 } }), 409, "confirmation_required");
-    ok(await threshold.patch({ autoTopUp: { thresholdUsd: 12 }, confirm: true }));
+    ok(await threshold.patch({ autoTopUp: { thresholdUsd: 12 } })); // The open attempt already has this amount.
 
     // Paid Checkout keeps the card pause across alarms, settlements and funding checks until its receipt arrives.
     for (const [thresholdUsd, syncFirst, event] of [[7, true, "checkout.session.completed"], [20, true, "legacy credit"],
@@ -631,7 +655,7 @@ export default {
         await subject.stub.tick();
       }
       assert.equal((await subject.get()).autoTopUp.offReason, "refund");
-      assert.equal((await subject.get()).balanceUsd, 10);
+      assert.equal((await subject.get()).balanceUsd, 0);
       assert.deepEqual((await subject.stub.attempts()).map(a => a.status), ["succeeded"]);
     }
     // A refund can supersede a pending opt-in even while the account is off. The old Worker has only the PI.
@@ -648,7 +672,7 @@ export default {
     await pendingOptIn.stub.tick();
     assert.equal((await pendingOptIn.get()).autoTopUp.enabled, false, "an earlier setup must honor the refund");
     assert.equal((await pendingOptIn.stub.attempts()).length, 1);
-    assert.equal((await pendingOptIn.get()).balanceUsd, 10);
+    assert.equal((await pendingOptIn.get()).balanceUsd, 0);
     ok(await pendingOptIn.patch({ autoTopUp: { enabled: true, thresholdUsd: 10 }, confirm: true }));
     await post("payment_intent.succeeded", refundedPi);
     assert.equal((await pendingOptIn.get()).autoTopUp.enabled, true);
@@ -674,7 +698,8 @@ export default {
     assert.equal((await old.get()).balanceUsd, 10);
     assert.equal((await old.stub.attempts())[0].status, "succeeded");
     const oldIntent = (await state()).intents.at(-1);
-    const dispute = { id: "dp_fixture", currency: "usd", status: "needs_response", amount: 1055, payment_intent: oldIntent.id };
+    const originalCharge = await fake("_chargeSnapshot", { intent: oldIntent.id });
+    const dispute = { charge: originalCharge.id, id: "dp_fixture", currency: "usd", status: "needs_response", amount: 1055, payment_intent: oldIntent.id };
     const delayed = await old.setup();
     const detaches = (await state()).requests.filter((r: Json) => r.path.endsWith("/detach")).length;
     await post("charge.dispute.created", dispute);
@@ -704,7 +729,7 @@ export default {
     assert.equal(await old.stub.savedCardId(), replacement.setup_intent.payment_method.id);
     assert.equal((await old.get()).autoTopUp.enabled, true);
     assert.equal(await old.stub.disputeCount(), 1);
-    assert.equal((await calls(`/v1/payment_intents/${oldIntent.id}?expand[]=payment_method`)).length, 1);
+    assert.equal((await calls(`/v1/charges/${originalCharge.id}`)).length, 1);
     await old.stub.tick();
     assert.equal((await old.get()).autoTopUp.enabled, true, "a handled dispute must allow a different card");
     assert.equal((await old.get()).balanceUsd, 10);
@@ -713,7 +738,8 @@ export default {
     const rollback = await charge();
     await rollback.stub.tick();
     const rollbackPi = (await state()).intents.at(-1);
-    const lost = { ...dispute, id: "dp_rollback", payment_intent: rollbackPi.id, status: "lost" };
+    const rollbackCharge = await fake("_chargeSnapshot", { intent: rollbackPi.id });
+    const lost = { ...dispute, charge: rollbackCharge.id, id: "dp_rollback", payment_intent: rollbackPi.id, status: "lost" };
     await rollback.stub.reverseStripeCredit({ paymentIntent: rollbackPi.id, refId: "stripe:dispute:" + lost.id,
       creditMicros: 10e6, totalCents: 1055, amountCents: 1055 });
     assert.equal((await rollback.get()).autoTopUp.offReason, "dispute");

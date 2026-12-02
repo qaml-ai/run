@@ -31,6 +31,13 @@ export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCe
   return { creditMicros: cents * 10_000, totalCents: cents + feeCents, feeCents };
 }
 
+// Only evidence returned for the failed payment can distinguish a replacement from the card that declined.
+export function failedCardFingerprint(pi?: StripeObject, method?: StripeObject): string | null {
+  const value = pi?.latest_charge?.payment_method_details?.card?.fingerprint ?? pi?.last_payment_error?.payment_method?.card?.fingerprint ??
+    method?.card?.fingerprint ?? pi?.payment_method?.card?.fingerprint;
+  return typeof value === "string" && value ? value : null;
+}
+
 export async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string, returnCardErrors = false,
   onServerError?: (requestId: string) => void): Promise<StripeObject> {
   const { key } = configured(env);
@@ -56,6 +63,9 @@ export async function stripeRequest(env: StripeEnv, path: string, body?: URLSear
         const missingCard = error?.code === "resource_missing" && (path.startsWith("checkout/sessions/") || path.startsWith("customers/") ||
           error.param === "customer" || error.param === "payment_method" || (!error.param && path === "payment_intents"));
         if (path === "checkout/sessions") {
+          const expiry = body?.get("expires_at");
+          if (response.status === 400 && error?.type === "invalid_request_error" && error.param === "expires_at" &&
+              expiry && Number(expiry) < Math.floor(Date.now() / 1000) + 1800) return { staleExpiry: true };
           if (error?.code === "resource_missing" && error.param === "customer") return { missingCustomer: true };
           throw new Error("Stripe request failed");
         }
@@ -63,7 +73,8 @@ export async function stripeRequest(env: StripeEnv, path: string, body?: URLSear
         if (error?.type === "card_error" || missingCard) {
           const code = (v: unknown) => typeof v === "string" && /^[a-z0-9_]{1,80}$/.test(v) ? v : null;
           return { ok: false, httpStatus: response.status, type: code(error.type), code: code(error.code),
-            declineCode: code(error.decline_code), paymentIntentId: /^pi_[A-Za-z0-9]+$/.test(error.payment_intent?.id ?? "")
+            declineCode: code(error.decline_code), failedFingerprint: failedCardFingerprint(error.payment_intent, error.payment_method),
+            latest_charge: error.payment_intent?.latest_charge?.id ?? error.payment_intent?.latest_charge, paymentIntentId: /^pi_[A-Za-z0-9]+$/.test(error.payment_intent?.id ?? "")
               ? error.payment_intent.id : null };
         }
       }

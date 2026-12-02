@@ -88,6 +88,7 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
     }
     const session = await stripeRequest(env, "checkout/sessions", params, `camelrun:checkout:${order.orderId}`, !!customer);
     if (customer && session.missingCustomer) return { missingCustomer: true };
+    if (customer && session.staleExpiry) return { staleExpiry: true };
     if (session.livemode !== live || session.mode !== "payment" || session.currency !== "usd" ||
         session.amount_total !== totalCents || session.client_reference_id !== order.orderId ||
         session.metadata?.order !== order.orderId || (customer && (session.customer !== customer || session.metadata.save_card !== "1")) ||
@@ -134,9 +135,9 @@ function purchase(object: StripeObject, live: boolean): { tenant: string; credit
   return { tenant: metadata.tenant, creditMicros: price.creditMicros, totalCents: price.totalCents };
 }
 
-async function paymentIntent(env: Env, value: unknown, expandCard: boolean): Promise<StripeObject> {
+async function paymentIntent(env: Env, value: unknown): Promise<StripeObject> {
   const id = stripeId(value, "pi");
-  const object = await stripeRequest(env, `payment_intents/${encodeURIComponent(id)}${expandCard ? "?expand[]=payment_method" : ""}`);
+  const object = await stripeRequest(env, `payment_intents/${encodeURIComponent(id)}`);
   if (object.id !== id) throw new ApiError(502, "invalid_stripe_event", "Stripe payment lookup mismatch");
   return object;
 }
@@ -184,12 +185,9 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     if (event.type === "charge.dispute.closed" && object.status !== "lost") return { received: true };
     if (event.type === "refund.updated" && object.status !== "succeeded") return { received: true };
     const dispute = event.type.startsWith("charge.dispute.");
-    const intent = await paymentIntent(env, object.payment_intent, false);
-    const info = purchase(intent, live);
-    if (!info) return { received: true };
-    if (intent.currency !== "usd" || intent.amount !== info.totalCents || intent.amount_received !== info.totalCents || intent.status !== "succeeded") {
-      throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
-    }
+    const verified = await reversalPurchase(env, object, live);
+    if (!verified) return { received: true };
+    const { info, intent } = verified;
     const tenant = getTenantStub(env, info.tenant);
     const reverse = async (item: StripeObject, kind: "refund" | "dispute") => {
       if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0 || item.amount > info.totalCents) {
@@ -198,6 +196,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       const refId = `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`;
       await tenant.reverseStripeCredit({
         paymentIntent: stripeId(intent.id, "pi"), refId,
+        ...(protect && dispute && object.charge && { disputedCharge: stripeId(object.charge, "ch") }),
         ...(protect && !dispute && intent.metadata.source === "auto_top_up" && { autoTopUpAttemptId: intent.metadata.order }),
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount,
       });
@@ -227,13 +226,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     } else if (event.type !== "charge.dispute.created") {
       await reverse(object, event.type === "refund.updated" ? "refund" : "dispute");
     }
-    if (dispute && protect) {
-      const input = { id: stripeId(object.id, "dp"), live, intent: intent.id as string,
-        charge: object.charge ? stripeId(object.charge, "ch") : null };
-      const record = (fingerprint?: string) => tenant.recordStripeDispute({ ...input, fingerprint })
-        .catch(error => billingRpcError(error, "recordStripeDispute"));
-      if ((await record()).needsFingerprint) await record(await disputedFingerprint(env, input.intent, input.charge));
-    }
+    if (dispute && protect) await recordPurchaseDispute(env, info.tenant, object, intent.id, live);
   }
   return { received: true };
 }
@@ -266,25 +259,72 @@ async function requireCardAccess(env: Env, request: Request, auth: AuthContext, 
 }
 
 async function disputedFingerprint(env: Env, intent: string | null, chargeId: string | null) {
-  if (intent) {
-    // A lost reversal from an older Worker may identify only the intent.
-    if (!chargeId) {
-      const pi = await paymentIntent(env, intent, false);
-      if (pi.latest_charge) chargeId = stripeId(pi.latest_charge, "ch");
-    }
-    if (chargeId) {
-      const charge = await stripeRequest(env, `charges/${chargeId}`);
-      if (charge.id !== chargeId || stripeId(charge.payment_intent, "pi") !== intent) {
-        throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
-      }
-      const fingerprint = charge.payment_method_details?.card?.fingerprint;
-      if (typeof fingerprint === "string" && fingerprint) return fingerprint;
-    }
-    const pi = await paymentIntent(env, intent, true);
-    const fingerprint = pi.payment_method?.card?.fingerprint;
-    if (typeof fingerprint === "string" && fingerprint) return fingerprint;
+  if (!intent) return;
+  // Earlier Workers recorded lost reversals by PaymentIntent. Retrieve its charge snapshot.
+  if (!chargeId) {
+    const pi = await paymentIntent(env, intent);
+    if (!pi.latest_charge) return;
+    chargeId = stripeId(pi.latest_charge, "ch");
   }
-  throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
+  const charge = await stripeRequest(env, `charges/${chargeId}`);
+  if (charge.id !== chargeId || stripeId(charge.payment_intent, "pi") !== intent) {
+    throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
+  }
+  const fingerprint = charge.payment_method_details?.card?.fingerprint;
+  if (typeof fingerprint === "string" && fingerprint) return fingerprint;
+}
+
+async function reversalPurchase(env: Env, object: StripeObject, live: boolean) {
+  const intent = await paymentIntent(env, object.payment_intent);
+  const info = purchase(intent, live);
+  if (!info) return;
+  if (intent.currency !== "usd" || intent.amount !== info.totalCents || intent.amount_received !== info.totalCents || intent.status !== "succeeded") {
+    throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
+  }
+  return { info, intent };
+}
+
+async function recordPurchaseDispute(env: Env, tenantId: string, dispute: StripeObject, intent: string, live: boolean,
+  operator?: { actor: string; reason: string }) {
+  const tenant = getTenantStub(env, tenantId);
+  const input = { id: stripeId(dispute.id, "dp"), live, intent, charge: dispute.charge ? stripeId(dispute.charge, "ch") : null };
+  const result = operator
+    ? await tenant.backfillStripeDispute(input, operator).catch(error => billingRpcError(error, "backfillStripeDispute"))
+    : await tenant.recordStripeDispute(input).catch(error => billingRpcError(error, "recordStripeDispute"));
+  if (result.needsFingerprint) {
+    const fingerprint = await disputedFingerprint(env, intent, input.charge);
+    if (fingerprint) await tenant.recordStripeDispute({ ...input, fingerprint }).catch(error => billingRpcError(error, "recordStripeDispute"));
+  }
+  return result.recorded;
+}
+
+export async function backfillStripeDisputes(env: Env, operator: { actor: string; reason: string }) {
+  const { live } = configured(env);
+  const counts = { scanned: 0, recorded: 0, alreadyRecorded: 0, skipped: 0 };
+  const query = new URLSearchParams({ "created[gte]": String(Math.floor(Date.now() / 1000) - 120 * 86400), limit: "100" });
+  const cursors = new Set<string>();
+  for (;;) {
+    const page = await stripeRequest(env, `disputes?${query}`);
+    if (!Array.isArray(page.data) || typeof page.has_more !== "boolean" || (page.has_more && !page.data.length)) {
+      throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
+    }
+    for (const d of page.data) {
+      counts.scanned++;
+      if (d.status === "won" || d.status === "warning_closed" || !d.payment_intent) {
+        counts.skipped++;
+        continue;
+      }
+      const verified = await reversalPurchase(env, d, live);
+      if (!verified) counts.skipped++;
+      else if (await recordPurchaseDispute(env, verified.info.tenant, d, verified.intent.id, live, operator)) counts.recorded++;
+      else counts.alreadyRecorded++;
+    }
+    if (!page.has_more) return counts;
+    const cursor = stripeId(page.data.at(-1).id, "dp");
+    if (cursors.has(cursor)) throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
+    cursors.add(cursor);
+    query.set("starting_after", cursor);
+  }
 }
 
 async function resolveUnknownDisputes(env: Env, tenantId: string, live: boolean) {
@@ -294,6 +334,7 @@ async function resolveUnknownDisputes(env: Env, tenantId: string, live: boolean)
     const fingerprint = await disputedFingerprint(env, d.intent, d.charge).catch(() => {
       throw new ApiError(503, "stripe_unavailable", "Stripe request failed; retry later");
     });
+    if (!fingerprint) throw billingError("dispute_unresolved");
     await tenant.recordStripeDispute({ ...d, intent: d.intent!, live, fingerprint }).catch(error => billingRpcError(error, "recordStripeDispute"));
   }
 }
@@ -315,9 +356,11 @@ async function createCardSession(env: Env, tenantId: string, initial: CardOrder,
         .catch(error => billingRpcError(error, "bindStripeOrderCustomer"));
     }
     const result = await create(order, customer);
-    if (!result.missingCustomer) return result;
-    if (!attempt) order = await tenant.replaceMissingStripeCustomer(order.orderId, customer)
-      .catch(error => billingRpcError(error, "replaceMissingStripeCustomer"));
+    if (!result.missingCustomer && !result.staleExpiry) return result;
+    if (!attempt) {
+      const method = result.missingCustomer ? "replaceMissingStripeCustomer" : "replaceStaleStripeCheckout";
+      order = await tenant[method](order.orderId, customer).catch(error => billingRpcError(error, method));
+    }
   }
   throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
 }
@@ -356,24 +399,27 @@ export async function createCardSetup(env: Env, request: Request) {
   const page = billingUrl(env, request);
   const { live } = configured(env), tenant = getTenantStub(env, auth.tenantId);
   await resolveUnknownDisputes(env, auth.tenantId, live);
-  const prepared = await tenant.reserveStripeCardSetup({ ...settings, confirm, actor: actor!, live })
-    .catch(error => billingRpcError(error, "reserveStripeCardSetup"));
+  const prepared = await tenant.reserveReconciledStripeCardSetup({ ...settings, confirm, actor: actor!, live })
+    .catch(error => billingRpcError(error, "reserveReconciledStripeCardSetup"));
   if (!prepared.ok) return confirmationResponse(prepared);
-  const result = await createCardSession(env, auth.tenantId, prepared.order, async ({ orderId: order }, customer) => {
+  const result = await createCardSession(env, auth.tenantId, prepared.order, async ({ orderId: order, expiresAt }, customer) => {
+    if (expiresAt === undefined) throw billingError("billing_settings_unavailable");
     page.hash = "";
     const join = page.search ? "&" : "?";
     const params = new URLSearchParams({ mode: "setup", customer, currency: "usd", "payment_method_types[0]": "card",
-      client_reference_id: order, success_url: `${page}${join}card=saved&session={CHECKOUT_SESSION_ID}`, cancel_url: `${page}${join}card=cancelled` });
+      expires_at: String(Math.floor(expiresAt / 1000)), client_reference_id: order, success_url: `${page}${join}card=saved&session={CHECKOUT_SESSION_ID}`, cancel_url: `${page}${join}card=cancelled` });
     for (const [key, value] of Object.entries({ purpose: "agent-runtime-card", order, tenant: auth.tenantId })) {
       params.set(`metadata[${key}]`, value);
       params.set(`setup_intent_data[metadata][${key}]`, value);
     }
     const session = await stripeRequest(env, "checkout/sessions", params, `camelrun:card-setup:${order}`, true);
     if (customer && session.missingCustomer) return { missingCustomer: true };
-    if (!validCheckoutUrl(session.url) || session.mode !== "setup" || session.livemode !== live ||
+    if (session.staleExpiry) return { staleExpiry: true };
+    if (!/^cs_[A-Za-z0-9_]+$/.test(session.id ?? "") || !validCheckoutUrl(session.url) || session.mode !== "setup" || session.livemode !== live ||
         session.client_reference_id !== order || session.metadata?.order !== order || session.customer !== customer) {
       throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe Checkout response");
     }
+    await tenant.recordStripeSetupSession(order, session.id).catch(error => billingRpcError(error, "recordStripeSetupSession"));
     return { url: session.url as string };
   });
   return Response.json(result);
@@ -396,7 +442,7 @@ async function recordCard(env: Env, tenantId: string, id: unknown, mode?: string
   // Older objects can only record a successful save. Redeliver this outcome after the object upgrades.
   const method = input.fingerprint === null ? "completeUnsaveableStripePayment" : "completeStripeCardOrder";
   const result = await tenant[method](input).catch(error => billingRpcError(error, method));
-  await detachCard(env, result.detachPaymentMethodId, tenantId, input.order);
+  if (input.methodAttached !== false) await detachCard(env, result.detachPaymentMethodId, tenantId, input.order);
   if (result.superseded && sync) throw billingError("card_setup_superseded");
   if (result.cardNotSaveable && sync) throw billingError("card_not_saveable");
   if (result.cardDisputed && sync) throw billingError("card_disputed");

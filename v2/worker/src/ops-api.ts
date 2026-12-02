@@ -1,3 +1,4 @@
+import { backfillStripeDisputes } from "./billing-stripe.ts";
 import { billingRpcError, readBillingControls } from "./billing-controls.ts";
 import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
@@ -2260,6 +2261,16 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const tenant = getTenantStub(c.env, tenantId);
     if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
     return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/auto-top-up/disputes/backfill", async (c) => {
+    if (c.env.STRIPE_AUTO_TOP_UP !== "on") return c.notFound();
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { reason?: unknown };
+    if (typeof body?.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
+    const actor = c.req.header("x-ops-viewer")?.trim();
+    if (!actor) throw new ApiError(400, "invalid_request", "Supply X-Ops-Viewer.");
+    return c.json(await backfillStripeDisputes(c.env, { actor, reason: body.reason.trim() }), 200, { "Cache-Control": "no-store" });
   });
 
   app.post("/v2/admin/ops/auto-top-up/resolve", async (c) => {

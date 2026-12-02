@@ -1,7 +1,7 @@
 import type { BillingChangeEffect, BillingControls, BillingOffReason, BillingPatch, BillingPause } from "../../sdk/src/types.ts";
 import { actorLabel, billingError, billingErrors, invalidBillingInput, type BillingActor } from "./billing-controls.ts";
 import { capChangeEffect, fmtUsd, nextMonthStartUtc, type FundingHeadroom } from "./funding-guard.ts";
-import { configured, creditPrice, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
+import { configured, creditPrice, failedCardFingerprint, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
 import { detachCard, fetchCardSession, verifiedCard } from "./stripe-card-session.ts";
 import { sendOpsAlert } from "./canary.ts";
 import { ApiError, type Env } from "./types.ts";
@@ -39,9 +39,10 @@ type SetupSettings = { live: boolean; thresholdUsd?: number; amountUsd?: number;
 type Setup = { order_id: string; live: number; customer_id: string; threshold_cents: number | null; amount_cents: number | null;
   actor: string; session_id: string | null; status: string; created_at: number };
 export type SavedCardInput = { live: boolean; order: string; sessionId: string; customerId: string; paymentMethodId: string;
-  brand: string; last4: string; expMonth: number; expYear: number; email: string | null; fingerprint?: string | null } & ({ source: "setup" } | { source: "checkout"; paymentIntentId: string });
+  brand: string; last4: string; expMonth: number; expYear: number; email: string | null; fingerprint?: string | null; methodAttached?: boolean } & ({ source: "setup" } | { source: "checkout"; paymentIntentId: string });
 type Hold = { order_id: string; live: number; expires_at: number; next_check_at: number; checks: number;
   session_id: string | null; payment_intent: string | null };
+export type StripeReversal = { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number };
 type DisputeInput = { id: string; live: boolean; intent: string; charge: string | null; fingerprint?: string };
 type AuditChange = { action: string; field: string; oldValue: unknown; newValue: unknown };
 type Resolution = { actor: string; reason: string };
@@ -115,8 +116,8 @@ export class TenantBilling {
 
   private exists() {
     if (this.ready) return true;
-    const schema = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('auto_top_up','stripe_unsaveable_sessions')").toArray();
-    if (schema.some(row => row.name === "stripe_unsaveable_sessions")) this.onWake();
+    const schema = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('auto_top_up','stripe_pending_debit_intent')").toArray();
+    if (schema.some(row => row.name === "stripe_pending_debit_intent")) this.onWake();
     else if (schema.length) this.ensure();
     return this.ready;
   }
@@ -150,10 +151,15 @@ export class TenantBilling {
         expires_at INTEGER NOT NULL, next_check_at INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0,
         session_id TEXT, payment_intent TEXT);
       CREATE TABLE IF NOT EXISTS stripe_dispute_purchases (id TEXT PRIMARY KEY, payment_intent TEXT NOT NULL, charge TEXT);
+      CREATE TABLE IF NOT EXISTS stripe_pending_debits (ref_id TEXT PRIMARY KEY, payment_intent TEXT NOT NULL,
+        credit_micros INTEGER NOT NULL, total_cents INTEGER NOT NULL, amount_cents INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_pending_refunds (ref_id TEXT PRIMARY KEY, payment_intent TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_card_action_required (live INTEGER PRIMARY KEY, payment_method_id TEXT NOT NULL, fingerprint TEXT, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_auto_top_up_refund_stops (ref_id TEXT PRIMARY KEY);
     `);
+    const orders = this.sql.exec<{ name: string }>("PRAGMA table_info(stripe_order_customers)").toArray();
+    if (!orders.some(c => c.name === "setup_check_at")) this.sql.exec("ALTER TABLE stripe_order_customers ADD COLUMN setup_check_at INTEGER");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS stripe_setup_due ON stripe_order_customers(setup_check_at) WHERE setup_check_at IS NOT NULL");
     const settings = this.sql.exec<{ name: string }>("PRAGMA table_info(auto_top_up)").toArray();
     if (!settings.some(c => c.name === "resume_on_receipt")) this.sql.exec("ALTER TABLE auto_top_up ADD COLUMN resume_on_receipt INTEGER NOT NULL DEFAULT 0");
     if (!settings.some(c => c.name === "resume_after_pi")) {
@@ -180,6 +186,7 @@ export class TenantBilling {
       this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN confirm_count INTEGER NOT NULL DEFAULT 0");
       this.sql.exec("UPDATE auto_top_up_attempts SET confirm_count=confirm_number WHERE confirm_number>0");
     }
+    if (!attempts.some(c => c.name === "closed_at")) this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN closed_at INTEGER");
     const cards = this.sql.exec<{ name: string }>("PRAGMA table_info(stripe_cards)").toArray();
     if (!cards.some(c => c.name === "order_id")) {
       this.sql.exec("ALTER TABLE stripe_cards ADD COLUMN order_id TEXT");
@@ -214,12 +221,17 @@ export class TenantBilling {
         WHEN a.failure_code='resource_missing' THEN 'card_missing' ELSE 'authentication_required' END
       FROM stripe_cards c JOIN auto_top_up_attempts a ON a.rowid=(SELECT rowid FROM auto_top_up_attempts
         WHERE live=c.live AND payment_method_id=c.payment_method_id ORDER BY updated_at DESC,rowid DESC LIMIT 1)
-      WHERE a.status='failed' AND a.updated_at>=c.saved_at AND (a.failure_code IN ('authentication_required','expired_card','resource_missing')
+      WHERE a.status='failed' AND a.closed_at IS NULL AND a.updated_at>=c.saved_at AND (a.failure_code IN ('authentication_required','expired_card','resource_missing')
         OR a.decline_code IN ('authentication_required','expired_card'))`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS stripe_pending_refunds_by_intent ON stripe_pending_refunds(payment_intent)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS auto_top_up_failed_card ON auto_top_up_attempts(live,payment_method_id,updated_at DESC) WHERE status='failed'");
-    // Create last so a reopened object recognizes the migrated schema with one catalog read.
     this.sql.exec("CREATE TABLE IF NOT EXISTS stripe_unsaveable_sessions (session_id TEXT PRIMARY KEY)");
+    if (!attempts.some(c => c.name === "failed_fingerprint")) this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN failed_fingerprint TEXT");
+    if (!attempts.some(c => c.name === "card_failed_at")) this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN card_failed_at INTEGER");
+    if (!attempts.some(c => c.name === "card_failure_reason")) this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN card_failure_reason TEXT");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS auto_top_up_card_failure ON auto_top_up_attempts(live,fingerprint,card_failed_at DESC) WHERE card_failed_at IS NOT NULL");
+    // Create last so a reopened object recognizes the migrated schema with one catalog read.
+    this.sql.exec("CREATE INDEX IF NOT EXISTS stripe_pending_debit_intent ON stripe_pending_debits(payment_intent)");
     this.onWake();
   }
 
@@ -242,10 +254,13 @@ export class TenantBilling {
         SELECT COALESCE(s.order_id,p.payment_intent),p.live,p.created_at+?,p.created_at+?,p.session_id,p.payment_intent
         FROM stripe_pending_purchases p LEFT JOIN stripe_card_setups s ON s.session_id=p.session_id`, HOUR, HOUR);
       this.sql.exec("UPDATE auto_top_up_attempts SET poll_review=1 WHERE status='needs_review' AND poll_review=0");
-      const released = this.releaseReceipts();
+      // Pick up card failures written during rollback. New claims save the failure time before recovery can close them.
+      this.sql.exec(`UPDATE auto_top_up_attempts SET card_failed_at=updated_at
+        WHERE card_failed_at IS NULL AND status='failed' AND (failure_code IS NOT NULL OR decline_code IS NOT NULL)`);
+      this.releaseReceipts();
       this.ready = true;
       if (this.env.STRIPE_AUTO_TOP_UP === "on") this.stopForRollbackReversal();
-      return released ? Date.now() : this.nextAlarm();
+      return this.nextAlarm(this.trigger());
     });
     if (wakeAt !== undefined) this.account.waitUntil(this.account.alarm(wakeAt));
   }
@@ -255,17 +270,21 @@ export class TenantBilling {
       this.live).toArray()[0]?.next_check_at;
   }
 
-  private nextAlarm() {
+  private nextAlarm(triggerAt?: number) {
+    const resetAt = Date.parse(nextMonthStartUtc(Date.now()));
     const hold = this.pendingUntil();
     const due = this.sql.exec<{ due: number | null }>(`SELECT MIN(MAX(lease_until,next_try_at)) AS due FROM auto_top_up_attempts
       WHERE live=? AND (${OPEN} OR (status='needs_review' AND poll_review=1))`, this.live).one().due;
-    const times = [hold, due];
+    const setup = this.env.STRIPE_AUTO_TOP_UP === "on" ? this.sql.exec<{ setup_check_at: number }>(`SELECT c.setup_check_at
+      FROM stripe_order_customers c JOIN stripe_card_setups s USING(order_id) WHERE c.setup_check_at IS NOT NULL
+      AND s.live=? AND s.status='pending' ORDER BY c.setup_check_at LIMIT 1`, this.live).toArray()[0] : undefined;
+    const times = [triggerAt, hold, due, setup?.setup_check_at];
     const s = this.settings();
-    if (s.enabled && !s.paused_reason && this.env.STRIPE_AUTO_TOP_UP === "on") {
+    if (s.enabled && !s.paused_reason && this.env.STRIPE_AUTO_TOP_UP === "on" && triggerAt !== resetAt) {
       const p = this.account.profile();
       if (p.monthlyCapUsd && s.amount_cents &&
           !remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit().total, s.amount_cents / 100)) {
-        times.push(Date.parse(nextMonthStartUtc(Date.now())));
+        times.push(resetAt);
       }
     }
     const earliest = Math.min(...times.filter((n): n is number => n != null));
@@ -314,7 +333,7 @@ export class TenantBilling {
               const input = verifiedCard(this.env, tenant, h.session_id, session);
               if (input.source === "checkout") {
                 const result = await this.save(input);
-                await detachCard(this.env, result.detachPaymentMethodId, tenant, input.order);
+                if (input.methodAttached !== false) await detachCard(this.env, result.detachPaymentMethodId, tenant, input.order);
               }
             }
           }
@@ -389,7 +408,7 @@ export class TenantBilling {
       autoTopUp: { available: this.available(), enabled: !!s.enabled, status,
         thresholdUsd: dollars(s.threshold_cents), amountUsd: amount, chargeUsd: dollars(price),
         ...(s.paused_reason && { pausedReason: s.paused_reason, pausedAt: s.paused_at! }),
-        ...(!s.enabled && !open && s.off_reason && { offReason: s.off_reason, offAt: s.off_at! }),
+        ...(!s.enabled && s.off_reason && { offReason: s.off_reason, offAt: s.off_at! }),
         ...(open && { charging: { ...amounts(open), since: open.created_at, sentToStripe: sentToStripe(open) } }),
         ...(last && { lastCharge: { ...amounts(last), at: last.updated_at, status: last.status as "succeeded" | "failed" } }),
         monthCreditUsd, remainingThisMonth: { topUps, chargeUsd: topUps * (price ?? 0) / 100 },
@@ -484,27 +503,73 @@ export class TenantBilling {
     this.sql.exec("INSERT OR REPLACE INTO stripe_latest_card_order VALUES(?,?)", live, order);
   }
 
-  private newSetup(input: SetupSettings & { actor: BillingActor }, customerId: string) {
+  private newSetup(input: SetupSettings & { actor: BillingActor }, customerId: string, createdAt = Date.now()) {
     this.assertDisputesResolved();
     const order = crypto.randomUUID(), live = Number(input.live);
     const { amount, threshold, requested } = this.setupPair(input);
     this.sql.exec(`INSERT INTO stripe_card_setups(order_id,live,customer_id,threshold_cents,amount_cents,actor,created_at,status)
       VALUES(?,?,?,?,?,?,?,'pending')`, order, live, customerId, requested ? threshold! * 100 : null,
-      requested ? amount! * 100 : null, actorLabel(input.actor), Date.now());
+      requested ? amount! * 100 : null, actorLabel(input.actor), createdAt);
     this.markLatest(order, live);
     return order;
   }
 
-  reserveSetup(input: SetupSettings & { actor: BillingActor }) {
+  reserveSetup(input: SetupSettings & { actor: BillingActor }, reconcile = false) {
     this.ensure();
     return this.storage.transactionSync(() => {
       const preview = this.setupConfirmation(input);
       if (preview) return preview;
       const reservation = this.prepareCustomer(input.live);
-      const order = this.newSetup(input, reservation.customerId ?? "");
+      const createdAt = Date.now();
+      const order = this.newSetup(input, reservation.customerId ?? "", createdAt);
       this.sql.exec("INSERT INTO stripe_order_customers(order_id,create_key) VALUES(?,?)", order, reservation.createKey ?? null);
+      if (reconcile) this.scheduleSetupCheck(order, createdAt);
       return { ok: true as const, order: this.orderInfo(order) };
     });
+  }
+
+  private scheduleSetupCheck(order: string, createdAt: number) {
+    this.sql.exec("UPDATE stripe_order_customers SET expires_at=?,setup_check_at=? WHERE order_id=?", createdAt + HOUR, createdAt + HOUR, order);
+  }
+
+  recordSetupSession(order: string, session: string) {
+    this.ensure();
+    this.storage.transactionSync(() => {
+      this.orderInfo(order); // An expired order cannot hand out a new URL.
+      if (!this.sql.exec(`UPDATE stripe_card_setups SET session_id=? WHERE order_id=? AND (session_id IS NULL OR session_id=?)
+        AND EXISTS (SELECT 1 FROM stripe_order_customers WHERE order_id=? AND setup_check_at IS NOT NULL)`,
+        session, order, session, order).rowsWritten) throw billingError("card_session_not_found");
+    });
+  }
+
+  private async reconcileSetups() {
+    if (this.env.STRIPE_AUTO_TOP_UP !== "on") return;
+    const due = this.sql.exec<Setup>(`SELECT s.* FROM stripe_order_customers c JOIN stripe_card_setups s USING(order_id)
+      WHERE c.setup_check_at<=? AND s.live=? AND s.status='pending'`, Date.now(), this.live).toArray();
+    for (const order of due) {
+      let expired = !order.session_id;
+      if (order.session_id) {
+        try {
+          const session = await fetchCardSession(this.env, order.session_id, "setup");
+          const tenant = this.account.profile().id;
+          if (session.mode === "setup" && session.id === order.session_id && session.livemode === !!order.live &&
+              session.metadata?.tenant === tenant && session.metadata?.order === order.order_id && session.client_reference_id === order.order_id) {
+            expired = session.status === "expired";
+            if (session.status === "complete") {
+              const input = verifiedCard(this.env, tenant, order.session_id, session);
+              const saved = await this.save(input);
+              await detachCard(this.env, saved.detachPaymentMethodId, tenant, input.order);
+              continue;
+            }
+          }
+        } catch { /* Keep the order pending until Stripe confirms the outcome. */ }
+      }
+      this.storage.transactionSync(() => {
+        if (expired) this.sql.exec("UPDATE stripe_card_setups SET status='expired' WHERE order_id=? AND session_id IS ? AND status='pending'",
+          order.order_id, order.session_id);
+        else this.sql.exec("UPDATE stripe_order_customers SET setup_check_at=? WHERE order_id=?", Date.now() + POLL_INTERVAL, order.order_id);
+      });
+    }
   }
 
   private reserveHold(order: string, live: number, now: number) {
@@ -538,26 +603,29 @@ export class TenantBilling {
     return this.exists();
   }
 
-  // Called inside the purchase order transaction, after the lazy schema upgrade has committed.
-  bindCheckout(order: string, fresh: boolean, saveCard: boolean, live: boolean) {
-    if (fresh && saveCard) {
-      this.assertDisputesResolved();
-      const now = Date.now(), reservation = this.prepareCustomer(live);
-      this.sql.exec(`INSERT INTO stripe_card_setups(order_id,live,customer_id,actor,created_at,status)
-        VALUES(?,?,?,'console',?,'checkout')`, order, Number(live), reservation.customerId ?? "", now);
-      this.sql.exec("INSERT INTO stripe_order_customers(order_id,create_key) VALUES(?,?)", order, reservation.createKey ?? null);
-      this.reserveHold(order, Number(live), now);
-      this.markLatest(order, Number(live));
-    }
-    const saved = !!this.sql.exec("SELECT 1 FROM stripe_card_setups WHERE order_id=?", order).toArray().length;
+  // Read the persisted order mode even when the feature is off or the object has never initialized billing.
+  assertCheckoutMode(order: string, saveCard: boolean) {
+    const hasSetups = this.ready || this.sql.exec("SELECT 1 FROM sqlite_master WHERE name='stripe_card_setups'").toArray().length > 0;
+    const saved = hasSetups && this.sql.exec("SELECT 1 FROM stripe_card_setups WHERE order_id=?", order).toArray().length > 0;
     if (saveCard !== saved) throw new ApiError(409, "checkout_conflict", "requestId was already used with different card settings.");
   }
 
-  orderInfo(order: string) {
+  // Reserve a new card-saving payment in the purchase order transaction.
+  bindCheckout(order: string, live: boolean) {
+    this.assertDisputesResolved();
+    const now = Date.now(), reservation = this.prepareCustomer(live);
+    this.sql.exec(`INSERT INTO stripe_card_setups(order_id,live,customer_id,actor,created_at,status)
+      VALUES(?,?,?,'console',?,'checkout')`, order, Number(live), reservation.customerId ?? "", now);
+    this.sql.exec("INSERT INTO stripe_order_customers(order_id,create_key) VALUES(?,?)", order, reservation.createKey ?? null);
+    this.reserveHold(order, Number(live), now);
+    this.markLatest(order, Number(live));
+  }
+
+  orderInfo(order: string, allowExpired = false) {
     const row = this.sql.exec<Setup & { create_key: string | null; expires_at: number | null; replacement: string | null }>(
       `SELECT s.*,c.create_key,c.replacement,c.expires_at FROM stripe_card_setups s
        LEFT JOIN stripe_order_customers c USING(order_id) WHERE s.order_id=?`, order).one();
-    if (row.expires_at !== null && row.expires_at <= Date.now()) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
+    if (!allowExpired && row.expires_at !== null && row.expires_at <= Date.now()) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
     return { orderId: order, customerId: row.customer_id || undefined, createKey: row.create_key ?? undefined,
       expiresAt: row.expires_at ?? undefined, replacement: row.replacement };
   }
@@ -573,18 +641,18 @@ export class TenantBilling {
     });
   }
 
-  replaceOrder(order: string, missingCustomer: string) {
+  replaceOrder(order: string, customer: string, reason: "missing_customer" | "stale_expiry") {
     this.ensure();
     return this.storage.transactionSync(() => {
-      const info = this.orderInfo(order);
+      const info = this.orderInfo(order, true);
       if (info.replacement) return this.orderInfo(info.replacement);
       this.assertDisputesResolved();
       const old = this.sql.exec<Setup>("SELECT * FROM stripe_card_setups WHERE order_id=?", order).one();
-      if (old.customer_id !== missingCustomer || old.session_id) throw billingError("card_session_incomplete");
-      const reservation = this.prepareCustomer(!!old.live, missingCustomer);
+      if (old.customer_id !== customer || old.session_id || (reason === "stale_expiry" && !info.expiresAt)) throw billingError("card_session_incomplete");
+      const reservation = reason === "missing_customer" ? this.prepareCustomer(!!old.live, customer) : { customerId: customer, createKey: info.createKey };
       const next = crypto.randomUUID(), now = Date.now();
       this.sql.exec("INSERT INTO stripe_card_setups VALUES(?,?,?,?,?,?,?,NULL,?)", next, old.live, reservation.customerId ?? "",
-        old.threshold_cents, old.amount_cents, old.actor, now, old.status);
+        old.threshold_cents, old.amount_cents, old.actor, old.created_at, old.status);
       this.sql.exec("INSERT INTO stripe_order_customers(order_id,create_key) VALUES(?,?)", next, reservation.createKey ?? null);
       this.sql.exec(`INSERT INTO stripe_order_customers(order_id,replacement) VALUES(?,?)
         ON CONFLICT(order_id) DO UPDATE SET replacement=excluded.replacement`, order, next);
@@ -593,7 +661,7 @@ export class TenantBilling {
       if (this.sql.exec("UPDATE stripe_checkout_orders SET order_id=?,created_at=? WHERE order_id=?", next, now, order).rowsWritten) {
         this.sql.exec("DELETE FROM stripe_checkout_holds WHERE order_id=?", order);
         this.reserveHold(next, old.live, now);
-      }
+      } else if (info.expiresAt) this.scheduleSetupCheck(next, now);
       return this.orderInfo(next);
     });
   }
@@ -648,6 +716,23 @@ export class TenantBilling {
     return true;
   }
 
+  private orderRecovery(order: Setup, input: SavedCardInput) {
+    // Unknown failures keep a pre-existing order from clearing the pause. A later order can recover it.
+    const fingerprint = input.fingerprint ?? null;
+    const failure = this.sql.exec<{ card_failed_at: number; card_failure_reason: BillingPause | null; failure_code: string | null; decline_code: string | null }>(
+      `SELECT card_failed_at,card_failure_reason,failure_code,decline_code FROM auto_top_up_attempts WHERE live=? AND card_failed_at>=?
+      AND (failed_fingerprint IS NULL OR failed_fingerprint=? OR (? IS NULL AND payment_method_id=?)) ORDER BY card_failed_at DESC LIMIT 1`,
+      order.live, order.created_at, fingerprint, fingerprint, input.paymentMethodId).toArray()[0];
+    if (failure) return { mayEnable: false, staleFailure: failure };
+    const guard = this.cardActionRequired();
+    if (!guard) return { mayEnable: true };
+    const differentCard = guard.fingerprint ? !!fingerprint && fingerprint !== guard.fingerprint : guard.payment_method_id !== input.paymentMethodId;
+    const recovered = guard.reason === "card_missing" ||
+      (guard.reason === "card_expired" && Date.UTC(input.expYear, input.expMonth, 1) > Date.now()) ||
+      (guard.reason === "authentication_required" && (differentCard || input.source === "checkout"));
+    return { mayEnable: recovered, recovered };
+  }
+
   async save(input: SavedCardInput) {
     this.ensure();
     const result = this.storage.transactionSync(() => {
@@ -694,21 +779,17 @@ export class TenantBilling {
       if (!input.fingerprint && this.sql.exec("SELECT 1 FROM stripe_disputed_cards WHERE live=? LIMIT 1", order.live).toArray().length) {
         throw billingError("card_session_incomplete");
       }
-      const guard = this.cardActionRequired();
-      const differentCard = guard && guard.payment_method_id !== input.paymentMethodId &&
-        (!guard.fingerprint || (!!input.fingerprint && guard.fingerprint !== input.fingerprint));
-      // PATCH off clears the visible pause, but a card-action guard survives until recovery.
-      const failedAt = guard && this.sql.exec<{ updated_at: number }>(`SELECT updated_at FROM auto_top_up_attempts
-        WHERE live=? AND payment_method_id=? AND status='failed' ORDER BY updated_at DESC LIMIT 1`,
-        order.live, guard.payment_method_id).toArray()[0]?.updated_at;
-      const afterPause = order.created_at > Math.max(s.paused_at ?? 0, failedAt ?? 0);
-      const expiry = Date.UTC(input.expYear, input.expMonth, 1); // First day after the expiry month.
-      const recovered = afterPause && guard && (guard.reason === "card_missing" ||
-        (guard.reason === "card_expired" && expiry > Date.now()) ||
-        (guard.reason === "authentication_required" && (differentCard || input.source === "checkout")));
+      const { mayEnable, recovered, staleFailure } = this.orderRecovery(order, input);
       if (recovered) this.sql.exec("DELETE FROM stripe_card_action_required WHERE live=?", order.live);
-      const mayResume = !guard || recovered;
-      const resume = afterPause && mayResume && !!s.paused_reason && cardPauses.has(s.paused_reason);
+      // A different card may have been active when this one failed. Installing it must not implicitly resume charging.
+      if (staleFailure && s.enabled && (!s.paused_reason || cardPauses.has(s.paused_reason))) {
+        const reason = staleFailure.card_failure_reason ?? declineReason(staleFailure.failure_code, staleFailure.decline_code);
+        this.sql.exec("UPDATE auto_top_up SET paused_reason=?,paused_at=?,resume_on_receipt=0,updated_at=? WHERE id=1",
+          reason, staleFailure.card_failed_at, Date.now());
+        if (requiresCardAction(reason)) this.sql.exec("INSERT OR REPLACE INTO stripe_card_action_required VALUES(?,?,?,?)",
+          order.live, input.paymentMethodId, input.fingerprint ?? null, reason);
+      }
+      const resume = mayEnable && !!s.paused_reason && cardPauses.has(s.paused_reason) && (!!s.enabled || !!order.amount_cents);
       const cap = this.account.profile().monthlyCapUsd;
       // The cap can change while the cardholder is on the Stripe setup page.
       if (input.source === "setup") {
@@ -725,7 +806,7 @@ export class TenantBilling {
       }
       finishPayment();
       const pendingUntil = this.pendingUntil();
-      if (mayResume && order.amount_cents && !this.unresolved() && cap > 0 && (!s.paused_reason || resume)) {
+      if (mayEnable && order.amount_cents && !this.unresolved() && cap > 0 && (!s.paused_reason || resume)) {
         this.writeSettings(s, { enabled: true, threshold: order.threshold_cents, amount: order.amount_cents,
           keepPause: resume && pendingUntil !== undefined }, order.actor, "self_serve", null, true);
       } else if (resume && pendingUntil === undefined) {
@@ -749,9 +830,9 @@ export class TenantBilling {
   }
 
   private closeFailedAttempt() {
-    const failed = this.sql.exec<Attempt>("SELECT * FROM auto_top_up_attempts WHERE live=? AND status='failed' ORDER BY updated_at DESC LIMIT 1", this.live).toArray()[0];
+    const failed = this.sql.exec<Attempt>("SELECT * FROM auto_top_up_attempts WHERE live=? AND status='failed' ORDER BY updated_at DESC,rowid DESC LIMIT 1", this.live).toArray()[0];
     if (!failed) return;
-    this.sql.exec("UPDATE auto_top_up_attempts SET status='cancelled',updated_at=? WHERE id=?", Date.now(), failed.id);
+    if (!this.sql.exec("UPDATE auto_top_up_attempts SET closed_at=? WHERE id=? AND closed_at IS NULL", Date.now(), failed.id).rowsWritten) return;
     return failed.payment_intent;
   }
 
@@ -820,21 +901,23 @@ export class TenantBilling {
     return this.sql.exec<{ id: string; intent: string | null; charge: string | null }>(unresolvedDisputesSql, Number(live)).toArray();
   }
 
-  recordDispute(input: DisputeInput) {
+  recordDispute(input: DisputeInput, operator?: Resolution) {
     this.ensure();
     return this.storage.transactionSync(() => {
       const hasProtection = this.sql.exec("SELECT 1 FROM stripe_latest_card_order WHERE live=?", Number(input.live)).toArray().length > 0;
       this.sql.exec(`INSERT INTO stripe_dispute_purchases VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET
         charge=COALESCE(excluded.charge,charge)`, input.id, input.intent, input.charge);
-      this.dispute(input.id, input.live, input.fingerprint);
+      const recorded = this.dispute(input.id, input.live, input.fingerprint);
+      if (recorded && operator) this.account.audit([{ action: "auto_top_up_dispute_backfill", field: input.id, oldValue: null, newValue: "recorded" }],
+        operator.actor, operator.reason);
       const unknown = this.sql.exec("SELECT 1 FROM stripe_unidentified_disputes WHERE id=?", input.id).toArray().length > 0;
-      return { needsFingerprint: unknown && hasProtection };
+      return { needsFingerprint: unknown && hasProtection, recorded };
     });
   }
 
   dispute(id: string, live = !!this.live, fingerprint?: string) {
     this.ensure();
-    this.storage.transactionSync(() => {
+    return this.storage.transactionSync(() => {
       if (fingerprint) {
         this.sql.exec("INSERT OR IGNORE INTO stripe_disputed_cards(live,fingerprint,dispute_id,at) VALUES(?,?,?,?)",
           Number(live), fingerprint, id, Date.now());
@@ -846,14 +929,16 @@ export class TenantBilling {
       const seen = this.sql.exec("SELECT 1 FROM stripe_disputes WHERE id IN (?,?)", id, `stripe:dispute:${id}`).toArray().length;
       if (seen) {
         const active = this.sql.exec<Card>("SELECT * FROM stripe_cards WHERE live=?", Number(live)).toArray()[0];
-        if (!fingerprint || !active || (active.fingerprint && active.fingerprint !== fingerprint)) return;
+        if (!fingerprint || !active || (active.fingerprint && active.fingerprint !== fingerprint)) return false;
       } else this.sql.exec("INSERT INTO stripe_disputes VALUES(?)", id);
       const s = this.settings();
       const forgotten = this.sql.exec<{ last4: string }>("DELETE FROM stripe_cards WHERE live=? RETURNING last4", Number(live)).toArray()[0];
       if (forgotten) this.auditCard(forgotten.last4, null, "stripe");
+      if (seen) return false; // Identifying a previously unknown fingerprint only removes a matching saved card.
       this.sql.exec("UPDATE stripe_card_setups SET status='disputed' WHERE live=? AND status IN ('checkout','pending')", Number(live));
-      if (!forgotten && s === emptySettings) return;
+      if (!forgotten && s === emptySettings) return true;
       if (s.enabled || s.off_reason !== "dispute") this.turnOff("dispute", "stripe");
+      return true;
     });
   }
 
@@ -868,11 +953,24 @@ export class TenantBilling {
     return this.sql.exec(`SELECT 1 FROM (${unresolvedDisputesSql}) LIMIT 1`, this.live).toArray().length > 0;
   }
 
-  pendingReversal(intent: string, kind: "refund" | "dispute", refId: string) {
+  pendingReversal(input: StripeReversal, kind: "refund" | "dispute") {
     this.ensure();
+    const { refId, paymentIntent: intent, amountCents, totalCents, creditMicros } = input;
+    const inserted = this.sql.exec("INSERT OR IGNORE INTO stripe_pending_debits VALUES(?,?,?,?,?)", refId, intent, creditMicros, totalCents, amountCents);
+    if (!inserted.rowsWritten && !this.sql.exec(`SELECT 1 FROM stripe_pending_debits
+      WHERE ref_id=? AND payment_intent=? AND credit_micros=? AND total_cents=? AND amount_cents=?`,
+      refId, intent, creditMicros, totalCents, amountCents).toArray().length) {
+      throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
+    }
     if (kind === "refund") this.sql.exec("INSERT OR IGNORE INTO stripe_pending_refunds VALUES(?,?)", refId, intent);
     this.sql.exec(`INSERT INTO stripe_pending_reversals(payment_intent,kind,at) VALUES(?,?,?)
       ON CONFLICT(payment_intent) DO UPDATE SET kind='dispute' WHERE excluded.kind='dispute'`, intent, kind, Date.now());
+  }
+
+  takePendingDebits(intent: string) {
+    if (!this.exists()) return [];
+    return this.sql.exec<StripeReversal>(`DELETE FROM stripe_pending_debits WHERE payment_intent=? RETURNING
+      payment_intent AS paymentIntent, ref_id AS refId, credit_micros AS creditMicros, total_cents AS totalCents, amount_cents AS amountCents`, intent).toArray();
   }
 
   private stopForPendingReversal(intent: string) {
@@ -888,7 +986,7 @@ export class TenantBilling {
     }
     this.sql.exec("DELETE FROM stripe_pending_reversals WHERE payment_intent=?", intent);
     for (const r of refunds) this.applyRecordedReversal(r.ref_id, !!this.live);
-    if (pending.kind === "dispute") this.turnOff("dispute", "stripe");
+    // reverseStripeCredit recorded the stop by dispute id before it reserved the pending reversal.
   }
 
   private awaitingRefundReceipt() {
@@ -920,24 +1018,65 @@ export class TenantBilling {
     }
   }
 
+  // The trigger, the first send, every reconfirm and the PATCH preview use the same spending decision.
+  private sendEligibility(p: TenantProfile, s: Settings, attempt?: Attempt, remaining?: number, afterReceipts = false):
+    { card?: Card; capped?: boolean; deadline?: number } {
+    if (!s.enabled) return {};
+    const hold = this.pendingUntil();
+    if (hold !== undefined) return { deadline: hold };
+    if ((s.paused_reason && !(afterReceipts && s.paused_reason === "needs_review")) || !s.amount_cents || !s.threshold_cents || !p.monthlyCapUsd ||
+        !belowThreshold(p.balanceUsd, s.threshold_cents) || !this.available(p)) return {};
+    const amount = attempt ? attempt.credit_micros / 1e6 : s.amount_cents / 100;
+    if (attempt && (Date.now() >= attempt.created_at + CREATE_WINDOW || attempt.status === "needs_review" ||
+        !belowThreshold(p.balanceUsd, attempt.first_threshold_cents ?? s.threshold_cents) ||
+        (sentToStripe(attempt) ? amount > s.amount_cents / 100 : amount !== s.amount_cents / 100))) return {};
+    if (remaining === undefined) {
+      const month = this.monthAutoCredit(attempt?.id);
+      remaining = remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd + month.outstanding, month.total, amount);
+    }
+    if (!remaining) return { capped: true, deadline: Date.parse(nextMonthStartUtc(Date.now())) };
+    const card = this.card();
+    if (!card || (attempt && card.payment_method_id !== attempt.payment_method_id) || this.cardActionRequired() ||
+        (!afterReceipts && this.unresolved()) || this.unidentifiedDispute() || this.awaitingRefundReceipt() || this.account.suspended()) return {};
+    return { card };
+  }
+
+  private patchCharge(p: TenantProfile, current: Settings, next: Settings, cap: number, spend: number,
+    month: { total: number; outstanding: number }, replaced?: Attempt) {
+    // A replacement for the same amount still contributes that receipt to the projected balance.
+    const released = replaced && replaced.credit_micros !== (next.amount_cents ?? 0) * 10000 ? replaced.credit_micros / 1e6 : 0;
+    const outstanding = month.outstanding - released;
+    const afterReceipts = outstanding > 0;
+    const balance = p.balanceUsd + outstanding;
+    const quote = (settings: Settings, capUsd: number) => {
+      if (!settings.amount_cents || !settings.threshold_cents) return;
+      const amount = settings.amount_cents / 100;
+      const remaining = remainingTopUps(capUsd, spend, balance, month.total - released, amount);
+      const projected = { ...p, balanceUsd: balance, monthlyCapUsd: capUsd };
+      if (this.sendEligibility(projected, settings, undefined, remaining, afterReceipts).card) {
+        return immediateCharge(balance, settings.threshold_cents / 100, amount, remaining);
+      }
+    };
+    const effect = quote(next, cap);
+    if (!effect || !afterReceipts) return effect;
+    const before = quote(current, p.monthlyCapUsd);
+    if (before && next.amount_cents! <= current.amount_cents! && effect.chargesNowUsd <= before.chargesNowUsd) return;
+    const { topUps, chargeUsd } = effect.chargesNow, amount = next.amount_cents! / 100;
+    const breakdown = topUps > 1 ? `: ${topUps} top-ups of ${fmtUsd(creditPrice(amount).totalCents / 100)}` : "";
+    return { ...effect, message: `When the top-up already in progress lands, your credit will be ${fmtUsd(balance)}, under ${fmtUsd(next.threshold_cents! / 100)}, so this then charges ${fmtUsd(chargeUsd)} to your card${breakdown}, adding ${fmtUsd(topUps * amount)} of credit.` };
+  }
+
   // Called at the end of a balance/settings transaction. Never initialize billing tables on the settlement path.
   trigger(): number | undefined {
     if (this.env.STRIPE_AUTO_TOP_UP !== "on" || !this.exists()) return;
     const s = this.settings();
     if (!s.enabled) return;
-    const pending = this.pendingUntil();
-    if (pending !== undefined) return pending;
-    if (s.paused_reason || !s.threshold_cents || !s.amount_cents) return;
     const open = this.open();
-    if (open) return Math.max(open.lease_until, open.next_try_at);
-    const p = this.account.profile();
-    if (!p.monthlyCapUsd || !belowThreshold(p.balanceUsd, s.threshold_cents)) return;
-    if (!this.available(p)) return;
+    if (open) return Math.min(Math.max(open.lease_until, open.next_try_at), this.pendingUntil() ?? Infinity);
+    const { card, deadline } = this.sendEligibility(this.account.profile(), s);
+    if (!card) return deadline;
     const now = Date.now();
-    if (!remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit().total, s.amount_cents / 100)) return Date.parse(nextMonthStartUtc(now));
-    const card = this.card();
-    if (!card || this.cardActionRequired() || this.unresolved() || this.unidentifiedDispute() || this.awaitingRefundReceipt() || this.account.suspended()) return;
-    const { creditMicros, totalCents } = creditPrice(s.amount_cents / 100);
+    const { creditMicros, totalCents } = creditPrice(s.amount_cents! / 100);
     this.sql.exec(`INSERT INTO auto_top_up_attempts(id,live,credit_micros,total_cents,status,next_try_at,created_at,updated_at,customer_id,payment_method_id,email,fingerprint)
       VALUES(?,?,?,?,'pending',?,?,?,?,?,?,?)`, crypto.randomUUID(), this.live, creditMicros, totalCents, now, now, now, card.customer_id, card.payment_method_id, card.email, card.fingerprint);
     return now;
@@ -968,11 +1107,13 @@ export class TenantBilling {
     const threshold = patch?.thresholdUsd !== undefined ? patch.thresholdUsd * 100 : s.threshold_cents;
     const amount = patch?.amountUsd !== undefined ? patch.amountUsd * 100 : s.amount_cents;
     const enabled = patch?.enabled ?? !!s.enabled, turnOn = patch?.enabled === true && (!s.enabled || !!s.paused_reason);
-    const raise = cap > p.monthlyCapUsd;
+    const raise = (cap || Infinity) > (p.monthlyCapUsd || Infinity);
+    const lower = (cap || Infinity) < (p.monthlyCapUsd || Infinity);
+    const restoresCap = s.paused_reason === "no_cap" && p.monthlyCapUsd === 0 && cap > 0;
     if (input.monthlyCapUsd !== undefined && this.account.internal()) return fail("cap_managed_by_camelrun");
     if (patch && (patch.amountUsd !== undefined || patch.thresholdUsd !== undefined || patch.enabled === true)) validatePair(amount, threshold);
     if (patch?.enabled === true && !this.available()) return fail("auto_top_up_unavailable");
-    if ((raise || turnOn || (threshold ?? 0) > (s.threshold_cents ?? 0) || (amount ?? 0) > (s.amount_cents ?? 0)) && input.actor.kind !== "console") return fail("console_required");
+    if ((raise || turnOn || (enabled && restoresCap) || (threshold ?? 0) > (s.threshold_cents ?? 0) || (amount ?? 0) > (s.amount_cents ?? 0)) && input.actor.kind !== "console") return fail("console_required");
     if ((patch?.amountUsd !== undefined || patch?.thresholdUsd !== undefined || patch?.enabled === true) &&
         amountAboveCap(dollars(amount), cap)) return fail("amount_above_monthly_cap");
     if (turnOn) {
@@ -986,7 +1127,7 @@ export class TenantBilling {
     const open = this.open();
     const spend = this.account.spend(), month = this.monthAutoCredit();
     const settingsChanged = turnOn || amount !== s.amount_cents || threshold !== s.threshold_cents;
-    const cancelUnsent = open && !sentToStripe(open) && (cap < p.monthlyCapUsd || settingsChanged);
+    const cancelUnsent = open && !sentToStripe(open) && (lower || settingsChanged);
     // Preview without the reservation. A 409 leaves the pending attempt intact.
     const cancelledCredit = cancelUnsent ? open.credit_micros / 1e6 : 0;
     const projectedBalance = p.balanceUsd + month.outstanding - cancelledCredit;
@@ -1012,16 +1153,14 @@ export class TenantBilling {
       else if (requiresConfirmation) message.push(`At your recent rate of ${fmtUsd(trailingDailyUsd)} a day, a ${fmtUsd(cap)} monthly cap is reached in about ${Math.round(blocksInDays! * 24)} hours. New runs then stop until 00:00 UTC on ${date}.`);
     }
     const committed = open ?? this.sql.exec<Attempt>("SELECT * FROM auto_top_up_attempts WHERE live=? AND status='needs_review' LIMIT 1", this.live).toArray()[0];
-    if (cap < p.monthlyCapUsd && committed && sentToStripe(committed)) {
+    if (lower && committed && sentToStripe(committed)) {
       effect.inProgressTopUp = amounts(committed);
       message.push(`A ${fmtUsd(effect.inProgressTopUp.chargeUsd)} charge to add ${fmtUsd(effect.inProgressTopUp.amountUsd)} is already under way and can't be stopped.`);
     }
-    const restoresCap = s.paused_reason === "no_cap" && p.monthlyCapUsd === 0 && cap > 0;
-    const wouldChargeBefore = s.enabled && !s.paused_reason && p.monthlyCapUsd > 0 && belowThreshold(p.balanceUsd, s.threshold_cents) &&
-      s.amount_cents && remainingTopUps(p.monthlyCapUsd, spend, p.balanceUsd + month.outstanding, month.total, s.amount_cents / 100) > 0;
-    if ((!wouldChargeBefore || (cancelUnsent && settingsChanged)) && enabled && (!s.paused_reason || turnOn || restoresCap) && cap > 0 && amount && threshold &&
-        belowThreshold(p.balanceUsd, threshold) && remaining > 0 && this.pendingUntil() === undefined && !this.unidentifiedDispute() && !this.awaitingRefundReceipt() && (!open || cancelUnsent) && this.available() && this.card() && !this.unresolved() && !this.account.suspended()) {
-      const immediate = immediateCharge(p.balanceUsd, threshold / 100, amount / 100, remaining);
+    const projected = { ...s, enabled: Number(enabled), threshold_cents: threshold, amount_cents: amount,
+      paused_reason: turnOn || restoresCap ? null : s.paused_reason };
+    const immediate = this.patchCharge(p, s, projected, cap, spend, month, cancelUnsent ? open : undefined);
+    if (immediate) {
       Object.assign(effect, immediate);
       message.push(immediate.message);
     }
@@ -1029,7 +1168,7 @@ export class TenantBilling {
     const actor = actorLabel(input.actor);
     if (cancelUnsent) {
       this.sql.exec("UPDATE auto_top_up_attempts SET status='cancelled',failure_code=?,updated_at=? WHERE id=?",
-        cap < p.monthlyCapUsd ? "cap_lowered" : "settings_changed", Date.now(), open.id);
+        lower ? "cap_lowered" : "settings_changed", Date.now(), open.id);
     }
     if (cap !== p.monthlyCapUsd) {
       this.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?,limits_updated_at=? WHERE id=1", cap, Date.now());
@@ -1092,7 +1231,7 @@ export class TenantBilling {
   }
 
   private async pause(a: Attempt, reason: BillingPause, code: string | null, decline: string | null, pi: string | null,
-    options: { poll?: boolean; resolution?: Resolution } = {}) {
+    options: { poll?: boolean; resolution?: Resolution; fingerprint?: string | null } = {}) {
     const now = Date.now(), next = now + POLL_INTERVAL;
     let nextAttempt: number | undefined;
     const changed = this.storage.transactionSync(() => {
@@ -1103,25 +1242,31 @@ export class TenantBilling {
       if (!row.rowsWritten) return false;
       if (pi) this.stopForPendingReversal(pi);
       if (a.status === "needs_review" && status !== "needs_review") this.finishReview(a, status, options.resolution);
+      let pauseDisabled = false;
       if (cardPauses.has(reason)) {
         const saved = this.card();
-        if (saved?.fingerprint && a.fingerprint && saved.fingerprint !== a.fingerprint) {
+        pauseDisabled = !!saved;
+        this.sql.exec(`UPDATE auto_top_up_attempts SET card_failed_at=?,card_failure_reason=?,failed_fingerprint=? WHERE id=?`,
+          now, reason, options.fingerprint ?? null, a.id);
+        if (saved?.fingerprint && options.fingerprint && saved.fingerprint !== options.fingerprint) {
           nextAttempt = this.trigger();
           return false;
         }
         if (saved && requiresCardAction(reason)) {
           this.sql.exec("INSERT OR REPLACE INTO stripe_card_action_required(live,payment_method_id,fingerprint,reason) VALUES(?,?,?,?)",
-            a.live, a.payment_method_id, a.fingerprint ?? saved.fingerprint, reason);
+            a.live, saved.payment_method_id, options.fingerprint ?? saved.fingerprint, reason);
         }
       }
       if (reason === "needs_review" && a.status === "needs_review") return false;
-      return this.sql.exec("UPDATE auto_top_up SET paused_reason=?,paused_at=?,resume_on_receipt=0,updated_at=? WHERE id=1 AND enabled=1",
-        reason, now, now).rowsWritten > 0 || reason === "needs_review";
+      // A failure on the saved card still pauses its pending enable instruction after the account was turned off.
+      return this.sql.exec("UPDATE auto_top_up SET paused_reason=?,paused_at=?,resume_on_receipt=0,updated_at=? WHERE id=1 AND (enabled=1 OR ?)",
+        reason, now, now, Number(pauseDisabled)).rowsWritten > 0 || reason === "needs_review";
     });
     if (nextAttempt !== undefined) await this.account.alarm(nextAttempt);
     if (options.poll) await this.account.alarm(next);
     if (reason === "needs_review" && changed) console.error({ event: "auto_top_up_reconcile_required", tenantId: this.account.profile().id, attemptId: a.id });
     if (changed) await this.notifyPaused(reason, a.id);
+    return changed;
   }
 
   private async retry(a: Attempt, delay: number, status: "pending" | "processing",
@@ -1191,10 +1336,8 @@ export class TenantBilling {
       if (pi?.status === "succeeded") {
         if (pi.amount_received !== a.total_cents) throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
         await this.account.credit(a.id, pi.id, a.credit_micros / 1e6, { actor, reason });
-      } else if (pi?.status === "requires_action") {
-        await this.authenticationRequired(a, pi, { actor, reason });
-      } else if (pi?.status === "requires_payment_method" && pi.last_payment_error) {
-        await this.reconciledDecline(a, pi, { actor, reason });
+      } else if (pi?.status === "requires_action" || (pi?.status === "requires_payment_method" && pi.last_payment_error)) {
+        await this.settleCardFailure(a, pi, { actor, reason });
       } else {
         const deadline = earliestOperatorRelease(a);
         if (!pi && lookupAt < deadline) {
@@ -1262,22 +1405,35 @@ export class TenantBilling {
     return this.attemptRequest(a, "payment_intents", body, key, true);
   }
 
-  private async authenticationRequired(a: Attempt, pi: StripeObject, resolution?: Resolution) {
+  private async failureFingerprint(a: Attempt, response: StripeObject, id: string | null) {
+    let pi = response;
+    const known = pi.failedFingerprint ?? failedCardFingerprint(pi);
+    if (known || !id) return known ?? null;
     try {
-      await this.pause(a, "authentication_required", pi.last_payment_error?.code ?? "authentication_required",
-        pi.last_payment_error?.decline_code ?? null, pi.id, { resolution });
-    } finally {
-      if (resolution || this.available()) await this.cancelIntent(pi.id);
-    }
+      if (!pi.latest_charge) {
+        pi = await this.attemptRequest(a, `payment_intents/${id}?expand[]=payment_method`);
+        this.verifyIntent(a, pi);
+        if (pi.id !== id) return null;
+        const fingerprint = failedCardFingerprint(pi);
+        if (fingerprint) return fingerprint;
+      }
+      if (pi.latest_charge) {
+        const chargeId = stripeId(pi.latest_charge, "ch");
+        const charge = await this.attemptRequest(a, `charges/${chargeId}`);
+        if (charge.id === chargeId && stripeId(charge.payment_intent, "pi") === id) return failedCardFingerprint({ latest_charge: charge });
+      }
+    } catch { /* A missing fingerprint must still pause the saved card. */ }
+    return null;
   }
 
-  private async reconciledDecline(a: Attempt, pi: StripeObject, resolution?: Resolution) {
-    const { code = null, decline_code: decline = null } = pi.last_payment_error;
-    try {
-      await this.pause(a, declineReason(code, decline), code, decline, pi.id, { resolution });
-    } finally {
-      if (resolution || this.available()) await this.cancelIntent(pi.id);
-    }
+  private async settleCardFailure(a: Attempt, pi: StripeObject, resolution?: Resolution) {
+    const authentication = pi.status === "requires_action";
+    const code = pi.last_payment_error?.code ?? (authentication ? "authentication_required" : null);
+    const decline = pi.last_payment_error?.decline_code ?? null;
+    const reason = authentication ? "authentication_required" : declineReason(code, decline);
+    const fingerprint = await this.failureFingerprint(a, pi, pi.id);
+    const paused = await this.pause(a, reason, code, decline, pi.id, { resolution, fingerprint });
+    if (paused && (resolution || this.available())) await this.cancelIntent(pi.id);
   }
 
   private async handleResult(a: Attempt, pi: StripeObject, canConfirm: boolean) {
@@ -1292,7 +1448,7 @@ export class TenantBilling {
       if (!canConfirm && pi.ok !== false) {
         this.verifyIntent(a, pi);
         if (pi.status === "requires_action") {
-          await this.authenticationRequired(a, pi);
+          await this.settleCardFailure(a, pi);
           return;
         }
         const awaitingConfirm = a.confirm_number && (pi.status === "requires_confirmation" ||
@@ -1304,7 +1460,7 @@ export class TenantBilling {
           return;
         }
         if (pi.status === "requires_payment_method" && error) {
-          await this.reconciledDecline(a, pi);
+          await this.settleCardFailure(a, pi);
           return;
         }
         if (pi.status !== "canceled") {
@@ -1328,7 +1484,8 @@ export class TenantBilling {
         await this.retry(a, nextConfirm === 1 ? 60_000 : 600_000, "pending", { pi: id, confirm: nextConfirm });
         return;
       }
-      await this.pause(a, declineReason(code, decline), code, decline, id);
+      const fingerprint = await this.failureFingerprint(a, pi, id);
+      await this.pause(a, declineReason(code, decline), code, decline, id, { fingerprint });
       return;
     }
     this.verifyIntent(a, pi);
@@ -1349,6 +1506,7 @@ export class TenantBilling {
   async alarm() {
     if (!this.exists()) return;
     await this.reconcileHolds();
+    await this.reconcileSetups();
     await this.chargeDue();
   }
 
@@ -1374,23 +1532,15 @@ export class TenantBilling {
         return { next: until };
       }
       const p = this.account.profile(), s = this.settings();
-      const stopCreates = now >= a.created_at + CREATE_WINDOW;
       const expired = now >= a.created_at + REVIEW_AGE;
-      const month = this.monthAutoCredit(a.id);
-      const fitsCap = remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd + month.outstanding, month.total, a.credit_micros / 1e6) > 0;
-      const sent = sentToStripe(a);
-      const amountMicros = (s.amount_cents ?? 0) * 10000;
-      const fitsAmount = sent ? a.credit_micros <= amountMicros : a.credit_micros === amountMicros;
-      const eligible = this.available(p) && s.enabled && !s.paused_reason && p.monthlyCapUsd > 0 &&
-        belowThreshold(p.balanceUsd, s.threshold_cents) && belowThreshold(p.balanceUsd, a.first_threshold_cents ?? s.threshold_cents) &&
-        fitsAmount && fitsCap && !this.cardActionRequired() &&
-        this.card()?.payment_method_id === a.payment_method_id && !this.account.suspended() && !this.unidentifiedDispute() && !this.unresolved() && !this.awaitingRefundReceipt();
-      if (!sent && (!eligible || stopCreates)) {
-        this.sql.exec("UPDATE auto_top_up_attempts SET status='cancelled',failure_code=?,updated_at=? WHERE id=?", fitsCap ? null : "cap_lowered", now, a.id);
+      const eligibility = this.sendEligibility(p, s, a);
+      const canConfirm = !!eligibility.card;
+      if (!sentToStripe(a) && !canConfirm) {
+        this.sql.exec("UPDATE auto_top_up_attempts SET status='cancelled',failure_code=?,updated_at=? WHERE id=?",
+          eligibility.capped || !p.monthlyCapUsd ? "cap_lowered" : null, now, a.id);
         return { next: this.trigger() };
       }
       const lastCreate = a.last_create_at ?? a.updated_at;
-      const canConfirm = !!eligible && !stopCreates && a.status !== "needs_review";
       const lookup = !a.payment_intent && !canConfirm;
       if (lookup && !expired && now - lastCreate < 120_000) {
         const due = Math.min(lastCreate + 120_000, a.created_at + REVIEW_AGE);

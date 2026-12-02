@@ -14,6 +14,369 @@ const creates = async (f: BillingFixture, tenant: string) =>
   (await f.calls("/v1/payment_intents")).filter((r: { params: Record<string,string> }) => r.params["metadata[tenant]"] === tenant);
 
 export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<void>> = {
+  async "Early refunds and lost disputes debit the purchase at receipt, once per reversal"(f) {
+    for (const kind of ["refund", "dispute"]) {
+      const a = await f.account();
+      f.ok(await a.billing("/checkout", "POST", { amountUsd: 10 }));
+      const purchase = (await f.state()).sessions.at(-1);
+      const pi = purchase.payment_intent.id;
+      const refund = { id: "re_first", currency: "usd", status: "succeeded", amount: 211, payment_intent: pi };
+      const type = kind === "refund" ? "refund.updated" : "charge.dispute.closed";
+      const second = { ...refund, id: kind === "refund" ? "re_second" : "dp_second",
+        status: kind === "refund" ? "succeeded" : "lost", amount: 844 };
+      for (const [event, obj] of [["refund.updated", refund], [type, second], [type, second]] as const) {
+        assert.equal((await f.deliver(event, obj)).status, 503);
+      }
+      await f.post("checkout.session.completed", purchase);
+      const received = await a.get();
+      assert.equal(received.balanceUsd, 0);
+      assert.deepEqual(received.recent.filter((r: {kind: string}) => r.kind === "refund")
+        .map((r: {amountUsd: number}) => r.amountUsd).sort((a: number, b: number) => a - b), [-8, -2]);
+      await f.post(type, second);
+      await f.post("refund.updated", refund);
+      await f.post("checkout.session.completed", purchase);
+      assert.equal((await a.get()).recent.length, received.recent.length);
+      assert.equal((await a.get()).balanceUsd, 0);
+    }
+    const a = await f.account(), off = { ...f.env, STRIPE_AUTO_TOP_UP: undefined };
+    await a.stub.gate(false);
+    f.ok(await a.billing("/checkout", "POST", { amountUsd: 10 }, a.token, off));
+    const purchase = (await f.state()).sessions.at(-1);
+    const refund = { id: "re_off", currency: "usd", status: "succeeded", amount: 1055, payment_intent: purchase.payment_intent.id };
+    assert.equal((await f.deliver("refund.updated", refund, off)).status, 503);
+    assert.equal((await f.deliver("checkout.session.completed", purchase, off)).status, 200);
+    assert.equal((await a.get()).balanceUsd, 10);
+    assert.equal((await f.deliver("refund.updated", refund, off)).status, 200);
+    assert.equal((await a.get()).balanceUsd, 0);
+  },
+
+  async "PATCH quotes the follow-up charge after the in-flight five dollar receipt"(f) {
+    for (const spent of [0, 1000]) {
+      const a = await f.account();
+      f.ok(await a.patch({ monthlyCapUsd: spent ? 4000 : 2000, confirm: true }));
+      f.ok(await a.sync(await a.setup({ thresholdUsd: 5, amountUsd: 5 })));
+      await f.fake("_outcomes", [{ status: "processing" }]);
+      await a.stub.tick();
+      if (spent) await a.settle(spent);
+      const patch = { autoTopUp: { thresholdUsd: 100, amountUsd: 1000 } };
+      const effect = f.error(await a.patch(patch), 409, "confirmation_required").effect;
+      const count = spent ? 2 : 1;
+      assert.deepEqual(effect.chargesNow, { topUps: count, chargeUsd: 1055 * count });
+      assert.equal(effect.message, spent
+        ? "When the top-up already in progress lands, your credit will be $-995.00, under $100.00, so this then charges $2,110.00 to your card: 2 top-ups of $1,055.00, adding $2,000.00 of credit."
+        : "When the top-up already in progress lands, your credit will be $5.00, under $100.00, so this then charges $1,055.00 to your card, adding $1,000.00 of credit.");
+      assert.equal((await a.get()).autoTopUp.thresholdUsd, 5);
+      f.ok(await a.patch({ ...patch, confirm: true }));
+      f.ok(await a.patch(patch)); // No additional authority on replay.
+      const [sent] = await a.stub.attempts();
+      await f.fake("_intent", { intent: sent.payment_intent, status: "succeeded" });
+      await a.stub.makeDue();
+      await a.stub.tick();
+      for (let i = 0; i < count; i++) await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, count + 1);
+      assert.equal((await a.get()).balanceUsd, 5 - spent + count * 1000);
+    }
+  },
+
+  async "An automatic card update from A to B pauses the card Stripe actually declined"(f) {
+    for (const evidence of ["method", "charge", "unknown"]) {
+      const a = await f.charge(settings);
+      const original = (await f.state()).sessions.at(-1);
+      // Stripe updates the underlying method before the create. The local attempt still snapshots A.
+      await f.fake("_session", { session: original.id, fingerprint: "fp_updated" });
+      await f.fake("_outcomes", [{ status: "processing" }]);
+      await a.stub.tick();
+      const [sent] = await a.stub.attempts();
+      const replacement = await a.setup();
+      await f.fake("_session", { session: replacement.id, fingerprint: "fp_updated" });
+      f.ok(await a.sync(replacement));
+      if (evidence !== "method") await f.fake("_chargeSnapshot", { intent: sent.payment_intent, missingFingerprint: evidence === "unknown" });
+      await f.fake("_intent", { intent: sent.payment_intent, status: "requires_payment_method", error: { code: "card_declined" } });
+      await a.stub.makeDue();
+      await a.stub.tick();
+      assert.equal((await a.get()).autoTopUp.pausedReason, "card_declined");
+      await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, 1);
+    }
+  },
+
+  async "Retrying a card-saving purchase after flag rollback conflicts before Stripe"(f) {
+    const a = await f.account();
+    const body = { amountUsd: 10, requestId: crypto.randomUUID(), saveCard: true };
+    await faults(f, "/v1/checkout/sessions", { network: true });
+    f.error(await a.billing("/checkout", "POST", body), 502, "stripe_unavailable");
+    const before = (await f.state()).requests.length;
+    await a.stub.gate(false);
+    const off = { ...f.env, STRIPE_AUTO_TOP_UP: undefined };
+    const result = f.error(await a.billing("/checkout", "POST", body, a.token, off), 409, "checkout_conflict");
+    assert.equal(result.error.message, "requestId was already used with different card settings.");
+    assert.equal((await f.state()).requests.length, before);
+    await a.stub.gate(true);
+    f.ok(await a.billing("/checkout", "POST", body));
+    assert.equal((await f.state()).sessions.length, 1);
+  },
+
+  async "Setup reconciliation saves a completion acknowledged by an old Worker and closes an expired order"(f) {
+    const a = await f.account();
+    await a.stub.addCredits({ amountUsd: 15, refId: "opening" });
+    const session = await a.setup(settings);
+    const order = await a.stub.order(session.metadata.order);
+    assert.equal(order.session_id, session.id);
+    const expiry = Number(order.created_at) + hour;
+    assert.equal((await f.calls("/v1/checkout/sessions")).at(-1).params.expires_at, String(Math.floor(expiry / 1000)));
+    assert.equal(await a.stub.job(), expiry);
+    const rollback = { ...f.env, STRIPE_AUTO_TOP_UP: undefined };
+    assert.equal((await f.deliver("checkout.session.completed", session, rollback)).status, 200);
+    assert.equal((await a.get()).autoTopUp.card, null);
+    await a.stub.atTime(expiry + 1);
+    assert.equal(await a.stub.savedCardId(), session.setup_intent.payment_method.id);
+    assert.equal((await a.get()).autoTopUp.amountUsd, 10);
+    assert.equal((await a.get()).autoTopUp.enabled, true);
+    const auditCount = (await a.stub.listOpsAudit()).length;
+    await f.post("checkout.session.completed", session);
+    assert.equal((await a.stub.listOpsAudit()).length, auditCount);
+    const expired = await a.setup({ thresholdUsd: 5, amountUsd: 5 });
+    await f.fake("_session", { session: expired.id, status: "expired" });
+    await a.stub.atTime(Number((await a.stub.order(expired.metadata.order)).created_at) + hour + 1);
+    assert.equal((await a.stub.order(expired.metadata.order)).status, "expired");
+    assert.equal((await a.get()).autoTopUp.amountUsd, 10);
+    await a.stub.failSessionRecording();
+    const failed = f.error(await a.billing("/card", "POST", {}), 503, "stripe_unavailable");
+    assert.equal(failed.url, undefined);
+  },
+
+  async "Operator dispute backfill pages over 120 days, audits new disputes and counts replays"(f) {
+    const a = await f.charge(settings);
+    await a.stub.tick();
+    const pi = (await f.state()).intents.at(-1);
+    const charge = await f.fake("_chargeSnapshot", { intent: pi.id });
+    const day = 86400, now = Math.floor(Date.now() / 1000);
+    await f.fake("_newerIntents", { customer: pi.customer, count: 1 });
+    const unrelated = (await f.state()).intents.at(-1);
+    const dispute = { id: "dp_backfill", created: now - 40 * day, status: "needs_response", charge: charge.id, payment_intent: pi.id };
+    const known = { ...dispute, id: "dp_known" };
+    await f.post("charge.dispute.created", known);
+    f.ok(await a.sync(await a.setup(settings)));
+    assert.equal((await a.get()).autoTopUp.enabled, true);
+    await f.fake("_disputes", [dispute, known, { ...dispute, id: "dp_won", status: "won" },
+      { ...dispute, id: "dp_unrelated", payment_intent: unrelated.id },
+      { ...dispute, id: "dp_closed", status: "warning_closed" }, { ...dispute, id: "dp_old", created: now - 121 * day }]);
+    const path = "ops/auto-top-up/disputes/backfill", body = { reason: "Record disputes before enabling charges" };
+    assert.equal((await f.route("admin/" + path, "POST", a.token, body)).status, 401);
+    for (const alreadyRecorded of [0, 1]) {
+      assert.deepEqual(f.ok(await f.admin(path, "POST", body)), { scanned: 5, recorded: 1 - alreadyRecorded, alreadyRecorded: 1 + alreadyRecorded, skipped: 3 });
+    }
+    const audit = (await a.stub.listOpsAudit()).filter(row => row.action === "auto_top_up_dispute_backfill");
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].actor, "billing-operator");
+    assert.equal(audit[0].reason, body.reason);
+    assert.equal((await a.get()).autoTopUp.offReason, "dispute");
+    assert.equal(await a.stub.disputeCount(), 2);
+    assert.ok((await f.state()).requests.some((r: {path: string}) => r.path.startsWith("/v1/disputes?") && r.path.includes("starting_after=")));
+  },
+
+  async "Resuming after manual credit keeps the last decline and its original time"(f) {
+    const a = await f.charge(settings);
+    await f.fake("_outcomes", [{ code: "card_declined" }]);
+    await a.stub.tick();
+    const before = (await a.get()).autoTopUp.lastCharge;
+    assert.equal(before.status, "failed");
+    await a.stub.addCredits({ amountUsd: 20, refId: "manual-credit" });
+    f.ok(await a.patch({ autoTopUp: { enabled: true } }));
+    assert.deepEqual((await a.get()).autoTopUp.lastCharge, before);
+    assert.equal((await a.stub.attempts()).length, 1);
+    const [closed] = await a.stub.attempts();
+    assert.equal(closed.status, "failed");
+    assert.equal(closed.updated_at, before.at);
+    assert.ok(Number(closed.closed_at) >= before.at);
+  },
+
+  async "A manual refund queues a top-up and a larger PATCH quotes $1,055.00"(f) {
+    const a = await f.account();
+    f.ok(await a.billing("/checkout", "POST", { amountUsd: 10 }));
+    const purchase = (await f.state()).sessions.at(-1);
+    await f.post("checkout.session.completed", purchase);
+    await a.stub.addCredits({ refId: "opening", amountUsd: 1 });
+    f.ok(await a.sync(await a.setup(settings)));
+    assert.equal((await a.get()).balanceUsd, 11);
+    await f.post("refund.updated", { id: "re_partial", payment_intent: purchase.payment_intent.id,
+      status: "succeeded", currency: "usd", amount: 211 });
+    assert.equal((await a.get()).balanceUsd, 9);
+    const result = f.error(await a.patch({ autoTopUp: { amountUsd: 1000 } }), 409, "confirmation_required");
+    assert.deepEqual(result.effect.chargesNow, { topUps: 1, chargeUsd: 1055 });
+    assert.match(result.effect.message, /\$1,055\.00/);
+    assert.equal((await a.get()).autoTopUp.charging.amountUsd, 10);
+    assert.equal((await creates(f, a.id)).length, 0);
+
+    // Rollback can also leave an eligible balance without an attempt. PATCH still quotes the charge it would queue.
+    const rolledBack = await f.account();
+    await rolledBack.stub.addCredits({ amountUsd: 11, refId: "opening" });
+    f.ok(await rolledBack.sync(await rolledBack.setup(settings)));
+    await rolledBack.stub.gate(false);
+    await rolledBack.settle(2);
+    await rolledBack.stub.gate(true);
+    assert.deepEqual(await rolledBack.stub.attempts(), []);
+    const preview = f.error(await rolledBack.patch({ autoTopUp: { amountUsd: 1000 } }), 409, "confirmation_required");
+    assert.deepEqual(preview.effect.chargesNow, { topUps: 1, chargeUsd: 1055 });
+    assert.deepEqual(await rolledBack.stub.attempts(), []);
+  },
+
+  async "An alarm claiming a review during operator lookup prevents a stale cancellation"(f) {
+    for (const status of ["requires_action", "requires_payment_method"]) {
+      const a = await f.charge();
+      await f.fake("_outcomes", [{ status: "processing" }]);
+      await a.stub.tick();
+      await a.stub.makeDue(23 * hour);
+      await a.stub.tick();
+      const [attempt] = await a.stub.attempts();
+      assert.equal(attempt.status, "needs_review");
+      const path = "/v1/payment_intents/" + attempt.payment_intent;
+      await f.fake("_intent", { intent: attempt.payment_intent, status, error: { code: "card_declined" } });
+      await a.stub.makeDue();
+      await faults(f, path, { race: "reviewAlarm" });
+      await faults(f, path + "?expand[]=payment_method", { http: 503 });
+      const res = f.ok(await f.admin("ops/auto-top-up/resolve", "POST", {
+        tenantId: a.id, attemptId: attempt.id, reason: "Check the charge outcome",
+      }));
+      assert.equal(res.result.status, "needs_review");
+      assert.equal((await a.stub.attempts())[0].tries, Number(attempt.tries) + 1);
+      assert.equal((await f.calls(path + "/cancel")).length, 0);
+      await a.stub.makeDue();
+      await a.stub.tick();
+      assert.equal((await a.get()).autoTopUp.pausedReason, status === "requires_action" ? "authentication_required" : "card_declined");
+      assert.equal((await f.calls(path + "/cancel")).length, 1);
+      assert.equal((await creates(f, a.id)).length, 1);
+    }
+  },
+
+  async "An off-account setup started before a same-card decline cannot enable charging"(f) {
+    const a = await f.charge(settings);
+    const original = (await f.state()).sessions.at(-1).setup_intent.payment_method;
+    await f.fake("_outcomes", [{ status: "processing" }]);
+    await a.stub.tick();
+    const [attempt] = await a.stub.attempts();
+    f.ok(await a.patch({ autoTopUp: { enabled: false } }));
+    const pending = await a.setup(settings);
+    await f.fake("_session", { session: pending.id, fingerprint: original.card.fingerprint });
+    await f.fake("_intent", { intent: attempt.payment_intent, status: "requires_payment_method", error: { code: "card_declined" } });
+    await a.stub.makeDue();
+    await a.stub.tick();
+    f.ok(await a.sync(pending));
+    const after = (await a.get()).autoTopUp;
+    assert.equal(after.enabled, false);
+    assert.equal(after.pausedReason, "card_declined");
+    await a.stub.tick();
+    assert.equal((await creates(f, a.id)).length, 1);
+    f.ok(await a.sync(await a.setup(settings)));
+    assert.equal((await a.get()).autoTopUp.charging.amountUsd, 10);
+  },
+
+  async "A lost dispute before its receipt stops once across a different-card opt-in"(f) {
+    const a = await f.charge(settings);
+    await f.fake("_outcomes", [{ network: true }]);
+    await a.stub.tick();
+    const pi = (await f.state()).intents.at(-1);
+    const charge = await f.fake("_chargeSnapshot", { intent: pi.id });
+    const lost = { id: "dp_lateReceipt", currency: "usd", status: "lost", amount: 1055, payment_intent: pi.id, charge: charge.id };
+    assert.equal((await f.deliver("charge.dispute.closed", lost)).status, 503);
+    const stopped = (await a.get()).autoTopUp;
+    assert.equal(stopped.enabled, false);
+    assert.equal(stopped.offReason, "dispute");
+    assert.equal(stopped.card, null);
+    const replacement = await a.setup(settings);
+    assert.ok((await f.calls("/v1/charges/" + charge.id)).length);
+    f.ok(await a.sync(replacement));
+    assert.equal((await a.get()).autoTopUp.enabled, true);
+    await f.post("payment_intent.succeeded", pi);
+    assert.equal((await a.get()).autoTopUp.enabled, true);
+    await f.post("charge.dispute.closed", lost);
+    await f.post("charge.dispute.closed", lost);
+    assert.equal((await a.get()).balanceUsd, 0);
+    assert.equal((await a.get()).autoTopUp.enabled, true);
+    assert.equal(await a.stub.savedCardId(), replacement.setup_intent.payment_method.id);
+    assert.equal(await a.stub.disputeCount(), 1);
+  },
+
+  async "A paid Checkout with a detached method releases its hold after the receipt"(f) {
+    const a = await f.account();
+    const old = await a.setup();
+    f.ok(await a.sync(old));
+    for (const customer of [null, "cus_different"]) {
+      f.ok(await a.billing("/checkout", "POST", { amountUsd: 10, saveCard: true }));
+      const session = (await f.state()).sessions.at(-1);
+      await f.fake("_session", { session: session.id, methodCustomer: customer });
+      f.error(await a.sync(session), 409, "card_not_saveable");
+      assert.equal((await a.stub.holds()).length, 1);
+      await f.post("checkout.session.completed", session);
+      assert.deepEqual(await a.stub.holds(), []);
+      assert.equal(await a.stub.savedCardId(), old.setup_intent.payment_method.id);
+      assert.equal((await f.calls("/v1/payment_methods/" + session.payment_intent.payment_method.id + "/detach")).length, 0);
+    }
+    const setup = await a.setup(settings);
+    await f.fake("_session", { session: setup.id, methodCustomer: null });
+    f.error(await a.sync(setup), 409, "card_session_incomplete");
+    assert.equal((await a.get()).balanceUsd, 20);
+  },
+
+  async "Waking after a rollback settlement queues and arms the missing attempt"(f) {
+    const a = await f.account();
+    await a.stub.addCredits({ amountUsd: 11, refId: "opening" });
+    f.ok(await a.sync(await a.setup(settings)));
+    await a.stub.gate(false);
+    await a.settle(2);
+    await a.stub.clearDeadline();
+    assert.deepEqual(await a.stub.attempts(), []);
+    await a.stub.gate(true);
+    await a.stub.reopenBilling();
+    assert.equal((await a.get()).autoTopUp.charging?.amountUsd, 10);
+    const [pending] = await a.stub.attempts();
+    assert.equal(await a.stub.job(), pending.next_try_at);
+    await a.stub.tick();
+    assert.equal((await a.get()).balanceUsd, 19);
+  },
+
+  async "A billing key may lower an unlimited cap unless the change resumes auto top-up"(f) {
+    for (const enabled of [false, true]) {
+      const a = enabled ? await f.charge() : await f.account();
+      await a.stub.updateTenantLimits({ monthlyCapUsd: 0 });
+      const token = await f.route("tokens", "POST", a.token, { name: "billing", scopes: ["billing:read", "billing:write"] });
+      assert.equal(token.status, 201);
+      const result = await a.patch({ monthlyCapUsd: 100 }, token.body.token);
+      if (enabled) {
+        f.error(result, 403, "console_required");
+        assert.equal((await a.get()).autoTopUp.pausedReason, "no_cap");
+      } else {
+        f.ok(result);
+        assert.equal((await a.get()).monthlyCapUsd, 100);
+      }
+    }
+  },
+
+  async "A stale card-saving expiry replaces only a Checkout Stripe never executed"(f) {
+    for (const executed of [false, true]) {
+      const a = await f.account();
+      const body = { amountUsd: 10, saveCard: true, requestId: crypto.randomUUID() };
+      // 35 minutes elapse between the first request and the retry. Keep both requests byte-identical.
+      await a.stub.ageNextCheckout(35 * 60_000);
+      await faults(f, "/v1/checkout/sessions", executed ? { network: true, elapsedMs: -35 * 60_000 } : { networkBefore: true });
+      f.error(await a.billing("/checkout", "POST", body), 502, "stripe_unavailable");
+      const [hold] = await a.stub.holds();
+      const first = (await f.calls("/v1/checkout/sessions")).at(-1);
+      const retry = f.ok(await a.billing("/checkout", "POST", body));
+      const [bound] = await a.stub.holds();
+      assert.equal(bound.session_id, retry.url.split("/").at(-1));
+      assert.equal(bound.order_id === hold.order_id, executed);
+      assert.deepEqual(f.ok(await a.billing("/checkout", "POST", body)), retry);
+      const calls = (await f.calls("/v1/checkout/sessions")).filter((r: { params: Record<string, string> }) => r.params.customer === first.params.customer);
+      assert.deepEqual(calls[0], calls[1]);
+      if (!executed) {
+        assert.notEqual(calls[2].key, first.key);
+        assert.equal(calls[2].params.client_reference_id, bound.order_id);
+        assert.ok(Number(calls[2].params.expires_at) >= Math.floor(Date.now() / 1000) + 3599);
+      }
+    }
+  },
+
   async "A card-saving payment confirms the projected automatic charge"(f) {
     for (const [opening, count] of [[0, 1], [-1000, 2], [96, 0]] as const) {
       const a = await f.account();
@@ -128,7 +491,7 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     }
   },
 
-  async "A dispute blocks the fingerprint on the charge before the updated PaymentMethod"(f) {
+  async "A dispute identifies only the charged card and a missing charge fingerprint blocks card orders"(f) {
     for (const missingFingerprint of [false, true]) {
       const a = await f.charge();
       await a.stub.tick();
@@ -136,12 +499,23 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
       const original = pi.payment_method.card.fingerprint;
       const replacement = "fp_replacement";
       const charge = await f.fake("_chargeSnapshot", { intent: pi.id, replacementFingerprint: replacement, missingFingerprint });
-      await f.post("charge.dispute.created", { id: "dp_purchase", payment_intent: pi.id, charge: charge.id });
+      const dispute = { id: "dp_purchase", payment_intent: pi.id, charge: charge.id };
+      if (missingFingerprint) {
+        await f.post("charge.dispute.created", dispute);
+        for (const path of ["/card", "/checkout"]) {
+          const failure = f.error(await a.billing(path, "POST", path === "/card" ? {} : { amountUsd: 10, saveCard: true }), 409, "dispute_unresolved");
+          assert.equal(failure.error.message, "A payment dispute on this account needs camelRun support before a card can be saved: email support@camelai.com.");
+        }
+        assert.equal((await a.stub.unresolvedStripeDisputes(false)).length, 1);
+        assert.equal((await f.calls("/v1/payment_intents/" + pi.id + "?expand[]=payment_method")).length, 0);
+        continue;
+      }
+      await f.post("charge.dispute.created", dispute);
       const blocked = await a.setup();
-      await f.fake("_session", { session: blocked.id, fingerprint: missingFingerprint ? replacement : original });
+      await f.fake("_session", { session: blocked.id, fingerprint: original });
       f.error(await a.sync(blocked), 409, "card_disputed");
       const allowed = await a.setup();
-      await f.fake("_session", { session: allowed.id, fingerprint: missingFingerprint ? original : replacement });
+      await f.fake("_session", { session: allowed.id, fingerprint: replacement });
       f.ok(await a.sync(allowed));
       assert.equal(await a.stub.savedCardId(), allowed.setup_intent.payment_method.id);
     }
