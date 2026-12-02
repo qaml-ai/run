@@ -100,6 +100,10 @@ receives mail through Cloudflare Email Routing. Replies go out through Cloudflar
 - **Your own domain.** Forward mail from your domain to the channel address (an Email Routing rule "Send to an email",
   or your mail provider's forwarding). Replies come from the channel address. On a camelRun deployment in your own
   Cloudflare account, add your domain to `CHANNEL_EMAIL_DOMAIN` and route it to the Worker instead.
+- **Gmail and Google Workspace** forwarding can't be confirmed yet. Gmail forwards only after you enter a code it
+  mails to the new address, and an email channel never shows you that mail
+  ([#1420](https://github.com/qaml-ai/run/issues/1420)). Give out the channel address instead. Email Routing's "Send
+  to an email" also confirms its destination by mail, so it may fail the same way.
 
 ## HTTP and the SDK (embedding)
 
