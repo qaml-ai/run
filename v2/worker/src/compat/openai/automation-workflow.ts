@@ -1,11 +1,13 @@
 /**
- * One occurrence of an OpenAI Agents `new_session` automation, as a durable task (`lib/durable-task.ts`, either engine). TenantDO's
+ * One occurrence of an OpenAI Agents automation, as a durable task (`lib/durable-task.ts`, either engine). TenantDO's
  * alarm keeps the timer (`compat_timers`) and only starts this Workflow, `auto-<tenant>-<automation>-<dueAt>`
  * (`fireOpenAIAutomation`); the instance id makes each occurrence run once. The Workflow then, in retried steps:
  *
- * 1. records the invocation `queued` (idempotent by its id);
- * 2. creates the session from the saved request and starts its run, idempotent by the invocation id, retried on a
- *    429 or 5xx;
+ * 1. records the invocation `queued` (idempotent by its id); if that cannot be done, records a failed invocation
+ *    instead and stops (a one-time automation is completed);
+ * 2. delivers, idempotent by the invocation id, retried on a 429 or 5xx: `new_session` creates the session from the
+ *    saved request (the id names the session, so a retry finds it) and starts its run; `existing_session` starts a turn
+ *    on the target session within its spend limit;
  * 3. records the outcome (and completes a one-time automation).
  *
  * The steps call TenantDO's `compatGet`/`compatPut`, which a deferred object on code from before the facade lacks:
@@ -20,6 +22,7 @@ import {
   deliverAutomationSession,
   recordAutomationOutcome,
   recordAutomationQueued,
+  recordAutomationRecordFailure,
   type AutomationOccurrence,
   type InternalFetch,
 } from "./routes.ts";
@@ -56,7 +59,15 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     }
     const internal = internalFetch;
     if (!internal) throw new NonRetryableError("the Worker's fetch is not registered (registerAutomationInternalFetch)");
-    const { invocationId } = await step.do("record invocation", this.retries.record, () => capable(() => recordAutomationQueued(this.env, o)));
+    let invocationId: string | null;
+    try {
+      ({ invocationId } = await step.do("record invocation", this.retries.record, () => capable(() => recordAutomationQueued(this.env, o))));
+    } catch (error) {
+      // Retries ran out: the occurrence fails visibly rather than leaving nothing behind.
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+      const failed = await step.do("record invocation failure", this.retries.record, () => capable(() => recordAutomationRecordFailure(this.env, o, message)));
+      return { v: 1, invocationId: failed.invocationId, status: "failed" };
+    }
     if (!invocationId) return { v: 1, invocationId: null, status: "skipped" };
     const exec = this.ctx as unknown as ExecutionContext;
     type Outcome = { v: 1; status: "completed" | "failed"; session_id: string | null; error: Record<string, unknown> | null };

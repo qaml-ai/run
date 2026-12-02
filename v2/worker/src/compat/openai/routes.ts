@@ -20,6 +20,7 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-do.ts";
+import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
@@ -78,6 +79,7 @@ const KIND_AGENT = "agent";
 const KIND_SESSION = "session";
 const KIND_ENV = "environment";
 const KIND_AUTOMATION = "automation";
+const KIND_INVOCATION = "automation_invocation";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 // Facade documents live in TenantDO's `compat_docs` (shared with the Anthropic facade, whose namespaces are `cma.*`),
@@ -1031,9 +1033,10 @@ async function loadArtifactDoc(ctx: Ctx, doc: SessionDoc, id: string): Promise<A
 
 // ---- Automations ----
 //
-// An `existing_session` automation is a camelRun schedule on the target session's agent: each occurrence starts a turn
-// there. A `new_session` automation creates a session on each occurrence, which is the facade's work, not one agent's:
-// its timer is a TenantDO facade timer (`lib/compat-timers.ts`), and each fire calls `POST /agents/sessions` through the
+// Each automation's timer is a TenantDO facade timer (`lib/compat-timers.ts`); each occurrence runs once as a durable
+// task (`automation-workflow.ts`). An `existing_session` occurrence starts a turn on the target session's agent within
+// the session's spend limit as it is then (one armed by older code was a camelRun schedule on that agent: TenantDO
+// adopts it). A `new_session` automation creates a session on each occurrence: each fire calls `POST /agents/sessions` through the
 // worker's own routes with the saved request, so a fired session is created exactly as one a client creates (agent
 // config copied, environment, network policy, files, admission and billing). The fire authenticates with a tenant API
 // key the automation owns (`openai-automation:<id>`, sealed in its document, deleted with it).
@@ -1052,16 +1055,67 @@ interface AutomationCamel {
 interface AutomationDoc extends Json {
   automation: Json;
   camel: AutomationCamel;
+  /**
+   * Invocations recorded by code from before 2026-12-02, in the automation's own document. Later ones are documents
+   * of their own (`oai.automation_invocation`, parent the automation): a snapshot of the automation per invocation
+   * made the document outgrow TenantDO's 512 KiB limit (#1445). Reads merge both; nothing is added here.
+   */
   invocations: Json[];
 }
 
 const NS_AUTOMATION = ns(KIND_AUTOMATION);
+const NS_INVOCATION = ns(KIND_INVOCATION);
+
+type TenantStub = ReturnType<typeof getTenantStub>;
+
+/** An automation's invocations, oldest first: the legacy ones in its document, then its own documents (the last 50). */
+async function automationInvocations(tenant: TenantStub, d: AutomationDoc): Promise<Json[]> {
+  const page = await tenant.compatList(NS_INVOCATION, { parent: String(d.automation.id), limit: 1000, order: "asc" });
+  const own = page.docs as Json[];
+  const ids = new Set(own.map((i) => i.id));
+  return [...(d.invocations ?? []).filter((i) => !ids.has(i.id)), ...own].slice(-MAX_INVOCATIONS_KEPT);
+}
+
+/** Records an invocation as its own document (`ifAbsent`: a retried record keeps the first), keeping the last 50. */
+async function putInvocation(tenant: TenantStub, automationId: string, inv: Json, opts: { ifAbsent?: boolean } = {}): Promise<void> {
+  await tenant.compatPut(NS_INVOCATION, String(inv.id), inv, automationId, { ifAbsent: opts.ifAbsent });
+  const page = await tenant.compatList(NS_INVOCATION, { parent: automationId, limit: 1000, order: "asc" });
+  const extra = page.docs.length - MAX_INVOCATIONS_KEPT;
+  for (const old of page.docs.slice(0, Math.max(0, extra))) await tenant.compatDelete(NS_INVOCATION, String(old.id));
+}
+
+/** Applies an outcome to an invocation, wherever it is recorded (its own document, or a legacy one in `d`). */
+async function updateInvocation(tenant: TenantStub, d: AutomationDoc, invocationId: string, patch: Json): Promise<boolean> {
+  const own = (await tenant.compatGet(NS_INVOCATION, invocationId)) as Json | null;
+  if (own) {
+    await tenant.compatPut(NS_INVOCATION, invocationId, { ...own, ...patch }, String(d.automation.id));
+    return false;
+  }
+  if (!(d.invocations ?? []).some((i) => i.id === invocationId)) return false;
+  d.invocations = d.invocations.map((i) => (i.id === invocationId ? { ...i, ...patch } : i));
+  return true;
+}
+
+/** Whether the automation's scheduled invocation exists (a once automation's `run_at` is then fixed). */
+async function hasScheduledInvocation(tenant: TenantStub, d: AutomationDoc): Promise<boolean> {
+  return (await automationInvocations(tenant, d)).some((i) => (i.source as Json | undefined)?.type === "automation");
+}
 /** The parameters `POST /agents/automations/{id}` takes (the SDK's `AutomationUpdateParams`). */
 const AUTOMATION_UPDATE_PARAMS = new Set(["expression", "metadata", "name", "run_at", "target", "timezone"]);
 const NEW_SESSION_TARGET_PARAMS = new Set(["type", "agent", "agent_id", "environment", "input", "metadata", "vault_ids"]);
 /** The saved session request of a `new_session` target (inline files and images count), so its document fits. */
 const MAX_NEW_SESSION_REQUEST_BYTES = 300_000;
 const MAX_INVOCATIONS_KEPT = 50;
+
+/** Whether the tenant's TenantDO fires `existing_session` automations from facade timers (its code is from 2026-12-02 on). */
+async function timersFireExistingSessions(ctx: Ctx): Promise<boolean> {
+  try {
+    return (await ctx.tenant.compatTimerFeatures()).version >= 2;
+  } catch (error) {
+    if (isMissingRpcMethod(error, "compatTimerFeatures")) return false;
+    throw error;
+  }
+}
 
 async function scheduleFor(ctx: Ctx, auto: Json, agentId: string): Promise<string> {
   const target = auto.target as Json;
@@ -1215,7 +1269,7 @@ async function normalizeAutomation(
     if (!prev || body.run_at !== undefined) {
       if (typeof body.run_at !== "number" || !Number.isInteger(body.run_at)) throw invalid("`run_at` (Unix seconds) is required.", "run_at");
       if (body.run_at * 1000 <= Date.now()) throw invalid("`run_at` must be in the future.", "run_at");
-      if (base && (prev!.status === "completed" || base.invocations.some((i) => (i.source as Json | undefined)?.type === "automation"))) {
+      if (base && (prev!.status === "completed" || (await hasScheduledInvocation(ctx.tenant, base)))) {
         throw invalid("`run_at` cannot change once the one-time automation's scheduled invocation exists.", "run_at");
       }
       merged.run_at = body.run_at;
@@ -1320,16 +1374,30 @@ export interface AutomationOccurrence {
 export class AutomationDeliveryRetry extends Error {}
 
 /**
- * The facade timer of a `new_session` automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts). The
- * alarm does no delivery itself: it starts the occurrence's Workflow, `auto-<tenant>-<automation>-<dueAt>`, whose
- * instance id makes the occurrence run exactly once (a retried alarm finds `instance.already_exists`), and says when
- * the automation fires next. Without an engine for it this throws the engine's 503 (`workflows_not_configured`,
- * `durable_task_engine_not_selected`, ...), and the alarm retries; nothing is delivered inline.
+ * The facade timer of an automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts). The alarm does no
+ * delivery itself: it starts the occurrence's Workflow, `auto-<tenant>-<automation>-<dueAt>`, whose instance id makes
+ * the occurrence run exactly once (a retried alarm finds `instance.already_exists`; TenantDO keeps `dueAt` across
+ * retries), and says when the automation fires next. Without an engine for it this throws the engine's 503
+ * (`workflows_not_configured`, `durable_task_engine_not_selected`, ...), and the alarm retries; nothing is delivered
+ * inline.
+ *
+ * An `existing_session` automation armed by older code still has a camelRun schedule on its session's agent (TenantDO
+ * adopts it with a timer due now): that fire removes the schedule and re-arms the automation here, delivering nothing.
  */
 export async function fireOpenAIAutomation(env: Env, tenantId: string, id: string, dueAt: number): Promise<number | null> {
+  const tenant = getTenantStub(env, tenantId);
+  const d = (await tenant.compatGet(NS_AUTOMATION, id)) as AutomationDoc | null;
+  if (!d || d.automation.status !== "active") return null;
+  if (d.camel.scheduleId) {
+    if (d.camel.agentId) await getAgentStub(env, d.camel.agentId).deleteSchedule(d.camel.scheduleId);
+    d.camel.scheduleId = null;
+    // The schedule ran a past `run_at` itself.
+    const next = nextOccurrence(d.automation, Date.now());
+    if (next === null && d.automation.type === "once") d.automation.status = "completed";
+    await tenant.compatPut(NS_AUTOMATION, id, d, (d.automation.target as Json).type === "existing_session" ? String((d.automation.target as Json).session_id) : null);
+    return next;
+  }
   const task = durableTask<AutomationOccurrence>(env, "openai_automation");
-  const d = (await getTenantStub(env, tenantId).compatGet(NS_AUTOMATION, id)) as AutomationDoc | null;
-  if (!d || d.automation.status !== "active" || (d.automation.target as Json).type !== "new_session") return null;
   const next = nextOccurrence(d.automation, Math.max(Date.now(), dueAt));
   await task.start(await automationOccurrenceId(tenantId, id, dueAt), { v: 1, tenantId, automationId: id, dueAt });
   // A one-time automation's single occurrence is the Workflow's now: it marks the automation completed.
@@ -1343,9 +1411,10 @@ export const automationOccurrenceId = (tenantId: string, automationId: string, d
 export async function recordAutomationQueued(env: Env, o: AutomationOccurrence): Promise<{ v: 1; invocationId: string | null }> {
   const tenant = getTenantStub(env, o.tenantId);
   const d = (await tenant.compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
-  if (!d || d.automation.status !== "active" || (d.automation.target as Json).type !== "new_session") return { v: 1, invocationId: null };
+  if (!d || d.automation.status !== "active") return { v: 1, invocationId: null };
   const invId = await scheduledInvocationId(o.automationId, o.dueAt);
-  if (d.invocations.some((i) => i.id === invId)) return { v: 1, invocationId: invId };
+  if ((d.invocations ?? []).some((i) => i.id === invId)) return { v: 1, invocationId: invId };
+  const target = d.automation.target as Json;
   const inv: Json = {
     id: invId,
     object: "agent.automation.invocation",
@@ -1353,20 +1422,98 @@ export async function recordAutomationQueued(env: Env, o: AutomationOccurrence):
     created_at: nowSec(),
     error: null,
     scheduled_at: Math.floor(o.dueAt / 1000),
-    session_id: null,
+    session_id: target.type === "existing_session" ? String(target.session_id) : null,
     skip_reason: null,
     source: { type: "automation", automation: structuredClone(d.automation) },
     status: "queued",
   };
-  d.invocations = [...d.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
-  await tenant.compatPut(NS_AUTOMATION, o.automationId, d, null);
+  await putInvocation(tenant, o.automationId, inv, { ifAbsent: true });
   return { v: 1, invocationId: invId };
 }
 
 /**
- * Workflow step 2: creates the session from the saved request and starts its run (`POST /agents/sessions` with the
- * request's input), idempotent by the invocation id. Throws `AutomationDeliveryRetry` on a 429 or 5xx, for the step to
- * retry; any other answer is the outcome.
+ * When step 1 cannot record the invocation (its retries ran out): the occurrence fails visibly, as an invocation
+ * without the snapshot, and a one-time automation is finished; nothing is delivered.
+ */
+export async function recordAutomationRecordFailure(env: Env, o: AutomationOccurrence, message: string): Promise<{ v: 1; invocationId: string | null }> {
+  const tenant = getTenantStub(env, o.tenantId);
+  const d = (await tenant.compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
+  if (!d) return { v: 1, invocationId: null };
+  const invId = await scheduledInvocationId(o.automationId, o.dueAt);
+  const inv: Json = {
+    id: invId,
+    object: "agent.automation.invocation",
+    automation_id: o.automationId,
+    created_at: nowSec(),
+    error: { code: "invocation_record_failed", message: `The invocation could not be recorded, so nothing ran: ${message}`.slice(0, 500) },
+    scheduled_at: Math.floor(o.dueAt / 1000),
+    session_id: null,
+    skip_reason: null,
+    source: { type: "automation", automation: null },
+    status: "failed",
+  };
+  await putInvocation(tenant, o.automationId, inv);
+  await completeOnce(tenant, d, o);
+  return { v: 1, invocationId: invId };
+}
+
+/** A one-time automation whose occurrence this was is `completed`. */
+async function completeOnce(tenant: TenantStub, d: AutomationDoc, o: AutomationOccurrence, force = false): Promise<void> {
+  if (d.automation.type !== "once" || Number(d.automation.run_at) * 1000 !== o.dueAt) {
+    if (force) await tenant.compatPut(NS_AUTOMATION, o.automationId, d, automationParent(d));
+    return;
+  }
+  d.automation.status = "completed";
+  await tenant.compatPut(NS_AUTOMATION, o.automationId, d, automationParent(d));
+}
+
+function automationParent(d: AutomationDoc): string | null {
+  const target = d.automation.target as Json;
+  return target.type === "existing_session" ? String(target.session_id) : null;
+}
+
+/**
+ * Starts the turn of an `existing_session` occurrence on its session's agent, as a manual invocation does: refused
+ * when the session's spend limit is used up, else given the rest of it (`spendLimitUsd`). The invocation id is the
+ * run's idempotency key, so a retried step finds the turn it started. Queued behind a running turn.
+ */
+async function deliverExistingSession(env: Env, o: AutomationOccurrence, d: AutomationDoc, invocationId: string): Promise<{ status: "completed" | "failed"; session_id: string | null; error: Json | null }> {
+  const sessionId = String((d.automation.target as Json).session_id);
+  const doc = (await getTenantStub(env, o.tenantId).compatGet(ns(KIND_SESSION), sessionId)) as SessionDoc | null;
+  if (!doc) return { status: "failed", session_id: sessionId, error: { code: "session_not_found", message: `No session found with id '${sessionId}'.` } };
+  const stub = getAgentStub(env, doc.camel.agentId);
+  const runs = (await stub.getRunState()).runs as RunRecord[];
+  if (runs.some((r) => r.idempotencyKey === invocationId)) return { status: "completed", session_id: sessionId, error: null };
+  const consumed = consumedUsd(doc, runs);
+  if (doc.spend_limit !== null && consumed >= doc.spend_limit) {
+    return { status: "failed", session_id: sessionId, error: { code: "session_budget_exceeded", message: `The session has reached its spend limit (${doc.spend_limit}).` } };
+  }
+  const format = doc.config.text.format;
+  try {
+    await stub.startRun({
+      prompt: String((d.automation.target as Json).instructions),
+      wait: false,
+      whileRunning: "queue",
+      supersedeInputs: false,
+      idempotencyKey: invocationId,
+      ...(format.type === "json_schema" ? { outputSchema: format.schema as Record<string, unknown> } : {}),
+      ...(doc.spend_limit !== null ? { spendLimitUsd: Math.max(0, doc.spend_limit - consumed) } : {}),
+    });
+  } catch (error) {
+    const api = extractApiError(error);
+    if (!api || api.status === 429 || api.status >= 500) {
+      throw new AutomationDeliveryRetry(`Starting the turn failed (${api ? `HTTP ${api.status} ${api.code}` : error instanceof Error ? error.message : String(error)}); retrying`);
+    }
+    return { status: "failed", session_id: sessionId, error: { code: api.code, message: api.message } };
+  }
+  return { status: "completed", session_id: sessionId, error: null };
+}
+
+/**
+ * Workflow step 2: delivers the occurrence, idempotent by the invocation id. `new_session` creates the session from
+ * the saved request and starts its run (`POST /agents/sessions` with the request's input; the key names the session);
+ * `existing_session` starts a turn on the target session. Throws `AutomationDeliveryRetry` on a 429 or 5xx, for the
+ * step to retry; any other answer is the outcome.
  */
 export async function deliverAutomationSession(
   env: Env,
@@ -1377,6 +1524,7 @@ export async function deliverAutomationSession(
 ): Promise<{ v: 1; status: "completed" | "failed"; session_id: string | null; error: Json | null }> {
   const d = (await getTenantStub(env, o.tenantId).compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
   if (!d) return { v: 1, status: "failed", session_id: null, error: { code: "automation_deleted", message: "The automation was deleted before it ran." } };
+  if ((d.automation.target as Json).type === "existing_session") return { v: 1, ...(await deliverExistingSession(env, o, d, invocationId)) };
   return { v: 1, ...(await deliverNewSession(env, exec, internal, d, invocationId, true)) };
 }
 
@@ -1391,9 +1539,8 @@ export async function recordAutomationOutcome(
   // Read again: an update, pause or manual invocation may have landed while the session was being created.
   const latest = (await tenant.compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
   if (!latest) return { v: 1, recorded: false };
-  latest.invocations = latest.invocations.map((i) => (i.id === invocationId ? { ...i, ...outcome } : i));
-  if (latest.automation.type === "once" && Number(latest.automation.run_at) * 1000 === o.dueAt) latest.automation.status = "completed";
-  await tenant.compatPut(NS_AUTOMATION, o.automationId, latest, null);
+  const legacy = await updateInvocation(tenant, latest, invocationId, outcome);
+  await completeOnce(tenant, latest, o, legacy);
   return { v: 1, recorded: true };
 }
 
@@ -1443,6 +1590,46 @@ async function check<T>(fn: () => Promise<T>): Promise<Checked<T>> {
 }
 
 const EMPTY_STATE: StreamState = { runs: [], pending: [], activeRunId: null };
+
+/**
+ * The id of the session a create with this `Idempotency-Key` makes (#1445). A retried create therefore names the same
+ * session and agent: it finds the session the first attempt made (and returns it) instead of creating a second one.
+ */
+async function idempotentSessionId(tenantId: string, key: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`oai-session:${tenantId}:${key}`)));
+  return `sess_${[...digest.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * A create whose `Idempotency-Key` session exists: that session, as a create returns it, and nothing new. If its first
+ * turn never started (the first attempt failed between creating the session and starting it), `startFirstTurn` starts
+ * it now, under the same key; a turn started with the key is never started again (the agent's run table refuses it).
+ */
+async function replayIdempotentSession(
+  ctx: Ctx,
+  doc: SessionDoc,
+  idem: string,
+  stream: { signal: AbortSignal } | null,
+  startFirstTurn: ((doc: SessionDoc, state: StreamState) => Promise<unknown>) | null,
+): Promise<Response> {
+  let state = await readState(ctx, doc);
+  if (startFirstTurn && !state.runs.some((r) => r.idempotencyKey === idem)) {
+    await startFirstTurn(doc, state);
+    await saveSession(ctx, doc);
+    state = await readState(ctx, doc);
+  }
+  if (stream) {
+    // As the first create's stream: from the session's start.
+    return sessionEventStream(streamDeps(ctx, doc), {
+      signal: stream.signal,
+      endWhenIdle: true,
+      maxMs: STREAM_MAX_MS,
+      baseline: EMPTY_STATE,
+      prelude: async () => [{ type: "agent.session.created", session: renderSession(doc, EMPTY_STATE) }],
+    });
+  }
+  return Response.json(renderSession(doc, state));
+}
 
 /**
  * `POST /agents/sessions`. It used to make about ten Durable Object round trips one after another (authenticate, read
@@ -1514,8 +1701,9 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   if (input.ok) ctx.exec.waitUntil(refillSpare(c.env, tenant, spare ? freshAgentId : null, freshWarm));
   if (!input.ok) throw input.error;
   const { prompt } = input.value;
-  const idem = c.req.header("idempotency-key") ?? undefined;
-  const { doc, secrets } = await buildSessionDoc(ctx, body, undefined, {
+  const idem = c.req.header("idempotency-key") || undefined;
+  const idemId = idem ? await idempotentSessionId(creds.tenantId, idem) : null;
+  const { doc, secrets } = await buildSessionDoc(ctx, body, idemId ? { id: idemId } : undefined, {
     ...(agentRef ? { agent: authorized.docs[0] ?? null } : {}),
     ...(envRef ? { environment: authorized.docs[agentRef ? 1 : 0] ?? null } : {}),
   });
@@ -1526,6 +1714,17 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   // Files and images go into the session's repository, which exists once its agent does: the first turn then starts
   // on its own, after them (not in the configuring call).
   const deferFirstTurn = prompt !== null && (envFiles.length > 0 || images.length > 0);
+  const streamed = input.value.body.stream === true ? { signal: c.req.raw.signal } : null;
+  // A retried create (same key): the session the first attempt made, its first turn started if it never was.
+  const replay = (existing: SessionDoc) =>
+    replayIdempotentSession(ctx, existing, idem!, streamed, prompt === null ? null : async (d, state) => {
+      await writeEnvironmentFiles(ctx, d, envFiles);
+      await startTurn(ctx, d, state, prompt, idem, await attachInputImages(ctx, d, images));
+    });
+  if (idemId) {
+    const existing = (await docGet(ctx, KIND_SESSION, idemId)) as SessionDoc | null;
+    if (existing) return replay(existing);
+  }
   const camelAgentId = spare ?? freshAgentId;
   doc.camel.agentId = camelAgentId;
   const format = doc.config.text.format;
@@ -1552,10 +1751,16 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     doc.camel.agentId = out.body.id;
     run = out.body.run as RunRecord | undefined;
   } catch (err) {
+    const api = extractApiError(err);
+    if (api?.code === "agent_exists" && idemId) {
+      // A concurrent create with the same key made this session first; its document is not this attempt's to delete.
+      const existing = (await docGet(ctx, KIND_SESSION, idemId)) as SessionDoc | null;
+      if (existing) return replay(existing);
+      throw new OpenAICompatError(503, "server_error", "An earlier create with this Idempotency-Key failed and is still being removed. Retry shortly.", "idempotent_create_in_progress");
+    }
     // The document is written with the agent's index row: if the agent's object refused its config or its first turn,
     // the session does not exist.
     await tenant.compatDelete(ns(KIND_SESSION), doc.id).catch(() => false);
-    const api = extractApiError(err);
     if (api?.code === "agent_exists") throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
     throw err;
   }
@@ -1574,9 +1779,9 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     }
   }
   const headers = { "Server-Timing": timing.header() };
-  if (input.value.body.stream === true) {
+  if (streamed) {
     return sessionEventStream(streamDeps(ctx, doc), {
-      signal: c.req.raw.signal,
+      signal: streamed.signal,
       endWhenIdle: true,
       maxMs: STREAM_MAX_MS,
       // A new session: nothing happened before the stream, so everything since its creation is news.
@@ -1602,12 +1807,22 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
   const parsed = body.input !== undefined && body.input !== null ? parseInput(body.input, "input") : null;
   const prompt = parsed?.prompt ?? null;
   if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
-  const idem = c.req.header("idempotency-key") ?? undefined;
+  const idem = c.req.header("idempotency-key") || undefined;
+  const idemId = idem ? await idempotentSessionId(ctx.auth.tenantId, idem) : null;
   const { doc: draft } = await buildSessionDoc(ctx, body);
   const images = await readInputImages(ctx, camelModel(draft.config.model), parsed?.images ?? [], "input");
   const envFiles = environmentFilePuts(body);
   await resolveEnvironmentFileIds(ctx, draft.environment, envFiles);
-  const doc = await createSessionDoc(ctx, body);
+  if (idemId) {
+    const existing = (await docGet(ctx, KIND_SESSION, idemId)) as SessionDoc | null;
+    if (existing) {
+      return replayIdempotentSession(ctx, existing, idem!, body.stream === true ? { signal: c.req.raw.signal } : null, prompt === null ? null : async (d, state) => {
+        await writeEnvironmentFiles(ctx, d, envFiles);
+        await startTurn(ctx, d, state, prompt, idem, await attachInputImages(ctx, d, images));
+      });
+    }
+  }
+  const doc = await createSessionDoc(ctx, body, idemId ? { id: idemId } : undefined);
   let files: RunFile[] = [];
   try {
     if (envFiles.some((f) => "fileId" in f)) {
@@ -2131,25 +2346,32 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       createdAt: Number(d.automation.created_at) * 1000,
     });
   };
-  /** Starts (or stops) what fires an automation: its facade timer, or the schedule on its session's agent. */
+  /**
+   * Starts (or stops) what fires an automation: its facade timer, whose occurrences run as durable tasks. A TenantDO
+   * still on code from before 2026-12-02 (a deferred update) cannot fire an `existing_session` timer: there the
+   * automation stays a camelRun schedule on its session's agent, which that object adopts onto a timer once it updates.
+   */
   const arm = async (ctx: Ctx, d: AutomationDoc) => {
     const active = d.automation.status === "active";
-    if (isNewSession(d)) {
-      // Each occurrence runs as a durable task; a deployment without an engine for it refuses the automation rather
-      // than never firing it (the engine's own 503: workflows_not_configured, durable_task_engine_not_selected, ...).
-      if (active) {
-        try {
-          durableTask(ctx.env, "openai_automation");
-        } catch (error) {
-          if (!(error instanceof ApiError)) throw error;
-          throw new OpenAICompatError(503, "server_error", `new_session automations cannot run here: ${error.message}`, error.code);
-        }
+    const legacySchedule = !isNewSession(d) && !(await timersFireExistingSessions(ctx));
+    if (active && !legacySchedule) {
+      // A deployment without an engine for the occurrences refuses the automation rather than never firing it (the
+      // engine's own 503: workflows_not_configured, durable_task_engine_not_selected, ...).
+      try {
+        durableTask(ctx.env, "openai_automation");
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        throw new OpenAICompatError(503, "server_error", `Automations cannot run here: ${error.message}`, error.code);
       }
-      await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
-      return;
     }
     if (d.camel.scheduleId && d.camel.agentId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
-    d.camel.scheduleId = active && d.camel.agentId ? await scheduleFor(ctx, d.automation, d.camel.agentId) : null;
+    d.camel.scheduleId = null;
+    if (legacySchedule) {
+      await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), null);
+      d.camel.scheduleId = active && d.camel.agentId ? await scheduleFor(ctx, d.automation, d.camel.agentId) : null;
+      return;
+    }
+    await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
   };
   const sealRequest = async (ctx: Ctx, d: AutomationDoc, request: Json) => {
     d.camel.requestSealed = await sealSecret(JSON.stringify(request), vaultSecret(ctx.env));
@@ -2232,6 +2454,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     await arm(ctx, d);
     if (d.camel.keyId) await ctx.tenant.deleteApiKey(d.camel.keyId).catch(() => false);
     await docDelete(ctx, KIND_AUTOMATION, String(d.automation.id));
+    await ctx.tenant.compatDeleteByParent(NS_INVOCATION, String(d.automation.id));
     return json({ id: d.automation.id, deleted: true, object: "agent.automation.deleted" });
   }));
   app.post("/agents/automations/:id/invocations", h(async (ctx, c) => {
@@ -2263,20 +2486,16 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
         inv.error = { code: err instanceof OpenAICompatError ? (err.code ?? "failed") : "failed", message: err instanceof Error ? err.message : String(err) };
       }
     }
-    const latest = (await docGet(ctx, KIND_AUTOMATION, String(d.automation.id))) as AutomationDoc | null;
-    if (latest) {
-      latest.invocations = [...latest.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
-      await saveAutomation(ctx, latest);
-    }
+    if (await docGet(ctx, KIND_AUTOMATION, String(d.automation.id))) await putInvocation(ctx.tenant, String(d.automation.id), inv);
     return json(inv);
   }));
   app.get("/agents/automations/:id/invocations", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    return json(pageOf(d.invocations, listQuery(c)));
+    return json(pageOf(await automationInvocations(ctx.tenant, d), listQuery(c)));
   }));
   app.get("/agents/automations/:id/invocations/:invId", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    const inv = d.invocations.find((i) => i.id === param(c, "invId"));
+    const inv = (await automationInvocations(ctx.tenant, d)).find((i) => i.id === param(c, "invId"));
     if (!inv) throw notFound("invocation", param(c, "invId"));
     return json(inv);
   }));

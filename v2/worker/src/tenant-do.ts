@@ -986,6 +986,12 @@ export class TenantDO extends DurableObject<Env> {
     if (!profileColumns.some(({ name }) => name === "limits_updated_at")) {
       this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN limits_updated_at INTEGER");
     }
+    // #1445: a facade timer whose handler threw is retried at `retry_at`; its `due_at` (the occurrence) stays.
+    const timerColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(compat_timers)").toArray();
+    if (!timerColumns.some(({ name }) => name === "retry_at")) {
+      this.ctx.storage.sql.exec("ALTER TABLE compat_timers ADD COLUMN retry_at INTEGER");
+    }
+    this.adoptLegacyAutomationSchedules();
     // Browser billing (2026-12-02): null is the default cap (BROWSER_TENANT_SESSION_LIMIT_DEFAULT).
     if (!profileColumns.some(({ name }) => name === "browser_session_limit")) {
       this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN browser_session_limit INTEGER");
@@ -1859,7 +1865,16 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- Facade timers (`lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations ----
 
-  /** Sets (or, with null, removes) a facade timer, and arms the alarm for it. */
+  /**
+   * What this object's facade timers do (its own code's handlers): version 2 fires `existing_session` automations and
+   * keeps an occurrence's `due_at` across retries (#1445). A caller on newer code than a deferred object checks this
+   * before moving work onto a timer; an object on older code has no such method.
+   */
+  async compatTimerFeatures(): Promise<{ version: number }> {
+    return { version: 2 };
+  }
+
+  /** Sets (or, with null, removes) a facade timer, and arms the alarm for it. A change clears a pending retry. */
   async compatTimerSet(namespace: string, id: string, dueAt: number | null): Promise<void> {
     this.requireProfile();
     const sql = this.ctx.storage.sql;
@@ -1869,8 +1884,8 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (!Number.isFinite(dueAt)) throw new ApiError(400, "invalid_request", "A timer's due time must be a number");
     sql.exec(
-      `INSERT INTO compat_timers (namespace, id, due_at) VALUES (?1, ?2, ?3)
-       ON CONFLICT(namespace, id) DO UPDATE SET due_at = excluded.due_at`,
+      `INSERT INTO compat_timers (namespace, id, due_at, retry_at) VALUES (?1, ?2, ?3, NULL)
+       ON CONFLICT(namespace, id) DO UPDATE SET due_at = excluded.due_at, retry_at = NULL`,
       namespace,
       id,
       Math.floor(dueAt),
@@ -1888,21 +1903,44 @@ export class TenantDO extends DurableObject<Env> {
 
   /** When the facade timers' job is due next (at least 250 ms out), or null when no timer waits. */
   private nextCompatTimerAt(): number | null {
-    const next = this.ctx.storage.sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM compat_timers`).one().due;
+    const next = this.ctx.storage.sql.exec<{ due: number | null }>(`SELECT MIN(COALESCE(retry_at, due_at)) AS due FROM compat_timers`).one().due;
     return next === null ? null : Math.max(next, Date.now() + 250);
+  }
+
+  /**
+   * #1445: an OpenAI `existing_session` automation armed by code from before 2026-12-02 fires as a camelRun schedule on
+   * its session's agent, which skips the session's spend limit. Each active one gets a facade timer due now; its handler
+   * (`fireOpenAIAutomation`) removes that schedule and re-arms the automation on the timer. Runs when the object loads
+   * its schema; the namespace is the OpenAI facade's (`oai.automation`).
+   */
+  private adoptLegacyAutomationSchedules(): void {
+    const sql = this.ctx.storage.sql;
+    const adopted = sql.exec(
+      `INSERT OR IGNORE INTO compat_timers (namespace, id, due_at)
+       SELECT namespace, id, ?1 FROM compat_docs
+        WHERE namespace = 'oai.automation'
+          AND json_extract(doc_json, '$.automation.target.type') = 'existing_session'
+          AND json_extract(doc_json, '$.automation.status') = 'active'
+          AND json_extract(doc_json, '$.camel.scheduleId') IS NOT NULL`,
+      Date.now(),
+    ).rowsWritten;
+    if (adopted > 0) this.ctx.waitUntil(this.scheduleJob(TENANT_COMPAT_TIMERS_JOB, Date.now()).catch(() => {}));
   }
 
   /**
    * Fires the facade timers that are due, oldest first, each through the handler its facade registered. A timer
    * moves to the time its handler returns only if nothing changed it meanwhile (an update, pause or delete during the
-   * fire wins), so a fire never undoes a change made while it ran. Returns when the job is due next, or null.
+   * fire wins), so a fire never undoes a change made while it ran. A handler that throws is retried at `retry_at` with
+   * the same `due_at`: the occurrence keeps its time (and its durable task id), however often its start is retried.
+   * Returns when the job is due next, or null.
    */
   private async fireCompatTimers(): Promise<number | null> {
     if (!this.readProfileOrNull()) return null;
     const sql = this.ctx.storage.sql;
     const due = sql
       .exec<{ namespace: string; id: string; due_at: number }>(
-        `SELECT namespace, id, due_at FROM compat_timers WHERE due_at <= ?1 ORDER BY due_at LIMIT ?2`,
+        `SELECT namespace, id, due_at FROM compat_timers WHERE COALESCE(retry_at, due_at) <= ?1
+          ORDER BY COALESCE(retry_at, due_at) LIMIT ?2`,
         Date.now(),
         COMPAT_TIMERS_PER_ALARM,
       )
@@ -1911,10 +1949,11 @@ export class TenantDO extends DurableObject<Env> {
     const exec = { waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
     for (const row of due) {
       const handler = compatTimerHandler(row.namespace);
-      let next: number | null;
+      let next: number | null = null;
+      let failed = false;
       if (!handler) {
         console.error(JSON.stringify({ event: "compat_timer_no_handler", namespace: row.namespace, id: row.id }));
-        next = Date.now() + COMPAT_TIMER_RETRY_MS;
+        failed = true;
       } else {
         try {
           next = await handler(this.env, exec, tenantId, row.id, row.due_at);
@@ -1925,14 +1964,22 @@ export class TenantDO extends DurableObject<Env> {
             id: row.id,
             error: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
           }));
-          next = Date.now() + COMPAT_TIMER_RETRY_MS;
+          failed = true;
         }
       }
-      if (next === null) {
+      if (failed) {
+        sql.exec(
+          `UPDATE compat_timers SET retry_at = ?4 WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
+          row.namespace,
+          row.id,
+          row.due_at,
+          Date.now() + COMPAT_TIMER_RETRY_MS,
+        );
+      } else if (next === null) {
         sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`, row.namespace, row.id, row.due_at);
       } else {
         sql.exec(
-          `UPDATE compat_timers SET due_at = ?4 WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
+          `UPDATE compat_timers SET due_at = ?4, retry_at = NULL WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
           row.namespace,
           row.id,
           row.due_at,
