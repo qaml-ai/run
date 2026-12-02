@@ -111,7 +111,10 @@ curl -X POST https://run.camelai.com/v2/import/langgraph \
   builtins (for example `["bash", "web_search"]`) to every imported definition; `prefix` (default `lg-`) prefixes
   slugs and agent keys.
 - The call needs a tenant API key (`cr_live_...`). Everything it writes is in your tenant and goes through the same
-  `/v2` routes, quotas and limits as your own calls. A rerun skips threads already imported.
+  `/v2` routes, quotas and limits as your own calls. A rerun skips threads already imported: it does not read them
+  from the source again or write to their agent or repo, so edits you made to a workspace after the import stay. A
+  thread whose import was interrupted is finished on the rerun, with only the steps it had not done. If you delete an
+  imported agent, a rerun imports its thread again.
 
 The report lists what was imported (`imported.definitions`, `imported.agents`, `imported.store`,
 `imported.schedules`) and two lists to read:

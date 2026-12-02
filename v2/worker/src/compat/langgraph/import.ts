@@ -14,6 +14,7 @@
  */
 
 import { authenticateRequest, assertTenantScope } from "../../auth.ts";
+import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError, type BuiltinSuite, type Env } from "../../types.ts";
 import { AgentServerClient } from "./remote.ts";
 import {
@@ -44,6 +45,30 @@ const MAX_CRONS = 500;
 const PAGE = 100;
 const WRITE_BATCH_BYTES = 4 * 1024 * 1024;
 const STORE_REPO_NAME = "langgraph-store";
+/**
+ * One TenantDO compat document per imported thread, keyed by its agent key: what the importer has written for it.
+ * A rerun reads it before it touches the agent or its repo, so a finished thread is never written again (workspace
+ * edits made after the import stay) and an interrupted one resumes with only the steps it has not done.
+ */
+const THREAD_LEDGER_NS = "lg.thread_imports";
+
+interface ThreadLedger {
+  threadId: string;
+  agentKey: string;
+  definition: string;
+  repoId: string | null;
+  /** PUT /v2/agents/:key done. */
+  agent: boolean;
+  /** Every file batch written, and the repo commit after the last one. */
+  filesWritten: boolean;
+  filesCommit: string | null;
+  /** import-history done (or the thread had no messages). */
+  history: boolean;
+  messages: number;
+  files: number;
+  todos: boolean;
+  completedAt: number | null;
+}
 
 interface ImportOptions {
   url: string;
@@ -134,6 +159,12 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
     throw new ApiError(403, "forbidden", "The LangGraph importer needs a tenant API key (cr_live_...)");
   }
   assertTenantScope(auth);
+  const tenant = getTenantStub(env, auth.tenantId);
+  const readLedger = async (agentKey: string): Promise<ThreadLedger | null> =>
+    ((await tenant.compatGet(THREAD_LEDGER_NS, agentKey)) as ThreadLedger | null) ?? null;
+  const saveLedger = async (ledger: ThreadLedger) => {
+    await tenant.compatPut(THREAD_LEDGER_NS, ledger.agentKey, ledger as unknown as Record<string, unknown>);
+  };
   const authorization = req.headers.get("authorization") ?? "";
 
   const length = Number(req.headers.get("content-length") ?? 0);
@@ -262,12 +293,14 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
       return defaultPlan;
     };
 
-    const writeRepo = async (repoId: string, puts: RepoPut[], message: string) => {
+    const writeRepo = async (repoId: string, puts: RepoPut[], message: string): Promise<string | null> => {
       let batch: RepoPut[] = [];
       let bytes = 0;
+      let commit: string | null = null;
       const flush = async () => {
         if (!batch.length) return;
-        await apiOk("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { puts: batch, message, author: "langgraph-import" });
+        const out = await apiOk("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { puts: batch, message, author: "langgraph-import" });
+        if (typeof out.commit === "string") commit = out.commit;
         batch = [];
         bytes = 0;
       };
@@ -278,6 +311,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
         bytes += size;
       }
       await flush();
+      return commit;
     };
 
     // ---- Threads -> keyed agents ----
@@ -296,6 +330,32 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
         const threadId = typeof thread.thread_id === "string" ? thread.thread_id.slice(0, 128) : "";
         if (!threadId) continue;
         try {
+          const agentKey = `${opts.prefix}${slugPart(threadId)}`;
+          // A finished thread is reported from its ledger: no source reads, no writes to its agent or repo.
+          let done = await readLedger(agentKey);
+          if (done?.completedAt && done.threadId === threadId && (await api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`)).status === 404) {
+            // The agent was deleted after its import: the ledger no longer describes anything, so import it again.
+            await tenant.compatDelete(THREAD_LEDGER_NS, agentKey);
+            done = null;
+          }
+          if (done?.completedAt && done.threadId === threadId) {
+            report.imported.agents.push({
+              threadId,
+              agentKey,
+              definition: done.definition,
+              repoId: done.repoId,
+              messages: done.messages,
+              files: done.files,
+              todos: done.todos,
+              status: "already_imported",
+            });
+            importedKeys.add(agentKey);
+            continue;
+          }
+          if (done && done.threadId !== threadId) {
+            note({ kind: "thread", id: threadId, reason: `import failed: its agent key ${agentKey} already holds thread ${done.threadId}; import it with another prefix` });
+            continue;
+          }
           const enc = encodeURIComponent(threadId);
           const state = await source.request<Obj>("GET", `/threads/${enc}/state`);
           const history = await source.request<unknown>("POST", `/threads/${enc}/history`, { limit: 1 });
@@ -333,7 +393,6 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
           const todos = todosMarkdown(values.todos);
           if (todos) puts.push({ path: puts.some((p) => p.path === "TODOS.md") ? ".deepagents/TODOS.md" : "TODOS.md", content: todos });
 
-          const agentKey = `${opts.prefix}${slugPart(threadId)}`;
           const record: Report["imported"]["agents"][number] = {
             threadId,
             agentKey,
@@ -350,22 +409,59 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
             continue;
           }
           const existing = await api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`);
-          let repoId = existing.status === 200 && typeof existing.json.repoId === "string" ? existing.json.repoId : null;
+          const existingRepo = existing.status === 200 && typeof existing.json.repoId === "string" ? existing.json.repoId : null;
           const messageCount = existing.status === 200 ? Number(existing.json.messageCount ?? 0) : 0;
-          if (!repoId) {
+          let ledger: ThreadLedger;
+          if (done) {
+            ledger = done;
+          } else if (existingRepo && messageCount > 0) {
+            // Imported before this ledger existed (files were written before history then): finished.
+            ledger = {
+              threadId, agentKey, definition: plan.slug, repoId: existingRepo, agent: true, filesWritten: true, filesCommit: null,
+              history: true, messages: messages.length, files: puts.length, todos: Boolean(todos), completedAt: Date.now(),
+            };
+            await saveLedger(ledger);
+            report.imported.agents.push({ ...record, repoId: existingRepo, status: "already_imported" });
+            importedKeys.add(agentKey);
+            continue;
+          } else {
+            ledger = {
+              threadId, agentKey, definition: plan.slug, repoId: existingRepo, agent: false, filesWritten: false, filesCommit: null,
+              history: false, messages: messages.length, files: puts.length, todos: Boolean(todos), completedAt: null,
+            };
+          }
+          let wrote = false;
+          if (!ledger.repoId) {
             const repo = await apiOk("POST", "/v2/repos", { name: `langgraph-${threadId}`.slice(0, 100) });
-            repoId = String(repo.repoId);
+            ledger.repoId = String(repo.repoId);
+            await saveLedger(ledger);
+            wrote = true;
           }
-          await apiOk("PUT", `/v2/agents/${encodeURIComponent(agentKey)}`, { definition: plan.slug, repoId });
-          if (puts.length) await writeRepo(repoId, puts, `Import LangGraph thread ${threadId}`);
-          let status: "imported" | "already_imported" = "imported";
-          if (messages.length && messageCount === 0) {
-            const out = await apiOk("POST", `/v2/agents/${encodeURIComponent(agentKey)}/import-history`, { messages, append: false });
-            if (out.alreadyImported === true) status = "already_imported";
-          } else if (messageCount > 0) {
-            status = "already_imported";
+          const repoId = ledger.repoId;
+          if (!ledger.agent) {
+            await apiOk("PUT", `/v2/agents/${encodeURIComponent(agentKey)}`, { definition: ledger.definition, repoId });
+            ledger.agent = true;
+            await saveLedger(ledger);
+            wrote = true;
           }
-          report.imported.agents.push({ ...record, repoId, status });
+          if (!ledger.filesWritten) {
+            if (puts.length) {
+              ledger.filesCommit = await writeRepo(repoId, puts, `Import LangGraph thread ${threadId}`);
+              wrote = true;
+            }
+            ledger.filesWritten = true;
+            await saveLedger(ledger);
+          }
+          if (!ledger.history) {
+            if (messages.length && messageCount === 0) {
+              const out = await apiOk("POST", `/v2/agents/${encodeURIComponent(agentKey)}/import-history`, { messages, append: false });
+              if (out.alreadyImported !== true) wrote = true;
+            }
+            ledger.history = true;
+          }
+          ledger.completedAt = Date.now();
+          await saveLedger(ledger);
+          report.imported.agents.push({ ...record, definition: ledger.definition, repoId, status: wrote ? "imported" : "already_imported" });
           importedKeys.add(agentKey);
         } catch (error) {
           if (error instanceof ApiError && error.code === "import_budget_exhausted") {

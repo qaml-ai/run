@@ -30,6 +30,12 @@ Writes, all through the public `/v2` routes with the caller's key: `PUT /v2/defi
 `--<subagent>`), `POST /v2/repos` + `PUT /v2/agents/<prefix><thread_id>` + `POST /v2/repos/:id/write` +
 `POST /v2/agents/:key/import-history` per thread, a `langgraph-store` repo, `POST /v2/agents/:key/schedules`.
 
+Reruns: each thread has a ledger entry (TenantDO compat namespace `lg.thread_imports`, keyed by agent key) recording
+the repo, the agent upsert, the file writes (and the commit after them) and the history import. A thread whose entry is
+complete is reported `already_imported` without source reads or writes, so later workspace edits and the repo head are
+kept; an incomplete one resumes at its first step not done. An agent imported before the ledger existed (it has a repo
+and messages) counts as complete. An entry whose agent was deleted is dropped and the thread imported again.
+
 Response `200`: `{ dryRun, source: { origin, requests }, imported: { definitions, agents, store, schedules },
 notImported: [{ kind, id, reason }], actionRequired: [{ kind, id, reason }], next: { threads: { offset } } | null,
 notes }`.
