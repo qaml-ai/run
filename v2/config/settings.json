@@ -2072,7 +2072,7 @@
       "feature": "durable-tasks",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "Which engine runs durable tasks (agent deletion, the ops rollup): cloudflare_workflows (the *_WORKFLOW bindings) or durable_object (DURABLE_TASK_DO). No default: unset or unknown, durable tasks answer 503 durable_task_engine_not_selected / durable_task_engine_unknown",
+      "note": "Which engine runs durable tasks (agent deletion, the ops rollup, the base snapshot builds): cloudflare_workflows (the *_WORKFLOW bindings) or durable_object (DURABLE_TASK_DO). No default: unset or unknown, durable tasks answer 503 durable_task_engine_not_selected / durable_task_engine_unknown",
       "production": {
         "api": {
           "required": true

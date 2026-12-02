@@ -17,6 +17,7 @@ import {
   type BaseRef,
 } from "../../worker/src/camelfs/base-snapshot.ts";
 import type { Env } from "../../worker/src/types.ts";
+import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
 
 interface Control { counts: Record<string, number>; failArtifacts?: boolean; installDelayMs?: number; rebased: Array<{ envKey: string; snapshotId: string }> }
 
@@ -79,6 +80,10 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+// The same class on the durable_object engine, when the test selects it (no Workflows bound then).
+registerDurableWorkflow("camelfs_base", CamelfsBaseWorkflow as never);
+export { DurableTaskDO } from "../../worker/src/lib/durable-task-do.ts";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {

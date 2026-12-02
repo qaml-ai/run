@@ -2,7 +2,7 @@
 
 `DELETE /v2/agents/:idOrKey` now answers `202` with `{ object: "agent_deletion", status: "deleting", deletionId,
 statusUrl, ... }` instead of `200 { deleted: true }`. The agent is marked deleting at once (new runs, inputs, upserts,
-forks and schedules are refused with `409 agent_deleting`) and a Cloudflare Workflow, `delete-agent-<agentId>`,
+forks and schedules are refused with `409 agent_deleting`, and the channels that answer as it are turned off with `agent_deleted`) and a durable task, `delete-agent-<agentId>`,
 finishes the deletion step by step with retries: browser sessions closed, every owed usage charge delivered (retried
 until it is; previously the request failed with `503 settlement_pending` and asked to retry), each VM stopped with its
 final checkpoint (errors reported instead of ignored), storage wiped, and the agent removed from the list.

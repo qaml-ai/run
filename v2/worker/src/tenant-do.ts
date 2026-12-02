@@ -4620,6 +4620,19 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
+  /**
+   * The channels that answer as `agentId` turn off with `agent_deleted` (#1388). Called as the agent's deletion begins
+   * (agent-deletion.ts), so no channel sends turns to an agent that refuses them, and again when its index entry goes.
+   */
+  async disableAgentChannels(agentId: string): Promise<void> {
+    if (!this.readProfileOrNull()) return;
+    this.disableAgentChannelsSync(agentId);
+  }
+
+  private disableAgentChannelsSync(agentId: string): void {
+    this.ctx.storage.sql.exec("UPDATE channels SET status = 'disabled', status_reason = 'agent_deleted' WHERE agent_id = ?1 AND adapter IS NOT NULL", agentId);
+  }
+
   async deleteAgentIndex(agentId: string): Promise<void> {
     if (!this.readProfileOrNull()) return;
     this.ctx.storage.transactionSync(() => {
@@ -4627,7 +4640,7 @@ export class TenantDO extends DurableObject<Env> {
       sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
       sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
       // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
-      sql.exec("UPDATE channels SET status = 'disabled', status_reason = 'agent_deleted' WHERE agent_id = ?1 AND adapter IS NOT NULL", agentId);
+      this.disableAgentChannelsSync(agentId);
       // The agent's browser sessions were closed. Drop any lease whose release never arrived.
       sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
     });

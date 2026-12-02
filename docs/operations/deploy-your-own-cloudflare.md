@@ -314,7 +314,7 @@ All in the example configs; you only change resource names.
 | `TOOL_IDENTITY_ISSUER` | none | `https://<host>/v2`, the `iss` of tool identity tokens. With `TOOL_IDENTITY_PRIVATE_JWK`, needed for webhook tools and MCP runtime auth |
 | `VOICE_PUBLIC_URL` | the request's origin | The public origin: OAuth issuer and resource, Stripe return URLs, voice callbacks |
 | `DEFAULT_MODEL` | `azure/gpt-6.1-terra` | The model of agents that name none. Set one your keys serve |
-| `DURABLE_TASK_ENGINE` | none (required) | The engine of durable tasks (agent deletion, the ops rollup): `cloudflare_workflows`, the Workflow bindings above (the example config), or `durable_object`, camelRun's own engine on a `DURABLE_TASK_DO` Durable Object (the self-host configs; [Durable tasks](self-host.md#durable-tasks)). Unset or unknown: those tasks answer `503 durable_task_engine_not_selected` / `durable_task_engine_unknown` |
+| `DURABLE_TASK_ENGINE` | none (required) | The engine of durable tasks (agent deletion, the ops rollup, the base snapshot builds): `cloudflare_workflows`, the Workflow bindings above (the example config), or `durable_object`, camelRun's own engine on a `DURABLE_TASK_DO` Durable Object (the self-host configs; [Durable tasks](self-host.md#durable-tasks)). Unset or unknown: those tasks answer `503 durable_task_engine_not_selected` / `durable_task_engine_unknown` |
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |

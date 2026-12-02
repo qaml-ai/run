@@ -7,7 +7,8 @@
  * 2. flushes every owed settlement to TenantDO, retried until all are delivered (money is never dropped);
  * 3. stops each VM with its final checkpoint, one step per VM, retried, and the error reported when it keeps failing;
  * 4. wipes the agent's storage (after one last flush), keeping only a tombstone;
- * 5. removes the tenant's index entry;
+ * 5. removes the tenant's index entry (with its folded key, `agent_key_lc`) and turns off the channels bound to the
+ *    agent (`agent_deleted`; they were turned off as the deletion began too);
  * 6. records the outcome on the tombstone.
  *
  * Each step is an RPC into the agent's object, which may still run code from before these steps (deferred updates):
@@ -16,7 +17,7 @@
 import type { AgentDO } from "./agent-do.ts";
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
 import { durableTask, durableTaskId, type DurableTaskStatus } from "./lib/durable-task.ts";
-import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 
 /** The agent's object (as `getAgentStub`; not imported, so AgentDO can import this module). */
@@ -82,6 +83,13 @@ export async function startAgentDeletion(
   const record = await getAgentStub(env, input.agentId).beginDeletion({
     v: 1, tenantId: input.tenantId, agentId: input.agentId, instanceId: deletionId, requestedAt: Date.now(),
   });
+  // Its channels turn off now, not when the index entry goes at the end (the agent already refuses their turns).
+  try {
+    await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
+  } catch (error) {
+    // A TenantDO still on older code: the last step (deleteAgentIndex) turns them off.
+    if (!isMissingRpcMethod(error, "disableAgentChannels")) throw error;
+  }
   const params: AgentDeletionParams = {
     v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt,
   };

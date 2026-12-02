@@ -1,5 +1,6 @@
 /**
- * The builds of `CAMELFS_BASE=snapshot` as Cloudflare Workflows (v2/docs/COLD_BOOT.md#base-snapshot):
+ * The builds of `CAMELFS_BASE=snapshot` as durable tasks (v2/docs/COLD_BOOT.md#base-snapshot), on the deployment's
+ * engine (`lib/durable-task.ts`; snapshot mode itself needs Cloudflare Containers):
  *
  * - `CamelfsBaseWorkflow` builds the base snapshot of one key's generation (instance id `<key>-g<generation>`).
  * - `CamelfsEnvironmentWorkflow` builds one tenant environment on the base (instance id from tenant, envKey and base
@@ -11,7 +12,8 @@
  * interface (lib/durable-task.ts) with deterministic ids, so a boot, the canary and the post-deploy tick asking at once
  * create one instance and the others join it (`created: false`).
  */
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
+import { DurableWorkflow } from "../lib/durable-workflow.ts";
 import type { Env } from "../types.ts";
 import { BASE_REGISTRY_NAME, baseKey, environmentHolderName, verifyBaseArtifacts, type BaseRef } from "./base-snapshot.ts";
 
@@ -36,7 +38,7 @@ async function plain<T>(result: Promise<T>): Promise<Plain<T>> {
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err)).slice(0, 2000);
 
-export class CamelfsBaseWorkflow extends WorkflowEntrypoint<Env, BaseWorkflowParams> {
+export class CamelfsBaseWorkflow extends DurableWorkflow<Env, BaseWorkflowParams> {
   /** Step 1: both artifacts are published with the compiled digests (a test fixture checks its own). */
   protected verifyArtifacts(): Promise<{ daemon: number; tools: number }> {
     return verifyBaseArtifacts(this.env.CAMELFS_BASE_BUCKET);
@@ -94,7 +96,7 @@ export class CamelfsBaseWorkflow extends WorkflowEntrypoint<Env, BaseWorkflowPar
   }
 }
 
-export class CamelfsEnvironmentWorkflow extends WorkflowEntrypoint<Env, EnvironmentWorkflowParams> {
+export class CamelfsEnvironmentWorkflow extends DurableWorkflow<Env, EnvironmentWorkflowParams> {
   async run(event: WorkflowEvent<EnvironmentWorkflowParams>, step: WorkflowStep): Promise<{ snapshotId: string } | { failed: string }> {
     const { tenantId, envKey, generation } = event.payload;
     const ns = containerNs(this.env);
