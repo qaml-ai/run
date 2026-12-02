@@ -29,7 +29,24 @@ npm run build:worker     # wrangler deploy --dry-run; also build:ingress, build:
   build, typecheck and bundle every v2 Worker), `v2-tests` (the E2E suite in 4 shards) and the `ci` gate that requires
   all of them. Docs-only changes skip the heavy jobs except when they change an ingress text module
   (`docs/SKILL.md` or `docs/llms-full.txt`).
-- **CI costs money; spend it once.** Run the files your change touches locally first, plus `npm run typecheck`.
+- **Heavy work runs on the warm sprite pool, not on your machine.** Test files, suites, typecheck, builds and
+  `npm ci` go to `scripts/sprite-test`, which leases a warm sprite (`rt-pool-N`, camelai org), sends the exact
+  commit and restores node_modules from its cache, so a run starts in seconds. Same flags as `sprite-run`:
+
+  ```sh
+  scripts/sprite-test --dir v2 -- npm run typecheck
+  scripts/sprite-test --dir v2 --setup '(cd camelfsd && go build -o bin/camelfsd ./cmd/camelfsd)' -- \
+    node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/<file>.test.ts
+  scripts/sprite-test --dirty -- npm run test:ui     # the working tree (secrets stay here)
+  scripts/sprite-ci [ref]                            # every CI job at once, one sprite each: the pre-merge gate
+  ```
+
+  It sends committed code at `--ref` (default HEAD); use `--dirty` for work in progress. Fan out by starting several
+  at once: each leases its own sprite, and the pool grows when all are busy (`SPRITE_POOL`, default 24). npm ci runs
+  only when a lockfile is new to that sprite. `scripts/sprite-test --stats` shows the pool, `--grow N` adds warm
+  sprites, `--reap [days|all]` destroys idle ones. `sprite-run` (throwaway sprite, full install every time) is the
+  fallback when the pool is unavailable. `scripts/sprite-test --help` has the rest.
+- **CI costs money; spend it once.** Run the files your change touches first, plus `npm run typecheck` (on the pool: `scripts/sprite-test`), and `scripts/sprite-ci` before you push.
   Push when the change is ready: batch fixes into one push, never push to "see what CI says", and rebase once rather
   than on every main commit. A red CI run means read its log and fix locally, not push again and hope. Don't rerun a
   failed job to get it green; a flaky test is fixed.

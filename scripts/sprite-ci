@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# sprite-ci: run every job of .github/workflows/ci.yml at once, each on its own warm pool sprite (scripts/sprite-test),
+# and print a one-screen summary. The exit code is 0 only when every job passed.
+#
+#   scripts/sprite-ci                 # HEAD
+#   scripts/sprite-ci origin/main     # any ref (a branch, a sha, a PR's head after git fetch)
+#   scripts/sprite-ci --dirty         # the working tree (secrets stay here, as with sprite-test --dirty)
+#   scripts/sprite-ci --only v2-test-1,typecheck HEAD
+#   scripts/sprite-ci --shards 8      # the E2E suite in 8 shards instead of CI's 4 (the suite is the critical path)
+#   scripts/sprite-ci --list          # the jobs and their commands
+#
+# The jobs mirror ci.yml's (checks, v2-build, the 4 v2-tests shards), split further so they run in parallel:
+# root typecheck and test:ui; camelfsd's gofmt, vet, tests and build (as root, for FUSE); v2 typecheck and check:config;
+# the console and Worker bundles; the SDK build and tests and the CLI tests (what test:sdk runs, in CI's order); and the E2E suite in 4 shards. CI=true is set, as on
+# GitHub. Each job's full log is kept in ~/.local/state/sprite-test/ci/<run>/<job>.log; failed jobs' last lines are
+# printed below the summary. Docs-only changes are not skipped: you asked for the run.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+state=${XDG_STATE_HOME:-$HOME/.local/state}/sprite-test
+
+xdg='XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=.wrangler/logs'
+strip='node --experimental-strip-types --disable-warning=ExperimentalWarning'
+camelfsd='(cd camelfsd && go build -o bin/camelfsd ./cmd/camelfsd)'
+# name|dir|sprite-test options|command
+jobs=(
+  "typecheck|.||npm run typecheck"
+  "test-ui|.||npm run test:ui"
+  "go|v2/camelfsd|--root|test -z \"\$(gofmt -l .)\" && go vet ./... && GO_TEST_WALL_SECONDS=360 scripts/go-test-ci.sh -timeout 4m ./... && go build -o bin/camelfsd ./cmd/camelfsd"
+  "v2-typecheck|v2||npm run typecheck && npm run check:config"
+  "v2-bundles|v2||(cd .. && npm run build:console) && npm run build:worker && npm run build:ingress && npm run build:svg-renderer && npm run build:codemode-sandbox && npm run build:self-host && $xdg npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod && n=\$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l) && echo \"worker wasm count: \$n\" && test \"\$n\" -eq 0"
+  "sdk|.||(cd v2/sdk && npm run build && npm test) && npm --prefix packages/cli test"
+)
+add_shards() {
+  local s
+  for (( s = 1; s <= $1; s++ )); do
+    jobs+=("v2-test-$s|.|--setup '(cd v2 && $camelfsd)'|XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs $strip --test --test-shard=$s/$1 --test-concurrency=1 --test-timeout=180000 v2/tests/*.test.ts")
+  done
+}
+
+ref=HEAD dirty=() only= shards=4 list=0
+while (( $# )); do
+  case $1 in
+    --shards) shards=${2:-}; [[ $shards =~ ^[1-9][0-9]?$ ]] || { echo "sprite-ci: --shards takes 1..99" >&2; exit 2; }; shift 2 ;;
+    --list) list=1; shift ;;
+    --dirty) dirty=(--dirty); shift ;;
+    --only) only=,${2:?--only takes job names},; shift 2 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "sprite-ci: unknown option $1" >&2; exit 2 ;;
+    *) ref=$1; shift ;;
+  esac
+done
+add_shards "$shards"
+if (( list )); then for j in "${jobs[@]}"; do IFS='|' read -r n d o c <<<"$j"; printf '%-13s (%s%s) %s\n' "$n" "$d" "${o:+ $o}" "$c"; done; exit 0; fi
+cd "$(git rev-parse --show-toplevel)"
+# Pin the ref to one commit, so every job tests the same tree.
+sha=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null) || { echo "sprite-ci: no such ref: $ref" >&2; exit 2; }
+run=$(date +%Y%m%d-%H%M%S)-${sha:0:9}; out=$state/ci/$run; mkdir -p "$out"
+what="$(git log --oneline -1 "$sha" | cut -c1-70)"; (( ! ${#dirty[@]} )) || what+=" + working tree"
+echo "sprite-ci: $what"
+echo "sprite-ci: logs in $out"
+
+t0=$SECONDS pids=() names=()
+for j in "${jobs[@]}"; do
+  IFS='|' read -r n d o c <<<"$j"
+  [[ -z $only || $only == *",$n,"* ]] || continue
+  names+=("$n")
+  (
+    s=$SECONDS
+    eval "opts=($o)"
+    set +e
+    "$here/sprite-test" --ref "$sha" "${dirty[@]+"${dirty[@]}"}" --dir "$d" --env CI=true "${opts[@]+"${opts[@]}"}" -- bash -c "$c" > "$out/$n.log" 2>&1
+    code=$?
+    sprite=$(grep -o 'leased rt-pool-[0-9]*' "$out/$n.log" | tail -1 | cut -d' ' -f2)
+    echo "$code $(( SECONDS - s )) ${sprite:--}" > "$out/$n.result"
+  ) &
+  pids+=($!)
+done
+(( ${#names[@]} )) || { echo "sprite-ci: no job matches --only" >&2; exit 2; }
+trap 'echo "sprite-ci: stopping"; kill "${pids[@]}" 2>/dev/null; wait; exit 130' INT TERM
+# A line every 30 s while jobs run.
+while :; do
+  left=(); for n in "${names[@]}"; do [[ -e $out/$n.result ]] || left+=("$n"); done
+  (( ${#left[@]} )) || break
+  (( (SECONDS - t0) % 30 != 0 || SECONDS == t0 )) || echo "sprite-ci: $(( SECONDS - t0 ))s, running: ${left[*]}"
+  sleep 1
+done
+wait
+
+fail=0
+echo
+printf '%-13s %-9s %6s  %-12s %s\n' JOB RESULT TIME SPRITE LOG
+for n in "${names[@]}"; do
+  read -r code secs sprite < "$out/$n.result"
+  if [[ $code == 0 ]]; then r=pass; else r="FAIL"; fail=1; fi
+  [[ $code == 0 || $code == 1 ]] || r="FAIL($code)"
+  printf '%-13s %-9s %5ss  %-12s %s\n' "$n" "$r" "$secs" "$sprite" "$out/$n.log"
+done
+echo
+for n in "${names[@]}"; do
+  read -r code _ < "$out/$n.result"
+  [[ $code != 0 ]] || continue
+  if grep -q '^✖ failing tests:' "$out/$n.log"; then
+    echo "---- $n (exit $code): failing tests"
+    sed -n '/^✖ failing tests:/,$p' "$out/$n.log" | grep -E '^(test at|✖ )' | grep -v 'failing tests:' | head -20
+  else
+    echo "---- $n (exit $code): last lines"
+    grep -vE '^sprite-test: (leased|sending|started)' "$out/$n.log" | tail -15
+  fi
+done
+if (( fail )); then echo "sprite-ci: FAILED at ${sha:0:9} in $(( SECONDS - t0 ))s"; exit 1; fi
+echo "sprite-ci: all ${#names[@]} jobs passed at ${sha:0:9} in $(( SECONDS - t0 ))s"
