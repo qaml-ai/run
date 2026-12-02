@@ -10,6 +10,8 @@
  *                        (sandbox egress, web_fetch, web_search); `packages` → the session agent's `sandbox`
  *                        environment (pip, npm, cargo, go install once as uid 1000; apt only for image packages)
  *   session            → camelRun keyed agent `cma_<session id>` + facade document ("cma.session")
+ *   memory store       → a camelFS repo + facade documents (`memory.ts`), copied into a session's workspace at
+ *                        `mnt/memory/<slug>` and synced back when each turn ends
  *   user.message       → run (queue mode); custom tools → client tools parked on a pending input;
  *   always_ask tools   → `approvalRequired` gate; events are rebuilt from camelRun history, runs and inputs.
  *
@@ -116,6 +118,7 @@ import {
   type ChildRow,
   type SessionRosterEntry,
 } from "./multiagent.ts";
+import * as memory from "./memory.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
@@ -157,7 +160,7 @@ interface AgentDoc extends Json {
 
 interface SessionResource extends Json {
   resource: Json;
-  /** Where the file is in the session agent's workspace repo. */
+  /** Where the file (or a memory store's directory) is in the session agent's workspace repo. */
   repoPath: string;
 }
 
@@ -1119,6 +1122,11 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         // the cost of its runs and starts the run in the same call.
         const budgetUsd = budgetToUsd(doc.session.budget);
         const body = { prompt, whileRunning: "queue" as const, wait: false, ...(files.length > 0 ? { files } : {}) };
+        // Memory stores: the mount takes what others wrote to the store since the last turn (memory.ts).
+        if ((doc.resources ?? []).some((r) => r.resource.type === "memory_store")) {
+          await getAgentStub(cma.env, doc.camelAgentId).syncMemoryMounts("turn_start");
+          timing?.mark("memory");
+        }
         const p = await prepFor("run");
         const run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
           budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
@@ -1349,12 +1357,18 @@ interface ResourceInput {
   mountPath: string | null;
 }
 
+/** A session-create resource: a file, or a memory store (attached at creation only, as in Managed Agents). */
+function parseCreateResource(raw: unknown): ResourceInput | memory.MemoryAttachInput {
+  const r = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Json;
+  return r.type === "memory_store" ? memory.parseMemoryResource(r) : parseResourceInput(r);
+}
+
 function parseResourceInput(raw: unknown): ResourceInput {
   const r = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Json;
   if (r.type === "github_repository") {
     throw notSupported("github_repository session resources (camelRun agents work in a camelRun repo: /v2/repos, or clone in bash)");
   }
-  if (r.type === "memory_store") throw notSupported("memory_store session resources (camelRun has no memory stores)");
+  if (r.type === "memory_store") throw invalid("Memory stores can only be attached when the session is created");
   if (r.type !== "file") throw invalid("resource type must be 'file', 'github_repository' or 'memory_store'");
   if (typeof r.file_id !== "string" || r.file_id.length < 1 || r.file_id.length > 128) throw invalid("file_id is required");
   let mountPath: string | null = null;
@@ -1408,9 +1422,8 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
   });
   await cma.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
   const resources = doc.resources ?? [];
-  if (resources.length === 0) {
-    const system = ((doc.session.agent as Json).system as string | null) ?? "";
-    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: system ? `${system}\n\n${MOUNT_NOTE}` : MOUNT_NOTE });
+  if (!resources.some((r) => r.resource.type === "file")) {
+    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: sessionInstructions(doc, true) });
   }
   const now = new Date().toISOString();
   const resource: Json = {
@@ -1426,6 +1439,51 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
   doc.session.updated_at = now;
   await saveSession(cma, doc);
   return resource;
+}
+
+/**
+ * The session agent's instructions: the agent's system prompt, a multiagent session's roster note, then where
+ * Managed Agents paths are here: `MOUNT_NOTE` once the session has files, the memory stores' note when it has stores.
+ */
+function sessionInstructions(doc: SessionDoc, files: boolean): string {
+  const system = ((doc.session.agent as Json).system as string | null) ?? "";
+  const roster = doc.roster?.length ? rosterNote(doc.roster) : "";
+  const stores = (doc.resources ?? []).filter((r) => r.resource.type === "memory_store").map((r) => r.resource);
+  return [system, roster, files ? MOUNT_NOTE : "", stores.length > 0 ? memory.memoryNote(stores) : ""].filter(Boolean).join("\n\n");
+}
+
+/**
+ * A new session's memory stores: each store's memories are copied into the session agent's workspace and the agent
+ * object is given the sync state. The agent must hold the sandbox policy the session was created with (read_only
+ * stores are read-only paths), or the session is deleted and refused.
+ */
+async function mountMemoryStores(
+  cma: Cma,
+  doc: SessionDoc,
+  mounts: memory.PreparedMount[],
+  network: NetworkPolicy | null,
+  workspace: WorkspaceAccess | undefined,
+): Promise<void> {
+  try {
+    const after = await v2<{ network?: NetworkPolicy | null; workspace?: WorkspaceAccess | null }>(cma, "GET", `/v2/agents/${encodeURIComponent(doc.camelKey)}`);
+    assertSandboxPolicyConfirmed("The session's agent", sandboxPolicyKeys(network, workspace), sandboxPolicyKeys(after.network, after.workspace));
+    const stub = getAgentStub(cma.env, doc.camelAgentId);
+    const repo = await stub.ensureAgentRepository();
+    const state = await memory.mountMemoryStores(memCtx(cma), { ...repo, holder: doc.camelAgentId }, doc.session.id as string, mounts);
+    await stub.setMemoryMounts(state);
+  } catch (err) {
+    await v2(cma, "DELETE", `/v2/agents/${encodeURIComponent(doc.camelKey)}`).catch(() => {});
+    await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string).catch(() => false);
+    throw err;
+  }
+}
+
+function memCtx(cma: Cma): memory.MemCtx {
+  return { env: cma.env, tenantId: cma.auth.tenantId, tenant: cma.tenant };
+}
+
+function apiActor(cma: Cma): memory.Actor {
+  return { type: "api_actor", api_key_id: cma.auth.keyId ?? "unknown" };
 }
 
 async function readFileMeta(cma: Cma, fileId: string): Promise<Json> {
@@ -1980,6 +2038,19 @@ async function streamSession(
 
 // ---- App ----
 
+/** Managed Agents answers 400 when a memory store call names both betas; so does the facade (it requires neither). */
+async function memoryBetaGuard(c: C, next: () => Promise<void>): Promise<Response | void> {
+  if (memory.bothBetas(c.req.header("anthropic-beta"))) {
+    return errorResponse(
+      400,
+      "invalid_request_error",
+      `Send ${memory.MEMORY_BETA} or ${memory.MANAGED_AGENTS_BETA} in anthropic-beta on memory store requests, not both`,
+      requestIds.get(c.req.raw),
+    );
+  }
+  await next();
+}
+
 export function createAnthropicCompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   // Every response carries a `request-id` (the SDK's `request_id`), success or error, and is logged with it. An error
@@ -2186,7 +2257,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       if (body.resources !== undefined && body.resources !== null && !Array.isArray(body.resources)) throw invalid("resources must be an array");
       const resources = (Array.isArray(body.resources) ? body.resources : []) as unknown[];
       if (resources.length > MAX_SESSION_RESOURCES) throw invalid(`At most ${MAX_SESSION_RESOURCES} resources per session`);
-      const resourceInputs = resources.map((r) => parseResourceInput(r));
+      const parsed = resources.map((r) => parseCreateResource(r));
+      const resourceInputs = parsed.filter((r): r is ResourceInput => "fileId" in r);
+      const memoryInputs = parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r);
       checkInitialOutcomes(body.initial_events);
       if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) {
         throw notSupported("vaults; set MCP credentials with camelRun MCP headers or `auth: runtime` on /v2 agents");
@@ -2195,7 +2268,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
         throw invalid("title must be a string of at most 1000 characters");
       }
-      return { body, agentId, version, overrides, resourceInputs, environmentId: body.environment_id };
+      return { body, agentId, version, overrides, resourceInputs, memoryInputs, environmentId: body.environment_id };
     });
     const wanted = input.ok && typeof input.value.version === "number" && Number.isInteger(input.value.version) && input.value.version >= 1
       ? input.value.version
@@ -2223,12 +2296,13 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       : null;
     // Whatever happens next, leave a spare for the next session: the fresh object when the spare was used.
     cma.exec.waitUntil(refillSpare(cma, spare ? freshAgentId : null, freshWarm));
-    const { body, agentId, version, overrides, resourceInputs } = unwrap(input);
+    const { body, agentId, version, overrides, resourceInputs, memoryInputs } = unwrap(input);
     const agentDoc = authorized.docs[0] as AgentDoc | null;
     if (!agentDoc) throw notFound("Agent", agentId);
     if (agentDoc.agent.archived_at) throw invalid(`Agent '${agentId}' is archived`);
-    // Every file exists (in this tenant) before anything is created.
+    // Every file and memory store exists (in this tenant) before anything is created.
     for (const r of resourceInputs) await readFileMeta(cma, r.fileId);
+    const mounts = await memory.prepareMemoryMounts(memCtx(cma), memoryInputs);
     const envDoc = authorized.docs[1] as { environment: Json } | null;
     if (!envDoc) throw notFound("Environment", body.environment_id as string);
     const env = envDoc.environment;
@@ -2257,7 +2331,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // The environment's networking and workspace policy are read once, here: the session keeps them, as its agent
     // config is kept.
     const network = sessionNetwork(env, snapshot);
-    const workspace = sessionWorkspace(env);
+    // A read_only memory store's directory is a read-only path of the workspace, enforced by the sandbox and the
+    // lineage (holder policy).
+    const workspace = memory.memoryWorkspace(sessionWorkspace(env), mounts);
     assertResourcesWritable(workspace, resourceInputs);
     const sandbox = environmentSandbox(((env.config ?? {}) as Json));
     // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
@@ -2309,10 +2385,11 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       camelAgentId: "",
       logged: [],
       ids: 2,
-      resources: [],
+      resources: mounts.map((m) => ({ resource: m.resource, repoPath: m.prefix })),
       policy: SESSION_POLICY,
       ...(roster ? { roster } : {}),
     };
+    if (mounts.length > 0) config.instructions = sessionInstructions(doc, false);
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
     const camelAgentId = spare ?? freshAgentId;
@@ -2337,6 +2414,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       throw err;
     }
     doc.camelAgentId = created.id;
+    if (mounts.length > 0) {
+      await mountMemoryStores(cma, doc, mounts, network, workspace);
+      timing.mark("memory");
+    }
     for (const r of resourceInputs) await addFileResource(cma, doc, r);
     if (resourceInputs.length > 0) timing.mark("resources");
     // A session's first message usually follows at once: start booting its workspace VM now, so a container cold start
@@ -2476,7 +2557,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     timing.mark("authorize");
     return streamSession(c, cma, doc, { previews: unwrap(previews).messages, thinking: unwrap(previews).thinking }, timing);
   }));
-  // Session resources: files only (`addFileResource`).
+  // Session resources: files (`addFileResource`); memory stores are attached when the session is created.
   app.post("/v1/sessions/:id/resources", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
     if (doc.session.archived_at) throw invalid("Archived sessions do not accept resources");
@@ -2646,7 +2727,12 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [], ids: 2, policy: SESSION_POLICY });
         return written;
       },
-      exists: async (kind, id) => Boolean(await cma.tenant.compatGet(kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : NS_SESSION, id)),
+      putMemoryStore: (store, memories) => memory.importStore(memCtx(cma), store, memories, apiActor(cma)),
+      exists: async (kind, id) =>
+        Boolean(await cma.tenant.compatGet(
+          kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : kind === "memory_store" ? memory.NS_MEMSTORE : NS_SESSION,
+          id,
+        )),
     }, {
       origin: anthropicApiOrigin(cma.env),
       assertMcpUrl,
@@ -2659,8 +2745,69 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
 
   app.all("/v1/vaults", unsupported("vaults"));
   app.all("/v1/vaults/*", unsupported("vaults"));
-  app.all("/v1/memory_stores", unsupported("memory stores (camelRun agents keep /workspace/MEMORY.md via dreaming)"));
-  app.all("/v1/memory_stores/*", unsupported("memory stores (camelRun agents keep /workspace/MEMORY.md via dreaming)"));
+  // Memory stores (`memory.ts`): camelFS repos with Managed Agents' store, memory and version objects.
+  app.use("/v1/memory_stores", memoryBetaGuard);
+  app.use("/v1/memory_stores/*", memoryBetaGuard);
+  const storeParam = (c: C) => c.req.param("id") ?? "";
+  const intParam = (c: C, name: string): number | undefined => {
+    const raw = c.req.query(name);
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    if (!Number.isInteger(n)) throw invalid(`${name} must be an integer`);
+    return n;
+  };
+  app.post("/v1/memory_stores", route(WRITE, async (c, cma) => c.json(await memory.createStore(memCtx(cma), await readJson(c)))));
+  app.get("/v1/memory_stores", route(READ, async (c, cma) => c.json(await memory.listStores(memCtx(cma), {
+    limit: limitParam(c, 20, 100),
+    page: pageParam(c),
+    includeArchived: boolParam(c, "include_archived"),
+    createdGte: c.req.query("created_at[gte]"),
+    createdLte: c.req.query("created_at[lte]"),
+  }))));
+  app.get("/v1/memory_stores/:id", route(READ, async (c, cma) => c.json(await memory.getStore(memCtx(cma), storeParam(c)))));
+  app.post("/v1/memory_stores/:id", route(WRITE, async (c, cma) => c.json(await memory.updateStore(memCtx(cma), storeParam(c), await readJson(c)))));
+  app.delete("/v1/memory_stores/:id", route(WRITE, async (c, cma) => c.json(await memory.deleteStore(memCtx(cma), storeParam(c)))));
+  app.post("/v1/memory_stores/:id/archive", route(WRITE, async (c, cma) => c.json(await memory.archiveStore(memCtx(cma), storeParam(c)))));
+  app.post("/v1/memory_stores/:id/memories", route(WRITE, async (c, cma) =>
+    c.json(await memory.createMemory(memCtx(cma), storeParam(c), await readJson(c), memory.viewParam(c.req.query("view"), "basic"), apiActor(cma)))));
+  app.get("/v1/memory_stores/:id/memories", route(READ, async (c, cma) => {
+    const view = memory.viewParam(c.req.query("view"), "basic");
+    return c.json(await memory.listMemories(memCtx(cma), storeParam(c), {
+      limit: intParam(c, "limit"),
+      page: pageParam(c),
+      pathPrefix: c.req.query("path_prefix"),
+      depth: c.req.query("depth"),
+      view,
+    }));
+  }));
+  app.get("/v1/memory_stores/:id/memories/:mid", route(READ, async (c, cma) =>
+    c.json(await memory.getMemory(memCtx(cma), storeParam(c), c.req.param("mid") ?? "", memory.viewParam(c.req.query("view"), "full")))));
+  const updateMemory = route(WRITE, async (c, cma) =>
+    c.json(await memory.updateMemory(memCtx(cma), storeParam(c), c.req.param("mid") ?? "", await readJson(c), memory.viewParam(c.req.query("view"), "basic"), apiActor(cma))));
+  // The SDK sends POST; the Managed Agents skill's endpoint table writes PATCH. Both update.
+  app.post("/v1/memory_stores/:id/memories/:mid", updateMemory);
+  app.patch("/v1/memory_stores/:id/memories/:mid", updateMemory);
+  app.delete("/v1/memory_stores/:id/memories/:mid", route(WRITE, async (c, cma) =>
+    c.json(await memory.deleteMemory(memCtx(cma), storeParam(c), c.req.param("mid") ?? "", c.req.query("expected_content_sha256"), apiActor(cma)))));
+  app.get("/v1/memory_stores/:id/memory_versions", route(READ, async (c, cma) => {
+    const view = memory.viewParam(c.req.query("view"), "basic");
+    return c.json(await memory.listVersions(memCtx(cma), storeParam(c), {
+      limit: intParam(c, "limit"),
+      page: pageParam(c),
+      view,
+      memoryId: c.req.query("memory_id"),
+      operation: c.req.query("operation"),
+      sessionId: c.req.query("session_id"),
+      apiKeyId: c.req.query("api_key_id"),
+      serviceAccountId: c.req.query("service_account_id"),
+      createdGte: c.req.query("created_at[gte]"),
+      createdLte: c.req.query("created_at[lte]"),
+    }));
+  }));
+  app.get("/v1/memory_stores/:id/memory_versions/:vid", route(READ, async (c, cma) =>
+    c.json(await memory.getVersion(memCtx(cma), storeParam(c), c.req.param("vid") ?? "", memory.viewParam(c.req.query("view"), "full")))));
+  app.post("/v1/memory_stores/:id/memory_versions/:vid/redact", route(WRITE, async (c, cma) =>
+    c.json(await memory.redactVersion(memCtx(cma), storeParam(c), c.req.param("vid") ?? ""))));
 
   // Files API (`files.ts`)
   app.post("/v1/files", route(WRITE, async (c, cma) => {

@@ -24,7 +24,9 @@ export type ItemKind =
   /** A session resource that is a GitHub repository. */
   | "repository_reference"
   /** A session resource that is a memory store. */
-  | "memory_store_reference";
+  | "memory_store_reference"
+  /** A memory store, copied with its current memories. */
+  | "memory_store";
 
 export interface ReportItem {
   kind: ItemKind;
@@ -73,7 +75,7 @@ export interface ToolDifference {
 
 /** Something the importer never moves. Always present, whatever the account holds. */
 export interface NotMovedNote {
-  what: "workspace_files" | "environment_packages" | "vault_secrets" | "mcp_credentials" | "memory_stores" | "files" | "deployments_and_schedules" | "skills" | "outcome_evaluations";
+  what: "workspace_files" | "environment_packages" | "vault_secrets" | "mcp_credentials" | "memory_store_history" | "files" | "deployments_and_schedules" | "skills" | "outcome_evaluations";
   detail: string;
   next_step: string;
   docs: string;
@@ -171,9 +173,11 @@ export const NOT_MOVED: NotMovedNote[] = [
     docs: DOCS.secrets,
   },
   {
-    what: "memory_stores",
-    detail: "Memory stores are not read or copied, and the facade has no memory store API.",
-    next_step: "Export the memories you need and write them to /workspace/MEMORY.md (POST /v2/repos/<repoId>/write); camelRun dreaming keeps that file up to date.",
+    what: "memory_store_history",
+    detail:
+      "Memory stores are copied with their current memories (same store ids, new memory ids). Their memory version " +
+      "history is not, and an imported session does not mount the stores it had: stores attach when a session is created.",
+    next_step: "Attach the imported stores to new sessions (resources: [{ type: \"memory_store\", memory_store_id }] on POST /v1/sessions).",
     docs: DOCS.memory,
   },
   {
@@ -288,7 +292,7 @@ export class ReportBuilder {
       `Tools: review ${this.tools.filter((t) => t.status !== "honoured").length} tool, permission or networking difference(s) (see tools).`,
       `Packages: install ${this.items.filter((i) => i.kind === "environment" && i.status === "needs_action").length} environment(s)' packages in the session or the system prompt.`,
       "Schedules and deployments: recreate them with POST /v2/agents/cma_<session id>/schedules.",
-      "Memory stores and skills: write memories to /workspace/MEMORY.md, upload skills with POST /anthropic/v1/skills and point the agents at the new ids.",
+      "Memory stores and skills: attach the imported memory stores to new sessions (resources on POST /v1/sessions), upload skills with POST /anthropic/v1/skills and point the agents at the new ids.",
       `Then try each session: ${sessionsReady.filter((s) => s.ready_to_use).length} of ${sessionsReady.length} are ready to use now (sessions_ready).`,
     ];
 
@@ -325,7 +329,7 @@ export class ReportBuilder {
     for (const m of models) if (m.status === "needs_action") warnings.push(`model ${m.anthropic_model}: ${m.reason}`);
     for (const t of this.tools) if (t.status !== "honoured" && t.status !== "enforced") warnings.push(`${t.subject} ${t.kind}: ${t.detail}`);
     warnings.push(
-      "Transcripts are copied. Workspace files, environment packages, vault secrets, MCP credentials, memory stores, files, deployments and scheduled runs are not: see not_moved",
+      "Transcripts are copied. Workspace files, environment packages, vault secrets, MCP credentials, memory store history, files, deployments and scheduled runs are not: see not_moved",
     );
 
     return {

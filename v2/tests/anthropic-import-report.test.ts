@@ -80,6 +80,20 @@ const EVENTS = [
   { id: "sevt_3", type: "agent.tool_result", tool_use_id: "sevt_2", content: [{ type: "text", text: "ok" }], processed_at: "2026-10-03T00:00:03.000Z" },
   { id: "sevt_4", type: "agent.message", content: [{ type: "text", text: "Done: report.md and chart.png" }], processed_at: "2026-10-03T00:00:04.000Z" },
 ];
+const STORE = {
+  id: "memstore_011X",
+  type: "memory_store",
+  name: "Team Notes",
+  description: "What the team prefers.",
+  metadata: { team: "reports" },
+  created_at: "2026-09-01T00:00:00.000Z",
+  updated_at: "2026-09-02T00:00:00.000Z",
+  archived_at: null,
+};
+const MEMORIES = [
+  { type: "memory", id: "mem_011A", path: "/prefs.md", content: "Use tabs.", created_at: "2026-09-01T00:00:01.000Z" },
+  { type: "memory", id: "mem_011B", path: "/huge.md", content: "x".repeat(102_401) },
+];
 const CHART = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 250, 251]);
 const FILES = [
   { id: "file_011CHART", type: "file", filename: "chart.png", mime_type: "image/png", size_bytes: CHART.byteLength, downloadable: true },
@@ -90,9 +104,11 @@ const FILES = [
 
 function fakeAnthropic(opts: { sessions?: unknown[]; agents?: unknown[] } = {}) {
   const calls: string[] = [];
+  const betas = new Map<string, string>();
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     calls.push(url.pathname + url.search);
+    betas.set(url.pathname, new Headers(init?.headers).get("anthropic-beta") ?? "");
     const key = new Headers(init?.headers).get("x-api-key");
     const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (key !== KEY) return json({ type: "error", error: { type: "authentication_error", message: "bad key" } }, 401);
@@ -105,6 +121,10 @@ function fakeAnthropic(opts: { sessions?: unknown[]; agents?: unknown[] } = {}) 
       case `/v1/agents/${BAD_AGENT.id}/versions`: return page([BAD_AGENT]);
       case "/v1/environments": return page([ENV]);
       case "/v1/vaults": return page([{ id: "vlt_011CRM", display_name: "crm" }]);
+      case "/v1/memory_stores": return page([STORE]);
+      case `/v1/memory_stores/${STORE.id}`: return json(STORE);
+      case `/v1/memory_stores/${STORE.id}/memories`: return page(MEMORIES);
+      case `/v1/sessions/${SESSION.id}`: return json(SESSION);
       case `/v1/sessions/${SESSION.id}/events`: return page(EVENTS);
       case `/v1/sessions/${BAD_SESSION.id}/events`: return page([]);
       case "/v1/files": return page(url.searchParams.get("scope_id") === SESSION.id ? FILES : []);
@@ -112,11 +132,12 @@ function fakeAnthropic(opts: { sessions?: unknown[]; agents?: unknown[] } = {}) 
       default: return json({ type: "error", error: { type: "not_found_error", message: url.pathname } }, 404);
     }
   };
-  return { fetchImpl, calls };
+  return { fetchImpl, calls, betas };
 }
 
 function memorySink(opts: { writeError?: string } = {}) {
   const sessions: Array<{ id: string; messages: number; files: ImportFile[] }> = [];
+  const stores: Array<{ store: Record<string, unknown>; memories: Array<{ path: string; content: string }> }> = [];
   let writes = 0;
   const sink: ImportSink = {
     putAgentVersions: async () => {
@@ -130,9 +151,13 @@ function memorySink(opts: { writeError?: string } = {}) {
       sessions.push({ id: session.id as string, messages: messages.length, files });
       return files.map((f) => (opts.writeError ? { path: f.path, error: opts.writeError } : { path: f.path }));
     },
+    putMemoryStore: async (store, memories) => {
+      writes++;
+      stores.push({ store, memories });
+    },
     exists: async () => false,
   };
-  return { sink, sessions, writes: () => writes };
+  return { sink, sessions, stores, writes: () => writes };
 }
 
 const mapModel = async (id: string) => {
@@ -150,7 +175,7 @@ async function run(body: Record<string, unknown>, extra: { sessions?: unknown[];
     mapModel,
     networkingEnforced: true,
   });
-  return { report, mem, calls: anthropic.calls };
+  return { report, mem, calls: anthropic.calls, betas: anthropic.betas };
 }
 
 const fileItems = (r: ImportReport) => r.items.filter((i) => i.kind === "file");
@@ -224,6 +249,38 @@ describe("Claude Managed Agents import report", () => {
     assert.equal(chartFail.camelrun_path, undefined);
   });
 
+  it("copies memory stores with their current memories, sending only the memory beta, and says what it left out", async () => {
+    const dry = await run({ dry_run: true });
+    const item = find(dry.report, (i) => i.kind === "memory_store" && i.id === STORE.id);
+    assert.equal(item.status, "imported_with_changes");
+    assert.match(item.reason, /1 memory\(ies\) copied as they are now; their version history is not copied/);
+    assert.deepEqual(item.changes, ["not copied: /huge.md: over 102400 bytes"]);
+    assert.match(item.next_step ?? "", /POST \/v1\/memory_stores\/memstore_011X\/memories/);
+    assert.equal(dry.mem.stores.length, 0, "a dry run writes nothing");
+    // Anthropic answers 400 to both betas on a memory store call: the importer sends only the memory one.
+    assert.equal(dry.betas.get("/v1/memory_stores"), "agent-memory-2026-07-22");
+    assert.equal(dry.betas.get(`/v1/memory_stores/${STORE.id}/memories`), "agent-memory-2026-07-22");
+    assert.equal(dry.betas.get("/v1/agents"), "managed-agents-2026-04-01");
+    assert.ok(dry.calls.includes(`/v1/memory_stores/${STORE.id}/memories?view=full&limit=20`));
+    // The session that attached it is told the store is copied but not mounted.
+    const ref = find(dry.report, (i) => i.kind === "memory_store_reference" && i.session_id === SESSION.id);
+    assert.equal(ref.status, "needs_action");
+    assert.match(ref.reason, /the store is copied, but an imported session does not mount it/);
+    assert.match(ref.next_step ?? "", /"memory_store_id": "memstore_011X"/);
+
+    const real = await run({});
+    assert.deepEqual(comparable(real.report), comparable(dry.report));
+    assert.deepEqual(real.mem.stores.map((s) => [s.store.id, s.store.name, s.memories.map((m) => [m.path, m.content])]), [
+      [STORE.id, "Team Notes", [["/prefs.md", "Use tabs."]]],
+    ]);
+
+    // With session_ids, only the stores those sessions attach, fetched one by one.
+    const only = await run({ session_ids: [SESSION.id], dry_run: true });
+    assert.ok(only.calls.includes(`/v1/memory_stores/${STORE.id}`));
+    assert.ok(!only.calls.some((c) => c.startsWith("/v1/memory_stores?")));
+    assert.equal(find(only.report, (i) => i.kind === "memory_store").status, "imported_with_changes");
+  });
+
   it("names what each model became and any model it could not map, never substituting one", async () => {
     const { report } = await run({ dry_run: true }, { sessions: [SESSION, BAD_SESSION], agents: [AGENT, OR_AGENT, BAD_AGENT] });
     const byId = new Map(report.models.map((m) => [m.anthropic_model, m]));
@@ -281,7 +338,7 @@ describe("Claude Managed Agents import report", () => {
     const { report } = await run({ dry_run: true });
     assert.deepEqual(report.not_moved.map((n) => n.what), NOT_MOVED.map((n) => n.what));
     for (const n of report.not_moved) assert.ok(n.next_step && n.docs.startsWith("https://"), n.what);
-    assert.ok(report.warnings.some((w) => /Workspace files, environment packages, vault secrets, MCP credentials, memory stores, files, deployments and scheduled runs are not/.test(w)));
+    assert.ok(report.warnings.some((w) => /Workspace files, environment packages, vault secrets, MCP credentials, memory store history, files, deployments and scheduled runs are not/.test(w)));
     // Every needs_action item, model and tool difference has a warning line.
     for (const it of report.items.filter((i) => i.status === "needs_action")) {
       assert.ok(report.warnings.some((w) => w.startsWith(`${it.kind} ${it.path ?? it.id}:`)), `${it.kind} ${it.id}`);

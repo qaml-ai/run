@@ -381,7 +381,6 @@ describe("Managed Agents facade security", () => {
   it("rejects unsupported features with Anthropic-style errors", async () => {
     for (const [method, path] of [
       ["GET", "/v1/vaults"],
-      ["POST", "/v1/memory_stores"],
       ["POST", "/v1/vaults"],
       ["GET", "/v1/skills/skill_01x/versions/v/content"],
       ["GET", "/v1/deployment_runs"],

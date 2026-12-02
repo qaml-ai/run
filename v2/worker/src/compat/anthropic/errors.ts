@@ -9,17 +9,24 @@ export type AnthropicErrorType =
   | "request_too_large"
   | "rate_limit_error"
   | "api_error"
-  | "overloaded_error";
+  | "overloaded_error"
+  // Memory stores (`memory.ts`): 409s with their own error types, as Managed Agents returns them.
+  | "conflict_error"
+  | "memory_path_conflict_error"
+  | "memory_precondition_failed_error";
 
 export class CompatError extends Error {
   readonly status: number;
   readonly type: AnthropicErrorType;
+  /** More fields of the error object (`conflicting_memory_id`, `conflicting_path`). */
+  readonly extra?: Record<string, string>;
 
-  constructor(status: number, type: AnthropicErrorType, message: string) {
+  constructor(status: number, type: AnthropicErrorType, message: string, extra?: Record<string, string>) {
     super(message);
     this.name = "CompatError";
     this.status = status;
     this.type = type;
+    if (extra) this.extra = extra;
   }
 }
 
@@ -52,9 +59,15 @@ export function newRequestId(): string {
   return `req_cr_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
 }
 
-export function errorResponse(status: number, type: AnthropicErrorType, message: string, requestId = newRequestId()): Response {
+export function errorResponse(
+  status: number,
+  type: AnthropicErrorType,
+  message: string,
+  requestId = newRequestId(),
+  extra?: Record<string, string>,
+): Response {
   return Response.json(
-    { type: "error", error: { type, message }, request_id: requestId },
+    { type: "error", error: { type, message, ...extra }, request_id: requestId },
     { status, headers: { "request-id": requestId } },
   );
 }
@@ -64,7 +77,7 @@ export function errorResponse(status: number, type: AnthropicErrorType, message:
  * are logged by name only and answered with a generic message: their text may carry request data.
  */
 export function toErrorResponse(err: unknown, requestId?: string): Response {
-  if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message, requestId);
+  if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message, requestId, err.extra);
   const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
   if (e && typeof e.status === "number" && e.status >= 400 && e.status < 600) {
     const code = typeof e.code === "string" ? `${e.code}: ` : "";

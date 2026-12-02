@@ -79,6 +79,7 @@ import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows
 import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
+import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
@@ -132,6 +133,8 @@ const EVENTS_RETAINED = 200;
 const EVENTS_TRIM_EVERY = 32;
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 const APP_WEBHOOK_MAX_ATTEMPTS = 12;
+/** The alarm job that writes a Managed Agents session's turn to its memory stores (`syncMemoryMounts`). */
+const MEMORY_SYNC_JOB = "camelrun_memory_sync";
 /** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
 const LEGACY_JOBS_MIGRATED_KEY = "alarm_jobs_from_cf_agents";
 const RUN_LIFECYCLE_EVENTS = new Set([
@@ -275,6 +278,10 @@ export class AgentDO extends DurableObject<Env> {
             }
             this.ctx.waitUntil(this.drainRunQueue());
             this.ctx.waitUntil(this.drainParentNotifications());
+            // A Managed Agents session's memory stores: the turn's writes go to the stores (compat/anthropic/memory.ts).
+            if (this.readMemoryMounts()) {
+              this.ctx.waitUntil(this.alarmJobs.push({ id: MEMORY_SYNC_JOB, fn: MEMORY_SYNC_JOB, time: Date.now(), retry: "retry" }).catch(() => {}));
+            }
           }
         },
         markParked: (taskId, runId, kind, untilAt, extra) => {
@@ -968,6 +975,52 @@ export class AgentDO extends DurableObject<Env> {
     };
     this.ctx.waitUntil(new Promise<void>(resolve => setTimeout(() => { void push().finally(resolve); }, wait)));
   }
+
+  /**
+   * Memory stores mounted into this agent's workspace (a Managed Agents session's `memory_store` resources): set once
+   * when the session is created, then kept by `syncMemoryMounts`.
+   */
+  async setMemoryMounts(state: MemoryMountsState): Promise<void> {
+    this.ensureSql();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO runtime_kv (k, v) VALUES ('memory_mounts', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+      JSON.stringify(state),
+    );
+  }
+
+  private readMemoryMounts(): MemoryMountsState | null {
+    const row = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'memory_mounts' LIMIT 1`).toArray()[0];
+    return row ? (JSON.parse(row.v) as MemoryMountsState) : null;
+  }
+
+  /**
+   * Syncs the mounted memory stores with the workspace (`reconcileMemoryMounts`): at a turn's end (the alarm job after
+   * a run settles) and before a turn starts (the facade, when the store moved). Before a turn it does nothing while a
+   * run is active: that run's end syncs. One sync at a time.
+   */
+  async syncMemoryMounts(reason: "turn_start" | "turn_end"): Promise<{ synced: boolean; saved: number; skipped: number }> {
+    this.ensureSql();
+    const run = async () => {
+      const state = this.readMemoryMounts();
+      if (!state) return { synced: false, saved: 0, skipped: 0 };
+      if (reason === "turn_start" && this.activeRunId) return { synced: false, saved: 0, skipped: 0 };
+      const cfg = this.requireConfig();
+      const repo = await this.ensureAgentRepository();
+      const out = await reconcileMemoryMounts(
+        { env: this.env, tenantId: cfg.tenantId, tenant: getTenantStub(this.env, cfg.tenantId) },
+        { ...repo, holder: cfg.id },
+        state,
+        { onlyIfStale: reason === "turn_start" },
+      );
+      if (!this.destroying) await this.setMemoryMounts(out.state);
+      return { synced: true, saved: out.saved, skipped: out.skipped.length };
+    };
+    const next = this.memorySync.then(run, run);
+    this.memorySync = next.catch(() => undefined);
+    return next;
+  }
+
+  private memorySync: Promise<unknown> = Promise.resolve();
 
   /**
    * The agent's repository, after recording its read-only workspace policy in that lineage (syncWorkspaceAccess):
@@ -2570,6 +2623,11 @@ export class AgentDO extends DurableObject<Env> {
         return;
       case "camelrun_idle_compact":
         await this.runIdleCompactionJob(job.payload);
+        return;
+      case MEMORY_SYNC_JOB:
+        // Retried until it lands: a failed sync keeps the turn's writes on the session's branch, and the next try
+        // diffs from the same base.
+        await this.syncMemoryMounts("turn_end");
         return;
       case BROWSER_REAP_JOB: {
         // Idle browser sessions close, pending session bills retry (browser-session/manager.ts).

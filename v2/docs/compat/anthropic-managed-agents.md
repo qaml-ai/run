@@ -140,6 +140,7 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
 | `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`; a tool with `enabled: false` under an enabled default → `denyTools` (never registered). MCP tools default to `always_ask`, as in Managed Agents. A `configs` entry overrides `default_config` for that tool only; every other tool, including ones the server reports later or `tool_search` loads, gets the default: an `always_ask` default is `server__*` plus a `!server__tool` exemption per `always_allow` tool, an `always_allow` default lists only the `always_ask` tools. An exemption another server's name could also claim (server `a` tool `b__c` and server `a__b` tool `c`) is not emitted, so that name keeps asking. A per-tool policy on a tool name outside `[A-Za-z0-9_.:-]` is refused |
 | Skills API (`/v1/skills`) | a `cma.skill` facade document per skill and a `cma.skill_version` document per version; each version's files are their own camelRun tenant skill, slug `cma/<name>/<version id>` (see Skills) |
+| Memory store (`/v1/memory_stores`) | a camelFS repo of the tenant (`memory-store-<id>`) plus `cma.memstore`, `cma.mempath`, `cma.memory` and `cma.memver` documents; copied into a session's workspace at `mnt/memory/<slug>` and synced back at turn end (see Memory stores) |
 | `skills: [{ type: "custom", skill_id, version }]` | the session agent's `skills`: the slug of that version (`latest`: the skill's newest version when the session is created). A `skill_id` that is not a Skills API skill is a camelRun tenant skill slug or glob (`PUT /v2/skills/:slug`), unpinned |
 | `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
@@ -400,7 +401,8 @@ retrieve and delete (`session_resource_deleted`), at most 500 a session. Managed
 `/mnt/session/uploads/<mount_path>` (default `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path
 below `/workspace`, on the session agent's workspace branch, as the agent (a running workspace gets it live). The
 first file adds a sentence to the agent's instructions saying where those paths are. Deleting a resource deletes the
-file from the workspace. `github_repository` and `memory_store` resources are a 400, and token rotation
+file from the workspace. `memory_store` resources are attached when the session is created (Memory stores below);
+`POST …/resources` with one is a 400, as at Anthropic. `github_repository` resources are a 400, and token rotation
 (`POST …/resources/:id`) is a 400 (only GitHub resources have tokens). Files the agent writes to
 `/mnt/session/outputs/` are not listed in the Files API; read them with `/v2/repos/:repoId/files`.
 
@@ -448,6 +450,87 @@ camelRun's choices where Anthropic documents nothing, or its store differs:
   a 400; the list holds custom skills only. `GET …/versions/:version/content` (download) is a 400: the files are
   readable as the camelRun skill (`GET /v2/skills/<slug>`).
 - **Writes take a full-access key**, as `/v2/skills` does; reads take `agent:read`.
+
+## Memory stores
+
+`/v1/memory_stores` with the official SDK (`client.beta.memoryStores`, which sends the `agent-memory-2026-07-22` beta).
+camelRun requires no beta header; a memory store call that sends both `agent-memory-2026-07-22` and
+`managed-agents-2026-04-01` is a 400, as at Anthropic.
+
+**What a store is here.** Each store is a camelFS repo of the tenant (`/v2/repos`, named `memory-store-<store id>`):
+each memory is one file, at its path without the leading `/`. Beside it the facade keeps Managed Agents' objects
+(the store, each memory's id, hash, size and current version, and one document per version) in the tenant's compat
+documents. Every write to a store holds a lease on the repo's branch, so the API and sessions write one at a time and
+a path is never claimed twice. Code: `worker/src/compat/anthropic/memory.ts`.
+
+**Stores.** Create (`name` 1-255 characters without control characters, `description` up to 1,024, `metadata` up to
+16 pairs), retrieve, update (`metadata` keys set to `null` are removed; fields left out keep their values), list
+(newest first, `limit` up to 100, `page`, `include_archived`, `created_at[gte]`/`created_at[lte]`), archive (one-way;
+an archived store cannot be updated, take new memories or be attached to new sessions; its memories can still be read
+and deleted) and delete (`memory_store_deleted`: the repo, its memories and versions). Stores are per tenant.
+
+**Memories.** Create (`409 memory_path_conflict_error` with `conflicting_memory_id` and `conflicting_path` when the
+path, an ancestor or a descendant is another memory's), retrieve (`view=full` by default), update by id (`content`,
+`path` to rename; `precondition: {type: "content_sha256"}` is a `409 memory_precondition_failed_error` on mismatch
+unless the memory already is exactly what was asked; an update that changes nothing adds no version), delete
+(`expected_content_sha256`), and list (`path_prefix` ending in `/`, `depth` 0 or 1 with `memory_prefix` items, `view`).
+Paths and content are validated as Managed Agents documents them: a path starts with `/`, has 1-20 segments (none
+empty, `.` or `..`), no control or format characters, NFC, at most 1,024 bytes; content is UTF-8 text of at most
+102,400 bytes; a store holds at most 10,000 memories. `content_sha256` is the SHA-256 of the UTF-8 bytes, as there.
+Both `POST` (the SDK) and `PATCH` (the skill's endpoint table) update a memory.
+
+**Versions.** Every change adds a `memver_` version (`created`, `modified`, `deleted`), with `created_by` an
+`api_actor` (the camelRun key id in `api_key_id`) or a `session_actor`. List (newest first; `memory_id`, `operation`,
+`session_id`, `api_key_id`, `created_at[gte]`/`[lte]`; `service_account_id` matches nothing: camelRun has no service
+accounts) and retrieve, with each version's content as of that version (`view=full` by default on retrieve). A
+version's content is read from the store repo's commit that wrote it.
+
+**Redaction is a 400.** `POST …/memory_versions/:id/redact` answers `invalid_request_error`: a store's history is kept
+as camelFS commits, which camelRun cannot rewrite, so one version's content cannot be scrubbed. Delete the memory store
+to remove its memories and versions. Version retention: camelRun keeps every version until the store is deleted
+(Anthropic keeps them at least 30 days). An account holds at most 100,000 memories and 100,000 memory versions over
+all its stores (the facade's per-account document limit); past it, writes are refused with a 429.
+
+**Attaching to a session.** `resources: [{type: "memory_store", memory_store_id, access?, instructions?}]` on
+`POST /v1/sessions`, at most 8, each store once, none archived; `instructions` up to 4,096 characters. As at
+Anthropic they attach at creation only. The session's resource is Managed Agents' object (`type`, `memory_store_id`,
+`access` defaulting to `read_write`, `description` and `name` snapshotted, `instructions`, `mount_path`) and has no
+`id`, so `GET/DELETE …/resources/:id` does not address it.
+
+- **Where it is.** `mount_path` is Managed Agents' path, `/mnt/memory/<slug>`, the slug being the store's name
+  lowercased with each run of characters other than ASCII letters and digits one hyphen ("Team Notes" is
+  `team-notes`). camelRun's sandbox is `/workspace`, so the store is at the same path below it:
+  `/workspace/mnt/memory/<slug>/`, as file resources are at `/workspace/mnt/session/uploads/`. The agent's
+  instructions get a section naming each store, its path here, access, description and instructions.
+- **Read-only is enforced.** A `read_only` store's directory is a read-only path of the session's workspace
+  (`workspace.readOnlyPaths`, `lib/workspace-access.ts`): the sandbox mounts it read-only, so nothing the agent runs,
+  `bash` included, can change it, the file tools answer `workspace_read_only`, and the lineage refuses any write the
+  session's agent makes there by any path (its holder policy), VM or no VM. The facade writes the store's content
+  into a read-only mount with no holder, which the lineage allows only while no workspace VM holds the branch: a
+  `read_only` store's later changes reach a session whose VM is running after the VM stops. The session's agent must echo that
+  policy back (`lib/sandbox-policy.ts`) before the store is copied in, or the session is deleted and the create
+  refused. A `read_write` store in an environment whose workspace (or that path) is read-only
+  (`metadata["camelrun.workspace"]`, `camelrun.read_only_paths`) is a 400: attach it `read_only`. The 16 read-only
+  paths of a workspace include the environment's and the read-only stores'.
+- **When writes reach the store (camelRun's choice; Anthropic's mount is live).** When the session's store is mounted,
+  its memories are copied into the workspace. **At the end of each turn** (when the run settles, as an AgentDO alarm
+  job that retries until it lands), every file the agent added, changed or removed under a `read_write` mount since
+  the last sync becomes a memory change in the store, a version by `session_actor`. Then the mount is made equal to
+  the store. **Before each turn starts** (`user.message`), when the store changed since the last sync (the API or
+  another session wrote to it), the mount is refreshed the same way. So another session sees this session's writes
+  from its next turn, not mid-turn. A file both changed since the last sync ends as this session wrote it (its write
+  is applied last); the other write is kept as a version. A rename by the agent is a delete and a create (a new memory
+  id).
+- **What is not kept.** A file that cannot be a memory (not UTF-8 text, over 102,400 bytes, a path the API refuses,
+  the store full, or any write to a store archived since the session started) is not written to the store and is
+  removed from the mount at the end of the turn (Anthropic's mount refuses such a write when it happens). Writes
+  elsewhere under `/workspace/mnt/memory/` are not synced (Anthropic mounts that parent read-only; camelRun cannot
+  make a parent read-only with writable children). A deleted store stops syncing; the session keeps its copy.
+
+**Importing.** The importer copies memory stores (every store, or with `session_ids` the stores those sessions attach)
+with each memory's current content (same store ids, new memory ids, one `created` version each). Version history is
+not copied, and an imported session does not mount its stores (they attach at creation): the report says so per
+session. At most 32 MiB of memory content per import; memories left out are listed on the store's item.
 
 ## Threads
 
@@ -734,7 +817,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (pip, npm, cargo, go; apt only for image packages) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. GitHub resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
@@ -743,10 +826,13 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
-| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources. `github_repository`, `memory_store` and token rotation are a 400 |
+| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources; the list includes `memory_store` resources. Adding a `memory_store` is a 400 (create-only, as at Anthropic); `github_repository` and token rotation are a 400 |
 | `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
 | `/v1/vaults` | Not supported | 400 `invalid_request_error`. No v2 vault: MCP credentials go in camelRun MCP headers or `auth: runtime` on `/v2` agents |
-| `/v1/memory_stores` | Not supported | 400. camelRun agents keep `/workspace/MEMORY.md` (dreaming, `POST /v2/agents/:key/dream`) |
+| `POST/GET /v1/memory_stores`, `GET/POST/DELETE /v1/memory_stores/:id`, `…/archive` | Supported | A camelFS repo per store (Memory stores above) |
+| `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
+| `GET /v1/memory_stores/:id/memory_versions`, `GET …/memory_versions/:id` | Supported | Content read from the commit that wrote each version |
+| `POST …/memory_versions/:id/redact` | Not supported | 400: camelFS history cannot be rewritten |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
@@ -775,6 +861,9 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - **Skills are text, read through tools.** Skill files must be UTF-8 text within 512 KiB and 50 files, and the agent
   reads them with `read_skill`/`search_skills` rather than from `/skills/<name>/` in the sandbox. No prebuilt
   (`anthropic`) skills.
+- **Memory stores sync at turn boundaries.** A session's writes reach its stores when the turn ends and others' writes
+  reach the session when a turn starts (Anthropic's mount is live); files that cannot be memories are removed from
+  the mount at turn end rather than refused when written; memory versions cannot be redacted (Memory stores above).
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.
 - **Outcomes are graded from the transcript.** The grader reads the run's work log, not the workspace files, and
   `outcome_evaluations` covers camelRun's recent-run window (Outcomes above).

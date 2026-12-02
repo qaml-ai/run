@@ -94,9 +94,9 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
 - Your Anthropic key is used for this one request, sent only to `https://api.anthropic.com`, and never stored,
   logged or returned.
 
-**The importer copies transcripts, not the files in a session's container.** Workspace files, environment packages,
-vault secrets, MCP credentials, memory stores, uploaded files, deployments and scheduled runs stay at Anthropic. The
-report names each one it can see and the step that moves it.
+**The importer copies transcripts and memory stores, not the files in a session's container.** Workspace files,
+environment packages, vault secrets, MCP credentials, memory version history, uploaded files, deployments and scheduled
+runs stay at Anthropic. The report names each one it can see and the step that moves it.
 
 ### The report
 
@@ -201,8 +201,15 @@ Model keys go in with `PUT /v2/providers/:provider` ([Models and keys](models-an
 
 ### Memory stores
 
-Memory stores are not copied. Write what the agent must remember to `/workspace/MEMORY.md` (as in
-[Workspace files](#workspace-files)); camelRun's dreaming keeps that file up to date.
+Memory stores are copied with their current memories: the same store ids, so `memory_store_id` values in your code
+keep working, and each memory at its path (new memory ids). Their version history is not copied, and an imported
+session does not mount the stores it had, because stores attach when a session is created: create new sessions with
+`resources: [{ "type": "memory_store", "memory_store_id": "…" }]`. One import copies at most 32 MiB of memory content;
+memories it leaves out are listed on the store's item, to copy with `POST /v1/memory_stores/:id/memories`.
+
+In camelRun a store is mounted at `/workspace/mnt/memory/<name>/` (Managed Agents' `/mnt/memory/<name>/` below
+`/workspace`), and the agent's writes reach the store when its turn ends. See
+[Memory stores](../../v2/docs/compat/anthropic-managed-agents.md#memory-stores).
 
 ### Files and mounted resources
 
@@ -250,12 +257,13 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **No vaults, memory stores, prebuilt skills, deployments or self-hosted
-  environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
+- **No vaults, prebuilt skills, deployments or self-hosted environments.** These answer with a clear `400`. Use
+  camelRun MCP headers, repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with
   Anthropic's thread events and child threads. Send `workflows: {"type": "disabled"}` (dynamic workflow runs and the
   advisor are a `400`); roster agents with custom tools or `always_ask` tools are refused.
-- **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
+- **Memory stores sync at turn boundaries**, not live, and memory versions cannot be redacted.
+- **File and memory-store resources only** (no GitHub repository resources), and no `user.tool_result` or
   `system.message` events. Files the agent writes are not in the Files API; read them from its repo.
 - **No documents in messages.** Document blocks in `user.message` are refused; images work.
 - **Previews.** `agent.message` previews stream the answer's text; `agent.thinking` sends Anthropic's thinking marker
