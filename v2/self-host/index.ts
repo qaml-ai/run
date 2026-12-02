@@ -74,6 +74,12 @@ export class AgentDeletionWorkflow extends runtime.AgentDeletionWorkflow {
 export class OpenAIAutomationWorkflow extends runtime.OpenAIAutomationWorkflow {
   constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+export class AbuseStopWorkflow extends runtime.AbuseStopWorkflow {
+  constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
+export class AbuseUnsuspendWorkflow extends runtime.AbuseUnsuspendWorkflow {
+  constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
 export { BrowserShimSessionDO } from "./browser-sessions.ts";

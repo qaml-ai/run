@@ -11,7 +11,7 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
   const dir=mkdtempSync(join(tmpdir(),"abuse-controls-"));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const config=join(dir,"wrangler.json");
-  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",OPS_INTERNAL_DOMAINS:"camelai.com,qaml.ai",OPS_ABUSE_ALERT_TENANT_ID:"ops-fixture",AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
+  writeFileSync(config,JSON.stringify({name:"abuse-controls-test",main:fileURLToPath(new URL("./fixtures/abuse-controls-worker.ts",import.meta.url)),compatibility_date:"2026-11-05",compatibility_flags:["nodejs_compat","enhanced_error_serialization"],vars:{ADMIN_SECRET:"test",VAULT_SECRET:"test",OPS_INTERNAL_DOMAINS:"camelai.com,qaml.ai",OPS_ABUSE_ALERT_TENANT_ID:"ops-fixture",AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_RUNS_PER_DAY:"3",NEW_TENANT_R2_BYTES:"1000",NEW_TENANT_VM_MINUTES_PER_DAY:"1",ABUSE_EGRESS_BYTES_PER_MINUTE:"100",ABUSE_EGRESS_SUSTAINED_MINUTES:"3"},r2_buckets:[{binding:"MEDIA_BUCKET",bucket_name:"abuse-inventory-test"}],durable_objects:{bindings:[{name:"TENANT_DO",class_name:"AbuseTestTenant"},{name:"CAMELFS_LINEAGE_DO",class_name:"AbuseTestLineage"}]},workflows:[{name:"abuse-controls-abuse-stop",binding:"ABUSE_STOP_WORKFLOW",class_name:"AbuseStopWorkflow"},{name:"abuse-controls-abuse-unsuspend",binding:"ABUSE_UNSUSPEND_WORKFLOW",class_name:"AbuseUnsuspendWorkflow"}],migrations:[{tag:"v1",new_sqlite_classes:["AbuseTestTenant","AbuseTestLineage"]}]}));
   const worker=await unstable_startWorker({config,dev:{persist:false,logLevel:"none"}});
   t.after(()=>worker.dispose());
   const call=async<T=AbuseStatus>(tenant:string,op:string,body:Record<string,unknown>={},status=200):Promise<T>=>{
@@ -161,6 +161,38 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     }
   });
 
+  await t.test("recovery Workflow: joined by instance id, a transient resume failure retried, refused on old code until it updates",async()=>{
+    const tenant="wf-recovery",vm="wf-vm";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"vm",{id:vm});
+    await call(tenant,"suspend");
+    await call(tenant,"old-code",{on:true});
+    await call(tenant,"vm-fail-resume-times",{id:vm,times:1});
+    type Started=AbuseStatus&{workflow:{instanceId:string;status:string}|null};
+    const first=await call<Started>(tenant,"unsuspend-start");
+    const second=await call<Started>(tenant,"unsuspend-start");
+    assert.match(first.workflow!.instanceId,/^abuse-unsuspend-wf-recovery-1$/);
+    assert.equal(first.workflow!.status,"started");
+    assert.equal(second.workflow!.instanceId,first.workflow!.instanceId,"a second unsuspend joins the running recovery");
+    assert.equal(second.workflow!.status,"joined");
+    // On old code every step refuses (retryably): nothing is resumed and the account stays suspended.
+    await new Promise(resolve=>setTimeout(resolve,2_500));
+    assert.equal((await call<{calls:number}>(tenant,"vm-resume-calls",{id:vm})).calls,0);
+    assert.equal((await call(tenant,"status")).suspended,true);
+    assert.deepEqual((await call<{open:string[]}>(tenant,"abuse-workflows")).open,[first.workflow!.instanceId]);
+    await call(tenant,"old-code",{on:false});
+    type Record={finishedAt:number|null;outcomes:Array<{vmId:string;ok:boolean}>|null};
+    let record:Record;
+    const until=Date.now()+30_000;
+    do { await new Promise(resolve=>setTimeout(resolve,250)); record=await call<Record>(tenant,"abuse-workflow",{instanceId:first.workflow!.instanceId}); }
+    while(record.finishedAt===null && Date.now()<until);
+    assert.deepEqual(record.outcomes,[{vmId:vm,lineage:"lineage",ok:true}]);
+    assert.equal((await call<{calls:number}>(tenant,"vm-resume-calls",{id:vm})).calls,2,"the failed resume was retried once");
+    const after=await call(tenant,"status");
+    assert.equal(after.suspended,false);
+    assert.ok(after.alerts.some(event=>event.kind==="vms_resumed"));
+  });
+
   await t.test("unsuspend restores access and healthy VMs while retaining failed recovery for retry",async()=>{
     await call("partial-recovery","init",{id:"partial-recovery"});
     await call("partial-recovery","raise",{vmMinutesPerDay:2});
@@ -199,12 +231,18 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     await call(tenant,"owe-cost",{refId:"cost:mux"});
     const owed=await call<Jobs>(tenant,"alarm-jobs",{refId:"cost:mux"});
     assert.ok(owed.jobs["tenant:pending-costs"]!<=owed.now+1_000);
-    const restored=await call<AbuseStatus&{vmRecovery:Array<{resumed:boolean}>}>(tenant,"unsuspend");
-    assert.equal(restored.vmRecovery[0]?.resumed,false,"the failed resume asks for an abuse recheck a minute out");
+    // Started, not awaited: the recovery runs in its Workflow while the lookup stays due.
+    const started=await call<AbuseStatus&{workflow:{instanceId:string}}>(tenant,"unsuspend-start");
     const after=await call<Jobs>(tenant,"alarm-jobs",{refId:"cost:mux"});
     assert.equal(after.jobs["tenant:pending-costs"],owed.jobs["tenant:pending-costs"],"the pending-cost lookup keeps its due time");
-    assert.ok(after.jobs["tenant:abuse"]!<=after.now+60_000,"the abuse recheck is due within the minute");
     assert.ok(after.alarm!==null && after.alarm<=owed.now+1_000,"the alarm stays at the lookup due in a second, not a minute out");
+    let record:{finishedAt:number|null;outcomes:Array<{ok:boolean}>|null};
+    const finishBy=Date.now()+20_000;
+    do { await new Promise(resolve=>setTimeout(resolve,250)); record=await call(tenant,"abuse-workflow",{instanceId:started.workflow.instanceId}); }
+    while(record.finishedAt===null && Date.now()<finishBy);
+    assert.equal(record.outcomes?.[0]?.ok,false,"the failed resume asks for an abuse recheck a minute out");
+    const rechecked=await call<Jobs>(tenant,"alarm-jobs",{refId:"cost:mux"});
+    assert.ok(rechecked.jobs["tenant:abuse"]!<=rechecked.now+60_000,"the abuse recheck is due within the minute");
     // The platform alarm fires the lookup on time (no OpenRouter key here, so it counts a failed attempt).
     const deadline=Date.now()+10_000;
     let fired:Jobs;

@@ -173,6 +173,7 @@ export { CamelfsBaseWorkflow, CamelfsEnvironmentWorkflow } from "./camelfs/snaps
 export { ChannelDO } from "./channels/channel-do.ts";
 export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 export { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
+export { AbuseStopWorkflow, AbuseUnsuspendWorkflow } from "./abuse-workflows.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
 // The durable_object engine of durable tasks (lib/durable-task.ts), and the class each task runs on it.

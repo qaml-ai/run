@@ -209,7 +209,7 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
   skip that with `--containers-rollout=none`, as camelAI's CI does (`.github/workflows/deploy.yml`).
 - With `CAMELFS_BASE=snapshot`, publish the base snapshot's artifacts before each deploy that changes `v2/camelfsd/`
   ([Base snapshot](#base-snapshot)).
-- The API Worker's `workflows` (agent deletion and OpenAI automations) are created or updated by the same deploy;
+- The API Worker's `workflows` (agent deletion, OpenAI automations, and the abuse stop and recovery) are created or updated by the same deploy;
   nothing to create beforehand. A Workflow runs on the Worker's newest code at once, while Durable Objects may still
   run the previous release for up to a day, so each step asks the object for its capability first and retries until
   it has it. A Workflow whose name is taken in your account fails the deploy: rename it in your config.
@@ -288,6 +288,8 @@ All in the example configs; you only change resource names.
 | `CHANNEL_EMAIL` | Email Service `send_email` | API | Email channels | Replies of email channels; needs Cloudflare Email Service with the sending domain onboarded. Missing: `channel_email_not_configured`. Not in the example config: add `"send_email": [{ "name": "CHANNEL_EMAIL" }]` once the domain is onboarded |
 | `AGENT_DELETION_WORKFLOW` | Workflow `AgentDeletionWorkflow` | API | Agent deletion | `DELETE /v2/agents/:idOrKey` answers `202` and this Workflow finishes the deletion (`DURABLE_TASK_ENGINE=cloudflare_workflows`). `wrangler deploy` creates the Workflow (named `<worker name>-agent-deletion` in the examples; a name is unique per account). Missing: `workflows_not_configured` |
 | `OPENAI_AUTOMATION_WORKFLOW` | Workflow `OpenAIAutomationWorkflow` | API | OpenAI Agents API | One occurrence of a `new_session` automation, started by the tenant's timer. With `DURABLE_TASK_ENGINE=cloudflare_workflows`. Missing: such automations answer `workflows_not_configured` |
+| `ABUSE_STOP_WORKFLOW` | Workflow `AbuseStopWorkflow` | API | Abuse controls | Stops a tenant's VMs for a suspension or quota event, one step per VM. Missing: the stop is reported `not_configured` |
+| `ABUSE_UNSUSPEND_WORKFLOW` | Workflow `AbuseUnsuspendWorkflow` | API | Abuse controls | Operator recovery: resumes held VMs, then lifts the suspension. Missing: unsuspending an account with held VMs answers `workflows_not_configured` |
 | `CODEMODE_SANDBOX` | Durable Object `CodemodeSandbox` (`script_name`) | API, codemode-sandbox | `codemode` | Defined by the codemode-sandbox Worker |
 | `MEDIA_BUCKET` | R2 | API | Required | Media, tool images, skills. Missing: `media_bucket_unconfigured` |
 | `CAMELFS_BUCKET` | R2 | API | Required | camelFS blobs and checkpoints |

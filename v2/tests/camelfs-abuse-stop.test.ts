@@ -72,7 +72,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "test", VAULT_SECRET: "fixture-vault-secret-32-bytes-min!!", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`, CAMELFS_CONTAINER_TOKEN: "fixture-token", CAMELFS_SELF_URL: "https://fixture.test", DEFAULT_MODEL: "mock/default", AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_VM_MINUTES_PER_DAY:"1" },
     r2_buckets: [{ binding: "CAMELFS_BUCKET", bucket_name: "camelfs-abuse-stop" }],
-    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" }] },
+    durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" }] },workflows:[{name:"camelfs-abuse-stop-abuse-stop",binding:"ABUSE_STOP_WORKFLOW",class_name:"AbuseStopWorkflow"},{name:"camelfs-abuse-stop-abuse-unsuspend",binding:"ABUSE_UNSUSPEND_WORKFLOW",class_name:"AbuseUnsuspendWorkflow"}],
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "CamelfsLineageDO"] }],
   }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });

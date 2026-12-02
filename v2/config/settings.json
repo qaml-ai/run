@@ -2106,6 +2106,32 @@
       "note": "Workflow (class OpenAIAutomationWorkflow): one occurrence of an OpenAI Agents new_session automation, started by TenantDO's timer; without it such automations answer 503 workflows_not_configured"
     },
     {
+      "name": "ABUSE_STOP_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow (class AbuseStopWorkflow): stops a tenant's VMs for one suspension or quota event, one step per VM with its final checkpoint; without it the stop is not run and is reported as not_configured"
+    },
+    {
+      "name": "ABUSE_UNSUSPEND_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "signup",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow (class AbuseUnsuspendWorkflow): operator recovery, resuming each held VM and then lifting the suspension; without it unsuspending an account with held VMs answers 503 workflows_not_configured"
+    },
+    {
       "name": "CHANNEL_EMAIL",
       "kind": "binding",
       "binding": "send_email",

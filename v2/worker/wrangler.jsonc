@@ -40,7 +40,10 @@
     // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
     { "name": "camelrun-worker-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" },
     // One occurrence of an OpenAI Agents new_session automation (worker/src/compat/openai/automation-workflow.ts).
-    { "name": "camelrun-worker-v2-openai-automation", "binding": "OPENAI_AUTOMATION_WORKFLOW", "class_name": "OpenAIAutomationWorkflow" }
+    { "name": "camelrun-worker-v2-openai-automation", "binding": "OPENAI_AUTOMATION_WORKFLOW", "class_name": "OpenAIAutomationWorkflow" },
+    // Abuse stops and operator recoveries of a tenant's VMs (worker/src/abuse-workflows.ts).
+    { "name": "camelrun-worker-v2-abuse-stop", "binding": "ABUSE_STOP_WORKFLOW", "class_name": "AbuseStopWorkflow" },
+    { "name": "camelrun-worker-v2-abuse-unsuspend", "binding": "ABUSE_UNSUSPEND_WORKFLOW", "class_name": "AbuseUnsuspendWorkflow" }
   ],
   "r2_buckets": [
     {

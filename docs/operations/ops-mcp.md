@@ -144,8 +144,9 @@ origin; omitting this header still permits report tools but rejects mutation too
 
 | Tool | Inputs | Effect |
 |---|---|---|
-| `suspend_account` | `tenantId`, nonempty `reason` | Operator suspension, enforced immediately whatever `AUTO_SUSPEND_MODE` says: API keys, agent tokens, OAuth and MCP calls, runs and VM starts answer 403 `tenant_suspended`; running VMs stop after a final checkpoint; console sign-in still works; stored data is preserved |
-| `unsuspend_account` | `tenantId`, nonempty `reason` | Resets current-day run/VM usage and anomaly streaks, resumes retained paused VMs and restores admission; stored data is preserved |
+| `suspend_account` | `tenantId`, nonempty `reason` | Operator suspension, enforced immediately whatever `AUTO_SUSPEND_MODE` says: API keys, agent tokens, OAuth and MCP calls, runs and VM starts answer 403 `tenant_suspended`; running VMs stop after a final checkpoint in the Workflow `abuse-stop-<tenant>-<eventId>` (the result's `workflow` has its `instanceId` and status); console sign-in still works; stored data is preserved |
+| `unsuspend_account` | `tenantId`, nonempty `reason` | Resets current-day run/VM usage and anomaly streaks, resumes retained paused VMs in the Workflow `abuse-unsuspend-<tenant>-<n>` (one step per VM) and then restores admission; returns `workflow` (`instanceId`, status). With no retained VM it restores admission at once; stored data is preserved |
+| `abuse_workflow_status` | `tenantId`, `instanceId` | Read-only: a suspension stop's or a recovery's status (`running`, `completed`, `completed_with_failures`, `failed`, `not_configured`), its VMs and each VM's outcome |
 | `raise_abuse_quota` | `tenantId`; one or more positive integers: `vmMinutesPerDay`, `runsPerDay`, `r2Bytes` | Raises new-account quota overrides; lowering a quota is rejected |
 | `inventory_account_storage` | `tenantId` | Advances one bounded page of existing media, skills and camelFS storage inventory; repeat until `done: true` before enabling legacy storage quotas |
 | `reset_abuse_usage` | `tenantId`, nonempty `reason` | Resets current-day run/VM usage and anomaly streaks; preserves storage bytes and suspension state |
