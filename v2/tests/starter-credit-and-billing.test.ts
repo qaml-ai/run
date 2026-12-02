@@ -693,8 +693,12 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   assert.equal(searches, 1);
   assert.equal(tenantSearch.mock.callCount(), 2);
 
-  // Reap persisted sessions after their owners have settled. Each has one reported Chromium hour.
+  // Reap persisted sessions after their owners have settled. Each was open one hour (camelRun's measured time, from
+  // asking Browser Run for it to the reaper's close; the clock is fixed so the hour is exact).
   state.db.exec("UPDATE runs SET status = 'completed'");
+  const reapAt = Date.now();
+  const openedAt = reapAt - 3_600_000;
+  t.mock.timers.enable({ apis: ["Date"], now: reapAt });
   const reaper = new AgentDO(state.ctx, env);
   await reaper.getState();
   const manager = engineOf(reaper).browserSessions();
@@ -702,7 +706,7 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   for (const run of ["luna", "byok"]) {
     state.db.prepare(`INSERT INTO browser_sessions
       (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at)
-      VALUES (?, 'cloudflare', 'chromium', ?, 'open', ?, '{}', 1000, 1, 1, 1)`).run(run, run, run);
+      VALUES (?, 'cloudflare', 'chromium', ?, 'open', ?, '{}', 1000, ?4, ?4, ?4)`).run(run, run, run, openedAt);
   }
   const before = await tenant.getBillingSummary();
   await manager.reap();
@@ -712,10 +716,10 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   assert.equal(after.starterCreditUsd, before.starterCreditUsd - 0.09);
   assert.equal(after.balanceUsd, before.balanceUsd - 0.09);
 
-  // A session that captured $0.12 at open is billed at it: one reported hour, $0.12.
+  // A session that captured $0.12 at open is billed at it: one hour, $0.12.
   state.db.prepare(`INSERT INTO browser_sessions
     (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at, usd_per_hour)
-    VALUES ('luna-new', 'cloudflare', 'chromium', 'luna-new', 'open', 'luna', '{}', 1000, 1, 1, 1, 0.12)`).run();
+    VALUES ('luna-new', 'cloudflare', 'chromium', 'luna-new', 'open', 'luna', '{}', 1000, ?1, ?1, ?1, 0.12)`).run(openedAt);
   await manager.reap();
   await state.drain();
   const later = await tenant.getBillingSummary();

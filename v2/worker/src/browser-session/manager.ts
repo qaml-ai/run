@@ -727,7 +727,13 @@ export class BrowserSessionManager {
     };
     // A Kitesurf session opened before spans were recorded (no captured rate) keeps the wall time it was opened under.
     const spans = row.engine === "kitesurf" && typeof row.usdPerHour === "number";
-    const measured = spans ? Math.max(0, row.connectedMs ?? 0) : Math.max(0, releasedAt - row.acquiredAt);
+    const elapsed = spans ? row.connectedMs ?? 0 : releasedAt - row.acquiredAt;
+    // No session stays open past its maximum lifetime (the reaper closes it then), so no bill is longer: a late reaper
+    // or a bad timestamp cannot bill more than 4 hours, and a clock that went backwards bills nothing.
+    const measured = Math.min(SESSION_LIMITS.maxLifetimeMs, Math.max(0, Number.isFinite(elapsed) ? elapsed : 0));
+    if (measured !== elapsed) {
+      console.warn(JSON.stringify({ event: "browser_session_ms_clamped", sessionId: row.id, engine: row.engine, measuredMs: elapsed, billedMs: measured }));
+    }
     this.host.onUsage(
       { provider: row.provider, billing: row.provider === "cdp" ? "tenant" : "platform", engine: row.engine, browserMsUsed: measured },
       `session:${row.id}`,
