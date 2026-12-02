@@ -37,7 +37,7 @@ import {
   type ChannelPairing, type ChannelScope, type ChannelSummary, type ChannelTestResult, type ChannelUndeliveredPart,
   type Definition,
 } from "@/lib/api";
-import { activityRows, rowAgentKey, slackAppMade, slackChannelMessageSeen, type ActivityRow } from "@/lib/channel-activity";
+import { activityRows, rowAgentKey, slackAppMade, slackChannelMessageSeen, slackRejectingSignature, type ActivityRow } from "@/lib/channel-activity";
 import { revealFirstInvalid, revealSoon } from "@/lib/focus";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { Link } from "@/lib/router";
@@ -278,10 +278,25 @@ interface AccessState {
   confirmed: boolean;
 }
 
-function accessBody(state: AccessState) {
-  if (state.mode === "anyone") return { mode: "anyone" as const, confirm: true };
+/**
+ * The access a create or save sends. `clearAllow`: leaving an allowlist empties it, because the API keeps a list across
+ * modes and Only me still lets everyone on it in.
+ */
+function accessBody(state: AccessState, clearAllow = false) {
+  if (state.mode === "anyone") return { mode: "anyone" as const, confirm: true, ...(clearAllow ? { allow: [] } : {}) };
   if (state.mode === "allowlist") return { mode: "allowlist" as const, allow: splitEntries(state.allow) };
-  return { mode: state.mode };
+  return { mode: state.mode, ...(clearAllow ? { allow: [] } : {}) };
+}
+
+/** People an old list still lets into an Only me channel (Only me admits the owner and anyone on `allow`). */
+const extraAllowed = (channel: Channel) => (channel.access?.mode === "owner" ? channel.access.allow : []);
+
+/** Who can use it, in the list's and Details' words: true about a list Only me still lets in. */
+function accessSummary(channel: Channel) {
+  const mode = channel.access!.mode;
+  const extra = extraAllowed(channel).length;
+  if (extra) return `Only me and ${extra} listed`;
+  return accessLabel(kindOf(channel), mode);
 }
 
 /** What stops the access settings from being sent, or undefined when they can be. */
@@ -336,7 +351,7 @@ const LIMIT_FIELDS: { key: keyof ChannelLimits; label: string; tip: string }[] =
   {
     key: "perChannelPerDay",
     label: "Messages per day in total",
-    tip: "How many messages the channel takes in a day, from everyone together. Past it, messages are turned away until it resets.",
+    tip: "How many messages the channel takes in a day, from everyone together. Past it, the first sender over is told, and messages are turned away until it resets.",
   },
   {
     key: "proactivePerDay",
@@ -418,7 +433,7 @@ function LimitsFieldset({ kind, value, onChange, checked, idPrefix }: {
       </div>
       {invalid
         ? <p id={errorId(`${idPrefix}-limits`)} role="alert" className="text-destructive text-xs/4">Limits are whole numbers from 1.</p>
-        : <p className="text-muted-foreground text-xs/4">Past a limit, the sender is told once, then ignored until it resets.</p>}
+        : <p className="text-muted-foreground text-xs/4">Past a limit per sender, that sender is told once, then ignored until it resets. Past the daily total, only the first sender over it is told.</p>}
     </fieldset>
   );
 }
@@ -508,7 +523,11 @@ function CheckStep({ n, title, state, children }: { n: number; title: string; st
         {state === "done" ? <Check className="size-3.5" /> : n}
       </span>
       <div className="min-w-0 pt-0.5">
-        <p className={cn("font-medium", state === "next" && "text-muted-foreground font-normal", state === "done" && "text-muted-foreground")}>
+        <p
+          data-current-step={state === "current" ? "" : undefined}
+          tabIndex={state === "current" ? -1 : undefined}
+          className={cn("font-medium outline-none", state === "next" && "text-muted-foreground font-normal", state === "done" && "text-muted-foreground")}
+        >
           {title}
           <span className="sr-only">{state === "done" ? ", done" : state === "current" ? ", to do now" : ""}</span>
         </p>
@@ -628,7 +647,7 @@ const isPhone = () => typeof matchMedia === "function" && matchMedia("(max-width
 
 // ---- who can use it
 
-function AccessField({ kind, value, onChange, error, idPrefix, created, domain, team, limits }: {
+function AccessField({ kind, value, onChange, error, idPrefix, created, domain, team, limits, listed }: {
   kind: Kind;
   value: AccessState;
   onChange: (next: AccessState) => void;
@@ -643,6 +662,8 @@ function AccessField({ kind, value, onChange, error, idPrefix, created, domain, 
   team?: string;
   /** The per-sender limits, for Anyone's warning. */
   limits?: Partial<ChannelLimits>;
+  /** Edit: the list the channel has now (saving a mode other than Allowlist empties it). */
+  listed?: string[];
 }) {
   const modes = CHANNEL_ACCESS[kind];
   const labelId = `${idPrefix}-access-label`;
@@ -670,7 +691,12 @@ function AccessField({ kind, value, onChange, error, idPrefix, created, domain, 
         {modes.map(mode => <ToggleGroupItem key={mode} value={mode} className="flex-1 px-2">{accessLabel(kind, mode)}</ToggleGroupItem>)}
       </ToggleGroup>
       {/* "Anyone" says it in its warning, below. */}
-      {value.mode !== "anyone" && <p className="text-muted-foreground text-xs/4">{accessHelp(kind, value.mode, { created, domain, team })}</p>}
+      {value.mode !== "anyone" && (
+        <p className="text-muted-foreground text-xs/4 text-pretty">
+          {accessHelp(kind, value.mode, { created, domain, team })}
+          {value.mode !== "allowlist" && listed && listed.length > 0 && ` Saving removes the ${listed.length === 1 ? "person" : `${listed.length} people`} on its list (${listed.join(", ")}).`}
+        </p>
+      )}
       <div ref={blockRef} className="mt-1 grid scroll-mb-4 gap-2 empty:hidden">
         {value.mode === "allowlist" && (
           <Field
@@ -758,10 +784,41 @@ function ScopeField({ kind, value, onChange, id }: { kind: Kind; value: ChannelS
  */
 type HeldCode = ChannelPairing & { madeAt?: number; repair?: boolean };
 
-/** The code a create, connect or turn-on response came with: the API makes one when nobody is paired. */
-const heldCode = (channel: Channel): HeldCode | undefined => channel.pairingCode
+/**
+ * The code a create, connect, turn-on or save response came with. The API makes one whenever nobody is paired, in every
+ * mode; the page keeps it only where pairing decides who gets in (Only me, My domain). Elsewhere pairing is optional,
+ * and a code is made when the person asks for one.
+ */
+const heldCode = (channel: Channel): HeldCode | undefined => channel.pairingCode && ownerNeeded(channel)
   ? { code: channel.pairingCode, expiresAt: channel.pairingExpiresAt ?? 0, pairUrl: channel.pairUrl ?? null, madeAt: Date.now(), repair: false }
   : undefined;
+
+/** Whether the tab is in view: polls pause while it's hidden. */
+function useTabVisible() {
+  const [visible, setVisible] = useState(() => typeof document === "undefined" || !document.hidden);
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  return visible;
+}
+
+/** A per-browser flag (Slack setup seen finished), when storage allows it. */
+const readFlag = (key: string) => {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+};
+const writeFlag = (key: string) => {
+  try {
+    localStorage.setItem(key, "1");
+  } catch {
+    // Private mode: it's remembered for this sheet only.
+  }
+};
 
 /** Who the owner is, in words: an address is shown, a platform's user id never is. */
 function ownerWords(channel: Channel, owner: string) {
@@ -784,7 +841,7 @@ function whoPairs(channel: Channel, repairing: boolean): string {
 function PairingPanel({ channel, pairing }: { channel: Channel; pairing: ChannelPairing }) {
   const message = `pair ${pairing.code}`;
   return (
-    <div className="bg-card grid gap-3 border p-3.5">
+    <div id={`pairing-${channel.id}`} tabIndex={-1} aria-label="Pairing code" className="bg-card grid gap-3 border p-3.5 outline-none">
       {channel.adapter === "telegram" && pairing.pairUrl ? (
         <>
           <div><ExternalButton href={pairing.pairUrl}>Open the bot to pair</ExternalButton></div>
@@ -927,12 +984,15 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
  * is made from our link), the keys being accepted, pairing (Only me needs it before it answers anyone), and a first
  * message from a Slack channel (the app is in one).
  */
-function SlackChecklist({ channel, events, onConnected, pair }: {
+function SlackChecklist({ channel, events, onConnected, pair, rejecting, onFixKeys }: {
   channel: Channel;
   events?: ChannelEvent[];
   onConnected: (channel: Channel) => void;
   /** Only me: pairing is a step. Its state, and what to show while it's the current one. */
   pair?: { paired: boolean; content: ReactNode };
+  /** Slack's requests arrive but fail the signing-secret check. */
+  rejecting?: boolean;
+  onFixKeys: () => void;
 }) {
   const pending = channel.status === "pending_credentials";
   // Made in Slack: Slack checked the app's address. Or the person says so (the check can come late, or not at all).
@@ -988,14 +1048,41 @@ function SlackChecklist({ channel, events, onConnected, pair }: {
             @mention the app there: it answers in a thread.
           </p>
           <CopyField value={`/invite @${channel.account?.username ?? channel.name}`} copyLabel="Copy the invite command" />
-          <LiveLine>Waiting for its first message from a Slack channel…</LiveLine>
+          {rejecting ? (
+            <div className="text-foreground grid gap-2">
+              <p className="flex items-start gap-1.5">
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Slack's messages are reaching it, but they're turned away: their signature doesn't match the signing
+                  secret pasted here. Copy the secret from the app's Basic Information page and paste the keys again.
+                </span>
+              </p>
+              <div><Button size="sm" variant="outline" onClick={onFixKeys}>Paste the keys again</Button></div>
+            </div>
+          ) : (
+            <LiveLine>Waiting for its first message from a Slack channel…</LiveLine>
+          )}
         </>
       ),
     },
   ];
   const step = steps.findIndex(item => item.state === "current") + 1;
+  // A step done here (Connect Slack's button goes with it): the keyboard moves to the next step's title. A tick that
+  // came from Slack only takes focus that was dropped.
+  const sectionRef = useRef<HTMLElement>(null);
+  const lastStep = useRef(step);
+  useEffect(() => {
+    if (lastStep.current === step) return;
+    lastStep.current = step;
+    revealSoon(() => sectionRef.current?.querySelector<HTMLElement>("[data-current-step]"), "nearest", element => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected) return;
+      element.focus({ preventScroll: true });
+    });
+  }, [step]);
   return (
     <section
+      ref={sectionRef}
       aria-label="Finish setup in Slack"
       className={cn("bg-card grid gap-3.5 border px-3.5 py-3", (pending || !paired) && "border-l-foreground border-l-3")}
     >
@@ -1018,8 +1105,10 @@ function SlackChecklist({ channel, events, onConnected, pair }: {
  * A channel Slack or Telegram turned off (the app was uninstalled, its token revoked) comes back with a new bot token.
  * The API takes a channel's credentials whole, so Slack's signing secret goes with the token.
  */
-function ReconnectDialog({ channel, onClose, onReconnected }: {
+function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
   channel: Channel;
+  /** "signature": the channel is on, but Slack's requests fail the signing-secret check. */
+  reason?: "signature";
   onClose: () => void;
   onReconnected: (channel: Channel) => void;
 }) {
@@ -1067,11 +1156,13 @@ function ReconnectDialog({ channel, onClose, onReconnected }: {
       <DialogContent mobile="sheet" initialFocus={tokenRef}>
         <form onSubmit={submit} noValidate className="grid gap-5">
           <DialogHeader>
-            <DialogTitle>Reconnect {channel.name} to {slack ? "Slack" : "Telegram"}</DialogTitle>
+            <DialogTitle>{reason === "signature" ? `Paste ${channel.name}'s Slack keys again` : `Reconnect ${channel.name} to ${slack ? "Slack" : "Telegram"}`}</DialogTitle>
             <DialogDescription>
-              {slack
-                ? "Slack stopped accepting this channel's bot token. Reinstall your app from its page in Slack, then paste the new bot token and signing secret here."
-                : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
+              {reason === "signature"
+                ? "Slack's messages reach this channel, but their signature doesn't match its signing secret. Copy the bot token and the signing secret from your app's pages in Slack, and paste both here."
+                : slack
+                  ? "Slack stopped accepting this channel's bot token. Reinstall your app from its page in Slack, then paste the new bot token and signing secret here."
+                  : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
             </DialogDescription>
           </DialogHeader>
           {/* The app's own page, not the manifest link: that would make a second app. */}
@@ -1081,7 +1172,7 @@ function ReconnectDialog({ channel, onClose, onReconnected }: {
             label="Bot token"
             error={tokenError}
             help={slack
-              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>, after you reinstall it.</>
+              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>{reason === "signature" ? "" : ", after you reinstall it"}.</>
               : <>Send <code className="text-foreground font-mono">/token</code> to {botFather} and pick this bot.</>}
           >
             <Input
@@ -1120,7 +1211,7 @@ function ReconnectDialog({ channel, onClose, onReconnected }: {
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
             <Button type="submit" disabled={busy}>
-              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Reconnect
+              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}{reason === "signature" ? "Save the keys" : "Reconnect"}
             </Button>
           </DialogFooter>
         </form>
@@ -1366,7 +1457,7 @@ function undeliveredWords(channel: Channel, row: Extract<ActivityRow, { kind: "m
   const platform = platformOf(channel) ?? (channel.adapter === "email" ? "The mail service" : "The other side");
   const tries = row.attempts && row.attempts > 1 ? ` after ${row.attempts} tries` : "";
   if (row.undeliveredState === "uncertain") {
-    return "We can't tell whether it arrived: the connection dropped while it was being sent. It isn't sent again, so nobody gets it twice.";
+    return "We can't confirm it arrived: the connection dropped while it was being sent. It may still have, so it isn't sent again and nobody gets it twice.";
   }
   const detail = row.detail ?? "";
   if (/RECIPIENT|550|mailbox/i.test(detail)) return `The recipient's mail server refused it${tries}.`;
@@ -1390,6 +1481,7 @@ function OutcomeWord({ row }: { row: Extract<ActivityRow, { kind: "message" }> }
     case "no_reply": return <Word>No reply</Word>;
     case "run_failed": return <StatusBadge tone="destructive">Failed</StatusBadge>;
     case "answered": return <Word>Answered</Word>;
+    case "started": return <Word>Started</Word>;
     case "not_allowed": return <Word>Not allowed</Word>;
     case "over_limit": return <Word>Over a limit</Word>;
     case "context": return <Word>Read as context</Word>;
@@ -1409,12 +1501,15 @@ function outcomeReason(channel: Channel, row: Extract<ActivityRow, { kind: "mess
     case "not_delivered": return undeliveredWords(channel, row);
     case "needs_input": return "The agent asked a question or for an approval, and is waiting for the answer.";
     case "no_reply": return "The agent finished without a reply, or the run was stopped.";
+    case "started": return "It started a run. The request didn't wait for the reply, so open the conversation to see it.";
     case "run_failed": {
       const code = row.detail?.split(":")[0];
       return http ? "The run failed, and the request got the error." : `The agent couldn't finish${code ? ` (${codeWords(code)})` : ""}. The sender was told.`;
     }
     case "not_allowed": return deniedWords(channel, row.detail);
-    case "over_limit": return `${limitWords(channel, row.detail)} They were told once, then ignored until it reset.`;
+    case "over_limit": return row.detail === "c1d"
+      ? `${limitWords(channel, row.detail)} The first sender over it was told; the rest are ignored until it resets.`
+      : `${limitWords(channel, row.detail)} They were told once, then ignored until it reset.`;
     case "context": return "A message in a thread the agent is in, not addressed to it. The agent reads it with the next one that is.";
     case "refused": {
       const detail = row.detail ?? "";
@@ -1533,12 +1628,13 @@ function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
 
   async function allow(sender: string) {
     setError(undefined);
-    const modeChanges = channel.access?.mode !== "allowlist";
+    // The list as this sheet last read it, plus everyone allowed here since (a read may not have landed yet).
+    const modeChanges = channel.access?.mode !== "allowlist" && allowed.length === 0;
     try {
       const current = channel.access?.allow ?? [];
       await api(channelPath(channel.id), {
         method: "PATCH",
-        body: { access: { mode: "allowlist", allow: [...new Set([...current, sender])] } },
+        body: { access: { mode: "allowlist", allow: [...new Set([...current, ...allowed, sender])] } },
       });
       setAllowed(list => [...list, sender]);
       setAllowedNote(modeChanges
@@ -1555,7 +1651,7 @@ function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
     const agent = keys[row.key];
     if (!agent) return null;
     const runId = row.kind === "message" || row.kind === "test" ? row.runId : null;
-    if (!runId && !(row.kind === "message" && (row.outcome === "answered" || row.outcome === "run_failed" || row.outcome === "no_reply" || row.outcome === "running"))) return null;
+    if (!runId && !(row.kind === "message" && (row.outcome === "answered" || row.outcome === "run_failed" || row.outcome === "no_reply" || row.outcome === "running" || row.outcome === "started"))) return null;
     const to = `agents/${encodeURIComponent(agent)}/runs${runId ? `?run=${encodeURIComponent(runId)}` : ""}`;
     return (
       <Link to={to} className="text-foreground inline-flex shrink-0 items-center gap-0.5 underline-offset-4 hover:underline">
@@ -1613,7 +1709,7 @@ function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
   return (
     <>
       <p className="text-muted-foreground text-[13px]/5 text-pretty">
-        Messages from the last 14 days and what happened to each. It never keeps what was said: open a run to read it.
+        Recent messages and what happened to each. It never keeps what was said: open a run to read it.
       </p>
       <ErrorAlert error={res.error} title="Activity didn't load" className="mb-0" />
       <ErrorAlert error={error} title="They weren't allowed" className="mb-0" />
@@ -1720,6 +1816,8 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [reconnecting, setReconnecting] = useState(false);
+  // Slack's requests fail the signing-secret check: the same dialog, to paste the app's keys again.
+  const [fixingKeys, setFixingKeys] = useState(false);
   // Opened from the list's "Reconnect": the dialog opens once the sheet has focus, so closing it returns there (not to
   // the list behind the sheet).
   useEffect(() => {
@@ -1746,9 +1844,9 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
   });
 
   const live = pairing && pairing.expiresAt > Date.now() ? pairing : undefined;
-  // Holding a code: re-read the channel every 3 seconds until it's used. (The API only makes codes for a channel that's
-  // on, so holding one is enough to know.)
-  const res = useApi<ChannelDetail>(channelPath(listed.id), live ? 3_000 : undefined);
+  const tabVisible = useTabVisible();
+  // Holding a code (one this page shows): re-read the channel every 3 seconds until it's used, while the tab is in view.
+  const res = useApi<ChannelDetail>(channelPath(listed.id), live && tabVisible ? 3_000 : undefined);
   // When this read arrived, to tell a read made after a code from one made before it.
   const readAt = useMemo(() => (res.data ? Date.now() : 0), [res.data]);
   const channel: Channel = local ?? res.data ?? listed;
@@ -1767,22 +1865,27 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
   const fromName = typeof channel.settings?.fromName === "string" ? channel.settings.fromName : undefined;
   const reconnectable = disconnected(channel) && (channel.adapter === "slack" || channel.adapter === "telegram");
 
-  // Slack's checklist ticks from the event log: re-read every 5 seconds until its last step is done.
+  // Slack's checklist ticks from the event log (re-read every 5 seconds while it shows) until people reach the app: a
+  // message from a Slack channel, or any conversation besides the owner's pairing DM. Once seen, it's remembered here.
   const slackApp = channel.adapter === "slack" && !legacy && !disconnected(channel) && channel.status !== "disabled";
-  const young = Date.now() - channel.createdAt < 14 * DAY_MS || (summary?.conversations ?? 0) === 0;
-  const watchSlack = slackApp && (pending || young);
-  const [slackDone, setSlackDone] = useState(false);
-  const slackEvents = useApi<EventsResponse>(watchSlack && !slackDone ? eventsPath(channel) : undefined, 5_000);
+  const doneKey = `camelrun:slack-setup-done:${listed.id}`;
+  const [slackDone, setSlackDone] = useState(() => readFlag(doneKey));
+  const reached = !!summary && summary.conversations > (ownerNeeded(channel) && paired ? 1 : 0);
+  const watchSlack = slackApp && !slackDone && (pending || (!!summary && !reached));
+  const slackEvents = useApi<EventsResponse>(watchSlack ? eventsPath(channel) : undefined, watchSlack && tabVisible ? 5_000 : undefined);
   const channelMessage = !!slackEvents.data && slackChannelMessageSeen(slackEvents.data.events);
-  const showSlackChecklist = watchSlack && !slackDone && (pending || (!!slackEvents.data && !channelMessage));
+  const showSlackChecklist = watchSlack && !channelMessage;
+  // Slack's requests arrive but fail the signing-secret check: the keys need pasting again.
+  const rejectingSignature = showSlackChecklist && !pending && !!slackEvents.data && slackRejectingSignature(slackEvents.data.events);
   // Finished while this sheet showed the checklist: say it worked, then fold the checklist away.
   const checklistShown = useRef(false);
   if (showSlackChecklist) checklistShown.current = true;
   useEffect(() => {
-    if (!channelMessage) return;
+    if (!slackApp || pending || slackDone || !(channelMessage || reached)) return;
     setSlackDone(true);
-    if (checklistShown.current) setJustDone("It's live in Slack: it answered its first message in a channel.");
-  }, [channelMessage]);
+    writeFlag(doneKey);
+    if (checklistShown.current) setJustDone("It's live in Slack: it answered its first message.");
+  }, [slackApp, pending, slackDone, channelMessage, reached, doneKey]);
 
   // A held code is done with once a read shows it no longer waiting: for a channel nobody had paired, as soon as a read
   // shows an owner; when someone else is pairing in the owner's place, once a read made after the code shows it gone.
@@ -1813,6 +1916,8 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
       const code = await api<ChannelPairing>(`${channelPath(channel.id)}/pair`, { method: "POST" });
       onPairing({ ...code, madeAt: Date.now(), repair: paired });
       setJustPaired(undefined);
+      // The button that asked goes away: the keyboard goes to the code.
+      revealSoon(() => document.getElementById(`pairing-${channel.id}`), "nearest", element => element.focus({ preventScroll: true }));
     } catch (caught) {
       setPairError((caught as Error).message);
     } finally {
@@ -1944,12 +2049,12 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
   ) : unpaired && !pairInChecklist ? pairAlert : undelivered > 0 && !pending ? (
     <Alert variant="warning">
       <AlertTriangle />
-      <AlertTitle>
-        {undelivered} {failedReplies === 0
-          ? `${undelivered === 1 ? "reply" : "replies"} may not have arrived`
-          : `${undelivered === 1 ? "reply wasn't" : "replies weren't"} delivered`}
-      </AlertTitle>
-      <AlertDescription>Activity shows which, and why.</AlertDescription>
+      <AlertTitle>{undelivered} {undelivered === 1 ? "reply" : "replies"} not delivered</AlertTitle>
+      <AlertDescription>
+        {failedReplies === 0
+          ? `We can't confirm ${undelivered === 1 ? "it" : "they"} arrived. Activity shows which, and why.`
+          : "Activity shows which, and why."}
+      </AlertDescription>
       <AlertAction>
         <Button size="sm" variant="outline" onClick={() => {
           setActivityOpen(true);
@@ -1996,17 +2101,20 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
       value={url}
       help={created?.secret
         ? "Requests need your API key, or a signature made with the secret you just copied. Keep both on your server."
-        : "Requests need your API key, or a signature if the channel has a signing secret. Keep it on your server."}
+        : created?.secret === false
+          ? "It has no signing secret, so anyone who has this URL can start runs on your account. Keep it private, or add a new channel with a secret."
+          : "Requests need your API key, or a signature if the channel has a signing secret. Keep it on your server."}
     />
   );
 
   // ---- details: what's rarely needed, folded once it's ready
 
   // Open for a state that needs you: decided when the sheet opens, and once more when the channel is first read (the
-  // list may be behind), never on every change after.
+  // list may be behind), never on every change after. Once the person opens or closes it, their choice stands.
   const detailsKey = res.data ? "read" : "listed";
   const detailsOpen = useRef({ key: "", open: false });
   if (detailsOpen.current.key !== detailsKey) detailsOpen.current = { key: detailsKey, open: status.label !== "Ready" && !pending };
+  const [detailsChoice, setDetailsChoice] = useState<boolean>();
 
   // Pairing matters where it decides who gets in: Only me, My domain, and (for you) an allowlist. Slack's workspace mode
   // lets the workspace in, so it isn't talked about there.
@@ -2016,7 +2124,7 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
     const mode = channel.access.mode;
     if (mode === "workspace" && channel.adapter === "email") return `My domain · ${ownerDomain(owner) ?? "set when you pair"}`;
     if (mode === "workspace" && channel.adapter === "slack") return `Workspace · everyone in ${channel.account?.team ?? "it"}`;
-    return accessLabel(kind, mode);
+    return accessSummary(channel);
   })();
   const details = (
     <dl className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-[13px]/5">
@@ -2035,7 +2143,7 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
               {pairingMatters && (paired ? <span className="text-muted-foreground"> · paired with {owner ? ownerWords(channel, owner) : "you"}</span>
                 : ownerNeeded(channel) ? <span className="text-muted-foreground"> · not paired</span> : null)}
             </span>
-            {channel.access.mode === "allowlist" && channel.access.allow.length > 0 && (
+            {(channel.access.mode === "allowlist" || extraAllowed(channel).length > 0) && channel.access.allow.length > 0 && (
               <Tooltip>
                 <TooltipTrigger delay={300} render={<span tabIndex={0} />} className="text-muted-foreground block cursor-default truncate font-mono text-xs/5 outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   {channel.access.allow.join(", ")}
@@ -2143,6 +2251,8 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
       </SheetHeader>
       <SheetBody>
         <ErrorAlert error={error} title={channel.status === "disabled" ? "It didn't turn on" : "It didn't turn off"} className="mb-0" />
+        <ErrorAlert error={res.error} title="This channel didn't load" className="mb-0" />
+        <ErrorAlert error={showSlackChecklist ? slackEvents.error : undefined} title="Slack's progress didn't load" className="mb-0" />
         {alert}
         {just}
         {created?.copied && (
@@ -2159,7 +2269,16 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
             </button>
           </p>
         )}
-        {showSlackChecklist && <SlackChecklist channel={channel} events={slackEvents.data?.events} onConnected={changed} pair={pairStep} />}
+        {showSlackChecklist && (
+          <SlackChecklist
+            channel={channel}
+            events={slackEvents.data?.events}
+            onConnected={changed}
+            pair={pairStep}
+            rejecting={rejectingSignature}
+            onFixKeys={() => setFixingKeys(true)}
+          />
+        )}
         {reach}
         {howTo && (
           <Disclosure title="How to use it" defaultOpen={!!created}>
@@ -2173,7 +2292,7 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
             <ActivityList channel={channel} refresh={refresh} showUndelivered={showUndelivered} onChanged={() => void res.reload().then(onChanged)} />
           </Disclosure>
         </div>
-        <Disclosure key={detailsKey} title="Details" defaultOpen={detailsOpen.current.open} reveal>
+        <Disclosure title="Details" open={detailsChoice ?? detailsOpen.current.open} onOpenChange={setDetailsChoice} reveal>
           {details}
           {pairingInDetails && (
             <div className="grid gap-3 empty:hidden">
@@ -2190,6 +2309,19 @@ function ChannelView({ listed, pairing, onPairing, created, intent, notice, onCl
         <Button id={`edit-${channel.id}`} variant="outline" className="sm:mr-auto" onClick={() => onEdit(channel)}><Pencil data-icon="inline-start" />Edit</Button>
         <Button variant="outline" onClick={onClose}>Done</Button>
       </SheetFooter>
+      {fixingKeys && (
+        <ReconnectDialog
+          channel={channel}
+          reason="signature"
+          onClose={() => setFixingKeys(false)}
+          onReconnected={updated => {
+            setFixingKeys(false);
+            setJustDone("Keys saved. Slack's next message is checked with the new signing secret.");
+            changed(updated);
+            focusDone();
+          }}
+        />
+      )}
       {reconnecting && reconnectable && (
         <ReconnectDialog
           channel={channel}
@@ -2213,7 +2345,8 @@ function EditChannelSheet({ channel, channels, definitions, onClose, onSaved }: 
   channels?: Channel[];
   definitions?: Definition[];
   onClose: () => void;
-  onSaved: () => void;
+  /** Saved: the channel as the API returned it (a new token turns it on, and the response can carry a pairing code). */
+  onSaved: (updated?: Channel) => void;
 }) {
   const legacy = isLegacyChannel(channel);
   const kind = (channel.adapter ?? "http") as Kind;
@@ -2263,8 +2396,9 @@ function EditChannelSheet({ channel, channels, definitions, onClose, onSaved }: 
       if (hasAccess) {
         const allow = splitEntries(access.allow);
         const was = channel.access;
-        if (access.mode !== was?.mode || (access.mode === "allowlist" && allow.join("\n") !== (was?.allow ?? []).join("\n"))) {
-          body.access = accessBody(access);
+        const leftOver = access.mode !== "allowlist" && (was?.allow.length ?? 0) > 0;
+        if (access.mode !== was?.mode || leftOver || (access.mode === "allowlist" && allow.join("\n") !== (was?.allow ?? []).join("\n"))) {
+          body.access = accessBody(access, access.mode !== "allowlist");
         }
       }
       const limitBody = changedLimits(kind, limits, channel.limits);
@@ -2279,8 +2413,7 @@ function EditChannelSheet({ channel, channels, definitions, onClose, onSaved }: 
     setBusy(true);
     setError(undefined);
     try {
-      await api(channelPath(channel.id), { method: "PATCH", body });
-      onSaved();
+      onSaved(await api<Channel>(channelPath(channel.id), { method: "PATCH", body }));
     } catch (caught) {
       setError((caught as Error).message);
       revealFirstInvalid(form);
@@ -2349,6 +2482,7 @@ function EditChannelSheet({ channel, channels, definitions, onClose, onSaved }: 
                 domain={ownerDomain(channel.access?.owner)}
                 team={channel.account?.team}
                 limits={channel.limits}
+                listed={channel.access?.allow}
               />
             )}
             {contents && (
@@ -2425,7 +2559,7 @@ function NewChannelSheet({ starting, channels, definitions, agents, pairings, on
   pairings: Record<string, HeldCode>;
   onPairing: (id: string, pairing: HeldCode | undefined) => void;
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (channel: Channel) => void;
   handlers: ViewHandlers;
 }) {
   const initialKind = starting.kind;
@@ -2572,7 +2706,7 @@ function NewChannelSheet({ starting, channels, definitions, agents, pairings, on
         "start",
         element => element.focus({ preventScroll: true }),
       );
-      onCreated();
+      onCreated(channel);
     } catch (caught) {
       setError((caught as Error).message);
       revealFirstInvalid(form);
@@ -2739,6 +2873,14 @@ function NewChannelSheet({ starting, channels, definitions, agents, pairings, on
                   <Button type="button" size="sm" variant="outline" onClick={() => setPicking(true)}>Change</Button>
                 </div>
               )}
+              {/* What comes after adding it, said with the kind it belongs to. */}
+              {kind === "slack" && (
+                <p className="text-muted-foreground pt-2 text-xs/4 text-pretty">
+                  {access.mode === "owner"
+                    ? "Four steps after you add it: create the Slack app from our link, paste its bot token and signing secret, pair with it from Slack, then invite it to a channel."
+                    : "Three steps after you add it: create the Slack app from our link, paste its bot token and signing secret, then invite it to a channel."}
+                </p>
+              )}
             </CollapsibleContent>
           </Collapsible>
         </div>
@@ -2775,13 +2917,6 @@ function NewChannelSheet({ starting, channels, definitions, agents, pairings, on
                   onChange={event => setBotToken(event.target.value)}
                 />
               </Field>
-            )}
-            {kind === "slack" && (
-              <p className="text-muted-foreground text-[13px]/5 text-pretty">
-                {access.mode === "owner"
-                  ? "Four steps after you add it: create the Slack app from our link, paste its bot token and signing secret, pair with it from Slack, then invite it to a channel."
-                  : "Three steps after you add it: create the Slack app from our link, paste its bot token and signing secret, then invite it to a channel."}
-              </p>
             )}
             {kind === "email" && (
               <div className="grid gap-5">
@@ -2883,7 +3018,7 @@ function NewChannelSheet({ starting, channels, definitions, agents, pairings, on
       listed={created}
       pairing={pairings[created.id]}
       onPairing={pairing => onPairing(created.id, pairing)}
-      created={{ copied, replaces: starting.replaces, secret: sentSecret }}
+      created={{ copied, replaces: starting.replaces, secret: http ? sentSecret : undefined }}
       onClose={onClose}
       {...handlers}
     />
@@ -2924,6 +3059,8 @@ export function ChannelsPage() {
   const [notice, setNotice] = useState<string>();
   // Pairing codes made while this page is open: the API never shows a code again, so a sheet opened again keeps it here.
   const [pairings, setPairings] = useState<Record<string, HeldCode>>({});
+  // The channel the Add sheet made and now shows, so deleting it can close that sheet.
+  const [createdId, setCreatedId] = useState<string>();
 
   const channels = useMemo(() => {
     const list = channelsRes.data?.channels;
@@ -2945,10 +3082,15 @@ export function ChannelsPage() {
     setNotice(undefined);
     try {
       const result = await api<{ deleted: boolean; disconnected?: boolean; disconnectError?: string }>(channelPath(channel.id), { method: "DELETE" });
-      if (result.disconnectError || result.disconnected === false) {
+      // A Slack channel never connected has nothing on Slack's side to disconnect (the API skips it and says false).
+      const leftConnected = result.disconnectError || (result.disconnected === false && channel.status !== "pending_credentials");
+      if (leftConnected) {
         setNotice(`We couldn't tell ${platformOf(channel) ?? "the platform"} to stop sending it messages${result.disconnectError ? ` (${result.disconnectError})` : ""}. ${channel.adapter === "slack" ? "Delete the app from your Slack apps page" : "Remove it there"} to stop messages arriving.`);
       }
       if (open?.channel.id === channel.id) setOpen(undefined);
+      // Deleted from the Add sheet's own view (its `…` menu): that sheet closes too.
+      if (createdId === channel.id) setCreating(undefined);
+      setPairing(channel.id, undefined);
       await channelsRes.reload();
       // The row is gone: the keyboard goes to Add channel (or the empty state's first kind).
       revealSoon(() => document.getElementById("add-channel") ?? document.querySelector<HTMLElement>('[data-slot="empty-state"] button'), "nearest", element => element.focus({ preventScroll: true }));
@@ -3099,7 +3241,7 @@ export function ChannelsPage() {
                     </TableCell>
                     <TableCell className="max-sm:hidden"><Status status={status} /></TableCell>
                     <TableCell className="max-sm:hidden">
-                      {channel.access && !legacy && kind !== "http" ? accessLabel(kind, channel.access.mode) : <EmptyCell label="No access settings" />}
+                      {channel.access && !legacy && kind !== "http" ? accessSummary(channel) : <EmptyCell label="No access settings" />}
                     </TableCell>
                     <TableCell className="max-sm:hidden">
                       {channel.definition
@@ -3142,7 +3284,9 @@ export function ChannelsPage() {
             if (editing.back) setOpen({ channel: editing.channel, from: "edit" });
             setEditing(undefined);
           }}
-          onSaved={() => {
+          onSaved={updated => {
+            const code = updated && heldCode(updated);
+            if (code) setPairing(editing.channel.id, code);
             if (editing.back) setOpen({ channel: editing.channel, from: "edit", notice: "Saved." });
             setEditing(undefined);
             reload();
@@ -3158,7 +3302,8 @@ export function ChannelsPage() {
           pairings={pairings}
           onPairing={setPairing}
           onClose={() => setCreating(undefined)}
-          onCreated={() => {
+          onCreated={channel => {
+            setCreatedId(channel.id);
             reload();
             void defsRes.reload();
           }}

@@ -1,7 +1,9 @@
 import { createHash, webcrypto } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Channel, ChannelEvent, ChannelUndeliveredPart } from "@/lib/api";
-import { activityRows, rowAgentKey, slackAppMade, slackChannelMessageSeen, type ActivityRow } from "@/lib/channel-activity";
+import {
+  activityRows, rowAgentKey, slackAppMade, slackChannelMessageSeen, slackRejectingSignature, type ActivityRow,
+} from "@/lib/channel-activity";
 
 // The console tests run in jsdom, which doesn't implement SubtleCrypto.
 beforeAll(() => vi.stubGlobal("crypto", webcrypto));
@@ -85,6 +87,46 @@ describe("activityRows", () => {
     ]);
   });
 
+  it("delivers the first Telegram DM's reply while the second DM is still running", () => {
+    const events = [
+      received(1), started(2), received(6), started(7, "tg:6", "run_b"),
+      event(22, "turn", "completed", { detail: "run_a" }), send(23),
+    ];
+    expect(rows(events)).toMatchObject([
+      { runId: "run_b", outcome: "running", sent: 0 },
+      { runId: "run_a", outcome: "delivered", sent: 1 },
+    ]);
+    expect(rows([...events, event(24, "turn", "completed", { detail: "run_b" }), send(25)])).toMatchObject([
+      { runId: "run_b", outcome: "delivered", sent: 1 },
+      { runId: "run_a", outcome: "delivered", sent: 1 },
+    ]);
+  });
+
+  it("attaches the rate limit notice to the decision even when another DM arrived later", () => {
+    expect(rows([
+      received(1), received(2), started(3, "tg:2", "run_b"),
+      event(4, "inbound", "rate_limited", { eventId: "tg:1", conversation: "42", detail: "s1m" }), send(5),
+    ])).toMatchObject([
+      { runId: "run_b", outcome: "running", sent: 0 },
+      { eventId: "tg:1", outcome: "over_limit", sent: 1 },
+    ]);
+  });
+
+  it.each([
+    event(6, "turn", "failed", { detail: "run_a:timeout" }),
+    event(6, "turn", "failed", { eventId: "tg:1", detail: "quota: exhausted" }),
+    event(6, "turn", "cancelled", { detail: "run_a" }),
+    event(6, "turn", "empty_reply", { detail: "run_a" }),
+  ])("matches a send to the latest turn ending ($outcome, $detail) when both DMs have ended", ending => {
+    expect(rows([
+      received(1), started(2), received(3), started(4, "tg:3", "run_b"),
+      event(5, "turn", "completed", { detail: "run_b" }), ending, send(7),
+    ])).toMatchObject([
+      { runId: "run_b", outcome: "replying", sent: 0 },
+      { runId: "run_a", sent: 1 },
+    ]);
+  });
+
   it.each([
     ["completed", "replying"], ["failed", "run_failed"], ["cancelled", "no_reply"],
     ["input_required", "needs_input"], ["empty_reply", "no_reply"], ["unknown_run", "running"],
@@ -101,10 +143,36 @@ describe("activityRows", () => {
     ])).toMatchObject([{ outcome: "no_reply", sent: 1 }]);
   });
 
-  it("keeps needs_input until a subsequent send, including events within the same millisecond", () => {
+  it("counts a question card and keeps needs_input until the next turn event", () => {
     const waiting = [started(1), send(2), event(3, "turn", "input_required", { at: 2000, detail: "run_a:approval" })];
     expect(rows(waiting)).toMatchObject([{ outcome: "needs_input", sent: 1 }]);
-    expect(rows([...waiting, { ...send(4), at: 2000 }])).toMatchObject([{ outcome: "delivered", sent: 2 }]);
+    const withCard = [...waiting, { ...send(4, "sent", "42", "send:card"), at: 2000 }];
+    expect(rows(withCard)).toMatchObject([{ outcome: "needs_input", sent: 2 }]);
+    const resumed = [...withCard, event(5, "turn", "completed", { detail: "run_a" })];
+    expect(rows(resumed)).toMatchObject([{ outcome: "replying", sent: 2 }]);
+    expect(rows([...resumed, send(6)])).toMatchObject([{ outcome: "delivered", sent: 3 }]);
+    expect(rows([...withCard, event(5, "turn", "cancelled", { detail: "run_a" })])).toMatchObject([{ outcome: "no_reply", sent: 2 }]);
+    expect(rows([...withCard, event(5, "turn", "failed", { detail: "run_a:timeout" }), send(6)])).toMatchObject([
+      { outcome: "run_failed", detail: "timeout", sent: 3 },
+    ]);
+  });
+
+  it("keeps a question with its run when another DM arrives before the card", () => {
+    const events = [
+      received(1), started(2), received(3), started(4, "tg:3", "run_b"),
+      event(5, "turn", "input_required", { detail: "run_a:question" }), send(6, "sent", "42", "send:card"),
+      event(7, "turn", "completed", { detail: "run_a" }),
+    ];
+    expect(rows(events)).toMatchObject([
+      { runId: "run_b", outcome: "running", sent: 0 },
+      { runId: "run_a", outcome: "replying", sent: 1 },
+    ]);
+  });
+
+  it("counts a question that failed to send while the run still needs input", () => {
+    const waiting = [started(1), event(2, "turn", "input_required", { detail: "run_a:question" })];
+    expect(rows([...waiting, send(3, "failed")])).toMatchObject([{ outcome: "needs_input", undelivered: 1 }]);
+    expect(rows(waiting, [part("run_a")])).toMatchObject([{ outcome: "needs_input", undelivered: 1, attempts: 3 }]);
   });
 
   it("keeps access, rate limit and context decisions when the log starts after receipt", () => {
@@ -141,9 +209,30 @@ describe("activityRows", () => {
       event(8, "pairing", "rejected", { eventId: "unverified", detail: "unverified_sender" }),
     ])).toMatchObject([
       { kind: "pairing", at: 8000, result: "unverified", conversation: null },
-      { kind: "pairing", at: 5000, result: "wrong_code", conversation: "42" },
+      { kind: "message", at: 5000, outcome: "not_allowed", detail: "not_paired", conversation: "42" },
       { kind: "pairing", at: 2000, result: "paired", conversation: "42" },
       { kind: "message", at: 1000, outcome: "received", sent: 0 },
+    ]);
+  });
+
+  it("treats an email titled 'Start onboarding' as a message when it starts a run", () => {
+    const email = { ...channel, adapter: "email" as const };
+    const fields = { eventId: "mail-1", conversation: "sender@example.org" };
+    expect(activityRows(email, [
+      event(1, "inbound", "received", { ...fields, detail: "message" }),
+      event(2, "pairing", "no_match", { eventId: fields.eventId }),
+      started(3, fields.eventId, "run_mail", fields.conversation),
+      event(4, "turn", "completed", { detail: "run_mail" }), send(5, "sent", fields.conversation),
+    ], [])).toMatchObject([{ kind: "message", runId: "run_mail", outcome: "delivered", sent: 1 }]);
+  });
+
+  it("shows a wrong code when only a different message carries on", () => {
+    expect(rows([
+      received(1, "42", "command"), event(2, "pairing", "no_match", { eventId: "tg:1" }),
+      received(3), started(4, "tg:3", "run_b"),
+    ])).toMatchObject([
+      { kind: "message", outcome: "running" },
+      { kind: "pairing", result: "wrong_code", conversation: "42" },
     ]);
   });
 
@@ -173,7 +262,7 @@ describe("activityRows", () => {
 
   it.each([
     ["completed", "answered"], ["failed", "run_failed"], ["cancelled", "no_reply"],
-    ["queued", "running"], ["running", "running"], ["input_required", "running"],
+    ["queued", "started"], ["running", "started"], ["input_required", "started"],
   ])("parses HTTP status %s and derives the legacy agent from the logged conversation", async (status, outcome) => {
     const http: Channel = { ...channel, adapter: "http", scope: "shared" };
     const [row] = activityRows(http, [
@@ -181,6 +270,12 @@ describe("activityRows", () => {
     ], []);
     expect(row).toMatchObject({ kind: "message", runId: null, outcome, detail: status });
     expect(await rowAgentKey(http, row)).toBe("ch_team_channel-1_u_a_b");
+  });
+
+  it("shows started for an HTTP ?stream=1 request with only a queued run in the log", () => {
+    expect(activityRows({ ...channel, adapter: "http" }, [
+      event(1, "inbound", "run_started", { conversation: "shared", detail: "queued" }),
+    ], [])).toMatchObject([{ kind: "message", outcome: "started", detail: "queued" }]);
   });
 
   it("keeps rejections separate even without a delivery id, and records HTTP failures", () => {
@@ -256,6 +351,16 @@ describe("activityRows", () => {
 });
 
 describe("Slack setup", () => {
+  it("reports a bad signature until a later receipt or turn start, in any log order", () => {
+    const rejected = event(3, "inbound", "rejected", { detail: "invalid_signature" });
+    const unrelated = [send(8), event(9, "inbound", "rejected", { detail: "pending_credentials" })];
+    expect(slackRejectingSignature([])).toBe(false);
+    expect(slackRejectingSignature(unrelated)).toBe(false);
+    expect(slackRejectingSignature([...unrelated, rejected, received(1)])).toBe(true);
+    expect(slackRejectingSignature([received(4), rejected, ...unrelated])).toBe(false);
+    expect(slackRejectingSignature([rejected, ...unrelated, started(5)])).toBe(false);
+  });
+
   it.each(["received", "context_note", "access_denied", "rate_limited", "run_started"])("detects %s in C and G channels", outcome => {
     for (const conversation of ["C1", "G2"]) {
       expect(slackChannelMessageSeen([event(1, "inbound", outcome, { conversation })])).toBe(true);
@@ -284,12 +389,19 @@ describe("rowAgentKey", () => {
     ["email", "user", emailId, undefined], ["telegram", undefined, "42", "t:42:-"],
     ["telegram", "thread", "-42", "t:-42:-"], ["telegram", "thread", "-10042", undefined],
     ["telegram", "thread", "0", undefined], ["telegram", "user", "42x", undefined],
-    ["slack", undefined, "D1", "t:D1:-"], ["slack", "thread", "C1", undefined], ["slack", "thread", "G1", undefined],
+    ["slack", undefined, "D1", undefined], ["slack", "chat", "D1", "c:D1"],
+    ["slack", "shared", "D1", "s"], ["slack", "thread", "C1", undefined], ["slack", "thread", "G1", undefined],
     ["email", "thread", emailId, `t:${emailId}:-`], ["telegram", "key", "42", undefined],
   ];
   it.each(cases)("derives the key for %s scope %s conversation %s", async (adapter, scope, conversation, key) => {
     const [row] = rows([received(1, conversation)]);
     expect(await rowAgentKey({ ...channel, adapter, scope }, row)).toBe(key === undefined ? undefined : expectedKey(key));
+  });
+
+  it("leaves the agent unknown for a Slack DM run whose thread is missing from the log", async () => {
+    const slack: Channel = { ...channel, adapter: "slack", scope: "thread" };
+    const [row] = activityRows(slack, [started(1, "slack:D12:3.4", "run_d", "D12")], []);
+    expect(await rowAgentKey(slack, row)).toBeUndefined();
   });
 
   it("sanitises and truncates the thread for a channel without an adapter", async () => {

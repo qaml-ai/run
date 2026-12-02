@@ -2,7 +2,7 @@ import type { Channel, ChannelEvent, ChannelUndeliveredPart } from "@/lib/api";
 
 /** How a message ended, or what it is waiting for. */
 export type ActivityOutcome =
-  | "received" | "running" | "needs_input" | "replying" | "delivered" | "not_delivered"
+  | "received" | "started" | "running" | "needs_input" | "replying" | "delivered" | "not_delivered"
   | "no_reply" | "run_failed" | "answered" | "not_allowed" | "over_limit" | "context" | "refused";
 
 type PairingResult = "paired" | "wrong_code" | "unverified";
@@ -34,7 +34,8 @@ interface Group {
   firstId: number;
   lastId: number;
   row: ActivityRow;
-  inputRequired?: ChannelEvent;
+  /** Turn endings in log order, or the row's last event when it has no run. */
+  anchors: ChannelEvent[];
 }
 
 function logOrder(a: ChannelEvent, b: ChannelEvent): number {
@@ -53,24 +54,30 @@ function httpOutcome(status: string | null): ActivityOutcome {
     case "completed": return "answered";
     case "failed": return "run_failed";
     case "cancelled": return "no_reply";
-    default: return "running";
+    default: return "started";
   }
 }
+
+const afterPairingMiss = new Set([
+  "turn/run_started", "turn/failed", "inbound/access_denied", "inbound/rate_limited", "inbound/context_note", "inbound/dropped",
+]);
 
 /** Fold the events for one incoming message, including its run notifications. */
 function messageGroup(events: ChannelEvent[]): Group | undefined {
   let first: ChannelEvent | undefined;
-  let lastId = 0;
+  let last: ChannelEvent | undefined;
   let conversation: string | null = null;
   let runId: string | null = null;
   let outcome: ActivityOutcome = "received";
   let detail: string | null = null;
   let answer: "pending" | "answered" | "refused" | undefined;
   let pairing: PairingResult | undefined;
-  let inputRequired: ChannelEvent | undefined;
+  const turnEnds: ChannelEvent[] = [];
 
   for (const event of events) {
-    switch (`${event.type}/${event.outcome}`) {
+    const kind = `${event.type}/${event.outcome}`;
+    if (pairing === "wrong_code" && event.eventId && afterPairingMiss.has(kind)) pairing = undefined;
+    switch (kind) {
       case "inbound/received":
         if (event.detail === "action") answer = "pending";
         break;
@@ -111,20 +118,23 @@ function messageGroup(events: ChannelEvent[]): Group | undefined {
         detail = null;
         break;
       case "turn/failed":
+        turnEnds.push(event);
         outcome = "run_failed";
         detail = event.eventId ? event.detail : splitDetail(event.detail)[1];
         break;
       case "turn/completed":
+        turnEnds.push(event);
         // The worker also logs completed immediately after empty_reply.
         if (outcome !== "no_reply") outcome = "replying";
         break;
       case "turn/cancelled":
       case "turn/empty_reply":
+        turnEnds.push(event);
         outcome = "no_reply";
         break;
       case "turn/input_required":
+        turnEnds.push(event);
         outcome = "needs_input";
-        inputRequired = event;
         break;
       case "pairing/paired": pairing = "paired"; break;
       case "pairing/no_match": pairing = "wrong_code"; break;
@@ -134,17 +144,17 @@ function messageGroup(events: ChannelEvent[]): Group | undefined {
       default: continue;
     }
     first ??= event;
-    lastId = event.id;
+    last = event;
     conversation ??= event.conversation;
     if (event.type === "pairing" && event.conversation) conversation = event.conversation;
   }
-  if (!first || answer === "pending") return;
-  const base = { firstId: first.id, lastId };
+  if (!first || !last || answer === "pending") return;
+  const base = { firstId: first.id, lastId: last.id, anchors: [last] };
   const at = first.at;
   if (pairing) return { ...base, row: { kind: "pairing", key: `p:${first.id}`, at, conversation, result: pairing } };
   if (answer) return { ...base, row: { kind: "answer", key: `a:${first.id}`, at, result: answer } };
   return {
-    ...base, inputRequired,
+    ...base, anchors: runId ? turnEnds : base.anchors,
     row: {
       kind: "message", key: `m:${first.id}`, at, conversation, eventId: first.eventId,
       runId, outcome, detail, sent: 0, undelivered: 0, undeliveredState: null, attempts: null,
@@ -158,6 +168,22 @@ function configChange(previous: string | null | undefined, status: string | null
   if (previous === "active" && status === "disabled") return "turned_off";
   if (previous === "disabled" && status === "active") return disconnected ? "reconnected" : "turned_on";
   return "changed";
+}
+
+/** Match the latest anchor before the send. With no anchor, use the newest eligible row. */
+function groupForSend(candidates: Group[], send: ChannelEvent) {
+  let group: Group | undefined;
+  let anchor: ChannelEvent | undefined;
+  for (const candidate of candidates) {
+    if (candidate.row.at > send.at || candidate.firstId > send.id) continue;
+    group ??= candidate;
+    const prior = candidate.anchors.findLast(event => event.id < send.id);
+    if (prior && (!anchor || prior.id > anchor.id)) {
+      group = candidate;
+      anchor = prior;
+    }
+  }
+  return { group, anchor };
 }
 
 /** Outbound events have a conversation but no run id. Pairing notices also consume sends. */
@@ -176,22 +202,24 @@ function attachOutbound(groups: Group[], outbound: ChannelEvent[]) {
 
   for (const event of outbound) {
     if (!event.conversation) continue;
-    const group = byConversation.get(event.conversation)?.find(g => g.row.at <= event.at && g.firstId <= event.id);
+    const { group, anchor } = groupForSend(byConversation.get(event.conversation) ?? [], event);
     if (!group) continue;
     group.lastId = Math.max(group.lastId, event.id);
     const { row } = group;
     if (row.kind === "message") {
       if (event.outcome === "sent") {
         row.sent++;
-        if (row.outcome === "received" || row.outcome === "running" || row.outcome === "replying" ||
-          (row.outcome === "needs_input" && group.inputRequired && logOrder(group.inputRequired, event) < 0)) {
+        if (row.outcome === "received" || row.outcome === "running" ||
+          (row.outcome === "replying" && anchor?.outcome === "completed")) {
           row.outcome = "delivered";
         }
       } else {
         row.undelivered++;
-        row.outcome = "not_delivered";
-        row.detail = event.detail;
         row.undeliveredState = event.outcome === "uncertain" ? "uncertain" : "failed";
+        // A failed question card still belongs to the turn that asked for input.
+        if (anchor?.outcome === "input_required" && row.outcome !== "needs_input") continue;
+        if (row.outcome !== "needs_input") row.outcome = "not_delivered";
+        row.detail = event.detail;
       }
     } else if (row.kind === "proactive") {
       if (event.outcome !== "sent") {
@@ -253,7 +281,7 @@ export function activityRows(channel: Channel, events: ChannelEvent[], undeliver
       }
       continue;
     }
-    groups.push({ firstId: id, lastId: id, row });
+    groups.push({ firstId: id, lastId: id, row, anchors: [event] });
   }
 
   const messagesByRun = new Map<string, Extract<ActivityRow, { kind: "message" }>>();
@@ -272,7 +300,7 @@ export function activityRows(channel: Channel, events: ChannelEvent[], undeliver
     row.undeliveredState = part.state;
     if (row.undelivered === 0) {
       row.undelivered = 1;
-      row.outcome = "not_delivered";
+      if (row.outcome !== "needs_input") row.outcome = "not_delivered";
       row.detail = part.error;
     }
   }
@@ -296,6 +324,18 @@ export function slackChannelMessageSeen(events: ChannelEvent[]): boolean {
 /** Whether Slack checked the app's request URL. */
 export function slackAppMade(events: ChannelEvent[]): boolean {
   return events.some(e => e.type === "handshake" && e.outcome === "answered");
+}
+
+/** Whether Slack's latest receipt, run start or signature check shows a bad signature. */
+export function slackRejectingSignature(events: ChannelEvent[]): boolean {
+  let latest: ChannelEvent | undefined;
+  for (const event of events) {
+    const relevant = (event.type === "inbound" && event.outcome === "received") ||
+      (event.type === "turn" && event.outcome === "run_started") ||
+      (event.type === "inbound" && event.outcome === "rejected" && event.detail === "invalid_signature");
+    if (relevant && (!latest || logOrder(event, latest) > 0)) latest = event;
+  }
+  return latest?.outcome === "rejected";
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -331,7 +371,7 @@ export async function rowAgentKey(channel: Channel, row: ActivityRow): Promise<s
     case "user": return privateTelegram ? adapterAgentKey(id, `u:${conversation}`) : undefined;
     case "thread": {
       const telegramGroup = adapter === "telegram" && /^-[1-9]\d*$/.test(conversation) && !conversation.startsWith("-100");
-      if (privateTelegram || telegramGroup || adapter === "email" || (adapter === "slack" && conversation.startsWith("D"))) {
+      if (privateTelegram || telegramGroup || adapter === "email") {
         return adapterAgentKey(id, `t:${conversation}:-`);
       }
       return;
