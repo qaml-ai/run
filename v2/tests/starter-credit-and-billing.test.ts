@@ -775,8 +775,9 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
   const rest = await app.fetch(new Request("https://test/v2/billing", { headers }), env, ctx);
   assert.equal(rest.status, 200);
   const summary = await rest.json() as Record<string, unknown>;
-  assert.ok(summary.monthlyCapControl);
-  assert.ok(summary.autoTopUp);
+  const { monthlyCapControl, autoTopUp, ...ledger } = summary;
+  assert.ok(monthlyCapControl);
+  assert.deepEqual((autoTopUp as { available: boolean }).available, false);
   const callTool = async (name: string, args: Record<string, unknown>) => {
     const mcp = await app.fetch(new Request("https://test/v2/mcp", {
       method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
@@ -794,7 +795,7 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
   assert.equal(billing.starterCreditModel, STARTER_CREDIT_MODEL);
   assert.equal(billing.monthSpendUsd, 0.25);
   assert.equal(billing.defaultModel, STARTER_CREDIT_MODEL);
-  assert.deepEqual(billing, summary);
+  assert.deepEqual(billing, ledger);
 
   env.ALLOW_DEV_VAULT_SECRET = "1";
   const platform = env.DEFAULT_MODEL!;

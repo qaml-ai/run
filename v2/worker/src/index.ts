@@ -824,13 +824,19 @@ app.get("/v2/billing", async (c) => {
   assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   return c.json(await readBillingView(c.env, auth.tenantId, {
     limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
-  }));
+  }, true));
 });
 
-app.patch("/v2/billing", c => patchBilling(c.env, c.req.raw));
-app.post("/v2/billing/card", c => createCardSetup(c.env, c.req.raw));
-app.post("/v2/billing/card/sync", async c => c.json(await syncCard(c.env, c.req.raw)));
-app.delete("/v2/billing/card", async c => c.json(await removeCard(c.env, c.req.raw)));
+app.patch("/v2/billing", async c => {
+  if (c.env.STRIPE_AUTO_TOP_UP !== "on") {
+    const body = await c.req.raw.clone().json<Record<string, unknown>>().catch(() => null);
+    if (body?.monthlyCapUsd === undefined || body.autoTopUp !== undefined) return c.notFound();
+  }
+  return patchBilling(c.env, c.req.raw);
+});
+app.post("/v2/billing/card", c => c.env.STRIPE_AUTO_TOP_UP === "on" ? createCardSetup(c.env, c.req.raw) : c.notFound());
+app.post("/v2/billing/card/sync", async c => c.env.STRIPE_AUTO_TOP_UP === "on" ? c.json(await syncCard(c.env, c.req.raw)) : c.notFound());
+app.delete("/v2/billing/card", async c => c.env.STRIPE_AUTO_TOP_UP === "on" ? c.json(await removeCard(c.env, c.req.raw)) : c.notFound());
 app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
 app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
 

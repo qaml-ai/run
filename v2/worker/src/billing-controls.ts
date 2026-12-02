@@ -13,6 +13,7 @@ export const billingErrors = {
   billing_settings_unavailable: [503, "Billing settings aren't available on this account yet. Try again later today."],
   card_session_not_found: [404, "No card setup with that session on this account."],
   card_session_incomplete: [409, "Stripe hasn't finished saving this card yet."],
+  card_setup_superseded: [409, "A newer card setup replaced this one, so its card wasn't saved."],
   card_disputed: [409, "This card has a payment dispute, so auto top-up can't use it. Save a different card, or email support@camelai.com."],
   card_not_found: [404, "No card is saved."],
 } as const;

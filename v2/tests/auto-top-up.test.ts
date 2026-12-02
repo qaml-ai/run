@@ -3,12 +3,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { reviewCases } from "./fixtures/auto-top-up-review.ts";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 // Both the API and the fake Stripe HTTP server run locally in workerd. Its outbound fetch binding
 // connects only to the fake. No TCP listener, network permission or Stripe credentials are needed.
-test("saved cards, self-serve caps and automatic charges in workerd", { timeout: 120_000 }, t => {
+test("saved cards, self-serve caps and automatic charges in workerd", { timeout: 120_000 }, async t => {
   const root = fileURLToPath(new URL("..", import.meta.url));
   const dir = mkdtempSync(join(tmpdir(), "camelrun-auto-top-up-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -32,8 +33,14 @@ test("saved cards, self-serve caps and automatic charges in workerd", { timeout:
         (className="LegacyTenantDO",uniqueKey="legacy",enableSql=true),(className="LegacyTenantWithControlsDO",uniqueKey="legacy-with-controls",enableSql=true)],
       durableObjectStorage = (localDisk = "storage")
     ))]);`;
-  writeFileSync(join(dir, "test.capnp"), config);
-  const result = spawnSync(join(root, "node_modules/.bin/workerd"), ["test", "--experimental", "test.capnp", "api:default"], { cwd: dir, encoding: "utf8", timeout: 90_000 });
-  assert.equal(result.status, 0, result.error?.message ?? result.stderr + result.stdout);
-  assert.match(result.stderr + result.stdout, /PASS/);
+  for (const name of ["Existing billing behavior", ...Object.keys(reviewCases)]) {
+    await t.test(name, () => {
+      const selection = name === "Existing billing behavior" ? "" : `(name="BILLING_CASE",text="${name}"),`;
+      writeFileSync(join(dir, "test.capnp"), config.replace("bindings = [", "bindings = [" + selection));
+      const result = spawnSync(join(root, "node_modules/.bin/workerd"), ["test", "--experimental", "test.capnp", "api:default"],
+        { cwd: dir, encoding: "utf8", timeout: 90_000 });
+      assert.equal(result.status, 0, result.error?.message ?? result.stderr + result.stdout);
+      assert.match(result.stderr + result.stdout, /PASS/);
+    });
+  }
 });

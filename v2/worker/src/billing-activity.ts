@@ -133,7 +133,8 @@ export function readBillingActivity(
  * its 50 newest entries without nextCursor (unknown), and a cursor is refused, since that object would ignore it and
  * answer page one again.
  */
-export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }) {
+export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string },
+  includeControls = env.STRIPE_AUTO_TOP_UP === "on") {
   validateBillingLimit(input.limit);
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
@@ -146,6 +147,6 @@ export async function readBillingView(env: Env, tenantId: string, input: { limit
     return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
   });
   const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
-  const controls = await readBillingControls(env, tenantId, true);
+  const controls = includeControls ? await readBillingControls(env, tenantId, true) : undefined;
   return { ...summary, ...controls, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 }

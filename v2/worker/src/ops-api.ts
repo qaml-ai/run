@@ -1772,7 +1772,7 @@ export async function buildAccountDetail(
         Promise.resolve().then(() => getTenantStub(env, tenantId).getFundingHeadroom({})).catch(() => null),
         Promise.resolve().then(() => getTenantStub(env, tenantId).listOpsAudit(100)).catch(() => []),
         Promise.resolve().then(() => getTenantStub(env, tenantId).openBrowserSessions()).catch(() => null),
-        readBillingControls(env, tenantId, true).catch(() => null),
+        env.STRIPE_AUTO_TOP_UP === "on" ? readBillingControls(env, tenantId, true).catch(() => null) : null,
       ])
     : [null, [], null, undefined];
   let accountTenant: OpsHistoryTenant | undefined;
@@ -2263,6 +2263,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   });
 
   app.post("/v2/admin/ops/auto-top-up/resolve", async (c) => {
+    if (c.env.STRIPE_AUTO_TOP_UP !== "on") return c.notFound();
     requireAdmin(c.env, c.req.raw);
     const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; attemptId?: unknown; reason?: unknown };
     const tenantId = operatorTenantId(body?.tenantId);
@@ -2651,6 +2652,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
     }
+    if (c.env.STRIPE_AUTO_TOP_UP !== "on") delete body.autoTopUp;
     if (body.autoTopUp !== undefined && body.autoTopUp !== false) throw new ApiError(400, "invalid_request", "autoTopUp must be false.");
     if (body.autoTopUp === false) await readBillingControls(c.env, tenantId, false);
     const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
@@ -2708,7 +2710,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     }
 
     const updated = await tenant.updateTenantLimits({
-      autoTopUp: body.autoTopUp,
+      ...(body.autoTopUp === false && { autoTopUp: false }),
       tier: typeof body.tier === "string" ? body.tier : undefined,
       monthlyCapUsd,
       concurrencyLimit,

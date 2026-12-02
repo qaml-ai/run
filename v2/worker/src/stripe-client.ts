@@ -44,6 +44,11 @@ export async function stripeRequest(env: StripeEnv, path: string, body?: URLSear
         const { error } = await response.json() as StripeObject;
         const missingCard = error?.code === "resource_missing" && (path.startsWith("checkout/sessions/") || path.startsWith("customers/") ||
           error.param === "customer" || error.param === "payment_method" || (!error.param && path === "payment_intents"));
+        if (path === "checkout/sessions") {
+          if (error?.code === "resource_missing" && error.param === "customer") return { missingCustomer: true };
+          throw new Error("Stripe request failed");
+        }
+        if (error?.type === "idempotency_error") throw new Error("Stripe request failed");
         if (error?.type === "card_error" || missingCard) {
           const code = (v: unknown) => typeof v === "string" && /^[a-z0-9_]{1,80}$/.test(v) ? v : null;
           return { ok: false, httpStatus: response.status, type: code(error.type), code: code(error.code),

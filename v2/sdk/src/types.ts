@@ -117,6 +117,16 @@ export interface BillingPatch {
   confirm?: boolean;
 }
 
+export interface BillingChangeEffect {
+  monthlyCap?: { fromUsd: number; toUsd: number; direction: "raise" | "lower"; monthSpendUsd: number;
+    trailingDailyUsd: number; roomUsd: number; blocksNow: boolean; blocksInDays: number | null; resetsAt: string };
+  autoTopUp?: { maxChargeUsd: number; maxTopUps: number };
+  chargesNow?: { topUps: number; chargeUsd: number };
+  chargesNowUsd?: number;
+  inProgressTopUp?: { amountUsd: number; chargeUsd: number };
+  message: string;
+}
+
 export type BillingPause = "card_declined" | "insufficient_funds" | "authentication_required" | "card_expired" | "card_missing" | "needs_review" | "no_cap";
 export type BillingOffReason = "card_removed" | "refund" | "dispute" | "api_key" | "support";
 export interface BillingControls {
@@ -128,9 +138,9 @@ export interface BillingControls {
     available: boolean; enabled: boolean; status: "off" | "on" | "charging" | "capped" | "paused";
     thresholdUsd: number | null; amountUsd: number | null; chargeUsd: number | null;
     pausedReason?: BillingPause; pausedAt?: number; offReason?: BillingOffReason; offAt?: number;
-    charging?: { amountUsd: number; chargeUsd: number; since: number };
+    charging?: { amountUsd: number; chargeUsd: number; since: number; sentToStripe: boolean };
     lastCharge?: { amountUsd: number; chargeUsd: number; status: "succeeded" | "failed"; at: number };
-    /** Automatic credit in USD, including open reservations, for attempts created this UTC month. */
+    /** Automatic credit in USD, credited this UTC month plus all outstanding reservations, excluding fees. */
     monthCreditUsd: number;
     remainingThisMonth: { topUps: number; chargeUsd: number };
     card: { brand: string; last4: string; expMonth: number; expYear: number } | null;
