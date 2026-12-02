@@ -106,6 +106,7 @@ function environment(live: V1OpsHistoryTenant[] = [], media?: R2Bucket, registry
   const abuseReads:string[]=[];
   const env = {
     ADMIN_SECRET: "local-archive-test-admin",
+    OPS_REPORT_SOURCE: "live",
     VAULT_SECRET: "local-archive-test-vault",
     ...(media ? { MEDIA_BUCKET: media } : {}),
     TENANT_DO: {

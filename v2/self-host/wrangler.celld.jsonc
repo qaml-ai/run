@@ -14,6 +14,9 @@
   "compatibility_date": "2026-11-05",
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   "vars": {
+    // Cross-tenant ops reports wake every TenantDO ("live"); "d1" needs an OPS_DB D1 and the ops-rollup Workflow
+    // (docs/operations/self-host.md#ops-reports).
+    "OPS_REPORT_SOURCE": "live",
     "SIGNUP_MODE": "closed",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",

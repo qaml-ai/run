@@ -49,6 +49,7 @@ test("customer health counts a real account's runs, failed tool calls and errors
           ADMIN_SECRET: { type: "text", value: adminSecret },
           VAULT_SECRET: { type: "text", value: "customer-health-vault-secret-32-bytes!" },
           DEFAULT_MODEL: { type: "text", value: "mock/default" },
+          OPS_REPORT_SOURCE: { type: "text", value: "live" },
           TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "TenantDO" },
           AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
           VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },

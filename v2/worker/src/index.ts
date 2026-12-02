@@ -165,6 +165,8 @@ import {
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway };
 export { ChannelDO } from "./channels/channel-do.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
+export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
+import { scheduleOpsRollup } from "./ops-rollup.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -3093,8 +3095,9 @@ export default {
   ): Promise<void> {
     await processEventsQueueBatch(batch, env);
   },
-  // The canary and analytics alerts (`canary.ts`) every tick, and once an hour (the tick in the first quarter of the
-  // hour) the new-customer failure alert (`customer-health.ts`); only the production config has the cron trigger.
+  // The canary and analytics alerts (`canary.ts`) and the ops rollup (`ops-rollup.ts`) every tick, and once an hour
+  // (the tick in the first quarter of the hour) the new-customer failure alert (`customer-health.ts`); only the
+  // production config has the cron trigger.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const hourly = new Date(controller.scheduledTime).getUTCMinutes() < 15;
     await Promise.all([
@@ -3104,6 +3107,8 @@ export default {
           console.error(JSON.stringify({ event: "customer_attention_monitor_crashed", error: error instanceof Error ? error.message : String(error) }));
         })
         : undefined,
+      // The ops rollup: this slot's Workflow, unless reports read live.
+      scheduleOpsRollup(env, controller.scheduledTime),
     ]);
   },
 };

@@ -44,6 +44,7 @@ import {
   type AdminSource,
   type AdminSourceKind,
   type AdminSignals,
+  type AdminSnapshotInfo,
   type AdminSpendAccount,
   type AdminSpendDay,
   type AdminTopAgent,
@@ -75,6 +76,16 @@ import {
   type OpsHistoryTenant,
 } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
+import {
+  loadRollupTenants,
+  opsReportSource,
+  loadRollupRegistry,
+  readLatestRollupSlot,
+  readRollupSlot,
+  startOpsRollup,
+  type OpsRollupParams,
+} from "./ops-rollup.ts";
+import { durableTask, durableTaskId } from "./lib/durable-task.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
@@ -283,16 +294,76 @@ export async function collectTenants(
   });
 
   const live = settled.filter((item): item is HydratedTenant => item !== null);
-  const archive = await loadV1OpsHistory(env);
   return {
-    tenants: !archive?.tenants.length
-      ? live
-      : mergeV1OpsHistory(live, archive, lookbackDays, snapshotOpts)
-          .map((tenant) => hydrateTenant(env, tenant, staffDomains)),
+    tenants: await withV1History(env, live, lookbackDays, snapshotOpts, staffDomains),
     registeredCount: registry.length,
     failedCount,
   };
 }
+
+async function withV1History(
+  env: Env,
+  live: HydratedTenant[],
+  lookbackDays: number,
+  snapshotOpts: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number } | undefined,
+  staffDomains: Set<string>,
+): Promise<HydratedTenant[]> {
+  const archive = await loadV1OpsHistory(env);
+  return !archive?.tenants.length
+    ? live
+    : mergeV1OpsHistory(live, archive, lookbackDays, snapshotOpts).map((tenant) => hydrateTenant(env, tenant, staffDomains));
+}
+
+/**
+ * The tenants a cross-tenant report is computed from, and the clock to compute it in (`now`). From the D1 rollup
+ * (`ops-rollup.ts`, the default: no TenantDO is woken, `now` is the slot's as_of) or, with OPS_REPORT_SOURCE=live,
+ * from every TenantDO now. `windowDays`: the usage report's window (its agent and end-user counts).
+ */
+export async function collectReportTenants(
+  env: Env,
+  lookbackDays: number,
+  windowDays?: number,
+  source?: string,
+): Promise<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number; snapshot: AdminSnapshotInfo; now: number }> {
+  const staffDomains = getStaffDomains(env);
+  if (source !== undefined && source !== "live" && source !== "d1") {
+    throw new ApiError(400, "invalid_request", "`source` must be live or d1");
+  }
+  // `?source=live` asks for the fan-out once (to compare it with the rollup); the default is the configured source.
+  if ((source ?? opsReportSource(env)) === "live") {
+    const now = Date.now();
+    const win = windowDays !== undefined ? parseAdminWindow(windowDays, now) : undefined;
+    const got = await collectTenants(env, lookbackDays, win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom });
+    return {
+      ...got,
+      now,
+      snapshot: {
+        source: "live", as_of: new Date(now).toISOString(), slot: null, age_seconds: 0,
+        tenants: got.tenants.length, stale_tenants: 0, failed_tenants: got.failedCount,
+      },
+    };
+  }
+  const got = await loadRollupTenants(env, lookbackDays, windowDays);
+  const win = windowDays !== undefined ? parseAdminWindow(windowDays, got.asOf) : undefined;
+  const hydrated = got.tenants.map((tenant) => hydrateTenant(env, tenant, staffDomains));
+  return {
+    tenants: await withV1History(env, hydrated, lookbackDays, win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom }, staffDomains),
+    registeredCount: got.registeredCount,
+    failedCount: got.failedCount,
+    snapshot: got.snapshot,
+    now: got.asOf,
+  };
+}
+
+function reportJson<T extends object>(report: T, snapshot: AdminSnapshotInfo): T & { snapshot: AdminSnapshotInfo } {
+  return { ...report, snapshot };
+}
+
+const reportHeaders = (snapshot: AdminSnapshotInfo) => ({
+  "Cache-Control": "no-store",
+  "X-Ops-Report-Source": snapshot.source,
+  "X-Ops-Snapshot-At": snapshot.as_of,
+});
 
 function tenantActiveDays(t: HydratedTenant): Set<string> {
   const days = new Set<string>();
@@ -2235,9 +2306,48 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     return c.json(result, 200, { "Cache-Control": "no-store" });
   });
 
+  // The ops rollup (ops-rollup.ts): start a slot now, run one again, or read a slot's state.
+  app.post("/v2/admin/ops/rollup", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = (await c.req.json().catch(() => ({}))) as { slot?: unknown; rerun?: unknown };
+    if (body.slot !== undefined && typeof body.slot !== "string") {
+      return c.json({ error: "invalid_request", message: "`slot` must be a string" }, 400, { "Cache-Control": "no-store" });
+    }
+    if (body.rerun === true) {
+      if (typeof body.slot !== "string") {
+        return c.json({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400, { "Cache-Control": "no-store" });
+      }
+      const row = await readRollupSlot(c.env, body.slot);
+      if (!row) return c.json({ error: "slot_not_found" }, 404, { "Cache-Control": "no-store" });
+      // The same slot and clock under a new instance id: every write is an upsert, so the rows end the same.
+      const started = await startOpsRollup(c.env, { slot: row.slot, asOf: row.as_of, instanceSuffix: `rerun-${Date.now()}` });
+      return c.json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+    }
+    const started = await startOpsRollup(c.env, { slot: body.slot as string | undefined });
+    return c.json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+  });
+
+  app.get("/v2/admin/ops/rollup", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const slotName = c.req.query("slot");
+    const instance = c.req.query("instance");
+    const slot = slotName ? await readRollupSlot(c.env, slotName) : await readLatestRollupSlot(c.env);
+    const id = instance ?? (slot ? await durableTaskId("ops-rollup", slot.slot) : null);
+    const workflow = id ? await durableTask<OpsRollupParams>(c.env, "ops_rollup").status(id) : null;
+    return c.json({ slot, workflow }, 200, { "Cache-Control": "no-store" });
+  });
+
   app.get("/v2/admin/ops/tenants", async (c) => {
     requireAdmin(c.env, c.req.raw);
-    const registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+    let snapshot: AdminSnapshotInfo | undefined;
+    let registered: OpsRegisteredTenant[];
+    const source = c.req.query("source");
+    if (source !== undefined && source !== "live" && source !== "d1") throw new ApiError(400, "invalid_request", "`source` must be live or d1");
+    if ((source ?? opsReportSource(c.env)) === "d1") {
+      ({ tenants: registered, snapshot } = await loadRollupRegistry(c.env));
+    } else {
+      registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+    }
     const seen = new Set(registered.map((t) => t.tenantId));
     const extraIds = [
       ...(c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID ? [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID.trim()] : []),
@@ -2262,7 +2372,11 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
         updatedAt: profile?.createdAt ?? 0,
       });
     }
-    return c.json({ tenants }, 200, { "Cache-Control": "no-store" });
+    snapshot ??= {
+      source: "live", as_of: new Date().toISOString(), slot: null, age_seconds: 0,
+      tenants: tenants.length, stale_tenants: 0, failed_tenants: 0,
+    };
+    return c.json({ tenants, snapshot }, 200, reportHeaders(snapshot));
   });
 
   app.post("/v2/admin/ops/register-tenant", async (c) => {
@@ -2337,15 +2451,15 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/growth", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const { tenants } = await collectTenants(c.env, Math.max(Number(days) * 2, ADMIN_COHORT_WEEKS * 7 + 14));
-    return c.json(buildGrowth(tenants, days), 200, { "Cache-Control": "no-store" });
+    const { tenants, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, ADMIN_COHORT_WEEKS * 7 + 14), undefined, c.req.query("source"));
+    return c.json(reportJson(buildGrowth(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/acquisition", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants }, liveGrants, r2Sources, archive] = await Promise.all([
-      collectTenants(c.env, Math.max(Number(days), 90)),
+    const [{ tenants, snapshot, now }, liveGrants, r2Sources, archive] = await Promise.all([
+      collectReportTenants(c.env, Math.max(Number(days), 90), undefined, c.req.query("source")),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
       loadAllSignupSources(c.env),
       loadV1OpsHistory(c.env),
@@ -2353,54 +2467,48 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const sources = mergeV1SignupSources(r2Sources, archive, liveRegs);
     const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(buildAcquisition(tenants, grants, days, sources), 200, { "Cache-Control": "no-store" });
+    return c.json(reportJson(buildAcquisition(tenants, grants, days, sources, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/usage", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const now = Date.now();
-    const win = parseAdminWindow(days, now);
-    const [{ tenants }, liveGrants, archive] = await Promise.all([
-      collectTenants(c.env, Number(days) * 2 + 2, {
-        currentFromMs: win.from,
-        currentUntilMs: win.until,
-        previousFromMs: win.previousFrom,
-      }),
+    const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
+      collectReportTenants(c.env, Number(days) * 2 + 2, parseAdminWindow(days).days, c.req.query("source")),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
       loadV1OpsHistory(c.env),
     ]);
     const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(buildUsage(tenants, grants, days, now), 200, { "Cache-Control": "no-store" });
+    return c.json(reportJson(buildUsage(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/revenue", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const { tenants } = await collectTenants(c.env, Math.max(Number(days) * 2, 370));
-    return c.json(buildRevenue(tenants, days), 200, { "Cache-Control": "no-store" });
+    const { tenants, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 370), undefined, c.req.query("source"));
+    return c.json(reportJson(buildRevenue(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/health", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const { tenants, registeredCount, failedCount } = await collectTenants(c.env, Math.max(Number(days) * 2, 70));
-    const report = await buildHealth(c.env, tenants, registeredCount, failedCount, days);
-    return c.json(report, 200, { "Cache-Control": "no-store" });
+    const { tenants, registeredCount, failedCount, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 70), undefined, c.req.query("source"));
+    const report = await buildHealth(c.env, tenants, registeredCount, failedCount, days, now);
+    return c.json(reportJson(report, snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/mcp", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants }, liveGrants, archive] = await Promise.all([
-      collectTenants(c.env, Math.max(Number(days), 90)),
+    const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
+      collectReportTenants(c.env, Math.max(Number(days), 90), undefined, c.req.query("source")),
       listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
       loadV1OpsHistory(c.env),
     ]);
     const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(buildMcp(tenants, grants, days), 200, { "Cache-Control": "no-store" });
+    return c.json(reportJson(buildMcp(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/account", async (c) => {
@@ -2601,19 +2709,19 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.get("/v2/admin/ops/product-signals", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const timeZone = c.req.query("time_zone") ?? ADMIN_TIME_ZONE;
-    const today = dateInTimeZone(Date.now(), timeZone);
+    const { tenants, snapshot, now } = await collectReportTenants(c.env, 370, undefined, c.req.query("source"));
+    const today = dateInTimeZone(now, timeZone);
     const start = c.req.query("start_date") ?? today;
     const end = c.req.query("end_date") ?? today;
-    const { tenants } = await collectTenants(c.env, 370);
-    return c.json(buildSignals(tenants, start, end, timeZone), 200, { "Cache-Control": "no-store" });
+    return c.json(reportJson(buildSignals(tenants, start, end, timeZone, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.get("/v2/admin/ops/activity-trend", async (c) => {
     requireAdmin(c.env, c.req.raw);
     const days = Number(c.req.query("days") ?? ADMIN_TREND_DAYS);
     const endDate = c.req.query("end_date") ?? undefined;
-    const { tenants } = await collectTenants(c.env, ADMIN_TREND_MAX_DAYS + 7);
-    return c.json(buildActivityTrend(tenants, days, endDate), 200, { "Cache-Control": "no-store" });
+    const { tenants, snapshot, now } = await collectReportTenants(c.env, ADMIN_TREND_MAX_DAYS + 7, undefined, c.req.query("source"));
+    return c.json(reportJson(buildActivityTrend(tenants, days, endDate, now), snapshot), 200, reportHeaders(snapshot));
   });
 
   app.post("/v2/admin/ops/report", (c) => {

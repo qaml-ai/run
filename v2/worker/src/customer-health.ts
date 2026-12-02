@@ -23,6 +23,7 @@ import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
 import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
 import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
 import { ApiError, type Env } from "./types.ts";
+import { loadRollupCustomerHealth, opsReportSource } from "./ops-rollup.ts";
 
 const DAY_MS = 86_400_000;
 const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
@@ -519,6 +520,13 @@ export function registerCustomerHealthRoutes(app: Hono<{ Bindings: Env }>): void
     }
     const days = intParam(c.req.query("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
     const limit = intParam(c.req.query("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
-    return c.json(await buildNewCustomers(c.env, days, limit), 200, { "Cache-Control": "no-store" });
+    // The list reads the hourly ops rollup (ops-rollup.ts) unless reports read live, or `source=live` asks once.
+    const source = c.req.query("source");
+    if (source !== undefined && source !== "live" && source !== "d1") throw new ApiError(400, "invalid_request", "`source` must be live or d1");
+    if ((source ?? opsReportSource(c.env)) === "d1") {
+      const report = await loadRollupCustomerHealth(c.env, days, limit);
+      return c.json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "d1", "X-Ops-Snapshot-At": report.snapshot!.as_of });
+    }
+    return c.json(await buildNewCustomers(c.env, days, limit), 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "live" });
   });
 }

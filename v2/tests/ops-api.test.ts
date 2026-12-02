@@ -49,6 +49,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: ADMIN_KEY,
+        OPS_REPORT_SOURCE: "live",
         VAULT_SECRET,
         OPS_INTERNAL_DOMAINS: "camelai.com,qaml.ai",
         CAMELFS_URL: camelfsUrl,

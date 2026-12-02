@@ -797,7 +797,7 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
       if (specifier === "cloudflare:workers") {
         return {
           url: `data:text/javascript,${encodeURIComponent(`
-            export class DurableObject {
+            export class WorkflowEntrypoint {} export class DurableObject {
               constructor(ctx, env) { this.ctx = ctx; this.env = env; }
             }
             export class WorkerEntrypoint {

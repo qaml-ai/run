@@ -65,6 +65,8 @@ export class CamelfsBlobGateway extends runtime.CamelfsBlobGateway {
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
 export { BrowserShimSessionDO } from "./browser-sessions.ts";
+// The ops rollup Workflow, for a runtime with Workflows and D1 (docs/operations/self-host.md#ops-reports).
+export { OpsRollupWorkflow } from "../worker/src/ops-rollup-workflow.ts";
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {

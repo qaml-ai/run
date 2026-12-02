@@ -308,3 +308,14 @@ repositories live in camelfsd's data directory rather than R2.
 ## Not covered
 
 - Backups. State lives in DO SQLite and R2; there's no export tool.
+
+## Ops reports
+
+The cross-tenant ops reports read a D1 rollup by default (`OPS_REPORT_SOURCE=d1`, see
+[Ops rollup (D1)](deploy-your-own-cloudflare.md#ops-rollup-d1)). The self-host configs set
+`OPS_REPORT_SOURCE=live`: each report reads every tenant's Durable Object, which is fine for a few tenants. Under
+`wrangler dev`, Miniflare runs D1 and Workflows locally, so the rollup works there too: add the `OPS_DB` and
+`OPS_ROLLUP_WORKFLOW` bindings from `v2/worker/wrangler.example.jsonc` (the self-host entry exports `OpsRollupWorkflow`), run
+`npx wrangler d1 migrations apply OPS_DB --local -c self-host/wrangler.jsonc`, set `OPS_REPORT_SOURCE=d1`,
+and start a slot with `POST /v2/admin/ops/rollup` (wrangler dev runs no cron
+unless started with `--test-scheduled`). Plain workerd has neither D1 nor Workflows: keep `live`.

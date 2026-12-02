@@ -141,6 +141,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
+        OPS_REPORT_SOURCE: "live",
         VAULT_SECRET,
         CAMELFS_URL: upstreamUrl,
         CAMELFS_DEV_TOKEN: "dev-token",

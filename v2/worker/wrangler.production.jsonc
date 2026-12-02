@@ -10,6 +10,8 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
+    "OPS_REPORT_SOURCE": "d1",
     // The public hostnames, primary first (OAuth resource aliases, scan login, hosted MCP docs).
     "PUBLIC_HOSTNAMES": "run.camelai.com,agents.camelai.dev",
     // Staff email domains: exempt from new-tenant quotas, staff in ops.
@@ -51,6 +53,19 @@
   // Long-term analytics (v2/docs/ANALYTICS_LONG_TERM.md): once the Basin Pipelines stream exists, add
   //   "pipelines": [{ "binding": "ANALYTICS_PIPELINE", "stream": "<stream id>" }],
   // and the var "ANALYTICS_PIPELINE_ENABLED": "true". Until then only Analytics Engine (3 months) is written.
+  // The ops rollup (src/ops-rollup.ts, v2/docs/OPS_ROLLUP.md): cross-tenant ops reports read this D1, filled by the
+  // Workflow below from the 15-minute cron. Its migrations are applied by .github/workflows/deploy.yml before the deploy.
+  "d1_databases": [
+    {
+      "binding": "OPS_DB",
+      "database_name": "camelrun-v2-prod-ops",
+      "database_id": "675a63a1-3af8-4ee5-ad2f-7b99dc3a922a",
+      "migrations_dir": "migrations/ops"
+    }
+  ],
+  "workflows": [
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-prod-ops-rollup", "class_name": "OpsRollupWorkflow" }
+  ],
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",
