@@ -281,8 +281,8 @@ export function toolDifferences(subject: string, agent: Json, drops: Drop[]): To
       subject,
       kind: "skill",
       status: "needs_action",
-      detail: `custom skill ${String(s.skill_id)} is referenced by id; its content is not copied from Anthropic`,
-      next_step: "Upload it with PUT /v2/skills/<slug> and reference that slug from the agent",
+      detail: `custom skill ${String(s.skill_id)} is referenced by id; its content is not copied from Anthropic, so sessions of this agent are refused until the reference is replaced`,
+      next_step: "Upload the skill's files with POST /anthropic/v1/skills (client.skills.create), then update the agent's skills to the new skill id",
       docs: DOCS.skills,
     });
   }

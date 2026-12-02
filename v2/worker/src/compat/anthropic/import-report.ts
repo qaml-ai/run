@@ -189,8 +189,8 @@ export const NOT_MOVED: NotMovedNote[] = [
   },
   {
     what: "skills",
-    detail: "Anthropic prebuilt skills are dropped; custom skills are referenced by id and their content is not copied.",
-    next_step: "Upload each skill with PUT /v2/skills/<skill id> (SKILL.md as markdown, plus its files).",
+    detail: "Anthropic prebuilt skills are dropped; custom skills are referenced by their Anthropic id and their content is not copied (sessions of such an agent are refused until the reference is replaced).",
+    next_step: "Upload each skill's files with POST /anthropic/v1/skills (client.skills.create), then update the agent's skills to the new skill id.",
     docs: DOCS.skills,
   },
 ];
@@ -278,7 +278,7 @@ export class ReportBuilder {
       `Tools: review ${this.tools.filter((t) => t.status !== "honoured").length} tool, permission or networking difference(s) (see tools).`,
       `Packages: install ${this.items.filter((i) => i.kind === "environment" && i.status === "needs_action").length} environment(s)' packages in the session or the system prompt.`,
       "Schedules and deployments: recreate them with POST /v2/agents/cma_<session id>/schedules.",
-      "Memory stores and skills: write memories to /workspace/MEMORY.md, upload skills with PUT /v2/skills/<id>.",
+      "Memory stores and skills: write memories to /workspace/MEMORY.md, upload skills with POST /anthropic/v1/skills and point the agents at the new ids.",
       `Then try each session: ${sessionsReady.filter((s) => s.ready_to_use).length} of ${sessionsReady.length} are ready to use now (sessions_ready).`,
     ];
 

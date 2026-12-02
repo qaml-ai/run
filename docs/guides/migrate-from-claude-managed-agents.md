@@ -63,7 +63,9 @@ key.
   (`camelrun_agent_key`, the `x-camelrun-run-id` header) for tracing.
 - Tools: the `agent_toolset_20260401` toolset (bash, read, write, edit, glob, grep, web_fetch, web_search), MCP
   servers with `mcp_toolset`, custom tools your code runs, and `permission_policy: always_ask` on any of them.
-- Custom skills, as camelRun skills you upload with `PUT /v2/skills/:slug` and reference by slug.
+- The Skills API for custom skills (`client.skills`): create, list, retrieve, delete and versions. Agents reference
+  them as `{ type: "custom", skill_id, version }`, pinned or `latest`; a camelRun skill slug (`PUT /v2/skills/:slug`)
+  works as a `skill_id` too.
 - Anthropic-style errors, so the SDK raises its usual exceptions.
 
 Behind the facade each session is an ordinary camelRun agent with the key `cma_<session id>`. You can use every
@@ -214,8 +216,10 @@ Nothing runs on a schedule after the import. Recreate each one with
 
 ### Skills
 
-Anthropic prebuilt skills are dropped, and custom skills keep only their id. Upload each with
-`PUT /v2/skills/<slug>` (its `SKILL.md` as `markdown`, plus its files) and reference the slug from the agent.
+Anthropic prebuilt skills are dropped, and custom skills keep only their Anthropic id, so new sessions of such an
+agent are refused until you replace it. Upload each skill's files with `client.skills.create` against camelRun (the
+same `SKILL.md` and files), then update the agent's `skills` to the new `skill_id`. Skill files must be UTF-8 text,
+512 KiB in all.
 
 ### Networking
 
@@ -238,7 +242,7 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **No vaults, memory stores, Skills API, deployments, multi-agent configs, outcomes or self-hosted
+- **No vaults, memory stores, prebuilt skills, deployments, multi-agent configs, outcomes or self-hosted
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
 - **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
   `system.message` events. Files the agent writes are not in the Files API; read them from its repo.

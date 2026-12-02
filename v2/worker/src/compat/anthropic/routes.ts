@@ -84,6 +84,8 @@ import {
   type PendingInput,
 } from "./mapping.ts";
 import { environmentWorkspace, sessionWorkspace } from "./workspace.ts";
+import { mountSkillRoutes, resolveSkillRefs, type SkillDeps } from "./skills.ts";
+import { getSkillStore } from "../../skills.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
@@ -373,6 +375,24 @@ async function check<T>(fn: () => T | Promise<T>): Promise<Checked<T>> {
 function unwrap<T>(r: Checked<T>): T {
   if (!r.ok) throw r.error;
   return r.value;
+}
+
+function skillDeps(cma: Cma): SkillDeps {
+  return { tenant: cma.tenant, v2: (method, path, body) => v2(cma, method, path, body) };
+}
+
+/** What resolving an agent's `skills` reads: facade skills, and whether a camelRun skill of a given slug exists. */
+function skillRefDeps(cma: Cma) {
+  return {
+    tenant: cma.tenant,
+    camelSkillExists: async (slug: string) => {
+      try {
+        return (await getSkillStore(cma.env).getSkill(cma.auth.tenantId, slug)) !== null;
+      } catch {
+        return false; // not a valid slug, so no such skill
+      }
+    },
+  };
 }
 
 /** Calls one of the worker's own `/v2` routes as the same tenant credential. */
@@ -1756,6 +1776,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const body = await readJson(c);
     const now = new Date().toISOString();
     const agent = { ...buildAgent(cma.env, body, null), id: newId("agent"), version: 1, created_at: now, updated_at: now, archived_at: null };
+    await resolveSkillRefs(skillRefDeps(cma), (agent as Json).skills);
     await putAgent(cma, agent);
     return c.json(redactAgentForRead(agent));
   }));
@@ -1786,6 +1807,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       throw new CompatError(409, "invalid_request_error", `Agent is at version ${String(doc.agent.version)}, not ${String(body.version)}`);
     }
     const next = buildAgent(cma.env, body, doc.agent);
+    if (body.skills !== undefined) await resolveSkillRefs(skillRefDeps(cma), next.skills);
     if (!agentChanged(next, doc.agent)) return c.json(redactAgentForRead(doc.agent));
     const now = new Date().toISOString();
     const agent = { ...next, id: doc.agent.id, version: (doc.agent.version as number) + 1, created_at: doc.agent.created_at, updated_at: now, archived_at: null };
@@ -1955,8 +1977,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const network = sessionNetwork(env, snapshot);
     const workspace = sessionWorkspace(env);
     const sandbox = environmentSandbox(((env.config ?? {}) as Json));
+    // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
+    const skillSlugs = await resolveSkillRefs(skillRefDeps(cma), snapshot.skills);
     const config = {
-      ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) }),
+      ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized), skills: skillSlugs }),
       ...(network ? { network } : {}),
       ...(workspace ? { workspace } : {}),
       ...(sandbox ? { sandbox } : {}),
@@ -2370,8 +2394,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     await deleteFile(cma.env, cma.tenant, cma.auth.tenantId, id);
     return c.json({ id, type: "file_deleted" });
   }));
-  app.all("/v1/skills", unsupported("the Skills API (use PUT /v2/skills/:slug; reference skills as type 'custom')"));
-  app.all("/v1/skills/*", unsupported("the Skills API (use /v2/skills)"));
+  // Skills: writes take a full-access key, as /v2/skills does (each version is a camelRun tenant skill).
+  mountSkillRoutes(app, { route, read: READ, write: "*", deps: skillDeps });
   app.all("/v1/deployments", unsupported("deployments"));
   app.all("/v1/deployments/*", unsupported("deployments"));
   app.all("/v1/deployment_runs", unsupported("deployment runs"));

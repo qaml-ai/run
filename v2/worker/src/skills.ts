@@ -356,8 +356,8 @@ export async function normalizeAndValidateSkill(
   if (name.length > 160) {
     throw new ApiError(400, "invalid_skill", "Skill `name` must be at most 160 characters");
   }
-  if (description.length > 1000) {
-    throw new ApiError(400, "invalid_skill", "Skill `description` must be at most 1000 characters");
+  if (description.length > 1024) {
+    throw new ApiError(400, "invalid_skill", "Skill `description` must be at most 1024 characters (as Anthropic's SKILL.md limit)");
   }
 
   const tags = input.tags !== undefined ? normalizeSkillTags(input.tags) : normalizeSkillTags(fm.tags);

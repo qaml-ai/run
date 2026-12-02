@@ -355,8 +355,12 @@ const ANTHROPIC_DEFAULT_EFFORT: Record<string, string> = {
 const anthropicDefaultEffort = (id: string): string | undefined =>
   id.includes("/") || !id.startsWith("claude-") ? undefined : (ANTHROPIC_DEFAULT_EFFORT[id] ?? "high");
 
-/** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
-export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentUpsertInput {
+/**
+ * A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body.
+ * `opts.skills`: the camelRun skill slugs of the agent's `skills` (`resolveSkillRefs` in skills.ts, which reads the
+ * tenant's Skills API objects); without it each `skill_id` is taken as a camelRun slug.
+ */
+export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: string[] }): AgentUpsertInput {
   const builtins = new Set<BuiltinSuite>();
   const builtinTools = new Set<string>();
   const approvalRequired: string[] = [];
@@ -454,7 +458,7 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
     approvalRequired: [...new Set(approvalRequired)],
     tools,
     mcpServers,
-    skills: ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),
+    skills: opts.skills ?? ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),
     queue: { mode: "each", windowMs: 0 },
   };
   const level = effort ?? anthropicDefaultEffort(String(model.id));
