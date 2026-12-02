@@ -8,7 +8,7 @@ import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { deliverWebhookMessage } from "./webhooks.ts";
+import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
@@ -155,12 +155,21 @@ export interface RepoRecord {
 export interface WebhookView {
   id: string;
   url: string;
-  events: string[];
+  events: string[] | null;
   enabled: boolean;
   createdAt: number;
   lastDelivery?: WebhookDelivery | null;
   lastSuccessAt?: number | null;
   consecutiveFailures?: number;
+}
+
+/** A stored `events_json` through `storedWebhookEvents`; JSON that does not parse is unusable too (V2-L20). */
+function readWebhookEvents(json: string): string[] | null {
+  try {
+    return storedWebhookEvents(JSON.parse(json));
+  } catch {
+    return null;
+  }
 }
 
 /** A webhook's latest delivery attempt as `GET /v2/webhooks` reports it (V2-L12). `error` is a fixed code, never text. */
@@ -4622,14 +4631,14 @@ export class TenantDO extends DurableObject<Env> {
 
   async createWebhook(input: {
     url: string;
-    events?: string[];
+    events?: unknown;
     secret?: string;
   }): Promise<WebhookView & { secret: string }> {
     this.requireProfile();
+    const events = parseWebhookEvents(input.events);
     const id = randomId("wh", 8);
     const secret = input.secret?.trim() || randomId("whsec", 16);
     const sealedSecret = await sealSecret(secret, vaultSecret(this.env));
-    const events = input.events && input.events.length > 0 ? input.events : ["*"];
     const createdAt = Date.now();
 
     this.ctx.storage.sql.exec(
@@ -4663,7 +4672,7 @@ export class TenantDO extends DurableObject<Env> {
     return rows.map((r) => ({
       id: r.id,
       url: r.url,
-      events: JSON.parse(r.events_json) as string[],
+      events: readWebhookEvents(r.events_json),
       enabled: Boolean(r.enabled),
       createdAt: r.created_at,
       lastDelivery: r.last_delivery_json === null ? null : JSON.parse(r.last_delivery_json) as WebhookDelivery,
@@ -4699,20 +4708,25 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async listEnabledWebhookTargets(): Promise<WebhookTargetRecord[]> {
-    if (!this.readProfileOrNull()) return [];
+    const profile = this.readProfileOrNull();
+    if (!profile) return [];
     const rows = this.ctx.storage.sql
       .exec<{ id: string; url: string; events_json: string; sealed_secret: string; last_delivery_at: number | null; last_success_at: number | null }>(
         `SELECT id, url, events_json, sealed_secret, last_delivery_at, last_success_at FROM webhooks WHERE enabled = 1`,
       )
       .toArray();
-    return rows.map((r) => ({
-      id: r.id,
-      url: r.url,
-      events: JSON.parse(r.events_json) as string[],
-      sealedSecret: r.sealed_secret,
-      lastDeliveryAt: r.last_delivery_at,
-      lastSuccessAt: r.last_success_at,
-    }));
+    const targets: WebhookTargetRecord[] = [];
+    for (const r of rows) {
+      const events = readWebhookEvents(r.events_json);
+      // Left out, not sent as []: an older AgentDO or Worker delivering from this list reads [] as every event.
+      if (events === null) {
+        console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: r.id, tenantId: profile.id });
+        continue;
+      }
+      targets.push({ id: r.id, url: r.url, events, sealedSecret: r.sealed_secret,
+        lastDeliveryAt: r.last_delivery_at, lastSuccessAt: r.last_success_at });
+    }
+    return targets;
   }
 
   async deleteWebhook(webhookId: string): Promise<boolean> {

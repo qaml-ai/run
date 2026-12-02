@@ -158,6 +158,7 @@ import {
   createWebhookRecord,
   deleteWebhookRecord,
   listWebhookRecords,
+  parseWebhookEvents,
   processEventsQueueBatch,
 } from "./webhooks.ts";
 
@@ -2448,10 +2449,11 @@ app.post("/v2/webhooks", async (c) => {
   assertTenantScope(auth);
   const body = (await c.req.json()) as {
     url: string;
-    events?: string[];
+    events?: unknown;
     secret?: string;
   };
   assertSafeWebhookUrl(body.url, c.env);
+  body.events = parseWebhookEvents(body.events);
   const created = await createWebhookRecord(c.env, auth.tenantId, body);
   return c.json(created, 201);
 });

@@ -37,7 +37,7 @@ export function parseRetryAfterMs(headerValue: string | null, now = Date.now()):
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
-  input: { url: string; events?: string[]; secret?: string },
+  input: { url: string; events?: unknown; secret?: string },
 ): Promise<WebhookView & { secret: string }> {
   assertSafeWebhookUrl(input.url, env);
   return getTenantStub(env, tenantId).createWebhook(input);
@@ -116,9 +116,38 @@ export async function processEventsQueueBatch(
  */
 export const OPT_IN_WEBHOOK_EVENTS: ReadonlySet<string> = new Set(["usage.tool_recorded"]);
 
+const INVALID_EVENTS = 'events must be an array of event type strings, such as ["run.completed"]. Leave it out to get every event.';
+
+function isEventType(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** `events` as POST /v2/webhooks takes it (V2-L20): absent, null or [] is every event; else non-empty strings, kept as sent. */
+export function parseWebhookEvents(value: unknown): string[] {
+  if (value == null) return ["*"];
+  if (!Array.isArray(value)) throw new ApiError(400, "invalid_request", INVALID_EVENTS);
+  for (const entry of value) {
+    if (!isEventType(entry)) throw new ApiError(400, "invalid_request", INVALID_EVENTS);
+  }
+  return value.length ? value : ["*"];
+}
+
+/**
+ * A stored `events` as delivery reads it. Rows from before V2-L20 can hold anything: a string is the one type it names,
+ * an array keeps its non-empty strings, and anything else (or an array with none) is null: that webhook gets nothing.
+ */
+export function storedWebhookEvents(value: unknown): string[] | null {
+  if (isEventType(value)) return [value];
+  if (!Array.isArray(value)) return null;
+  const events = value.filter(isEventType);
+  return events.length || !value.length ? events : null;
+}
+
 /** Whether an endpoint subscribed to `events` gets `eventType` (`agent.run.completed` and `run_completed` name `run.completed`). */
-export function webhookSubscribes(events: string[] | undefined, eventType: string): boolean {
-  const subscribed = events?.length ? events : ["*"];
+export function webhookSubscribes(events: unknown, eventType: string): boolean {
+  const list = events === undefined ? [] : storedWebhookEvents(events);
+  if (list === null) return false;
+  const subscribed = list.length ? list : ["*"];
   const norm = (s: string) => s.replace(/^agent\./, "").replaceAll(".", "_");
   if (subscribed.some((s) => s === eventType || norm(s) === norm(eventType))) return true;
   return !OPT_IN_WEBHOOK_EVENTS.has(eventType) && subscribed.includes("*");
@@ -147,7 +176,13 @@ export async function deliverWebhookMessage(
   // retry (a 429's Retry-After). Every send is awaited, so each result is recorded.
   let first: { error: unknown } | undefined;
   const sendOne = async (hook: (typeof hooks)[number]) => {
-      if (!webhookSubscribes(hook.events, item.eventType)) return;
+      const events = hook.events === undefined ? [] : storedWebhookEvents(hook.events);
+      if (events === null) {
+        console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: hook.id,
+          tenantId: item.tenantId, eventId: item.eventId, eventType: item.eventType });
+        return;
+      }
+      if (!webhookSubscribes(events, item.eventType)) return;
       const startedAt = Date.now();
       const record = (status: number | null, error: WebhookDeliveryResult["error"]) => {
         const at = Date.now();
