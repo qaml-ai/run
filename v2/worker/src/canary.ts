@@ -242,7 +242,7 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
     ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
   ]);
   for (const r of results) {
-    recordCamelRunAnalytics(env.ANALYTICS, {
+    recordCamelRunAnalytics(env, {
       event: "canary_check",
       tenantId,
       agentId: `canary:${r.check}`,

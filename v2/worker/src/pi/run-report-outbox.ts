@@ -121,7 +121,7 @@ export async function deliverRunReports(
     const code = (error as { code?: unknown } | null)?.code;
     errorCode = isMissingRpcMethod(error, "reportRunStates") ? "missing_method" : typeof code === "string" ? code : undefined;
   }
-  recordCamelRunAnalytics(env.ANALYTICS, {
+  recordCamelRunAnalytics(env, {
     event: "run_report_flush", tenantId: cfg.tenantId, agentId: cfg.id,
     status: failed ? "error" : "completed", errorCode, durationMs: Date.now() - start, itemCount: rows.length,
   });

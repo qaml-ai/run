@@ -172,6 +172,31 @@
       "note": "Workers Analytics Engine dataset for run analytics"
     },
     {
+      "name": "ANALYTICS_PIPELINE",
+      "kind": "binding",
+      "binding": "pipeline",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "Basin Pipelines stream: a long-term copy of every ANALYTICS point, into an Iceberg table in R2 (v2/docs/ANALYTICS_LONG_TERM.md). Used only with ANALYTICS_PIPELINE_ENABLED=true"
+    },
+    {
+      "name": "ANALYTICS_PIPELINE_ENABLED",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "analytics",
+      "default": "false",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#long-term-analytics",
+      "note": "true: send each Analytics Engine point to ANALYTICS_PIPELINE too (best effort: a failed send is counted, logged and never blocks)"
+    },
+    {
       "name": "AI",
       "kind": "binding",
       "binding": "ai",

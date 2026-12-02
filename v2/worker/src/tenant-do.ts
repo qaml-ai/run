@@ -1756,7 +1756,7 @@ export class TenantDO extends DurableObject<Env> {
     console.error(JSON.stringify({ event: "model_cost_unresolved", tenantId, refId, model, reason }));
     if (this.env.ANALYTICS) {
       try {
-        recordCamelRunAnalytics(this.env.ANALYTICS, {
+        recordCamelRunAnalytics(this.env, {
           event: "model_cost_unresolved", tenantId, agentId: "", model, errorCode: "model_cost_unresolved", errorSummary: `${refId}: ${reason}`,
         });
       } catch {}
@@ -6803,7 +6803,7 @@ export class TenantDO extends DurableObject<Env> {
    * always, and for an operator tenant an `ops.funding_blocked` alert at most once an hour.
    */
   async noteFundingBlocked(input: { tenantId: string; code: string; message: string; model?: string; billing: "platform" | "byok"; surface: string }): Promise<{ alerted: boolean }> {
-    recordCamelRunAnalytics(this.env.ANALYTICS, {
+    recordCamelRunAnalytics(this.env, {
       event: "funding_blocked",
       tenantId: input.tenantId,
       agentId: `funding:${input.surface}`,
