@@ -27,6 +27,7 @@ from ._types import (
     ToolDefinition,
     WebhookEndpoint,
     WebhookEvent,
+    WebhookTestResult,
     WhileRunning,
 )
 from ._webhooks import DEFAULT_TOLERANCE_SECONDS, verify_webhook
@@ -272,8 +273,22 @@ class Webhooks:
     def list(self) -> List[WebhookEndpoint]:
         return cast(List[WebhookEndpoint], b.unwrap_list(self._client._request("GET", "/v2/webhooks"), "webhooks"))
 
+    def update(
+        self,
+        webhook_id: str,
+        *,
+        url: Optional[str] = None,
+        events: Optional[Sequence[str]] = None,
+        enabled: Optional[bool] = None,
+    ) -> WebhookEndpoint:
+        body = b.compact({"url": url, "events": list(events) if events is not None else None, "enabled": enabled})
+        return cast(WebhookEndpoint, self._client._request("PATCH", f"/v2/webhooks/{b.seg(webhook_id)}", json=body))
+
     def delete(self, webhook_id: str) -> Dict[str, Any]:
         return cast(Dict[str, Any], self._client._request("DELETE", f"/v2/webhooks/{b.seg(webhook_id)}"))
+
+    def test(self, webhook_id: str) -> WebhookTestResult:
+        return cast(WebhookTestResult, self._client._request("POST", f"/v2/webhooks/{b.seg(webhook_id)}/test"))
 
     @staticmethod
     def verify(

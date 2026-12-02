@@ -5,6 +5,10 @@
 - `agents.upsert(key, ..., create_only=True)` sends `If-None-Match: *`: it only creates, and raises a `412`
   `CamelRunError` (`agent_exists`) when the key is taken, changing nothing.
   A server from before this option (an older self-hosted deploy) ignores the header and upserts.
+- `webhooks.update(webhook_id, url=, events=, enabled=)` changes or pauses a webhook (`enabled=False`), and
+  `webhooks.test(webhook_id)` sends it one signed `webhook.test` event and returns `{"delivery": ...}`.
+  `WebhookEndpoint` gains `lastDelivery`, `lastSuccessAt` and `consecutiveFailures`; new `WebhookDelivery` and
+  `WebhookTestResult`.
 
 ## 2.0.0
 

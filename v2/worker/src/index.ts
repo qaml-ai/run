@@ -165,6 +165,8 @@ import {
   deleteWebhookRecord,
   listWebhookRecords,
   parseWebhookEvents,
+  sendWebhookTest,
+  updateWebhookRecord,
   processEventsQueueBatch,
 } from "./webhooks.ts";
 import { isDeadLetterQueue, processDeadLetterBatch } from "./events-dlq.ts";
@@ -2526,6 +2528,20 @@ app.get("/v2/webhooks", async (c) => {
   assertTenantScope(auth);
   const webhooks = await listWebhookRecords(c.env, auth.tenantId);
   return c.json({ webhooks });
+});
+
+app.patch("/v2/webhooks/:id", async (c) => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth);
+  const body = await c.req.json().catch(() => null);
+  return c.json(await updateWebhookRecord(c.env, auth.tenantId, c.req.param("id"), body));
+});
+
+app.post("/v2/webhooks/:id/test", async (c) => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth);
+  const delivery = await sendWebhookTest(c.env, auth.tenantId, c.req.param("id"));
+  return c.json({ delivery });
 });
 
 app.delete("/v2/webhooks/:id", async (c) => {

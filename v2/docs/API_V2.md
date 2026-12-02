@@ -567,7 +567,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/moderations/images`: raw `image/jpeg` or `image/png` body (up to 5 MiB). Wraps OpenAI `omni-moderation-latest` fail-closed and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (repo-local skill folders such as `.agents/skills/*/SKILL.md` are not supported: nothing reads them; upload them with `PUT /v2/skills/:slug`), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
-- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
+- `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
+  `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - `events` must be an array of event type strings, none blank, kept as sent (V2-L20). Anything else is
     `400 invalid_request` and nothing is created. Webhooks created before this check can hold a string or an array
     with other entries: delivery reads a string as the one type it names, keeps an array's non-blank strings, and
@@ -581,6 +582,27 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     10 seconds), `redirect` (redirects are not followed), `invalid_webhook_url` (the URL was refused) or `network`. A
     non-2xx that is not retried (a 4xx other than 429) now shows here too. Only the latest attempt is kept: every
     failure is recorded, and a webhook that keeps working has its success recorded at most once a minute.
+  - `PATCH /v2/webhooks/:id` (V2-L19) takes `{ url?, events?, enabled? }`, at least one; a field left out is
+    unchanged. `url` and `events` are checked as on create (`400 invalid_webhook_url`, `400 invalid_request`) and
+    `enabled` is a boolean. `secret` is refused (`400 invalid_request`): for a new secret, delete the webhook and add it
+    again. Returns the webhook as `GET /v2/webhooks` lists it. `404 not_found` for an unknown id.
+    - `enabled: false` pauses the webhook. Every delivery attempt checks it, so from then on it gets no events,
+      retries of earlier events included, and an event that skipped it is not sent to it later. `enabled: true`
+      resumes it, and an event still waiting to be sent or being retried at that moment can then reach it.
+    - A different `url` resets `lastDelivery`, `lastSuccessAt` and `consecutiveFailures` to `null`, `null` and `0`:
+      they described the old URL, and a delivery to the old URL still in flight is not recorded (for up to a day
+      after a deploy, one sent by an agent still on older code can be). Retries of earlier events go to the new URL.
+      The secret stays the same. `events` and `enabled` leave the delivery status alone.
+    - `503 webhook_update_unavailable`, with nothing changed, while the account's runtime is still updating after a
+      deploy (up to a day).
+  - `POST /v2/webhooks/:id/test` (V2-L19) sends one `webhook.test` event to that webhook only, paused or not and
+    whatever its `events`: the same envelope, headers and signature as other events, a new `id`, and
+    `data: { webhookId }`. One attempt with no retry, the same URL checks, 10-second limit and no redirects. Returns
+    `200 { delivery }`, `delivery` in the `lastDelivery` shape with `attempt: 1`, whether the endpoint accepted it or
+    not: a failed delivery is `ok: false` with its `status` and `error`, not an API error. The result also becomes the
+    webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
+    effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
+    `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source: "catalog" }`. It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.

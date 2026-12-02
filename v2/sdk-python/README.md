@@ -136,7 +136,7 @@ same function.
 | `agent.fork(key=None, at_seq=None)` / `.delete()` | lifecycle |
 | `client.runs.create(input, model=None, instructions=None, output_schema=None, tools=None)` | `POST /v2/runs` |
 | `client.decisions.decide(input, choices, instructions=None, model=None)` | `POST /v2/decisions` |
-| `client.webhooks.create(url, events=None, secret=None)` / `.list()` / `.delete(id)` / `.verify(...)` | webhooks |
+| `client.webhooks.create(url, events=None, secret=None)` / `.list()` / `.update(id, url=None, events=None, enabled=None)` / `.delete(id)` / `.test(id)` / `.verify(...)` | webhooks; `enabled=False` pauses one, `test` sends one signed `webhook.test` event |
 
 Results are plain dicts typed with `TypedDict`s (`RunRecord`, `AgentSummary`, `AgentEvent`,
 `HistoryMessage`, `DecisionResult`, `WebhookEvent`, `Model`, ...) using the API's camelCase keys.
