@@ -7,6 +7,9 @@ Claude Managed Agents compatible. Any model. Runs on Cloudflare or on your own s
 
 [Website](https://run.camelai.com) · [Quickstart](docs/quickstart.md) · [Concepts](docs/concepts.md) · [API](v2/docs/API_V2.md) · [Pricing](docs/pricing.md)
 
+**[Try the hosted version at run.camelai.com →](https://run.camelai.com/console)** Sign up, get an API key and run an
+agent in a minute. Nothing to deploy.
+
 </div>
 
 ---
