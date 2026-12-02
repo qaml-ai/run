@@ -382,6 +382,59 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     assert.equal(beta, "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01");
   });
 
+  /**
+   * The effort a Managed Agents agent runs at is the effort Anthropic runs it at: the level it names (xhigh and max
+   * included, never lowered to high), else the model's own default (Sonnet 5.5: high; Opus 5.5 and Haiku 5.5: medium).
+   * Thinking is adaptive in every case. The effort is the mid-conversation marker after the user message; the top-level
+   * `output_config.effort` stays `low` (pi-ai keeps it fixed in the cached prefix, and every marker overrides it).
+   */
+  const effortTurn = async (model: unknown) => {
+    const agent = await cma.beta.agents.create({ name: "effort", model: model as never, system: SYSTEM, tools: [] });
+    const body = await cmaTurn(agent);
+    return {
+      marker: body.messages.filter((m) => m.role === "system"),
+      thinking: (body as { thinking?: unknown }).thinking,
+      topLevel: (body as { output_config?: unknown }).output_config,
+    };
+  };
+  for (const [label, model, effort] of [
+    ["Sonnet 5.5, effort xhigh", { id: "claude-sonnet-5-5", effort: { type: "xhigh" } }, "xhigh"],
+    ["Sonnet 5.5, effort max", { id: "claude-sonnet-5-5", effort: "max" }, "max"],
+    ["Sonnet 5.5, no effort (its default, high)", "claude-sonnet-5-5", "high"],
+    ["Opus 5.5, no effort (its default, medium)", "claude-opus-5-5", "medium"],
+    ["Haiku 5.5, no effort (its default, medium)", { id: "claude-haiku-5-5" }, "medium"],
+    ["Opus 5.5, effort high", { id: "claude-opus-5-5", effort: { type: "high" } }, "high"],
+  ] as const) {
+    await t.test(`Managed Agents effort: ${label} runs at ${effort}, adaptive thinking`, async () => {
+      const got = await effortTurn(model);
+      assert.deepEqual(got.marker, [{ role: "system", content: [], output_config: { effort } }]);
+      assert.deepEqual(got.thinking, { type: "adaptive", display: "summarized", block_binding: { prefix_mismatch_behavior: "drop_block" } });
+      assert.deepEqual(got.topLevel, { effort: "low" });
+    });
+  }
+
+  await t.test("Managed Agents: a structured-output field on an agent or session is refused, never dropped", async () => {
+    const refused = async (p: Promise<unknown>) => {
+      const err = await p.then(() => assert.fail("expected a 400"), (e: unknown) => e as { status?: number; message?: string });
+      assert.equal(err.status, 400);
+      return String(err.message);
+    };
+    const format = { format: { type: "json_schema", schema: { type: "object" } } };
+    assert.match(
+      await refused(cma.beta.agents.create({ name: "json", model: "claude-sonnet-5-5", system: SYSTEM, output_config: format } as never)),
+      /Not supported by the camelRun Managed Agents compatibility API: agent\.output_config \(structured output/,
+    );
+    assert.match(
+      await refused(cma.beta.agents.create({ name: "json", model: { id: "claude-sonnet-5-5", output_config: format }, system: SYSTEM } as never)),
+      /agent\.model\.output_config/,
+    );
+    const agent = await cma.beta.agents.create({ name: "json", model: "claude-sonnet-5-5", system: SYSTEM });
+    assert.match(
+      await refused(cma.beta.sessions.create({ agent: agent.id, environment_id: env.id, output_format: { type: "json_schema" } } as never)),
+      /session\.output_format/,
+    );
+  });
+
   // ---- OpenAI Agents ----
   const oai = new OpenAI({ baseURL: `${base}/openai/v1`, apiKey: key, maxRetries: 0 });
   const oaiTurn = (agent: { id: string }, environment: { type: "none" } | { type: "openai_hosted" } = { type: "none" }) =>

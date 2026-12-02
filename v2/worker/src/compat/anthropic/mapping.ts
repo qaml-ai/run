@@ -331,12 +331,23 @@ export function camelModelFor(modelId: string, route: boolean | ModelRoute): str
   return ref;
 }
 
+/** A Managed Agents effort level → the camelRun thinking level that sends that same effort to the Messages API. */
 const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
   low: "low",
   medium: "medium",
   high: "high",
-  xhigh: "high",
-  max: "high",
+  xhigh: "xhigh",
+  max: "max",
+};
+
+/**
+ * Anthropic's default effort for a model whose default is not `high`, which is what an agent with no `effort` runs at
+ * on Managed Agents (and on the Messages API with `output_config.effort` left out). camelRun without a level sends
+ * `high`, every other current model's default, so only these need one set.
+ */
+const ANTHROPIC_DEFAULT_EFFORT: Record<string, string> = {
+  "claude-opus-5-5": "medium",
+  "claude-haiku-5-5": "medium",
 };
 
 /** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
@@ -415,7 +426,12 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
     skills: ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),
     queue: { mode: "each", windowMs: 0 },
   };
-  if (effort && EFFORT_TO_THINKING[effort]) out.thinkingLevel = EFFORT_TO_THINKING[effort];
+  const level = effort ?? ANTHROPIC_DEFAULT_EFFORT[String(model.id)];
+  if (level !== undefined) {
+    const thinking = EFFORT_TO_THINKING[level];
+    if (!thinking) throw invalid(`model.effort: unknown level '${level}' (expected low, medium, high, xhigh or max)`);
+    out.thinkingLevel = thinking;
+  }
   return out;
 }
 

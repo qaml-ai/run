@@ -205,8 +205,8 @@ Prices are the one-shot tools': Chromium $0.12 per browser-hour, metered to the 
 $0 while Cloudflare has not priced it; your own browser $0 (you pay your vendor). A session is billed at the price when
 it opened (the rate is kept on the session), so a price change never reprices a session that is already open.
 
-- **Chromium**: from the start and end Browser Run records for the session, idle time included, so close sessions you
-  are done with.
+- **Chromium**: the time it was open, idle time included, from asking Browser Run for the browser to telling it to
+  close, so close sessions you are done with.
 - **Kitesurf**: only while connected. Its browser is torn down after 30 s without a browser call and between turns,
   then rebuilt; each connection is a span from connect to teardown, and the session is billed on their sum, not on the
   wall time it was open.
@@ -217,8 +217,10 @@ A session's `usage.tool_recorded` event (and its settlement note) says how it cl
 settles when the session closes: a `browser_close` the
 agent calls joins that run's usage (`browserCalls`, `browserMs`, `browserUsd`); a close outside a run (the idle
 reaper, an ephemeral session at run end, agent delete) is the agent's own settlement on the account, never added to
-another run that happens to be active. If Browser Run has not reported the end after a few minutes,
-the measured wall time is billed and logged as `browser_session_ms_measured`.
+another run that happens to be active. A Chromium session is billed at its close, on camelRun's measured time, so a
+`browser_close` is on that run's usage and receipt at once. Browser Run reports its own start and end for the session
+only minutes later: camelRun compares the two then (logged as `browser_session_reconciled`, or
+`browser_session_unreconciled` when Browser Run never reports the end) and charges nothing more.
 
 ## Deploying into your own Cloudflare account
 

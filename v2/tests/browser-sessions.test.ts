@@ -4,7 +4,7 @@ import type { BrowserUsage } from "../worker/src/browser.ts";
 import { exactOrigin, parseRunBrowserCredentials, validateCredentialRecordUpsert, type OriginCredential } from "../worker/src/browser-session/origin-credentials.ts";
 import type { SessionDriver } from "../worker/src/browser-session/drivers.ts";
 import { kitesurfDriver } from "../worker/src/browser-session/drivers.ts";
-import { BrowserSessionManager, diffSnapshot, type ActionContext, type BrowserSessionSettings, type SessionBill } from "../worker/src/browser-session/manager.ts";
+import { BrowserSessionManager, SESSION_LIMITS, diffSnapshot, type ActionContext, type BrowserSessionSettings, type SessionBill } from "../worker/src/browser-session/manager.ts";
 import { pageCall, pageOpOf, seedStorageScript } from "../worker/src/browser-session/page-helper.ts";
 import { Redactor } from "../worker/src/browser-session/redact.ts";
 import { executeSessionTool, formatOutcome } from "../worker/src/browser-session/tools.ts";
@@ -44,7 +44,8 @@ interface Harness {
   settings: BrowserSessionSettings;
   files: Map<string, string>;
   records: Map<string, OriginCredential>;
-  clock: { skew: number };
+  /** `at` fixes the clock (exact billed times); otherwise it is real time plus `skew`. */
+  clock: { skew: number; at?: number };
   releases: string[];
   reaps: number[];
   recorded: { times: { startTime?: number; endTime?: number } | null };
@@ -58,7 +59,7 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
   const settings: BrowserSessionSettings = { provider: engine === "cdp" ? "cdp" : "cloudflare", ...(engine !== "cdp" ? { engine } : {}), ...opts.settings };
   const files = new Map<string, string>([["fixtures/cv.pdf", Buffer.from("%PDF-1.4 fake").toString("base64")]]);
   const records = new Map<string, OriginCredential>();
-  const clock = { skew: 0 };
+  const clock: Harness["clock"] = { skew: 0 };
   const releases: string[] = [];
   const reaps: number[] = [];
   const recorded: Harness["recorded"] = { times: null };
@@ -77,7 +78,7 @@ function harness(opts: { persistent?: boolean; engine?: "chromium" | "kitesurf" 
   const manager = new BrowserSessionManager({
     sql: nodeSqlStorage(),
     env: { VAULT_SECRET: "browser-session-test-vault-secret-32b", BROWSER: undefined as never },
-    now: () => Date.now() + clock.skew,
+    now: () => clock.at ?? Date.now() + clock.skew,
     settings: () => settings,
     driver: async (provider, eng) => driver(provider, eng),
     credentialRecord: async (name) => records.get(name) ?? null,
@@ -125,8 +126,9 @@ function refOf(text: string, name: string): string {
 }
 
 describe("browser sessions: lifecycle", () => {
-  it("opens with a start URL, snapshots with refs, closes, bills on Browser Run's recorded times", async () => {
+  it("opens with a start URL, snapshots with refs, closes, and bills the session's measured time at its close", async () => {
     const h = harness();
+    h.clock.at = 1_000_000;
     const opened = await h.manager.open({ url: "https://app.test/login", viewport: { width: 1024, height: 700 } }, ctx);
     assert.match(opened.summary, /Opened browser session/);
     assert.equal(opened.session.engine, "chromium");
@@ -139,7 +141,7 @@ describe("browser sessions: lifecycle", () => {
     assert.equal(list.sessions.length, 1);
     assert.equal(list.sessions[0]!.status, "open");
 
-    h.recorded.times = { startTime: 1_000, endTime: 61_000 };
+    h.clock.at = 1_060_000;
     const closed = await executeSessionTool(h.manager, "browser_close", {}, ctx);
     assert.match((closed.content[0] as { text: string }).text, /Closed browser session/);
     assert.equal(h.releases.length, 1);
@@ -147,16 +149,50 @@ describe("browser sessions: lifecycle", () => {
     assert.equal(await code(h.manager.snapshot(opened.session.id, ctx, {})), "browser_session_closed");
   });
 
-  it("waits for Browser Run's end time, then bills the measured wall time only after it never comes", async () => {
+  it("bills at close, in the closing run, without waiting for Browser Run's recorded end time", async () => {
     const h = harness();
+    h.clock.at = 5_000_000;
     const o = await h.manager.open({}, ctx);
-    await h.manager.closeByTool(o.session.id, {});
-    assert.equal(h.usage.length, 0, "billing waits for Browser Run's recorded end time");
-    h.clock.skew = 10 * 60_000;
-    for (let i = 0; i < 6; i++) await h.manager.reap();
-    assert.equal(h.usage.length, 1);
-    assert.equal(h.usage[0]!.usage.engine, "chromium");
-    assert.ok((h.usage[0]!.usage.browserMsUsed ?? -1) >= 0);
+    h.clock.at = 5_002_138;
+    // Browser Run has not recorded the end yet (it reports it minutes later in production).
+    await h.manager.closeByTool(o.session.id, {}, "run_1");
+    assert.deepEqual(h.usage.map((u) => [u.ref, u.runId, u.usage.browserMsUsed]), [[`session:${o.session.id}`, "run_1", 2_138]]);
+  });
+
+  it("reconciles with Browser Run's recorded time later and never charges again", async () => {
+    /** Closes one session at 10 s measured, then runs the reconcile alarm until nothing is pending. */
+    const reconcile = async (reportAfter: number | null) => {
+      const h = harness();
+      h.clock.at = 5_000_000;
+      await h.manager.open({ name: "s" }, ctx);
+      h.clock.at = 5_010_000;
+      await h.manager.closeByTool("s", {}, "run_1");
+      assert.equal(h.usage.length, 1, "billed at its close");
+      const logs: string[] = [];
+      const { log, warn } = console;
+      console.log = (line: unknown) => void logs.push(String(line));
+      console.warn = (line: unknown) => void logs.push(String(line));
+      try {
+        for (let i = 0; i < SESSION_LIMITS.pendingBillAttempts + 2; i++) {
+          // Browser Run's record, a little longer than camelRun measured, appears after `reportAfter` attempts.
+          if (reportAfter !== null && i >= reportAfter) h.recorded.times = { startTime: 1_000, endTime: 11_400 };
+          h.clock.at += SESSION_LIMITS.pendingBillRetryMs * (i + 1);
+          await h.manager.reap();
+        }
+        await h.manager.closeAll("agent_deleted");
+      } finally {
+        console.log = log;
+        console.warn = warn;
+      }
+      assert.equal(h.usage.length, 1, "a late Browser Run record charges nothing more");
+      assert.equal(h.usage[0]!.usage.browserMsUsed, 10_000);
+      assert.deepEqual(h.manager.store.duePendingBills(Number.MAX_SAFE_INTEGER), [], "nothing is left to reconcile");
+      return logs.flatMap((l) => { try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; } })
+        .filter((e) => typeof e.event === "string" && /^browser_session_(un)?reconciled$/.test(e.event));
+    };
+    assert.deepEqual(await reconcile(2), [{ event: "browser_session_reconciled", sessionId: "s", engine: "chromium", billedMs: 10_000, recordedMs: 10_400, deltaMs: 400 }]);
+    const never = await reconcile(null);
+    assert.deepEqual(never.map((e) => [e.event, e.billedMs]), [["browser_session_unreconciled", 10_000]]);
   });
 
   it("caps open sessions per agent with a clear error, and names sessions", async () => {
@@ -171,29 +207,31 @@ describe("browser sessions: lifecycle", () => {
 
   it("keeps sessions across runs by default, closes opt-in ephemeral ones at run end, and reaps idle ones as the agent's own bill", async () => {
     const h = harness();
+    h.clock.at = 1_000_000;
     await h.manager.open({ name: "temp", ephemeral: true }, ctx);
     await h.manager.open({ name: "kept", idleTimeoutSeconds: 60 }, ctx);
     assert.equal(h.manager.store.get("kept")?.ephemeral, false, "ephemeral defaults to false");
-    h.recorded.times = { startTime: 1_000, endTime: 31_000 };
+    h.clock.at = 1_030_000;
     await h.manager.onRunSettled("run_1");
     assert.deepEqual(h.manager.store.listOpen().map((s) => s.id), ["kept"]);
     // The next run (a chat's next message) finds the session still open.
     const next = await h.manager.snapshot("kept", { runId: "run_2", callId: "c2" }, {});
     assert.equal(next.session.id, "kept");
-    h.clock.skew = 61_000;
+    h.clock.at = 1_030_000 + 61_000;
     await h.manager.reap();
     assert.deepEqual(h.manager.store.listOpen(), []);
     assert.equal(h.manager.store.get("kept")?.closeReason, "idle_timeout");
     assert.ok(h.reaps.length > 0, "the reap alarm is armed");
     // Closed outside a run (run end, idle reaper): billed with no run, as the agent's own settlement.
     assert.deepEqual(h.usage.map((u) => u.runId), [null, null]);
-    assert.ok(h.usage.every((u) => u.usage.browserMsUsed === 30_000));
+    assert.deepEqual(h.usage.map((u) => [u.ref, u.usage.browserMsUsed]), [["session:temp", 30_000], ["session:kept", 91_000]]);
   });
 
   it("bills an explicit browser_close to the run it was called in", async () => {
     const h = harness();
+    h.clock.at = 1_000_000;
     await h.manager.open({}, ctx);
-    h.recorded.times = { startTime: 1_000, endTime: 6_000 };
+    h.clock.at = 1_005_000;
     await executeSessionTool(h.manager, "browser_close", {}, { runId: "run_7", callId: "c" });
     assert.deepEqual(h.usage.map((u) => [u.runId, u.usage.browserMsUsed]), [["run_7", 5_000]]);
   });
@@ -225,19 +263,20 @@ describe("browser sessions: lifecycle", () => {
     assert.equal(h.usage.length, 4, "each session is billed once");
   });
 
-  it("carries the identity and close reason through a bill that waits for Browser Run, billing it once", async () => {
+  it("bills an idle-reaped session at its close with the opening run's identity, once, whatever Browser Run reports later", async () => {
     const h = harness();
+    h.clock.at = 1_000_000;
     await h.manager.open({ name: "w", idleTimeoutSeconds: 30 }, ctx);
-    h.clock.skew = 31_000;
+    h.clock.at = 1_031_000;
     await h.manager.reap();
-    assert.equal(h.usage.length, 0, "the bill waits for Browser Run's recorded end time");
+    assert.equal(h.usage.length, 1, "billed when the reaper closed it");
     h.recorded.times = { startTime: 1_000, endTime: 21_000 };
-    h.clock.skew = 31_000 + 60_000;
+    h.clock.at += 60_000;
     await h.manager.reap();
     await h.manager.reap();
     await h.manager.closeAll("agent_deleted");
     assert.equal(h.usage.length, 1);
-    assert.equal(h.usage[0]!.usage.browserMsUsed, 20_000);
+    assert.equal(h.usage[0]!.usage.browserMsUsed, 31_000);
     assert.deepEqual(bare(h.usage[0]!.bill), { runId: null, ownerRunId: "run_1", identity: { actor: "actor-of-run_1", context: { thread: "t1" } }, closedBy: "idle", usdPerHour: 0.12 });
   });
 
