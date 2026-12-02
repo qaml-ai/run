@@ -92,6 +92,12 @@ function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpe
 
 const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
 
+/**
+ * The agent a channel's test panel runs on: `ch_<channel>_console-test_<hash>` (adapterAgentKey in
+ * v2/worker/src/channels/agents.ts, for the conversation key "console-test").
+ */
+export const isChannelTestAgent = (key: string) => /^ch_.+_console-test(?:_[0-9a-f]{10})?$/.test(key);
+
 /** Agents a person made, for "start from an agent": channel conversations (`ch_…`) are left out. */
 export const ownAgents = (agents: AgentSummary[] | undefined) => (agents ?? []).filter(agent => !agent.key.startsWith("ch_"));
 
@@ -695,6 +701,8 @@ export function DefinitionsPage() {
   const usedBy = useMemo(() => {
     const agents = new Map<string, UsedByAgent[]>();
     for (const agent of agentsRes.data?.agents ?? []) {
+      // A channel's "Send a test message" makes an agent of its own; it isn't something the definition is used by.
+      if (isChannelTestAgent(agent.key)) continue;
       if (agent.definition) agents.set(agent.definition, [...(agents.get(agent.definition) ?? []), { id: agent.id, key: agent.key }]);
     }
     const channels = new Map<string, string[]>();
