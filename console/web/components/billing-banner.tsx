@@ -1,7 +1,10 @@
-import { ChevronRight, Info, TriangleAlert } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Money } from "@/components/money";
+import { ChevronRight, Info, Loader2, TriangleAlert } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
-import { type Billing } from "@/lib/api";
+import { type AutoTopUp, type AutoTopUpOff, type AutoTopUpPause, type Billing } from "@/lib/api";
+import { autoTopUpOf, capReached, cardName, nextMonthStart, PAUSES } from "@/lib/billing";
 import { formatUsd } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -91,9 +94,12 @@ export function daysLeft(billing: Billing, amount: number, now = Date.now()): nu
 
 /**
  * Whether the account's own credit refills before it runs out, so it's never called low (the sidebar's "· low",
- * Billing's "Running low"). Nothing refills it yet: auto top-up answers here once `/v2/billing` reports it on.
+ * Billing's "Running low"): auto top-up is on or charging. Capped and paused don't refill, so they can be low.
  */
-export const refillsItself = (_billing: Billing) => false;
+export const refillsItself = (billing: Billing) => {
+  const status = autoTopUpOf(billing)?.status;
+  return status === "on" || status === "charging";
+};
 
 type CreditState = "ok" | "low" | "empty";
 /**
@@ -102,6 +108,7 @@ type CreditState = "ok" | "low" | "empty";
  * Credit that refills itself is never low.
  */
 export function creditState(billing: Billing, now = Date.now()): CreditState {
+  if (capReached(billing)) return "ok";
   const starter = onStarterCredit(billing);
   if (!starter && billing.balanceUsd <= 0) return "empty";
   if (!starter && refillsItself(billing)) return "ok";
@@ -120,6 +127,7 @@ const shown = (billing: Billing) =>
  * for your own model key is calmer: agents on that key still run.
  */
 const warns = (billing: Billing) => {
+  if (autoTopUpOf(billing)?.status === "charging") return false;
   const state = creditState(billing);
   return state === "low" || (state === "empty" && infraCredit(billing) === 0);
 };
@@ -170,11 +178,51 @@ export function CreditChip({ billing }: { billing?: Billing }) {
   );
 }
 
-/**
- * The one balance notice, at the top of the page's column (where the v1-migration notice sits too) when credit has run
- * out, or when a new account's starter credit is nearly gone. Low credit of its own only changes the sidebar row.
- * Billing hides it: that page says the same thing beside the balance.
- */
+/** Where each pause's fix lives on Billing, as the banner's first button; Add credit follows unless it's the fix. */
+const OPEN_BILLING = { label: "Open Billing", to: "settings/billing#auto-top-up" };
+const PAUSE_FIX: Record<AutoTopUpPause, { label: string; to: string }> = {
+  card_declined: OPEN_BILLING,
+  insufficient_funds: OPEN_BILLING,
+  card_expired: { label: "Replace card", to: "settings/billing?card=replace" },
+  card_missing: { label: "Add card", to: "settings/billing?card=replace" },
+  authentication_required: { label: "Confirm card", to: "settings/billing?card=confirm" },
+  no_cap: { label: "Set monthly cap", to: "settings/billing?cap=change" },
+  needs_review: OPEN_BILLING,
+};
+
+function PauseActions({ reason }: { reason: AutoTopUpPause }) {
+  const fix = PAUSE_FIX[reason];
+  return (
+    <AlertAction>
+      <Link to={fix.to} className={cn(buttonVariants({ size: "sm" }))}>{fix.label}</Link>
+      {reason !== "needs_review" && <Link to="settings/billing?add=credit" className={cn(buttonVariants({ size: "sm", variant: "outline" }))}>
+        Add credit
+      </Link>}
+    </AlertAction>
+  );
+}
+
+const OFF_REASON: Partial<Record<AutoTopUpOff, string>> = {
+  dispute: "It was turned off after a card dispute, and the card was removed",
+  refund: "It was turned off after an auto top-up charge was refunded",
+  support: "camelRun support turned it off",
+  api_key: "It was turned off with an API key",
+};
+
+export function ChargingMessage({ auto, shell = false }: { auto: AutoTopUp; shell?: boolean }) {
+  const [firstSeen] = useState(Date.now);
+  const since = auto.charging?.since ?? firstSeen;
+  const [elapsedSince, setElapsedSince] = useState<number>();
+  useEffect(() => {
+    const timer = setTimeout(() => setElapsedSince(since), Math.max(0, since + 60_000 - Date.now()));
+    return () => clearTimeout(timer);
+  }, [since]);
+  return <>Auto top-up is charging {auto.card ? cardName(auto.card) : "your card"} <Money usd={auto.charging?.chargeUsd ?? auto.chargeUsd} /> to add <Money usd={auto.charging?.amountUsd ?? auto.amountUsd} /> of credit.
+    New runs on included models can't start until it lands.{shell && " You don't need to add credit."}
+    {(elapsedSince === since || Date.now() - since >= 60_000) && " This is taking longer than usual; if it fails, Billing says why."}</>;
+}
+
+/** One notice in the shell. Billing shows these states alongside their controls. */
 export function BalanceAlert({ billing, hide, hideEmpty }: {
   billing?: Billing;
   hide?: boolean;
@@ -182,6 +230,52 @@ export function BalanceAlert({ billing, hide, hideEmpty }: {
   hideEmpty?: boolean;
 }) {
   if (!billing || hide) return null;
+  const auto = autoTopUpOf(billing);
+  const paused = auto?.status === "paused" ? auto.pausedReason : undefined;
+  const empty = billing.balanceUsd <= 0;
+  const infra = infraCredit(billing);
+  if (capReached(billing)) {
+    return (
+      <Alert variant="warning" className="mb-6">
+        <TriangleAlert />
+        <AlertTitle>Monthly cap reached</AlertTitle>
+        <AlertDescription>Your <Money usd={billing.monthlyCapUsd} /> monthly cap is reached. New runs on included models can't start until {nextMonthStart()} (UTC). To keep going now, raise it.</AlertDescription>
+        <AlertAction>
+          <Link to="settings/billing?cap=change" className={cn(buttonVariants({ size: "sm" }))}>Raise monthly cap</Link>
+        </AlertAction>
+      </Alert>
+    );
+  }
+  if (paused) {
+    if (empty && hideEmpty && !onStarterCredit(billing)) return null;
+    const outOfCredit = empty && !onStarterCredit(billing) && paused !== "needs_review";
+    const under = auto?.thresholdUsd != null && billing.balanceUsd < auto.thresholdUsd;
+    return (
+      <Alert variant={empty ? "destructive" : "warning"} className="mb-6">
+        <TriangleAlert />
+        <AlertTitle>{outOfCredit ? (infra > 0 ? "Included models need credit" : "You're out of credit") : "Auto top-up is paused"}</AlertTitle>
+        <AlertDescription>
+          {paused === "needs_review"
+            ? "camelRun support is checking your last auto top-up charge. Nothing more is charged until then."
+            : outOfCredit ? <>Auto top-up is paused: {PAUSES[paused].clause}. Agents on included models can't run until you fix it or add credit.</>
+              : under ? <>{PAUSES[paused].banner}, and your credit is down to <Money usd={billing.balanceUsd} />. Agents on included models stop when it runs out.</>
+                : <>{PAUSES[paused].banner}. Auto top-up won't add credit until you fix it.</>}
+        </AlertDescription>
+        <PauseActions reason={paused} />
+      </Alert>
+    );
+  }
+  const offReason = auto?.status === "off" && auto.offReason && OFF_REASON[auto.offReason];
+  if (offReason && auto.thresholdUsd != null && billing.balanceUsd < auto.thresholdUsd) {
+    return (
+      <Alert variant="warning" className="mb-6">
+        <TriangleAlert />
+        <AlertTitle>Auto top-up is off</AlertTitle>
+        <AlertDescription>{offReason}. Your credit is down to <Money usd={billing.balanceUsd} />.</AlertDescription>
+        <AlertAction><Link to={OPEN_BILLING.to} className={cn(buttonVariants({ size: "sm" }))}>{OPEN_BILLING.label}</Link></AlertAction>
+      </Alert>
+    );
+  }
   if (onStarterCredit(billing)) {
     // Starter credit still pays for its one model: quiet until it runs low (nearly spent, or going fast).
     if (creditState(billing) !== "low") return null;
@@ -191,7 +285,7 @@ export function BalanceAlert({ billing, hide, hideEmpty }: {
         <Info />
         <AlertTitle>Your starter credit is running low</AlertTitle>
         <AlertDescription>
-          <span className="font-mono">{formatUsd(starterCredit(billing))}</span> left for agents on{" "}
+          <Money usd={starterCredit(billing)} /> left for agents on{" "}
           <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>
           {days !== undefined && <>, {lasts(days)} at your recent spend</>}. Add credit to keep them running and use every
           included model.
@@ -204,8 +298,16 @@ export function BalanceAlert({ billing, hide, hideEmpty }: {
       </Alert>
     );
   }
-  if (creditState(billing) !== "empty" || hideEmpty) return null;
-  const infra = infraCredit(billing);
+  if (!empty || hideEmpty) return null;
+  if (auto?.status === "charging") {
+    return (
+      <Alert className="mb-6">
+        <Loader2 className="motion-safe:animate-spin" />
+        <AlertTitle>Adding credit</AlertTitle>
+        <AlertDescription><ChargingMessage auto={auto} shell /></AlertDescription>
+      </Alert>
+    );
+  }
   return (
     // No credit at all is an error (red). With free credit for your own model key, agents on it still run: a warning.
     <Alert variant={infra > 0 ? "warning" : "destructive"} className="mb-6">
@@ -213,7 +315,7 @@ export function BalanceAlert({ billing, hide, hideEmpty }: {
       <AlertTitle>{infra > 0 ? "Included models need credit" : "You're out of credit"}</AlertTitle>
       <AlertDescription>
         {infra > 0
-          ? `You also have ${formatUsd(infra)} of free credit for agents that use your own model key.`
+          ? <>You also have <Money usd={infra} /> of free credit for agents that use your own model key.</>
           : "Agents on included models can't run until you add more."}
       </AlertDescription>
       <AlertAction>

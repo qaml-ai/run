@@ -46,7 +46,7 @@ export class PageErrorBoundary extends Component<{ children: ReactNode }, { fail
   }
 }
 
-export function ErrorAlert({ error, title = "Something went wrong", className }: { error?: { message: string } | string; title?: string; className?: string }) {
+export function ErrorAlert({ error, title = "Something went wrong", className }: { error?: { message: ReactNode } | string; title?: string; className?: string }) {
   if (!error) return null;
   return (
     <Alert variant="destructive" className={cn("mb-4", className)}>

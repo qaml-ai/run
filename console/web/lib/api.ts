@@ -14,11 +14,14 @@ export class ApiError extends Error {
   status: number;
   code?: string;
   retryAfter?: number;
-  constructor(status: number, message: string, code?: string, retryAfter?: number) {
+  /** The whole error body, for answers that carry more than a message (Billing's 409 `effect`). */
+  body?: unknown;
+  constructor(status: number, message: string, code?: string, retryAfter?: number, body?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
     this.retryAfter = retryAfter;
+    this.body = body;
   }
 }
 
@@ -68,6 +71,7 @@ async function request<T>(
       message,
       code,
       Number.isFinite(retry) && retry > 0 ? retry : undefined,
+      value,
     );
   }
   return { value: value as T, headers: response.headers };
@@ -707,6 +711,65 @@ export interface Billing {
     costUsd: number;
   }[];
   recent?: LedgerEntry[];
+  /** The self-serve monthly cap; missing from older servers. */
+  monthlyCapControl?: MonthlyCapControl;
+  /** Auto top-up and the saved card; missing from older servers. */
+  autoTopUp?: AutoTopUp;
+}
+
+/** Who last changed the monthly cap: the console, an API key (by its prefix), or camelRun support. */
+export interface CapChange {
+  at: number;
+  by: "console" | "api_key" | "support";
+  keyPrefix?: string;
+}
+
+export interface MonthlyCapControl {
+  /** False when camelRun manages the account's billing (internal billing): the cap is read-only. */
+  selfServe: boolean;
+  minUsd: number;
+  maxUsd: number;
+  lastChange: CapChange | null;
+}
+
+export type AutoTopUpStatus = "off" | "on" | "charging" | "capped" | "paused";
+export type AutoTopUpPause =
+  | "card_declined" | "insufficient_funds" | "authentication_required" | "card_expired" | "card_missing" | "needs_review" | "no_cap";
+export type AutoTopUpOff = "card_removed" | "refund" | "dispute" | "api_key" | "support";
+
+export interface SavedCard {
+  brand: string;
+  last4: string;
+  expMonth: number;
+  expYear: number;
+}
+
+export interface AutoTopUp {
+  /** Off until Stripe is switched on for the account, and never on internal billing. */
+  available: boolean;
+  enabled: boolean;
+  status: AutoTopUpStatus;
+  thresholdUsd: number | null;
+  amountUsd: number | null;
+  /** The amount plus the processing fee. */
+  chargeUsd: number | null;
+  pausedReason?: AutoTopUpPause;
+  pausedAt?: number;
+  /** Why it's off, when the system or an API key turned it off. */
+  offReason?: AutoTopUpOff;
+  offAt?: number;
+  charging?: { amountUsd: number; chargeUsd: number; since: number };
+  lastCharge?: { at: number; amountUsd: number; chargeUsd: number; status: "succeeded" | "failed" };
+  /** Credit from succeeded and open auto top-ups in this UTC month. */
+  monthCreditUsd?: number;
+  remainingThisMonth: { topUps: number; chargeUsd: number };
+  card: SavedCard | null;
+}
+
+/** What PATCH /v2/billing and the card routes answer with. */
+export interface BillingControls {
+  monthlyCapControl: MonthlyCapControl;
+  autoTopUp: AutoTopUp;
 }
 
 // ---- Formatting ----

@@ -11,7 +11,9 @@ import { cn } from "@/lib/utils";
  *     <Card>…</Card>
  *   </SettingsSection>
  */
-export function SettingsSection({ title, description, actions, children, className }: {
+export function SettingsSection({ id: anchor, title, description, actions, children, className }: {
+  /** For links to the section (`#auto-top-up`). */
+  id?: string;
   title: ReactNode;
   description?: ReactNode;
   actions?: ReactNode;
@@ -20,7 +22,7 @@ export function SettingsSection({ title, description, actions, children, classNa
 }) {
   const id = useId();
   return (
-    <section data-slot="settings-section" aria-labelledby={id} className={cn("grid min-w-0 gap-3", className)}>
+    <section id={anchor} data-slot="settings-section" aria-labelledby={id} className={cn("grid min-w-0 gap-3", anchor && "scroll-mt-20 lg:scroll-mt-8", className)}>
       <div className="flex min-h-8 flex-wrap items-start justify-between gap-x-4 gap-y-2">
         {/* At least 320px for the words, so on phones the actions wrap under them instead of squeezing them. */}
         <div className="min-w-0 flex-1 basis-80">
@@ -62,7 +64,7 @@ export function SettingsRow({ label, action, children }: { label: ReactNode; act
       <dd
         className={cn(
           "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[13px]/5",
-          action && "justify-between gap-x-4 gap-y-2 [&>span]:min-w-0 [&>span]:flex-1 [&>span]:basis-56 [&>span]:text-muted-foreground",
+          action && "justify-between gap-x-4 gap-y-2 max-sm:[&>div]:basis-full max-sm:[&>span]:basis-full [&>span]:min-w-0 [&>span]:flex-1 [&>span]:basis-56 [&>span]:text-muted-foreground",
         )}
       >
         {children}

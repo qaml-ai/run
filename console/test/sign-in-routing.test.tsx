@@ -311,7 +311,7 @@ describe("console shell routing", () => {
     renderAt("/console/agents");
     const infraAlert = within(await screen.findByRole("alert"));
     expect(infraAlert.getByText("Included models need credit")).toBeTruthy();
-    expect(infraAlert.getByText("You also have $5.00 of free credit for agents that use your own model key.")).toBeTruthy();
+    expect(infraAlert.getByText("$5.00").parentElement?.textContent).toBe("You also have $5.00 of free credit for agents that use your own model key.");
     expect(screen.getByRole("link", { name: "Add a model key" })).toBeTruthy();
 
     cleanup();
