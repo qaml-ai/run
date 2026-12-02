@@ -187,6 +187,10 @@ image builds again.
   install --root` (bootstrapping rustup from `static.rust-lang.org` when the image has no cargo), `go install` (fetching
   the Go toolchain module from `proxy.golang.org` when the image has no go), gem only when the image has Ruby. Setup
   commands run with `bash -e` in a scratch directory that stands in for `/workspace` (with the `files`), deleted after.
+  Each step's program is looked up on the environment's own `PATH` (its `pathPrefix`, then `/usr/local/bin:/usr/bin:/bin`),
+  never the daemon's, so `cargo` and `go` run from the prefix right after their bootstrap installed them; a program
+  that is on neither fails the step with exit 127 and names the `PATH` it searched. The Go toolchain's module zip keeps
+  no file modes: the programs in its `bin` and `pkg/tool` are made executable when it is unpacked.
 - `GET /env/status` → `{ state: idle | running | ready | failed, envKey, step, exitCode, error, logTail, durationMs }`
   (`logTail`: the last 8 KiB of the install's output).
 - On success the daemon (as root) writes `/etc/camelrun/env.json` `{ envKey, env, pathPrefix }`, outside the tenant's
@@ -196,6 +200,29 @@ image builds again.
 - The Worker binds an environment's VM to its snapshot in `initializeLineage` (`envKey` echoed), never gives it a pool
   container, and refuses a `/mount` whose `envKey` differs (`503 sandbox_policy_unconfirmed`). A container that fails to
   start from the snapshot (expired after 30 days without a restore) makes the holder build again; that boot fails.
+
+### Workspace deltas (Cloudflare container daemon)
+
+The Worker collects a VM's changes in two phases: `/collect_delta` (`twoPhase: true`) or the `collect` of `/exec`
+returns a bounded chunk with a `deltaId`, and `/ack_delta { deltaIds }` moves the daemon's baseline once the commit is
+durable. All of the following are optional fields and endpoints; a Worker or a daemon without them keeps working with
+the other side (no protocol change).
+
+- `maxBytes` bounds the chunk's wire size (base64 data, paths and JSON framing), not its raw bytes; in `/exec` the
+  command's output counts against it first. One entry past it can still arrive (the first entry always fits).
+- `blobMinBytes`, `maxBlobBytes`: a file of at least `blobMinBytes` arrives as `{ path, mode, blob: { size, objectHash
+  } }` without `base64`; `objectHash` is its repository hash (`sha256("blob <size>\0" + bytes)`). The daemon keeps the
+  collected bytes under the session's root-only state directory, and the Worker reads them with `POST /delta_blob {
+  vmId, deltaId, objectHash, offset, length }` → `{ size, offset, base64 }` (`length` at most 6 MiB) and checks the
+  hash. The bytes go when the chunk is acked, when the session unmounts, or when four newer chunks pushed them out:
+  then `409 delta_blob_unknown`, and the checkpoint fails (nothing is acked; the next collect reports the file again).
+  The chunk stops once its blob files hold `maxBlobBytes`.
+- `/exec` answers `"deltaDeferred": true` and no `delta` when the request had `blobMinBytes` and the command's output
+  left less than 256 KiB of `maxBytes`: the Worker collects the first chunk with `/collect_delta`.
+- `POST /check_delta { vmId, deltaIds }` → `{ stale: [paths], unknown: [deltaIds] }`: the paths of those chunks that
+  `/apply_ops` changed after they were collected. The Worker leaves them out of the commit (the newer write holds
+  them), as the ack would.
+- `/mount` of a tree with a file or symlink that has descendants answers `422 invalid_tree` and mounts nothing.
 
 `v2/camelfsd/scripts/readonly-e2e.sh` runs the attack list (writes, `git`, remount, unmount, user-namespace
 remounts, the overlay upper and FUSE lower, the setuid `fusermount3`) in the real image.

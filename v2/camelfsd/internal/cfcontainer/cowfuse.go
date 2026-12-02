@@ -158,6 +158,9 @@ func (f BlobFetcherFunc) FetchBlob(ctx context.Context, hash string) ([]byte, er
 }
 
 // DeltaPut records a created or modified file/symlink since the last checkpoint.
+// ErrInvalidTree: a workspace tree no filesystem can hold (a file with descendants). The mount refuses it.
+var ErrInvalidTree = errors.New("invalid workspace tree")
+
 type DeltaPut struct {
 	Path       string
 	Mode       uint32
@@ -370,7 +373,14 @@ func NewCowFuseServerWithConfig(manifest []TreeEntry, fetcher BlobFetcher, upper
 				continue
 			}
 			isLast := i == len(parts)-1
+			if !cur.isDir() {
+				// A file or symlink with a descendant: no filesystem can hold this tree.
+				return nil, fmt.Errorf("%w: %q is inside %q, which is not a directory", ErrInvalidTree, clean, strings.Join(parts[:i], "/"))
+			}
 			if existing, ok := cur.children[part]; ok {
+				if isLast && (normalizeEntryMode(e)&S_IFMT == S_IFDIR) != existing.isDir() {
+					return nil, fmt.Errorf("%w: %q is both a directory and a file", ErrInvalidTree, clean)
+				}
 				if isLast {
 					existing.mode = normalizeEntryMode(e)
 					existing.size = e.Size
@@ -842,7 +852,7 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 			delSet[clean] = struct{}{}
 			res.Delta.Deletes = append(res.Delta.Deletes, clean)
 			pend.updates = append(pend.updates, baselineUpdate{path: p, del: true, seq: s.pathSeq[p]})
-			budget.add(0)
+			budget.addDelete(clean)
 			res.NextAfterPath = p
 			continue
 		}
@@ -865,7 +875,7 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 				LinkTarget: n.linkTarget,
 			})
 			pend.updates = append(pend.updates, baselineUpdate{path: p, sig: sig, seq: s.pathSeq[p]})
-			budget.add(int64(len(n.linkTarget)))
+			budget.addSymlink(p, n.linkTarget)
 			res.NextAfterPath = p
 			continue
 		}
@@ -892,7 +902,7 @@ func (s *CowFuseServer) CollectDeltaChunk(opts CollectOptions) (*CollectResult, 
 			Data: data,
 		})
 		pend.updates = append(pend.updates, baselineUpdate{path: p, sig: sig, seq: s.pathSeq[p]})
-		budget.add(int64(len(data)))
+		budget.addFile(p, int64(len(data)))
 		res.NextAfterPath = p
 	}
 	if res.Delta.Deletes == nil {
@@ -927,6 +937,13 @@ func (s *CowFuseServer) AckDelta(deltaID string) error {
 		}
 	}
 	return nil
+}
+
+// StaleDeltaPaths: see MountSession.StaleDeltaPaths.
+func (s *CowFuseServer) StaleDeltaPaths(ids []string) (stale []string, unknown []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pending.stale(ids, func(p string) uint64 { return s.pathSeq[p] })
 }
 
 // PendingDeltas reports how many collected chunks await an ack.
