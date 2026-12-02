@@ -627,26 +627,66 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
 - The channel object: `{ id, kind, name, definition, createdAt, webhookUrl, adapter?, scope?, keyTemplate?, access?,
   limits?, settings?, account?, status?: "active" | "pending_credentials" | "disabled", statusReason?, credentials?
   (masked: "1234:…abcd", "xoxb-…abcd"), installUrl? (Slack manifest link), address? (email), outboundUrl,
-  webhookSettings?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also returns
-  `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
+  webhookSettings?, hasSecret?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also
+  returns `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
   `pairingExpiresAt` unless access is `anyone`.
-- `GET /v2/channels` -> `{ channels }`. `GET /v2/channels/:id` -> the channel plus `summary: { owner, paired, pairing,
-  conversations, uncertain, failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log.
+  - `hasSecret` (http channels and the legacy kinds, whose own secret verifies their inbound requests): whether the
+    channel has a signing secret, so a request must be signed with it or carry a tenant bearer. Never the secret.
+    Absent on Telegram, Slack and email channels, and from a TenantDO still on older code (up to a day after a
+    deploy): unknown there, not `false`.
+- `GET /v2/channels` -> `{ channels, emailDomain }`. `emailDomain`: the domain a new email channel's address is on
+  (`agent-…@<emailDomain>`, or `settings.address` without a domain), or `null` when this deployment can't make email
+  channels (no `CHANNEL_EMAIL_DOMAIN`, `CHANNEL_EMAIL` or `CHANNEL_DO`: create would answer `503`). Absent from an
+  older Worker: unknown.
+- `GET /v2/channels/:id` -> the channel plus `summary: { owner, ownerName?, paired, pairing, conversations, uncertain,
+  failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log. `ownerName`: the paired
+  owner's display name, as the platform gave it at pairing (Telegram `@username`, else first and last name; Slack
+  display name, else real name; email the From name). Absent when unknown: an owner set with `PATCH`, a pairing from
+  before this field, a platform that gave no name, or an older ChannelDO. It is dropped when the owner changes.
 - `PATCH /v2/channels/:id`: `name`, `definition`, `agentConfig`, `credentials` (re-checked; Telegram's webhook is
-  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`.
-  `kind`, `outboundUrl`, `secret`, `webhookSettings` and an email `address` can't change.
+  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`,
+  and `secret` on http channels. `kind`, `outboundUrl`, `webhookSettings`, an email `address`, and `secret` on other
+  kinds can't change.
   - An `http` channel can't be turned off yet: `status: "disabled"` is `400 invalid_request` (V2-L20); delete the
     channel, or stop sending to its URL. Before this release it was stored but never checked, so an `http` channel that
     shows `disabled` still takes requests. `status: "active"` sets it back to `active` and clears `statusReason`.
+  - `secret` (http channels, adapter or legacy): a new signing secret, with create's rules (a non-empty string;
+    `whsec_` keys decode as on create). A channel without one may get one. `null` or `""` is `400 invalid_request`: a
+    secret can't be removed, make a new channel. The old secret stops working when the `PATCH` returns; there is no
+    grace period (the usual reason to replace a secret is that it leaked, and the sender is your own server, which
+    can switch at once). Requests with a tenant bearer keep working throughout. Replies to an `outboundUrl` for runs
+    accepted before the change are still signed with the old secret, retries included. `503
+    channel_secret_unavailable` while the account's TenantDO is on older code (up to a day after a deploy); nothing
+    is changed then. The response has `hasSecret: true`, never the secret.
 - `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
   address is released).
 - `POST /v2/channels/:id/pair` -> `201 { code, expiresAt, pairUrl }`: a new single-use code for 24 hours. The first
   sender to send `/start <code>` (Telegram) or `pair <code>` (a Slack DM, an email subject from a verified sender)
   becomes `access.owner`.
-- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail
-  }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed", attempts, error, createdAt }] }`. 14
-  days, never message bodies. Older rows are never returned, even before the channel's daily cleanup deletes them
-  (V2-L20). Each channel runs that cleanup while it holds anything to expire, and a write that logs a row arms it.
+- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail,
+  sender?, place?, thread?, changed? }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed",
+  attempts, error, createdAt }] }`. 14 days, never message bodies. Older rows are never returned, even before the
+  channel's daily cleanup deletes them (V2-L20). Each channel runs that cleanup while it holds anything to expire, and
+  a write that logs a row arms it.
+  - `sender?: { id, name? }` on the rows about an inbound event (`received`, `duplicate`, `dropped`, `context_note`,
+    `access_denied`, `rate_limited`, `run_started`, a turn's `failed` and `retry`, pairing, button and answer rows): the
+    platform's sender id (Telegram user id, Slack user id, email address) and one display name (Telegram `@username`,
+    else first and last name; Slack display name, else real name; email the From name). `place?`: the Slack channel's
+    name (no `#`; not for DMs) or the Telegram group's title; never for email. `thread?`: the Slack thread ts (a
+    mention's own ts when it opens the thread) or the Telegram topic id, the value the `thread` scope keys agents by.
+    HTTP channels' rows have none of the three.
+  - Slack events carry only ids. Names come from `users.info` and `conversations.info` after the request is
+    acknowledged, cached for a day per id (failures too), and a failed or slow (over 2 s) lookup only leaves the name
+    out. So an event's `received` row can lack a name its later rows have: take `sender.name` and `place` from any
+    row with the same `eventId` that has them. `conversations.info` needs the `channels:read` and `groups:read` scopes,
+    in the manifest link from this change on; an app made from an older manifest gets `missing_scope`, and its rows
+    have no `place` until the owner adds both scopes and reinstalls the app (then within a day).
+  - `changed?: string[]` on `config` rows: the names of the settings the change touched, never their values, from
+    `name`, `definition`, `agentConfig`, `scope` (with `keyTemplate`), `access.mode`, `access.allow`,
+    `access.approvers`, `access.owner`, `limits`, `settings`, `credentials`, `secret`, `status`. `[]` when it changed
+    nothing; the create's row has none. `detail` stays `status=<status>`.
+  - A missing field is unknown, not empty: rows from before this change, and rows from a ChannelDO still on older code
+    (up to a day after a deploy), have none.
 - `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms, costUsd }`: the channel's
   definition on a private test conversation; nothing is posted to the platform. `costUsd` is the run record's
   `usage.costUsd`, the figure the run is billed (as `GET /v2/agents/:agentId/runs/:runId` returns it): final when

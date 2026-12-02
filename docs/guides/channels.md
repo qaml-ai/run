@@ -71,9 +71,13 @@ How it behaves:
 - Uninstalling the app, or a revoked token, disables the channel (`status: "disabled"`, `statusReason` says why).
 
 The scopes: `app_mentions:read`, `chat:write`, `im:history`, `im:read`, `im:write`, `channels:history`,
-`groups:history`, `files:read`, `files:write`, `assistant:write`, `users:read`. The events: `app_mention`,
-`message.im`, `message.channels`, `message.groups`, `app_uninstalled`, `tokens_revoked`. A published camelRun Slack
-app (one-click install across workspaces) comes later.
+`groups:history`, `files:read`, `files:write`, `assistant:write`, `users:read`, `channels:read`, `groups:read`. The
+events: `app_mention`, `message.im`, `message.channels`, `message.groups`, `app_uninstalled`, `tokens_revoked`. A
+published camelRun Slack app (one-click install across workspaces) comes later.
+
+`users:read`, `channels:read` and `groups:read` let the event log name who wrote and in which channel (Slack's events
+carry only ids). An app made from a manifest link before `channels:read` and `groups:read` were added keeps working,
+but its log names no channels: add the two scopes under **OAuth & Permissions** and reinstall the app.
 
 ## Email
 
@@ -136,6 +140,17 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
   its URL. One that shows `disabled` from before still takes requests; `PATCH` it with `status: "active"`.
 - Every existing `webhookSettings` option (custom signatures, tokens, `whsec_` keys, prompt prefixes, delivery-id
   headers, `conversationKey`) works as before, and so does the legacy `/channels/webhook/:id` URL.
+- The channel's `hasSecret` says whether requests must be signed (or sent with your API key).
+- **A new secret:** `PATCH /v2/channels/:id` with `{ "secret": "<new>" }`. The old one stops working as soon as the
+  call returns. There is no grace period, on purpose: the usual reason to replace a secret is that it leaked, and a
+  grace period would keep a leaked secret working. Your server is the only sender, so switch it to the new secret
+  right after the call, or send with your API key while you switch. Replies to your `outboundUrl` for runs that
+  started before the change are still signed with the old secret. A secret can't be removed: make a new channel
+  without one.
+- **Off and on:** `PATCH` `{ "status": "disabled" }` makes every inbound request answer `410 channel_disabled` (the
+  event log records each one), and `{ "status": "active" }` turns it back on. This works on http channels made with a
+  `scope` (the console always sends one); an http channel made with none is a legacy row (its view has no `adapter`)
+  and can't be turned off.
 
 ## Access
 
@@ -226,6 +241,11 @@ workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) 
   resets.
 - **Event log**: `GET /v2/channels/:id/events` keeps 14 days of event ids and outcomes (`received`, `duplicate`,
   `access_denied`, `rate_limited`, `run_started`, `sent`, `retry`, `uncertain`, `failed`…), never message bodies.
+  Rows about a message also say who sent it (the platform's id and one display name), the Slack channel's or Telegram
+  group's name, and the thread; a settings row lists the names of the settings that changed, never their values.
+  Nothing else about people is kept: no avatars, profile emails or phone numbers. Slack names are looked up after the
+  message is acknowledged and kept for a day. The log is deleted with the channel, and only the channel's own account
+  can read it.
 - **Test panel**: `POST /v2/channels/:id/test` with `{ "text" }` runs the channel's definition on a private test
   conversation and returns the reply and what the run cost (`costUsd`, from the run's own billing record); nothing
   reaches the platform. Every real message on the channel starts a run like this one and is billed the same way.

@@ -46,6 +46,7 @@ import {
   validateRefName,
 } from "./lib/repo-diff.ts";
 import {
+  channelEmailDomain,
   channelEvents,
   channelUsesAuthorizationSignature,
   createChannelRecord,
@@ -2154,7 +2155,7 @@ app.post("/v2/channels", async (c) => {
 app.get("/v2/channels", async (c) => {
   const auth = await channelAuth(c);
   const channels = await listChannelRecords(c.env, auth.tenantId, c.req.raw);
-  return c.json({ channels });
+  return c.json({ channels, emailDomain: channelEmailDomain(c.env) });
 });
 
 app.get("/v2/channels/:id", async (c) => {
