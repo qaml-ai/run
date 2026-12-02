@@ -242,8 +242,11 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **No vaults, memory stores, prebuilt skills, deployments, multi-agent configs, outcomes or self-hosted
+- **No vaults, memory stores, prebuilt skills, deployments, outcomes or self-hosted
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
+- **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with
+  Anthropic's thread events and child threads. Send `workflows: {"type": "disabled"}` (dynamic workflow runs and the
+  advisor are a `400`); roster agents with custom tools or `always_ask` tools are refused.
 - **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
   `system.message` events. Files the agent writes are not in the Files API; read them from its repo.
 - **No documents in messages.** Document blocks in `user.message` are refused; images work.

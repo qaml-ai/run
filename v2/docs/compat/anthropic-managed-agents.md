@@ -144,7 +144,8 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
 | session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>` |
-| session threads | the session's one primary thread |
+| session threads | the primary thread, and in a multiagent session one child thread per agent the coordinator starts (see Multiagent sessions) |
+| `multiagent` (`multiagent_20261001`, `coordinator`) | the `delegate` builtin, restricted to one camelRun definition per roster entry (`delegateRoster`) |
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
 | `budget.max_list_cost` | each run gets `spendLimitUsd` = budget − spend so far; a run stopped by it idles with `stop_reason: budget_reached` |
 | events list / stream | rebuilt from camelRun history (durable), recent runs and pending inputs, plus a small log of interrupts and confirmations |
@@ -450,10 +451,90 @@ camelRun's choices where Anthropic documents nothing, or its store differs:
 
 ## Threads
 
-A session that is not multi-agent has one thread, the primary thread `sthr_<session id suffix>`.
-`GET /v1/sessions/:id/threads` lists it (`statuses` filters), `GET …/threads/:thread_id` returns it
-(`parent_thread_id: null`, the session's agent, status, stats and usage), `…/threads/:thread_id/events` and
-`…/threads/:thread_id/stream` are the session's events and stream. Archiving the primary thread is a 400.
+Every session has the primary thread `sthr_<session id suffix>`: `GET …/threads/:thread_id` returns it
+(`parent_thread_id: null`, the session's agent, status, stats and usage), and its `…/events` and `…/stream` are the
+session's events and stream. Archiving the primary thread is a 400. A multiagent session also has a child thread per
+agent its coordinator started (below). `GET /v1/sessions/:id/threads` lists the primary thread first, then the child
+threads in the order they were started (`statuses` filters; `limit` and `page` page).
+
+## Multiagent sessions
+
+An agent's `multiagent` block is supported for the subagents roster. Its threads run as camelRun child agents on the
+`delegate` builtin. The code is `v2/worker/src/compat/anthropic/multiagent.ts` and `v2/worker/src/lib/delegate-roster.ts`;
+the contract test, with the official SDK, is `v2/tests/anthropic-compat-multiagent.test.ts`.
+
+**The block.** `multiagent_20261001` is stored with the vendor's defaults filled in (`advisor`, `subagents` with
+`inline_agents` and `predefined_agents`, `workflows`), and the older `{type: "coordinator", agents}` as given. Each
+roster entry is stored as `{id, type: "agent", version}`, with the version pinned when the coordinator is saved: the
+latest version then, whether the entry was an id string or an object without `version` (the vendor documents a bare
+string as "the latest version"; camelRun pins it at save time so a session's roster cannot change under it).
+`{type: "self"}` is stored and returned as `{type: "self"}`. An update that sends the same type merges member by
+member, as documented: a key you leave out keeps its value, `null` takes the default, `predefined_agents` replaces
+the list, and a member of another `type` replaces the stored one. A change of type replaces the block; `null`
+removes it. The vendor's validation is applied: at most 20 entries and one `self`, no agent listed twice, unique names
+(a `self` entry is listed under the coordinator's name), no agent named `self`, the coordinator itself only as
+`self`, and no rostered agent with a `multiagent` of its own (one level of delegation). With `inline_agents` disabled
+the roster needs an agent.
+
+**Explicit 400s:**
+
+- **Dynamic workflows.** camelRun does not run workflow runs (`workflow_run.*`). On `multiagent_20261001` they are on by
+  default, so a block must say `workflows: {"type": "disabled"}`; leaving it out, `null` or `enabled` is a 400.
+- **The advisor** (`advisor: {type: "enabled"}`, or an advisor entry in a `coordinator` list).
+- **Members that would need the session's client.** A camelRun child agent cannot hand a custom tool call or a
+  confirmation to the session's client yet, so a rostered agent with a `custom` tool or an `always_ask` policy
+  (including an MCP toolset left at its `always_ask` default) is refused, and so is a coordinator with one when it has
+  `self` or inline agents (they run its tools). Running such a tool unasked would widen the agent's policy. The same
+  check runs again when a session starts (`agent_with_overrides` can change the coordinator's tools) and when a
+  session's `agent.tools` are updated.
+- **Environment packages.** A multiagent session in an environment with `packages` is refused: delegated threads boot
+  without the environment's packages yet.
+
+**A session.** Each roster entry becomes a camelRun definition: `<camelrun_agent_key>_a<i>` for a rostered agent (its
+model, system prompt, enabled tools, MCP servers and skills), `_self` for the coordinator's copy, `_inline` for agents
+the coordinator defines. The session's camelRun agent gets the `delegate` builtin (`delegate`, `spawn_agent`,
+`send_message`, `wait_agent`), a `delegateRoster` that lets it start only those definitions, and a note appended to
+its instructions that lists them with each agent's name and description (camelRun's equivalent of the vendor's
+`list_agents`). Under the roster, `delegate` and `spawn_agent` must name a listed definition; `model` and `key` are
+refused; `instructions` is required for the inline definition (it is the inline agent's system prompt) and refused for
+the others. A child never delegates further, and takes the session's network policy and read-only workspace. Deleting
+the session deletes its definitions. The session's `agent.multiagent` shows each rostered agent's snapshot in
+`predefined_agents`.
+
+**Events.** The coordinator's delegation is not a tool use here, as in Managed Agents: its delegate tool calls become
+thread events on the primary stream and in the event list.
+
+| camelRun | Primary-thread events |
+|---|---|
+| `delegate` / `spawn_agent` call | `session.thread_created` (`agent_name`, `workflow_run_id: null`), `agent.thread_message_sent` (the task as `content`, `to_session_thread_id`, `to_agent_name`), `session.thread_status_running` for the child |
+| `send_message` call | `agent.thread_message_sent`, then the child's `session.thread_status_running` |
+| a report: `delegate`'s result, `wait_agent`'s, or `send_message`'s with `wait` | `agent.thread_message_received` (the child's answer, `from_session_thread_id`, `from_agent_name`), then the child's `session.thread_status_idle` (`end_turn`; `retries_exhausted` when the child's run failed or was cancelled) |
+
+A child thread's id is `sthr_<16 hex>`, from the coordinator's run and tool call, so the stream and the list name it
+the same way. A delegate call the roster refuses starts no thread and shows no event (the coordinator gets the tool's
+error). `GET …/threads/:thread_id` for a child returns its agent snapshot (the rostered agent's, or for `self` and
+inline agents the coordinator's, with an inline agent's `system` being what the coordinator gave it), its
+`parent_thread_id` (the primary thread), status, stats and usage. Its `…/events` and `…/stream` are its own: each task
+or follow-up from the coordinator is an `agent.thread_message_received` (where the primary thread has `user.message`),
+then the child's `agent.message`, tool and span events, with `session.thread_status_running` / `_idle` for the child
+and no `session.status_*` or `session.usage` (session-level events stay on the primary thread). Previews
+(`event_deltas[]`) on a child's stream are that child's.
+
+`user.interrupt` without `session_thread_id`, or naming the primary thread, stops the coordinator's run and with it
+every child it started (as at Anthropic, every thread). Naming a child thread stops only that child; the coordinator's
+`delegate` call gets the cancelled run.
+
+**Where camelRun differs (documented choices):**
+
+- Threads share the session's workspace repository, not one live container: a child works on the same repo and branch
+  in its own sandbox, so it sees what is committed to the branch when it starts, not the coordinator's uncommitted
+  files. Tell the child the paths to read, as the vendor recommends anyway.
+- A child's report reaches the coordinator as `delegate`'s (or `wait_agent`'s) tool result; the vendor's
+  `send_to_agent` tool is not exposed by name.
+- Archiving a child thread is a 400: camelRun keeps a delegated agent for the coordinator's follow-ups until the
+  session is deleted. The 25-child-thread limit is not enforced.
+- The primary stream shows a child's running and idle status at the coordinator's calls and results; a spawned child
+  that finishes is shown idle when the coordinator reads its report (`wait_agent`).
 
 ## Importing from Anthropic
 
@@ -505,8 +586,9 @@ to. A dry run lists the files and downloads nothing.
 - `tools`: per agent version (sessions share their version's entries) and per limited environment: toolset tools and
   `always_ask` honoured (MCP per-tool exceptions included); the file suite's all-or-nothing enabling, `auto` policies
   and the MCP credentials not copied, as changes; `web_search` domain limits and `networking:
-  limited` as `not_enforced` (the importer takes `networkingEnforced`, false today); dropped prebuilt skills, MCP
-  servers and multiagent configs.
+  limited` as `not_enforced` (the importer takes `networkingEnforced`, false today); dropped prebuilt skills and MCP
+  servers. A `multiagent` block is imported with its roster (agent ids and versions kept); dynamic workflows and the
+  advisor are turned off and reported as dropped. Each session checks the roster when it starts (Multiagent sessions).
 - `not_moved`: always present, whatever the account holds: workspace files, environment packages, vault secrets, MCP
   credentials, memory stores, files, deployments and schedules, skills, each with the next step and a link into the
   user guide.
@@ -610,7 +692,7 @@ nothing runs on the bare image instead.
 
 | Endpoint | Status | Notes |
 |---|---|---|
-| `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills; fills `configs`/`default_config` like the API |
+| `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills, `multiagent` (roster only); fills `configs`/`default_config` like the API |
 | `GET /v1/agents/:id` (`?version=`) | Supported | |
 | `POST /v1/agents/:id` (update) | Supported | Optimistic `version` check (409). An update that changes nothing keeps the version |
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
@@ -622,22 +704,25 @@ nothing runs on the bare image instead.
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
-| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
+| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
 | `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources. `github_repository`, `memory_store` and token rotation are a 400 |
-| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread; archiving it is a 400 |
+| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
 | `/v1/vaults` | Not supported | 400 `invalid_request_error`. No v2 vault: MCP credentials go in camelRun MCP headers or `auth: runtime` on `/v2` agents |
 | `/v1/memory_stores` | Not supported | 400. camelRun agents keep `/workspace/MEMORY.md` (dreaming, `POST /v2/agents/:key/dream`) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
-| Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | 400. camelRun has its own `delegate`, workflows, schedules and webhooks |
+| `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
+| Outcomes, deployments, deployment runs | Not supported | 400. camelRun has its own workflows, schedules and webhooks |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
 
 ### Known gaps
 
+- **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
+  (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
 - **No system packages.** `apt` packages the image lacks and `gem` packages are refused (above).
 - **No vaults.** MCP servers that need credentials cannot get them from a vault. Today the route is camelRun's
   native MCP headers or `auth: runtime`, which this API does not expose; a URL with a key in its query string works

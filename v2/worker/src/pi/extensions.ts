@@ -102,6 +102,7 @@ import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath,
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
+import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -2203,6 +2204,8 @@ async function upsertChildAgent(
 }
 
 const DELEGATE_WAIT_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+/** A child cannot delegate further, so none of the delegate tools are listed for it. */
+const DELEGATE_TOOLS = new Set<string>(["delegate", "spawn_agent", "send_message", "wait_agent"]);
 const WAIT_AGENT_TIMEOUT_MS = 30_000;
 
 type RunRecordLike = { id?: string; status?: string; usage?: { costUsd?: number }; text?: string; output?: unknown; filesChanged?: unknown };
@@ -2318,20 +2321,37 @@ export function createCamelRunDelegateExtension(
    * Create (or find) the child agent and start its run. `park` is set for `delegate`: the run starts through
    * `startDelegatedRun`, which makes the child tell the parent task when the run settles.
    */
+  /**
+   * Under a roster (`AgentConfig.delegateRoster`) the call must name a listed definition, and the child's handle and key
+   * come from the run and tool call (`lib/delegate-roster.ts`). Null without a roster.
+   */
+  const rosterIds = (args: DelegateArgs, callId: string): { handleId: string; childKey: string } | null => {
+    const config = options.getConfig?.() ?? options.config;
+    const roster = config?.delegateRoster;
+    if (!roster) return null;
+    const def = assertDelegateAllowed(roster, args);
+    const handleId = delegateHandleId(options.getRunId?.() ?? "", callId);
+    return { handleId, childKey: rosterChildKey(def, handleId) };
+  };
+
   const startChild = async (
     args: DelegateArgs,
     park?: { plan: DelegatePlan; taskId: number },
+    ids?: { handleId: string; childKey: string } | null,
   ) => {
     const { env } = options;
     const config = options.getConfig?.() ?? options.config;
     if (!config) {
       throw new Error("Agent configuration is not available for delegation");
     }
+    // Checked again here: a roster set after the plan was memoized still applies.
+    if (config.delegateRoster) assertDelegateAllowed(config.delegateRoster, args);
     const tenantStub = getTenantStub(env, config.tenantId);
     const defSlug = args.definition?.trim() || undefined;
     const defEntry = defSlug ? await tenantStub.getDefinition(defSlug) : null;
+    if (config.delegateRoster && !defEntry) throw new Error(`Agent definition '${defSlug}' no longer exists`);
     const defCfg = defEntry?.config;
-    const childKey = park?.plan.childKey ?? (args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`);
+    const childKey = park?.plan.childKey ?? ids?.childKey ?? (args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`);
     const existingTarget = await tenantStub.resolveAgent(childKey);
     if (existingTarget) {
       const knownChild =
@@ -2379,7 +2399,10 @@ export function createCamelRunDelegateExtension(
         instructions,
         language: defCfg?.language !== undefined ? defCfg.language : config.language,
         builtins: childBuiltins,
-        ...(defCfg?.builtins ? {} : config.builtinTools ? { builtinTools: config.builtinTools } : {}),
+        // A definition's own tool list applies with its suites; without suites the child takes the parent's.
+        ...(defCfg?.builtins
+          ? defCfg.builtinTools ? { builtinTools: defCfg.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}
+          : config.builtinTools ? { builtinTools: config.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}),
         ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
         ...(isRestricted(config.workspace) ? { workspace: config.workspace } : isRestricted(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
         skills: defCfg?.skills ?? config.skills,
@@ -2398,7 +2421,7 @@ export function createCamelRunDelegateExtension(
         branch: childBranch,
       });
 
-      const handleId = park?.plan.handleId ?? randomId("sub", 6);
+      const handleId = park?.plan.handleId ?? ids?.handleId ?? randomId("sub", 6);
       const parentRunId = options.getRunId?.() ?? "";
       if (park) {
         // Recorded before the run starts: the child's notification is only accepted for an agent in this table,
@@ -2444,11 +2467,11 @@ export function createCamelRunDelegateExtension(
     }
   };
 
-  const runDelegation = async (synchronous: boolean, args: DelegateArgs) => {
+  const runDelegation = async (synchronous: boolean, args: DelegateArgs, callId = "") => {
     if (options.onDelegate) {
       return options.onDelegate({ synchronous, ...args });
     }
-    const started = await startChild(args);
+    const started = await startChild(args, undefined, rosterIds(args, callId || randomId("call", 6)));
     options.recordChildAgent?.({
       id: started.handleId,
       childAgentId: started.childAgentId,
@@ -2528,11 +2551,12 @@ export function createCamelRunDelegateExtension(
       let started = await api.memo<DelegateStarted>("delegate.started", context);
       let deadline = 0;
       if (!started) {
+        const ids = rosterIds(args, api.callId);
         const plan = await api.memo<DelegatePlan>(
           "delegate.plan",
           {
-            handleId: randomId("sub", 6),
-            childKey: args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`,
+            handleId: ids?.handleId ?? randomId("sub", 6),
+            childKey: ids?.childKey ?? (args.key?.trim() || `${config.key}__sub_${randomId("c", 4)}`),
             idempotencyKey: `delegate:${randomId("idem", 8)}`,
             deadline: api.now() + parkTimeouts.delegate,
           },
@@ -2603,8 +2627,8 @@ export function createCamelRunDelegateExtension(
     description:
       "Start an asynchronous child agent run (optionally from a named definition) and return its handle.",
     parameters: delegateParams,
-    async execute(args) {
-      return textOutput(await runDelegation(false, args));
+    async execute(args, api) {
+      return textOutput(await runDelegation(false, args, api.callId));
     },
   });
 

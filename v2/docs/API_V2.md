@@ -239,6 +239,11 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     `deferred: false` on a server sends its tools up front (and an unreachable one then fails the run at its start
     instead of a `run_warning`); when no server or custom tool is deferred and `tool_search` is not in `builtins`,
     the agent has no `tool_search`. A custom tool's `deferred: true` does the same for that tool.
+  - `delegateRoster: { definitions: string[], inline?: string | null } | null` restricts the `delegate` builtin:
+    `delegate` and `spawn_agent` must name one of `definitions` (or `inline`, which also requires `instructions`);
+    `model` and `key` are refused, and `instructions` is refused for the listed definitions. Under a roster a child's
+    handle is `sub_<16 hex>` from the run and tool call, and its key `<definition>__<handle suffix>`. The Claude
+    Managed Agents facade sets it from an agent's `multiagent` roster. `null` clears it.
   - `network: { allowedHosts: string[], packageManagers?: boolean } | null` limits egress. The workspace sandbox
     reaches only `allowedHosts` (`example.com` exactly, `*.example.com` its subdomains; no IPs) over HTTP and HTTPS,
     plus the package-manager hosts with `packageManagers: true`; every other port, protocol, raw IP and DNS query

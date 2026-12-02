@@ -8,6 +8,7 @@ import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
+import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -406,6 +407,11 @@ export interface AgentConfig {
    * every VM boots from its snapshot. Absent: the bare image.
    */
   sandbox?: SandboxEnvironment;
+  /**
+   * Restricts the `delegate` builtin to listed definitions (`lib/delegate-roster.ts`): set by the Claude Managed Agents
+   * facade from an agent's `multiagent` roster. Absent: any definition or none.
+   */
+  delegateRoster?: DelegateRoster;
   createdAt: number;
   updatedAt: number;
 }
@@ -444,6 +450,8 @@ export interface AgentUpsertInput {
   workspace?: WorkspaceAccess | null;
   /** `{ packages?, setup?, env?, files? }`; `null` returns to the bare image. */
   sandbox?: SandboxEnvironment | null;
+  /** See `AgentConfig.delegateRoster`; `null` clears it. */
+  delegateRoster?: DelegateRoster | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;

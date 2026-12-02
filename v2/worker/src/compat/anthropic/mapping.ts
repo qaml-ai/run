@@ -9,6 +9,8 @@ import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
+import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
+import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
 
 export type Json = Record<string, unknown>;
 
@@ -479,7 +481,7 @@ export function sessionAgentSnapshot(agent: Json): Json {
     execution_identity: agent.execution_identity ?? { type: "service_account" },
     mcp_servers: agent.mcp_servers ?? [],
     model: agent.model,
-    multiagent: null,
+    multiagent: agent.multiagent ?? null,
     name: agent.name,
     skills: agent.skills ?? [],
     system: agent.system ?? null,
@@ -660,8 +662,30 @@ export function buildSessionEvents(input: {
   tail?: HistoryTail | null;
   /** How `agent.message` ids are formed (`MessageIdScheme`); `seq` when left out. */
   messageIds?: MessageIdScheme;
+  /**
+   * A multiagent session's roster (`multiagent.ts`): its delegate tool calls become thread events (created, messages
+   * sent and received, child status) instead of tool uses. `children` are the session agent's `children` rows.
+   */
+  roster?: SessionRosterEntry[];
+  children?: ChildRow[];
+  /**
+   * The view of a child thread: its own id, and the coordinator's thread and name. The coordinator's tasks are
+   * `agent.thread_message_received` instead of `user.message`, and only thread-level status events are sent.
+   */
+  childView?: { threadId: string; parentThreadId: string; parentAgentName: string };
 }): Json[] {
   const messageIds = input.messageIds ?? "seq";
+  const view = input.childView ?? null;
+  const roster = input.roster && input.roster.length > 0 ? input.roster : null;
+  const delegateRoster: DelegateRoster | null = roster
+    ? { definitions: roster.filter((e) => e.kind !== "inline").map((e) => e.slug), inline: roster.find((e) => e.kind === "inline")?.slug ?? null }
+    : null;
+  const children = input.children ?? [];
+  /** A child by handle, child agent id or key. */
+  const childBy = (ref: unknown): ChildRow | null =>
+    typeof ref === "string" ? (children.find((c) => c.id === ref || c.childAgentId === ref || c.childAgentKey === ref) ?? null) : null;
+  const nameOf = (child: ChildRow | null, fallback: string): string =>
+    (child && roster ? entryOfChild(roster, child)?.name : undefined) ?? fallback;
   const cls = toolClassifier(input.agent);
   const runsById = new Map(input.runs.map((r) => [r.id, r]));
   const confirmations = new Map(
@@ -670,14 +694,14 @@ export function buildSessionEvents(input: {
   const interrupts = input.logged.filter((e) => e.type === "user.interrupt");
   const usedInterrupts = new Set<string>();
   const events: Json[] = [];
-  const toolKinds = new Map<string, "custom" | "mcp" | "builtin">();
+  const toolKinds = new Map<string, "custom" | "mcp" | "builtin" | "delegate">();
   let currentRun: string | null = null;
   const seenRuns = new Set<string>();
   const userMessageRuns = new Set<string>();
   let tail: HistoryTail | null = input.tail ?? null;
   const thread = {
     agent_name: typeof input.agent.name === "string" ? input.agent.name : "agent",
-    session_thread_id: primaryThreadId(input.sessionId ?? "sesn_primary"),
+    session_thread_id: view?.threadId ?? primaryThreadId(input.sessionId ?? "sesn_primary"),
   };
   // Cumulative usage at the end of a run: every run that started no later than it (camelRun's recent-run window).
   const usageAt = (runId: string | null): Json => {
@@ -688,12 +712,13 @@ export function buildSessionEvents(input: {
 
   /** Running pair: `session.status_running` then `session.thread_status_running`. */
   const running = (key: string, at: string) => {
-    events.push({ id: `sevt_s${key}`, processed_at: at, type: "session.status_running" });
+    if (!view) events.push({ id: `sevt_s${key}`, processed_at: at, type: "session.status_running" });
     events.push({ id: `sevt_h${key}`, processed_at: at, ...thread, type: "session.thread_status_running" });
   };
   /** Idle triple: thread idle, `session.usage`, session idle, with one stop reason. */
   const idle = (key: string, at: string, stopReason: Json, runId: string | null) => {
     events.push({ id: `sevt_h${key}`, processed_at: at, ...thread, stop_details: null, stop_reason: stopReason, type: "session.thread_status_idle" });
+    if (view) return;
     if (runId) events.push({ id: `sevt_u${key}`, processed_at: at, type: "session.usage", usage: usageAt(runId) });
     events.push({ id: `sevt_s${key}`, processed_at: at, stop_details: null, stop_reason: stopReason, type: "session.status_idle" });
   };
@@ -772,6 +797,68 @@ export function buildSessionEvents(input: {
     }
   };
 
+  /** A child thread's status event, as cross-posted to the primary stream. */
+  const childStatus = (key: string, tid: string, name: string, at: string, idleStop?: Json) => {
+    events.push(idleStop
+      ? { id: `sevt_xi${key}`, agent_name: name, processed_at: at, session_thread_id: tid, stop_details: null, stop_reason: idleStop, type: "session.thread_status_idle" }
+      : { id: `sevt_xr${key}`, agent_name: name, processed_at: at, session_thread_id: tid, type: "session.thread_status_running" });
+  };
+  /**
+   * `delegate` / `spawn_agent`: a new thread, the task sent to it, and its running status. `send_message`: the follow-up
+   * and the child running again. A call the roster refuses starts nothing (the coordinator gets the tool's error).
+   */
+  const delegationCall = (callId: string, name: string, args: Json, runId: string, at: string) => {
+    const key = encodeCallId(callId);
+    const prompt = typeof args.prompt === "string" ? args.prompt : "";
+    if (name === "delegate" || name === "spawn_agent") {
+      let slug: string;
+      try {
+        slug = assertDelegateAllowed(delegateRoster!, args as { definition?: string });
+      } catch {
+        return;
+      }
+      const handle = delegateHandleId(runId, callId);
+      const tid = childThreadId(handle);
+      const agentName = roster!.find((e) => e.slug === slug)?.name ?? slug;
+      events.push({ id: `sevt_xc${key}`, agent_name: agentName, processed_at: at, session_thread_id: tid, type: "session.thread_created", workflow_run_id: null });
+      events.push({ id: `sevt_xs${key}`, content: textBlocks(prompt), processed_at: at, to_agent_name: agentName, to_session_thread_id: tid, type: "agent.thread_message_sent" });
+      childStatus(key, tid, agentName, at);
+    } else if (name === "send_message") {
+      const child = childBy(args.childId);
+      if (!child) return;
+      const tid = childThreadId(child.id);
+      const agentName = nameOf(child, child.childAgentKey);
+      events.push({ id: `sevt_xs${key}`, content: textBlocks(prompt), processed_at: at, to_agent_name: agentName, to_session_thread_id: tid, type: "agent.thread_message_sent" });
+      childStatus(key, tid, agentName, at);
+    }
+  };
+  /** A child's report (from `delegate`, `wait_agent`, or `send_message` with `wait`): the message received, then idle. */
+  const delegationResult = (callId: string, name: string, text: unknown, at: string) => {
+    if (name === "spawn_agent") return;
+    let res: Json | null = null;
+    try {
+      const parsed = JSON.parse(String(text ?? ""));
+      res = isObj(parsed) ? parsed : null;
+    } catch {
+      res = null;
+    }
+    if (!res) return;
+    const status = res.status;
+    if (status !== "completed" && status !== "failed" && status !== "cancelled") return;
+    // `delegate` returns the handle; `wait_agent` and `send_message` return the child's run record.
+    const child = childBy(name === "delegate" ? res.id : res.agentId) ?? childBy(res.childAgentId);
+    const handle = name === "delegate" && typeof res.id === "string" ? res.id : child?.id;
+    if (!handle) return;
+    const tid = childThreadId(handle);
+    const agentName = nameOf(child, child?.childAgentKey ?? "agent");
+    const key = encodeCallId(callId);
+    const reply = typeof res.text === "string" ? res.text : "";
+    if (status === "completed" && reply) {
+      events.push({ id: `sevt_xm${key}`, content: textBlocks(reply), from_agent_name: agentName, from_session_thread_id: tid, processed_at: at, type: "agent.thread_message_received" });
+    }
+    childStatus(key, tid, agentName, at, { type: status === "completed" ? "end_turn" : "retries_exhausted" });
+  };
+
   for (const msg of input.history) {
     const at = msg.createdAt;
     if (msg.role === "system" || isFacadeNote(msg)) continue;
@@ -790,12 +877,20 @@ export function buildSessionEvents(input: {
       }
       // Anthropic: the session is running before the user.message echo.
       enterRun(msg.runId, at, true);
-      events.push({
-        id: firstOfRun ? `sevt_u_${msg.runId}` : `sevt_u${msg.seq}`,
-        content: userContent(msg.content),
-        processed_at: iso(at),
-        type: "user.message",
-      });
+      const id = firstOfRun ? `sevt_u_${msg.runId}` : `sevt_u${msg.seq}`;
+      if (view) {
+        // A child's prompts are the coordinator's tasks and follow-ups.
+        events.push({
+          id,
+          content: userContent(msg.content),
+          from_agent_name: view.parentAgentName,
+          from_session_thread_id: view.parentThreadId,
+          processed_at: iso(at),
+          type: "agent.thread_message_received",
+        });
+        continue;
+      }
+      events.push({ id, content: userContent(msg.content), processed_at: iso(at), type: "user.message" });
       continue;
     }
     enterRun(msg.runId, at, false);
@@ -829,6 +924,12 @@ export function buildSessionEvents(input: {
       for (const call of (msg.content.toolCalls as Array<{ id: string; name: string; args?: Json }> | undefined) ?? []) {
         const id = `sevt_t${encodeCallId(call.id)}`;
         const input = isObj(call.args) ? call.args : {};
+        if (delegateRoster && (DELEGATE_TOOL_NAMES as readonly string[]).includes(call.name)) {
+          // The coordinator's delegation is not a tool use in Managed Agents: it is the thread events.
+          toolKinds.set(call.id, "delegate");
+          delegationCall(call.id, call.name, input, msg.runId ?? "", iso(at));
+          continue;
+        }
         const sep = call.name.indexOf("__");
         if (cls.customTools.has(call.name)) {
           toolKinds.set(call.id, "custom");
@@ -874,6 +975,10 @@ export function buildSessionEvents(input: {
           : "builtin");
     const content = textBlocks(msg.content.text);
     const isError = msg.content.isError === true;
+    if (kind === "delegate" || (delegateRoster && (DELEGATE_TOOL_NAMES as readonly string[]).includes(toolName))) {
+      if (!isError) delegationResult(callId, toolName, msg.content.text, iso(at));
+      continue;
+    }
     if (kind === "custom") {
       idle(`a${encodeCallId(callId)}`, iso(at), { event_ids: [`sevt_t${encodeCallId(callId)}`], type: "requires_action" }, msg.runId);
       events.push({

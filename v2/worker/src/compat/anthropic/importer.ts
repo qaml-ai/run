@@ -22,6 +22,7 @@ import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, UNSUPPORTED_TOOL_OPTIONS, type Json } from "./mapping.ts";
+import { importMultiagent } from "./multiagent.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type { ImportReport } from "./import-report.ts";
@@ -151,7 +152,16 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
       drops.push({ kind: "skill", detail: `skill dropped (${(err as Error).message})` });
     }
   }
-  if (agent.multiagent) drops.push({ kind: "multiagent", detail: "multiagent configuration dropped (camelRun's delegate builtin runs sub-agents)" });
+  let multiagent: Json | null = null;
+  if (agent.multiagent) {
+    try {
+      const imported = importMultiagent(agent.multiagent);
+      multiagent = imported.block;
+      for (const d of imported.dropped) drops.push({ kind: "multiagent", detail: d });
+    } catch (err) {
+      drops.push({ kind: "multiagent", detail: `multiagent configuration dropped (${(err as Error).message})` });
+    }
+  }
   return {
     drops,
     agent: {
@@ -163,7 +173,7 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
       mcp_servers: servers,
       metadata: isStringRecord(agent.metadata) ? agent.metadata : {},
       model: agent.model && typeof agent.model === "object" ? agent.model : { id: String(agent.model ?? "") },
-      multiagent: null,
+      multiagent,
       name: typeof agent.name === "string" ? agent.name : id,
       skills,
       system: typeof agent.system === "string" ? agent.system : null,
