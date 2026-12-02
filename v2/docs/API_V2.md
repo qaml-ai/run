@@ -304,6 +304,29 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     needs the account's attention is in `needsInput + latestFailed`. The counts leave out channel test agents
     (`ch_<channel>_console-test_<hash>`). Pages (`?limit=` or `?cursor=`) don't carry `counts`. A list without
     `counts` comes from an account object that predates V2-L26: treat that as unknown, not 0.
+- `DELETE /v2/agents/:idOrKey` deletes an agent **asynchronously** (since 2026-12-02; before, the request did it all
+  and answered `200 { deleted: true }`, or `503 settlement_pending`). The agent is marked deleting at once: from then
+  on every new run, input answer, upsert, fork, schedule and workflow on it is refused with `409 agent_deleting`, and
+  its active runs are cancelled. A Cloudflare Workflow, `delete-agent-<agentId>`, does the rest, each step retried on
+  its own: close the browser sessions, deliver every owed usage charge to the account (retried until all are
+  delivered; no charge is dropped), stop each VM with its final checkpoint (a VM that keeps failing is reported in
+  `error`), wipe the agent's storage, and remove it from the agent list. The answer is `202` with a `Location`
+  header and
+  ```json
+  { "object": "agent_deletion", "agentId": "agt_...", "agentKey": "support", "status": "deleting",
+    "deletionId": "delete-agent-agt_...", "statusUrl": "/v2/agents/agt_.../deletion", "requestedAt": 1764633600000,
+    "deletedAt": null, "workflowState": "queued", "error": null }
+  ```
+  A repeated `DELETE` while it runs joins the same deletion (`202`, same `deletionId`); one whose retries ran out
+  (`status: "failed"`) is started again. Once the agent is gone its key no longer resolves, so `DELETE` is a `404`.
+  `503 agent_update_pending`: the agent's Durable Object still runs the previous release (deferred updates, up to a
+  day) and nothing was marked; retry shortly. `503 workflows_not_configured`: the deployment has no Workflows (see
+  `docs/operations/self-host.md`); nothing was marked.
+- `GET /v2/agents/:idOrKey/deletion` (`agent:read`): the deletion above. `status` is `deleting`, `deleted` (with
+  `deletedAt`) or `failed` (`DELETE` again); `workflowState` is the Workflow instance's own state and `error` the
+  error of a failing step, when the engine reports one. It answers by agent id after the agent is gone (its tombstone
+  stays), and is a `404 deletion_not_found` for an agent never deleted or another account's. The SDK waits with
+  `agents.delete(idOrKey, { wait: true })` (Python: `wait=True`).
 - `POST /v2/agents/:idOrKey/runs` (start or await a run):
   ```json
   {

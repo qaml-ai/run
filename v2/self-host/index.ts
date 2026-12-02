@@ -62,6 +62,11 @@ export class AgentCoreDO extends runtime.AgentCoreDO {
 export class CamelfsBlobGateway extends runtime.CamelfsBlobGateway {
   constructor(ctx: ExecutionContext<{ containerId: string }>, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+// The agent-deletion Workflow (worker/src/agent-deletion.ts). Runs where the runtime has Workflows (wrangler dev,
+// a Cloudflare deploy); plain workerd has none, and deletion answers 503 workflows_not_configured there.
+export class AgentDeletionWorkflow extends runtime.AgentDeletionWorkflow {
+  constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
 export { BrowserShimSessionDO } from "./browser-sessions.ts";

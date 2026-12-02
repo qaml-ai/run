@@ -112,6 +112,7 @@ import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { correctDefaultModelSnapshot, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, legacyGithubMissingEmail, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
@@ -169,6 +170,7 @@ export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, C
 export { CamelfsBaseArtifactGateway } from "./camelfs/base-snapshot.ts";
 export { CamelfsBaseWorkflow, CamelfsEnvironmentWorkflow } from "./camelfs/snapshot-workflows.ts";
 export { ChannelDO } from "./channels/channel-do.ts";
+export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
 import { scheduleOpsRollup } from "./ops-rollup.ts";
@@ -1602,7 +1604,7 @@ export async function upsertKeyedAgent(
   const undoUnconfirmed = async () => {
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
     if (prep.created) {
-      await agentStub.destroyAgent().catch(() => {});
+      await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId }).catch(() => {});
       await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
     }
   };
@@ -1832,15 +1834,34 @@ app.patch("/v2/agents/:idOrKey/spend-limit", async (c) => {
 });
 
 app.delete("/v2/agents/:idOrKey", async (c) => {
-  const { auth, agentId, stub } = await getAgentTarget(
-    c.env,
-    c.req.raw,
-    c.req.param("idOrKey"),
-    "admin",
-  );
-  await stub.destroyAgent();
-  await getTenantStub(c.env, auth.tenantId).deleteAgentIndex(agentId);
-  return c.json({ deleted: true });
+  const { auth, agentId } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const deletion = await startAgentDeletion(c.env, { tenantId: auth.tenantId, agentId });
+  // 202 while the deletion Workflow runs; 200 when it had already finished (a repeated DELETE).
+  return c.json(deletion, deletion.status === "deleted" ? 200 : 202, { Location: deletion.statusUrl });
+});
+
+/**
+ * The agent's deletion. It answers after the agent is gone too (its index entry and storage are removed, its tombstone
+ * is not), so it is looked up by id when the key no longer resolves.
+ */
+app.get("/v2/agents/:idOrKey/deletion", async (c) => {
+  const idOrKey = c.req.param("idOrKey");
+  let tenantId: string;
+  let agentId: string;
+  try {
+    const target = await getAgentTarget(c.env, c.req.raw, idOrKey, "read");
+    tenantId = target.auth.tenantId;
+    agentId = target.agentId;
+  } catch (error) {
+    if (extractApiError(error)?.status !== 404 || !idOrKey.startsWith("agt_")) throw error;
+    const auth = await authenticateRequest(c.env, c.req.raw);
+    assertTenantScope(auth, "agent:read");
+    tenantId = auth.tenantId;
+    agentId = idOrKey;
+  }
+  const deletion = await readAgentDeletion(c.env, tenantId, agentId);
+  if (!deletion) throw new ApiError(404, "deletion_not_found", "This agent has no deletion");
+  return c.json(deletion);
 });
 
 app.put("/v2/agents/:idOrKey/repo", async (c) => {

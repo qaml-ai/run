@@ -8,6 +8,9 @@ import { assertPlatformFunds, monthlyCapEnforced } from "../worker/src/starter-c
 // The production TenantDO, ops routes and admission paths on node:sqlite, as in starter-credit-and-billing.test.ts.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
     if (specifier === "cloudflare:workers") {
       return { shortCircuit: true, url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}" };
     }

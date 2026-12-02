@@ -2050,6 +2050,19 @@
       "note": "ChannelDO: adapter channels (Slack, Telegram, email) and http channel dedupe; without it adapter channels answer 503 channels_unavailable"
     },
     {
+      "name": "AGENT_DELETION_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "agent-deletion",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow (class AgentDeletionWorkflow): agent deletion (DELETE /v2/agents/:idOrKey answers 202 and this finishes it); without it deletion answers 503 workflows_not_configured"
+    },
+    {
       "name": "CHANNEL_EMAIL",
       "kind": "binding",
       "binding": "send_email",

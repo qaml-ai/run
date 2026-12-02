@@ -27,7 +27,9 @@
     { "binding": "OPS_DB", "database_name": "camelrun-v2-chiridion-staging-ops", "migrations_dir": "migrations/ops" }
   ],
   "workflows": [
-    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-chiridion-staging-ops-rollup", "class_name": "OpsRollupWorkflow" }
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-chiridion-staging-ops-rollup", "class_name": "OpsRollupWorkflow" },
+    // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+    { "name": "camelrun-v2-chiridion-staging-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }
   ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-chiridion-staging-media" },

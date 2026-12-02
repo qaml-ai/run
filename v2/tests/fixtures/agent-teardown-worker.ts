@@ -1,4 +1,5 @@
 import { AgentDO } from "../../worker/src/agent-do.ts";
+import { runDeletionSteps } from "../helpers/agent-deletion-steps.ts";
 export { TenantDO } from "../../worker/src/tenant-do.ts";
 
 function barrier() {
@@ -9,6 +10,11 @@ function barrier() {
 
 export class TeardownTestAgent extends AgentDO {
   private afterAbort?: () => void;
+
+  /** The deletion Workflow's steps, in this object (every fixture agent is id "agent" of tenant "tenant"). */
+  destroyAgent() {
+    return runDeletionSteps(this, "tenant", "agent");
+  }
 
   override async abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }) {
     const result = await super.abortRuns(body);

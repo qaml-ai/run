@@ -312,6 +312,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
           { name: "AGENT_DO", class_name: "AgentDO" },
         ],
       },
+      workflows: [{ name: "mcp-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
     }),
   );
@@ -1279,7 +1280,9 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   // delete_agent via `/v2/mcp`
   const deleted = await callTenantTool("delete_agent", { agent: "mcp-agent-1" });
   assert.equal(deleted.isError, false);
-  assert.equal(deleted.json().deleted, true);
+  assert.equal(deleted.json().status, "deleting");
+  assert.equal(deleted.json().key, "mcp-agent-1");
+  assert.match(deleted.json().statusUrl, /^\/v2\/agents\/agt_[^/]+\/deletion$/);
 
   const follower = await callTenantTool("upsert_agent", { key: "mcp-default-follower", keyScope: "mcp-keys" });
   assert.equal(follower.isError, false);

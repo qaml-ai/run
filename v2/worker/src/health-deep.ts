@@ -8,6 +8,7 @@
  * The probes run at most once per 10 minutes per isolate (a forced refresh at most once a minute), concurrent callers
  * share one run, and nothing calls them on ordinary requests. The ops Health tab shows the same report as checks.
  */
+import { durableTaskEngines, type DurableTaskEngine, type DurableTaskName } from "./lib/durable-task.ts";
 import { missingWorkerConfig } from "./production-config.ts";
 import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
 import { DIRECT_SEARCH_PROVIDERS, parseResults, SEARCH_KEY_ENV, searchRequest, type DirectSearchProviderId } from "./pi/web-search.ts";
@@ -37,6 +38,11 @@ export interface DeepHealthReport {
    * days (prepaid only), cap headroom and its days at the trailing 7-day rate. A `blocked` one makes `ok` false.
    */
   funding: FundingHeadroom[];
+  /**
+   * The engine of each durable task (`lib/durable-task.ts`): `cloudflare_workflows`, or `not_configured` when its
+   * Workflow binding is absent and the task is refused with `503 workflows_not_configured`.
+   */
+  durableTasks: Record<DurableTaskName, DurableTaskEngine>;
 }
 
 export const DEEP_HEALTH_TTL_MS = 10 * 60_000;
@@ -46,6 +52,7 @@ const PROBE_TIMEOUT_MS = 8_000;
 const BINDINGS = [
   "TENANT_DO", "AGENT_DO", "VOICE_CALL_DO", "SIGNUP_GUARD_DO", "CAMELFS_LINEAGE_DO", "CAMELFS_CONTAINER_DO",
   "CODEMODE_SANDBOX", "EVENTS_QUEUE", "BROWSER", "IMAGES", "SVG_RENDERER", "MEDIA_BUCKET", "CAMELFS_BUCKET", "ANALYTICS",
+  "AGENT_DELETION_WORKFLOW",
 ] as const;
 /** Without these the Worker is broken; the rest disable one feature each. */
 const REQUIRED_BINDINGS = new Set(["TENANT_DO", "AGENT_DO", "CAMELFS_LINEAGE_DO", "CAMELFS_CONTAINER_DO", "CAMELFS_BUCKET", "MEDIA_BUCKET"]);
@@ -212,6 +219,7 @@ export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch,
     bindings,
     config: { missingRequired: missing.required, missingPending: missing.optional },
     funding,
+    durableTasks: durableTaskEngines(env),
   };
 }
 

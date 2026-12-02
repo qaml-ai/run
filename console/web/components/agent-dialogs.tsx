@@ -79,7 +79,13 @@ export function DeleteAgentDialog({ agent, open, onOpenChange, onDeleted }: {
       confirm="Delete agent"
       destructive
       onConfirm={async () => {
-        await api(`/v2/agents/${encodeURIComponent(agent.id)}`, { method: "DELETE" });
+        // The deletion finishes in the background (202): wait for it briefly, so the list it returns to no longer has it.
+        let deletion = await api<{ status?: string; statusUrl?: string }>(`/v2/agents/${encodeURIComponent(agent.id)}`, { method: "DELETE" });
+        for (const until = Date.now() + 15_000; deletion?.status === "deleting" && deletion.statusUrl && Date.now() < until;) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          deletion = await api<{ status?: string; statusUrl?: string }>(deletion.statusUrl);
+        }
+        if (deletion?.status === "failed") throw new Error("The agent could not be deleted. Try again.");
         onDeleted();
       }}
     />

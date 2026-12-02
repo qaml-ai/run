@@ -27,6 +27,7 @@
  * Writes that start work go through the worker's own `/v2` routes (`internal`) so admission, billing, slots and
  * validation stay in one place. Reads use the Durable Object stubs directly.
  */
+import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
@@ -2578,9 +2579,18 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   }));
   app.delete("/v1/sessions/:id", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
-    await v2(cma, "DELETE", `/v2/agents/${encodeURIComponent(doc.camelKey)}`).catch((err: unknown) => {
+    // Anthropic deletes a session synchronously. camelRun's agent deletion finishes in a Workflow: wait briefly for
+    // it; the session is gone either way (its agent refuses new runs), and a failed deletion is an error.
+    const accepted = await v2<AgentDeletionStatus>(cma, "DELETE", `/v2/agents/${encodeURIComponent(doc.camelKey)}`).catch((err: unknown) => {
       if ((err as CompatError).status !== 404) throw err;
+      return null;
     });
+    if (accepted) {
+      const done = await waitForAgentDeletion(accepted, (url) => v2<AgentDeletionStatus>(cma, "GET", url));
+      if (done.status === "failed") {
+        throw new CompatError(503, typeForStatus(503), `The session's teardown failed (${done.error?.message ?? "unknown"}); retry the delete.`);
+      }
+    }
     await deleteOutcomes(cma.tenant, doc.session.id as string);
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string);
     await deleteRosterDefinitions(cma, doc.roster);

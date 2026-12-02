@@ -77,6 +77,8 @@ import {
   webhookSubscribes,
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
+import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
+import { startAgentDeletion } from "./agent-deletion.ts";
 import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
@@ -178,7 +180,8 @@ export class AgentDO extends DurableObject<Env> {
   private queueDrain: Promise<void> | null = null;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
-  private destroying = false;
+  /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
+  private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;
   private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
   private lastDreamedSeq = 0;
@@ -3188,6 +3191,7 @@ export class AgentDO extends DurableObject<Env> {
     },
     initialRun?: { input: StartRunInput; hints?: StartRunHints },
   ): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
+    this.assertNotDeleting();
     this.ensureSql();
     // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
     await this.sealStoredHeaders();
@@ -3355,6 +3359,7 @@ export class AgentDO extends DurableObject<Env> {
     keyScope?: string | null,
     followsDefault?: boolean,
   ): Promise<{ model: string; keyScope?: string | null; changed: boolean }> {
+    this.assertNotDeleting();
     this.ensureSql();
     assertModelNotRetired(concreteModel, this.env);
     let cfg = this.requireConfig();
@@ -3457,6 +3462,7 @@ export class AgentDO extends DurableObject<Env> {
     entryMeta?: ForkEntryMeta[];
     page?: { first: boolean; last: boolean };
   }): Promise<{ seeded: true; followsDefault?: boolean }> {
+    this.assertNotDeleting();
     this.ensureSql();
     const cfg: AgentConfig = { ...(await sealConfigHeaders(this.env, payload.config.tenantId, payload.config)), engine: "pi" };
     const page = payload.page ?? { first: true, last: true };
@@ -3483,6 +3489,7 @@ export class AgentDO extends DurableObject<Env> {
     alreadyImported: boolean;
     messageCount: number;
   }> {
+    this.assertNotDeleting();
     this.ensureSql();
     const cfg = this.requireConfig();
     const pending =
@@ -4315,6 +4322,7 @@ export class AgentDO extends DurableObject<Env> {
     commit: string;
     forkedFrom: { agentId: string; atSeq: number; atCommit?: string };
   }> {
+    this.assertNotDeleting();
     this.ensureSql();
     const sourceCfg = this.requireConfig();
     const tenantStub = getTenantStub(this.env, sourceCfg.tenantId);
@@ -4434,7 +4442,7 @@ export class AgentDO extends DurableObject<Env> {
     } catch (error) {
       // A half-seeded child must not be served: it carries `fork_seeding` until its last page
       // commits, and is removed here (best effort, each step independent).
-      await forkedStub.destroyAgent().catch(() => {});
+      await startAgentDeletion(this.env, { tenantId: sourceCfg.tenantId, agentId: newAgentId }).catch(() => {});
       await tenantStub.deleteAgentIndex(newAgentId).catch(() => {});
       if (forkedRepoId) await tenantStub.deleteRepo(forkedRepoId).catch(() => {});
       throw error;
@@ -4547,6 +4555,7 @@ export class AgentDO extends DurableObject<Env> {
     enabled?: boolean;
     prompt: string;
   }): Promise<ScheduleRecord> {
+    this.assertNotDeleting();
     this.ensureSql();
     if (!body.prompt?.trim()) {
       throw new ApiError(400, "invalid_request", "`prompt` is required for schedule");
@@ -4760,92 +4769,242 @@ export class AgentDO extends DurableObject<Env> {
     return { version: 1 };
   }
 
-  async destroyAgent(): Promise<{ deleted: true }> {
-    if (this.destroying) {
-      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+  /**
+   * The agent-deletion steps this code runs (`agent-deletion.ts`). The Worker and the deletion Workflow ask first: an
+   * object still on code from before them (deferred updates, up to a day) has no such method and is refused, retryably.
+   */
+  private assertNotDeleting(): void {
+    if (this.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+  }
+
+  private static deletionMarked(sql: SqlStorage): boolean {
+    return sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length > 0;
+  }
+
+  async agentDeletionSupport(): Promise<{ version: number }> {
+    return { version: AGENT_DELETION_VERSION };
+  }
+
+  /** The persisted deletion marker (null when the agent is not being deleted). Reads nothing else, creates nothing. */
+  private readDeletion(): AgentDeletionRecord | null {
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length === 0) return null;
+    const row = sql.exec<{
+      tenant_id: string; agent_id: string; agent_key: string | null; instance_id: string; state: string;
+      requested_at: number; wiped_at: number | null; completed_at: number | null;
+    }>("SELECT tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at FROM agent_deletion WHERE id = 1").toArray()[0];
+    if (!row) return null;
+    return {
+      v: 1,
+      tenantId: row.tenant_id,
+      agentId: row.agent_id,
+      agentKey: row.agent_key,
+      instanceId: row.instance_id,
+      state: row.state === "deleted" ? "deleted" : row.state === "wiped" ? "wiped" : "deleting",
+      requestedAt: row.requested_at,
+      wipedAt: row.wiped_at,
+      completedAt: row.completed_at,
+    };
+  }
+
+  private writeDeletion(record: AgentDeletionRecord): void {
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS agent_deletion (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      tenant_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_key TEXT,
+      instance_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      requested_at INTEGER NOT NULL,
+      wiped_at INTEGER,
+      completed_at INTEGER
+    )`);
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      record.tenantId, record.agentId, record.agentKey, record.instanceId, record.state, record.requestedAt,
+      record.wipedAt, record.completedAt,
+    );
+  }
+
+  private requireDeletion(): AgentDeletionRecord {
+    const record = this.readDeletion();
+    if (!record) throw new ApiError(409, "agent_not_deleting", "This agent has no deletion in progress");
+    return record;
+  }
+
+  /**
+   * Marks the agent deleting (persisted, so it survives eviction): from here every new run, input, upsert, fork and
+   * schedule is refused with `409 agent_deleting`, and active runs are cancelled. Idempotent: a second call returns
+   * the first marker. The deletion Workflow does the rest.
+   */
+  async beginDeletion(input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number }): Promise<AgentDeletionRecord> {
+    const existing = this.readDeletion();
+    if (existing) {
+      if (existing.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
+      return existing;
     }
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || cfg.id !== input.agentId) throw new ApiError(404, "not_found", "Agent not found");
+    if (cfg.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
+    const record: AgentDeletionRecord = {
+      v: 1, tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key ?? null, instanceId: input.instanceId,
+      state: "deleting", requestedAt: input.requestedAt, wipedAt: null, completedAt: null,
+    };
+    this.writeDeletion(record);
     this.destroying = true;
-    let keepAlarmForSettlements = false;
-    try {
-      await this.abortRuns();
-      // Browser sessions close (and owe their browser time) before the settlements are flushed below.
-      await this.ensurePiEngine().browserSessions().closeAll("agent_deleted").catch((error) => {
-        console.error({ message: "closing browser sessions on delete failed", error: error instanceof Error ? error.message : String(error) });
-      });
-      await this.waitForAllBillableWork();
-      const cfg = this.readConfigOrNull();
-      const reconcileAndFlush = async () => {
-        if (cfg) {
-          for (const hint of this.preRunHints.values()) {
-            this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
-          }
-          // MONEY: reconcile all terminal runs and flush every owed settlement to TenantDO before
-          // deleteAll() wipes SQLite. If any owed charge cannot be delivered, refuse deletion (503).
-          const billing = {
-            tenantId: cfg.tenantId,
-            agentId: cfg.id,
-            agentKey: cfg.key,
-            fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
-          };
-          while (hasUnreconciledRuns(this.ctx.storage.sql)) {
-            await reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
-          }
-        }
-        const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
-        if (remaining > 0) {
-          keepAlarmForSettlements = true;
-          throw new ApiError(
-            503,
-            "settlement_pending",
-            "Agent has unsettled usage charges that could not be delivered; retry deletion shortly",
-          );
-        }
+    // Active runs stop now; the first step cancels again and waits for them.
+    this.ctx.waitUntil(this.abortRuns().catch((error) => {
+      console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
+    }));
+    return record;
+  }
+
+  /** What a status read needs: the marker, without creating any table on an object that never existed. */
+  async getDeletion(): Promise<AgentDeletionRecord | null> {
+    return this.readDeletion();
+  }
+
+  /** Step 1: runs cancelled, browser sessions closed (their browser time is owed before the flush). Errors propagate. */
+  async deletionCloseSessions(): Promise<{ v: 1; cancelledRunIds: string[] }> {
+    const record = this.requireDeletion();
+    if (record.state !== "deleting") return { v: 1, cancelledRunIds: [] };
+    this.destroying = true;
+    this.ensureSql();
+    const { cancelledRunIds } = await this.abortRuns();
+    await this.ensurePiEngine().browserSessions().closeAll("agent_deleted");
+    return { v: 1, cancelledRunIds };
+  }
+
+  /**
+   * MONEY: reconciles every terminal run and delivers every owed settlement to TenantDO. Throws
+   * `503 settlement_pending` while any cannot be delivered; the Workflow retries it until it can. Nothing is dropped.
+   */
+  private async flushOwedSettlements(): Promise<void> {
+    await this.waitForAllBillableWork();
+    const cfg = this.readConfigOrNull();
+    if (cfg) {
+      for (const hint of this.preRunHints.values()) this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+      const billing = {
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        agentKey: cfg.key,
+        fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
       };
-      await reconcileAndFlush();
-      const vms = this.ctx.storage.sql
-        .exec<{ vm_id: string }>(`SELECT vm_id FROM vm_session`)
-        .toArray();
-      if (cfg?.lineage) {
-        const cfs = new CamelFsClient(this.env, cfg.tenantId);
-        for (const v of vms) {
-          await cfs.stopVm(v.vm_id, cfg.lineage).catch(() => {});
-        }
-      }
-      if (this.piEngine) {
-        await this.piEngine.dispose().catch(() => {});
-        this.piEngine = null;
-      }
-      // Final safety pass in case anything settled during teardown before deleteAll() wipes SQLite.
-      await this.waitForAllBillableWork();
-      await reconcileAndFlush();
-      await this.alarmJobs.clearAlarm();
-      await this.ctx.storage.deleteAll();
-      this.alarmJobs.forget();
-      this.storageGeneration++;
-      this.firstRunReportSeq = null;
-      this.cachedConfig = null;
-      this.preRunHints.clear();
-      this.lastDreamedSeq = 0;
-      this.lastIdleCompactedSeq = 0;
-      this.dreamFailures = 0;
-      this.dreamFailedSeq = 0;
-      this.dreamRetryAfter = 0;
-      this.idleCompactionFailures = 0;
-      this.idleCompactionFailedSeq = 0;
-      this.idleCompactionRetryAfter = 0;
-      this.lastEventSeq = 0;
-      this.eventSeqReservedUntil = 0;
-      this.eventSeqLoaded = false;
-      this.ephemeralEvents = [];
-      this.lastRunActivityAt.clear();
-      this.sqlReady = false;
-      return { deleted: true };
-    } finally {
-      this.destroying = false;
-      if (keepAlarmForSettlements) {
-        await this.scheduleNextAlarm().catch(() => {});
+      while (hasUnreconciledRuns(this.ctx.storage.sql)) {
+        await reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
       }
     }
+    const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
+    if (remaining > 0) {
+      throw new ApiError(
+        503,
+        "settlement_pending",
+        `${remaining} usage charge(s) of this agent could not be delivered yet; the deletion retries until they are`,
+      );
+    }
+  }
+
+  /** Step 2. */
+  async deletionFlushSettlements(): Promise<{ v: 1; flushed: true }> {
+    const record = this.requireDeletion();
+    if (record.state === "deleting") {
+      this.destroying = true;
+      this.ensureSql();
+      await this.flushOwedSettlements();
+    }
+    return { v: 1, flushed: true };
+  }
+
+  /** Step 3a: the VMs to stop, as concrete ids. */
+  async deletionListVms(): Promise<{ v: 1; vmIds: string[] }> {
+    const record = this.requireDeletion();
+    if (record.state !== "deleting") return { v: 1, vmIds: [] };
+    this.ensureSql();
+    const vmIds = this.ctx.storage.sql.exec<{ vm_id: string }>("SELECT DISTINCT vm_id FROM vm_session ORDER BY vm_id").toArray().map((r) => r.vm_id);
+    return { v: 1, vmIds };
+  }
+
+  /**
+   * Step 3b, one per VM: stopped with its final checkpoint. A VM the lineage no longer has is already gone; any other
+   * failure, or a VM still running a command, throws so the Workflow retries it and reports the error.
+   */
+  async deletionStopVm(vmId: string): Promise<{ v: 1; vmId: string; state: string }> {
+    const record = this.requireDeletion();
+    if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    let state = "gone";
+    if (cfg?.lineage) {
+      try {
+        state = (await new CamelFsClient(this.env, cfg.tenantId).stopVm(vmId, cfg.lineage)).state;
+      } catch (error) {
+        const api = extractApiError(error);
+        if (!(api?.status === 404 || api?.code === "not_found")) throw error;
+      }
+      if (state === "running") {
+        throw new ApiError(409, "vm_busy", `VM ${vmId} is still running a command; its stop is retried`);
+      }
+    }
+    this.ctx.storage.sql.exec("DELETE FROM vm_session WHERE vm_id = ?1", vmId);
+    return { v: 1, vmId, state };
+  }
+
+  /**
+   * Step 4: a last flush (anything settled during teardown), then storage is wiped. Only the deletion marker is kept,
+   * as a tombstone: it answers status reads and keeps this id refused forever. Idempotent.
+   */
+  async deletionWipe(): Promise<{ v: 1; wipedAt: number }> {
+    const record = this.requireDeletion();
+    if (record.wipedAt !== null) return { v: 1, wipedAt: record.wipedAt };
+    this.destroying = true;
+    this.ensureSql();
+    if (this.piEngine) {
+      await this.piEngine.dispose().catch((error) => {
+        console.error({ message: "disposing the pi engine on delete failed", agentId: record.agentId, error: error instanceof Error ? error.message : String(error) });
+      });
+      this.piEngine = null;
+    }
+    await this.flushOwedSettlements();
+    await this.alarmJobs.clearAlarm();
+    await this.ctx.storage.deleteAll();
+    this.alarmJobs.forget();
+    this.resetAfterWipe();
+    const wipedAt = Date.now();
+    this.writeDeletion({ ...record, state: "wiped", wipedAt });
+    return { v: 1, wipedAt };
+  }
+
+  /** Step 6 (after the tenant index entry is gone): the tombstone says the deletion finished. */
+  async deletionFinish(): Promise<{ v: 1; completedAt: number }> {
+    const record = this.requireDeletion();
+    if (record.completedAt !== null) return { v: 1, completedAt: record.completedAt };
+    if (record.wipedAt === null) throw new ApiError(409, "agent_not_wiped", "The agent's storage has not been wiped yet");
+    const completedAt = Date.now();
+    this.writeDeletion({ ...record, state: "deleted", completedAt });
+    return { v: 1, completedAt };
+  }
+
+  private resetAfterWipe(): void {
+    this.storageGeneration++;
+    this.firstRunReportSeq = null;
+    this.cachedConfig = null;
+    this.preRunHints.clear();
+    this.lastDreamedSeq = 0;
+    this.lastIdleCompactedSeq = 0;
+    this.dreamFailures = 0;
+    this.dreamFailedSeq = 0;
+    this.dreamRetryAfter = 0;
+    this.idleCompactionFailures = 0;
+    this.idleCompactionFailedSeq = 0;
+    this.idleCompactionRetryAfter = 0;
+    this.lastEventSeq = 0;
+    this.eventSeqReservedUntil = 0;
+    this.eventSeqLoaded = false;
+    this.ephemeralEvents = [];
+    this.lastRunActivityAt.clear();
+    this.sqlReady = false;
   }
 
   // ---- Streaming & WebSocket Upgrade Endpoints ONLY ----

@@ -1,7 +1,7 @@
 import { isTerminalAgentEvent, normalizeAgentEvent, streamAgentEvents } from "./sse.ts";
 import { ToolSession, type ToolEventSubscriber } from "./tools.ts";
 import {
-  CamelRunError, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
+  CamelRunError, type AgentDeleteOptions, type AgentDeletion, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
   type LocalTool, type ResponseLike, type RunOptions, type RunRecord, type ScheduleCreateInput,
   type WebSocketConstructorLike, type WorkflowRunResult,
 } from "./types.ts";
@@ -271,10 +271,12 @@ export class AgentHandle {
 
   dream(): Promise<Record<string, unknown>> { return this.transport.requestJson("POST", `${this.basePath}/dream`, {}); }
 
-  async delete(): Promise<{ deleted: boolean }> {
+  /** Starts this agent's deletion; it finishes in the background (`options.wait` polls until it does). */
+  async delete(options?: AgentDeleteOptions): Promise<AgentDeletion> {
     this.close();
     this.transport.untrackHandle(this);
-    return this.transport.requestJson("DELETE", this.basePath);
+    const accepted = await this.transport.requestJson<AgentDeletion>("DELETE", this.basePath);
+    return options?.wait ? waitForAgentDeletion(this.transport, accepted, options.timeoutMs) : accepted;
   }
 
   close(): void {
@@ -282,4 +284,20 @@ export class AgentHandle {
     this.toolSession = null;
     this.listeners.clear();
   }
+}
+
+/** Polls a deletion's `statusUrl` until it is no longer `deleting`; throws after `timeoutMs` (default 120 s). */
+export async function waitForAgentDeletion(
+  transport: Pick<AgentTransport, "requestJson">,
+  accepted: AgentDeletion,
+  timeoutMs = 120_000,
+): Promise<AgentDeletion> {
+  const until = Date.now() + timeoutMs;
+  let status = accepted;
+  while (status.status === "deleting") {
+    if (Date.now() >= until) throw new Error(`agent ${accepted.agentId} is still deleting after ${timeoutMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    status = await transport.requestJson<AgentDeletion>("GET", accepted.statusUrl);
+  }
+  return status;
 }

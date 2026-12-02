@@ -8,6 +8,9 @@ import type { Env, RunRecord } from "../worker/src/types.ts";
 // that answers the two ops RPCs with a fixture transcript containing secrets, emails and a long tool output.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
     if (specifier === "cloudflare:workers") {
       return { shortCircuit: true, url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}" };
     }

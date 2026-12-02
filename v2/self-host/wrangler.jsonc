@@ -32,6 +32,8 @@
     { "binding": "AI", "service": "camelrun-self-host", "entrypoint": "AiShim" },
     { "binding": "BROWSER", "service": "camelrun-self-host", "entrypoint": "BrowserShim" }
   ],
+  // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+  "workflows": [{ "name": "camelrun-self-host-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }],
   "durable_objects": {
     "bindings": [
       { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },

@@ -135,6 +135,7 @@ describe("Managed Agents facade hot paths: one TenantDO call, no stale reads", (
             { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
           ],
         },
+        workflows: [{ name: "cma-latency-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
         migrations: [
           { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
           { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },

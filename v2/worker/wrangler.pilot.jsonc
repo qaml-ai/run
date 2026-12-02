@@ -37,7 +37,9 @@
     { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-pilot-ops-rollup", "class_name": "OpsRollupWorkflow" },
     // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
     { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-pilot-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
-    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-pilot-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" }
+    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-pilot-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" },
+    // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+    { "name": "camelrun-v2-pilot-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }
   ],
   "r2_buckets": [
     {

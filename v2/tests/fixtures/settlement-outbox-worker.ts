@@ -1,6 +1,7 @@
-import app, { AgentDO as RuntimeAgentDO, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
+import app, { AgentDO as RuntimeAgentDO, AgentDeletionWorkflow as RuntimeAgentDeletionWorkflow, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { enqueueSettlement, ensureRunSettlementColumn, settlementBackoffMs } from "../../worker/src/pi/settlement-outbox.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { runDeletionSteps } from "../helpers/agent-deletion-steps.ts";
 
 /** TenantDO whose settleUsage can be made to fail N times, counting every attempt. */
 export class TenantDO extends RuntimeTenantDO {
@@ -32,8 +33,39 @@ export class TenantDO extends RuntimeTenantDO {
   }
 }
 
+/** The deletion Workflow with one-second retries. */
+export class AgentDeletionWorkflow extends RuntimeAgentDeletionWorkflow {
+  protected override readonly retries = {
+    step: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
+    flush: { retries: { limit: 120, delay: "1 second" as const, backoff: "constant" as const } },
+    vm: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
+  };
+}
+
 export class AgentDO extends RuntimeAgentDO {
   private failNextStartRuns = 0;
+  private onOldCode = false;
+
+  /** Answers as an object still on code from before the deletion steps (deferred updates) would. */
+  simulateOldCode(on: boolean): void {
+    this.onOldCode = on;
+  }
+
+  override async agentDeletionSupport() {
+    if (this.onOldCode) throw new Error('RPC receiver does not implement the method "agentDeletionSupport".');
+    return super.agentDeletionSupport();
+  }
+
+  configPresent(): boolean {
+    return (this as unknown as { readConfigOrNull(): unknown }).readConfigOrNull() !== null;
+  }
+
+  /** The deletion Workflow's steps, in this object. */
+  destroyAgent() {
+    const cfg = (this as unknown as { readConfigOrNull(): { tenantId: string; id: string } | null }).readConfigOrNull();
+    if (!cfg) throw new Error("fixture agent has no config");
+    return runDeletionSteps(this, cfg.tenantId, cfg.id);
+  }
 
   failStartRuns(count: number): void {
     this.failNextStartRuns = count;
@@ -280,6 +312,18 @@ export default {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number; nextAttemptAt?: number }>();
             await stub.seedOutboxRow(body.refId, body.tenantId, body.costUsd, body.nextAttemptAt);
             return new Response(null, { status: 204 });
+          }
+          case "old-code": await stub.simulateOldCode(url.searchParams.get("on") === "1"); return new Response(null, { status: 204 });
+          case "config-present": return Response.json(await stub.configPresent());
+          case "deletion": return Response.json(await stub.getDeletion());
+          case "start-deletion-directly": {
+            // Marks the agent deleting and creates its Workflow without the Worker's capability check, as a Workflow
+            // started on new code would find an object that has since been rolled back (or not yet updated).
+            const body = await request.json<{ tenantId: string }>();
+            const instanceId = `delete-agent-${agent[1]}`;
+            const record = await stub.beginDeletion({ v: 1, tenantId: body.tenantId, agentId: agent[1]!, instanceId, requestedAt: Date.now() });
+            await env.AGENT_DELETION_WORKFLOW!.create({ id: instanceId, params: { v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt } });
+            return Response.json({ instanceId });
           }
           case "destroy-during-dream": {
             const body = await request.json<{ refId: string; tenantId: string; costUsd: number }>();

@@ -449,6 +449,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
                 TenantDO: { type: "durable-object", storage: "sqlite" },
                 AgentDO: { type: "durable-object", storage: "sqlite" },
                 VoiceCallDO: { type: "durable-object", storage: "sqlite" },
+                AgentDeletionWorkflow: { type: "workflow", name: "camelrun-worker-v2-agent-deletion" },
               },
               env: {
                 ADMIN_SECRET: { type: "text", value: ADMIN_SECRET },
@@ -468,6 +469,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
                 TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "TenantDO" },
                 AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
                 VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
+                AGENT_DELETION_WORKFLOW: { type: "workflow", name: "camelrun-worker-v2-agent-deletion", worker: "camelrun-worker-v2", exportName: "AgentDeletionWorkflow" },
                 CODEMODE_SANDBOX: {
                   type: "durable-object",
                   worker: "camelrun-v2-codemode-sandbox",
@@ -1338,7 +1340,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
         try {
           const record = await agent.getRunByKey(idempotencyKey);
           assert.equal(record.status, "queued");
-          return await agent.delete();
+          return await agent.delete({ wait: true, timeoutMs: 30_000 });
         } catch (err) {
           if (!(err instanceof CamelRunError) || err.code !== "run_not_found") throw err;
           await new Promise((resolve) => setTimeout(resolve, 25));
@@ -1348,7 +1350,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     })();
     const [cancelled, deleted] = await Promise.all([run, deletion]);
     assert.equal(cancelled.status, "cancelled");
-    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.status, "deleted");
     assert.equal((await camel.agents.list()).length, 0);
   });
 
@@ -1935,7 +1937,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.ok(split.days.some(d => d.day === filtered.days[0].day && d.model === model));
     assert.deepEqual(filtered, { days: [{ day: filtered.days[0].day, ...expectedModel, platformCost: expectedModel.cost }] });
     assert.deepEqual(await read<Days>(`?agent=${first.id}`), filtered);
-    await first.delete();
+    await first.delete({ wait: true, timeoutMs: 30_000 });
     assert.deepEqual(await read<Days>(`?agent=${first.id}`), filtered);
     const deleted = await read<Breakdown>("?by=agent");
     assert.deepEqual(deleted.agents[0], { ...split.agents[0], agentKey: null, deleted: true });

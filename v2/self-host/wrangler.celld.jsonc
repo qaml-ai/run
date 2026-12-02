@@ -41,6 +41,8 @@
     "producers": [{ "binding": "EVENTS_QUEUE", "queue": "camelrun-events" }],
     "consumers": [{ "queue": "camelrun-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 5 }]
   },
+  // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+  "workflows": [{ "name": "camelrun-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }],
   "durable_objects": {
     "bindings": [
       { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },

@@ -42,9 +42,26 @@ providers directly, so an OpenAI-compatible endpoint is a custom model
 | `bash` and workspace files | Containers (`CamelfsContainerDO`) | workerd's own Containers on Docker, or a `v2/camelfsd` you run yourself with `CAMELFS_URL` pointing at it |
 | Agents, runs, history, billing | Durable Objects (SQLite) | workerd runs them locally (`durableObjectStorage`) |
 | Media, camelFS blobs | R2 | The R2 shim on plain workerd; wrangler dev and celld have R2 |
+| Agent deletion (and the other [durable tasks](#durable-tasks)) | Workflows (`AGENT_DELETION_WORKFLOW`) | `wrangler dev` runs Workflows locally; plain workerd has none, and deletion answers `503 workflows_not_configured` |
 
 `v2/scripts/check-worker-config.ts` (`npm run check:config`) prints what a
 config turns on and fails on one that cannot work.
+
+## Durable tasks
+
+Some work outlives the request that asks for it and runs as a durable task (`v2/worker/src/lib/durable-task.ts`):
+agent deletion (`DELETE /v2/agents/:idOrKey` answers `202` and the `AgentDeletionWorkflow` finishes it) and the ops
+rollup ([Ops reports](#ops-reports)), with more flows moving onto it. The engine is Cloudflare Workflows, through the Worker's `workflows` bindings:
+
+| Runtime | Engine | What deletion does |
+| --- | --- | --- |
+| Your Cloudflare account (`deploy-your-own-cloudflare.md`) | Cloudflare Workflows; `wrangler deploy` creates each Workflow from the config | Works |
+| `wrangler dev -c self-host/wrangler.jsonc` (or `wrangler.celld.jsonc`) | Miniflare's local Workflows engine | Works; instances persist in `.wrangler/state` |
+| Plain workerd (`npm run build:self-host:workerd`) | None: workerd has no Workflows engine | `503 workflows_not_configured`, and the agent is left untouched |
+
+The choice is the binding: a config that declares `AGENT_DELETION_WORKFLOW` has the engine, one without it has none.
+camelRun never falls back to running the steps inline in the request. `GET /v2/health/deep` reports each task's
+engine under `durableTasks` (`cloudflare_workflows` or `not_configured`).
 
 ## Outside Cloudflare (experimental)
 
@@ -69,6 +86,7 @@ one-shot schedule (an alarm) and the agent WebSocket.
 | Web search, browser, `cloudflare/*` decisions | the AI and BROWSER shims | the shims | the shims |
 | Browser sessions (Chromium) | the BROWSER shim and Chrome | the shim and Chrome | not tested |
 | Images, Analytics Engine | not bound | not bound | not available |
+| Workflows (agent deletion) | not available: `workflows_not_configured` | works (Miniflare's engine) | not tested |
 
 ### The AI and BROWSER shims
 

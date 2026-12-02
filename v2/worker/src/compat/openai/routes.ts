@@ -9,6 +9,7 @@
  * `/v2` routes (`internal`), so admission, billing, concurrency slots and validation stay in one place. Reads use the
  * Durable Object stubs of the tenant's own objects. Nothing returned here includes MCP credentials.
  */
+import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
@@ -1861,9 +1862,18 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   }));
   app.delete("/agents/sessions/:id", h(async (ctx, c) => {
     const doc = await loadSession(ctx, param(c, "id"));
-    await v2(ctx, "DELETE", `/v2/agents/${doc.camel.agentId}`).catch((err) => {
+    // OpenAI deletes a session synchronously. camelRun's agent deletion finishes in a Workflow: wait briefly for it;
+    // the session is gone either way (its agent refuses new runs), and a failed deletion is an error, not "deleted".
+    const accepted = await v2<AgentDeletionStatus>(ctx, "DELETE", `/v2/agents/${doc.camel.agentId}`).catch((err) => {
       if (!(err instanceof OpenAICompatError && err.status === 404)) throw err;
+      return null;
     });
+    if (accepted) {
+      const done = await waitForAgentDeletion(accepted, (url) => v2<AgentDeletionStatus>(ctx, "GET", url));
+      if (done.status === "failed") {
+        throw new OpenAICompatError(503, "server_error", `The session's teardown failed (${done.error?.message ?? "unknown"}); retry the delete.`, "deletion_failed");
+      }
+    }
     await docDelete(ctx, KIND_SESSION, doc.id);
     return json({ id: doc.id, deleted: true, object: "agent.session.deleted" });
   }));

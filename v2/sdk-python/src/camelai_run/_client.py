@@ -193,8 +193,15 @@ class Agents:
     def list(self) -> List[AgentSummary]:
         return cast(List[AgentSummary], b.unwrap_list(self._client._request("GET", "/v2/agents"), "agents"))
 
-    def delete(self, id_or_key: str) -> Dict[str, Any]:
-        return cast(Dict[str, Any], self._client._request("DELETE", f"/v2/agents/{b.seg(id_or_key)}"))
+    def delete(self, id_or_key: str, wait: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
+        """``DELETE /v2/agents/:idOrKey``: starts the agent's deletion (``202``, ``status: "deleting"``). It finishes in
+        the background; ``wait=True`` polls ``deletion`` until it is ``deleted`` or ``failed`` (up to ``timeout``)."""
+        accepted = cast(Dict[str, Any], self._client._request("DELETE", f"/v2/agents/{b.seg(id_or_key)}"))
+        return (_wait_deletion(self._client, accepted, timeout)) if wait else accepted
+
+    def deletion(self, id: str) -> Dict[str, Any]:
+        """``GET /v2/agents/:id/deletion``: the deletion's status, also after the agent is gone."""
+        return cast(Dict[str, Any], self._client._request("GET", f"/v2/agents/{b.seg(id)}/deletion"))
 
 
 class Runs:
@@ -451,8 +458,10 @@ class AgentHandle:
         summary = self._client._request("POST", f"{self._path}/fork", json=b.compact({"key": key, "atSeq": at_seq}))
         return AgentHandle(self._client, cast(AgentSummary, summary))
 
-    def delete(self) -> Dict[str, Any]:
-        return cast(Dict[str, Any], self._client._request("DELETE", self._path))
+    def delete(self, wait: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
+        """Starts this agent's deletion (see ``Agents.delete``)."""
+        accepted = cast(Dict[str, Any], self._client._request("DELETE", self._path))
+        return (_wait_deletion(self._client, accepted, timeout)) if wait else accepted
 
 
 class RunStream:
@@ -582,3 +591,15 @@ class RunStream:
         self._result = final
         if final["status"] == "failed" and self._throw_on_error:
             raise run_failure(final)
+
+
+def _wait_deletion(client: Any, accepted: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    """Polls a deletion's ``statusUrl`` until it is no longer ``deleting``, or raises after ``timeout`` seconds."""
+    status = accepted
+    deadline = time.monotonic() + timeout
+    while status.get("status") == "deleting":
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"agent {accepted.get('agentId')} is still deleting after {timeout} s")
+        time.sleep(0.5)
+        status = cast(Dict[str, Any], client._request("GET", str(accepted["statusUrl"])))
+    return status

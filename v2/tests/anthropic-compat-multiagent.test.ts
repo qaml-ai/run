@@ -77,6 +77,7 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
             { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
           ],
         },
+        workflows: [{ name: "cma-multiagent-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
         migrations: [
           { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
           { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
