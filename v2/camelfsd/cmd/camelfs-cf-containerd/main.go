@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -373,6 +374,8 @@ type vmSession struct {
 	// sessionDir and sessionLink: what the mount made for SessionDir (see session_dir.go).
 	sessionDir  bool
 	sessionLink bool
+	// blobs holds the large files of collected chunks until the Worker read them (delta_blobs.go).
+	blobs *deltaBlobStore
 }
 
 type daemonServer struct {
@@ -437,7 +440,21 @@ func isValidVMID(id string) bool {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	// Command output and file names are not HTML: "<" stays one byte instead of six ("\u003c").
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+// execCollectMinBytes: below this much room left by the command's output, /exec does not embed the first chunk.
+const execCollectMinBytes = 256 << 10
+
+func mustJSON(v any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return buf.Bytes()
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
@@ -569,6 +586,11 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	mnt, err := cfcontainer.MountBestOwnedAccess(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(), access)
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
+		if errors.Is(err, cfcontainer.ErrInvalidTree) {
+			// The head names a file with descendants: no mount can hold it. Never mount part of it.
+			writeErr(w, http.StatusUnprocessableEntity, "invalid_tree", err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "fuse_mount_failed", err.Error())
 		return
 	}
@@ -643,8 +665,10 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		// Collect: also return the first two-phase delta chunk after the command (what /collect_delta with
 		// twoPhase would answer), so the Worker commits without a second round trip.
 		Collect *struct {
-			MaxBytes int64 `json:"maxBytes"`
-			MaxPuts  int   `json:"maxPuts"`
+			MaxBytes     int64 `json:"maxBytes"`
+			MaxPuts      int   `json:"maxPuts"`
+			BlobMinBytes int64 `json:"blobMinBytes"`
+			MaxBlobBytes int64 `json:"maxBlobBytes"`
 		} `json:"collect"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -676,7 +700,25 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
-	delta, status, code, err := collectWire(sess, cfcontainer.CollectOptions{MaxBytes: req.Collect.MaxBytes, MaxPuts: req.Collect.MaxPuts}, true)
+	// maxBytes bounds the whole response: the command's output takes its share first. A Worker that reads blob
+	// references (blobMinBytes) is told to collect the first chunk itself when the output leaves too little room.
+	opts := cfcontainer.CollectOptions{MaxBytes: req.Collect.MaxBytes, MaxPuts: req.Collect.MaxPuts,
+		BlobMinBytes: req.Collect.BlobMinBytes, MaxBlobBytes: req.Collect.MaxBlobBytes}
+	if opts.MaxBytes > 0 {
+		outBytes := int64(len(mustJSON(res)))
+		opts.MaxBytes -= outBytes
+		if opts.MaxBytes < execCollectMinBytes {
+			if opts.BlobMinBytes > 0 {
+				writeJSON(w, http.StatusOK, struct {
+					*execResp
+					DeltaDeferred bool `json:"deltaDeferred"`
+				}{res, true})
+				return
+			}
+			opts.MaxBytes = 1 // an older Worker: the first entry alone, as before
+		}
+	}
+	delta, status, code, err := collectWire(sess, opts, true)
 	var derr *deltaError
 	if err != nil {
 		derr = &deltaError{Status: status, Code: code, Message: err.Error()}
@@ -703,6 +745,9 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		AfterPath string `json:"afterPath"`
 		MaxBytes  int64  `json:"maxBytes"`
 		MaxPuts   int    `json:"maxPuts"`
+		// See cfcontainer.CollectOptions; two-phase only.
+		BlobMinBytes int64 `json:"blobMinBytes"`
+		MaxBlobBytes int64 `json:"maxBlobBytes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -714,9 +759,11 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		return
 	}
 	out, status, code, err := collectWire(sess, cfcontainer.CollectOptions{
-		AfterPath: req.AfterPath,
-		MaxBytes:  req.MaxBytes,
-		MaxPuts:   req.MaxPuts,
+		AfterPath:    req.AfterPath,
+		MaxBytes:     req.MaxBytes,
+		MaxPuts:      req.MaxPuts,
+		BlobMinBytes: req.BlobMinBytes,
+		MaxBlobBytes: req.MaxBlobBytes,
 	}, req.TwoPhase)
 	if err != nil {
 		writeErr(w, status, code, err.Error())
@@ -733,6 +780,9 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 		res   *cfcontainer.CollectResult
 		err   error
 	)
+	if !twoPhase {
+		opts.BlobMinBytes, opts.MaxBlobBytes = 0, 0 // the one-shot form has no delta id to read blobs under
+	}
 	if twoPhase {
 		res, err = sess.fuse.CollectDeltaChunk(opts)
 		if err == nil {
@@ -750,11 +800,16 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 		}
 		return nil, http.StatusInternalServerError, "delta_failed", err
 	}
+	type wireBlob struct {
+		Size       int64  `json:"size"`
+		ObjectHash string `json:"objectHash"`
+	}
 	type wirePut struct {
-		Path       string `json:"path"`
-		Mode       uint32 `json:"mode"`
-		Base64     string `json:"base64,omitempty"`
-		LinkTarget string `json:"linkTarget,omitempty"`
+		Path       string    `json:"path"`
+		Mode       uint32    `json:"mode"`
+		Base64     string    `json:"base64,omitempty"`
+		LinkTarget string    `json:"linkTarget,omitempty"`
+		Blob       *wireBlob `json:"blob,omitempty"`
 	}
 	puts := make([]wirePut, 0, len(delta.Puts))
 	for _, p := range delta.Puts {
@@ -763,6 +818,14 @@ func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool
 			mode = 0o777
 		} else if p.Mode&0o111 != 0 {
 			mode = 0o755
+		}
+		if p.LinkTarget == "" && opts.IsBlob(int64(len(p.Data))) {
+			hash, err := sess.deltaBlobs().put(res.DeltaID, p.Data)
+			if err != nil {
+				return nil, http.StatusInternalServerError, "delta_failed", fmt.Errorf("keep %s for the Worker: %w", p.Path, err)
+			}
+			puts = append(puts, wirePut{Path: p.Path, Mode: mode, Blob: &wireBlob{Size: int64(len(p.Data)), ObjectHash: hash}})
+			continue
 		}
 		puts = append(puts, wirePut{
 			Path:       p.Path,
@@ -802,6 +865,8 @@ func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acked, unknown := 0, 0
+	// Acked chunks are committed: their blobs were read.
+	defer sess.deltaBlobs().drop(req.DeltaIDs)
 	for _, id := range req.DeltaIDs {
 		if err := sess.fuse.AckDelta(id); err != nil {
 			unknown++

@@ -56,8 +56,10 @@ import {
   grepTextLines,
   hashObject,
   normalizeRelPath,
+  objectKey,
   putCommit,
   putObject,
+  putObjectPrehashed,
   putObjectsParallel,
   putTree,
   type CommitObject,
@@ -112,7 +114,11 @@ interface VmRow {
 }
 
 interface ContainerDeltaResponse {
-  puts: Array<{ path: string; mode: number; base64?: string; linkTarget?: string }>;
+  /**
+   * `blob`: a file of at least DELTA_BLOB_MIN_BYTES that the daemon kept apart (daemons with /delta_blob). Its bytes
+   * are read in ranges under the chunk's deltaId; objectHash is their repository hash, checked on arrival.
+   */
+  puts: Array<{ path: string; mode: number; base64?: string; linkTarget?: string; blob?: { size: number; objectHash: string } }>;
   deletes: string[];
   /** Two-phase protocol (daemons with /ack_delta): absent from a legacy daemon, which consumed the delta. */
   deltaId?: string;
@@ -143,6 +149,8 @@ export interface CamelFsVmRow {
   syncFailures: number;
   execInFlight: boolean;
   busyUntil: number;
+  /** VM time charged for the commands this VM ran. */
+  billedMs: number;
 }
 
 interface ContainerExecResponse {
@@ -160,6 +168,8 @@ interface ContainerExecResponse {
   delta?: ContainerDeltaResponse;
   /** Why `delta` is missing: the collect failed (what /collect_delta would have answered). */
   deltaError?: { status?: number; code?: string; message?: string };
+  /** The command's output left no room for the first chunk in this response: collect it with /collect_delta. */
+  deltaDeferred?: boolean;
 }
 
 interface WorkspaceFileOp {
@@ -190,9 +200,25 @@ export interface BootVmInput {
 const encoder = new TextEncoder();
 const HOT_BLOB_MAX_BYTES = 256 * 1024;
 
-// One collected delta chunk: bounds the JSON the daemon returns and this isolate holds at once.
-const DELTA_CHUNK_MAX_BYTES = 8 * 1024 * 1024;
+// One collected delta chunk: bounds the JSON the daemon returns (its wire size: base64, paths, framing; /exec counts
+// the command's output in it too) and this isolate holds at once. One entry past it can still arrive (the first always
+// fits), at most DELTA_BLOB_MIN_BYTES of base64, so the response stays under the 8 MiB read bound
+// (EXEC_OUTPUT_LIMITS.daemonResponseBytes). An older daemon reads maxBytes as raw bytes and ignores the blob options.
+const DELTA_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
 const DELTA_CHUNK_MAX_PUTS = 400;
+// Files of at least this size travel apart from the chunk: the daemon keeps their bytes and they are read in
+// DELTA_BLOB_RANGE_BYTES ranges (base64 under the read bound; also R2's multipart part size, at least 5 MiB).
+const DELTA_BLOB_MIN_BYTES = 1024 * 1024;
+const DELTA_CHUNK_MAX_BLOB_BYTES = 64 * 1024 * 1024;
+const DELTA_BLOB_RANGE_BYTES = 5 * 1024 * 1024;
+// One stored piece of a receipt's stream: 256 Ki UTF-16 units are at most 768 KiB of UTF-8.
+const RECEIPT_OUTPUT_PART_CHARS = 256 * 1024;
+const DELTA_COLLECT_OPTIONS = {
+  maxBytes: DELTA_CHUNK_MAX_BYTES,
+  maxPuts: DELTA_CHUNK_MAX_PUTS,
+  blobMinBytes: DELTA_BLOB_MIN_BYTES,
+  maxBlobBytes: DELTA_CHUNK_MAX_BLOB_BYTES,
+};
 // Blobs above HOT_BLOB_MAX_BYTES go straight to R2 (one subrequest each); everything else rides the
 // SQLite outbox. Stay well under the per-invocation subrequest limit (1000).
 const MAX_DIRECT_R2_PUTS_PER_COMMIT = 800;
@@ -437,6 +463,18 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         PRIMARY KEY (vm_id, exec_id)
       );
 
+      -- A receipt's stdout and stderr, in pieces that keep every row under SQLite's 2 MB row limit (two full streams
+      -- in one JSON row did not fit). Pruned with their receipt.
+      CREATE TABLE IF NOT EXISTS exec_receipt_outputs (
+        vm_id TEXT NOT NULL,
+        exec_id TEXT NOT NULL,
+        stream TEXT NOT NULL,
+        part INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vm_id, exec_id, stream, part)
+      );
+
       CREATE TABLE IF NOT EXISTS meta_objects (
         hash TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
@@ -501,6 +539,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS idx_meta_objects_created ON meta_objects (created_at);
       CREATE INDEX IF NOT EXISTS idx_hot_blobs_updated ON hot_blobs (updated_at);
       CREATE INDEX IF NOT EXISTS idx_exec_receipts_created ON exec_receipts (created_at);
+      CREATE INDEX IF NOT EXISTS idx_exec_receipt_outputs_created ON exec_receipt_outputs (created_at);
     `);
     const vmColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(vms)`).toArray() as unknown as Array<{ name: string }>).map((c) => c.name),
@@ -740,6 +779,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       `DELETE FROM exec_receipts WHERE created_at < ?`,
       now - EXEC_RECEIPTS_TTL_MS,
     ).rowsWritten;
+    this.sql.exec(`DELETE FROM exec_receipt_outputs WHERE created_at < ?`, now - EXEC_RECEIPTS_TTL_MS);
     deleted.vms = this.sql.exec(
       `DELETE FROM vms WHERE state != 'running' AND last_active_at < ?`,
       now - VM_ROWS_TTL_MS,
@@ -954,9 +994,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return {done:hashes.length<64,cursor:{phase:"objects",after:hashes.at(-1)?.hash??cursor.after},objects,skipped};
   }
 
-  private async admitObjects(objects: Array<{hash:string;data:Uint8Array}>, preserve=false):Promise<void> {
+  private async admitObjects(objects: Array<{hash:string;data?:Uint8Array;size?:number}>, preserve=false):Promise<void> {
     const meta=this.requireLineage();
-    const entries=objects.map(item=>({key:`objects/${item.hash.slice(0,2)}/${item.hash}`,bytes:item.data.byteLength}));
+    const entries=objects.map(item=>({key:`objects/${item.hash.slice(0,2)}/${item.hash}`,bytes:item.size ?? item.data?.byteLength ?? 0}));
     if(preserve) await getTenantStub(this.env,meta.tenant_id).preserveAbuseStorage(entries);
     else await getTenantStub(this.env,meta.tenant_id).admitAbuseStorage(entries);
   }
@@ -1268,6 +1308,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);
+      this.sql.exec(`DELETE FROM exec_receipt_outputs`);
       this.sql.exec(`DELETE FROM vms`);
       this.sql.exec(`DELETE FROM refs`);
       this.sql.exec(`DELETE FROM lineage_meta`);
@@ -2377,12 +2418,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.requireLineage();
     const execId = (req.execId ?? "").trim() || randomId("exec");
 
-    const existingReceipt = this.sql
-      .exec(`SELECT response_json FROM exec_receipts WHERE vm_id = ? AND exec_id = ?`, vmId, execId)
-      .toArray() as unknown as Array<{ response_json: string }>;
-    if (existingReceipt[0]) {
-      return JSON.parse(existingReceipt[0].response_json) as CamelFsVmExecResult;
-    }
+    const existingReceipt = this.readExecReceipt(vmId, execId);
+    if (existingReceipt) return existingReceipt;
 
     const status=await getTenantStub(this.env,this.requireLineage().tenant_id).getAbuseStatus();
     if(isSuspensionEnforced(status)) throw suspensionError(status,false);
@@ -2451,7 +2488,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       cwd: req.cwd ?? "",
       env: req.env ?? {},
       timeoutS,
-      ...(collect ? { collect: { maxBytes: DELTA_CHUNK_MAX_BYTES, maxPuts: DELTA_CHUNK_MAX_PUTS } } : {}),
+      ...(collect ? { collect: DELTA_COLLECT_OPTIONS } : {}),
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
     // Collecting and committing a large delta takes its own time; stay "active" through it.
@@ -2468,9 +2505,45 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     let staged: StagedWorkspaceDelta | null = null;
     let commitFailure: ApiError | null = null;
 
+    // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
+    // stream that is all tail, from putting an unbounded string into the receipt and the RPC.
+    const stdout = boundExecOutput(execOut.stdout ?? "", undefined, Boolean(execOut.stdoutTruncated));
+    const stderr = boundExecOutput(execOut.stderr ?? "", undefined, Boolean(execOut.stderrTruncated));
+    const stdoutTruncated = Boolean(execOut.stdoutTruncated) || stdout.truncated;
+    const stderrTruncated = Boolean(execOut.stderrTruncated) || stderr.truncated;
+    const responseFor = (commit: CamelFsVmExecResult["commit"]): CamelFsVmExecResult => ({
+      execId,
+      exitCode: execOut.exitCode,
+      stdout: stdout.text,
+      stderr: stderr.text,
+      cwd: execOut.cwd || "/workspace",
+      timedOut: execOut.timedOut,
+      ...(stdoutTruncated || stderrTruncated
+        ? {
+            truncated: {
+              stdout: stdoutTruncated,
+              stderr: stderrTruncated,
+              stdoutBytes: execOut.stdoutBytes ?? stdout.bytes,
+              stderrBytes: execOut.stderrBytes ?? stderr.bytes,
+            },
+          }
+        : {}),
+      durationMs,
+      billableMs: durationMs,
+      commit,
+    });
+    // The command ran: its receipt and its VM time are written once, in the transaction that publishes its commit
+    // when there is one, so a retry of this execId returns this result (and is never charged again) whatever fails
+    // after the ref moved.
+    let response: CamelFsVmExecResult | null = null;
+    const recordExec = (commit: CamelFsVmExecResult["commit"]) => {
+      response = responseFor(commit);
+      this.writeExecReceiptSync(vmId, execId, response, durationMs);
+    };
+
     if (!req.commit?.skip) {
       try {
-        if (collect && !execOut.delta) {
+        if (collect && !execOut.delta && !execOut.deltaDeferred) {
           // The daemon could not collect the workspace after the command (it names why), or it predates the delta in
           // /exec: either way nothing is committed, and the changes stay in the workspace for the next command.
           const e = execOut.deltaError;
@@ -2484,7 +2557,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           const message =
             (req.commit?.message ?? "").trim() ||
             `bash: ${req.command.replaceAll("\n", "; ").slice(0, 72)}`;
-          commitRes = await this.commitStagedDelta(vmId, author, message, staged);
+          commitRes = await this.commitStagedDelta(vmId, author, message, staged, false, recordExec);
         }
       } catch (err) {
         if (isVmLostError(err)) throw err;
@@ -2508,60 +2581,75 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
-    // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
-    // stream that is all tail, from putting an unbounded string into the receipt row and the RPC.
-    const stdout = boundExecOutput(execOut.stdout ?? "", undefined, Boolean(execOut.stdoutTruncated));
-    const stderr = boundExecOutput(execOut.stderr ?? "", undefined, Boolean(execOut.stderrTruncated));
-    const stdoutTruncated = Boolean(execOut.stdoutTruncated) || stdout.truncated;
-    const stderrTruncated = Boolean(execOut.stderrTruncated) || stderr.truncated;
-
-    const now = Date.now();
-    const response: CamelFsVmExecResult = {
-      execId,
-      exitCode: execOut.exitCode,
-      stdout: stdout.text,
-      stderr: stderr.text,
-      cwd: execOut.cwd || "/workspace",
-      timedOut: execOut.timedOut,
-      ...(stdoutTruncated || stderrTruncated
-        ? {
-            truncated: {
-              stdout: stdoutTruncated,
-              stderr: stderrTruncated,
-              stdoutBytes: execOut.stdoutBytes ?? stdout.bytes,
-              stderrBytes: execOut.stderrBytes ?? stderr.bytes,
-            },
-          }
-        : {}),
-      durationMs,
-      billableMs: durationMs,
-      commit: commitRes,
-    };
-
-    // The command ran and its commit (if any) is durable: the receipt is written even if the VM was
-    // force-stopped meanwhile, so a replay of this execId returns this result instead of running again.
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(
-        `UPDATE vms
-         SET last_active_at = ?, total_duration_ms = total_duration_ms + ?, billed_ms = billed_ms + ?
-         WHERE vm_id = ?`,
-        now,
-        durationMs,
-        durationMs,
-        vmId,
-      );
-      this.sql.exec(
-        `INSERT INTO exec_receipts (vm_id, exec_id, response_json, created_at) VALUES (?, ?, ?, ?)`,
-        vmId,
-        execId,
-        JSON.stringify(response),
-        now,
-      );
-    });
+    // No commit published the receipt: the command ran all the same (and the VM may have been force-stopped
+    // meanwhile), so it is written now, with its VM time.
+    if (!response) this.ctx.storage.transactionSync(() => recordExec(commitRes));
+    const result = response as unknown as CamelFsVmExecResult;
 
     if (commitRes.changed && staged) {
       await this.ackWorkspaceDelta(vmId, staged);
     }
+    return result;
+  }
+
+  /**
+   * The receipt of one command and its VM time. Call inside a transaction. The streams go to their own rows, in
+   * pieces of at most RECEIPT_OUTPUT_PART_CHARS UTF-16 units (at most 3 UTF-8 bytes each), so no row passes 2 MB.
+   */
+  private writeExecReceiptSync(vmId: string, execId: string, response: CamelFsVmExecResult, durationMs: number): void {
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE vms
+       SET last_active_at = ?, total_duration_ms = total_duration_ms + ?, billed_ms = billed_ms + ?
+       WHERE vm_id = ?`,
+      now,
+      durationMs,
+      durationMs,
+      vmId,
+    );
+    this.sql.exec(
+      `INSERT INTO exec_receipts (vm_id, exec_id, response_json, created_at) VALUES (?, ?, ?, ?)`,
+      vmId,
+      execId,
+      JSON.stringify({ ...response, stdout: "", stderr: "", outputsStored: true }),
+      now,
+    );
+    for (const [stream, text] of [["stdout", response.stdout], ["stderr", response.stderr]] as const) {
+      for (let part = 0, at = 0; at < text.length; part++) {
+        let end = Math.min(at + RECEIPT_OUTPUT_PART_CHARS, text.length);
+        // Never split a surrogate pair across two rows.
+        if (end < text.length && /[\ud800-\udbff]/.test(text[end - 1]!)) end--;
+        this.sql.exec(
+          `INSERT INTO exec_receipt_outputs (vm_id, exec_id, stream, part, text, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          vmId,
+          execId,
+          stream,
+          part,
+          text.slice(at, end),
+          now,
+        );
+        at = end;
+      }
+    }
+  }
+
+  private readExecReceipt(vmId: string, execId: string): CamelFsVmExecResult | null {
+    const row = this.sql
+      .exec<{ response_json: string }>(`SELECT response_json FROM exec_receipts WHERE vm_id = ? AND exec_id = ?`, vmId, execId)
+      .toArray()[0];
+    if (!row) return null;
+    const stored = JSON.parse(row.response_json) as CamelFsVmExecResult & { outputsStored?: boolean };
+    if (!stored.outputsStored) return stored; // a receipt from before exec_receipt_outputs holds its streams inline
+    const { outputsStored: _, ...response } = stored;
+    const parts = this.sql
+      .exec<{ stream: string; text: string }>(
+        `SELECT stream, text FROM exec_receipt_outputs WHERE vm_id = ? AND exec_id = ? ORDER BY stream, part`,
+        vmId,
+        execId,
+      )
+      .toArray();
+    response.stdout = parts.filter((p) => p.stream === "stdout").map((p) => p.text).join("");
+    response.stderr = parts.filter((p) => p.stream === "stderr").map((p) => p.text).join("");
     return response;
   }
 
@@ -2585,13 +2673,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         vmId,
         twoPhase: true,
         afterPath,
-        maxBytes: DELTA_CHUNK_MAX_BYTES,
-        maxPuts: DELTA_CHUNK_MAX_PUTS,
+        ...DELTA_COLLECT_OPTIONS,
       });
       staged.chunks++;
       if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
       else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
-      directR2Puts += await this.stageDeltaChunk(chunk, staged.updates, seen, directR2Puts, preserve);
+      directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, directR2Puts, preserve);
       if (!chunk.hasMore || !chunk.nextAfterPath) break;
       if (chunk.nextAfterPath <= afterPath) {
         throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
@@ -2603,6 +2690,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   /** Persists one chunk's blobs and appends its tree edits. Returns the number of direct R2 puts made. */
   private async stageDeltaChunk(
+    vmId: string,
     chunk: ContainerDeltaResponse,
     updates: TreeUpdate[],
     seen: Set<string>,
@@ -2617,6 +2705,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     const hot: Array<{ hash: string; data: Uint8Array }> = [];
     const large: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
+    const blobs: Array<{ hash: string; size: number }> = [];
+    let blobSubrequests = 0;
     for (const put of chunk.puts ?? []) {
       const norm = normalizeRelPath(put.path, false);
       if (seen.has(norm)) continue;
@@ -2638,6 +2728,21 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         });
         continue;
       }
+      if (put.blob) {
+        const { size, objectHash } = put.blob;
+        if (!chunk.deltaId || !Number.isSafeInteger(size) || size < 0 || !/^[0-9a-f]{64}$/.test(objectHash)) {
+          throw new ApiError(502, "delta_blob_invalid", `the sandbox described "${norm}" as a blob it cannot be read as`);
+        }
+        blobs.push({ hash: objectHash, size });
+        // Each range is one daemon call and, past one range, one R2 part (plus the multipart create and complete).
+        const ranges = Math.max(1, Math.ceil(size / DELTA_BLOB_RANGE_BYTES));
+        blobSubrequests += ranges === 1 ? 2 : 2 * ranges + 2;
+        updates.push({
+          path: norm,
+          entry: { path: norm, type: "file", size, mode: put.mode || DEFAULT_FILE_MODE, hash: objectHash },
+        });
+        continue;
+      }
       const data = put.base64 ? base64ToBytes(put.base64) : new Uint8Array(0);
       const hash = await hashObject("blob", data);
       if (data.byteLength > HOT_BLOB_MAX_BYTES) large.push({ kind: "blob", hash, data });
@@ -2647,17 +2752,19 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         entry: { path: norm, type: "file", size: data.byteLength, mode: put.mode || DEFAULT_FILE_MODE, hash },
       });
     }
-    if (directR2PutsSoFar + large.length > MAX_DIRECT_R2_PUTS_PER_COMMIT) {
+    if (directR2PutsSoFar + large.length + blobSubrequests > MAX_DIRECT_R2_PUTS_PER_COMMIT) {
       throw new ApiError(
         413,
         "delta_too_large",
-        `workspace delta has more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
+        `workspace delta needs more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} storage requests for its files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
       );
     }
-    await this.admitObjects([...large,...hot],preserve);
+    await this.admitObjects([...large,...hot,...blobs],preserve);
     if (large.length > 0) {
       await putObjectsParallel(this.bucket, large, 6);
     }
+    // One blob at a time: at most one range (5 MiB) of a large file is in this isolate at once.
+    for (const b of blobs) await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
     if (hot.length > 0) {
       const now = Date.now();
       this.ctx.storage.transactionSync(() => {
@@ -2678,7 +2785,56 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         }
       });
     }
-    return large.length;
+    return large.length + blobSubrequests;
+  }
+
+  /**
+   * Copies one blob the daemon kept for a chunk into R2 under its object hash, reading it in ranges. The bytes are
+   * hashed as they pass and must match the hash the tree will name; a mismatch, a short read or a blob the daemon no
+   * longer holds fails the checkpoint (nothing is acked, the next collect reports the file again).
+   */
+  private async copyDeltaBlob(vmId: string, deltaId: string, objectHash: string, size: number): Promise<void> {
+    const read = async (offset: number): Promise<Uint8Array> => {
+      const length = Math.min(DELTA_BLOB_RANGE_BYTES, size - offset);
+      const res = await this.vmDaemon<{ base64?: string; size?: number }>(vmId, "/delta_blob", { vmId, deltaId, objectHash, offset, length });
+      const bytes = base64ToBytes(res.base64 ?? "");
+      if (res.size !== size || bytes.byteLength !== length) {
+        throw new ApiError(502, "delta_blob_mismatch", `the sandbox returned ${bytes.byteLength} of ${length} bytes at ${offset} of a ${size}-byte file`);
+      }
+      return bytes;
+    };
+    const digest = new crypto.DigestStream("SHA-256");
+    const hashed = digest.getWriter();
+    await hashed.write(encoder.encode(`blob ${size}\0`));
+    const verify = async () => {
+      await hashed.close();
+      const got = Array.from(new Uint8Array(await digest.digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      if (got !== objectHash) {
+        throw new ApiError(502, "delta_blob_mismatch", `a collected file's bytes hash to ${got}, not ${objectHash}`);
+      }
+    };
+    if (size <= DELTA_BLOB_RANGE_BYTES) {
+      const data = await read(0);
+      await hashed.write(data);
+      await verify();
+      await putObjectPrehashed(this.bucket, "blob", objectHash, data);
+      return;
+    }
+    const upload = await this.bucket.createMultipartUpload(objectKey(objectHash), { customMetadata: { kind: "blob" } });
+    try {
+      const parts: R2UploadedPart[] = [];
+      for (let offset = 0, n = 1; offset < size; n++) {
+        const data = await read(offset);
+        await hashed.write(data);
+        parts.push(await upload.uploadPart(n, data));
+        offset += data.byteLength;
+      }
+      await verify();
+      await upload.complete(parts);
+    } catch (err) {
+      await upload.abort().catch(() => {});
+      throw err;
+    }
   }
 
   /** Builds tree + commit objects over baseTreeHash from staged updates. Pure: writes nothing. */
@@ -2735,6 +2891,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     message: string,
     staged: StagedWorkspaceDelta,
     preserve=false,
+    /** Runs inside the transaction that moves the ref, with the commit it publishes (the exec's receipt). */
+    onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
   ): Promise<CamelFsVmExecResult["commit"]> {
     for (let attempt = 0; ; attempt++) {
       const vm = this.getVmRow(vmId);
@@ -2786,6 +2944,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             freshVm.ref,
           );
           this.sql.exec(`UPDATE vms SET head_commit = ? WHERE vm_id = ?`, built.commit, vmId);
+          onCommitted?.({ changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged });
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "cas_conflict" && attempt === 0) continue;
@@ -3142,6 +3301,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       syncFailures: vm.sync_failures ?? 0,
       execInFlight: this.isVmBusy(vm, Date.now()),
       busyUntil: vm.busy_until ?? 0,
+      billedMs: vm.billed_ms ?? 0,
     }));
   }
 

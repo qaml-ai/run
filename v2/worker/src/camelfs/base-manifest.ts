@@ -5,7 +5,7 @@
  */
 export const CAMELFS_BASE_MANIFEST = {
   stockImage: "cloudflare/debian-trixie",
-  daemon: { sha256: "0367d3f4f0633295403d9a4f08673b9b4a7cb2facd589e71b8840d4bcae8e08c", size: 8122492, goToolchain: "go1.27.3" },
+  daemon: { sha256: "d2d681e94f298ecda8ffa60d0dfc6ef52a0c23ebecb4215ac0223b3d796eac39", size: 8159356, goToolchain: "go1.27.3" },
   tools: {
     sha256: "df6329aff9cc992c5d5dbf5769400aa53f4653e5b0fc10ae470459fd4f4b2f12",
     size: 178790400,

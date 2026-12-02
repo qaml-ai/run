@@ -41,6 +41,15 @@ var defaultEnvPaths = envPaths{Root: "/opt/camelrun/env", Manifest: "/etc/camelr
 // no `go`: the module zip of golang.org/toolchain holds a complete Go distribution.
 const goToolchainVersion = "1.24.4"
 
+// The toolchain bootstraps' download locations (package-manager hosts); tests point them at local fixtures.
+var (
+	rustupInitURL      = "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+	goToolchainBaseURL = "https://proxy.golang.org/golang.org/toolchain/@v/"
+)
+
+// tenantSystemPath ends every tenant PATH, after the environment's own directories.
+var tenantSystemPath = []string{"/usr/local/bin", "/usr/bin", "/bin"}
+
 type envSetupCommand struct {
 	Command string `json:"command"`
 	Cwd     string `json:"cwd,omitempty"`
@@ -380,9 +389,29 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 		installEnv[k] = v
 	}
 	home := filepath.Join(root, "home")
+	// Programs are found where the tenant's own PATH finds them: the environment's directories first (a toolchain an
+	// earlier step installed there), then the system's. Never the daemon's PATH, which the tenant does not have.
+	searchPath := append(append([]string{}, pathPrefix...), tenantSystemPath...)
+	lookPath := func(name string) (string, bool) {
+		for _, dir := range searchPath {
+			p := filepath.Join(dir, name)
+			if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				return p, true
+			}
+		}
+		return "", false
+	}
 	run := func(step, dir string, argv ...string) (int, error) {
 		b.setStep(step)
-		cmd := exec.Command(argv[0], argv[1:]...)
+		prog := argv[0]
+		if !strings.Contains(prog, "/") {
+			found, ok := lookPath(prog)
+			if !ok {
+				return 127, fmt.Errorf("%s: %s is not on the environment's PATH (%s)", step, prog, strings.Join(searchPath, ":"))
+			}
+			prog = found
+		}
+		cmd := exec.Command(prog, argv[1:]...)
 		cmd.Dir = dir
 		configureTenantCommandWith(cmd, home, m, installEnv)
 		cmd.Stdout, cmd.Stderr = b.log, b.log
@@ -409,12 +438,8 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 		}
 	}
 	has := func(name string) bool {
-		for _, dir := range append(append([]string{}, pathPrefix...), "/usr/local/bin", "/usr/bin", "/bin") {
-			if info, err := os.Stat(filepath.Join(dir, name)); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-				return true
-			}
-		}
-		return false
+		_, ok := lookPath(name)
+		return ok
 	}
 	p := spec.Packages
 	if len(p.Pip) > 0 {
@@ -433,7 +458,7 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 	if len(p.Cargo) > 0 {
 		if !has("cargo") {
 			init := filepath.Join(root, "rustup-init")
-			if code, err := run("download rustup-init", home, "curl", "-sSfL", "--retry", "2", "-o", init, "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"); err != nil {
+			if code, err := run("download rustup-init", home, "curl", "-sSfL", "--retry", "2", "-o", init, rustupInitURL); err != nil {
 				return nil, code, err
 			}
 			if code, err := run("rustup-init", home, "sh", "-c", `chmod 0755 "$1" && "$1" -y --no-modify-path --profile minimal && rm -f "$1"`, "rustup-init", init); err != nil {
@@ -448,11 +473,14 @@ func (b *envBuilder) install(ctx context.Context, spec envSpec) (*envManifest, i
 		if !has("go") {
 			mod := "v0.0.1-go" + goToolchainVersion + ".linux-amd64"
 			zip := filepath.Join(root, "go-toolchain.zip")
-			if code, err := run("download Go "+goToolchainVersion, home, "curl", "-sSfL", "--retry", "2", "-o", zip, "https://proxy.golang.org/golang.org/toolchain/@v/"+mod+".zip"); err != nil {
+			if code, err := run("download Go "+goToolchainVersion, home, "curl", "-sSfL", "--retry", "2", "-o", zip, goToolchainBaseURL+mod+".zip"); err != nil {
 				return nil, code, err
 			}
 			goroot := filepath.Join(root, "goroot")
-			script := `set -e; rm -rf "$2.tmp"; mkdir -p "$2.tmp"; unzip -q "$1" -d "$2.tmp"; mv "$2.tmp/golang.org/toolchain@$3" "$2"; rm -rf "$2.tmp" "$1"; ln -sf "$2/bin/go" "$2/bin/gofmt" "$4/"`
+			// A module zip keeps no file modes: the programs in bin and pkg/tool are made executable again (what the go
+			// command does when it unpacks a toolchain itself).
+			script := `set -e; rm -rf "$2.tmp"; mkdir -p "$2.tmp"; unzip -q "$1" -d "$2.tmp"; mv "$2.tmp/golang.org/toolchain@$3" "$2"; rm -rf "$2.tmp" "$1"; ` +
+				`find "$2/bin" "$2/pkg/tool" -type f -exec chmod 0755 {} +; ln -sf "$2/bin/go" "$2/bin/gofmt" "$4/"`
 			if code, err := run("unpack Go "+goToolchainVersion, home, "sh", "-c", script, "unpack", zip, goroot, mod, filepath.Join(root, "bin")); err != nil {
 				return nil, code, err
 			}
@@ -509,7 +537,7 @@ func writeEnvManifest(p string, m *envManifest) error {
 // tenantEnvironment is the tenant's environment: the defaults, then the environment's manifest, then the
 // per-VM variables (later entries win; the daemon token never reaches it).
 func tenantEnvironment(home string, m *envManifest, extra map[string]string) []string {
-	pathValue := "/usr/local/bin:/usr/bin:/bin"
+	pathValue := strings.Join(tenantSystemPath, ":")
 	vars := map[string]string{"HOME": home, "USER": "node", "LOGNAME": "node", "LANG": "C.UTF-8"}
 	if m != nil {
 		if len(m.PathPrefix) > 0 {

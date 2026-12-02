@@ -507,7 +507,7 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 		if it.del {
 			res.Delta.Deletes = append(res.Delta.Deletes, rel)
 			pend.updates = append(pend.updates, baselineUpdate{path: rel, del: true, seq: s.ovSeq[rel]})
-			budget.add(0)
+			budget.addDelete(rel)
 			res.NextAfterPath = rel
 			continue
 		}
@@ -529,7 +529,7 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 					LinkTarget: target,
 				})
 				pend.updates = append(pend.updates, baselineUpdate{path: rel, sig: sig, seq: s.ovSeq[rel]})
-				budget.add(int64(len(target)))
+				budget.addSymlink(rel, target)
 				res.NextAfterPath = rel
 			}
 			continue
@@ -556,7 +556,7 @@ func (s *MountSession) collectDeltaChunk(opts CollectOptions) (*CollectResult, e
 					Data: data,
 				})
 				pend.updates = append(pend.updates, baselineUpdate{path: rel, sig: sig, seq: s.ovSeq[rel]})
-				budget.add(int64(len(data)))
+				budget.addFile(rel, int64(len(data)))
 				res.NextAfterPath = rel
 			}
 		}
@@ -591,6 +591,17 @@ func (s *MountSession) AckDelta(deltaID string) error {
 		}
 	}
 	return nil
+}
+
+// StaleDeltaPaths reports the paths of the pending deltas ids that changed through the daemon since their collect,
+// and the ids that are not pending (see pendingSet.stale).
+func (s *MountSession) StaleDeltaPaths(ids []string) (stale []string, unknown []string) {
+	if !s.overlayMode {
+		return s.Server.StaleDeltaPaths(ids)
+	}
+	s.ovMu.Lock()
+	defer s.ovMu.Unlock()
+	return s.ovPending.stale(ids, func(p string) uint64 { return s.ovSeq[p] })
 }
 
 // PendingDeltas reports how many collected chunks await an ack.

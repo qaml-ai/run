@@ -29,9 +29,30 @@ import (
 // last path of the previous chunk.
 type CollectOptions struct {
 	AfterPath string // only entries whose path sorts strictly after this one
-	MaxBytes  int64  // stop once this many bytes of put data are in the chunk (0 = unlimited)
-	MaxPuts   int    // stop once this many puts+deletes are in the chunk (0 = unlimited)
+	// MaxBytes: stop once the chunk's wire form (base64 data, paths, JSON framing) reaches this many bytes
+	// (0 = unlimited). The first entry always fits, so a chunk can pass it by one entry.
+	MaxBytes int64
+	MaxPuts  int // stop once this many puts+deletes are in the chunk (0 = unlimited)
+	// BlobMinBytes > 0: files of at least this many bytes do not travel in the chunk. The daemon keeps their bytes
+	// and the Worker fetches them in ranges (/delta_blob), so a chunk's response stays bounded whatever the file
+	// sizes. They count toward MaxBlobBytes instead of MaxBytes.
+	BlobMinBytes int64
+	MaxBlobBytes int64 // stop once the chunk's blob files hold this many bytes (0 = unlimited)
 }
+
+// IsBlob reports whether a file of size bytes travels as a blob reference under these options.
+func (o CollectOptions) IsBlob(size int64) bool {
+	return o.BlobMinBytes > 0 && size >= o.BlobMinBytes
+}
+
+// wireFraming is a bound on one entry's JSON around its path and data (field names, mode, quotes, commas).
+const wireFraming = 96
+
+// wirePathBytes bounds a JSON-encoded path: \u escapes take at most six bytes per input byte.
+func wirePathBytes(p string) int64 { return int64(6 * len(p)) }
+
+// base64Len is the standard base64 length of n bytes.
+func base64Len(n int64) int64 { return (n + 2) / 3 * 4 }
 
 // CollectResult is one chunk of a workspace delta.
 type CollectResult struct {
@@ -103,11 +124,12 @@ func newDeltaID() string {
 	return "dlt_" + hex.EncodeToString(b)
 }
 
-// chunkBudget tracks the MaxBytes / MaxPuts limits of one chunk.
+// chunkBudget tracks the MaxBytes / MaxPuts / MaxBlobBytes limits of one chunk.
 type chunkBudget struct {
-	opts  CollectOptions
-	bytes int64
-	count int
+	opts      CollectOptions
+	bytes     int64 // the chunk's wire size so far
+	blobBytes int64
+	count     int
 }
 
 func (b *chunkBudget) skip(path string) bool {
@@ -125,10 +147,55 @@ func (b *chunkBudget) full() bool {
 	if b.opts.MaxBytes > 0 && b.bytes >= b.opts.MaxBytes {
 		return true
 	}
+	if b.opts.MaxBlobBytes > 0 && b.blobBytes >= b.opts.MaxBlobBytes {
+		return true
+	}
 	return false
 }
 
-func (b *chunkBudget) add(n int64) {
+func (b *chunkBudget) addDelete(p string) {
 	b.count++
-	b.bytes += n
+	b.bytes += wirePathBytes(p) + wireFraming
+}
+
+func (b *chunkBudget) addSymlink(p, target string) {
+	b.count++
+	b.bytes += wirePathBytes(p) + wirePathBytes(target) + wireFraming
+}
+
+// addFile counts a file put of size bytes: its base64 in the chunk, or a blob reference and its bytes elsewhere.
+func (b *chunkBudget) addFile(p string, size int64) {
+	b.count++
+	b.bytes += wirePathBytes(p) + wireFraming
+	if b.opts.IsBlob(size) {
+		b.bytes += 2 * wireFraming // the reference: size and object hash
+		b.blobBytes += size
+		return
+	}
+	b.bytes += base64Len(size)
+}
+
+// stale reports, for the pending deltas ids, the paths mutated through the daemon since they were collected (their
+// sequence moved), and the ids that are not pending. An ack would skip those paths; a commit must skip them too, or
+// it would publish the collected bytes over the newer ones the live workspace holds.
+func (p *pendingSet) stale(ids []string, seqOf func(string) uint64) (stale []string, unknown []string) {
+	seen := make(map[string]struct{})
+	for _, id := range ids {
+		d, ok := p.byID[id]
+		if !ok {
+			unknown = append(unknown, id)
+			continue
+		}
+		for _, u := range d.updates {
+			if seqOf(u.path) == u.seq {
+				continue
+			}
+			if _, dup := seen[u.path]; dup {
+				continue
+			}
+			seen[u.path] = struct{}{}
+			stale = append(stale, u.path)
+		}
+	}
+	return stale, unknown
 }

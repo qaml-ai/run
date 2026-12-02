@@ -66,6 +66,7 @@ interface VmRowView {
   execInFlight: boolean;
   busyUntil: number;
   idleTimeoutS: number;
+  billedMs: number;
 }
 
 describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost container, two-phase commit)", () => {
@@ -356,6 +357,62 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     })).json()) as { repoId?: string | null };
     assert.ok(!sessionAgent.repoId, "no repo was provisioned, so no VM booted");
 
+    await camel.close();
+  });
+
+  async function testPost<T>(path: string, body: unknown): Promise<T> {
+    const res = await fetch(`${workerUrl}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const json = (await res.json()) as T & { error?: { code?: string; message?: string } };
+    assert.equal(res.status, 200, `${path}: ${JSON.stringify(json.error ?? json).slice(0, 400)}`);
+    return json;
+  }
+
+  it("checkpoints a 7 MiB artifact with full output on both streams: one charge, a receipt that replays, and the bytes survive the reaper", async () => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-vm-artifact-tenant", initialCreditsUsd: 50 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "artifact-repo" });
+    const lineage = encodeURIComponent(repo.lineage);
+    type Exec = {
+      exitCode: number; stdout: string; stderr: string; truncated?: { stdout: boolean; stderr: boolean };
+      commit: { changed: boolean; commit: string; filesChanged: string[]; error?: { code: string; message: string } };
+    };
+    const boot = () => testPost<{ vmId: string }>(`/_test/boot-vm/${lineage}`, { holder: "artifact-holder", ref: "refs/heads/main" });
+    const { vmId } = await boot();
+    const execId = "exec_large_artifact_1";
+    // 7 MiB is 9.3 MiB as base64: over the 8 MiB the Worker reads of one daemon response, before any output.
+    const command =
+      "head -c 7340032 /dev/urandom > artifact.bin && sha256sum artifact.bin > artifact.sha && echo run >> dispatches.log && " +
+      "yes stdout-line | head -c 1100000 && yes stderr-line | head -c 1100000 >&2";
+    const first = await testPost<Exec>(`/_test/exec-vm/${lineage}/${encodeURIComponent(vmId)}`, { command, execId });
+    assert.equal(first.exitCode, 0);
+    assert.equal(first.commit.error, undefined, JSON.stringify(first.commit.error));
+    assert.equal(first.commit.changed, true);
+    assert.deepEqual([...first.commit.filesChanged].sort(), ["artifact.bin", "artifact.sha", "dispatches.log"]);
+    assert.ok(first.truncated?.stdout && first.truncated?.stderr, "both streams were bounded");
+    assert.ok(first.stdout.length > 1_000_000 && first.stderr.length > 1_000_000);
+    const billed = (await adminVms(repo.lineage)).find((v) => v.vmId === vmId)!.billedMs;
+    assert.ok(billed > 0, "the command's VM time was charged");
+    const commitsAfterFirst = (await camel.repos.history(repo.repoId, { limit: 50 })).commits.length;
+
+    // The same execId again: the receipt answers, with both streams, and nothing runs or is charged twice.
+    const again = await testPost<Exec>(`/_test/exec-vm/${lineage}/${encodeURIComponent(vmId)}`, { command, execId });
+    assert.equal(again.stdout, first.stdout);
+    assert.equal(again.stderr, first.stderr);
+    assert.deepEqual(again.commit, first.commit);
+    assert.equal((await adminVms(repo.lineage)).find((v) => v.vmId === vmId)!.billedMs, billed);
+    assert.equal((await camel.repos.history(repo.repoId, { limit: 50 })).commits.length, commitsAfterFirst);
+
+    // What the idle reaper does, then a fresh VM from the committed head: the artifact is byte for byte there.
+    const stopped = await testPost<{ state: string }>(`/_test/stop-vm/${lineage}/${encodeURIComponent(vmId)}`, {});
+    assert.equal(stopped.state, "stopped");
+    const next = await boot();
+    assert.notEqual(next.vmId, vmId);
+    const check = await testPost<Exec>(`/_test/exec-vm/${lineage}/${encodeURIComponent(next.vmId)}`, {
+      command: "sha256sum -c artifact.sha && wc -l < dispatches.log",
+    });
+    assert.equal(check.exitCode, 0, check.stdout + check.stderr);
+    assert.match(check.stdout, /artifact\.bin: OK/);
+    assert.match(check.stdout, /^1$/m, "the command ran once");
     await camel.close();
   });
 
