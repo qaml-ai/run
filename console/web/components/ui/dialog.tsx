@@ -37,7 +37,10 @@ function DialogOverlay({
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Backdrop> & { className?: string }) {
   return (
+    // Drawn for a dialog opened on top of another one or a sheet too (Base UI skips nested backdrops by default): it
+    // dims what's under it and keeps the pointer off it.
     <DialogPrimitive.Backdrop
+      forceRender
       data-slot="dialog-overlay"
       className={cn("data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 bg-black/70 duration-100 supports-backdrop-filter:backdrop-blur-xs fixed inset-0 isolate z-50", className)}
       {...props}
@@ -75,9 +78,6 @@ function DialogContent({
         data-mobile={mobile}
         className={cn(
           "group/dialog bg-popover text-popover-foreground data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 grid max-w-[calc(100%-2rem)] gap-5 rounded-none border p-5 text-[13px]/5 shadow-lg duration-100 sm:max-w-md fixed top-1/2 left-1/2 z-50 w-full -translate-x-1/2 -translate-y-1/2",
-          // A dialog opened on top of this one (a confirm over a reveal) dims it as the backdrop (black at 70%) dims the
-          // page. A filter, not an overlay, so it also reaches the border a scrolling phone sheet clips.
-          "data-nested-dialog-open:brightness-[0.3]",
           mobile === "sheet" && mobileSheet,
           className
         )}

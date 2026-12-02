@@ -34,7 +34,10 @@ function AlertDialogOverlay({
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Backdrop> & { className?: string }) {
   return (
+    // Drawn over a sheet or another dialog too (Base UI skips nested backdrops by default): it dims what's under the
+    // question and keeps the pointer off it.
     <AlertDialogPrimitive.Backdrop
+      forceRender
       data-slot="alert-dialog-overlay"
       className={cn("data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 bg-black/70 duration-100 supports-backdrop-filter:backdrop-blur-xs fixed inset-0 z-50", className)}
       {...props}

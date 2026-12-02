@@ -72,8 +72,6 @@ function SheetContent({
         data-side={side}
         className={cn(
           "bg-background text-foreground fixed z-50 flex flex-col text-[13px]/5 shadow-lg outline-none transition-transform duration-200 ease-out data-ending-style:duration-150 data-ending-style:ease-in",
-          // A dialog opened on top (a channel's Reconnect) dims the sheet as the backdrop dims the page, as Dialog does.
-          "data-nested-dialog-open:brightness-[0.3]",
           sides[side],
           className
         )}

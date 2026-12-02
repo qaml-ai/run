@@ -38,6 +38,10 @@ const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServ
 /** What reads return in place of a saved secret. Sent back unchanged, the API keeps the saved value. */
 const REDACTED = "***";
 
+/** The same amount typed two ways ("25", "25.00"), or the same text when either isn't a number. */
+const sameAmount = (a: string, b: string) =>
+  a.trim() === b.trim() || (a.trim() !== "" && b.trim() !== "" && Number(a) === Number(b));
+
 // ---- MCP servers as editable rows
 
 interface HeaderRow {
@@ -224,14 +228,14 @@ export function DefinitionSheet({
   const serversInvalid = serversTouched && servers.some(rowInvalid);
   const invalid = spendInvalid || serversInvalid;
 
-  // Anything typed or picked is an edit: Escape, a click outside and the close button ask before dropping it.
+  // Anything typed or picked is an edit: every way out but Save asks before dropping it.
   const edited = !!fromAgent || serversTouched || model !== (cfg.model ?? "") || instructions.trim() !== (cfg.instructions ?? "").trim()
-    || !sameItems(builtins, startTools) || spend.trim() !== startSpend || keySet.trim() !== (cfg.keyScope ?? "");
+    || !sameItems(builtins, startTools) || !sameAmount(spend, startSpend) || keySet.trim() !== (cfg.keyScope ?? "");
   const dirty = name !== startSlug || edited;
   const guard = useSheetGuard(
     dirty,
     onClose,
-    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : "Your new definition hasn't been saved.",
+    mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : "Your new definition hasn't been created.",
     { busy },
   );
 
@@ -481,7 +485,7 @@ export function DefinitionSheet({
             </Advanced>
           </SheetBody>
           <SheetFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
             <Button type="submit" disabled={busy || !!conflict}>
               {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : "Create definition"}
             </Button>

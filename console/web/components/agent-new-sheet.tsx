@@ -34,7 +34,7 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
   /** The agents the page already loaded, to catch a taken name while typing. */
   agents?: AgentSummary[];
 }) {
-  // The form says whether it holds edits: Escape, a click outside and the close button then ask before dropping them.
+  // The form says whether it holds edits: every way out but Create then asks before dropping them.
   const [form, setForm] = useState<FormState>(IDLE);
   const close = () => onOpenChange(false);
   const guard = useSheetGuard(open && form.dirty, close, "Your new agent hasn't been created.", { busy: form.busy });
@@ -45,7 +45,7 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
           <SheetTitle>New agent</SheetTitle>
           <SheetDescription>An agent is a conversation that keeps its memory and files. You can change all of this later.</SheetDescription>
         </SheetHeader>
-        <NewAgentForm agents={agents} onState={setForm} onLeave={guard.release} onCancel={close} onCreated={id => {
+        <NewAgentForm agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
           guard.release();
           close();
           navigate(`agents/${id}`);
