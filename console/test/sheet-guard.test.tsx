@@ -91,15 +91,56 @@ it("New agent: closes at once untouched, asks once a name is typed, and keeps it
   expect(again.getByLabelText<HTMLInputElement>("Name").value).toBe("");
 });
 
-it("New agent: Cancel closes with edits without asking", async () => {
+it("New agent: Cancel asks too once something was typed, and the prompt covers the sheet", async () => {
   stubApi();
   render(<AgentsPage />);
   await screen.findByRole("link", { name: agent.key });
   fireEvent.click(screen.getByRole("button", { name: "New agent" }));
-  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
-  fireEvent.change(sheet.getByLabelText(/^Instructions/), { target: { value: "Be brief." } });
+  let sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
   fireEvent.click(sheet.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+  expect(prompt()).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText(/^Instructions/), { target: { value: "Be brief." } });
+  fireEvent.click(sheet.getByRole("button", { name: "Cancel" }));
+  await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+  // Its own backdrop sits over the sheet, so nothing behind it takes a click.
+  expect(document.querySelector("[data-slot=alert-dialog-overlay]")).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+});
+
+it("New agent: Back while creating waits without asking, and the agent opens when it's made", async () => {
+  stubApi();
+  let finish!: () => void;
+  const made = new Promise<void>(resolve => { finish = resolve; });
+  const base = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (path, init) => {
+    if (path === "/console/v2/agents/slow-bot") {
+      if (!init?.method || init.method === "GET") return json({ error: { code: "agent_not_found", message: "not found" } }, 404);
+      await made;
+      return json({ id: "agt_slow" });
+    }
+    return base(path, init);
+  });
+  history.replaceState(null, "", "/console/usage");
+  render(<><AgentsPage /><NavigationPrompt /></>);
+  navigate("agents");
+  await screen.findByRole("link", { name: agent.key });
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "slow-bot" } });
+  fireEvent.click(sheet.getByRole("button", { name: "Create agent" }));
+  await waitFor(() => expect(sheet.getByRole<HTMLButtonElement>("button", { name: "Create agent" }).disabled).toBe(true));
+
+  history.back();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(prompt()).toBeNull();
+  expect(location.pathname).toBe("/console/agents");
+  finish();
+  await waitFor(() => expect(location.pathname).toBe("/console/agents/agt_slow"));
   expect(prompt()).toBeNull();
 });
 
@@ -156,7 +197,7 @@ it("New definition: Escape asks once instructions are typed", async () => {
   fireEvent.change(sheet.getByLabelText("Instructions"), { target: { value: "Be brief." } });
   await escape();
   const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
-  expect(asked.getByText("Your new definition hasn't been saved.")).toBeTruthy();
+  expect(asked.getByText("Your new definition hasn't been created.")).toBeTruthy();
 });
 
 it("Edit channel: a pasted token alone counts as an edit", async () => {
@@ -278,6 +319,7 @@ function StepSheet({ onClose }: { onClose: () => void }) {
         <SheetTitle>Channel</SheetTitle>
         {guard.prompt}
         <SheetEditsProvider value={guard.report}><KeysStep /></SheetEditsProvider>
+        <button type="button" onClick={() => guard.confirm(onClose)}>Done</button>
       </SheetContent>
     </Sheet>
   );
@@ -285,22 +327,28 @@ function StepSheet({ onClose }: { onClose: () => void }) {
 
 function KeysStep() {
   const [key, setKey] = useState("");
-  useSheetEdits(!!key.trim(), "The Slack keys you pasted haven't been saved.");
+  useSheetEdits(!!key.trim(), "The Slack keys you pasted aren't connected yet.");
   return <label>Bot token<Input value={key} onChange={event => setKey(event.target.value)} /></label>;
 }
 
-it("a step inside a sheet reports its own edits, with its own sentence", async () => {
+it("a step inside a sheet reports its own edits, with its own sentence, and Done asks too", async () => {
   const onClose = vi.fn();
   render(<StepSheet onClose={onClose} />);
   fireEvent.change(await screen.findByLabelText("Bot token"), { target: { value: "xoxb-1" } });
   await escape();
   const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
-  expect(asked.getByText("The Slack keys you pasted haven't been saved.")).toBeTruthy();
+  expect(asked.getByText("The Slack keys you pasted aren't connected yet.")).toBeTruthy();
   fireEvent.click(asked.getByRole("button", { name: "Keep editing" }));
   await waitFor(() => expect(prompt()).toBeNull());
 
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+  fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+  expect(onClose).not.toHaveBeenCalled();
+
   fireEvent.change(screen.getByLabelText("Bot token"), { target: { value: "" } });
-  await escape();
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(prompt()).toBeNull();
 });

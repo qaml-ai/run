@@ -63,7 +63,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
 
   const hasAccess = !legacy && kind !== "http";
   const secrets = !legacy && (kind === "telegram" || kind === "slack");
-  // Anything typed or picked is an edit, a pasted token included: Escape, a click outside and the close button ask first.
+  // Anything typed or picked is an edit, a pasted token included: every way out but Save asks first.
   const dirty = name.trim() !== channel.name || definition !== (channel.definition ?? NONE)
     || scope !== (channel.scope ?? CHANNEL_SCOPES[kind][0]) || access.mode !== initialMode
     || access.allow.trim() !== (channel.access?.allow ?? []).join(", ") || limitsEdited(limits, limitInputs(channel.limits))
@@ -230,7 +230,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
             )}
           </SheetBody>
           <SheetFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
             <Button type="submit" disabled={busy}>
               {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Save changes
             </Button>
@@ -720,7 +720,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         )}
       </SheetBody>
       <SheetFooter>
-        <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+        <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
         <Button type="submit" disabled={busy || !kind}>
           {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Add channel
         </Button>
@@ -734,8 +734,11 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       pairing={pairings[created.id]}
       onPairing={pairing => onPairing(created.id, pairing)}
       created={{ copied, replaces: starting.replaces, secret: http ? sentSecret : undefined }}
-      onClose={onClose}
       {...handlers}
+      // Done, Edit and New Slack channel leave the view: keys pasted in it ask first.
+      onClose={() => guard.confirm(onClose)}
+      onEdit={channel => guard.confirm(() => handlers.onEdit(channel))}
+      onNewSlack={from => guard.confirm(() => handlers.onNewSlack(from))}
     />
   ) : form);
 

@@ -72,10 +72,11 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
 - **Unsaved edits** register `useNavigationGuard` (`web/lib/router.tsx`): leaving asks through `NavigationPrompt`
   ("Discard unsaved changes?" · Keep editing · Discard), Back and Forward included, and closing the tab asks through
   the browser. An agent's own tabs keep its draft and never ask. A sheet with unsaved edits asks the same way
-  (`useSheetGuard`, `web/components/sheet-guard.tsx`) when Escape, a click outside or its close button would close it,
-  and when you leave the page; Cancel and Save close it without asking, and a save on its way keeps it open. Anything
-  typed or picked is an edit, a pasted token included (a step inside a sheet, like Slack's keys, reports its own with
-  `useSheetEdits`); picking a kind alone is not.
+  (`useSheetGuard`, `web/components/sheet-guard.tsx`) on every way out but a save: Escape, a click outside, its close
+  button, Cancel, Done, leaving the page. While a save is on its way it stays open and Back waits. Anything typed or
+  picked is an edit, a pasted token included (a step inside a sheet, like Slack's keys, reports its own with
+  `useSheetEdits`); picking a kind alone is not, and a field changed back isn't either.
+- A dialog opened over a sheet or another dialog brings its own backdrop, so what's under it dims and takes no clicks.
 - Lists that can grow are paged on the server or in the page; only the page in view is polled, and list pages never
   make a request per row.
 

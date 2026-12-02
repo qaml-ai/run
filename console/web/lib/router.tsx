@@ -18,6 +18,8 @@ export interface GuardCopy {
 
 interface Guard extends GuardCopy {
   blocks: (to: string) => boolean;
+  /** Blocks without asking: a save is on its way, and what follows it decides. */
+  holds: () => boolean;
 }
 
 export interface PendingNavigation extends GuardCopy {
@@ -30,6 +32,8 @@ export interface PendingNavigation extends GuardCopy {
 const guards = new Set<Guard>();
 const watchers = new Set<() => void>();
 let pending: PendingNavigation | undefined;
+/** The guard `pending` asks for: when it goes (the edits were saved or dropped), so does the question. */
+let asking: Guard | undefined;
 let lastUrl = typeof location === "undefined" ? "" : here();
 /** Set while `navigate` dispatches its own popstate, and for the one Back that a "Discard" replays. */
 let internal = false;
@@ -37,18 +41,20 @@ let bypassNextPop = false;
 
 const blocking = (to: string) => [...guards].find(guard => guard.blocks(to));
 
-function setPending(next: PendingNavigation | undefined) {
+function setPending(next: PendingNavigation | undefined, guard?: Guard) {
   pending = next;
+  asking = next && guard;
   watchers.forEach(watch => watch());
 }
 
 function ask(guard: Guard, proceed: () => void) {
+  if (guard.holds()) return;
   setPending({
     title: guard.title,
     description: guard.description,
     discard: () => { setPending(undefined); proceed(); },
     stay: () => setPending(undefined),
-  });
+  }, guard);
 }
 
 function go(to: string, replace: boolean) {
@@ -103,16 +109,22 @@ if (typeof window !== "undefined") {
  *     description: "Your edits to this agent's settings haven't been saved.",
  *     allows: to => to.startsWith(`agents/${id}`),   // its own tabs keep the draft
  *   });
+ *
+ * `holds` (a save on its way) keeps you where you are without asking.
  */
-export function useNavigationGuard(when: boolean, { allows, ...copy }: GuardCopy & { allows?: (to: string) => boolean }) {
-  const latest = useRef({ allows, copy });
-  latest.current = { allows, copy };
+export function useNavigationGuard(when: boolean, { allows, holds, ...copy }: GuardCopy & {
+  allows?: (to: string) => boolean;
+  holds?: () => boolean;
+}) {
+  const latest = useRef({ allows, holds, copy });
+  latest.current = { allows, holds, copy };
   useEffect(() => {
     if (!when) return;
     const guard: Guard = {
       get title() { return latest.current.copy.title; },
       get description() { return latest.current.copy.description; },
       blocks: to => !latest.current.allows?.(to),
+      holds: () => !!latest.current.holds?.(),
     };
     // A page can tidy its address with replaceState (agents?new=1, a filter): a blocked Back puts back this one.
     lastUrl = here();
@@ -125,6 +137,7 @@ export function useNavigationGuard(when: boolean, { allows, ...copy }: GuardCopy
     return () => {
       guards.delete(guard);
       removeEventListener("beforeunload", beforeUnload);
+      if (asking === guard) setPending(undefined);
     };
   }, [when]);
 }

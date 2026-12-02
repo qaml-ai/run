@@ -43,7 +43,7 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<{ field: "token" | "secret"; message: string }>();
   // Pasted keys are edits: closing the sheet asks before dropping them.
-  useSheetEdits(!!botToken.trim() || !!signingSecret.trim(), "The Slack keys you pasted haven't been saved.");
+  useSheetEdits(!!botToken.trim() || !!signingSecret.trim(), "The Slack keys you pasted aren't connected yet.");
   const tokenId = `slack-token-${channel.id}`;
   const secretId = `slack-secret-${channel.id}`;
   const tokenError = (checked ? slackTokenProblem(botToken) : undefined) ?? (refused?.field === "token" ? refused.message : undefined);

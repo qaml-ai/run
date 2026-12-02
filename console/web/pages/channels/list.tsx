@@ -250,16 +250,21 @@ export function ChannelsPage() {
           onClose={() => setOpen(undefined)}
           initialFocus={() => (open.from === "edit" ? document.getElementById(`edit-${open.channel.id}`) : null) ?? true}
         >
-          <ChannelView
-            key={open.channel.id}
-            listed={open.channel}
-            intent={open.intent}
-            notice={open.notice}
-            pairing={pairings[open.channel.id]}
-            onPairing={pairing => setPairing(open.channel.id, pairing)}
-            onClose={() => setOpen(undefined)}
-            {...handlers}
-          />
+          {confirm => (
+            <ChannelView
+              key={open.channel.id}
+              listed={open.channel}
+              intent={open.intent}
+              notice={open.notice}
+              pairing={pairings[open.channel.id]}
+              onPairing={pairing => setPairing(open.channel.id, pairing)}
+              {...handlers}
+              // Done, Edit and New Slack channel leave the view: keys pasted in it ask first.
+              onClose={() => confirm(() => setOpen(undefined))}
+              onEdit={channel => confirm(() => handlers.onEdit(channel))}
+              onNewSlack={from => confirm(() => handlers.onNewSlack(from))}
+            />
+          )}
         </ChannelSheet>
       )}
       {editing && (
@@ -315,18 +320,21 @@ export function ChannelsPage() {
   );
 }
 
-/** A channel's own sheet. Keys pasted in a step inside it (Slack's) ask before Escape or a click outside drops them. */
+/**
+ * A channel's own sheet. Keys pasted in a step inside it (Slack's) ask before anything drops them: Escape, a click
+ * outside, and what `children` sends through `confirm`.
+ */
 function ChannelSheet({ onClose, initialFocus, children }: {
   onClose: () => void;
   initialFocus: () => HTMLElement | true;
-  children: ReactNode;
+  children: (confirm: (then: () => void) => void) => ReactNode;
 }) {
   const guard = useSheetGuard(false, onClose, "");
   return (
     <Sheet open onOpenChange={guard.onOpenChange}>
       <SheetContent initialFocus={initialFocus}>
         {guard.prompt}
-        <SheetEditsProvider value={guard.report}>{children}</SheetEditsProvider>
+        <SheetEditsProvider value={guard.report}>{children(guard.confirm)}</SheetEditsProvider>
       </SheetContent>
     </Sheet>
   );

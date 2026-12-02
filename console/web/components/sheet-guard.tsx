@@ -13,18 +13,18 @@ type Report = (id: string, description: string | undefined) => void;
 const SheetEdits = createContext<Report | null>(null);
 
 /**
- * Unsaved edits in a sheet. While `dirty`, Escape, a click outside and the close button ask first, with the question a
- * page asks before you leave it ("Discard unsaved changes?" · Keep editing · Discard). Leaving the page and closing the
- * tab ask too (`useNavigationGuard`). Cancel and a save close the sheet without asking; while `busy` (a save on its
- * way) the sheet stays open. Render `prompt` inside the sheet, so it opens on top of it.
+ * Unsaved edits in a sheet. While `dirty`, every way out but a save asks first (Escape, a click outside, the close
+ * button, Cancel), with the question a page asks before you leave it ("Discard unsaved changes?" · Keep editing ·
+ * Discard). Leaving the page and closing the tab ask too (`useNavigationGuard`). While `busy` (a save on its way) the
+ * sheet stays open and Back waits, without asking. Render `prompt` inside the sheet, so it opens on top of it.
  *
  *   const guard = useSheetGuard(dirty, onClose, "Your new agent hasn't been created.");
  *   <Sheet open onOpenChange={guard.onOpenChange}>
- *     <SheetContent>{guard.prompt}…</SheetContent>
+ *     <SheetContent>{guard.prompt}…<Button onClick={() => guard.confirm(onClose)}>Cancel</Button></SheetContent>
  *   </Sheet>
  *
  * - A save that moves to another page calls `release()` first, so leaving doesn't ask.
- * - Anything else that would drop the edits (an "Edit it" link) goes through `confirm(then)`.
+ * - Cancel, and anything else that would drop the edits (an "Edit it" link, Done), goes through `confirm(then)`.
  * - A part of the sheet that keeps its own fields (a step inside a channel's view) reports them with `useSheetEdits`,
  *   under `<SheetEditsProvider value={guard.report}>`.
  */
@@ -46,9 +46,17 @@ export function useSheetGuard(dirty: boolean, close: () => void, description: st
 
   const released = useRef(false);
   useEffect(() => {
-    if (!unsaved) released.current = false;
+    if (unsaved) return;
+    // Closed, saved or changed back: start over, and a question left open goes.
+    released.current = false;
+    setAsking(undefined);
   }, [unsaved]);
-  useNavigationGuard(unsaved, { title: DISCARD_TITLE, description: sentence, allows: () => released.current });
+  useNavigationGuard(unsaved, {
+    title: DISCARD_TITLE,
+    description: sentence,
+    allows: () => released.current,
+    holds: () => busy,
+  });
 
   function confirm(then: () => void) {
     if (unsaved && !released.current) setAsking(() => then);
