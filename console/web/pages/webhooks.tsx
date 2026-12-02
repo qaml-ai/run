@@ -11,15 +11,16 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Advanced } from "@/components/advanced";
 import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
-import { StatusBadge } from "@/components/status";
+import { Status, StatusBadge } from "@/components/status";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { SecretReveal } from "@/components/secret-reveal";
-import { api, useApi, type Webhook } from "@/lib/api";
+import { api, useApi, type Webhook, type WebhookDelivery } from "@/lib/api";
+import { STATUS, type StatusDisplay } from "@/lib/status";
 import { cn } from "@/lib/utils";
 
 /** The events people pick from, by the names deliveries carry in `type`. "All events" sends `*`. */
@@ -49,6 +50,69 @@ const eventsText = (events: string[] | undefined) => {
   const list = events?.length ? events : ["*"];
   return list.includes("*") ? "All events" : list.map(eventLabel).join(", ");
 };
+
+/**
+ * A webhook's state in the console's status words: Failed (a red badge) when its latest delivery failed, and the normal
+ * states as muted words, as Channels has them: Ready, or Off when nothing is sent.
+ */
+export function webhookStatus(hook: Webhook): StatusDisplay {
+  if (!hook.enabled) return { tone: null, label: "Off" };
+  if (hook.lastDelivery && !hook.lastDelivery.ok) return STATUS.failed;
+  return { tone: null, label: "Ready" };
+}
+
+/** What went wrong with a delivery, in plain words: "Server error (500)", "No answer in 10 seconds". */
+export function deliveryProblem(delivery: WebhookDelivery): string {
+  switch (delivery.error) {
+    case "timeout": return "No answer in 10 seconds";
+    case "redirect": return "Redirect not followed";
+    case "invalid_webhook_url": return "Blocked URL";
+    case "network": return "Couldn't connect";
+  }
+  const status = delivery.status ?? Number(/^http_(\d{3})$/.exec(delivery.error ?? "")?.[1] ?? 0);
+  if (status >= 500) return `Server error (${status})`;
+  if (status === 404) return "Not found (404)";
+  if (status === 401 || status === 403) return `Not allowed (${status})`;
+  if (status === 429) return "Too many requests (429)";
+  if (status) return `Refused (${status})`;
+  return delivery.error ?? "Not delivered";
+}
+
+/** Failing webhooks first, then the newest. */
+const byAttention = (a: Webhook, b: Webhook) =>
+  Number(webhookStatus(b).tone === "destructive") - Number(webhookStatus(a).tone === "destructive") || b.createdAt - a.createdAt;
+
+/** The latest delivery: quiet when it worked, the problem and how long it has gone on when it didn't. */
+function LastDelivery({ hook }: { hook: Webhook }) {
+  const last = hook.lastDelivery;
+  // Missing while the account's data still runs code from before delivery status (it fills in within a day).
+  if (last === undefined) return <EmptyCell label="Not reported yet" />;
+  if (last === null) return <EmptyCell label="Nothing sent yet" />;
+  if (last.ok) return <span className="text-muted-foreground">Delivered · <RelativeTime value={last.at} /></span>;
+  const failures = Math.max(1, hook.consecutiveFailures ?? 1);
+  return (
+    <>
+      <span className="block truncate">{deliveryProblem(last)} · <RelativeTime value={last.at} /></span>
+      <TableMeta>
+        {failures === 1 ? "1 failed attempt" : `${failures} failed attempts in a row`}
+        {/* Successes are recorded only since delivery status began, so no success on record isn't "never". */}
+        {hook.lastSuccessAt ? <> · last delivered <RelativeTime value={hook.lastSuccessAt} /></> : null}
+      </TableMeta>
+    </>
+  );
+}
+
+/** The status cell. Off says why, since the only way back on is to add the URL again. */
+function WebhookState({ hook }: { hook: Webhook }) {
+  const status = webhookStatus(hook);
+  if (hook.enabled) return <Status status={status} />;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<span />} className="cursor-default"><Status status={status} /></TooltipTrigger>
+      <TooltipContent side="top">Nothing is sent to this URL. To get events again, delete it and add it again.</TooltipContent>
+    </Tooltip>
+  );
+}
 
 const VERIFY = `import { createHmac, timingSafeEqual } from "node:crypto";
 
@@ -123,7 +187,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
         ) : (
           <form onSubmit={submit} noValidate className="grid gap-5">
             <DialogHeader>
-              <DialogTitle>New webhook</DialogTitle>
+              <DialogTitle>Add webhook</DialogTitle>
               <DialogDescription>We POST a signed JSON event to your URL each time one of these happens.</DialogDescription>
             </DialogHeader>
             <ErrorAlert error={error} className="mb-0" />
@@ -190,7 +254,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
             </Advanced>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-              <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Create webhook</Button>
+              <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Add webhook</Button>
             </DialogFooter>
           </form>
         )}
@@ -241,7 +305,7 @@ export function WebhooksPage() {
     }
   }
 
-  const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New webhook</Button>;
+  const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />Add webhook</Button>;
 
   return (
     <>
@@ -262,44 +326,47 @@ export function WebhooksPage() {
               <TableHeader className="max-sm:hidden">
                 <TableRow className="hover:bg-transparent">
                   <TableHead>Endpoint</TableHead>
+                  <TableHead>Status</TableHead>
                   <TableHead>Events</TableHead>
-                  {/* Last delivery ("200 · 4m ago", or the failing status in red) goes here once the API reports
-                      delivery results. The API has no way to switch a webhook off and on yet, so there's no Enabled
-                      switch either: delete and add it again. */}
-                  <TableHead numeric>Created</TableHead>
+                  <TableHead>Last delivery</TableHead>
+                  <TableHead numeric>Added</TableHead>
                   <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {webhooks.map(hook => (
-                  <TableRow key={hook.id}>
-                    <TableCell className="max-sm:w-full max-sm:max-w-0 sm:max-w-md">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <TableName className={cn("min-w-0", !hook.enabled && "text-muted-foreground")}>{hook.url}</TableName>
-                        {!hook.enabled && (
-                          <Tooltip>
-                            <TooltipTrigger render={<span />} className="shrink-0 cursor-default">
-                              <StatusBadge tone="outline">Paused</StatusBadge>
-                            </TooltipTrigger>
-                            <TooltipContent side="top">Nothing is sent to this URL. Delete it and add it again to start getting events.</TooltipContent>
-                          </Tooltip>
-                        )}
-                      </div>
-                      <TableMeta className="sm:hidden">{eventsText(hook.events)}</TableMeta>
-                    </TableCell>
-                    <TableCell className={cn("max-sm:hidden", !hook.enabled && "text-muted-foreground")}>{eventsText(hook.events)}</TableCell>
-                    <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={hook.createdAt} /></TableCell>
-                    <TableCell className="text-right">
-                      <RowMenu
-                        label={`Actions for ${hook.url}`}
-                        items={[
-                          { label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(hook.url) },
-                          { label: "Delete webhook", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(hook) },
-                        ]}
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {[...webhooks].sort(byAttention).map(hook => {
+                  const status = webhookStatus(hook);
+                  const failed = status.tone === "destructive" && hook.lastDelivery;
+                  return (
+                    <TableRow key={hook.id} lines={failed ? 2 : 1} className="max-sm:h-13">
+                      <TableCell className="max-sm:w-full max-sm:max-w-0 max-sm:py-2.5 sm:max-w-xs">
+                        <TableName className="min-w-0">{hook.url}</TableName>
+                        {/* Phones have no Status or Last delivery column: a failure leads the line, as a badge. */}
+                        <TableMeta className="flex min-w-0 items-center gap-1.5 sm:hidden">
+                          {failed && <StatusBadge status={status} />}
+                          <span className="min-w-0 truncate">
+                            {failed
+                              ? <>{deliveryProblem(failed)} · <RelativeTime value={failed.at} /></>
+                              : <>{!hook.enabled && "Off · "}{eventsText(hook.events)}</>}
+                          </span>
+                        </TableMeta>
+                      </TableCell>
+                      <TableCell className="max-sm:hidden"><WebhookState hook={hook} /></TableCell>
+                      <TableCell className="max-sm:hidden">{eventsText(hook.events)}</TableCell>
+                      <TableCell className="max-w-64 max-sm:hidden"><LastDelivery hook={hook} /></TableCell>
+                      <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={hook.createdAt} /></TableCell>
+                      <TableCell className="text-right max-sm:align-top max-sm:pt-2.5">
+                        <RowMenu
+                          label={`Actions for ${hook.url}`}
+                          items={[
+                            { label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(hook.url) },
+                            { label: "Delete webhook", description: "Stops events to this URL right away.", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(hook) },
+                          ]}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </TableFrame>

@@ -1,5 +1,6 @@
 import app, { AgentDO as RuntimeAgentDO } from "../../worker/src/index.ts";
 export { TenantDO, VoiceCallDO } from "../../worker/src/index.ts";
+import { getTenantStub, type WebhookDeliveryResult } from "../../worker/src/tenant-do.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 /**
@@ -99,6 +100,11 @@ export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const tenant = /^\/test-webhook-deliveries\/([^/]+)$/.exec(url.pathname);
+    if (tenant && request.method === "POST") {
+      await getTenantStub(env, tenant[1]!).recordWebhookDeliveries(await request.json<WebhookDeliveryResult[]>());
+      return new Response(null, { status: 204 });
+    }
     const match = /^\/test-writes\/([^/]+)\/([^/]+)$/.exec(url.pathname);
     if (!match) return app.fetch(request, env, ctx);
     const stub = env.AGENT_DO.getByName(match[1]!) as unknown as AgentDO;

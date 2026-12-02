@@ -483,12 +483,29 @@ export const CHANNEL_ACCESS: Record<ChannelAdapter, ChannelAccessMode[]> = {
   http: [],
 };
 
+/** One attempt to deliver an event to a webhook. `error` is a fixed code: `http_<status>`, `timeout`, `redirect`, `invalid_webhook_url` or `network`. */
+export interface WebhookDelivery {
+  at: number;
+  eventId: string;
+  eventType: string;
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+  attempt: number;
+  durationMs: number;
+}
+
 export interface Webhook {
   id: string;
   url: string;
   events: string[];
   enabled: boolean;
   createdAt: number;
+  /** The latest attempt, or null before the first. Missing while the account's data is on code from before delivery status. */
+  lastDelivery?: WebhookDelivery | null;
+  lastSuccessAt?: number | null;
+  /** Failed attempts since the last success, retries included. */
+  consecutiveFailures?: number;
 }
 
 export interface UsageDay {

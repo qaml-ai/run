@@ -137,9 +137,9 @@ One standard, in `components/ui/table.tsx`, for every table:
 live or needs you: Running (blue pixel), Needs input (ink), Failed (red), Queued, and plan names. Normal states are
 muted words, never a badge and never blank: an agent is "Idle" on its own page and "Not running" in lists (the list
 API doesn't yet tell a failed or waiting agent from an idle one), a finished run "Done", a cancelled one "Stopped", a
-channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't reply are badges). One word per state:
-"Running", never "Working" or "busy". Failures show their class and time ("Model error · 2h ago"); the message is in
-the run sheet.
+channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't reply are badges), a webhook "Ready" or
+"Off" (Failed when its latest delivery failed). One word per state: "Running", never "Working" or "busy". Failures
+show their class and time ("Model error · 2h ago", "Server error (500) · 2h ago"); the message is in the run sheet.
 
 ## Copy
 
@@ -161,7 +161,7 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | usage tier | **Plan** |
 | concurrency | **Running at once** ("2 of 10") |
 | balance | **Credit** |
-| a channel | **Add channel**; who may write is **Who can use it** (Only me, Allowlist, Workspace, Anyone); **pair** to become its owner; **Turn off / Turn on**; an old JSON-posting row is **legacy** (webhooks are events out) |
+| a channel, a webhook | **Add channel**, **Add webhook** (never "New"); who may write is **Who can use it** (Only me, Allowlist, Workspace, Anyone); **pair** to become its owner; **Turn off / Turn on**; an old JSON-posting row is **legacy** (webhooks are events out) |
 | a channel's scope | **Conversations** ("One agent per thread") |
 | camelRun v2 | **camelRun**, never "v2" |
 | the API key variable | `CAMELRUN_API_KEY`, as `docs/quickstart.md` has it |

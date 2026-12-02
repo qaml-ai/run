@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { after, describe, it } from "node:test";
 import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
+import type { WebhookDeliveryResult } from "../worker/src/tenant-do.ts";
 import type { AuthContext, Env, PendingInputView, QueueMessagePayload, RunRecord } from "../worker/src/types.ts";
 
 const hooks = registerHooks({
@@ -49,6 +50,7 @@ const {
   MAX_WEBHOOK_RETRY_AFTER_MS,
   parseRetryAfterMs,
   processEventsQueueBatch,
+  WEBHOOK_SUCCESS_RECORD_MS,
   WebhookRetryableError,
 } = await import("../worker/src/webhooks.ts");
 const { executeAgentWorkflow } = await import("../worker/src/workflows.ts");
@@ -1312,6 +1314,24 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
 });
 
 describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async channel replies", () => {
+  async function webhookFixture() {
+    const sealedSecret = await sealSecret("test-hook", VAULT_SECRET);
+    const targets = [{ id: "wh_1", url: "https://hooks.example.com/events", events: ["*"], sealedSecret }];
+    const batches: WebhookDeliveryResult[][] = [];
+    const tenant = {
+      async listEnabledWebhookTargets() { return targets; },
+      async recordWebhookDeliveries(results: WebhookDeliveryResult[]) { batches.push(results); },
+    };
+    const item: Extract<QueueMessagePayload, { kind: "webhook" }> = {
+      kind: "webhook", tenantId: "tnt_wh", eventType: "run.completed", eventId: "evt_1",
+      createdAt: Date.now(), payload: { ok: true },
+    };
+    const env = {
+      VAULT_SECRET, TENANT_DO: mockDoNamespace(new Map([[item.tenantId, tenant]])),
+    } as unknown as Env;
+    return { env, item, tenant, targets, batches };
+  }
+
   it("parseRetryAfterMs parses seconds and HTTP-dates with clamping", () => {
     assert.equal(parseRetryAfterMs("12"), 12_000);
     assert.equal(parseRetryAfterMs("0"), 1_000);
@@ -1324,32 +1344,14 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
   });
 
   it("treats HTTP 429 as retryable with Retry-After in deliverWebhookMessage, deliverChannelReplyMessage, and queue consumer", async (t) => {
-    t.mock.method(globalThis, "fetch", async () => {
+    const send = t.mock.method(globalThis, "fetch", async () => {
       return new Response("slow down", {
         status: 429,
         headers: { "Retry-After": "17" },
       });
     });
 
-    const sealedSecret = await sealSecret("whsec_r6_429", VAULT_SECRET);
-    const tenantStub = {
-      async listEnabledWebhookTargets() {
-        return [{ id: "wh_429", url: "https://hooks.example.com/events", events: ["*"], sealedSecret }];
-      },
-    };
-    const env = {
-      VAULT_SECRET,
-      TENANT_DO: mockDoNamespace(new Map([["tnt_wh", tenantStub]])),
-    } as unknown as Env;
-
-    const webhookItem: Extract<QueueMessagePayload, { kind: "webhook" }> = {
-      kind: "webhook",
-      tenantId: "tnt_wh",
-      eventType: "run.completed",
-      eventId: "evt_429",
-      createdAt: Date.now(),
-      payload: { ok: true },
-    };
+    const { env, item: webhookItem, targets, batches } = await webhookFixture();
 
     await assert.rejects(
       () => deliverWebhookMessage(env, webhookItem, false),
@@ -1363,7 +1365,7 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
       channelId: "ch_429",
       channelKind: "http",
       outboundUrl: "https://hooks.example.com/reply",
-      sealedSecret,
+      sealedSecret: targets[0]!.sealedSecret,
       threadId: "default",
       agentId: "agt_wh",
       runId: "run_wh",
@@ -1378,20 +1380,143 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
 
     const retryCalls: Array<{ delaySeconds?: number } | undefined> = [];
     const batch = {
-      messages: [
-        {
-          body: channelItem,
-          ack() {
-            assert.fail("429 must not be acked");
-          },
-          retry(opts?: { delaySeconds?: number }) {
-            retryCalls.push(opts);
-          },
-        },
-      ],
+      messages: [channelItem, webhookItem].map((body) => ({
+        body, attempts: 2,
+        ack() { assert.fail("429 must not be acked"); },
+        retry(opts?: { delaySeconds?: number }) { retryCalls.push(opts); },
+      })),
     } as unknown as MessageBatch<QueueMessagePayload>;
     await processEventsQueueBatch(batch, env);
-    assert.deepEqual(retryCalls, [{ delaySeconds: 17 }]);
+    assert.deepEqual(retryCalls, [{ delaySeconds: 17 }, { delaySeconds: 17 }]);
+    send.mock.mockImplementation(async () => new Response(null, { status: 200 }));
+    const ack = t.mock.fn();
+    const retry = t.mock.fn();
+    await processEventsQueueBatch({
+      messages: [{ body: webhookItem, attempts: 3, ack, retry }],
+    } as unknown as MessageBatch<QueueMessagePayload>, env);
+    assert.equal(ack.mock.callCount(), 1);
+    assert.equal(retry.mock.callCount(), 0);
+    const delivery = { webhookId: "wh_1", eventId: webhookItem.eventId, eventType: webhookItem.eventType };
+    assert.deepEqual(batches.map(batch => batch.map(({ at, durationMs, ...result }) => {
+      assert.ok(at >= webhookItem.createdAt && at <= Date.now());
+      assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
+      return result;
+    })), [
+      [{ ...delivery, ok: false, status: 429, error: "http_429", attempt: 1 }],
+      [{ ...delivery, ok: false, status: 429, error: "http_429", attempt: 2 }],
+      [{ ...delivery, ok: true, status: 200, error: null, attempt: 3 }],
+    ]);
+  });
+
+  it("records a non-required 404 and acknowledges the queue message", async (t) => {
+    const { env, item, batches } = await webhookFixture();
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 404 }));
+    const ack = t.mock.fn();
+    const retry = t.mock.fn();
+    await processEventsQueueBatch({
+      messages: [{ body: item, attempts: 1, ack, retry }],
+    } as unknown as MessageBatch<QueueMessagePayload>, env);
+    assert.equal(ack.mock.callCount(), 1);
+    assert.equal(retry.mock.callCount(), 0);
+    assert.deepEqual(batches.map(batch => batch.map(({ ok, status, error }) => ({ ok, status, error }))), [
+      [{ ok: false, status: 404, error: "http_404" }],
+    ]);
+  });
+
+  it("records a deadline abort as timeout and an independent request failure as network", async (t) => {
+    const { env, item, batches } = await webhookFixture();
+    const timeout = new DOMException("deadline", "TimeoutError");
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      assert.equal(ms, 10_000);
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(timeout), 1);
+      return controller.signal;
+    });
+    const send = t.mock.method(globalThis, "fetch", (_input: RequestInfo, init: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        const signal = init.signal!;
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      }));
+    await assert.rejects(() => deliverWebhookMessage(env, item), err => err === timeout);
+    const network = new DOMException("connection interrupted", "AbortError");
+    send.mock.mockImplementation(async () => { throw network; });
+    await assert.rejects(() => deliverWebhookMessage(env, item), err => err === network);
+    assert.deepEqual(batches.map(batch => batch.map(({ ok, status, error }) => ({ ok, status, error }))), [
+      [{ ok: false, status: null, error: "timeout" }],
+      [{ ok: false, status: null, error: "network" }],
+    ]);
+  });
+
+  it("keeps success and Retry-After when an older TenantDO rejects the recording RPC", async (t) => {
+    const { env, item, tenant } = await webhookFixture();
+    const warn = t.mock.method(console, "warn", () => {});
+    t.mock.method(tenant, "recordWebhookDeliveries", async () => {
+      throw new Error('RPC receiver does not implement the method "recordWebhookDeliveries"');
+    });
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    await deliverWebhookMessage(env, item);
+    send.mock.mockImplementation(async () => new Response(null, { status: 503, headers: { "Retry-After": "11" } }));
+    await assert.rejects(() => deliverWebhookMessage(env, item),
+      err => err instanceof WebhookRetryableError && err.status === 503 && err.retryAfterMs === 11_000);
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]?.message),
+      ["Webhook delivery record failed", "Webhook delivery record failed"]);
+  });
+
+  it("throws the first failure to happen, not the first hook's, so a fast 429 keeps its Retry-After", async (t) => {
+    const { env, item, targets, batches } = await webhookFixture();
+    targets.unshift({ ...targets[0]!, id: "wh_slow", url: "https://slow.example.com/events" });
+    t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("slow.example.com")) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return new Response(null, { status: 500 });
+      }
+      return new Response(null, { status: 429, headers: { "Retry-After": "300" } });
+    });
+    await assert.rejects(() => deliverWebhookMessage(env, item), (error: unknown) =>
+      error instanceof WebhookRetryableError && error.status === 429 && error.retryAfterMs === 300_000);
+    // Both sends finished and were recorded before the error was thrown.
+    assert.deepEqual(batches[0]!.map((result) => result.error).sort(), ["http_429", "http_500"]);
+  });
+
+  it("records a working webhook's success at most once a minute, and every failure", async (t) => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const hook = targets[0] as (typeof targets)[number] & { lastDeliveryAt?: number | null; lastSuccessAt?: number | null };
+    let status = 200;
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status }));
+
+    // It worked 10 seconds ago: nothing to record, no TenantDO call.
+    hook.lastDeliveryAt = hook.lastSuccessAt = Date.now() - 10_000;
+    await deliverWebhookMessage(env, item);
+    assert.equal(batches.length, 0);
+    // It worked over a minute ago: recorded.
+    hook.lastDeliveryAt = hook.lastSuccessAt = Date.now() - WEBHOOK_SUCCESS_RECORD_MS - 1;
+    await deliverWebhookMessage(env, item);
+    assert.equal(batches.length, 1);
+    // The last attempt failed: the success that follows is recorded at once.
+    hook.lastSuccessAt = Date.now() - 20_000;
+    hook.lastDeliveryAt = Date.now() - 10_000;
+    await deliverWebhookMessage(env, item);
+    assert.equal(batches.length, 2);
+    // A failure is always recorded, however recent the last success.
+    hook.lastDeliveryAt = hook.lastSuccessAt = Date.now() - 10_000;
+    status = 404;
+    await deliverWebhookMessage(env, item);
+    assert.equal(batches.length, 3);
+    assert.equal(batches[2]![0]!.error, "http_404");
+  });
+
+  it("skips recording for an unsubscribed hook and for a secret that cannot be opened", async (t) => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const send = t.mock.method(globalThis, "fetch", async () => new Response());
+    const hook = targets[0]!;
+    hook.sealedSecret = "";
+    hook.events = ["run.failed"];
+    await deliverWebhookMessage(env, item);
+    hook.events = ["*"];
+    await assert.rejects(() => deliverWebhookMessage(env, item), /Malformed sealed secret/);
+    assert.equal(send.mock.callCount(), 0);
+    assert.deepEqual(batches, []);
   });
 
   it("enforces Slack v0:<timestamp>:<rawBody> signing with 300s freshness and wires async wait:false replies", async () => {

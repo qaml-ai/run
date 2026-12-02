@@ -9,11 +9,20 @@ export type Fetcher = (input: string | URL | Request, init?: RequestInit) => Pro
 
 export const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
+export class UnexpectedRedirect extends Error {
+  readonly status: number | null;
+
+  constructor(status: number) {
+    super(`unexpected redirect (HTTP ${status})`);
+    this.status = status || null; // Opaque redirects hide the HTTP status.
+  }
+}
+
 export async function fetchWithoutRedirects(fetcher: Fetcher, input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
   const response = await fetcher(input, { ...init, redirect: "manual" });
   if ((response.type as string) !== "opaqueredirect" && !REDIRECT_STATUSES.has(response.status)) return response;
   await response.body?.cancel().catch(() => {});
-  throw new TypeError("fetch failed", { cause: new Error(`unexpected redirect (HTTP ${response.status})`) });
+  throw new TypeError("fetch failed", { cause: new UnexpectedRedirect(response.status) });
 }
 
 /**
