@@ -54,7 +54,13 @@ export function capTranscriptText(text: string, max: number): { text: string; tr
   return { text: `${[...redacted].slice(0, max).join("")}\n…[truncated ${chars - max} more characters]`, truncated: true, chars };
 }
 
-/** Tool arguments with every string redacted and capped; depth and breadth bounded. */
+/** Field names whose whole value is a credential, matched on each key of structured tool arguments. */
+const CREDENTIAL_KEY = /SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTHORIZATION|CREDENTIAL|COOKIE/i;
+
+/**
+ * Tool arguments with every string redacted and capped; depth and breadth bounded. The value under a credential-like
+ * key is replaced whole (nested objects included), since an opaque credential has no pattern of its own to match.
+ */
 export function redactArgs(value: unknown, depth = 0): { value: unknown; truncated: boolean } {
   if (typeof value === "string") {
     const capped = capTranscriptText(value, TRANSCRIPT_ARG_CHARS);
@@ -75,6 +81,7 @@ export function redactArgs(value: unknown, depth = 0): { value: unknown; truncat
   const out: Record<string, unknown> = {};
   const entries = Object.entries(value as Record<string, unknown>);
   for (const [key, item] of entries.slice(0, 50)) {
+    if (CREDENTIAL_KEY.test(key)) { out[redactTranscriptText(key)] = "[redacted]"; continue; }
     const r = redactArgs(item, depth + 1);
     truncated ||= r.truncated;
     out[redactTranscriptText(key)] = r.value;
