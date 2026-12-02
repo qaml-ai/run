@@ -1,289 +1,106 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, Copy, FileCode, Loader2, Pencil, Plus, Trash2, X } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { useState, type FormEvent } from "react";
+import { FileCog, Loader2, Plus } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Advanced } from "@/components/advanced";
-import { EmptyState, ErrorAlert, PageHeader } from "@/components/common";
-import { InfoTip } from "@/components/info-tip";
-import { ModelCombobox } from "@/components/model-combobox";
-import { RelativeTime } from "@/components/relative-time";
-import { RowMenu } from "@/components/row-menu";
-import { ToolPicker } from "@/components/tool-picker";
-import { UsedByCell, type UsedByAgent } from "@/components/used-by";
-import {
-  api, ApiError, useApi,
-  type AgentDetail, type AgentSummary, type BuiltinSuite, type Channel, type Definition, type DefinitionConfig, type McpServerSpec,
-} from "@/lib/api";
-import { revealSoon } from "@/lib/focus";
-import { useSearch } from "@/lib/router";
-import { DEFAULT_TOOLS } from "@/lib/tools";
-import { cn } from "@/lib/utils";
+import { ConfirmButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
+import { api, ApiError, formatTime, useApi, type BuiltinSuite, type Definition, type Model } from "@/lib/api";
 
-/** The config fields this form shows. Saving replaces them; every other field of the saved definition is kept. */
-const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd", "idleTtlSeconds"] as const;
-
-const HOUR = 3600;
-const DAY = 24 * HOUR;
-const SLEEP_PRESETS = [
-  { value: String(HOUR), label: "1 hour" },
-  { value: String(DAY), label: "1 day" },
-  { value: String(7 * DAY), label: "7 days" },
-  { value: "custom", label: "Custom" },
+const BUILTINS: { id: BuiltinSuite; help: string }[] = [
+  { id: "files", help: "read, write, list, and search repository files" },
+  { id: "bash", help: "execute shell commands inside a Firecracker VM sandbox" },
+  { id: "codemode", help: "run QuickJS code to compose tools" },
+  { id: "web_fetch", help: "fetch public web pages" },
+  { id: "web_search", help: "search the web" },
+  { id: "images", help: "generate and inspect images" },
+  { id: "delegate", help: "spawn and await sub-agents" },
+  { id: "workflows", help: "run deterministic replay workflows" },
+  { id: "human", help: "pause for human questions and tool approvals" },
 ];
 
-// ---- MCP servers as editable rows
+const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd", "idleTtlSeconds"] as const;
 
-interface HeaderRow { id: number; name: string; value: string }
-interface ServerRow {
-  id: number;
-  name: string;
-  url: string;
-  headers: HeaderRow[];
-  /** Comma-separated tool names; empty allows every tool. */
-  allowTools: string;
-  /** The saved server this row came from: fields the row doesn't show (auth, audience, …) are kept from it. */
-  original?: McpServerSpec;
-}
+const pretty = (value: unknown) => (value === undefined || (Array.isArray(value) && value.length === 0) ? "" : JSON.stringify(value, null, 2));
 
-let nextRowId = 1;
-const rowId = () => nextRowId++;
-
-function serverRows(servers: McpServerSpec[] | undefined): ServerRow[] {
-  return (servers ?? []).map(server => ({
-    id: rowId(),
-    name: server.name ?? "",
-    url: server.url ?? "",
-    headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ id: rowId(), name, value: String(value) })),
-    allowTools: (server.allowTools ?? []).join(", "),
-    original: server,
-  }));
-}
-
-/**
- * The rows as the API's `mcpServers`. A row's unshown fields (auth, audience, …) come from the latest saved copy of
- * its server (`fresh`, matched by the name it had when the form opened), else from the copy the form opened with.
- */
-function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpec[] {
-  return rows.map(row => {
-    const base = row.original ? fresh?.find(server => server.name === row.original!.name) ?? row.original : undefined;
-    const { headers: _headers, allowTools: _allowTools, ...kept } = base ?? ({} as Partial<McpServerSpec>);
-    const headers = Object.fromEntries(row.headers.filter(h => h.name.trim()).map(h => [h.name.trim(), h.value]));
-    const allowTools = row.allowTools.split(/[\s,]+/).filter(Boolean);
-    return {
-      ...kept,
-      name: row.name.trim(),
-      url: row.url.trim(),
-      ...(Object.keys(headers).length ? { headers } : {}),
-      ...(allowTools.length ? { allowTools } : {}),
-    };
-  });
-}
-
-const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
-
-/** Agents a person made, for "start from an agent": channel conversations (`ch_…`) are left out. */
-export const ownAgents = (agents: AgentSummary[] | undefined) => (agents ?? []).filter(agent => !agent.key.startsWith("ch_"));
-
-/**
- * An agent's setup as a definition's config (one GET of that agent). Reads mask MCP server and custom tool secrets
- * ("***"), so those are left out rather than saved masked; `skipped` says which.
- */
-export async function agentSetup(agentId: string): Promise<{ key: string; config: DefinitionConfig; skipped: string[] }> {
-  const agent = await api<AgentDetail>(`/v2/agents/${encodeURIComponent(agentId)}`);
-  const masked = (value: unknown) => JSON.stringify(value ?? null).includes("***");
-  const skipped: string[] = [];
-  const config: DefinitionConfig = {
-    ...(agent.model ? { model: agent.model } : {}),
-    ...(agent.instructions ? { instructions: agent.instructions } : {}),
-    builtins: agent.builtins ?? [],
-    ...(agent.keyScope ? { keyScope: agent.keyScope } : {}),
-    ...(typeof agent.spendLimitUsd === "number" ? { spendLimitUsd: agent.spendLimitUsd } : {}),
-    ...(typeof agent.idleTtlSeconds === "number" ? { idleTtlSeconds: agent.idleTtlSeconds } : {}),
-    ...(agent.skills?.length ? { skills: agent.skills } : {}),
-    ...(agent.dreaming?.enabled ? { dreaming: agent.dreaming } : {}),
-  };
-  if (agent.mcpServers?.length) {
-    if (masked(agent.mcpServers)) skipped.push("MCP servers");
-    else config.mcpServers = agent.mcpServers;
+function parseList(label: string, text: string): { value?: unknown[]; error?: string } {
+  if (!text.trim()) return {};
+  try {
+    const value = JSON.parse(text);
+    return Array.isArray(value) ? { value } : { error: `${label} must be a JSON array` };
+  } catch {
+    return { error: `${label} is not valid JSON` };
   }
-  if (agent.tools?.length) {
-    if (masked(agent.tools)) skipped.push("custom tools");
-    else config.tools = agent.tools;
-  }
-  return { key: agent.key, config, skipped };
 }
 
-// ---- the form
-
-type Editing = { mode: "new" } | { mode: "edit"; definition: Definition } | { mode: "copy"; definition: Definition };
-
-export function DefinitionSheet({
-  editing,
+export function DefinitionDialog({
+  definition,
   definitions,
-  agents,
-  usedBy,
   onClose,
   onSaved,
   onEdit,
 }: {
-  editing: Editing;
+  definition?: Definition;
   definitions?: Definition[];
-  /** For "start from an agent" in a new definition. */
-  agents?: AgentSummary[];
-  /** How many agents and channels use it, when editing. */
-  usedBy?: { agents: number; channels: number };
   onClose: () => void;
   onSaved: () => void;
   onEdit: (definition: Definition) => void;
 }) {
-  const { mode } = editing;
-  const source = mode === "new" ? undefined : editing.definition;
-  const cfg: DefinitionConfig = source?.config ?? {};
-  const [slug, setSlug] = useState(mode === "copy" ? `${source!.slug}-copy` : source?.slug ?? "");
-  // A definition with this name that the list didn't show, found by the check right before creating.
+  const cfg = definition?.config;
+  const [slug, setSlug] = useState(definition?.slug ?? "");
+  // A definition with this slug that the list didn't show, found by the check right before creating.
   const [taken, setTaken] = useState<Definition>();
-  const [model, setModel] = useState(cfg.model ?? "");
-  const [instructions, setInstructions] = useState(cfg.instructions ?? "");
-  // A new definition starts with the same tools as a new agent.
-  const [builtins, setBuiltins] = useState<BuiltinSuite[]>(mode === "new" ? DEFAULT_TOOLS : cfg.builtins ?? []);
-  const [spend, setSpend] = useState(cfg.spendLimitUsd !== undefined ? String(cfg.spendLimitUsd) : "");
-  const initialSleep = cfg.idleTtlSeconds;
-  const [sleep, setSleep] = useState(
-    initialSleep === undefined ? String(DAY) : SLEEP_PRESETS.some(p => p.value === String(initialSleep)) ? String(initialSleep) : "custom",
-  );
-  const [sleepMinutes, setSleepMinutes] = useState(
-    initialSleep !== undefined && !SLEEP_PRESETS.some(p => p.value === String(initialSleep)) ? String(Math.round(initialSleep / 60)) : "",
-  );
-  const [sleepTouched, setSleepTouched] = useState(false);
-  const [keySet, setKeySet] = useState(cfg.keyScope ?? "");
-  const [servers, setServers] = useState<ServerRow[]>(() => serverRows(cfg.mcpServers));
-  const [serversTouched, setServersTouched] = useState(false);
-  const [advanced, setAdvanced] = useState(false);
-  const advancedRef = useRef<HTMLDivElement>(null);
-  const [checked, setChecked] = useState(false);
+  const [model, setModel] = useState(cfg?.model ?? "");
+  const [keyScope, setKeyScope] = useState(cfg?.keyScope ?? "");
+  const [instructions, setInstructions] = useState(cfg?.instructions ?? "");
+  const [spendLimitUsd, setSpendLimitUsd] = useState(cfg?.spendLimitUsd !== undefined ? String(cfg.spendLimitUsd) : "");
+  const [idleTtlSeconds, setIdleTtlSeconds] = useState(cfg?.idleTtlSeconds !== undefined ? String(cfg.idleTtlSeconds) : "");
+  const [builtins, setBuiltins] = useState<BuiltinSuite[]>(cfg?.builtins ?? []);
+  const [servers, setServers] = useState(pretty(cfg?.mcpServers));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  // A new definition started from an agent: the agent's whole setup, so fields this form doesn't show come along.
-  const [fromAgent, setFromAgent] = useState("");
-  const [base, setBase] = useState<DefinitionConfig>();
-  const [copying, setCopying] = useState(false);
-  const [skipped, setSkipped] = useState<string[]>([]);
-  const startable = mode === "new" ? ownAgents(agents) : [];
 
-  // PUT /v2/definitions/:slug replaces an existing definition, so creating never uses a taken name.
+  const models = useApi<Model[]>("/v2/models");
+
+  // PUT /v2/definitions/:slug replaces an existing definition, so creating never uses a taken slug.
   const name = slug.trim();
-  const listed = mode !== "edit" && name ? definitions?.find(def => def.slug === name) : undefined;
-  const conflict = mode === "edit" ? undefined : listed ?? (taken?.slug === name ? taken : undefined);
-
-  const spendInvalid = spend.trim() !== "" && !(Number.isFinite(Number(spend)) && Number(spend) >= 0);
-  const minutesInvalid = sleep === "custom" && !(Number.isInteger(Number(sleepMinutes)) && Number(sleepMinutes) > 0);
-  const serversInvalid = serversTouched && servers.some(row => !row.name.trim() || !isHttpUrl(row.url));
-  const invalid = spendInvalid || minutesInvalid || serversInvalid;
-
-  function idleTtlSeconds(): number | undefined {
-    if (!sleepTouched) return initialSleep;
-    return sleep === "custom" ? Number(sleepMinutes) * 60 : Number(sleep);
-  }
-
-  /** Opening Advanced at the foot of a long form scrolls it up, so what opened is in view. */
-  function openAdvanced(open: boolean) {
-    setAdvanced(open);
-    if (open) revealSoon(() => advancedRef.current, "start");
-  }
-
-  /** Fill the form from an agent's setup ("" starts blank again). */
-  async function startFrom(agentId: string) {
-    setFromAgent(agentId);
-    setError(undefined);
-    if (!agentId) {
-      setBase(undefined);
-      setSkipped([]);
-      fill({ builtins: DEFAULT_TOOLS });
-      return;
-    }
-    setCopying(true);
-    try {
-      const setup = await agentSetup(agentId);
-      setBase(setup.config);
-      setSkipped(setup.skipped);
-      fill(setup.config);
-      setSlug(current => current.trim() ? current : setup.key);
-    } catch (caught) {
-      setError((caught as Error).message);
-      setFromAgent("");
-    } finally {
-      setCopying(false);
-    }
-  }
-
-  function fill(config: DefinitionConfig) {
-    setModel(config.model ?? "");
-    setInstructions(config.instructions ?? "");
-    setBuiltins(config.builtins ?? []);
-    setSpend(config.spendLimitUsd !== undefined ? String(config.spendLimitUsd) : "");
-    const ttl = config.idleTtlSeconds;
-    const preset = ttl !== undefined && SLEEP_PRESETS.some(p => p.value === String(ttl));
-    setSleep(ttl === undefined ? String(DAY) : preset ? String(ttl) : "custom");
-    setSleepMinutes(ttl !== undefined && !preset ? String(Math.round(ttl / 60)) : "");
-    setSleepTouched(ttl !== undefined);
-    setKeySet(config.keyScope ?? "");
-    setServers(serverRows(config.mcpServers));
-    setServersTouched(false);
-  }
-
-  function editServers(next: (rows: ServerRow[]) => ServerRow[]) {
-    setServers(next);
-    setServersTouched(true);
-  }
+  const listed = !definition && name ? definitions?.find(def => def.slug === name) : undefined;
+  const conflict = definition ? undefined : listed ?? (taken?.slug === name ? taken : undefined);
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    setChecked(true);
     if (!name || conflict) return;
-    if (invalid) {
-      openAdvanced(true);
+    const parsedServers = parseList("MCP servers", servers);
+    if (parsedServers.error) {
+      setError(parsedServers.error);
       return;
     }
-    const ttl = idleTtlSeconds();
-    const fields = (freshServers?: McpServerSpec[]) => {
-      const mcpServers = serversTouched ? rowsToServers(servers, freshServers) : undefined;
-      return {
-        ...(model.trim() ? { model: model.trim() } : {}),
-        ...(keySet.trim() ? { keyScope: keySet.trim() } : {}),
-        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
-        builtins,
-        ...(mcpServers?.length ? { mcpServers } : {}),
-        ...(spend.trim() ? { spendLimitUsd: Number(spend) } : {}),
-        ...(ttl !== undefined ? { idleTtlSeconds: ttl } : {}),
-      } as Record<string, unknown>;
+    const body: Record<string, unknown> = {
+      ...(model.trim() ? { model: model.trim() } : {}),
+      ...(keyScope.trim() ? { keyScope: keyScope.trim() } : {}),
+      ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+      builtins,
+      ...(parsedServers.value ? { mcpServers: parsedServers.value } : {}),
+      ...(spendLimitUsd.trim() ? { spendLimitUsd: Number(spendLimitUsd) } : {}),
+      ...(idleTtlSeconds.trim() ? { idleTtlSeconds: Number(idleTtlSeconds) } : {}),
     };
     setBusy(true);
     setError(undefined);
     try {
       const path = `/v2/definitions/${encodeURIComponent(name)}`;
-      let config = fields();
-      // PUT replaces the whole config, so start from the latest saved copy (or the agent this one starts from): fields
-      // this form doesn't show survive. MCP servers count as shown only once their rows were edited.
-      const fresh = source ? (await api<Definition>(`/v2/definitions/${encodeURIComponent(source.slug)}`)).config : base;
-      if (fresh) {
-        const body = fields(fresh.mcpServers);
-        const preserved: Record<string, unknown> = { ...fresh };
-        for (const field of EDITED_FIELDS) if (field !== "mcpServers" || serversTouched) delete preserved[field];
+      let config = body;
+      if (definition) {
+        // PUT replaces the whole config, so preserve the latest fields outside this dialog.
+        const fresh = await api<Definition>(path);
+        const preserved = { ...fresh.config };
+        for (const field of EDITED_FIELDS) delete preserved[field];
         if ("model" in body) delete preserved.modelNeedsChoosing;
         config = { ...preserved, ...body };
-      }
-      if (mode !== "edit") {
+      } else {
         try {
           const existing = await api<Definition>(path);
           setTaken(existing);
@@ -303,540 +120,235 @@ export function DefinitionSheet({
   }
 
   return (
-    <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-      <SheetContent>
-        <form onSubmit={save} noValidate className="flex min-h-0 flex-1 flex-col">
-          <SheetHeader>
-            <SheetTitle className="break-words">{mode === "edit" ? source!.slug : "New definition"}</SheetTitle>
-            <SheetDescription>
-              {mode === "edit"
-                ? <>{usedByText(usedBy)} Agents already made from it keep their setup; new agents and channel conversations get your changes.</>
-                : mode === "copy"
-                  ? <>Starts as a copy of <span className="text-foreground font-mono">{source!.slug}</span>, including settings this form doesn't show.</>
-                  : "Save a model, instructions and tools once, then start any number of agents from it."}
-            </SheetDescription>
-          </SheetHeader>
-          <SheetBody>
-            <ErrorAlert error={error} className="mb-0" />
-            {startable.length > 0 && (
-              <div className="grid gap-2">
-                <Label htmlFor="definition-from" optional>Start from an agent</Label>
-                <div className="flex items-center gap-2">
-                  <Select value={fromAgent} onValueChange={value => void startFrom(value)} disabled={copying}>
-                    <SelectTrigger id="definition-from" className="w-full min-w-0 flex-1"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="">Start blank</SelectItem>
-                      {startable.map(agent => <SelectItem key={agent.id} value={agent.id}><span className="font-mono">{agent.key}</span></SelectItem>)}
-                    </SelectContent>
-                  </Select>
-                  {copying && <Loader2 className="text-muted-foreground size-4 animate-spin" aria-label="Copying its setup" />}
-                </div>
-                <p className="text-muted-foreground text-xs/4">
-                  {skipped.length
-                    ? `Copied its model, instructions and tools. Its ${skipped.join(" and ")} weren't copied, because their keys can't be read back: add them under Advanced.`
-                    : "Copies an agent's model, instructions and tools. Later changes to that agent won't apply here."}
-                </p>
-              </div>
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
+        <form onSubmit={save} className="flex flex-col gap-4">
+          <DialogHeader>
+            <DialogTitle>{definition ? `Edit ${definition.slug}` : "New definition"}</DialogTitle>
+            <DialogDescription>
+              Reusable agent configuration saved via <code className="font-mono">PUT /v2/definitions/:slug</code>. Reference it by slug when upserting agents or creating channels.
+            </DialogDescription>
+          </DialogHeader>
+          <ErrorAlert error={error} />
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="definition-slug">Slug</Label>
+            <Input
+              id="definition-slug"
+              autoFocus={!definition}
+              disabled={!!definition}
+              placeholder="e.g. support-agent"
+              className="font-mono text-xs"
+              value={slug}
+              aria-invalid={conflict ? true : undefined}
+              aria-describedby={conflict ? "definition-slug-taken" : undefined}
+              onChange={event => setSlug(event.target.value)}
+            />
+            {conflict && (
+              <p id="definition-slug-taken" role="alert" className="text-destructive text-xs">
+                A definition named {conflict.slug} already exists.{" "}
+                <button type="button" className="underline underline-offset-4" onClick={() => onEdit(conflict)}>Edit it</button>
+              </p>
             )}
-            <div className="grid gap-2">
-              <Label htmlFor="definition-name">Name</Label>
-              <Input
-                id="definition-name"
-                autoFocus={mode !== "edit"}
-                disabled={mode === "edit"}
-                placeholder="e.g. support-bot"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
-                value={slug}
-                aria-invalid={conflict || (checked && !name) ? true : undefined}
-                aria-describedby="definition-name-help"
-                onChange={event => setSlug(event.target.value)}
-              />
-              {conflict ? (
-                <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">
-                  A definition named {conflict.slug} already exists.{" "}
-                  <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => onEdit(conflict)}>Edit it</button>
-                </p>
-              ) : checked && !name ? (
-                <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">Give it a name.</p>
-              ) : (
-                <p id="definition-name-help" className="text-muted-foreground text-xs/4">
-                  {mode === "edit"
-                    ? "Names can't change. Duplicate it to save it under another name."
-                    : <>Your code and channels pick a definition by this name (<code className="font-mono">definition</code> in the API).</>}
-                </p>
-              )}
-            </div>
-            <div className="grid gap-2">
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="flex flex-col gap-2">
               <Label htmlFor="definition-model">Model</Label>
-              <ModelCombobox id="definition-model" value={model} onChange={setModel} />
-              {cfg.modelNeedsChoosing && !model && (
-                <p className="text-foreground flex gap-1.5 text-xs/4">
-                  <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
-                  <span>This came from camelRun v1 with <code className="font-mono">{cfg.modelNeedsChoosing}</code>, which isn't offered now. Pick a model, or keep the default.</span>
-                </p>
-              )}
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="definition-instructions">Instructions</Label>
-              <Textarea
-                id="definition-instructions"
-                rows={5}
-                className="min-h-28"
-                placeholder="You answer customer questions about orders. Be brief and friendly."
-                value={instructions}
-                onChange={event => setInstructions(event.target.value)}
-              />
-            </div>
-            <div className="grid gap-2">
-              <span className="text-[13px]/5 font-medium">Tools</span>
-              <ToolPicker value={builtins} onChange={setBuiltins} />
-            </div>
-            <Advanced
-              ref={advancedRef}
-              open={advanced}
-              onOpenChange={openAdvanced}
-              contents="spend limit, sleep after, model key set, MCP servers"
-              className="scroll-mt-5 border-t pt-4"
-            >
-              <div className="grid gap-5 sm:grid-cols-2">
-                <div className="grid content-start gap-2">
-                  <Label htmlFor="definition-spend" optional>Spend limit</Label>
-                  <div className="relative">
-                    <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px]">$</span>
-                    <Input
-                      id="definition-spend"
-                      inputMode="decimal"
-                      placeholder="10.00"
-                      className="pl-6 font-mono"
-                      value={spend}
-                      aria-invalid={spendInvalid || undefined}
-                      onChange={event => setSpend(event.target.value)}
-                    />
-                  </div>
-                  <p className={cn("text-xs/4", spendInvalid ? "text-destructive" : "text-muted-foreground")}>
-                    {spendInvalid ? "Use an amount of $0 or more." : "Leave it empty for the default, $10."}
-                  </p>
-                </div>
-                <div className="grid content-start gap-2">
-                  <Label htmlFor="definition-sleep">Sleep after</Label>
-                  <div className="flex gap-2">
-                    <Select
-                      value={sleep}
-                      onValueChange={value => {
-                        setSleep(value);
-                        setSleepTouched(true);
-                      }}
-                    >
-                      <SelectTrigger id="definition-sleep" className="w-full min-w-0 flex-1"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {SLEEP_PRESETS.map(preset => <SelectItem key={preset.value} value={preset.value}>{preset.label}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                    {sleep === "custom" && (
-                      <div className="relative w-28 shrink-0">
-                        <Input
-                          aria-label="Minutes"
-                          inputMode="numeric"
-                          placeholder="90"
-                          className="pr-10 font-mono"
-                          value={sleepMinutes}
-                          aria-invalid={minutesInvalid && (checked || sleepMinutes !== "") ? true : undefined}
-                          onChange={event => {
-                            setSleepMinutes(event.target.value);
-                            setSleepTouched(true);
-                          }}
-                        />
-                        <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-xs">min</span>
-                      </div>
-                    )}
-                  </div>
-                  <p className={cn("text-xs/4", minutesInvalid && (checked || sleepMinutes !== "") ? "text-destructive" : "text-muted-foreground")}>
-                    {minutesInvalid && (checked || sleepMinutes !== "") ? "Use a whole number of minutes." : "How long an agent waits after its last run. The default is 1 day."}
-                  </p>
-                </div>
-              </div>
-              <div className="grid gap-2">
-                <div className="flex items-center gap-1">
-                  <Label htmlFor="definition-key-set" optional>Model key set</Label>
-                  <InfoTip label="About model key sets" docs="models-and-keys">
-                    Your own model keys can be saved in named sets on the Models page. Agents made from this definition use the set you name here, and its keys pay for their model calls.
-                  </InfoTip>
-                </div>
-                <Input
-                  id="definition-key-set"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="font-mono"
-                  value={keySet}
-                  onChange={event => setKeySet(event.target.value)}
-                />
-                <p className="text-muted-foreground text-xs/4">Leave it empty to use your account's model keys.</p>
-              </div>
-              <McpServersField rows={servers} checked={checked || serversTouched} onChange={editServers} />
-            </Advanced>
-          </SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy || !!conflict}>
-              {busy && <Loader2 className="animate-spin" />}{mode === "edit" ? "Save" : "Create definition"}
-            </Button>
-          </SheetFooter>
-        </form>
-      </SheetContent>
-    </Sheet>
-  );
-}
-
-function McpServersField({ rows, checked, onChange }: {
-  rows: ServerRow[];
-  checked: boolean;
-  onChange: (next: (rows: ServerRow[]) => ServerRow[]) => void;
-}) {
-  const update = (id: number, patch: Partial<ServerRow>) => onChange(all => all.map(row => (row.id === id ? { ...row, ...patch } : row)));
-  return (
-    <div className="grid gap-2" role="group" aria-labelledby="definition-mcp-label">
-      <div className="flex items-center gap-1">
-        <span id="definition-mcp-label" className="text-[13px]/5 font-medium">MCP servers</span>
-        <InfoTip label="About MCP servers" docs="tools" docsLabel="Tools docs">
-          An MCP server is another service that offers tools over the Model Context Protocol. Agents see its tools next to the built-in ones.
-        </InfoTip>
-      </div>
-      {rows.length === 0 && <p className="text-muted-foreground text-xs/4">Connect tools from another service, such as your own API or a code host.</p>}
-      {rows.map((row, index) => {
-        const missing = checked && (!row.name.trim() || !isHttpUrl(row.url));
-        return (
-          <div key={row.id} className="bg-card grid gap-3 border p-3">
-            <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
-              <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-                <div className="grid min-w-0 gap-1.5">
-                  <Label htmlFor={`mcp-${row.id}-name`} className="text-xs">Server name</Label>
-                  <Input
-                    id={`mcp-${row.id}-name`}
-                    placeholder="github"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
-                    value={row.name}
-                    aria-invalid={checked && !row.name.trim() ? true : undefined}
-                    onChange={event => update(row.id, { name: event.target.value })}
-                  />
-                </div>
-                <div className="grid min-w-0 gap-1.5">
-                  <Label htmlFor={`mcp-${row.id}-url`} className="text-xs">URL</Label>
-                  <Input
-                    id={`mcp-${row.id}-url`}
-                    type="url"
-                    placeholder="https://example.com/mcp"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
-                    value={row.url}
-                    aria-invalid={checked && !isHttpUrl(row.url) ? true : undefined}
-                    onChange={event => update(row.id, { url: event.target.value })}
-                  />
-                </div>
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="text-muted-foreground hover:text-foreground mt-6"
-                aria-label={`Remove MCP server ${row.name.trim() || index + 1}`}
-                onClick={() => onChange(all => all.filter(other => other.id !== row.id))}
-              >
-                <Trash2 />
-              </Button>
-            </div>
-            {missing && <p role="alert" className="text-destructive -mt-1 text-xs/4">Add a name and a URL starting with https://, or remove this server.</p>}
-            <div className="grid gap-1.5">
-              <span className="text-xs/5 font-medium">Headers</span>
-              {row.headers.map(header => (
-                <div key={header.id} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] gap-2">
-                  <Input
-                    aria-label="Header name"
-                    placeholder="Authorization"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
-                    value={header.name}
-                    onChange={event => update(row.id, { headers: row.headers.map(h => (h.id === header.id ? { ...h, name: event.target.value } : h)) })}
-                  />
-                  <Input
-                    aria-label="Header value"
-                    type="password"
-                    placeholder="Bearer …"
-                    autoComplete="off"
-                    className="font-mono"
-                    value={header.value}
-                    onChange={event => update(row.id, { headers: row.headers.map(h => (h.id === header.id ? { ...h, value: event.target.value } : h)) })}
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="text-muted-foreground hover:text-foreground"
-                    aria-label={`Remove header ${header.name.trim() || ""}`.trim()}
-                    onClick={() => update(row.id, { headers: row.headers.filter(h => h.id !== header.id) })}
-                  >
-                    <X />
-                  </Button>
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="text-muted-foreground hover:text-foreground -ml-2.5 w-fit"
-                onClick={() => update(row.id, { headers: [...row.headers, { id: rowId(), name: "", value: "" }] })}
-              >
-                <Plus data-icon="inline-start" />Add header
-              </Button>
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor={`mcp-${row.id}-tools`} className="text-xs">Allowed tools</Label>
               <Input
-                id={`mcp-${row.id}-tools`}
-                placeholder="All of its tools"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
-                value={row.allowTools}
-                onChange={event => update(row.id, { allowTools: event.target.value })}
+                id="definition-model"
+                list="definition-model-options"
+                placeholder="Runtime default, or e.g. openai/gpt-5"
+                className="font-mono text-xs"
+                value={model}
+                onChange={event => setModel(event.target.value)}
               />
-              <p className="text-muted-foreground text-xs/4">Tool names, separated by commas. Leave it empty to allow every tool.</p>
+              <datalist id="definition-model-options">
+                {models.data?.map(entry => (
+                  <option key={entry.id} value={entry.id}>
+                    {entry.available ? entry.id : `${entry.id} — provider key required`}
+                  </option>
+                ))}
+              </datalist>
+            </div>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="definition-key-scope">Key scope (optional)</Label>
+              <Input
+                id="definition-key-scope"
+                placeholder="Tenant default"
+                className="font-mono text-xs"
+                value={keyScope}
+                onChange={event => setKeyScope(event.target.value)}
+              />
             </div>
           </div>
-        );
-      })}
-      <Button
-        type="button"
-        variant="outline"
-        className="w-fit"
-        onClick={() => onChange(all => [...all, { id: rowId(), name: "", url: "", headers: [], allowTools: "" }])}
-      >
-        <Plus data-icon="inline-start" />Add MCP server
-      </Button>
-    </div>
-  );
-}
-
-// ---- the page
-
-const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
-
-const count = (using: { agents: unknown[]; channels: unknown[] } | undefined) =>
-  using && { agents: using.agents.length, channels: using.channels.length };
-
-function usedByText(count: { agents: number; channels: number } | undefined) {
-  if (!count) return "";
-  const parts = [count.agents ? plural(count.agents, "agent") : "", count.channels ? plural(count.channels, "channel") : ""].filter(Boolean);
-  return parts.length ? `Used by ${parts.join(" and ")}.` : "Nothing uses it yet.";
-}
-
-/** Built-in tools, then MCP servers and custom tools, as one list of names. */
-function toolNames(config: DefinitionConfig) {
-  return [
-    ...(config.builtins ?? []).map(id => ({ name: id, kind: "" })),
-    ...(config.mcpServers ?? []).map(server => ({ name: server.name, kind: "MCP server" })),
-    ...(config.tools ?? []).map(tool => ({ name: tool.name, kind: "your tool" })),
-  ];
-}
-
-function ModelCell({ config }: { config: DefinitionConfig }) {
-  if (config.model) return <span className="font-mono text-xs">{config.model}</span>;
-  if (config.modelNeedsChoosing) {
-    return (
-      <Tooltip>
-        <TooltipTrigger render={<span />} className="inline-flex cursor-default items-center gap-1">
-          <AlertTriangle className="size-3.5" aria-hidden="true" />Pick a model
-        </TooltipTrigger>
-        <TooltipContent side="top">Its camelRun v1 model, {config.modelNeedsChoosing}, isn't offered now. Until you pick one, agents use the default model.</TooltipContent>
-      </Tooltip>
-    );
-  }
-  return <span className="text-muted-foreground">Default model</span>;
-}
-
-function ToolsCell({ config }: { config: DefinitionConfig }) {
-  const names = toolNames(config);
-  if (!names.length) return <EmptyCell label="No tools" />;
-  return (
-    <Tooltip>
-      <TooltipTrigger render={<span />} className="decoration-muted-foreground/50 cursor-default underline decoration-dotted underline-offset-4">
-        {plural(names.length, "tool")}
-      </TooltipTrigger>
-      <TooltipContent side="top" className="py-1.5">
-        <ul className="grid gap-0.5">
-          {names.map(tool => (
-            <li key={`${tool.kind}:${tool.name}`}>
-              <span className="font-mono">{tool.name}</span>
-              {tool.kind && <span className="text-muted-foreground"> · {tool.kind}</span>}
-            </li>
-          ))}
-        </ul>
-      </TooltipContent>
-    </Tooltip>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="definition-spend">Spend limit (USD)</Label>
+              <Input
+                id="definition-spend"
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder="10"
+                className="font-mono text-xs"
+                value={spendLimitUsd}
+                onChange={event => setSpendLimitUsd(event.target.value)}
+              />
+            </div>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="definition-ttl">Idle TTL (seconds)</Label>
+              <Input
+                id="definition-ttl"
+                type="number"
+                min="0"
+                placeholder="86400"
+                className="font-mono text-xs"
+                value={idleTtlSeconds}
+                onChange={event => setIdleTtlSeconds(event.target.value)}
+              />
+            </div>
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="definition-instructions">Instructions</Label>
+            <Textarea
+              id="definition-instructions"
+              rows={5}
+              value={instructions}
+              onChange={event => setInstructions(event.target.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label>Built-in suites</Label>
+            {BUILTINS.map(b => (
+              <label key={b.id} className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={builtins.includes(b.id)}
+                  onChange={event =>
+                    setBuiltins(current => (event.target.checked ? [...current, b.id] : current.filter(x => x !== b.id)))
+                  }
+                />
+                <span className="font-mono text-xs">{b.id}</span>
+                <span className="text-muted-foreground text-xs">{b.help}</span>
+              </label>
+            ))}
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="definition-servers">
+              MCP servers <span className="text-muted-foreground font-normal">(JSON array of {"{name, url, headers?, allowTools?}"})</span>
+            </Label>
+            <Textarea
+              id="definition-servers"
+              rows={3}
+              className="font-mono text-xs"
+              placeholder='[{"name": "docs", "url": "https://…/mcp"}]'
+              value={servers}
+              onChange={event => setServers(event.target.value)}
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={busy || !name || !!conflict}>
+              {busy && <Loader2 className="animate-spin" />}{definition ? "Save" : "Create definition"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
 export function DefinitionsPage() {
   const definitionsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
-  // One request for each whole list (no per-item calls): which agents each definition made, and which channels
-  // answer with it.
-  const agentsRes = useApi<{ agents: AgentSummary[] }>("/v2/agents");
-  const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
-  const [editing, setEditing] = useState<Editing>();
-  const [deleting, setDeleting] = useState<Definition>();
+  const [editing, setEditing] = useState<Definition | "new">();
   const [error, setError] = useState<string>();
 
   const list = definitionsRes.data?.definitions;
-  const usedBy = useMemo(() => {
-    const agents = new Map<string, UsedByAgent[]>();
-    for (const agent of agentsRes.data?.agents ?? []) {
-      if (agent.definition) agents.set(agent.definition, [...(agents.get(agent.definition) ?? []), { id: agent.id, key: agent.key }]);
-    }
-    const channels = new Map<string, string[]>();
-    for (const channel of channelsRes.data?.channels ?? []) {
-      if (channel.definition) channels.set(channel.definition, [...(channels.get(channel.definition) ?? []), channel.name]);
-    }
-    return { agents, channels };
-  }, [agentsRes.data, channelsRes.data]);
-  // Channels that can't be listed only leave the count out; agents are what "Used by" waits for.
-  const known = !!agentsRes.data && (!!channelsRes.data || !!channelsRes.error);
-  const users = (slug: string) => (known ? { agents: usedBy.agents.get(slug) ?? [], channels: usedBy.channels.get(slug) ?? [] } : undefined);
-
-  // `?edit=<slug>` (an agent's Details link here) opens that definition's sheet once the list is in, then leaves the URL.
-  const wanted = new URLSearchParams(useSearch()).get("edit");
-  useEffect(() => {
-    if (!wanted || !list) return;
-    const definition = list.find(def => def.slug === wanted);
-    if (definition) setEditing({ mode: "edit", definition });
-    const params = new URLSearchParams(location.search);
-    params.delete("edit");
-    const query = params.toString();
-    history.replaceState(history.state, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
-    dispatchEvent(new PopStateEvent("popstate"));
-  }, [wanted, list]);
-
-  async function remove(definition: Definition) {
-    setError(undefined);
-    try {
-      await api(`/v2/definitions/${encodeURIComponent(definition.slug)}`, { method: "DELETE" });
-      await definitionsRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
-
-  const newButton = <Button onClick={() => setEditing({ mode: "new" })}><Plus data-icon="inline-start" />New definition</Button>;
 
   return (
     <>
       <PageHeader
         title="Definitions"
-        info="A definition is a saved setup: a model, instructions and tools. Start agents and channels from it instead of repeating the setup in every request."
         docs="definitions"
-        docsLabel="Definitions docs"
-        description="Saved agent setups (model, instructions and tools) that many agents can share."
-        actions={list?.length ? newButton : undefined}
+        description="Reusable agent configurations: model, instructions, built-in suites, and MCP servers."
+        actions={<Button size="sm" onClick={() => setEditing("new")}><Plus />New definition</Button>}
       />
       <ErrorAlert error={definitionsRes.error ?? error} />
       {!list ? (
-        definitionsRes.error ? null : <Skeleton className="h-48 w-full" />
+        <Skeleton className="h-32 w-full" />
       ) : list.length === 0 ? (
-        <EmptyState icon={<FileCode />} title="No definitions yet" action={newButton} docs="definitions" docsLabel="Definitions docs">
-          Save a model, instructions and tools once, then start any number of agents from it.
+        <EmptyState
+          icon={<FileCog />}
+          title="No definitions"
+          action={<Button size="sm" onClick={() => setEditing("new")}><Plus />New definition</Button>}
+        >
+          A definition is a reusable template keyed by slug. Pass <code className="font-mono">definition</code> when upserting agents or creating channels.
         </EmptyState>
       ) : (
-        <TableFrame>
+        <div className="bg-card border">
           <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Name</TableHead>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Slug</TableHead>
                 <TableHead>Model</TableHead>
-                <TableHead>Tools</TableHead>
-                <TableHead>Used by</TableHead>
-                <TableHead numeric>Updated</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+                <TableHead className="hidden md:table-cell">Built-ins</TableHead>
+                <TableHead className="hidden lg:table-cell">Updated</TableHead>
+                <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
-              {list.map(definition => {
-                const using = users(definition.slug);
-                const tools = toolNames(definition.config).length;
-                const open = () => setEditing({ mode: "edit", definition });
-                return (
-                  <TableRow key={definition.slug} className="cursor-pointer" onClick={open}>
-                    <TableCell className="max-sm:w-full max-sm:max-w-0 sm:max-w-72">
-                      <button
-                        type="button"
-                        className="group/name focus-visible:ring-ring focus-visible:ring-offset-background block max-w-full min-w-0 cursor-pointer text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
-                        onClick={event => {
-                          event.stopPropagation();
-                          open();
-                        }}
-                      >
-                        <TableName className="underline-offset-4 group-hover/name:underline">{definition.slug}</TableName>
-                      </button>
-                      <TableMeta className="sm:hidden">
-                        {[
-                          definition.config.model ?? (definition.config.modelNeedsChoosing ? "Pick a model" : "Default model"),
-                          tools ? plural(tools, "tool") : undefined,
-                        ].filter(Boolean).join(" · ")}
-                      </TableMeta>
-                    </TableCell>
-                    <TableCell className="max-sm:hidden"><ModelCell config={definition.config} /></TableCell>
-                    <TableCell className="max-sm:hidden"><ToolsCell config={definition.config} /></TableCell>
-                    <TableCell className="max-sm:hidden">
-                      {using ? <UsedByCell agents={using.agents} channels={using.channels} /> : <Skeleton className="h-4 w-16" />}
-                    </TableCell>
-                    <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={definition.updatedAt} /></TableCell>
-                    <TableCell className="text-right">
-                      <RowMenu
-                        label={`Actions for ${definition.slug}`}
-                        items={[
-                          { label: "Edit", icon: <Pencil />, onSelect: open },
-                          { label: "Duplicate", icon: <Copy />, onSelect: () => setEditing({ mode: "copy", definition }) },
-                          { label: "Delete definition", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(definition) },
-                        ]}
-                      />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+              {list.map(definition => (
+                <TableRow key={definition.slug}>
+                  <TableCell className="font-mono text-xs font-medium">{definition.slug}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {definition.config.modelNeedsChoosing && !definition.config.model
+                      ? <span className="text-destructive" title={`camelRun v1 model ${definition.config.modelNeedsChoosing} is not available in v2`}>Model needs choosing</span>
+                      : definition.config.model ?? <span className="text-muted-foreground">default</span>}
+                  </TableCell>
+                  <TableCell className="hidden md:table-cell">
+                    <div className="flex flex-wrap gap-1">
+                      {(definition.config.builtins ?? []).length > 0
+                        ? definition.config.builtins!.map(b => <Badge key={b} variant="outline">{b}</Badge>)
+                        : <span className="text-muted-foreground text-xs">—</span>}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground hidden text-xs lg:table-cell">
+                    {formatTime(definition.updatedAt)}
+                  </TableCell>
+                  <TableCell className="text-right whitespace-nowrap">
+                    <Button size="xs" variant="outline" className="mr-2" onClick={() => setEditing(definition)}>Edit</Button>
+                    <ConfirmButton
+                      size="xs"
+                      label="Delete"
+                      title={`Delete “${definition.slug}”?`}
+                      description="Agents already created from this definition keep their configuration."
+                      confirm="Delete definition"
+                      onConfirm={async () => {
+                        try {
+                          await api(`/v2/definitions/${encodeURIComponent(definition.slug)}`, { method: "DELETE" });
+                          await definitionsRes.reload();
+                        } catch (caught) {
+                          setError((caught as Error).message);
+                        }
+                      }}
+                    />
+                  </TableCell>
+                </TableRow>
+              ))}
             </TableBody>
           </Table>
-        </TableFrame>
+        </div>
       )}
       {editing && (
-        <DefinitionSheet
-          // A new key remounts the sheet, so "Edit it" opens the edit form with that definition's values.
-          key={editing.mode === "new" ? "new" : `${editing.mode}:${editing.definition.slug}`}
-          editing={editing}
+        <DefinitionDialog
+          // A new key remounts the dialog, so "Edit it" opens the edit form with that definition's values.
+          key={editing === "new" ? "new" : `edit:${editing.slug}`}
+          definition={editing === "new" ? undefined : editing}
           definitions={list}
-          agents={agentsRes.data?.agents}
-          usedBy={editing.mode === "edit" ? count(users(editing.definition.slug)) : undefined}
           onClose={() => setEditing(undefined)}
           onSaved={() => void definitionsRes.reload()}
-          onEdit={definition => setEditing({ mode: "edit", definition })}
+          onEdit={setEditing}
         />
       )}
-      <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleting?.slug}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Agents made from it keep their setup. Channels that use it fall back to the default model with no tools.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete definition</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </>
   );
 }

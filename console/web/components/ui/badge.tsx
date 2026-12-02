@@ -1,6 +1,6 @@
+import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
-import { useRender } from "@base-ui/react/use-render"
-import { mergeProps } from "@base-ui/react/merge-props"
+import { Slot } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 
@@ -30,23 +30,22 @@ const badgeVariants = cva(
 function Badge({
   className,
   variant = "default",
-  render,
-  ref,
+  asChild = false,
   style,
   ...props
-}: useRender.ComponentProps<"span"> & VariantProps<typeof badgeVariants>) {
-  const badgeProps = {
-    "data-slot": "badge",
-    "data-variant": variant,
-    className: cn(badgeVariants({ variant }), className),
-    style: { ...style, fontFamily: '"Silkscreen", monospace' },
-  }
-  return useRender({
-    defaultTagName: "span",
-    render,
-    ref,
-    props: mergeProps<"span">(badgeProps, props),
-  })
+}: React.ComponentProps<"span"> &
+  VariantProps<typeof badgeVariants> & { asChild?: boolean }) {
+  const Comp = asChild ? Slot.Root : "span"
+
+  return (
+    <Comp
+      data-slot="badge"
+      data-variant={variant}
+      className={cn(badgeVariants({ variant }), className)}
+      style={{ ...style, fontFamily: '"Silkscreen", monospace' }}
+      {...props}
+    />
+  )
 }
 
 export { Badge, badgeVariants }

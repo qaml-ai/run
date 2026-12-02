@@ -1,20 +1,20 @@
-import { lazy, StrictMode, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { StrictMode, useEffect, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Loader2, LogOut } from "lucide-react";
+import { Loader2, LogOut, Menu } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { RunLogo } from "@/components/ui/logo";
+import { Separator } from "@/components/ui/separator";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/components/app-sidebar";
-import { BalanceAlert } from "@/components/billing-banner";
+import { BillingBalance, BillingBanner } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
 import { ErrorAlert, PageErrorBoundary } from "@/components/common";
-import { IntegrationsHeader } from "@/components/console-nav";
-import { NavigationPrompt } from "@/components/navigation-prompt";
-import { NotFound } from "@/components/not-found";
-import { api, useApi, type Billing, type Me } from "@/lib/api";
-import { documentTitle, redirectFor, routeFor, type Route } from "@/lib/nav";
-import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
-import { navigate, usePath, useSearch } from "@/lib/router";
+import { ConsoleNav } from "@/components/console-nav";
+import { SignedInAs } from "@/components/signed-in-as";
+import { api, useApi, type AgentSummary, type Billing, type Me } from "@/lib/api";
+import { documentTitle, groupOf, redirectFor, TABS } from "@/lib/nav";
+import { homeIsGetStarted, navProgress, startFrom, useOnboarding } from "@/lib/onboarding";
+import { Link, navigate, usePath, useSearch } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { AccountPage } from "@/pages/account";
 import { AgentPage } from "@/pages/agent";
@@ -39,14 +39,25 @@ const applyTheme = () => document.documentElement.classList.toggle("dark", dark.
 applyTheme();
 dark.addEventListener("change", applyTheme);
 
-/** While setup is open, its steps refresh this often outside Get started (which polls every 5s). */
-const SETUP_POLL_MS = 30_000;
-
-function Spinner() {
+function SectionTabs({ group, active }: { group: string; active: string }) {
   return (
-    <div className="text-muted-foreground flex h-dvh items-center justify-center">
-      <Loader2 className="animate-spin" />
-    </div>
+    <nav aria-label="Section" className="-mx-1 mb-6 flex gap-1 overflow-x-auto border-b">
+      {TABS[group].map(tab => (
+        <Link
+          key={tab.to}
+          to={tab.to}
+          aria-current={tab.to === active ? "page" : undefined}
+          className={cn(
+            "-mb-px shrink-0 border-b-2 px-2.5 py-2 text-sm transition-colors",
+            tab.to === active
+              ? "border-foreground text-foreground font-medium"
+              : "text-muted-foreground hover:text-foreground border-transparent",
+          )}
+        >
+          {tab.label}
+        </Link>
+      ))}
+    </nav>
   );
 }
 
@@ -56,22 +67,18 @@ export function App() {
   // An explicit sign-in must remain reachable even when a console session exists.
   // In particular, OAuth may need a new provider identity while preserving `next`.
   if (path === "sign-in") return <SignIn onSignedIn={() => void me.reload()} />;
-  if (me.loading && !me.data) return <Spinner />;
+  if (me.loading && !me.data) {
+    return (
+      <div className="text-muted-foreground flex h-dvh items-center justify-center">
+        <Loader2 className="animate-spin" />
+      </div>
+    );
+  }
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
   if (!me.data) return <SignIn onSignedIn={() => void me.reload()} />;
-  // The component gallery: a design reference for the team, loaded only when opened.
-  if (path === "__gallery") {
-    return (
-      <Suspense fallback={<Spinner />}>
-        <DevGallery />
-      </Suspense>
-    );
-  }
   return <Console me={me.data} />;
 }
-
-const DevGallery = lazy(() => import("@/pages/dev-gallery").then(module => ({ default: module.DevGallery })));
 
 function Suspended({ message }: { message: string }) {
   return (
@@ -93,137 +100,146 @@ function Suspended({ message }: { message: string }) {
   );
 }
 
-/**
- * Every page sits in one container (max-w-6xl, centred), so titles share one left edge everywhere. Settings and Get
- * started are narrower inside it, still on that edge.
- */
-const pageWidth = (route: Route, starting: boolean) =>
-  starting ? "max-w-3xl" : route.area === "settings" ? "max-w-4xl" : undefined;
-
 function Console({ me }: { me: Me }) {
-  setSetupAccount(me.tenantId);
   const path = usePath();
+  const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => setMenuOpen(false), [path]);
   const search = useSearch();
-  const [navOpen, setNavOpen] = useState(false);
-  useEffect(() => setNavOpen(false), [path]);
+  const [section, ...rest] = path.split("/");
 
   const redirect = redirectFor(path, search);
   useLayoutEffect(() => {
     if (redirect) navigate(redirect, { replace: true });
   }, [redirect]);
 
-  const route = routeFor(path);
   const billing = useApi<Billing>("/v2/billing", 30_000);
+  const agents = useApi<{ agents: AgentSummary[] }>(!section ? "/v2/agents" : undefined, 10_000);
 
-  // Home is Get started until its steps are done or skipped. `/start` (and `?start=code`) always open it.
-  const closed = useSetupClosed();
-  const atHome = path === "";
-  const opened = route.page === "start" || (atHome && !!startFrom(search));
-  const onboarding = useOnboarding(
-    opened || !closed ? SETUP_POLL_MS : undefined,
-    opened || !closed,
-  );
-  const home = atHome ? homePage(search, { closed, ...onboarding }) : undefined;
-  const starting = opened || home === "start";
-  useEffect(() => {
-    if (onboarding.complete) finishSetup();
-  }, [onboarding.complete]);
-  // Moving between pages refreshes the progress card while setup is open (the first render already fetched).
-  const { reload: reloadOnboarding } = onboarding;
-  const visited = useRef(path);
-  useEffect(() => {
-    if (visited.current === path) return;
-    visited.current = path;
-    if (!closed) void reloadOnboarding();
-  }, [path, closed, reloadOnboarding]);
+  const home = !section && homeIsGetStarted(location.search, agents.data?.agents.length);
+  const starting = home || section === "start" || section === "quickstart";
+  const onboarding = useOnboarding(starting ? 5_000 : undefined);
+  const progress = navProgress(onboarding, starting ? startFrom(location.search) : undefined);
 
-  // Until home knows which page it is, the tab just says camelRun.
-  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start");
+  const title = documentTitle(section, home);
   useEffect(() => {
     document.title = title;
   }, [title]);
 
-  if (redirect || (atHome && !home)) return <Spinner />;
+  if (redirect || (!section && !agents.data && !agents.error && !startFrom(location.search))) {
+    return (
+      <div className="text-muted-foreground flex h-dvh items-center justify-center">
+        <Loader2 className="animate-spin" />
+      </div>
+    );
+  }
 
   const page = starting ? (
-    <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
-  ) : route.page === "overview" ? (
-    <OverviewPage billing={billing.data} />
-  ) : route.page === "agents" ? (
-    <AgentsPage />
-  ) : route.page === "agent" ? (
-    <AgentPage id={route.id!} />
-  ) : route.page === "usage" ? (
-    <UsagePage />
-  ) : route.page === "definitions" ? (
+    <GetStartedPage billing={billing.data} onboarding={onboarding} onBillingChange={() => void billing.reload()} />
+  ) : section === "agents" && rest[0] ? (
+    <AgentPage id={rest[0]} />
+  ) : section === "repos" ? (
+    rest[0] ? <RepoPage id={rest[0]} /> : <ReposPage />
+  ) : section === "definitions" ? (
     <DefinitionsPage />
-  ) : route.page === "repos" ? (
-    <ReposPage />
-  ) : route.page === "repo" ? (
-    <RepoPage id={route.id!} />
-  ) : route.page === "channels" ? (
+  ) : section === "channels" ? (
     <ChannelsPage />
-  ) : route.page === "webhooks" ? (
+  ) : section === "webhooks" ? (
     <WebhooksPage />
-  ) : route.page === "account" ? (
-    <AccountPage me={me} />
-  ) : route.page === "api-keys" ? (
-    <TokensPage tenant={me.tenantId} />
-  ) : route.page === "models" ? (
+  ) : section === "models" ? (
     <ModelsPage />
-  ) : route.page === "billing" ? (
+  ) : section === "tokens" ? (
+    <TokensPage tenant={me.tenantId} />
+  ) : section === "usage" ? (
+    <UsagePage />
+  ) : section === "billing" ? (
     <BillingPage billing={billing} me={me} />
+  ) : section === "account" ? (
+    <AccountPage me={me} />
+  ) : !section ? (
+    <OverviewPage billing={billing.data} />
   ) : (
-    <NotFound />
+    <AgentsPage />
   );
 
-  const sidebar: SidebarProps = {
-    route,
-    me,
-    billing: billing.data,
-    current: starting ? undefined : route.nav,
-    // While home is still Get started, Overview opens the real Overview at /overview.
-    overviewTo: closed ? "" : "overview",
-    setup: !closed && onboarding.loaded ? onboarding.code : undefined,
-    starting,
-  };
+  const active = home ? "start" : groupOf(section) ? section : "agents";
+  const group = groupOf(active);
+  const tabs = group && TABS[group.to] && !rest[0] ? group.to : undefined;
+  const startPlace = !progress.complete || group?.to === "start" ? "top" : "footer";
+  const startBadge = !progress.complete && onboarding.loaded && (
+    <span className="text-muted-foreground ml-auto pl-2 font-mono text-xs" aria-label={`${progress.done} of ${progress.total} done`}>
+      {progress.done}/{progress.total}
+    </span>
+  );
 
   return (
-    <div className="flex min-h-dvh flex-col lg:flex-row">
-      <a
-        href="#main"
-        onClick={event => {
-          event.preventDefault();
-          document.getElementById("main")?.focus();
-        }}
-        className="bg-background text-foreground ring-ring ring-offset-background sr-only z-50 border px-3 py-2 text-[13px]/5 font-medium outline-none focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:ring-2 focus:ring-offset-2"
-      >
-        Skip to content
-      </a>
-      <aside className="bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block">
-        <SidebarContent {...sidebar} />
-      </aside>
-      <MobileTopBar billing={billing.data} onOpenNav={() => setNavOpen(true)} />
-      <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
-      <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
-        <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
-          <div className="mx-auto max-w-6xl">
-            <div className={cn("min-w-0", pageWidth(route, starting))}>
-              {/* Notices sit at the top of the page's own column, the same way on every page. */}
-              <BalanceAlert billing={billing.data} hide={route.page === "billing" && !starting} />
-              <V1MigrationBanner />
-              {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
-              {/* Tabs inside one agent or repository keep the page mounted. */}
-              <PageErrorBoundary key={starting ? "start" : `${route.page}/${route.id ?? ""}`}>
-                {route.page !== "billing" && <ErrorAlert error={billing.error} />}
-                {page}
-              </PageErrorBoundary>
+    <div className="flex min-h-dvh flex-col md:flex-row">
+      <aside className="bg-sidebar text-sidebar-foreground border-sidebar-border flex shrink-0 flex-col border-b md:sticky md:top-0 md:h-dvh md:w-60 md:border-r md:border-b-0">
+        <div className="flex items-center justify-between gap-2 px-4 py-3 md:px-5 md:pt-5 md:pb-4">
+          <div className="min-w-0">
+            <RunLogo />
+            <div className="text-muted-foreground mt-2 hidden truncate text-xs md:block">{location.host}</div>
+          </div>
+          <div className="flex items-center gap-2 md:hidden">
+            <Button variant="ghost" size="icon-sm" aria-label="Open navigation" onClick={() => setMenuOpen(true)}>
+              <Menu />
+            </Button>
+            <BillingBalance billing={billing.data} mobile />
+            <SignOut />
+          </div>
+        </div>
+        <div className="hidden md:block">
+          <ConsoleNav active={active} start={{ place: startPlace, progress: startBadge }} />
+        </div>
+        <Dialog open={menuOpen} onOpenChange={setMenuOpen}>
+          <DialogContent className="max-h-[90dvh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>Console navigation</DialogTitle>
+              <DialogDescription>Agents, repositories, and account settings.</DialogDescription>
+            </DialogHeader>
+            <div className="console-mobile-nav">
+              <ConsoleNav active={active} start={{ place: startPlace, progress: startBadge }} />
             </div>
+          </DialogContent>
+        </Dialog>
+        <div className="mt-auto hidden md:block">
+          <Separator />
+          <BillingBalance billing={billing.data} />
+          <div className="flex items-center gap-3 px-3 py-3">
+            <SignedInAs me={me} />
+            <SignOut />
+          </div>
+        </div>
+      </aside>
+      <main className="min-w-0 flex-1">
+        <BillingBanner billing={billing.data} hide={active === "billing" || active === "start"} />
+        <V1MigrationBanner />
+        <div className={cn("px-4 md:px-10 md:py-8", section === "agents" && rest[0] ? "py-3" : "py-6")}>
+          <div className="mx-auto max-w-6xl">
+            {tabs && <SectionTabs group={tabs} active={active} />}
+            <PageErrorBoundary key={path}>
+              {active !== "billing" && <ErrorAlert error={billing.error} />}
+              {page}
+            </PageErrorBoundary>
           </div>
         </div>
       </main>
-      <NavigationPrompt />
     </div>
+  );
+}
+
+function SignOut() {
+  return (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      aria-label="Sign out"
+      onClick={async () => {
+        await api("/console/auth/logout", { method: "POST", body: {} });
+        location.assign("/console/");
+      }}
+    >
+      <LogOut />
+    </Button>
   );
 }
 

@@ -59,8 +59,7 @@
 }
 
 @custom-variant data-selected {
-  &:where([data-selected="true"]),
-  &:where([data-selected]:not([data-selected="false"])) {
+  &:where([data-selected="true"]) {
     @slot;
   }
 }
@@ -119,14 +118,12 @@
 	--color-chart-2: var(--chart-2);
 	--color-chart-1: var(--chart-1);
 	--color-ring: var(--ring);
-	--color-strong: var(--border-strong);
 	--color-input: var(--input);
 	--color-border: var(--border);
 	--color-destructive: var(--destructive);
 	--color-accent-foreground: var(--accent-foreground);
 	--color-accent: var(--accent);
 	--color-muted-foreground: var(--muted-foreground);
-	--color-placeholder: var(--placeholder);
 	--color-muted: var(--muted);
 	--color-secondary-foreground: var(--secondary-foreground);
 	--color-secondary: var(--secondary);
@@ -143,6 +140,10 @@
 	--radius-2xl: calc(var(--radius) + 8px);
 	--radius-3xl: calc(var(--radius) + 12px);
 	--radius-4xl: calc(var(--radius) + 16px);
+	--animate-collapsible-down: collapsible-down 0.25s ease-out;
+	--animate-collapsible-up: collapsible-up 0.2s ease-in forwards;
+	--animate-turn-trace-down: collapsible-down 0.36s ease-out;
+	--animate-turn-trace-up: collapsible-up 0.32s ease-in forwards;
 }
 
 /* camelStream's token sheet: two 5-step monochrome ramps (paper and ink) and two
@@ -165,17 +166,12 @@
 	--secondary-foreground: #111113;
 	--muted: #eceae2;
 	--muted-foreground: #3f3f45;
-	/* Placeholders sit one step lighter on the ramp than muted text, so they never read as something typed. */
-	--placeholder: #8a888f;
 	--accent: #e7e4db;
 	--accent-foreground: #111113;
 	--destructive: #ff4d3d;
 	--border: #d5d2c9;
 	--input: #d5d2c9;
-	/* A hovered border, one step darker than --border (cards, tags, choice cards). */
-	--border-strong: #8a888f;
-	/* The focus ring is ink: 2px with a 2px gap (ring-offset), at least 3:1 on every ground. */
-	--ring: #111113;
+	--ring: #8a888f;
 	--chart-1: #5aa7ff;
 	--chart-2: #8a888f;
 	--chart-3: #3f3f45;
@@ -207,14 +203,12 @@
 	--secondary-foreground: #f4f2ea;
 	--muted: #18181d;
 	--muted-foreground: #b3b1aa;
-	--placeholder: #6e6e77;
 	--accent: #1c1c21;
 	--accent-foreground: #f4f2ea;
 	--destructive: #ff4d3d;
 	--border: #232329;
 	--input: #232329;
-	--border-strong: #6e6e77;
-	--ring: #f4f2ea;
+	--ring: #6e6e77;
 	--chart-1: #5aa7ff;
 	--chart-2: #6e6e77;
 	--chart-3: #b3b1aa;
@@ -230,26 +224,25 @@
 	--sidebar-ring: #6e6e77;
 }
 
-/* Every expand and collapse animates its height (150ms ease-out, Base UI's --collapsible-panel-height and
-   --accordion-panel-height); popups fade and zoom in 100ms. Under reduced motion all of it is a still frame: panels,
-   menus and sheets appear and disappear in place, with no slide, zoom or height change. */
-@media (prefers-reduced-motion: reduce) {
-	[data-slot="collapsible-content"],
-	[data-slot="combobox-content"],
-	[data-slot="accordion-content"],
-	[data-slot="sheet-content"],
-	[data-slot="sheet-overlay"],
-	[data-slot="popover-content"],
-	[data-slot="hover-card-content"],
-	[data-slot="dropdown-menu-content"],
-	[data-slot="select-content"],
-	[data-slot="tooltip-content"],
-	[data-slot="dialog-content"],
-	[data-slot="dialog-overlay"],
-	[data-slot="alert-dialog-content"],
-	[data-slot="alert-dialog-overlay"] {
-		animation: none !important;
-		transition: none !important;
+@keyframes collapsible-down {
+	from {
+		height: 0;
+		opacity: 0;
+	}
+	to {
+		height: var(--radix-collapsible-content-height);
+		opacity: 1;
+	}
+}
+
+@keyframes collapsible-up {
+	from {
+		height: var(--radix-collapsible-content-height);
+		opacity: 1;
+	}
+	to {
+		height: 0;
+		opacity: 0;
 	}
 }
 
@@ -292,3 +285,15 @@
   html { background-color: #0b0b0c; }
 }
 
+/* Chat actions use the console signal blue. */
+.console-agent-chat {
+  --primary: #5aa7ff;
+  --primary-foreground: #111113;
+}
+
+.console-mobile-nav .overflow-x-auto,
+.console-mobile-nav nav {
+  flex-direction: column;
+  overflow: visible;
+}
+.console-mobile-nav [data-orientation="vertical"] { display: none; }

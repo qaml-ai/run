@@ -452,6 +452,8 @@ export interface AdminAccountDetail {
     monthly_cap_usd?: number;
     concurrency_limit?: number;
     rate_limit_rpm?: number;
+    /** Open Chromium (Browser Run) sessions the account may hold across its agents. */
+    browser_session_limit?: number;
     busy_agents?: number;
     abuse?: AdminAbuseStatus;
   };

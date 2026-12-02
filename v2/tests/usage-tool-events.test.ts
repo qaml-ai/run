@@ -292,7 +292,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       builtins: ["browser"],
       toolIdentity: { subject: "owner", context: CONTEXT },
     });
-    // 40 s of Chromium at $0.09 an hour: $0.001.
+    // 40 s of Chromium at $0.12 an hour: $0.00133333.
     const chromium = await agent.run('[CALL:browser_markdown {"url":"https://example.com/a?ms=40000","engine":"chromium"}]', { actor: "user-1" });
     assert.equal(chromium.status, "completed", JSON.stringify(chromium.error));
     const ev = single(await eventsOf(chromium.id, "browser", 1));
@@ -309,9 +309,9 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       engine: "chromium",
       browserMs: 40000,
       billingMode: "platform",
-      costUsd: 0.001,
+      costUsd: 0.00133333,
       callId,
-      cost: { usd: 0.001, source: "catalog" },
+      cost: { usd: 0.00133333, source: "catalog" },
     });
 
     const kitesurf = await agent.run('[CALL:browser_markdown {"url":"https://example.com/b?ms=40000"}]', { actor: "user-1" });
@@ -389,6 +389,8 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       assert.equal(ev.data.billingMode, "byok");
       assert.equal(ev.data.costUsd, 0);
       assert.equal(ev.data.closedBy, "close");
+      assert.equal(typeof ev.data.idleMs, "number", "a session's event says how long it sat idle");
+      assert.ok((ev.data.idleMs as number) >= 0 && (ev.data.idleMs as number) <= (ev.data.browserMs as number));
       assert.equal(ev.data.closedInRunId, undefined, "closed in the run that opened it");
       // The session tools themselves bill nothing per call: the close is the run's only browser event.
       await new Promise((r) => setTimeout(r, 1_000));
@@ -401,7 +403,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       const st = single(await eventsOf(stateless.id, "browser", 1));
       assert.doesNotMatch(st.data.callId as string, /^session:/);
       assert.equal(st.data.browserMs, 40000);
-      assert.equal(st.data.costUsd, 0.001);
+      assert.equal(st.data.costUsd, 0.00133333);
     } finally {
       await other.close();
       await served.close();
@@ -438,7 +440,8 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
       const expectEvent = (ev: Delivery["event"], name: string, extra: Record<string, unknown>) => {
         assert.equal(ev.id, `evt_usage_browser_${encodeURIComponent(`session:${name}`)}_0_${opener.id}`, "the id a close in the opening run has");
         assert.equal(typeof ev.data.browserMs, "number");
-        const { browserMs: _ms, ...rest } = ev.data;
+        assert.equal(typeof ev.data.idleMs, "number");
+        const { browserMs: _ms, idleMs: _idle, ...rest } = ev.data;
         assert.deepEqual(rest, { ...identity, callId: `session:${name}`, cost: { usd: 0, source: "catalog" }, ...extra });
       };
 

@@ -76,10 +76,9 @@ files persist across the session's turns in the session's repository.
 
 ## What is different
 
-- **Network policies are enforced, as an allowlist.** `network.access: "disabled"` gives the session no egress, and
-  `"restricted"` with `allowed_domains` lets it reach only those hosts (`*.example.com` for subdomains). The same
-  hosts bound `web_search` and `web_fetch`. `blocked_domains` (a denylist) is rejected with a 400. See
-  "Network policy" in `v2/docs/compat/openai-agents.md`.
+- **Network policies are not honoured.** camelRun's sandbox has no egress allowlist, so its network access is always
+  on. `network.access: "disabled"` or `"restricted"`, and `allowed_domains`/`blocked_domains`, are rejected with a
+  400. A rejection tells you a policy you relied on would not hold; ignoring the setting would hide that.
 - **No vaults.** Put an MCP server's credential in the tool itself:
   `transport: { type: "http", server_url, authorization: "<token>" }` or `headers`. camelRun encrypts it and never
   returns it: reads show `"[redacted]"`. Model keys belong in camelRun provider keys.

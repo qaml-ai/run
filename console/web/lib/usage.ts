@@ -1,192 +1,70 @@
 import type { UsageDay, UsageResponse } from "@/lib/api";
-import { formatUsd } from "@/lib/format";
 
 /** A UTC day (YYYY-MM-DD), `back` days before `now`'s: usage is kept by UTC day. */
 export const utcDay = (now: number, back = 0) => new Date(now - back * 86_400_000).toISOString().slice(0, 10);
 
-/** The type of spend recorded by a usage line. */
-export type UsageLineKind = "model" | "sandbox" | "image" | "other";
-
-/** Model calls, tokens, and spend across all usage kinds. */
-export interface UsageTotals {
-  calls: number;
-  input: number;
-  output: number;
-  cost: number;
-}
-
-/** One line of spend for a model, running time (`kind: "sandbox"`), image rendering, or another usage kind. */
-export interface UsageLine {
-  key: string;
-  label: string;
-  kind: UsageLineKind;
-  responses: number;
-  input: number;
-  output: number;
-  cost: number;
-}
-
-/** Totals and spend lines for a UTC day. */
-export interface UsageDayTotals extends UsageTotals {
-  day: string;
-  lines: UsageLine[];
-}
-
-/** Usage for a UTC range and spend for the preceding range. */
-export interface UsageSummary {
-  range: number;
-  today: string;
-  days: string[];
-  totals: UsageTotals;
-  prior: number;
-  /** Spend per line key in the `range` days before, so each line can say how it moved. */
-  priorByLine: Record<string, number>;
-  callsToday: number;
-  daily: UsageDayTotals[];
-  lines: UsageLine[];
-  rows: UsageDay[];
-}
-
-const zeroTotals = (): UsageTotals => ({ calls: 0, input: 0, output: 0, cost: 0 });
-
-function addTotals(totals: UsageTotals, row: UsageDay, calls: number) {
-  totals.calls += calls;
-  totals.input += row.input;
-  totals.output += row.output;
-  totals.cost += row.cost;
-}
-
-type LineIdentity = Pick<UsageLine, "key" | "label" | "kind">;
-
-function identifyLine({ kind, model }: UsageDay): LineIdentity {
-  switch (kind ?? "") {
-    case "":
-    case "turn":
-      return { key: `model:${model}`, label: model, kind: "model" };
-    case "vm":
-      return { key: "sandbox", label: "Running time", kind: "sandbox" };
-    case "image":
-      return { key: "image", label: "Image rendering", kind: "image" };
-    default:
-      return { key: `${kind}:${model}`, label: `${model} (${kind})`, kind: "other" };
-  }
-}
-
-function addLine(lines: Map<string, UsageLine>, identity: LineIdentity, row: UsageDay) {
-  const line = lines.get(identity.key) ?? { ...identity, responses: 0, input: 0, output: 0, cost: 0 };
-  line.responses += row.responses;
-  line.input += row.input;
-  line.output += row.output;
-  line.cost += row.cost;
-  lines.set(line.key, line);
-}
+export type UsageTotals = { responses: number; input: number; output: number; cost: number };
+const zero = (): UsageTotals => ({ responses: 0, input: 0, output: 0, cost: 0 });
+const KEYS = ["responses", "input", "output", "cost"] as const;
+const add = (into: UsageTotals, row: UsageTotals) => {
+  for (const key of KEYS) into[key] += row[key];
+};
+const isTurnRow = (row: UsageDay) => !row.kind || row.kind === "turn";
 
 /**
- * Biggest spend first. Running time (agents at work, billed by the hour) is not a model, so it always comes last,
- * where model lists set it apart.
+ * The last `range` UTC days of a usage read that covers at least twice as many, against the `range` days before:
+ * totals, each day's spend (oldest first, zero for a day without any), spend by model, and the day × model rows.
  */
-function sortedLines(lines: Map<string, UsageLine>): UsageLine[] {
-  return [...lines.values()]
-    .filter(line => line.cost !== 0 || line.responses !== 0 || line.input !== 0 || line.output !== 0)
-    .sort((a, b) =>
-      Number(a.kind === "sandbox") - Number(b.kind === "sandbox")
-      || b.cost - a.cost || b.responses - a.responses || a.label.localeCompare(b.label));
-}
-
-/** Summarizes the last `range` UTC days and the spend in the preceding `range` days. */
-export function summarizeUsage(usage: UsageResponse, range: number, now = Date.now()): UsageSummary {
+export function summarizeUsage(usage: UsageResponse, range: number, now = Date.now()) {
   const first = utcDay(now, range - 1);
   const priorFirst = utcDay(now, 2 * range - 1);
   const today = utcDay(now);
   const days = Array.from({ length: range }, (_, at) => utcDay(now, range - 1 - at));
-  const byDay = new Map(days.map(day => [day, { day, ...zeroTotals(), lines: new Map<string, UsageLine>() }]));
-  const totals = zeroTotals();
-  const lines = new Map<string, UsageLine>();
-  const rows: UsageDay[] = [];
-  const priorByLine: Record<string, number> = {};
+  const index = new Map(days.map((day, at) => [day, at]));
+  const daily = days.map(() => 0);
+  const totals = zero();
+  const models = new Map<string, UsageTotals & { model: string }>();
   let prior = 0;
-  let callsToday = 0;
+  let responsesToday = 0;
 
-  for (const row of usage.days ?? []) {
+  const rows: UsageDay[] = (usage.days ?? []).filter(row => {
+    if (row.day === today && isTurnRow(row)) responsesToday += row.responses;
     if (row.day < first) {
-      if (row.day >= priorFirst) {
-        prior += row.cost;
-        const { key } = identifyLine(row);
-        priorByLine[key] = (priorByLine[key] ?? 0) + row.cost;
-      }
-      continue;
+      if (row.day >= priorFirst) prior += row.cost;
+      return false;
     }
+    return true;
+  });
 
-    rows.push(row);
-    const identity = identifyLine(row);
-    const calls = identity.kind === "model" ? row.responses : 0;
-    if (row.day === today) callsToday += calls;
-    addTotals(totals, row, calls);
-    addLine(lines, identity, row);
-
-    const day = byDay.get(row.day > today ? today : row.day);
-    if (day) {
-      addTotals(day, row, calls);
-      addLine(day.lines, identity, row);
-    }
+  for (const row of rows) {
+    if (isTurnRow(row)) totals.responses += row.responses;
+    totals.input += row.input;
+    totals.output += row.output;
+    totals.cost += row.cost;
+    daily[index.get(row.day) ?? daily.length - 1] += row.cost;
+    const label = isTurnRow(row) ? row.model : `${row.kind} · ${row.model}`;
+    const model = models.get(label) ?? { model: label, ...zero() };
+    add(model, row);
+    models.set(label, model);
   }
 
   return {
-    range,
-    today,
-    days,
     totals,
     prior,
-    priorByLine,
-    callsToday,
-    daily: [...byDay.values()].map(({ lines, ...day }) => ({ ...day, lines: sortedLines(lines) })),
-    lines: sortedLines(lines),
-    rows: rows.sort((a, b) => b.day.localeCompare(a.day) || b.cost - a.cost),
+    responsesToday,
+    days,
+    daily: days.map((day, at) => ({ day, cost: daily[at] })),
+    models: [...models.values()]
+      .filter(row => row.cost > 0 || row.responses > 0)
+      .sort((a, b) => b.cost - a.cost),
+    rows: [...rows].sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : b.cost - a.cost)),
   };
 }
 
-/** Returns the rounded percentage change for finite values with a positive prior. */
-export function percentChange(current: number, prior: number): number | undefined {
-  if (prior <= 0 || !Number.isFinite(current) || !Number.isFinite(prior)) return undefined;
-  return Math.round(((current - prior) / prior) * 100);
-}
-
-function csvCell(value: string | number): string {
-  const cell = String(value);
-  return /[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, "\"\"")}"` : cell;
-}
-
-/** Exports grouped spend lines or raw daily rows as CSV. */
-export function usageCsv(summary: UsageSummary, by: "model" | "day"): string {
-  const rows = by === "model"
-    ? [
-      ["model", "responses", "input", "output", "cost_usd"],
-      ...summary.lines.map(line => [line.label, line.responses, line.input, line.output, line.cost.toFixed(6)]),
-    ]
-    : [
-      ["day", "model", "kind", "responses", "input", "output", "cost_usd"],
-      ...summary.rows.map(row => [
-        row.day, row.model, row.kind ?? "", row.responses, row.input, row.output, row.cost.toFixed(6),
-      ]),
-    ];
-  return rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n";
-}
-
-/**
- * How spend moved against the period before, in the console's words: "↑ 55% vs prior 30 days". A one-day range shows
- * yesterday's figure instead, since today isn't over and a percentage would mislead.
- */
-export function changeWords(spend: number, prior: number, range: number): string {
-  if (range === 1) return prior > 0 ? `So far · yesterday ${formatUsd(prior)}` : "So far · no spend yesterday";
-  const change = percentChange(spend, prior);
-  if (change === undefined) return `No spend in the prior ${range} days`;
-  if (change === 0) return `Same as the prior ${range} days`;
-  return `${change > 0 ? "↑" : "↓"} ${Math.abs(change)}% vs prior ${range} days`;
-}
-
-/** A line's move against the period before, short enough for a table cell: "↑ 78%", "↓ 12%", "New", or "–". */
-export function shortChange(current: number, prior: number | undefined): string {
-  const change = percentChange(current, prior ?? 0);
-  if (change === undefined) return current > 0 ? "New" : "–";
-  return change === 0 ? "±0%" : `${change > 0 ? "↑" : "↓"} ${Math.abs(change)}%`;
+/** "↑ 12% vs prior 30 days", or what there is to say without a prior period's spend. */
+export function changeLabel(spend: number, prior: number, range: number) {
+  const period = range === 1 ? "the day before" : `prior ${range} days`;
+  if (prior <= 0) return spend > 0 ? `no spend the ${range === 1 ? "day" : `${range} days`} before` : undefined;
+  const percent = Math.round(((spend - prior) / prior) * 100);
+  return `${percent > 0 ? "↑" : percent < 0 ? "↓" : "±"} ${Math.abs(percent)}% vs ${period}`;
 }

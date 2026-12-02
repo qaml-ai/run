@@ -102,7 +102,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     which `provider` and `engine` answered. A definition can set it too. Interactive sessions (`browser_open` and the
     rest, see `docs/guides/browser.md`) take four more fields: `evaluate` (allow `browser_evaluate`; default off on
     Browser Run, on for `cdp`), `credentials` (names of `browser-credential-<name>` records to apply), `maxSessions`
-    (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 600). A session's engine is fixed when it
+    (open at once, 1-10, default 3) and `idleTimeoutSeconds` (30-1200, default 300). Every session also closes 4 hours
+    after it opened; the next call on it is `410 browser_session_expired`. An account may hold 20 open Chromium
+    sessions across its agents (per account: `browserSessionLimit`); past it `browser_open` is `429
+    browser_session_limit`, naming the limit. A session's engine is fixed when it
     opens; what Kitesurf cannot do is `browser_engine_unsupported`, never a switch to Chromium. Kitesurf sessions need
     the deployment's `BROWSER_RUN_ACCOUNT_ID` and secret `BROWSER_RUN_API_TOKEN`.
   - `workspace: { readOnly?: boolean, readOnlyPaths?: string[] }` (or `null` to make it writable again) makes the
@@ -209,11 +212,12 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
-  Run reported) and `browserUsd` (Chromium $0.09 per browser-hour from the first millisecond, Kitesurf $0 in beta;
-  included in `costUsd`). A browser session is billed when it closes, on the start and end times Browser Run records
-  for it (wall time while open, idle included): an agent's `browser_close` joins that run's usage; a close outside a
-  run (idle timeout, agent delete) is the agent's own settlement. Sessions persist across runs unless opened with
-  `ephemeral: true`.
+  Run reported) and `browserUsd` (Chromium $0.12 per browser-hour from the first millisecond, with no minimum;
+  Kitesurf $0 in beta; included in `costUsd`). An open browser is billed until it closes; it closes after 5 idle
+  minutes (configurable up to 20) or 4 hours. A session is billed when it closes, at the price when it opened: Chromium
+  on the start and end times Browser Run records for it (idle included), Kitesurf on its connected spans only. An
+  agent's `browser_close` joins that run's usage; a close outside a run (idle timeout, maximum lifetime, agent delete)
+  is the agent's own settlement. Sessions persist across runs unless opened with `ephemeral: true`.
 - `GET /v2/agents/:idOrKey/runs/:runId`
 - `POST /v2/agents/:idOrKey/abort`: `{ keepQueued?: boolean }`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
@@ -265,7 +269,7 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source: "catalog" }`. It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
-    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened) and `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end) or `agent_delete`; `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
+    - `kind: "browser"`: the same identity, `model` (`browser:<engine>`), `provider` (`cloudflare` or `cdp`), `engine`, `browserMs` (`null` when Browser Run sent no `X-Browser-Ms-Used`; billed nothing), `billingMode` (`platform`; `byok` for the tenant's own CDP browser, at $0), `costUsd`, `callId` (`session:<sessionId>` for a session's time), `cost`. A session's event carries the identity of the run that opened it (`runId`, `actor`, `context`, `keyScope?`, stored when it opened), `closedBy`: `close` (`browser_close`), `idle` (its idle timeout), `run_end` (an ephemeral session at its run's end), `agent_delete` or `max_lifetime` (4 hours after it opened), and `idleMs` (its open time with no browser call in flight); `closedInRunId` names the later run it was closed in, when that is not the opening run. Its time joins the opening run's `usage` only when it closes in that run; otherwise it is settled on its own. A session opened by a run without an `actor` (or outside a run) sends no event.
     - The envelope `id` (and `X-CamelRun-Delivery`) is stable per call (`evt_usage_search_<callId>_<runId>`, `evt_usage_browser_<callId>_<n>_<runId>`; a session's is `evt_usage_browser_session%3A<sessionId>_0_<runId>`, `runId` being the opening run): a retried delivery or a re-executed call is the same event; count each `id` once. The run's `usage` totals the same costs in `webSearchUsd` and `browserUsd`.
 
 ## Channels

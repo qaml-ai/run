@@ -1,365 +1,138 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Check, ChevronDown, ChevronsUpDown, KeyRound, Loader2, Plus, Search, Trash2 } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { useMemo, useState, type FormEvent } from "react";
+import { CheckCircle2, KeyRound, Loader2, Search } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Advanced } from "@/components/advanced";
-import { CopyButton, ErrorAlert, PageHeader } from "@/components/common";
-import { InfoTip } from "@/components/info-tip";
-import { RelativeTime } from "@/components/relative-time";
-import { RowMenu } from "@/components/row-menu";
-import { SettingsEmpty, SettingsSection, SettingsSections } from "@/components/settings-section";
-import { Tag } from "@/components/status";
-import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
-import { formatPricePerMillion, formatTokens } from "@/lib/format";
-import { PROVIDERS, providerName } from "@/lib/providers";
-import { cn } from "@/lib/utils";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ConfirmButton, CopyButton, ErrorAlert, PageHeader } from "@/components/common";
+import { api, formatNumber, formatTime, useApi, type Model, type ProviderEntry } from "@/lib/api";
 
-const API_STYLES = [
-  ["openai-chat", "OpenAI Chat Completions"],
-  ["openai-responses", "OpenAI Responses"],
-  ["openai-codex", "OpenAI Codex"],
-  ["anthropic", "Anthropic Messages"],
-  ["gemini", "Gemini"],
-] as const;
+const KNOWN_PROVIDERS = [
+  "azure",
+  "openai",
+  "anthropic",
+  "gemini",
+  "xai",
+  "openrouter",
+  "openai-responses",
+  "openai-codex",
+  "deepseek",
+  "groq",
+  "mistral",
+  "together",
+  "fireworks",
+  "cerebras",
+  "moonshotai",
+  "minimax",
+  "zai",
+  "baseten",
+  "nvidia",
+  "huggingface",
+  "custom",
+];
+const API_STYLES = ["openai-chat", "openai-responses", "openai-codex", "anthropic", "gemini"] as const;
+const DEFAULT_VISIBLE_MODELS = 100;
 
-/** The list shows this many models until it's filtered or you ask for all. */
-const FIRST_PAGE = 100;
-
-
-const providerPath = (provider: string, keySet: string) => keySet
-  ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers/${encodeURIComponent(provider)}`
-  : `/v2/providers/${encodeURIComponent(provider)}`;
-
-type Access =
-  | { kind: "included" | "own" | "needs-key" }
-  | { kind: "retired" | "unavailable"; why: string };
-
-/** Why a model can't run, in plain words, for the tooltip on "Unavailable". */
-const UNAVAILABLE_WHY: Partial<Record<NonNullable<Model["unavailableReason"]>, string>> = {
-  platform_key_missing: "It isn't offered on included keys right now.",
-  unpriced: "It has no price yet, so it can't run on credit.",
-  not_offered_by_provider: "The provider no longer offers it.",
-  batch_only: "It only takes batch jobs, which agents don't use.",
-  context_unknown: "Your provider key needs to declare its context window first.",
-};
-
-/** Included (your credit), your key, or why not. Matches the model picker's words. */
-function accessOf(model: Model, own: Set<string>): Access {
-  if (model.available) {
-    const mine = own.has(model.provider) || (model.provider === "gemini" && own.has("google")) || model.cost === null;
-    return { kind: mine ? "own" : "included" };
-  }
-  switch (model.unavailableReason) {
-    case undefined:
-    case "no_tenant_key":
-    case "scope_excludes_platform":
-      return { kind: "needs-key" };
-    case "retired":
-      return { kind: "retired", why: "Kept so past usage still bills. Agents can't use it." };
-    default:
-      return { kind: "unavailable", why: UNAVAILABLE_WHY[model.unavailableReason] ?? "Agents can't use it right now." };
-  }
-}
-
-/** "$3 / $15" per million tokens in and out; "Free" at zero; nothing when your provider bills it. */
-function price(cost: NonNullable<Model["cost"]>) {
-  if (cost.input === 0 && cost.output === 0) return "Free";
-  return formatPricePerMillion(cost).replace(/ per 1M$/, "");
-}
-
-function AccessCell({ access, onAddKey }: { access: Access; onAddKey: () => void }) {
-  switch (access.kind) {
-    case "included":
-      return <span className="text-muted-foreground">Included</span>;
-    case "own":
-      return <span className="text-muted-foreground">Your key</span>;
-    case "needs-key":
-      return (
-        <span className="text-muted-foreground">
-          Needs your key ·{" "}
-          <button
-            type="button"
-            onClick={onAddKey}
-            className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring cursor-pointer font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          >
-            Add key
-          </button>
-        </span>
-      );
-    default:
-      return (
-        <Tooltip>
-          <TooltipTrigger delay={200} render={<span />} className="text-muted-foreground cursor-default underline decoration-dotted underline-offset-4">
-            {access.kind === "retired" ? "Retired" : "Unavailable"}
-          </TooltipTrigger>
-          <TooltipContent side="top">{access.why}</TooltipContent>
-        </Tooltip>
-      );
-  }
-}
-
-/** A searchable list of providers in a popover: type to filter, arrows to move, Enter to choose. */
-function ProviderPicker({ id, value, onChange, configured }: {
+interface DisplayProvider {
   id: string;
-  value: string;
-  onChange: (provider: string) => void;
-  configured: Set<string>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const [active, setActive] = useState(0);
-  const input = useRef<HTMLInputElement>(null);
-  const listId = useId();
-  const search = query.trim().toLowerCase();
-  const matches = PROVIDERS.filter(provider => !search || provider.name.toLowerCase().includes(search) || provider.id.includes(search));
-  const optionId = (provider: string) => `${listId}-${provider}`;
-
-  useEffect(() => {
-    const current = matches[active];
-    if (open && current) document.getElementById(optionId(current.id))?.scrollIntoView({ block: "nearest" });
-  }, [active, open, query]);
-
-  function choose(provider: string) {
-    onChange(provider);
-    setOpen(false);
-  }
-
-  function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      if (!matches.length) return;
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      setActive(index => (index + step + matches.length) % matches.length);
-    } else if (event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      setActive(event.key === "Home" ? 0 : Math.max(0, matches.length - 1));
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      if (matches[active]) choose(matches[active].id);
-    }
-  }
-
-  return (
-    <Popover
-      open={open}
-      onOpenChange={next => {
-        setOpen(next);
-        if (next) {
-          setQuery("");
-          setActive(Math.max(0, PROVIDERS.findIndex(provider => provider.id === value)));
-        }
-      }}
-    >
-      <PopoverTrigger
-        id={id}
-        render={<button type="button" />}
-        className="border-input bg-input/20 hover:bg-input/40 data-popup-open:border-ring dark:bg-input/30 dark:hover:bg-input/50 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 border px-2.5 text-left text-[13px]/5 outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring transition-[background-color,border-color,box-shadow]"
-      >
-        {value
-          ? <span className="min-w-0 flex-1 truncate">{providerName(value)}</span>
-          : <span className="text-muted-foreground min-w-0 flex-1 truncate">Choose a provider</span>}
-        <ChevronsUpDown className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
-      </PopoverTrigger>
-      <PopoverContent align="start" sideOffset={4} initialFocus={input} className="w-(--anchor-width) min-w-64 p-0">
-        <div className="flex items-center gap-2 border-b px-2.5">
-          <Search className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
-          <input
-            ref={input}
-            role="combobox"
-            aria-label="Search providers"
-            aria-expanded="true"
-            aria-controls={listId}
-            aria-autocomplete="list"
-            aria-activedescendant={matches[active] ? optionId(matches[active].id) : undefined}
-            placeholder="Search providers"
-            value={query}
-            onChange={event => {
-              setQuery(event.target.value);
-              setActive(0);
-            }}
-            onKeyDown={onKeyDown}
-            className="placeholder:text-placeholder h-9 w-full min-w-0 bg-transparent text-base/5 outline-none md:text-[13px]/5"
-          />
-        </div>
-        <div role="listbox" id={listId} aria-label="Providers" className="max-h-[min(16rem,calc(var(--available-height)-3rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1">
-          {matches.length === 0 && <p className="text-muted-foreground px-3 py-6 text-center text-[13px]/5">No provider matches that.</p>}
-          {matches.map((provider, index) => (
-            <div
-              key={provider.id}
-              id={optionId(provider.id)}
-              role="option"
-              aria-selected={provider.id === value}
-              data-highlighted={index === active ? "" : undefined}
-              onMouseMove={() => setActive(index)}
-              onClick={() => choose(provider.id)}
-              className="data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)_auto] items-center gap-2 px-2 py-1.5 text-[13px]/5 select-none"
-            >
-              {provider.id === value ? <Check className="size-3.5" aria-hidden="true" /> : <span />}
-              <span className="truncate">{provider.name}</span>
-              <span className="text-muted-foreground text-xs/4">{configured.has(provider.id) ? "Added" : ""}</span>
-            </div>
-          ))}
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
+  configured?: ProviderEntry;
+  platformAvailable: boolean;
+  modelCount: number;
 }
 
-interface KeyDialogTarget {
-  /** Preselected provider ("Add key" from a model row). */
-  provider?: string;
-  /** The key being replaced. */
-  replacing?: ProviderEntry;
-}
-
-function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
-  target: KeyDialogTarget;
-  keySet: string;
-  configured: Set<string>;
+function KeyDialog({
+  provider,
+  scope,
+  onClose,
+  onSaved,
+}: {
+  provider: DisplayProvider;
+  scope: string;
   onClose: () => void;
-  onSaved: (keySet: string) => void;
+  onSaved: () => void;
 }) {
-  const replacing = target.replacing;
-  const [provider, setProvider] = useState(replacing?.provider ?? target.provider ?? "");
   const [apiKey, setApiKey] = useState("");
-  const [baseUrl, setBaseUrl] = useState(replacing?.baseUrl ?? "");
-  const [apiStyle, setApiStyle] = useState<string>(replacing?.apiStyle ?? "default");
-  const [set, setSet] = useState(keySet);
-  const [advanced, setAdvanced] = useState(Boolean(replacing?.baseUrl || replacing?.apiStyle || keySet));
+  const [baseUrl, setBaseUrl] = useState(provider.configured?.baseUrl ?? "");
+  const [apiStyle, setApiStyle] = useState(provider.configured?.apiStyle ?? "default");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const custom = provider === "custom";
-  const ready = provider !== "" && apiKey.trim() !== "" && (!custom || baseUrl.trim() !== "") && !busy;
-  const name = provider ? providerName(provider) : "";
-  const fieldId = useId();
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!ready) return;
     setBusy(true);
     setError(undefined);
-    const targetSet = set.trim();
     try {
-      await api(providerPath(provider, targetSet), {
+      const target = scope
+        ? `/v2/key-scopes/${encodeURIComponent(scope)}/providers/${encodeURIComponent(provider.id)}`
+        : `/v2/providers/${encodeURIComponent(provider.id)}`;
+      await api(target, {
         method: "PUT",
         body: {
           apiKey: apiKey.trim(),
           ...(baseUrl.trim() ? { baseUrl: baseUrl.trim() } : {}),
-          // "Provider's default" clears a style the replaced key had; a new key just leaves it out.
-          ...(apiStyle !== "default" ? { apiStyle } : replacing?.apiStyle ? { apiStyle: null } : {}),
+          ...(apiStyle !== "default" ? { apiStyle } : {}),
         },
       });
-      onSaved(targetSet);
+      onSaved();
       onClose();
     } catch (caught) {
       setError((caught as Error).message);
+    } finally {
       setBusy(false);
     }
   }
 
-  const baseUrlField = (
-    <div className="grid gap-2">
-      <Label htmlFor={`${fieldId}-url`} optional={!custom}>Base URL</Label>
-      <Input
-        id={`${fieldId}-url`}
-        className="font-mono placeholder:font-sans"
-        autoComplete="off"
-        placeholder={custom ? "https://models.example.com/v1" : "The provider's own address"}
-        value={baseUrl}
-        onChange={event => setBaseUrl(event.target.value)}
-      />
-      <p className="text-muted-foreground text-xs/4">
-        {custom ? "Your OpenAI-compatible endpoint." : "Set it to send calls through a proxy or gateway."}
-      </p>
-    </div>
-  );
-
   return (
-    <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
-      <DialogContent mobile="sheet">
-        <form onSubmit={save} className="grid gap-5">
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <DialogContent>
+        <form onSubmit={save} className="flex flex-col gap-4">
           <DialogHeader>
-            <DialogTitle>{replacing ? `Replace ${name} key` : name ? `Add ${name} key` : "Add provider key"}</DialogTitle>
-            <DialogDescription>Stored encrypted. You won't see it again; you can replace or remove it.</DialogDescription>
+            <DialogTitle>
+              {provider.configured ? "Replace" : "Add"} {provider.id} key{scope ? ` (scope: ${scope})` : ""}
+            </DialogTitle>
+            <DialogDescription>
+              Encrypted with AES-256-GCM inside your tenant&apos;s Durable Object and never shown again.
+            </DialogDescription>
           </DialogHeader>
-          <ErrorAlert error={error} title="The key wasn't saved" className="mb-0" />
-          {!replacing && (
-            <div className="grid gap-2">
-              <Label htmlFor={`${fieldId}-provider`}>Provider</Label>
-              <ProviderPicker id={`${fieldId}-provider`} value={provider} onChange={setProvider} configured={configured} />
-              {configured.has(provider) && (
-                <p className="text-muted-foreground text-xs/4">You already have a key for {name}. Saving replaces it.</p>
-              )}
-            </div>
-          )}
-          <div className="grid gap-2">
-            <Label htmlFor={`${fieldId}-key`}>{name ? `${name} API key` : "Provider API key"}</Label>
+          <ErrorAlert error={error} title="The key was not saved" />
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="provider-api-key">API key</Label>
             <Input
-              id={`${fieldId}-key`}
+              id="provider-api-key"
               type="password"
               autoComplete="off"
-              autoFocus={!!replacing || !!target.provider}
-              className="font-mono placeholder:font-sans"
+              autoFocus
               value={apiKey}
               onChange={event => setApiKey(event.target.value)}
             />
           </div>
-          {custom && baseUrlField}
-          <Advanced
-            contents={custom ? "API style, model key set" : "base URL, API style, model key set"}
-            open={advanced}
-            onOpenChange={setAdvanced}
-          >
-            {!custom && baseUrlField}
-            <div className="grid gap-2">
-              <div className="flex items-center gap-1">
-                <Label htmlFor={`${fieldId}-style`}>API style</Label>
-                <InfoTip label="About API style">
-                  The request format your endpoint expects. Leave it on the provider's default unless your base URL speaks another.
-                </InfoTip>
-              </div>
-              <Select value={apiStyle} onValueChange={setApiStyle}>
-                <SelectTrigger id={`${fieldId}-style`} className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="default">Provider's default</SelectItem>
-                  {API_STYLES.map(([style, label]) => <SelectItem key={style} value={style}>{label}</SelectItem>)}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="grid gap-2">
-              <div className="flex items-center gap-1">
-                <Label htmlFor={`${fieldId}-set`} optional>Model key set</Label>
-                <InfoTip label="About model key sets" docs="models-and-keys">
-                  <p>A model key set holds separate provider keys for one group of agents, such as one customer's.</p>
-                  <p>Agents that use the set (<code>keyScope</code> in the API) call providers with its keys only, never the included ones.</p>
-                </InfoTip>
-              </div>
-              <Input
-                id={`${fieldId}-set`}
-                className="font-mono placeholder:font-sans"
-                autoComplete="off"
-                placeholder="Leave empty for every agent"
-                disabled={!!replacing}
-                value={set}
-                onChange={event => setSet(event.target.value)}
-              />
-            </div>
-          </Advanced>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="provider-base-url">Base URL (optional)</Label>
+            <Input
+              id="provider-base-url"
+              placeholder="Default provider endpoint"
+              className="font-mono text-xs"
+              value={baseUrl}
+              onChange={event => setBaseUrl(event.target.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label>API style (optional)</Label>
+            <Select value={apiStyle} onValueChange={setApiStyle}>
+              <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="default">Default for provider</SelectItem>
+                {API_STYLES.map(style => <SelectItem key={style} value={style}>{style}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!ready}>
+            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={!apiKey.trim() || busy}>
               {busy && <Loader2 className="animate-spin" />}Save key
             </Button>
           </DialogFooter>
@@ -369,351 +142,297 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
   );
 }
 
-/** Open the keys of one model key set. There's no list of sets, so you name it. */
-function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; onClose: () => void }) {
-  const [value, setValue] = useState("");
-  const id = useId();
-  return (
-    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent mobile="sheet">
-        <form
-          className="grid gap-5"
-          onSubmit={event => {
-            event.preventDefault();
-            if (!value.trim()) return;
-            onOpen(value.trim());
-            onClose();
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>Open a model key set</DialogTitle>
-            <DialogDescription>
-              A model key set holds separate provider keys for one group of agents, such as one customer's. See its keys and the models its agents can use.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-2">
-            <Label htmlFor={id}>Model key set</Label>
-            <Input id={id} autoFocus className="font-mono placeholder:font-sans" placeholder="org_42" autoComplete="off" value={value} onChange={event => setValue(event.target.value)} />
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!value.trim()}>Open</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
+const perMillion = (value: number) => (value ? `$${value.toFixed(2)}` : "—");
 
-function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
-  providers?: ProviderEntry[];
-  keySet: string;
-  onAdd: () => void;
-  onReplace: (entry: ProviderEntry) => void;
-  onRemove: (entry: ProviderEntry) => void;
-  onKeySet: (keySet: string) => void;
-}) {
-  const [opening, setOpening] = useState(false);
-  return (
-    <SettingsSection
-      title={
-        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          Your own model keys
-          {keySet && <Tag className="font-normal">model key set: {keySet}</Tag>}
-        </span>
-      }
-      description={keySet
-        ? `Agents in model key set ${keySet} call providers with these keys only.`
-        : "Use your own provider account: calls bill to it instead of your credit, and models that need your key become available."}
-      actions={<>
-        <Button variant="outline" onClick={onAdd}><Plus data-icon="inline-start" />Add provider key</Button>
-        <RowMenu
-          size="icon"
-          label="More for your own model keys"
-          items={[keySet
-            ? { label: "Back to keys for every agent", description: `Leave model key set ${keySet}.`, onSelect: () => onKeySet("") }
-            : { label: "Open a model key set", description: "Keys kept for one group of agents.", onSelect: () => setOpening(true) }]}
-        />
-      </>}
-    >
-      {!providers ? (
-        <Skeleton className="h-11 w-full" />
-      ) : providers.length === 0 ? (
-        <SettingsEmpty>{keySet ? `No keys in model key set ${keySet} yet.` : "No keys yet. Included models bill your credit."}</SettingsEmpty>
-      ) : (
-        <TableFrame>
-          <Table>
-            <TableHeader className="hidden sm:table-header-group">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Provider</TableHead>
-                <TableHead numeric className="w-40">Updated</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {providers.map(entry => (
-                <TableRow key={entry.provider} lines={entry.baseUrl ? 2 : 1} className="max-sm:h-auto">
-                  <TableCell className="max-w-0 max-sm:py-2.5 max-sm:whitespace-normal">
-                    <TableName>{providerName(entry.provider)}</TableName>
-                    {entry.baseUrl && (
-                      <TableMeta className="max-sm:break-all max-sm:whitespace-normal">
-                        Through <span className="font-mono text-xs">{entry.baseUrl}</span>
-                      </TableMeta>
-                    )}
-                    <TableMeta className="sm:hidden">Updated <RelativeTime value={entry.updatedAt} /></TableMeta>
-                  </TableCell>
-                  <TableCell numeric className="text-muted-foreground hidden sm:table-cell"><RelativeTime value={entry.updatedAt} /></TableCell>
-                  <TableCell className="w-12 text-right max-sm:pt-2.5 max-sm:align-top">
-                    <RowMenu
-                      label={`Actions for your ${providerName(entry.provider)} key`}
-                      items={[
-                        { label: "Replace key", icon: <KeyRound />, onSelect: () => onReplace(entry) },
-                        { label: "Remove key", icon: <Trash2 />, destructive: true, onSelect: () => onRemove(entry) },
-                      ]}
-                    />
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </TableFrame>
-      )}
-      {opening && <KeySetDialog onOpen={onKeySet} onClose={() => setOpening(false)} />}
-    </SettingsSection>
-  );
-}
-
-/** "$3 / $15" in mono, or a muted dash (with why) when the account's own provider bills the model. */
-function PriceCell({ model }: { model: Model }) {
-  if (model.cost) return <>{price(model.cost)}</>;
-  return (
-    <Tooltip>
-      <TooltipTrigger delay={200} render={<span />} className="cursor-default font-sans">
-        <EmptyCell label="Billed by your provider" />
-      </TooltipTrigger>
-      <TooltipContent side="top"><span className="font-sans">Your provider bills it; camelRun doesn't.</span></TooltipContent>
-    </Tooltip>
-  );
-}
-
-function ModelList({ models, own, keySet, onAddKey }: {
-  models?: Model[];
-  own: Set<string>;
-  keySet: string;
-  onAddKey: (provider: string) => void;
-}) {
-  const [provider, setProvider] = useState("all");
-  const [query, setQuery] = useState("");
-  const [show, setShow] = useState<"available" | "all">("available");
-  const [everything, setEverything] = useState(false);
-
-  const providers = useMemo(
-    () => [...new Set((models ?? []).map(model => model.provider))].sort((a, b) => providerName(a).localeCompare(providerName(b))),
-    [models],
-  );
-  const search = query.trim().toLowerCase();
-  const shown = useMemo(
-    () => (models ?? [])
-      .filter(model =>
-        (provider === "all" || model.provider === provider) &&
-        (show === "all" || model.available) &&
-        (!search || `${model.id} ${providerName(model.provider)}`.toLowerCase().includes(search)))
-      // Usable models first; otherwise the API's order. (Array.sort is stable.)
-      .sort((a, b) => Number(b.available) - Number(a.available)),
-    [models, provider, show, search],
-  );
-  const filtered = provider !== "all" || search !== "";
-  const visible = filtered || everything ? shown : shown.slice(0, FIRST_PAGE);
-  const hidden = shown.length - visible.length;
-
-  return (
-    <SettingsSection
-      title="Prices and access"
-      description={`${keySet ? `As agents in model key set ${keySet} see them. ` : ""}Included models bill your credit at these prices per million tokens, input / output. On your own key, your provider bills you instead.`}
-    >
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative w-full sm:w-64">
-          <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2" aria-hidden="true" />
-          <Input aria-label="Search models" placeholder="Search models" className="pl-8" value={query} onChange={event => setQuery(event.target.value)} />
-        </div>
-        <Select value={provider} onValueChange={setProvider}>
-          <SelectTrigger aria-label="Provider" className="w-44"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All providers</SelectItem>
-            {providers.map(id => <SelectItem key={id} value={id}>{providerName(id)}</SelectItem>)}
-          </SelectContent>
-        </Select>
-        <ToggleGroup value={[show]} onValueChange={value => setShow(value[0] as "available" | "all")} aria-label="Which models" className="sm:ml-auto">
-          <ToggleGroupItem value="available">Available</ToggleGroupItem>
-          <ToggleGroupItem value="all">All</ToggleGroupItem>
-        </ToggleGroup>
-      </div>
-      {!models ? (
-        <Skeleton className="h-72 w-full" />
-      ) : (
-        <TableFrame>
-          <Table>
-            <TableHeader className="hidden sm:table-header-group">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Model</TableHead>
-                <TableHead numeric className="w-28">Max output</TableHead>
-                <TableHead numeric className="w-36">Per 1M tokens</TableHead>
-                <TableHead className="w-56">
-                  <span className="inline-flex items-center gap-1">
-                    Access
-                    <InfoTip label="About access" docs="models-and-keys">
-                      <p>Included models run on camelRun's provider keys and bill your credit at the provider's price.</p>
-                      <p>Your key: your provider bills you, and your credit pays only for running time.</p>
-                    </InfoTip>
-                  </span>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {visible.map(model => {
-                const access = accessOf(model, own);
-                const muted = access.kind === "retired" || access.kind === "unavailable";
-                return (
-                  <TableRow key={model.id} lines={2} className="group/row max-sm:h-auto">
-                    <TableCell className="max-w-0 max-sm:py-2.5 max-sm:whitespace-normal">
-                      <div className="flex min-w-0 items-center gap-1">
-                        <TableName className={cn("max-sm:break-all max-sm:whitespace-normal", muted && "text-muted-foreground")}>{model.id}</TableName>
-                        <CopyButton
-                          value={model.id}
-                          label={`Copy ${model.id}`}
-                          className="shrink-0 sm:opacity-40 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100"
-                        />
-                      </div>
-                      <TableMeta>
-                        {[providerName(model.provider), model.reasoning && "Reasoning", model.input.includes("image") && "Reads images"].filter(Boolean).join(" · ")}
-                      </TableMeta>
-                      <div className="text-[13px]/[18px] sm:hidden">
-                        {model.cost && (
-                          <span className="text-muted-foreground">
-                            <span className="font-mono text-xs">{price(model.cost)}</span>{price(model.cost) === "Free" ? "" : " per 1M"} ·{" "}
-                          </span>
-                        )}
-                        <AccessCell access={access} onAddKey={() => onAddKey(model.provider)} />
-                      </div>
-                    </TableCell>
-                    <TableCell numeric className="text-muted-foreground hidden font-mono text-xs sm:table-cell">
-                      {model.maxTokens ? formatTokens(model.maxTokens) : <EmptyCell className="font-sans" />}
-                    </TableCell>
-                    <TableCell numeric className="hidden font-mono text-xs sm:table-cell"><PriceCell model={model} /></TableCell>
-                    <TableCell className="hidden sm:table-cell"><AccessCell access={access} onAddKey={() => onAddKey(model.provider)} /></TableCell>
-                  </TableRow>
-                );
-              })}
-              {visible.length === 0 && (
-                <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={4} className="text-muted-foreground py-10 text-center whitespace-normal">
-                    {show === "available" ? "No available model matches. Try All, or another provider." : "No model matches. Try another search or provider."}
-                  </TableCell>
-                </TableRow>
-              )}
-            </TableBody>
-          </Table>
-          {hidden > 0 && (
-            <button
-              type="button"
-              onClick={() => setEverything(true)}
-              className="text-muted-foreground hover:text-foreground hover:bg-muted/50 focus-visible:ring-ring flex h-11 w-full cursor-pointer items-center justify-center gap-1 border-t text-[13px]/5 font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset"
-            >
-              Show all {shown.length} models
-              <ChevronDown className="size-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </TableFrame>
-      )}
-    </SettingsSection>
-  );
-}
+const UNAVAILABLE_LABEL: Record<NonNullable<Model["unavailableReason"]>, string> = {
+  no_tenant_key: "Needs key",
+  platform_key_missing: "Needs key",
+  scope_excludes_platform: "Needs scope key",
+  unpriced: "Unpriced",
+  not_offered_by_provider: "Not offered",
+  batch_only: "Batch only",
+  retired: "Retired",
+  context_unknown: "Not declared",
+};
 
 export function ModelsPage() {
-  const [keySet, setKeySet] = useState("");
-  const providersPath = keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
-  const modelsPath = keySet
-    ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(keySet)}`
+  const [scopeInput, setScopeInput] = useState("");
+  const [activeScope, setActiveScope] = useState("");
+  const providersPath = activeScope
+    ? `/v2/key-scopes/${encodeURIComponent(activeScope)}/providers`
+    : "/v2/providers";
+  const modelsPath = activeScope
+    ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(activeScope)}`
     : "/v2/models?include=unavailable";
+
   const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath);
   const modelsRes = useApi<Model[]>(modelsPath);
-  const [dialog, setDialog] = useState<KeyDialogTarget>();
-  const [removing, setRemoving] = useState<ProviderEntry>();
-  const [confirming, setConfirming] = useState(false);
+  const [editing, setEditing] = useState<DisplayProvider>();
   const [error, setError] = useState<string>();
 
-  // While another key set loads, show nothing rather than the last set's keys (their menus would act on the new set).
-  const providers = providersRes.loading ? undefined : providersRes.data?.providers;
-  const own = useMemo(() => new Set((providers ?? []).map(entry => entry.provider.toLowerCase())), [providers]);
+  const rows = useMemo<DisplayProvider[]>(() => {
+    const configuredMap = new Map((providersRes.data?.providers ?? []).map(p => [p.provider.toLowerCase(), p]));
+    const models = modelsRes.data ?? [];
+    const allIds = Array.from(new Set([...KNOWN_PROVIDERS, ...configuredMap.keys()]));
+    return allIds.map(id => {
+      const matchingModels = models.filter(m => m.provider === id || (id === "google" && m.provider === "gemini"));
+      const configured = configuredMap.get(id);
+      return {
+        id,
+        configured,
+        platformAvailable: !activeScope && !configured && matchingModels.some(m => m.available),
+        modelCount: matchingModels.length,
+      };
+    });
+  }, [providersRes.data, modelsRes.data, activeScope]);
 
-  const reload = () => {
+  const reloadAll = () => {
     void providersRes.reload();
     void modelsRes.reload();
   };
 
-  async function remove(entry: ProviderEntry) {
-    setError(undefined);
-    try {
-      await api(providerPath(entry.provider, keySet), { method: "DELETE" });
-      reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
-
-  const removingName = removing ? providerName(removing.provider) : "";
-
   return (
     <>
       <PageHeader
-        title="Models"
-        info={<>
-          <p>Included models run on camelRun's provider keys and bill your credit at the provider's price.</p>
-          <p>Add your own key for a provider to have it bill you instead, and to use models that need your key.</p>
-        </>}
+        title="Models & keys"
         docs="models-and-keys"
-        description="Every model your agents can use, and what each costs."
+        description="Configure tenant or scoped BYOK provider keys. Agents use your key when set, or platform-billed models otherwise."
       />
       <ErrorAlert error={providersRes.error ?? modelsRes.error ?? error} />
-      <SettingsSections>
-        <OwnKeys
-          providers={providers}
-          keySet={keySet}
-          onAdd={() => setDialog({})}
-          onReplace={entry => setDialog({ replacing: entry })}
-          onRemove={entry => { setRemoving(entry); setConfirming(true); }}
-          onKeySet={setKeySet}
-        />
-        <ModelList models={modelsRes.data} own={own} keySet={keySet} onAddKey={provider => setDialog({ provider })} />
-      </SettingsSections>
-      {dialog && (
+
+      <section className="mb-10">
+        <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold">Provider keys{activeScope ? ` · scope “${activeScope}”` : ""}</h2>
+            <p className="text-muted-foreground text-xs">
+              Leave scope empty for tenant-wide keys, or enter a key scope name to manage isolated BYOK keys.
+            </p>
+          </div>
+          <form
+            className="flex items-center gap-2"
+            onSubmit={event => {
+              event.preventDefault();
+              setActiveScope(scopeInput.trim());
+            }}
+          >
+            <Input
+              aria-label="Key scope"
+              placeholder="Key scope (optional)"
+              className="w-48 font-mono text-xs"
+              value={scopeInput}
+              onChange={event => setScopeInput(event.target.value)}
+            />
+            <Button size="sm" variant="outline" type="submit">Switch</Button>
+            {activeScope && (
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                onClick={() => {
+                  setScopeInput("");
+                  setActiveScope("");
+                }}
+              >
+                Default
+              </Button>
+            )}
+          </form>
+        </div>
+
+        {!providersRes.data ? (
+          <Skeleton className="h-48 w-full" />
+        ) : (
+          <div className="bg-card border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Provider</TableHead>
+                  <TableHead>Models</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead className="hidden md:table-cell">Base URL</TableHead>
+                  <TableHead className="hidden lg:table-cell">Updated</TableHead>
+                  <TableHead />
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map(provider => (
+                  <TableRow key={provider.id}>
+                    <TableCell className="font-mono text-xs font-medium">{provider.id}</TableCell>
+                    <TableCell className="text-muted-foreground text-xs">{provider.modelCount || "custom"}</TableCell>
+                    <TableCell>
+                      {provider.configured ? (
+                        <Badge><CheckCircle2 />Configured</Badge>
+                      ) : provider.platformAvailable ? (
+                        <Badge variant="secondary">Platform key</Badge>
+                      ) : (
+                        <Badge variant="outline">No key</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground hidden max-w-48 truncate font-mono text-xs md:table-cell">
+                      {provider.configured?.baseUrl ?? "—"}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground hidden text-xs lg:table-cell">
+                      {formatTime(provider.configured?.updatedAt)}
+                    </TableCell>
+                    <TableCell className="text-right whitespace-nowrap">
+                      <Button size="xs" variant="outline" onClick={() => setEditing(provider)}>
+                        <KeyRound />{provider.configured ? "Replace" : "Add key"}
+                      </Button>
+                      {provider.configured && (
+                        <span className="ml-2 inline-block">
+                          <ConfirmButton
+                            size="xs"
+                            variant="ghost"
+                            label="Remove"
+                            title={`Remove ${provider.id} key?`}
+                            description="Agents using this provider will fall back to platform keys if available."
+                            confirm="Remove key"
+                            onConfirm={async () => {
+                              try {
+                                const delPath = activeScope
+                                  ? `/v2/key-scopes/${encodeURIComponent(activeScope)}/providers/${encodeURIComponent(provider.id)}`
+                                  : `/v2/providers/${encodeURIComponent(provider.id)}`;
+                                await api(delPath, { method: "DELETE" });
+                                reloadAll();
+                              } catch (caught) {
+                                setError((caught as Error).message);
+                              }
+                            }}
+                          />
+                        </span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </section>
+
+      <ModelCatalog models={modelsRes.data} loading={modelsRes.loading} />
+      {editing && (
         <KeyDialog
-          target={dialog}
-          keySet={keySet}
-          configured={own}
-          onClose={() => setDialog(undefined)}
-          onSaved={savedTo => {
-            if (savedTo !== keySet) setKeySet(savedTo);
-            else reload();
-          }}
+          provider={editing}
+          scope={activeScope}
+          onClose={() => setEditing(undefined)}
+          onSaved={reloadAll}
         />
       )}
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove your {removingName} key?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {keySet
-                ? `Agents in model key set ${keySet} can't use ${removingName} models until you add a key again.`
-                : `${removingName} models that are included go back to billing your credit. Models that need your key stop working.`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (removing) void remove(removing); }}>Remove key</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </>
+  );
+}
+
+function ModelCatalog({ models, loading }: { models?: Model[]; loading: boolean }) {
+  const [provider, setProvider] = useState("all");
+  const [query, setQuery] = useState("");
+  const [onlyAvailable, setOnlyAvailable] = useState(true);
+  const [showAll, setShowAll] = useState(false);
+
+  const providers = useMemo(
+    () => Array.from(new Set((models ?? []).map(m => m.provider))).sort(),
+    [models],
+  );
+  const shown = useMemo(
+    () =>
+      (models ?? []).filter(
+        model =>
+          (provider === "all" || model.provider === provider) &&
+          (!onlyAvailable || model.available) &&
+          `${model.id} ${model.provider} ${model.modelId}`.toLowerCase().includes(query.toLowerCase()),
+      ),
+    [models, provider, onlyAvailable, query],
+  );
+  const isFiltered = provider !== "all" || query.trim().length > 0;
+  const visible = isFiltered || showAll ? shown : shown.slice(0, DEFAULT_VISIBLE_MODELS);
+  const hiddenCount = shown.length - visible.length;
+
+  return (
+    <section>
+      <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold">
+            Models{models ? <span className="text-muted-foreground ml-1.5 font-normal">({shown.length})</span> : null}
+          </h2>
+          <p className="text-muted-foreground text-xs">
+            Pass the ID as <code className="font-mono">model</code> when creating or configuring an agent.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={provider} onValueChange={setProvider}>
+            <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All providers</SelectItem>
+              {providers.map(entry => <SelectItem key={entry} value={entry}>{entry}</SelectItem>)}
+            </SelectContent>
+          </Select>
+          <div className="relative">
+            <Search className="text-muted-foreground absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
+            <Input className="w-48 pl-7" placeholder="Filter" value={query} onChange={event => setQuery(event.target.value)} />
+          </div>
+          <Button variant={onlyAvailable ? "secondary" : "outline"} size="sm" onClick={() => setOnlyAvailable(!onlyAvailable)}>
+            Usable only
+          </Button>
+        </div>
+      </div>
+      {loading && !models ? (
+        <Skeleton className="h-64 w-full" />
+      ) : (
+        <div className="bg-card border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Model ID</TableHead>
+                <TableHead className="hidden text-right md:table-cell">Max output</TableHead>
+                <TableHead className="text-right">Input $/M</TableHead>
+                <TableHead className="text-right">Output $/M</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {visible.map(model => (
+                <TableRow key={model.id}>
+                  <TableCell>
+                    <div className="flex items-center gap-1">
+                      <span className="font-mono text-xs">{model.id}</span>
+                      <CopyButton value={model.id} label="Copy model ID" />
+                    </div>
+                    <div className="text-muted-foreground text-xs">
+                      {model.provider}
+                      {model.reasoning ? " · reasoning" : ""}
+                      {model.input.includes("image") ? " · images" : ""}
+                    </div>
+                  </TableCell>
+                  <TableCell className="hidden text-right font-mono tabular-nums md:table-cell">
+                    {model.maxTokens ? formatNumber(model.maxTokens) : "—"}
+                  </TableCell>
+                  <TableCell className="text-right font-mono tabular-nums">{model.cost ? perMillion(model.cost.input) : "—"}</TableCell>
+                  <TableCell className="text-right font-mono tabular-nums">{model.cost ? perMillion(model.cost.output) : "—"}</TableCell>
+                  <TableCell className="text-right">
+                    {model.available ? (
+                      <Badge>Usable</Badge>
+                    ) : (
+                      <Badge variant="outline">{UNAVAILABLE_LABEL[model.unavailableReason ?? "no_tenant_key"]}</Badge>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+              {visible.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={5} className="text-muted-foreground py-8 text-center">No matching models.</TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+          {hiddenCount > 0 && (
+            <div className="border-t p-3 text-center">
+              <Button variant="outline" size="sm" onClick={() => setShowAll(true)}>
+                Show all {shown.length} models ({hiddenCount} more)
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
   );
 }

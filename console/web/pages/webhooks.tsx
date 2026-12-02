@@ -1,103 +1,39 @@
 import { useState, type FormEvent } from "react";
-import { ChevronRight, Copy, Loader2, Plus, Trash2, Webhook as WebhookIcon } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { Loader2, Plus, Webhook as WebhookIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Eyebrow } from "@/components/ui/eyebrow";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Advanced } from "@/components/advanced";
-import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
-import { StatusBadge } from "@/components/status";
-import { RelativeTime } from "@/components/relative-time";
-import { RowMenu } from "@/components/row-menu";
-import { SecretReveal } from "@/components/secret-reveal";
-import { api, useApi, type Webhook } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ConfirmButton, CopyButton, EmptyState, ErrorAlert, PageHeader } from "@/components/common";
+import { api, formatTime, useApi, type Webhook } from "@/lib/api";
 
-/** The events people pick from, by the names deliveries carry in `type`. "All events" sends `*`. */
-const EVENTS = [
-  { type: "run.completed", label: "Run finished" },
-  { type: "run.failed", label: "Run failed" },
-  { type: "run.input_required", label: "Needs input" },
-] as const;
-
-const OTHER_EVENTS: Record<string, string> = {
-  "run.cancelled": "Run stopped",
-  "run.started": "Run started",
-  "run.resumed": "Run resumed",
-};
-
-/** "run.completed" and "run_completed" are the same event to the API. */
-const normalize = (type: string) => type.replace(/^agent\./, "").replaceAll(".", "_");
-
-function eventLabel(type: string) {
-  if (type === "*") return "All events";
-  const known = [...EVENTS, ...Object.entries(OTHER_EVENTS).map(([t, label]) => ({ type: t, label }))]
-    .find(event => normalize(event.type) === normalize(type));
-  return known?.label ?? type;
-}
-
-const eventsText = (events: string[] | undefined) => {
-  const list = events?.length ? events : ["*"];
-  return list.includes("*") ? "All events" : list.map(eventLabel).join(", ");
-};
-
-const VERIFY = `import { createHmac, timingSafeEqual } from "node:crypto";
-
-// X-CamelRun-Signature: t=1764547200,v1=5f2c…
-export function isFromCamelRun(rawBody: string, header: string, secret: string) {
-  const { t, v1 = "" } = Object.fromEntries(header.split(",").map(part => part.split("=")));
-  const expected = createHmac("sha256", secret).update(\`\${t}.\${rawBody}\`).digest("hex");
-  const recent = Math.abs(Date.now() / 1000 - Number(t)) < 300;
-  return recent && v1.length === expected.length && timingSafeEqual(Buffer.from(v1), Buffer.from(expected));
-}`;
-
-const PAYLOAD = `{
-  "id": "evt_9f3a1c2d",
-  "type": "run.completed",
-  "tenantId": "tnt_51c0e2a7d4b98f36",
-  "createdAt": 1764547200000,
-  "data": { "agentKey": "support-triage", "runId": "run_4b7e0a91", "text": "Refund issued for order 1042." }
-}`;
-
-function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webhook[]; onClose: () => void; onCreated: () => void }) {
+function CreateWebhookDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const [url, setUrl] = useState("");
-  const [all, setAll] = useState(true);
-  const [events, setEvents] = useState<string[]>([]);
-  const [ownSecret, setOwnSecret] = useState("");
-  const [checked, setChecked] = useState(false);
-  const [created, setCreated] = useState<Webhook & { secret: string }>();
+  const [eventsText, setEventsText] = useState("*");
+  const [secret, setSecret] = useState("");
+  const [createdSecret, setCreatedSecret] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
-  const urlError = !/^https?:\/\/\S+$/i.test(url.trim()) ? "Use a URL that starts with https://." : undefined;
-  const eventsError = !all && events.length === 0 ? "Pick at least one event." : undefined;
-  const duplicate = !!url.trim() && existing?.some(hook => hook.url === url.trim());
-
   async function submit(event: FormEvent) {
     event.preventDefault();
-    setChecked(true);
-    if (urlError || eventsError) return;
+    const events = eventsText.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
     setBusy(true);
     setError(undefined);
     try {
-      const hook = await api<Webhook & { secret: string }>("/v2/webhooks", {
+      const created = await api<Webhook & { secret: string }>("/v2/webhooks", {
         method: "POST",
         body: {
           url: url.trim(),
-          events: all ? ["*"] : EVENTS.map(e => e.type).filter(type => events.includes(type)),
-          ...(ownSecret.trim() ? { secret: ownSecret.trim() } : {}),
+          events: events.length ? events : ["*"],
+          ...(secret.trim() ? { secret: secret.trim() } : {}),
         },
       });
-      setCreated(hook);
+      setCreatedSecret(created.secret);
       onCreated();
     } catch (caught) {
       setError((caught as Error).message);
@@ -108,89 +44,69 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
 
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent mobile="sheet">
-        {created ? (
-          <>
+      <DialogContent>
+        {createdSecret ? (
+          <div className="flex flex-col gap-4">
             <DialogHeader>
-              <DialogTitle>Copy your signing secret now</DialogTitle>
-              <DialogDescription>You won't see it again. If you lose it, delete this webhook and add it again.</DialogDescription>
+              <DialogTitle>Copy your webhook signing secret</DialogTitle>
+              <DialogDescription>
+                Deliveries include an HMAC-SHA256 signature in <code className="font-mono">X-CamelRun-Signature</code>. This secret is shown once.
+              </DialogDescription>
             </DialogHeader>
-            <SecretReveal value={created.secret} docs="events" docsLabel="Webhooks docs">
-              Keep it on your server, and check each delivery's <code className="text-foreground font-mono text-xs">X-CamelRun-Signature</code> header with it before you trust the event.
-            </SecretReveal>
-            <DialogFooter><Button variant="outline" onClick={onClose}>Done</Button></DialogFooter>
-          </>
+            <div className="bg-card border-foreground/40 border p-3">
+              <div className="flex items-center justify-between gap-2">
+                <Eyebrow>SHOWN ONCE</Eyebrow>
+                <CopyButton value={createdSecret} label="Copy signing secret" />
+              </div>
+              <code className="mt-1 block font-mono text-xs leading-relaxed break-all">{createdSecret}</code>
+            </div>
+            <DialogFooter><Button onClick={onClose}>Done</Button></DialogFooter>
+          </div>
         ) : (
-          <form onSubmit={submit} noValidate className="grid gap-5">
+          <form onSubmit={submit} className="flex flex-col gap-4">
             <DialogHeader>
               <DialogTitle>New webhook</DialogTitle>
-              <DialogDescription>We POST a signed JSON event to your URL each time one of these happens.</DialogDescription>
+              <DialogDescription>
+                Receives signed JSON envelopes via Cloudflare Queues when agent runs complete, fail, or need input.
+              </DialogDescription>
             </DialogHeader>
-            <ErrorAlert error={error} className="mb-0" />
-            <div className="grid gap-2">
+            <ErrorAlert error={error} />
+            <div className="flex flex-col gap-2">
               <Label htmlFor="webhook-url">Endpoint URL</Label>
               <Input
                 id="webhook-url"
-                type="url"
                 autoFocus
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="https://example.com/hooks/camelrun"
-                className="font-mono"
+                placeholder="https://example.com/webhooks/camelrun"
+                className="font-mono text-xs"
                 value={url}
-                aria-invalid={checked && urlError ? true : undefined}
                 onChange={event => setUrl(event.target.value)}
               />
-              {checked && urlError
-                ? <p role="alert" className="text-destructive text-xs/4">{urlError}</p>
-                : duplicate && <p className="text-muted-foreground text-xs/4">You already send events to this URL. A second webhook means each event arrives twice.</p>}
             </div>
-            <div className="grid gap-2" role="group" aria-labelledby="webhook-events-label">
-              <span id="webhook-events-label" className="text-[13px]/5 font-medium">Events</span>
-              <div className="bg-card divide-y border">
-                <label className="hover:bg-muted/60 flex cursor-pointer items-center gap-3 px-3 py-2.5 text-[13px]/5 transition-colors">
-                  <Checkbox checked={all} onCheckedChange={on => setAll(on)} />
-                  <span className="font-medium">All events</span>
-                </label>
-                {EVENTS.map(entry => (
-                  <label
-                    key={entry.type}
-                    className={cn("hover:bg-muted/60 flex cursor-pointer items-center gap-3 px-3 py-2.5 text-[13px]/5 transition-colors", all && "pointer-events-none opacity-50")}
-                  >
-                    <Checkbox
-                      checked={all || events.includes(entry.type)}
-                      disabled={all}
-                      onCheckedChange={on => setEvents(current => (on ? [...current, entry.type] : current.filter(type => type !== entry.type)))}
-                    />
-                    <span className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-3">
-                      <span>{entry.label}</span>
-                      <code className="text-muted-foreground font-mono text-xs">{entry.type}</code>
-                    </span>
-                  </label>
-                ))}
-              </div>
-              {checked && eventsError
-                ? <p role="alert" className="text-destructive text-xs/4">{eventsError}</p>
-                : <p className="text-muted-foreground text-xs/4">All events also covers runs that start or are stopped.</p>}
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="webhook-events">Events (comma-separated, or * for all)</Label>
+              <Input
+                id="webhook-events"
+                className="font-mono text-xs"
+                placeholder="* or run_completed, run_failed, input_required"
+                value={eventsText}
+                onChange={event => setEventsText(event.target.value)}
+              />
             </div>
-            <Advanced contents="signing secret">
-              <div className="grid gap-2">
-                <Label htmlFor="webhook-secret" optional>Signing secret</Label>
-                <Input
-                  id="webhook-secret"
-                  type="password"
-                  autoComplete="off"
-                  className="font-mono"
-                  placeholder="We'll make one"
-                  value={ownSecret}
-                  onChange={event => setOwnSecret(event.target.value)}
-                />
-                <p className="text-muted-foreground text-xs/4">Leave it empty and we'll make one. Set your own only if your endpoint already checks it.</p>
-              </div>
-            </Advanced>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="webhook-secret">Signing secret (optional — auto-generated if blank)</Label>
+              <Input
+                id="webhook-secret"
+                type="password"
+                autoComplete="off"
+                value={secret}
+                onChange={event => setSecret(event.target.value)}
+              />
+            </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-              <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Create webhook</Button>
+              <Button type="submit" disabled={busy || !url.trim().startsWith("http")}>
+                {busy && <Loader2 className="animate-spin" />}Create webhook
+              </Button>
             </DialogFooter>
           </form>
         )}
@@ -199,128 +115,88 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
   );
 }
 
-function VerifyHelp() {
-  return (
-    <Collapsible className="mt-4">
-      <CollapsibleTrigger className="group/verify text-muted-foreground hover:text-foreground data-panel-open:text-foreground focus-visible:ring-ring flex cursor-pointer items-center gap-1.5 text-left text-[13px]/5 font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background">
-        <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/verify:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
-        What a delivery looks like, and how to check it
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="grid gap-4 pt-4 text-[13px]/5">
-          <p className="text-muted-foreground max-w-2xl">
-            Each delivery is a POST with a JSON body. Its headers name the event (<code className="text-foreground font-mono text-xs">X-CamelRun-Event</code>) and
-            the delivery (<code className="text-foreground font-mono text-xs">X-CamelRun-Delivery</code>), and sign the body with your secret
-            (<code className="text-foreground font-mono text-xs">X-CamelRun-Signature</code>). Answer with a 2xx status; if your server errors, we try again later.
-          </p>
-          <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-            <CodeBlock code={PAYLOAD} filename="Body" language="json" />
-            <CodeBlock code={VERIFY} filename="verify.ts" language="typescript" />
-          </div>
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
-  );
-}
-
 export function WebhooksPage() {
   const webhooksRes = useApi<{ webhooks: Webhook[] }>("/v2/webhooks");
   const [creating, setCreating] = useState(false);
-  const [deleting, setDeleting] = useState<Webhook>();
   const [error, setError] = useState<string>();
 
   const webhooks = webhooksRes.data?.webhooks;
 
-  async function remove(hook: Webhook) {
-    setError(undefined);
-    try {
-      await api(`/v2/webhooks/${encodeURIComponent(hook.id)}`, { method: "DELETE" });
-      await webhooksRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
-
-  const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New webhook</Button>;
-
   return (
     <>
-      <TabIntro action={webhooks?.length ? newButton : undefined}>
-        Events out: we POST to your URL when a run finishes, fails or needs input.
-      </TabIntro>
+      <PageHeader
+        title="Webhooks"
+        docs="events"
+        description="Signed HTTP callbacks delivered via Cloudflare Queues for agent lifecycle events."
+        actions={<Button size="sm" onClick={() => setCreating(true)}><Plus />New webhook</Button>}
+      />
       <ErrorAlert error={webhooksRes.error ?? error} />
       {!webhooks ? (
-        webhooksRes.error ? null : <Skeleton className="h-48 w-full" />
+        <Skeleton className="h-32 w-full" />
       ) : webhooks.length === 0 ? (
-        <EmptyState icon={<WebhookIcon />} title="No webhooks yet" action={newButton} docs="events" docsLabel="Webhooks docs">
-          Get told when a run finishes, fails or needs input, instead of waiting on the request.
+        <EmptyState
+          icon={<WebhookIcon />}
+          title="No webhooks"
+          action={<Button size="sm" onClick={() => setCreating(true)}><Plus />New webhook</Button>}
+        >
+          Add an HTTPS endpoint to receive signed <code className="font-mono">X-CamelRun-Signature</code> event deliveries whenever your agents finish runs or request input.
         </EmptyState>
       ) : (
-        <>
-          <TableFrame>
-            <Table>
-              <TableHeader className="max-sm:hidden">
-                <TableRow className="hover:bg-transparent">
-                  <TableHead>Endpoint</TableHead>
-                  <TableHead>Events</TableHead>
-                  {/* Last delivery ("200 · 4m ago", or the failing status in red) goes here once the API reports
-                      delivery results. The API has no way to switch a webhook off and on yet, so there's no Enabled
-                      switch either: delete and add it again. */}
-                  <TableHead numeric>Created</TableHead>
-                  <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+        <div className="bg-card border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Endpoint</TableHead>
+                <TableHead>Events</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="hidden lg:table-cell">Created</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {webhooks.map(hook => (
+                <TableRow key={hook.id}>
+                  <TableCell className="max-w-sm truncate font-mono text-xs">{hook.url}</TableCell>
+                  <TableCell>
+                    <div className="flex flex-wrap gap-1">
+                      {(hook.events ?? ["*"]).map(ev => <Badge key={ev} variant="outline">{ev}</Badge>)}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    {hook.enabled ? <Badge>Enabled</Badge> : <Badge variant="outline">Disabled</Badge>}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground hidden text-xs lg:table-cell">
+                    {formatTime(hook.createdAt)}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <ConfirmButton
+                      size="xs"
+                      label="Delete"
+                      title="Delete this webhook?"
+                      description="CamelRun will stop sending event deliveries to this endpoint immediately."
+                      confirm="Delete webhook"
+                      onConfirm={async () => {
+                        try {
+                          await api(`/v2/webhooks/${encodeURIComponent(hook.id)}`, { method: "DELETE" });
+                          await webhooksRes.reload();
+                        } catch (caught) {
+                          setError((caught as Error).message);
+                        }
+                      }}
+                    />
+                  </TableCell>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {webhooks.map(hook => (
-                  <TableRow key={hook.id}>
-                    <TableCell className="max-sm:w-full max-sm:max-w-0 sm:max-w-md">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <TableName className={cn("min-w-0", !hook.enabled && "text-muted-foreground")}>{hook.url}</TableName>
-                        {!hook.enabled && (
-                          <Tooltip>
-                            <TooltipTrigger render={<span />} className="shrink-0 cursor-default">
-                              <StatusBadge tone="outline">Paused</StatusBadge>
-                            </TooltipTrigger>
-                            <TooltipContent side="top">Nothing is sent to this URL. Delete it and add it again to start getting events.</TooltipContent>
-                          </Tooltip>
-                        )}
-                      </div>
-                      <TableMeta className="sm:hidden">{eventsText(hook.events)}</TableMeta>
-                    </TableCell>
-                    <TableCell className={cn("max-sm:hidden", !hook.enabled && "text-muted-foreground")}>{eventsText(hook.events)}</TableCell>
-                    <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={hook.createdAt} /></TableCell>
-                    <TableCell className="text-right">
-                      <RowMenu
-                        label={`Actions for ${hook.url}`}
-                        items={[
-                          { label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(hook.url) },
-                          { label: "Delete webhook", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(hook) },
-                        ]}
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </TableFrame>
-          <VerifyHelp />
-        </>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
       )}
-      {creating && <CreateWebhookDialog existing={webhooks} onClose={() => setCreating(false)} onCreated={() => void webhooksRes.reload()} />}
-      <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete this webhook?</AlertDialogTitle>
-            <AlertDialogDescription>
-              We stop sending events to <span className="text-foreground font-mono text-xs break-all">{deleting?.url}</span> right away.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete webhook</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {creating && (
+        <CreateWebhookDialog
+          onClose={() => setCreating(false)}
+          onCreated={() => void webhooksRes.reload()}
+        />
+      )}
     </>
   );
 }

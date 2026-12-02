@@ -165,9 +165,6 @@ export interface CapChangeEffect {
 }
 
 /** What a cap, hard-cap or billing-mode change would refuse, against the tenant's current spend. */
-/** Headroom under this many dollars counts as none (rounding between stored spend and a typed cap). */
-export const CAP_AT_SPEND_EPSILON_USD = 0.01;
-
 export function capChangeEffect(current: FundingHeadroom, proposal: CapChangeProposal, configuredFirstParty: boolean, hardMonthlyCap: boolean, now: number): CapChangeEffect {
   const cap = proposal.monthlyCapUsd ?? current.monthlyCapUsd;
   const billingMode = proposal.billingMode ?? current.billingMode;
@@ -176,9 +173,7 @@ export function capChangeEffect(current: FundingHeadroom, proposal: CapChangePro
   const capEnforced = cap > 0 && (!internal || hard);
   const mtd = current.monthSpendUsd;
   const daily = current.trailingDailyUsd;
-  // Spend arrives rounded (micros, toFixed(6)) and a typed cap is a decimal; within a cent counts as at the cap, so a cap
-  // set "at" month-to-date spend always needs confirmation even with no trailing-rate history to project from.
-  const headroom = cap - mtd < CAP_AT_SPEND_EPSILON_USD ? 0 : cap - mtd;
+  const headroom = cap - mtd;
   const blocksNow = (capEnforced && headroom <= 0) || (!internal && current.balanceUsd <= 0 && current.effectiveBilling === "internal");
   const blocksInDays = capEnforced && headroom > 0 && daily > 0 ? round(headroom / daily) : capEnforced && headroom <= 0 ? 0 : null;
   const soon = blocksInDays !== null && blocksInDays < CAP_CONFIRM_DAYS;

@@ -15,7 +15,7 @@
  */
 import { randomId } from "../../crypto.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
-import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
+import type { Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
 
 const OPENAI_API = "https://api.openai.com/v1";
@@ -294,22 +294,14 @@ function safeParse(s: string): unknown {
 function environmentFor(env: Json | undefined, what: string, warnings: string[]): Json {
   if (!env || env.type === "none") return { type: "none" };
   if (env.type === "openai_hosted") {
+    const net = (env.network ?? {}) as Json;
+    if (net.access && net.access !== "enabled") {
+      warnings.push(`${what}: network access '${String(net.access)}' is not enforced: camelRun's sandbox has no egress allowlist, so the imported session has network access`);
+    }
     if ((Array.isArray(env.files) && env.files.length) || (Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) {
       warnings.push(`${what}: environment files, skills and plugins were not copied`);
     }
-    // The network policy carries over and is enforced. One camelRun cannot express is imported narrower, never wider.
-    try {
-      const network = normalizeEnvironmentNetwork(env.network, "environment.network");
-      if (network.access !== "enabled") {
-        warnings.push(
-          `${what}: network access '${network.access}'${network.access === "restricted" ? ` to ${network.allowed_domains.length} domain(s)` : ""} is enforced for the imported session`,
-        );
-      }
-      return { type: "openai_hosted", network };
-    } catch {
-      warnings.push(`${what}: network policy cannot be expressed in camelRun (blocked_domains or an invalid domain); the imported session has no network access`);
-      return { type: "openai_hosted", network: { access: "disabled" } };
-    }
+    return { type: "openai_hosted", network: { access: "enabled" } };
   }
   warnings.push(`${what}: ${String(env.type)} environment imported as 'none'`);
   return { type: "none" };

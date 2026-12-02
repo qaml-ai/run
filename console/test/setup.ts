@@ -11,12 +11,3 @@ HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElemen
 // The shared chat follows streamed content and links to pending inputs.
 Element.prototype.scrollTo ??= function () {};
 Element.prototype.scrollIntoView ??= function () {};
-
-// Base UI forwards switch clicks to the form input with a PointerEvent.
-window.PointerEvent ??= class PointerEvent extends MouseEvent {
-  readonly pointerType: string;
-  constructor(type: string, init: PointerEventInit = {}) {
-    super(type, init);
-    this.pointerType = init.pointerType ?? "";
-  }
-} as typeof PointerEvent;

@@ -1,15 +1,16 @@
 import {
+  BarChart3,
   Bot,
-  ChartColumn,
-  Cpu,
   CreditCard,
   FileCode,
-  FolderGit2,
+  HardDrive,
   KeyRound,
-  LayoutGrid,
-  Plug,
+  LayoutDashboard,
+  MessageCircle,
+  Rocket,
   Settings,
-  UserRound,
+  SlidersHorizontal,
+  Webhook,
   type LucideIcon,
 } from "lucide-react";
 
@@ -17,145 +18,57 @@ export interface NavItem {
   to: string;
   label: string;
   icon: LucideIcon;
+  sections: string[];
 }
 
-/** The main sidebar's first group: where you watch what your agents do. Positions never change. */
-export const WATCH_NAV: NavItem[] = [
-  { to: "", label: "Overview", icon: LayoutGrid },
-  { to: "agents", label: "Agents", icon: Bot },
-  { to: "usage", label: "Usage", icon: ChartColumn },
+/** Get started sits above the groups while a path is in progress, then beside Docs. */
+export const START: NavItem = { to: "start", label: "Get started", icon: Rocket, sections: ["start", "quickstart"] };
+
+/** Primary runtime views. */
+export const PRIMARY_NAV: NavItem[] = [
+  { to: "", label: "Overview", icon: LayoutDashboard, sections: [""] },
+  { to: "agents", label: "Agents", icon: Bot, sections: ["agents"] },
+  { to: "definitions", label: "Definitions", icon: FileCode, sections: ["definitions"] },
+  { to: "usage", label: "Usage", icon: BarChart3, sections: ["usage"] },
 ];
 
-/** The second group: the building blocks you attach to agents. */
-export const BUILD_NAV: NavItem[] = [
-  { to: "definitions", label: "Definitions", icon: FileCode },
-  { to: "repos", label: "Repositories", icon: FolderGit2 },
-  { to: "integrations/channels", label: "Integrations", icon: Plug },
+/** Account-wide pages. */
+export const ACCOUNT_NAV: NavItem[] = [
+  { to: "channels", label: "Channels", icon: MessageCircle, sections: ["channels"] },
+  { to: "webhooks", label: "Webhooks", icon: Webhook, sections: ["webhooks"] },
+  { to: "repos", label: "Repositories", icon: HardDrive, sections: ["repos"] },
+  { to: "tokens", label: "API keys", icon: KeyRound, sections: ["tokens"] },
+  { to: "models", label: "Models & keys", icon: SlidersHorizontal, sections: ["models"] },
+  { to: "billing", label: "Billing", icon: CreditCard, sections: ["billing"] },
+  { to: "account", label: "Settings", icon: Settings, sections: ["account"] },
 ];
 
-/** Opens the Settings area, whose sidebar is SETTINGS_NAV. */
-export const SETTINGS_ITEM: NavItem = { to: "settings/account", label: "Settings", icon: Settings };
-
-export const SETTINGS_NAV: NavItem[] = [
-  { to: "settings/account", label: "Account", icon: UserRound },
-  { to: "settings/api-keys", label: "API keys", icon: KeyRound },
-  { to: "settings/models", label: "Models", icon: Cpu },
-  { to: "settings/billing", label: "Billing", icon: CreditCard },
-];
+export const NAV: NavItem[] = [START, ...PRIMARY_NAV, ...ACCOUNT_NAV];
 
 /** Places that group several pages show them as link tabs; each page keeps its own URL. */
-export const TABS = {
-  integrations: [
-    { to: "integrations/channels", label: "Channels" },
-    { to: "integrations/webhooks", label: "Webhooks" },
-  ],
-} satisfies Record<string, { to: string; label: string }[]>;
+export const TABS: Record<string, { to: string; label: string }[]> = {};
 
-/** An agent's page has URL tabs; no tab is Chat. The agent page reads its tab from the path. */
-export const AGENT_TABS = ["runs", "files", "schedules", "settings"] as const;
-/** A repository's page has URL tabs; no tab is Files. */
-export const REPO_TABS = ["files", "history"] as const;
-
-export type Page =
-  | "overview" | "start" | "agents" | "agent" | "usage" | "definitions" | "repos" | "repo"
-  | "channels" | "webhooks" | "account" | "api-keys" | "models" | "billing" | "not-found";
-
-export interface Route {
-  page: Page;
-  /** Which sidebar the place lives in. */
-  area: "console" | "settings";
-  /** The `to` of the sidebar item that is current, when one is. */
-  nav?: string;
-  /** Link tabs above the page (a TABS key). */
-  tabs?: keyof typeof TABS;
-  /** The agent's or repository's id, and its URL tab. */
-  id?: string;
-  tab?: string;
-  /** The place, for the browser tab's title. */
-  title: string;
-}
-
-const SETTINGS_PAGES = { account: "Account", "api-keys": "API keys", models: "Models", billing: "Billing" } as const;
-const NOT_FOUND: Route = { page: "not-found", area: "console", title: "Page not found" };
-
-/** What a path (relative to /console/, no trailing slash) shows. Unknown paths are not found. */
-export function routeFor(path: string): Route {
-  const [section = "", id, tab, ...extra] = path.split("/");
-  if (extra.length) return NOT_FOUND;
-  const one = (page: Page, nav: string | undefined, title: string): Route =>
-    id === undefined ? { page, area: "console", nav, title } : NOT_FOUND;
-  switch (section) {
-    case "":
-    case "overview":
-      return one("overview", "", "Overview");
-    case "start":
-      return one("start", undefined, "Get started");
-    case "agents":
-      if (id === undefined) return { page: "agents", area: "console", nav: "agents", title: "Agents" };
-      if (id && (tab === undefined || (AGENT_TABS as readonly string[]).includes(tab))) {
-        return { page: "agent", area: "console", nav: "agents", id, tab, title: "Agents" };
-      }
-      return NOT_FOUND;
-    case "usage":
-      return one("usage", "usage", "Usage");
-    case "definitions":
-      return one("definitions", "definitions", "Definitions");
-    case "repos":
-      if (id === undefined) return { page: "repos", area: "console", nav: "repos", title: "Repositories" };
-      if (id && (tab === undefined || (REPO_TABS as readonly string[]).includes(tab))) {
-        return { page: "repo", area: "console", nav: "repos", id, tab, title: "Repositories" };
-      }
-      return NOT_FOUND;
-    case "integrations":
-      if ((id === "channels" || id === "webhooks") && tab === undefined) {
-        const label = id === "channels" ? "Channels" : "Webhooks";
-        return { page: id, area: "console", nav: "integrations/channels", tabs: "integrations", title: `${label} · Integrations` };
-      }
-      return NOT_FOUND;
-    case "settings":
-      if (id && Object.hasOwn(SETTINGS_PAGES, id) && tab === undefined) {
-        const page = id as keyof typeof SETTINGS_PAGES;
-        return { page, area: "settings", nav: `settings/${page}`, title: `${SETTINGS_PAGES[page]} · Settings` };
-      }
-      return NOT_FOUND;
-  }
-  return NOT_FOUND;
-}
-
-/** Old and shorthand sections, and where they live now. Deeper segments are dropped. */
-const MOVED: Record<string, string> = {
-  tokens: "settings/api-keys",
-  models: "settings/models",
-  billing: "settings/billing",
-  account: "settings/account",
-  telemetry: "settings/account",
-  channels: "integrations/channels",
-  webhooks: "integrations/webhooks",
-  quickstart: "start",
-  inbox: "agents",
-  workspaces: "",
-  computers: "",
-  signup: "",
-};
+export const groupOf = (section: string) => NAV.find(item => item.sections.includes(section));
 
 /**
  * Where an old or shorthand URL now lives, or undefined when it is current.
- * `path` is relative to /console/, `search` includes its `?`. The query always travels along
- * (Stripe's checkout returns to /console/billing?checkout=…).
+ * `path` is relative to /console/, `search` includes its `?`.
  */
 export function redirectFor(path: string, search: string): string | undefined {
   const [section, id] = path.split("/");
   const query = new URLSearchParams(search);
-  if (section === "settings" && !id) return withQuery("settings/account", query);
-  if (section === "integrations" && !id) return withQuery("integrations/channels", query);
+  if ((section === "settings" || section === "telemetry") && !id) return withQuery("account", query);
+  if (section === "overview" && !id) return withQuery("", query);
   if (section === "volumes") return withQuery(id ? `repos/${id}` : "repos", query);
-  if (Object.hasOwn(MOVED, section)) return withQuery(MOVED[section], query);
+  if (section === "inbox") return withQuery("agents", query);
+  if (section === "workspaces" || section === "computers") return withQuery("", query);
   return undefined;
 }
 
-/** The browser tab's title: the page's place, then camelRun ("API keys · Settings · camelRun"). */
-export function documentTitle(path: string, home = false) {
-  return `${home ? "Get started" : routeFor(path).title} · camelRun`;
+/** The browser tab's title: the page's place, then camelRun. */
+export function documentTitle(section: string, home = false) {
+  const place = home ? START.label : (groupOf(section) ?? groupOf("agents"))!.label;
+  return `${place} · camelRun`;
 }
 
 const withQuery = (path: string, query: URLSearchParams) => (query.toString() ? `${path}?${query}` : path);

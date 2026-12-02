@@ -11,11 +11,10 @@
  */
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
-import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
+import { assertTenantScope, authenticateRequest } from "../../auth.ts";
 import { openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunRecord } from "../../types.ts";
-import type { DirectHandlers } from "../anthropic/routes.ts";
+import type { AuthContext, Env, RunRecord } from "../../types.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { importFromOpenAI } from "./importer.ts";
 import {
@@ -291,15 +290,14 @@ export async function createAgentDoc(ctx: Ctx, body: Json, opts?: { id?: string;
 
 // ---- Environments ----
 
-/** `prefetched`: the `environment_id` document, already read (`compatAuthorize`); undefined reads it here. */
-async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string, prefetched?: Record<string, unknown> | null): Promise<EnvironmentResource | { type: "none" }> {
+async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string): Promise<EnvironmentResource | { type: "none" }> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid("`environment` is required: { type: 'none' } or { type: 'openai_hosted', ... }.", param);
   const env = raw as Json;
   if (env.type === "none") return { type: "none" };
   if (env.type === "self_hosted") throw unsupported("self_hosted environments (camelRun runs tools in its own sandbox)", `${param}.type`);
   if (env.type !== "openai_hosted") throw invalid("`environment.type` must be none or openai_hosted.", `${param}.type`);
   if (typeof env.environment_id === "string") {
-    const stored = prefetched !== undefined ? prefetched : await docGet(ctx, KIND_ENV, env.environment_id);
+    const stored = await docGet(ctx, KIND_ENV, env.environment_id);
     if (!stored) throw notFound("environment", env.environment_id);
     return stored.environment as EnvironmentResource;
   }
@@ -473,21 +471,13 @@ function spendLimitOf(raw: unknown): number | null {
   return limit;
 }
 
-/** What `buildSessionDoc` can take already read (`compatAuthorize`); an absent field is read here. */
-interface SessionPrefetch {
-  agent?: Record<string, unknown> | null;
-  environment?: Record<string, unknown> | null;
-}
-
-/** A new session's document and its MCP secrets (opened), validated; nothing is written. */
-async function buildSessionDoc(
+export async function createSessionDoc(
   ctx: Ctx,
   body: Json,
   opts?: { id?: string; createdAtMs?: number; imported?: boolean; agentId?: string; agentName?: string | null },
-  prefetched: SessionPrefetch = {},
-): Promise<{ doc: SessionDoc; secrets: McpSecrets }> {
+): Promise<SessionDoc> {
   parseEnvironmentAndAgent(body);
-  const environment = await resolveEnvironment(ctx, body.environment, "environment", prefetched.environment);
+  const environment = await resolveEnvironment(ctx, body.environment, "environment");
   let base: AgentConfigShape;
   let baseSecrets: McpSecrets = {};
   let agentId: string;
@@ -500,9 +490,7 @@ async function buildSessionDoc(
     agentNameValue = opts.agentName ?? null;
   } else if (body.agent_id !== undefined) {
     if (typeof body.agent_id !== "string") throw invalid("`agent_id` must be a string.", "agent_id");
-    const stored = prefetched.agent !== undefined ? prefetched.agent : await docGet(ctx, KIND_AGENT, body.agent_id);
-    if (!stored) throw notFound("agent", body.agent_id);
-    const agent = stored as AgentDoc;
+    const agent = await loadAgent(ctx, body.agent_id);
     base = agent.config;
     baseSecrets = await openSecrets(ctx, agent.sealed);
     agentId = agent.id;
@@ -541,18 +529,8 @@ async function buildSessionDoc(
     seen_keys: [],
     ...(opts?.imported ? { imported: true } : {}),
   };
-  return { doc, secrets };
-}
-
-/** Creates a session the slow way (the importer): its own reads, `PUT /v2/agents/:key`, then the document. */
-export async function createSessionDoc(
-  ctx: Ctx,
-  body: Json,
-  opts?: { id?: string; createdAtMs?: number; imported?: boolean; agentId?: string; agentName?: string | null },
-): Promise<SessionDoc> {
-  const { doc } = await buildSessionDoc(ctx, body, opts);
-  if (await docGet(ctx, KIND_SESSION, doc.id)) {
-    throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
+  if (await docGet(ctx, KIND_SESSION, id)) {
+    throw new OpenAICompatError(409, "conflict_error", `Session '${id}' already exists.`, "session_exists");
   }
   const agent = await pushSessionAgent(ctx, doc, true);
   doc.camel.agentId = agent.id;
@@ -709,207 +687,9 @@ async function normalizeAutomation(ctx: Ctx, body: Json, base: Json | null): Pro
   return { automation: merged, session };
 }
 
-// ---- Session creation, the hot path ----
-
-/**
- * One agent id per tenant whose Durable Object already exists: creating the object of a new name costs about 0.5 s in
- * production (a native PUT of a new agent 0.78 s p50, 2026-12-01), so each session takes the spare made after the
- * previous one and leaves a new one in `waitUntil`, as the Managed Agents facade does (`cma.spare_agent`).
- */
-const NS_SPARE = ns("spare_agent");
-const SPARE_ID = "next";
-const AGENT_ID_RE = /^agt_[A-Za-z0-9_-]{1,64}$/;
-
-/** Elapsed ms per step for a `Server-Timing` response header (`authorize;dur=40, prepare;dur=60, init;dur=90`). */
-class ServerTiming {
-  private readonly steps: Array<[string, number]> = [];
-  private last = Date.now();
-  mark(name: string): void {
-    const now = Date.now();
-    this.steps.push([name, now - this.last]);
-    this.last = now;
-  }
-  header(): string {
-    return this.steps.map(([name, ms]) => `${name};dur=${ms}`).join(", ");
-  }
-}
-
-async function refillSpare(env: Env, tenant: Ctx["tenant"], warmedId: string | null, warmedCall: Promise<unknown> | null): Promise<void> {
-  try {
-    if (warmedId && warmedCall) await warmedCall;
-    const agentId = warmedId ?? randomId("agt", 8);
-    await getAgentStub(env, agentId).warm(true);
-    await tenant.compatPut(NS_SPARE, SPARE_ID, { agentId });
-  } catch (err) {
-    console.warn(JSON.stringify({ event: "oai_spare_agent_failed", error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300) }));
-  }
-}
-
-type Checked<T> = { ok: true; value: T } | { ok: false; error: unknown };
-async function check<T>(fn: () => Promise<T>): Promise<Checked<T>> {
-  try {
-    return { ok: true, value: await fn() };
-  } catch (error) {
-    return { ok: false, error };
-  }
-}
-
-const EMPTY_STATE: StreamState = { runs: [], pending: [], activeRunId: null };
-
-/**
- * `POST /agents/sessions`. It used to make about ten Durable Object round trips one after another (authenticate, read
- * the agent, check the id, an internal `PUT /v2/agents/:key` that authenticated again and created a new object, write
- * the document, read the state, then an internal `POST …/runs` and another write) before the stream sent
- * `agent.session.created`. Now:
- *
- * - one TenantDO call (`compatAuthorize`) verifies the key and its scope, reads the agent and the stored environment,
- *   and claims the tenant's spare agent id (whose object exists);
- * - `upsertKeyedAgent` runs without its HTTP pass: the session document is written in the transaction that indexes the
- *   agent, and the first turn (`input`) starts in the same AgentDO call that configures it;
- * - nothing is read back: a new session has no history, and the stream starts from that.
- *
- * Errors keep their order: the key first, then the body. A turn that cannot start fails the request and leaves no
- * session. A credential that is not a tenant API key takes the general path.
- */
-async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHandlers): Promise<Response> {
-  const timing = new ServerTiming();
-  const token = bearerFrom(c.req.raw);
-  if (!token?.startsWith("cr_live_")) return createSessionSlow(await context(c, internal), c);
-  const input = await check(async () => {
-    const body = await readBody(c);
-    const prompt = body.input !== undefined && body.input !== null ? promptFromInput(body.input, "input") : null;
-    if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
-    return { body, prompt };
-  });
-  let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
-  try {
-    creds = await parseRequestCredentials(c.env, new Request(c.req.url, { headers: { authorization: `Bearer ${token}` } }));
-  } catch {
-    throw new OpenAICompatError(401, "authentication_error", "Incorrect API key provided. Use a camelRun API key.", "invalid_api_key");
-  }
-  if (creds.kind !== "tenant") return createSessionSlow(await context(c, internal), c);
-  const body = input.ok ? input.value.body : {};
-  const agentRef = typeof body.agent_id === "string" ? body.agent_id : null;
-  const envRaw = body.environment as Json | undefined;
-  const envRef = envRaw && typeof envRaw === "object" && envRaw.type === "openai_hosted" && typeof envRaw.environment_id === "string" ? envRaw.environment_id : null;
-  // The new agent's Durable Object: the spare, else a fresh id whose object starts being created now.
-  const freshAgentId = randomId("agt", 8);
-  const freshWarm = input.ok ? getAgentStub(c.env, freshAgentId).warm(false).catch(() => null) : null;
-  const tenant = getTenantStub(c.env, creds.tenantId);
-  let authorized: Awaited<ReturnType<Ctx["tenant"]["compatAuthorize"]>>;
-  try {
-    authorized = await tenant.compatAuthorize({
-      tokenHash: creds.tokenHash,
-      scope: "*",
-      docs: input.ok
-        ? [...(agentRef ? [{ namespace: ns(KIND_AGENT), id: agentRef }] : []), ...(envRef ? [{ namespace: ns(KIND_ENV), id: envRef }] : [])]
-        : [],
-      ...(input.ok ? { claim: { namespace: NS_SPARE, id: SPARE_ID } } : {}),
-    });
-  } catch {
-    // As `context`: an invalid, revoked or suspended key is a 401.
-    throw new OpenAICompatError(401, "authentication_error", "Incorrect API key provided. Use a camelRun API key.", "invalid_api_key");
-  }
-  timing.mark("authorize");
-  assertTenantScope(authorized.auth);
-  const claimed = authorized.claimed?.agentId;
-  const spare = typeof claimed === "string" && AGENT_ID_RE.test(claimed) ? claimed : null;
-  const ctx: Ctx = {
-    env: c.env,
-    exec: c.executionCtx as unknown as ExecutionContext,
-    auth: authorized.auth,
-    bearer: token,
-    origin: new URL(c.req.url).origin,
-    tenant,
-    internal,
-  };
-  if (input.ok) ctx.exec.waitUntil(refillSpare(c.env, tenant, spare ? freshAgentId : null, freshWarm));
-  if (!input.ok) throw input.error;
-  const { prompt } = input.value;
-  const idem = c.req.header("idempotency-key") ?? undefined;
-  const { doc, secrets } = await buildSessionDoc(ctx, body, undefined, {
-    ...(agentRef ? { agent: authorized.docs[0] ?? null } : {}),
-    ...(envRef ? { environment: authorized.docs[agentRef ? 1 : 0] ?? null } : {}),
-  });
-  const camelAgentId = spare ?? freshAgentId;
-  doc.camel.agentId = camelAgentId;
-  const format = doc.config.text.format;
-  const upsert = {
-    ...camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource),
-    ...(prompt !== null
-      ? {
-          prompt,
-          wait: false,
-          whileRunning: "queue" as const,
-          ...(idem ? { idempotencyKey: idem } : {}),
-          ...(format.type === "json_schema" ? { outputSchema: format.schema as Record<string, unknown> } : {}),
-        }
-      : {}),
-  } as unknown as AgentUpsertInput;
-  let run: RunRecord | undefined;
-  try {
-    const out = await direct.upsertKeyedAgent(c.env, ctx.exec, { kind: "tenant", tenantId: creds.tenantId, tokenHash: creds.tokenHash }, doc.camel.key, upsert, {
-      candidateAgentId: camelAgentId,
-      compatPut: { namespace: ns(KIND_SESSION), id: doc.id, parent: doc.agent_id, doc, agentIdField: "camel.agentId" },
-      mark: (step) => timing.mark(step),
-      ...(prompt !== null && doc.spend_limit !== null ? { initialRunSpendLimitUsd: doc.spend_limit } : {}),
-    });
-    doc.camel.agentId = out.body.id;
-    run = out.body.run as RunRecord | undefined;
-  } catch (err) {
-    // The document is written with the agent's index row: if the agent's object refused its config or its first turn,
-    // the session does not exist.
-    await tenant.compatDelete(ns(KIND_SESSION), doc.id).catch(() => false);
-    const api = extractApiError(err);
-    if (api?.code === "agent_exists") throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
-    throw err;
-  }
-  const headers = { "Server-Timing": timing.header() };
-  if (input.value.body.stream === true) {
-    return sessionEventStream(streamDeps(ctx, doc), {
-      signal: c.req.raw.signal,
-      endWhenIdle: true,
-      maxMs: STREAM_MAX_MS,
-      // A new session: nothing happened before the stream, so everything since its creation is news.
-      baseline: EMPTY_STATE,
-      prelude: async () => [{ type: "agent.session.created", session: renderSession(doc, EMPTY_STATE) }],
-      headers,
-    });
-  }
-  const state = run ? await readState(ctx, doc) : EMPTY_STATE;
-  timing.mark("state");
-  return Response.json(renderSession(doc, state), { headers: { "Server-Timing": timing.header() } });
-}
-
-/** `POST /agents/sessions` for a credential that is not a tenant API key: the general path. */
-async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
-  const body = await readBody(c);
-  const prompt = body.input !== undefined && body.input !== null ? promptFromInput(body.input, "input") : null;
-  if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
-  const idem = c.req.header("idempotency-key") ?? undefined;
-  const doc = await createSessionDoc(ctx, body);
-  if (body.stream === true) {
-    return sessionEventStream(streamDeps(ctx, doc), {
-      signal: c.req.raw.signal,
-      endWhenIdle: true,
-      maxMs: STREAM_MAX_MS,
-      prelude: async (state) => [{ type: "agent.session.created", session: renderSession(doc, state) }],
-      start: async () => {
-        await startTurn(ctx, doc, await readState(ctx, doc), prompt!, idem);
-        await saveSession(ctx, doc);
-      },
-    });
-  }
-  if (prompt !== null) {
-    await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem);
-    await saveSession(ctx, doc);
-  }
-  return Response.json(renderSession(doc, await readState(ctx, doc)));
-}
-
 // ---- The app ----
 
-export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
+export function createOpenAICompatApp(internal: InternalFetch): Hono<{ Bindings: Env }> {
   const app = new Hono<{ Bindings: Env }>();
   type Handler = (ctx: Ctx, c: C) => Promise<Response>;
   const h = (fn: Handler) => async (c: C) => {
@@ -961,13 +741,30 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   }));
 
   // -- Sessions --
-  app.post("/agents/sessions", async (c) => {
-    try {
-      return await createSessionFast(c, internal, direct);
-    } catch (err) {
-      return errorResponse(err);
+  app.post("/agents/sessions", h(async (ctx, c) => {
+    const body = await readBody(c);
+    const prompt = body.input !== undefined && body.input !== null ? promptFromInput(body.input, "input") : null;
+    if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
+    const idem = c.req.header("idempotency-key") ?? undefined;
+    const doc = await createSessionDoc(ctx, body);
+    if (body.stream === true) {
+      return sessionEventStream(streamDeps(ctx, doc), {
+        signal: c.req.raw.signal,
+        endWhenIdle: true,
+        maxMs: STREAM_MAX_MS,
+        prelude: async (state) => [{ type: "agent.session.created", session: renderSession(doc, state) }],
+        start: async () => {
+          await startTurn(ctx, doc, await readState(ctx, doc), prompt!, idem);
+          await saveSession(ctx, doc);
+        },
+      });
     }
-  });
+    if (prompt !== null) {
+      await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem);
+      await saveSession(ctx, doc);
+    }
+    return json(renderSession(doc, await readState(ctx, doc)));
+  }));
   app.get("/agents/sessions", h(async (ctx, c) => {
     const q = listQuery(c);
     const agentId = c.req.query("agent_id") || null;

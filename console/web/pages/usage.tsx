@@ -1,42 +1,29 @@
-import { useMemo, useState, type ReactNode } from "react";
-import { ChartColumn, ChevronLeft, ChevronRight, Download, Plus } from "lucide-react";
-import { DailyBars, LineLabel } from "@/components/charts";
-import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
+import { useState } from "react";
+import { BarChart3, ChevronLeft, ChevronRight, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useApi, type UsageResponse } from "@/lib/api";
-import { formatDay, formatTokens, formatUsd } from "@/lib/format";
-import { useSetupClosed } from "@/lib/onboarding";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
+import { DailyBars, type Series } from "@/components/charts";
+import { formatCost, formatNumber, useApi, type UsageResponse } from "@/lib/api";
 import { Link, navigate, useSearch } from "@/lib/router";
-import { changeWords, shortChange, summarizeUsage, usageCsv, type UsageDayTotals, type UsageLine, type UsageSummary } from "@/lib/usage";
-import { cn } from "@/lib/utils";
+import { changeLabel, summarizeUsage } from "@/lib/usage";
 
-/** Four short choices, so a segmented toggle rather than a menu. Days are UTC days, as the chart caption says. */
 export const RANGES = [
-  { days: 1, label: "Today" },
-  { days: 7, label: "7 days" },
-  { days: 30, label: "30 days" },
-  { days: 90, label: "90 days" },
+  { days: 1, label: "Today (UTC)" },
+  { days: 7, label: "Last 7 days" },
+  { days: 30, label: "Last 30 days" },
+  { days: 90, label: "Last 90 days" },
 ];
-// Next: "By agent" goes first here once /v2/usage reports spend per agent (the question operators ask most).
 const TABS = { model: "By model", day: "By day" } as const;
 type Tab = keyof typeof TABS;
-/** Days per page in By day. */
-export const DAY_PAGE = 30;
-
-const count = new Intl.NumberFormat("en-US");
-/** A token count, or a muted dash for none. */
-const tokens = (value: number) => (value ? formatTokens(value) : <EmptyCell />);
+export const DAY_PAGE = 25;
 
 function useUsageQuery() {
   const search = new URLSearchParams(useSearch());
   const days = RANGES.find(range => String(range.days) === search.get("days"))?.days ?? 30;
-  const chosen = search.get("tab");
   const set = (name: string, value: string | undefined) => {
     const next = new URLSearchParams(location.search);
     if (value === undefined) next.delete(name);
@@ -46,368 +33,188 @@ function useUsageQuery() {
   };
   return {
     days,
-    tab: (chosen && chosen in TABS ? chosen : "model") as Tab,
+    tab: search.get("tab") as Tab | null,
     setDays: (value: number) => set("days", value === 30 ? undefined : String(value)),
-    setTab: (value: Tab) => set("tab", value === "model" ? undefined : value),
+    setTab: (value: Tab) => set("tab", value),
   };
 }
 
-/** The newest UTC day with any spend or calls in a usage read. */
-const lastActiveDay = (usage?: UsageResponse) =>
-  usage?.days.filter(row => row.cost > 0 || row.responses > 0).map(row => row.day).sort().at(-1);
+const csvCell = (value: unknown) => (/[",\n]/.test(String(value)) ? `"${String(value).replace(/"/g, '""')}"` : String(value));
 
-function downloadCsv(name: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+function downloadCsv(name: string, rows: (string | number)[][]) {
+  const url = URL.createObjectURL(new Blob([rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n"], { type: "text/csv" }));
   const link = Object.assign(document.createElement("a"), { href: url, download: name });
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** What the account spends, by model and by day, over a range the URL keeps (`?days=`, `?tab=`). */
 export function UsagePage() {
-  const { days, tab, setDays, setTab } = useUsageQuery();
+  const { days, tab: chosen, setDays, setTab } = useUsageQuery();
   const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * days}`);
-  const setupClosed = useSetupClosed();
-  const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, days) : undefined), [usage.data, days]);
-  const empty = summary && summary.lines.length === 0;
-  // An empty range asks once for the past year, to tell "nothing yet" from "nothing lately" and say when spend last was.
-  const needHistory = !!empty && !lastActiveDay(usage.data);
-  const history = useApi<UsageResponse>(needHistory ? "/v2/usage?days=365" : undefined);
-  const lastSpend = empty ? lastActiveDay(usage.data) ?? lastActiveDay(history.data) : undefined;
-  const checking = needHistory && !history.data && !history.error;
-  // Nothing in a year: no range to pick, no file to export.
-  const fresh = empty && !checking && !lastSpend;
+  const [page, setPage] = useState(0);
+  const summary = usage.data ? summarizeUsage(usage.data, days) : undefined;
+  const tab: Tab = chosen && TABS[chosen] ? chosen : "model";
+  const range = RANGES.find(entry => entry.days === days)!;
+
+  const series: Series[] = !summary
+    ? []
+    : [{ label: "Spend", look: { kind: "ramp", index: 0 }, values: summary.daily.map(row => row.cost) }];
+  const pages = summary ? Math.max(1, Math.ceil(summary.rows.length / DAY_PAGE)) : 1;
+  const shownPage = Math.min(page, pages - 1);
+
+  const exportCsv = () => {
+    if (!summary) return;
+    const file = `usage-${days}d-${tab}.csv`;
+    if (tab === "model") {
+      downloadCsv(file, [
+        ["model", "responses", "input", "output", "cost_usd"],
+        ...summary.models.map(row => [row.model, row.responses, row.input, row.output, row.cost.toFixed(6)]),
+      ]);
+    } else {
+      downloadCsv(file, [
+        ["day", "model", "kind", "responses", "input", "output", "cost_usd"],
+        ...summary.rows.map(row => [row.day, row.model, row.kind, row.responses, row.input, row.output, row.cost.toFixed(6)]),
+      ]);
+    }
+  };
 
   return (
     <>
       <PageHeader
         title="Usage"
-        info="Spend is what your agents used from your credit: model calls on included models, running time and tools. Calls on your own model key are billed by the provider."
         docs="pricing"
-        docsLabel="Pricing docs"
-        description="What your agents spend, by model and by day."
-        actions={!fresh && (
+        description="Model and runtime spend recorded across your agents. Days are UTC."
+        actions={
           <>
-            {/* On phones the range takes the row's full width and Export CSV goes under it. */}
-            <ToggleGroup aria-label="Range" value={[String(days)]} onValueChange={value => setDays(Number(value[0]))} className="max-sm:w-full">
-              {RANGES.map(range => (
-                <ToggleGroupItem key={range.days} value={String(range.days)} className="max-sm:flex-1">{range.label}</ToggleGroupItem>
-              ))}
-            </ToggleGroup>
-            <Button
-              variant="outline"
-              disabled={!summary || empty}
-              onClick={() => summary && downloadCsv(`camelrun-usage-${days}d-by-${tab}.csv`, usageCsv(summary, tab))}
-            >
-              <Download data-icon="inline-start" />Export CSV
+            <Select value={String(days)} onValueChange={value => { setDays(Number(value)); setPage(0); }}>
+              <SelectTrigger className="w-36" aria-label="Range"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {RANGES.map(entry => <SelectItem key={entry.days} value={String(entry.days)}>{entry.label}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <Button variant="outline" size="sm" disabled={!summary} onClick={exportCsv}>
+              <Download />Export CSV
             </Button>
           </>
-        )}
+        }
       />
       <ErrorAlert error={usage.error} />
-
-      {!summary || checking ? (
-        usage.error ? null : <Loading />
-      ) : fresh ? (
+      {!summary ? (
+        <>
+          <Skeleton className="mb-8 h-16 w-full" />
+          <Skeleton className="h-64 w-full" />
+        </>
+      ) : summary.totals.responses === 0 && summary.totals.cost === 0 && summary.models.length === 0 ? (
         <EmptyState
-          icon={<ChartColumn />}
-          title="No spend yet"
-          docs="pricing"
-          docsLabel="Pricing docs"
-          action={setupClosed
-            ? <Button render={<Link to="agents?new=1" />}><Plus data-icon="inline-start" />New agent</Button>
-            : <Button render={<Link to="start" />}>Run your first agent</Button>}
+          icon={<BarChart3 />}
+          title={`No usage ${days === 1 ? "today" : `in the last ${days} days`}`}
+          action={<Button size="sm" variant="outline" asChild><Link to="agents">Your agents</Link></Button>}
         >
-          Each model call shows up here with its tokens and cost.
-        </EmptyState>
-      ) : empty && lastSpend ? (
-        <EmptyState
-          icon={<ChartColumn />}
-          title={days === 1 ? "Nothing spent today" : `Nothing spent in the last ${days} days`}
-          action={days < 90 && Date.now() - Date.parse(lastSpend) < 89 * 86_400_000
-            ? <Button onClick={() => setDays(90)}>Show the last 90 days</Button>
-            : <Button render={<Link to="agents" />}>Go to agents</Button>}
-        >
-          Your agents last spent on {formatDay(lastSpend)}.
+          Each model run your agents complete shows up here with its tokens and cost.
         </EmptyState>
       ) : (
         <>
           <Stats
-            columns={3}
             items={[
               {
-                label: "Spend",
-                value: formatUsd(summary.totals.cost),
-                extra: <Meta>{changeWords(summary.totals.cost, summary.prior, days)}</Meta>,
+                label: "Model & runtime spend",
+                value: formatCost(summary.totals.cost),
+                extra: <p className="text-muted-foreground mt-1 text-xs">{changeLabel(summary.totals.cost, summary.prior, days) ?? range.label}</p>,
               },
-              {
-                label: "Model calls",
-                value: count.format(summary.totals.calls),
-                extra: <Meta>{days === 1 ? "Since 00:00 UTC" : `${count.format(summary.callsToday)} today`}</Meta>,
-              },
-              {
-                label: "Tokens",
-                value: formatTokens(summary.totals.input + summary.totals.output),
-                extra: <Meta>{formatTokens(summary.totals.input)} in · {formatTokens(summary.totals.output)} out</Meta>,
-              },
+              { label: "Responses", value: formatNumber(summary.totals.responses) },
+              { label: "Input tokens", value: formatNumber(summary.totals.input) },
+              { label: "Output tokens", value: formatNumber(summary.totals.output) },
             ]}
           />
 
-          {days > 1 && (
-            <Card className="mb-10">
-              <CardHeader>
-                <CardTitle>Daily spend</CardTitle>
-                <CardDescription>Days are UTC.</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <DailyBars
-                  className="h-56"
-                  today={summary.today}
-                  bars={summary.daily.map(day => ({
-                    day: day.day,
-                    value: day.cost,
-                    parts: day.lines.map(line => ({ key: line.key, label: line.label, value: line.cost, mono: line.kind === "model" })),
-                  }))}
-                />
-              </CardContent>
-            </Card>
-          )}
+          <section className="bg-card mb-6 border" aria-label="Daily spend">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
+              <h2 className="text-sm font-semibold">Daily spend</h2>
+            </div>
+            <div className="p-4">
+              {days === 1 ? (
+                <p className="text-muted-foreground text-sm">One day: see By model and By day below.</p>
+              ) : (
+                <DailyBars days={summary.days} series={series} />
+              )}
+            </div>
+          </section>
 
-          <Tabs value={tab} onValueChange={value => setTab(value as Tab)} className="gap-4">
-            <TabsList variant="line" className="h-9 w-full justify-start gap-4 border-b px-0 pb-0">
-              {(Object.keys(TABS) as Tab[]).map(key => (
-                <TabsTrigger key={key} value={key} className="flex-none px-0 text-sm after:bottom-[-1px]">{TABS[key]}</TabsTrigger>
-              ))}
+          <Tabs value={tab} onValueChange={value => { setTab(value as Tab); setPage(0); }}>
+            <TabsList variant="line" className="mb-0">
+              {(Object.keys(TABS) as Tab[]).map(key => <TabsTrigger key={key} value={key}>{TABS[key]}</TabsTrigger>)}
             </TabsList>
-            <TabsContent value="model"><ByModel summary={summary} /></TabsContent>
-            <TabsContent value="day"><ByDay key={days} summary={summary} /></TabsContent>
           </Tabs>
+
+          <div className="bg-card mt-2 border">
+            {tab === "model" ? (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Model</TableHead>
+                    <TableHead className="text-right">Responses</TableHead>
+                    <TableHead className="hidden text-right md:table-cell">Input</TableHead>
+                    <TableHead className="hidden text-right sm:table-cell">Output</TableHead>
+                    <TableHead className="text-right">Cost</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {summary.models.map(row => (
+                    <TableRow key={row.model}>
+                      <TableCell className="font-mono text-xs">{row.model}</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums">{formatNumber(row.responses)}</TableCell>
+                      <TableCell className="hidden text-right font-mono tabular-nums md:table-cell">{formatNumber(row.input)}</TableCell>
+                      <TableCell className="hidden text-right font-mono tabular-nums sm:table-cell">{formatNumber(row.output)}</TableCell>
+                      <TableCell className="text-right font-mono tabular-nums">{formatCost(row.cost)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            ) : (
+              <>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Day</TableHead>
+                      <TableHead>Model</TableHead>
+                      <TableHead className="text-right">Responses</TableHead>
+                      <TableHead className="hidden text-right md:table-cell">Input</TableHead>
+                      <TableHead className="hidden text-right sm:table-cell">Output</TableHead>
+                      <TableHead className="text-right">Cost</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {summary.rows.slice(shownPage * DAY_PAGE, (shownPage + 1) * DAY_PAGE).map(row => (
+                      <TableRow key={`${row.day} ${row.model} ${row.kind}`}>
+                        <TableCell className="tabular-nums">{row.day}</TableCell>
+                        <TableCell className="font-mono text-xs">{row.model}</TableCell>
+                        <TableCell className="text-right font-mono tabular-nums">{formatNumber(row.responses)}</TableCell>
+                        <TableCell className="hidden text-right font-mono tabular-nums md:table-cell">{formatNumber(row.input)}</TableCell>
+                        <TableCell className="hidden text-right font-mono tabular-nums sm:table-cell">{formatNumber(row.output)}</TableCell>
+                        <TableCell className="text-right font-mono tabular-nums">{formatCost(row.cost)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+                {pages > 1 && (
+                  <nav aria-label="Pages" className="flex items-center justify-end gap-2 border-t px-3 py-2 text-sm">
+                    <span className="text-muted-foreground mr-2">Page {shownPage + 1} of {pages}</span>
+                    <Button size="sm" variant="outline" disabled={shownPage === 0} onClick={() => setPage(shownPage - 1)}>
+                      <ChevronLeft />Previous
+                    </Button>
+                    <Button size="sm" variant="outline" disabled={shownPage >= pages - 1} onClick={() => setPage(shownPage + 1)}>
+                      Next<ChevronRight />
+                    </Button>
+                  </nav>
+                )}
+              </>
+            )}
+          </div>
+          <p className="text-muted-foreground mt-3 text-xs">
+            Days are UTC. Check <Link to="billing" className="underline underline-offset-4">Billing</Link> for your prepaid credit balance and ledger activity.
+          </p>
         </>
       )}
     </>
-  );
-}
-
-function Loading() {
-  return (
-    <>
-      <div className="mb-8 grid grid-cols-2 gap-6 lg:grid-cols-3">
-        {[0, 1, 2].map(at => (
-          <div key={at} className="grid gap-2">
-            <Skeleton className="h-4 w-20" />
-            <Skeleton className="h-7 w-28" />
-          </div>
-        ))}
-      </div>
-      <Skeleton className="mb-10 h-80 w-full" />
-      <Skeleton className="h-48 w-full" />
-    </>
-  );
-}
-
-function Meta({ children }: { children: ReactNode }) {
-  return <p className="text-muted-foreground mt-1 text-[13px]/[18px]">{children}</p>;
-}
-
-/** Model calls for a model line; images say what they count; running time has none. */
-function calls(line: UsageLine) {
-  if (line.kind === "model") return count.format(line.responses);
-  if (line.kind === "image" && line.responses) return <span className="text-muted-foreground">{count.format(line.responses)} images</span>;
-  return <EmptyCell />;
-}
-
-/** Tokens for a line. Running time is billed by the hour, so it shows none. */
-const lineTokens = (line: UsageLine, value: number) => (line.kind === "sandbox" ? <EmptyCell /> : tokens(value));
-
-/** What one model call costs on average, to four places so cheap models still compare: "$0.0146". */
-function perCall(line: UsageLine): string | undefined {
-  if (line.kind !== "model" || !line.responses) return undefined;
-  const each = line.cost / line.responses;
-  return each > 0 && each < 0.0001 ? "<$0.0001" : `$${each.toFixed(4)}`;
-}
-
-/** "↑ 42%" against the range before, or a muted dash when there's nothing to compare. */
-function Change({ line, summary }: { line: UsageLine; summary: UsageSummary }) {
-  const change = shortChange(line.cost, summary.priorByLine[line.key]);
-  return change === "–" ? <EmptyCell /> : <>{change}</>;
-}
-
-/** The phone's second line, the hidden columns that matter most: "1,060 calls · $0.0146 each". Tokens stay on wide screens. */
-function lineSummary(line: UsageLine) {
-  if (line.kind === "image") return line.responses ? `${count.format(line.responses)} images` : "";
-  if (line.kind !== "model") return "";
-  const calls = `${count.format(line.responses)} ${line.responses === 1 ? "call" : "calls"}`;
-  return line.responses ? `${calls} · ${perCall(line)} each` : calls;
-}
-
-/** Running time closes a list of models, set apart by a darker rule: it's what agents cost while working, not a model. */
-const RUNNING_RULE = "border-t border-strong";
-
-function ByModel({ summary }: { summary: UsageSummary }) {
-  // Today isn't over, so a one-day range has no fair "before" to compare with.
-  const compare = summary.range > 1;
-  const models = summary.lines.filter(line => line.kind !== "sandbox");
-  const running = summary.lines.find(line => line.kind === "sandbox");
-  return (
-    <TableFrame>
-      <Table>
-        <TableHeader className="hidden sm:table-header-group">
-          <TableRow className="hover:bg-transparent">
-            <TableHead>Model</TableHead>
-            <TableHead numeric>Model calls</TableHead>
-            <TableHead numeric className="hidden md:table-cell">Input</TableHead>
-            <TableHead numeric className="hidden md:table-cell">Output</TableHead>
-            <TableHead numeric className="hidden lg:table-cell">Per call</TableHead>
-            {compare && <TableHead numeric>Change</TableHead>}
-            <TableHead numeric>Spend</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {models.map(line => <LineRow key={line.key} line={line} summary={summary} compare={compare} />)}
-        </TableBody>
-        {running && (
-          <TableBody className={cn(models.length > 0 && RUNNING_RULE)}>
-            <LineRow line={running} summary={summary} compare={compare} />
-          </TableBody>
-        )}
-      </Table>
-    </TableFrame>
-  );
-}
-
-function LineRow({ line, summary, compare }: { line: UsageLine; summary: UsageSummary; compare: boolean }) {
-  const second = lineSummary(line);
-  return (
-    // On phones a second line (calls, or the change under the spend) makes the row 52px.
-    <TableRow className={cn("hover:bg-transparent", (second || compare) && "max-sm:h-13")}>
-      <TableCell className="max-w-0 sm:w-[36%]">
-        <LineLabel line={line} className="block" />
-        {second && <TableMeta className="sm:hidden">{second}</TableMeta>}
-      </TableCell>
-      <TableCell numeric className="hidden font-mono sm:table-cell">{calls(line)}</TableCell>
-      <TableCell numeric className="hidden font-mono md:table-cell">{lineTokens(line, line.input)}</TableCell>
-      <TableCell numeric className="hidden font-mono md:table-cell">{lineTokens(line, line.output)}</TableCell>
-      <TableCell numeric className="text-muted-foreground hidden font-mono lg:table-cell">{perCall(line) ?? <EmptyCell />}</TableCell>
-      {compare && <TableCell numeric className="text-muted-foreground hidden sm:table-cell"><Change line={line} summary={summary} /></TableCell>}
-      <TableCell numeric className="w-0 align-top sm:w-auto sm:align-middle">
-        <span className="font-mono">{formatUsd(line.cost)}</span>
-        {compare && <span className="text-muted-foreground block text-xs sm:hidden"><Change line={line} summary={summary} /></span>}
-      </TableCell>
-    </TableRow>
-  );
-}
-
-/**
- * Widths shared by a day's row and its breakdown, so the figures line up. Both tables lay out automatically: the first
- * column (max-w-0) takes what the fixed figure columns leave, and columns hidden on phones simply drop out.
- */
-const W = { calls: "w-32", tokens: "w-28", spend: "w-28" };
-
-function ByDay({ summary }: { summary: UsageSummary }) {
-  const days = useMemo(() => summary.daily.filter(day => day.lines.length > 0).reverse(), [summary]);
-  const [page, setPage] = useState(0);
-  const pages = Math.max(1, Math.ceil(days.length / DAY_PAGE));
-  const shown = Math.min(page, pages - 1);
-  return (
-    <TableFrame>
-      <Table>
-        <TableHeader className="hidden sm:table-header-group">
-          <TableRow className="hover:bg-transparent">
-            <TableHead>Day</TableHead>
-            <TableHead numeric className={cn(W.calls, "hidden sm:table-cell")}>Model calls</TableHead>
-            <TableHead numeric className={cn(W.tokens, "hidden md:table-cell")}>Input</TableHead>
-            <TableHead numeric className={cn(W.tokens, "hidden md:table-cell")}>Output</TableHead>
-            <TableHead numeric className={W.spend}>Spend</TableHead>
-          </TableRow>
-        </TableHeader>
-        {days.slice(shown * DAY_PAGE, (shown + 1) * DAY_PAGE).map(day => (
-          <DayGroup key={day.day} day={day} today={day.day === summary.today} />
-        ))}
-      </Table>
-      {pages > 1 && (
-        <nav aria-label="Pages" className="flex items-center justify-end gap-2 border-t px-3 py-3 text-[13px]">
-          <span className="text-muted-foreground mr-2">Page {shown + 1} of {pages}</span>
-          <Button size="sm" variant="outline" disabled={shown === 0} onClick={() => setPage(shown - 1)}>
-            <ChevronLeft data-icon="inline-start" />Previous
-          </Button>
-          <Button size="sm" variant="outline" disabled={shown >= pages - 1} onClick={() => setPage(shown + 1)}>
-            Next<ChevronRight data-icon="inline-end" />
-          </Button>
-        </nav>
-      )}
-    </TableFrame>
-  );
-}
-
-/** Lines up a breakdown's names with the day's date: the cell's 12px, then the chevron and its gap. */
-const UNDER_DATE = "pl-[34px]";
-
-/** A day's totals; opening it slides down what each model spent that day, running time last. */
-function DayGroup({ day, today }: { day: UsageDayTotals; today: boolean }) {
-  const [open, setOpen] = useState(false);
-  const models = day.lines.filter(line => line.kind !== "sandbox").length;
-  return (
-    <Collapsible open={open} onOpenChange={setOpen} render={<tbody />} className="border-b last:border-b-0">
-      <TableRow
-        data-open={open || undefined}
-        className="hover:bg-muted/50 data-open:bg-muted/40 cursor-pointer border-0 max-sm:h-13"
-        onClick={event => {
-          if (!(event.target as HTMLElement).closest("button")) setOpen(value => !value);
-        }}
-      >
-        <TableCell className="max-w-0">
-          <CollapsibleTrigger
-            className="focus-visible:ring-ring flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          >
-            <ChevronRight
-              aria-hidden="true"
-              className={cn("text-muted-foreground size-4 shrink-0 transition-transform duration-150 ease-out motion-reduce:transition-none", open && "rotate-90")}
-            />
-            <span className="text-sm/5 font-medium">{formatDay(day.day)}</span>
-            {today && <span className="text-muted-foreground">· so far</span>}
-            <span className="sr-only">, show spend by model</span>
-          </CollapsibleTrigger>
-          <TableMeta className="pl-5.5 sm:hidden">
-            {count.format(day.calls)} {day.calls === 1 ? "call" : "calls"} · {models} {models === 1 ? "model" : "models"}
-          </TableMeta>
-        </TableCell>
-        <TableCell numeric className={cn(W.calls, "hidden font-mono sm:table-cell")}>{count.format(day.calls)}</TableCell>
-        <TableCell numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day.input)}</TableCell>
-        <TableCell numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day.output)}</TableCell>
-        <TableCell numeric className={cn(W.spend, "align-top font-mono sm:align-middle")}>{formatUsd(day.cost)}</TableCell>
-      </TableRow>
-      <tr>
-        <td colSpan={5} className="p-0">
-          <CollapsibleContent>
-            <table className="bg-muted/80 w-full text-[13px]/5">
-              <tbody>
-                {day.lines.map(line => {
-                  const second = lineSummary(line);
-                  return (
-                    <tr
-                      key={line.key}
-                      className={cn(
-                        "h-11 border-t",
-                        line.kind === "sandbox" && models > 0 ? "border-strong" : "border-dashed",
-                        second && "max-sm:h-13",
-                      )}
-                    >
-                      <td className={cn("max-w-0 py-1.5 pr-3", UNDER_DATE)}>
-                        <LineLabel line={line} className="text-muted-foreground block" />
-                        {second && <TableMeta className="sm:hidden">{second}</TableMeta>}
-                      </td>
-                      <td className={cn(W.calls, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums sm:table-cell")}>{calls(line)}</td>
-                      <td className={cn(W.tokens, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums md:table-cell")}>{lineTokens(line, line.input)}</td>
-                      <td className={cn(W.tokens, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums md:table-cell")}>{lineTokens(line, line.output)}</td>
-                      <td className={cn(W.spend, "text-muted-foreground px-3 py-1.5 text-right align-top font-mono tabular-nums sm:align-middle")}>{formatUsd(line.cost)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </CollapsibleContent>
-        </td>
-      </tr>
-    </Collapsible>
   );
 }

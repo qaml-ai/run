@@ -1,326 +1,226 @@
-import { useMemo, type MouseEvent, type ReactNode } from "react";
-import { Activity, ArrowRight, Plus } from "lucide-react";
-import { DailyBars, LineLabel, ShareBar, shortModel } from "@/components/charts";
-import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
-import { InfoTip } from "@/components/info-tip";
-import { RelativeTime } from "@/components/relative-time";
-import { Status } from "@/components/status";
-import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import type { ReactNode } from "react";
+import { ArrowRight } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
-import { useApi, type AgentSummary, type Billing, type UsageResponse } from "@/lib/api";
-import { formatUsd } from "@/lib/format";
-import { useSetupClosed } from "@/lib/onboarding";
-import { Link, navigate } from "@/lib/router";
-import { agentStatus } from "@/lib/status";
-import { changeWords, shortChange, summarizeUsage, type UsageLine } from "@/lib/usage";
-import { cn } from "@/lib/utils";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { ErrorAlert, PageHeader, Stats } from "@/components/common";
+import { DailyBars } from "@/components/charts";
+import {
+  formatAgo,
+  formatCost,
+  formatNumber,
+  formatTime,
+  formatUsd,
+  useApi,
+  type AgentSummary,
+  type Billing,
+  type UsageResponse,
+} from "@/lib/api";
+import { Link } from "@/lib/router";
+import { changeLabel, summarizeUsage } from "@/lib/usage";
 
-const RANGE = 30;
-const WEEK = 7 * 86_400_000;
-/** Rows in Top models, running time and "N more models" included: as many as fit beside the chart. */
-const TOP_ROWS = 6;
-const AGENT_ROWS = 8;
+const DAYS = 30;
 
-const count = new Intl.NumberFormat("en-US");
+/** The last 30 days of a 60-day usage read (`summarizeUsage`), with its spend as `spend`. */
+export function summarize(usage: UsageResponse, now = Date.now()) {
+  const summary = summarizeUsage(usage, DAYS, now);
+  return { ...summary, spend: summary.totals.cost };
+}
 
 /**
- * Home once setup is done: is everything OK, and what is it costing. Four figures, the last 30 days of spend beside
- * the models behind it, then the agents, running first. Credit lives in the sidebar, not here.
+ * Home for an account with agents: what the account is doing and spending across CamelRun v2.
  */
 export function OverviewPage({ billing }: { billing?: Billing }) {
-  const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * RANGE}`);
+  const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * DAYS}`);
   const agentsRes = useApi<{ agents: AgentSummary[] }>("/v2/agents", 10_000);
-  const setupClosed = useSetupClosed();
   const agents = agentsRes.data?.agents;
-  const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, RANGE) : undefined), [usage.data]);
-  const sorted = useMemo(
-    () => agents && [...agents].sort((a, b) => Number(!!b.running) - Number(!!a.running) || b.updatedAt - a.updatedAt),
-    [agents],
-  );
-
-  // Figures wait for both reads, so spend never flashes $0.00 before the page knows the account is quiet.
-  const ready = summary && (agents || agentsRes.error) ? summary : undefined;
-  // Nothing at all in 60 days of usage: there is nothing to chart yet.
-  const quiet = ready && agents && ready.lines.length === 0 && ready.prior <= 0;
+  const running = agents?.filter(agent => agent.running) ?? [];
+  const recent = agents ? [...agents].sort((a, b) => b.updatedAt - a.updatedAt) : undefined;
+  const summary = usage.data ? summarize(usage.data) : undefined;
+  const busy = billing?.busyAgents;
 
   return (
     <>
-      <PageHeader
-        title="Overview"
-        info={`Figures cover all your agents: what's running this minute, and spend over the last ${RANGE} days, by UTC day. For more, Usage breaks spend down by model and by day, and each agent's page lists its runs.`}
-        docs="pricing"
-        docsLabel="Pricing docs"
-        description={`What's running now, and what your agents cost over the last ${RANGE} days.`}
-      />
+      <PageHeader title="Overview" description={`What your agents are doing and spending. Last ${DAYS} days.`} />
       <ErrorAlert error={usage.error ?? agentsRes.error} />
+      <Stats
+        items={[
+          {
+            label: `Spend · ${DAYS} days`,
+            value: summary ? formatCost(summary.spend) : "…",
+            extra: summary && (
+              <p className="text-muted-foreground mt-1 text-xs">
+                {changeLabel(summary.spend, summary.prior, DAYS) ?? (billing ? `Balance ${formatUsd(billing.balanceUsd)}` : undefined)}
+              </p>
+            ),
+          },
+          {
+            label: "Running now",
+            value: agents ? String(running.length) : "…",
+            extra: (
+              <p className="text-muted-foreground mt-1 text-xs">
+                {agents ? `of ${agents.length} agent${agents.length === 1 ? "" : "s"}` : ""}
+                {busy && busy.limit !== null ? ` · ${busy.limit} busy at most` : ""}
+              </p>
+            ),
+          },
+          {
+            label: "Responses today",
+            value: summary ? formatNumber(summary.responsesToday) : "…",
+            extra: billing && (
+              <p className="text-muted-foreground mt-1 text-xs">
+                Balance <Link to="billing" className="text-foreground underline underline-offset-4">{formatUsd(billing.balanceUsd)}</Link>
+              </p>
+            ),
+          },
+          {
+            label: "Agents",
+            value: agents ? String(agents.length) : "…",
+            extra: (
+              <p className="text-muted-foreground mt-1 text-xs">
+                <Link to="agents" className="text-foreground underline underline-offset-4">All agents</Link>
+              </p>
+            ),
+          },
+        ]}
+      />
 
-      {quiet ? (
-        <QuietAccount setupClosed={setupClosed} dormant={!!agents?.some(agent => Date.now() - agent.createdAt > 2 * RANGE * 86_400_000)} />
-      ) : (
-        <>
-          <Figures summary={ready} agents={agents} billing={billing} />
-          <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
-            <SpendPanel summary={ready} />
-            <TopModels summary={ready} />
-          </div>
-        </>
-      )}
+      <div className="mb-5 grid gap-5 lg:grid-cols-[1.4fr_1fr]">
+        <Panel
+          title="Daily spend"
+          action={
+            <Link to="usage" className="inline-flex items-center gap-1 text-sm underline underline-offset-4">
+              Usage<ArrowRight className="size-3.5" />
+            </Link>
+          }
+        >
+          {!summary ? (
+            <Skeleton className="h-44 w-full" />
+          ) : summary.spend <= 0 ? (
+            <p className="text-muted-foreground text-sm">No spend in the last {DAYS} days.</p>
+          ) : (
+            <DailyBars
+              days={summary.days}
+              series={[{ label: "Spend", look: { kind: "ramp", index: 0 }, values: summary.daily.map(row => row.cost) }]}
+            />
+          )}
+        </Panel>
+        <Panel title="By model">
+          {!summary ? (
+            <Skeleton className="h-44 w-full" />
+          ) : summary.models.length === 0 ? (
+            <p className="text-muted-foreground text-sm">No spend in the last {DAYS} days.</p>
+          ) : (
+            <div className="flex flex-col gap-3.5">
+              {summary.models.slice(0, 6).map(row => (
+                <div key={row.model}>
+                  <div className="flex justify-between gap-3 font-mono text-xs">
+                    <span className="min-w-0 truncate">{row.model}</span>
+                    <span className="tabular-nums">{formatCost(row.cost)}</span>
+                  </div>
+                  <div className="bg-chart-4 mt-1.5 h-2" aria-hidden="true">
+                    <div
+                      className="bg-chart-3 h-full"
+                      style={{ width: `${Math.max(1, Math.round((row.cost / summary.spend) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+              {summary.models.length > 6 && (
+                <p className="text-muted-foreground text-xs">
+                  and {summary.models.length - 6} more on <Link to="usage" className="underline underline-offset-4">Usage</Link>
+                </p>
+              )}
+            </div>
+          )}
+        </Panel>
+      </div>
 
-      {(!quiet || !!agents?.length) && <AgentsPanel agents={sorted} />}
+      <div className="grid gap-5 lg:grid-cols-[1.4fr_1fr]">
+        <Panel
+          flush
+          title="Recent agents"
+          action={
+            <Link to="agents" className="inline-flex items-center gap-1 text-sm underline underline-offset-4">
+              All agents<ArrowRight className="size-3.5" />
+            </Link>
+          }
+        >
+          {!recent ? (
+            <Skeleton className="m-4 h-16" />
+          ) : recent.length === 0 ? (
+            <p className="text-muted-foreground px-4 py-3 text-sm">No agents yet.</p>
+          ) : (
+            <Table>
+              <TableBody>
+                {recent.slice(0, 8).map(agent => (
+                  <TableRow key={agent.id}>
+                    <TableCell className="w-0">
+                      {agent.running ? <Badge variant="live">Running</Badge> : <Badge variant="outline">Idle</Badge>}
+                    </TableCell>
+                    <TableCell className="max-w-48 truncate">
+                      <Link to={`agents/${agent.id}`} className="font-medium underline underline-offset-4">
+                        {agent.key}
+                      </Link>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground hidden max-w-44 truncate font-mono text-xs sm:table-cell">
+                      {agent.model}
+                    </TableCell>
+                    <TableCell className="text-muted-foreground text-right text-sm" title={formatTime(agent.updatedAt)}>
+                      {formatAgo(agent.updatedAt)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </Panel>
+        <Panel
+          flush
+          title="Running now"
+          action={
+            <Link to="agents" className="inline-flex items-center gap-1 text-sm underline underline-offset-4">
+              All agents<ArrowRight className="size-3.5" />
+            </Link>
+          }
+        >
+          {!agents ? (
+            <Skeleton className="m-4 h-16" />
+          ) : running.length === 0 ? (
+            <p className="text-muted-foreground px-4 py-3 text-sm">No agent is running right now.</p>
+          ) : (
+            <Table>
+              <TableBody>
+                {running.slice(0, 8).map(agent => (
+                  <TableRow key={agent.id}>
+                    <TableCell className="w-0"><Badge variant="live">Running</Badge></TableCell>
+                    <TableCell className="max-w-48 truncate">
+                      <Link to={`agents/${agent.id}`} className="font-medium hover:underline underline-offset-4">
+                        {agent.key}
+                      </Link>
+                    </TableCell>
+                    <TableCell className="text-muted-foreground hidden max-w-40 truncate text-right font-mono text-xs sm:table-cell">
+                      {agent.model}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </Panel>
+      </div>
     </>
   );
 }
 
-type Summary = ReturnType<typeof summarizeUsage>;
-
-function Figures({ summary, agents, billing }: { summary?: Summary; agents?: AgentSummary[]; billing?: Billing }) {
-  const running = agents?.filter(agent => agent.running).length;
-  const limit = billing?.busyAgents.limit;
-  const active = agents?.filter(agent => Date.now() - agent.updatedAt < WEEK).length;
-  const loading = <Skeleton className="mt-1 h-7 w-16" />;
+function Panel({ title, action, children, flush }: { title: string; action?: ReactNode; children: ReactNode; flush?: boolean }) {
   return (
-    <Stats
-      items={[
-        {
-          label: `Spend · ${RANGE} days`,
-          value: summary ? formatUsd(summary.totals.cost) : loading,
-          extra: summary && <Meta>{changeWords(summary.totals.cost, summary.prior, RANGE)}</Meta>,
-        },
-        {
-          label: "Model calls today",
-          value: summary ? count.format(summary.callsToday) : loading,
-          extra: <Meta>Since 00:00 UTC</Meta>,
-        },
-        {
-          // "2 of 10": the figure, then the plan's limit, in one value; the line under it says what the limit is.
-          label: "Running now",
-          value: running === undefined ? loading : (
-            <>
-              {count.format(running)}
-              {limit != null && <span className="text-muted-foreground text-base font-normal"> of {count.format(limit)}</span>}
-            </>
-          ),
-          extra: limit != null && (
-            // The (i) follows the last word, even when the line wraps on a phone.
-            <Meta>
-              Your plan runs up to {count.format(limit)} at once{" "}
-              <InfoTip label="About running at once" docs="limits" docsLabel="Limits docs" className="-my-1 align-middle">
-                An agent counts while a run is in progress. When all {count.format(limit)} are busy, new runs wait in line
-                and start as others finish.
-              </InfoTip>
-            </Meta>
-          ),
-        },
-        // Next: "Failed · 24h" goes here once GET /v2/agents reports each agent's last run (the figure in alert red
-        // above 0, linking to Agents filtered to Failed). It takes the Agents slot; the panel below already counts them.
-        {
-          label: "Agents",
-          value: agents ? (
-            <Link to="agents" className="decoration-foreground/30 underline-offset-4 hover:underline">
-              {count.format(agents.length)}
-            </Link>
-          ) : loading,
-          extra: active !== undefined && agents?.length ? <Meta>{active ? `${count.format(active)} active this week` : "None active this week"}</Meta> : undefined,
-        },
-      ]}
-    />
-  );
-}
-
-function Meta({ children, className }: { children: ReactNode; className?: string }) {
-  return <p className={cn("text-muted-foreground mt-1 text-[13px]/[18px]", className)}>{children}</p>;
-}
-
-function SpendPanel({ summary }: { summary?: Summary }) {
-  return (
-    <Card className="lg:col-span-2">
-      <CardHeader>
-        <CardTitle>Daily spend</CardTitle>
-        <CardDescription>Last {RANGE} days. Days are UTC.</CardDescription>
-        <CardAction><MoreLink to="usage">Usage</MoreLink></CardAction>
-      </CardHeader>
-      <CardContent className="flex flex-1 flex-col">
-        {!summary ? (
-          <Skeleton className="min-h-44 flex-1" />
-        ) : summary.totals.cost <= 0 ? (
-          <p className="text-muted-foreground flex min-h-44 flex-1 items-center justify-center text-[13px]">
-            Nothing spent in the last {RANGE} days.
-          </p>
-        ) : (
-          <DailyBars
-            className="flex-1"
-            today={summary.today}
-            bars={summary.daily.map(day => ({
-              day: day.day,
-              value: day.cost,
-              parts: day.lines.map(line => ({ key: line.key, label: line.label, value: line.cost, mono: line.kind === "model" })),
-            }))}
-          />
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-function TopModels({ summary }: { summary?: Summary }) {
-  const all = summary?.lines.filter(line => line.cost > 0) ?? [];
-  // Running time isn't a model: it keeps its own last row, under a rule.
-  const running = all.find(line => line.kind === "sandbox");
-  const models = all.filter(line => line.kind !== "sandbox");
-  // Six rows fit beside the chart; past that, the top models and one row for the rest, so the panel always adds up to
-  // the spend figure.
-  const room = TOP_ROWS - (running ? 1 : 0);
-  const shown = models.length > room ? models.slice(0, room - 1) : models;
-  const rest = models.slice(shown.length);
-  const change = (line: UsageLine) => summary && shortChange(line.cost, summary.priorByLine[line.key]);
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Top models</CardTitle>
-        <CardDescription>By spend, last {RANGE} days, vs the {RANGE} before.</CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-1 flex-col">
-        {!summary ? (
-          <Skeleton className="min-h-44 flex-1" />
-        ) : all.length === 0 ? (
-          <p className="text-muted-foreground flex min-h-44 flex-1 items-center justify-center text-[13px]">Nothing spent in the last {RANGE} days.</p>
-        ) : (
-          <ul className="grid gap-3.5">
-            {shown.map(line => (
-              <ModelRow key={line.key} total={summary.totals.cost} cost={line.cost} change={change(line)}>
-                <LineLabel line={line} />
-              </ModelRow>
-            ))}
-            {rest.length > 0 && (
-              <ModelRow total={summary.totals.cost} cost={rest.reduce((sum, line) => sum + line.cost, 0)}>
-                <span className="text-muted-foreground">{rest.length} more models</span>
-              </ModelRow>
-            )}
-            {running && (
-              <ModelRow total={summary.totals.cost} cost={running.cost} change={change(running)} className="border-t pt-3.5">
-                <LineLabel line={running} />
-              </ModelRow>
-            )}
-          </ul>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-/** One line of Top models: its name, how it moved against the 30 days before, its spend, and its share as a bar. */
-function ModelRow({ children, cost, total, change, className }: {
-  children: ReactNode; cost: number; total: number; change?: string; className?: string;
-}) {
-  return (
-    <li className={cn("grid gap-1.5", className)}>
-      <div className="flex items-baseline gap-3 text-[13px]/5">
-        <span className="flex min-w-0 flex-1">{children}</span>
-        {change && <span className="text-muted-foreground shrink-0 text-xs tabular-nums">{change}</span>}
-        <span className="shrink-0 font-mono tabular-nums">{formatUsd(cost)}</span>
+    <section className="bg-card min-w-0 border" aria-label={title}>
+      <div className="flex items-center justify-between gap-3 border-b px-4 py-3">
+        <h2 className="text-sm font-semibold">{title}</h2>
+        {action}
       </div>
-      <ShareBar value={cost} total={total} />
-    </li>
-  );
-}
-
-/** A table's panel: its title row sits at the table's own 12px inset, so the title lines up with the first column. */
-function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
-  const open = (event: MouseEvent<HTMLTableRowElement>, agent: AgentSummary) => {
-    if ((event.target as HTMLElement).closest("a, button")) return;
-    navigate(`agents/${agent.id}`);
-  };
-  return (
-    <TableFrame>
-      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
-        <div className="grid gap-0.5">
-          <h2 className="text-[15px]/[22px] font-semibold">Agents</h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">Running first, then by last activity.</p>
-        </div>
-        <MoreLink to="agents">All agents</MoreLink>
-      </div>
-      {!agents ? (
-        <div className="grid gap-3 p-3">
-          <Skeleton className="h-5 w-full" />
-          <Skeleton className="h-5 w-full" />
-          <Skeleton className="h-5 w-2/3" />
-        </div>
-      ) : agents.length === 0 ? (
-        <div className="flex flex-col items-start gap-3 px-3 py-5 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-muted-foreground text-[13px]/5">No agents right now. Ones you create here or from your code show up in this list.</p>
-          <Button variant="outline" size="sm" render={<Link to="agents?new=1" />}><Plus data-icon="inline-start" />New agent</Button>
-        </div>
-      ) : (
-        <Table>
-          <TableHeader className="hidden sm:table-header-group">
-            <TableRow className="hover:bg-transparent">
-              <TableHead>Agent</TableHead>
-              <TableHead className="w-36">Status</TableHead>
-              <TableHead>Model</TableHead>
-              <TableHead numeric className="w-32">Last active</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {agents.slice(0, AGENT_ROWS).map(agent => (
-              // On phones the row carries a second line (last active · model), so it is 52px there.
-              <TableRow key={agent.id} className="cursor-pointer max-sm:h-13" onClick={event => open(event, agent)}>
-                <TableCell className="max-w-0 sm:w-[36%]">
-                  <TableName to={`agents/${agent.id}`}>{agent.key}</TableName>
-                  <TableMeta className="sm:hidden">
-                    <RelativeTime value={agent.updatedAt} /> · <span className="font-mono text-xs">{shortModel(agent.model)}</span>
-                  </TableMeta>
-                </TableCell>
-                <TableCell className="w-0 text-right sm:w-auto sm:text-left">
-                  <Status status={agentStatus(agent)} />
-                </TableCell>
-                <TableCell className="text-muted-foreground hidden max-w-0 truncate font-mono text-xs sm:table-cell">
-                  {agent.model}
-                </TableCell>
-                <TableCell numeric className="text-muted-foreground hidden sm:table-cell">
-                  <RelativeTime value={agent.updatedAt} />
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
-    </TableFrame>
-  );
-}
-
-/** A link that names where it goes, with an arrow: "All agents →". */
-function MoreLink({ to, children }: { to: string; children: ReactNode }) {
-  return (
-    <Link
-      to={to}
-      className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring inline-flex items-center gap-1 text-[13px]/5 font-medium whitespace-nowrap underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-    >
-      {children}
-      <ArrowRight className="size-3.5" aria-hidden="true" />
-    </Link>
-  );
-}
-
-/** No usage in 60 days: one strip with the one thing to do next. */
-function QuietAccount({ setupClosed, dormant }: { setupClosed: boolean; dormant: boolean }) {
-  return (
-    <EmptyState
-      className="mb-4"
-      icon={<Activity />}
-      title={dormant ? `Nothing has run in the last ${RANGE} days` : "Nothing has run yet"}
-      docs="quickstart"
-      docsLabel="Quickstart docs"
-      action={
-        setupClosed
-          ? <Button render={<Link to="agents?new=1" />}><Plus data-icon="inline-start" />New agent</Button>
-          : <Button render={<Link to="start" />}>Run your first agent</Button>
-      }
-    >
-      {dormant
-        ? "Spend, model calls and running agents show up here when your agents run again."
-        : "Once an agent runs, its spend, model calls and status show up here."}
-    </EmptyState>
+      <div className={flush ? "" : "p-4"}>{children}</div>
+    </section>
   );
 }

@@ -52,13 +52,6 @@ export interface StreamOptions {
   /** End the stream (with `data: [DONE]`) once the session is idle again after a turn. */
   endWhenIdle: boolean;
   maxMs: number;
-  /**
-   * The state the stream starts from, when the caller knows it without reading (a session created by this request:
-   * no runs, no history). Everything after it is new, so nothing is read before the response goes out.
-   */
-  baseline?: StreamState;
-  /** Extra response headers (`Server-Timing`). */
-  headers?: Record<string, string>;
 }
 
 function sessionStatusOf(session: Json): string {
@@ -80,20 +73,17 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   const open = new Map<string, { id: string; index: number; text: string }>();
 
   // ---- Baseline: nothing that already happened is replayed. ----
-  const known = opts.baseline;
-  const baseline = known ?? await deps.readState();
-  if (!known) {
-    for (const r of baseline.runs) turnStatus.set(r.id, r.status);
-    for (const p of baseline.pending) announcedCalls.add(p.toolCallId);
-    const tail = await deps.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 });
-    for (const m of tail.messages) {
-      builder.add(m);
-      cursor = Math.max(cursor, m.seq);
-    }
-    for (const b of builder.items) if (b.item.type === "function_call") announcedCalls.add(String(b.item.call_id));
+  const baseline = await deps.readState();
+  for (const r of baseline.runs) turnStatus.set(r.id, r.status);
+  for (const p of baseline.pending) announcedCalls.add(p.toolCallId);
+  const tail = await deps.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 });
+  for (const m of tail.messages) {
+    builder.add(m);
+    cursor = Math.max(cursor, m.seq);
   }
+  for (const b of builder.items) if (b.item.type === "function_call") announcedCalls.add(String(b.item.call_id));
   lastSessionStatus = sessionStatusOf(deps.renderSession(baseline));
-  if (!known) await deps.settle(baseline);
+  await deps.settle(baseline);
 
   const write = (ev: Json) => {
     if (ended) return;
@@ -185,12 +175,6 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         sawTurn = true;
         const turn = turnFromRun(r, deps.sessionId, deps.facadeAgentId);
         write({ type: "agent.session.turn.created", session_id: deps.sessionId, turn_id: r.id, turn: { ...turn, status: "queued" } });
-        // A turn first seen past `queued` (it started, or even ended, before this read) went through in_progress, as
-        // every OpenAI turn does: say so now, before its items.
-        if (r.status !== "queued") {
-          turnStatus.set(r.id, "running");
-          write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: r.id, turn: { ...turn, status: "in_progress" } });
-        }
       }
     }
     // New history.
@@ -321,45 +305,29 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     ws.accept();
   };
 
-  // The baseline is in place: write the prelude, then (after the response is out) start the work and follow. The
-  // socket opens before `start`, so the stream sees all of the turn it starts.
+  // The baseline is in place: write the prelude, start the work, and follow.
   const prelude = opts.prelude ? await opts.prelude(baseline) : [];
   for (const ev of prelude) write(ev);
-  // A client that opens `GET …/events` and then posts its input (the SDK's `sessions.stream`) needs the socket open
-  // when the response arrives. A known baseline (a session this request created, its turn already started) does not
-  // wait for it.
-  if (!known) await attach();
-  const follow = async () => {
-    if (known) {
-      // The turn may already run: read it at once, alongside the socket.
-      enqueue(resync);
-      await attach();
+  await attach();
+  if (opts.start) {
+    try {
+      await opts.start();
+    } catch (err) {
+      const e = err as { message?: string; code?: string | null; type?: string; param?: string | null };
+      write({
+        type: "error",
+        session_id: deps.sessionId,
+        error: { code: e.code ?? null, message: e.message ?? "The turn could not start.", param: e.param ?? null, type: e.type ?? "invalid_request_error" },
+      });
+      finish(true);
     }
-    if (opts.start) {
-      try {
-        await opts.start();
-      } catch (err) {
-        const e = err as { message?: string; code?: string | null; type?: string; param?: string | null };
-        write({
-          type: "error",
-          session_id: deps.sessionId,
-          error: { code: e.code ?? null, message: e.message ?? "The turn could not start.", param: e.param ?? null, type: e.type ?? "invalid_request_error" },
-        });
-        finish(true);
-      }
-    }
-    enqueue(resync);
-    if (ended) return;
-    poll = setInterval(() => enqueue(resync), 2_000);
-    heartbeat = setInterval(() => {
-      if (!ended) void writer.write(encoder.encode(": keep-alive\n\n")).catch(() => finish());
-    }, 15_000);
-    deadline = setTimeout(() => finish(), opts.maxMs);
-  };
-  void follow().catch((err) => {
-    console.warn({ message: "openai compat stream start failed", error: err instanceof Error ? err.message : String(err) });
-    finish(true);
-  });
+  }
+  enqueue(resync);
+  poll = setInterval(() => enqueue(resync), 2_000);
+  heartbeat = setInterval(() => {
+    if (!ended) void writer.write(encoder.encode(": keep-alive\n\n")).catch(() => finish());
+  }, 15_000);
+  deadline = setTimeout(() => finish(), opts.maxMs);
 
   return new Response(readable, {
     status: 200,
@@ -367,7 +335,6 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       "X-Accel-Buffering": "no",
-      ...(opts.headers ?? {}),
     },
   });
 }

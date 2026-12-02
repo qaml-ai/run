@@ -110,6 +110,14 @@ async function code(p: Promise<unknown>): Promise<string> {
   return "no error";
 }
 
+/** A bill without its measured idle time (checked to be a number), for exact comparisons. */
+function bare(bill: SessionBill): Omit<SessionBill, "idleMs"> {
+  const { idleMs, ...rest } = bill;
+  assert.equal(typeof idleMs, "number");
+  assert.ok(idleMs >= 0);
+  return rest;
+}
+
 function refOf(text: string, name: string): string {
   const line = text.split("\n").find((l) => l.includes(`"${name}"`) && l.includes("ref="));
   assert.ok(line, `no ref for ${name} in:\n${text}`);
@@ -205,13 +213,14 @@ describe("browser sessions: lifecycle", () => {
     h.clock.skew = 31_000;
     await h.manager.reap();
     await h.manager.closeAll("agent_deleted");
-    const bills = Object.fromEntries(h.usage.map((u) => [u.ref, u.bill]));
+    const bills = Object.fromEntries(h.usage.map((u) => [u.ref, bare(u.bill)]));
     const identity = { actor: "actor-of-run_1", context: { thread: "t1" } };
+    const usdPerHour = 0.12;
     assert.deepEqual(bills, {
-      "session:temp": { runId: null, ownerRunId: "run_1", identity, closedBy: "run_end" },
-      "session:later": { runId: "run_2", ownerRunId: "run_1", identity, closedBy: "close" },
-      "session:idle": { runId: null, ownerRunId: "run_1", identity, closedBy: "idle" },
-      "session:deleted": { runId: null, ownerRunId: "run_1", identity, closedBy: "agent_delete" },
+      "session:temp": { runId: null, ownerRunId: "run_1", identity, closedBy: "run_end", usdPerHour },
+      "session:later": { runId: "run_2", ownerRunId: "run_1", identity, closedBy: "close", usdPerHour },
+      "session:idle": { runId: null, ownerRunId: "run_1", identity, closedBy: "idle", usdPerHour },
+      "session:deleted": { runId: null, ownerRunId: "run_1", identity, closedBy: "agent_delete", usdPerHour },
     });
     assert.equal(h.usage.length, 4, "each session is billed once");
   });
@@ -229,7 +238,7 @@ describe("browser sessions: lifecycle", () => {
     await h.manager.closeAll("agent_deleted");
     assert.equal(h.usage.length, 1);
     assert.equal(h.usage[0]!.usage.browserMsUsed, 20_000);
-    assert.deepEqual(h.usage[0]!.bill, { runId: null, ownerRunId: "run_1", identity: { actor: "actor-of-run_1", context: { thread: "t1" } }, closedBy: "idle" });
+    assert.deepEqual(bare(h.usage[0]!.bill), { runId: null, ownerRunId: "run_1", identity: { actor: "actor-of-run_1", context: { thread: "t1" } }, closedBy: "idle", usdPerHour: 0.12 });
   });
 
   it("keeps no event identity for a session opened by a run without an actor", async () => {
@@ -237,7 +246,7 @@ describe("browser sessions: lifecycle", () => {
     await h.manager.open({ name: "anon" }, { runId: "anon_1", callId: "c" });
     assert.equal(h.manager.store.get("anon")?.usageIdentity, null);
     await h.manager.closeByTool("anon", {}, "anon_1");
-    assert.deepEqual(h.usage.map((u) => u.bill), [{ runId: "anon_1", ownerRunId: "anon_1", identity: null, closedBy: "close" }]);
+    assert.deepEqual(h.usage.map((u) => bare(u.bill)), [{ runId: "anon_1", ownerRunId: "anon_1", identity: null, closedBy: "close", usdPerHour: 0 }]);
   });
 
   it("refuses an engine switch on a cdp browser and never picks another engine", async () => {

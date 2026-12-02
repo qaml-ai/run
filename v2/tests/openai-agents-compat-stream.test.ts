@@ -88,8 +88,6 @@ describe("OpenAI Agents stream: the final answer and idle go out before bookkeep
       types.filter((t) => t !== "agent.session.turn.content_part.done" && t !== "agent.session.turn.output_text.done"),
       [
         "agent.session.turn.created",
-        // First seen already completed: it went through in_progress.
-        "agent.session.turn.in_progress",
         "agent.session.turn.item.added",
         "agent.session.turn.item.done",
         "agent.session.turn.item.added",

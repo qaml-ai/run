@@ -21,11 +21,7 @@ function renderDefinitions(slug: string, lookup = json(listed)) {
   const requests: { path: string; init: RequestInit }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     if (path === "/console/v2/definitions") return json({ definitions: [listed] });
-    if (path === "/console/v2/agents") return json({ agents: [] });
-    if (path === "/console/v2/channels") return json({ channels: [] });
-    if (path === "/console/v2/models") {
-      return json([{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", available: true, input: ["text"], cost: { input: 1, output: 2 } }]);
-    }
+    if (path === "/console/v2/models") return json([]);
     requests.push({ path, init });
     if (path === `/console/v2/definitions/${encodeURIComponent(slug)}`) {
       if (init.method === "GET") return lookup;
@@ -40,8 +36,9 @@ function renderDefinitions(slug: string, lookup = json(listed)) {
 
 async function openNewDefinition(slug: string, lookup?: Response) {
   const requests = renderDefinitions(slug, lookup);
-  fireEvent.click(await screen.findByRole("button", { name: "New definition" }));
-  fireEvent.change(screen.getByLabelText("Name"), { target: { value: slug } });
+  await screen.findByRole("cell", { name: listed.slug });
+  fireEvent.click(screen.getByRole("button", { name: "New definition" }));
+  fireEvent.change(screen.getByLabelText("Slug"), { target: { value: slug } });
   return { requests, create: screen.getByRole<HTMLButtonElement>("button", { name: "Create definition" }) };
 }
 
@@ -54,7 +51,7 @@ it("blocks a listed slug even when the form is submitted directly and opens its 
   expect(requests).toEqual([]);
 
   fireEvent.click(edit);
-  expect(screen.getByRole("dialog", { name: "support" })).toBeTruthy();
+  expect(screen.getByRole("dialog", { name: "Edit support" })).toBeTruthy();
   expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Original");
   expect(screen.queryByRole("heading", { name: "New definition" })).toBeNull();
 });
@@ -68,20 +65,16 @@ it("opens the edit dialog for an unlisted slug found by the pre-create lookup", 
   expect(requests.map(({ path, init }) => `${init.method} ${path}`)).toEqual(["GET /console/v2/definitions/old-def"]);
 
   fireEvent.click(screen.getByRole("button", { name: "Edit it" }));
-  expect(screen.getByRole("dialog", { name: "old-def" })).toBeTruthy();
+  expect(screen.getByRole("dialog", { name: "Edit old-def" })).toBeTruthy();
   expect(screen.getByLabelText<HTMLTextAreaElement>("Instructions").value).toBe("Unlisted instructions");
 });
 
 it("saves the dialog body and closes the dialog after a 404", async () => {
   const lookup = json({ error: { code: "definition_not_found", message: "Definition 'new-def' not found" } }, 404);
   const { requests, create } = await openNewDefinition("new-def", lookup);
-  fireEvent.click(screen.getByLabelText("Model"));
-  fireEvent.click(await screen.findByRole("option", { name: /gpt-5/ }));
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "openai/gpt-5" } });
   fireEvent.change(screen.getByLabelText("Instructions"), { target: { value: "New instructions" } });
-  // A new definition starts with a new agent's tools, files and web_fetch.
-  expect(screen.getByRole("checkbox", { name: /^files / }).getAttribute("aria-checked")).toBe("true");
-  expect(screen.getByRole("checkbox", { name: /^web_fetch / }).getAttribute("aria-checked")).toBe("true");
-  fireEvent.click(screen.getByRole("checkbox", { name: /^web_fetch / }));
+  fireEvent.click(screen.getByRole("checkbox", { name: /^files / }));
   fireEvent.click(create);
 
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -105,9 +98,9 @@ it("shows a failed lookup and allows a retry without sending a PUT", async () =>
 
 it("allows editing a listed definition without showing a slug conflict", async () => {
   renderDefinitions("support");
-  fireEvent.click(await screen.findByRole("button", { name: "support" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
 
-  expect(screen.getByRole("dialog", { name: "support" })).toBeTruthy();
+  expect(screen.getByRole("dialog", { name: "Edit support" })).toBeTruthy();
   expect(screen.queryByText(/already exists/)).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(false);
 });

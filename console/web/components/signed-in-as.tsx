@@ -1,19 +1,16 @@
-import { Avatar, AvatarFallback, initials } from "@/components/ui/avatar";
 import { accountLabel, type Me } from "@/lib/api";
 
-type Who = Pick<Me, "tenant" | "login" | "name" | "email">;
-
-/** Who is signed in: their name, else GitHub login or account name, never a sign-in account's id. */
-export const accountName = (me: Who) => me.name?.trim() || me.login || accountLabel(me.tenant) || "Your account";
-
-/** The line under the name: the email address, else the GitHub login when the name isn't already that. */
-export const accountDetail = (me: Who) => me.email || (me.login && me.login !== accountName(me) ? me.login : undefined);
-
-/** The account's square mark: initials, since there's no profile picture to show. */
-export function AccountMark({ name }: { name: string }) {
-  return (
-    <Avatar aria-hidden="true">
-      <AvatarFallback>{initials(name)}</AvatarFallback>
-    </Avatar>
-  );
+/** Who is signed in: their name and Google address or GitHub login when sign-in gave them, never a sign-in account's id. */
+export function SignedInAs({ me }: { me: Pick<Me, "tenant" | "login" | "name"> }) {
+  const who = me.name ?? me.login ?? accountLabel(me.tenant) ?? "Your account";
+  const detail = me.name && me.login;
+  return <>
+    <span aria-hidden="true" className="border-sidebar-border bg-sidebar-accent flex size-8 shrink-0 items-center justify-center border text-sm font-medium">
+      {who[0]?.toUpperCase() ?? "?"}
+    </span>
+    <div className="min-w-0 flex-1">
+      <div className="truncate text-sm font-medium" title={who}>{who}</div>
+      {detail && <div className="text-muted-foreground truncate text-xs" title={detail}>{detail}</div>}
+    </div>
+  </>;
 }

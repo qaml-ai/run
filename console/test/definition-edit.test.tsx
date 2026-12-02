@@ -27,8 +27,6 @@ async function editDefinition(detail = json(fresh)) {
   const requests: RequestInit[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
     if (path === "/console/v2/definitions") return json({ definitions: [listed] });
-    if (path === "/console/v2/agents") return json({ agents: [] });
-    if (path === "/console/v2/channels") return json({ channels: [] });
     if (path === "/console/v2/models") return json([]);
     if (path === "/console/v2/definitions/support") {
       requests.push(init);
@@ -38,7 +36,7 @@ async function editDefinition(detail = json(fresh)) {
     throw new Error(`Unexpected ${init.method} ${path}`);
   }));
   render(<DefinitionsPage />);
-  fireEvent.click(await screen.findByRole("button", { name: listed.slug }));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
   return requests;
 }
 
@@ -54,9 +52,8 @@ it("saves edited instructions alongside the unshown fields from the fresh defini
 
 it("omits cleared fields and keeps the migration marker when saving without a model", async () => {
   const requests = await editDefinition();
-  fireEvent.click(screen.getByRole("button", { name: /^Advanced/ }));
-  fireEvent.change(screen.getByLabelText(/^Spend limit/), { target: { value: "" } });
-  fireEvent.click(screen.getByRole("button", { name: "Use the default model" }));
+  fireEvent.change(screen.getByLabelText("Spend limit (USD)"), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "" } });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

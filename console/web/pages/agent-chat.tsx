@@ -1,14 +1,9 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { Loader2, Paperclip, Square } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
-import { InfoTip } from "@/components/info-tip";
-import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { StatusBadge, Tag } from "@/components/status";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
-import { Skeleton } from "@/components/ui/skeleton";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   api,
   v2Path,
@@ -17,11 +12,6 @@ import {
   type RunRecord,
   type StoredMessage,
 } from "@/lib/api";
-import { formatDateTime } from "@/lib/format";
-import { STATUS } from "@/lib/status";
-import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
-import { errorLabel } from "./agent/errors";
 
 interface LiveToolCall {
   id: string;
@@ -29,39 +19,6 @@ interface LiveToolCall {
   args?: Record<string, unknown>;
   status: "running" | "done" | "error";
   result?: string;
-}
-
-/** An approval you gave or refused, kept in the transcript as one line. */
-interface Decision {
-  id: string;
-  runId: string;
-  toolCallId: string;
-  /** The tool it was about, when the request names one. */
-  tool?: string;
-  approved: boolean;
-}
-
-const toolOf = (input: PendingInputView) => (typeof input.prompt?.tool === "string" ? input.prompt.tool : undefined);
-
-/** The approvals the runs record as answered or denied. They come with the runs list, so they survive a reload. */
-export function decisionsFrom(runs: RunRecord[]): Decision[] {
-  return runs.flatMap(run => (run.inputs ?? [])
-    .filter(input => input.kind === "approval" && (input.status === "answered" || input.status === "denied"))
-    .map(input => ({ id: input.id, runId: input.runId, toolCallId: input.toolCallId, tool: toolOf(input), approved: input.status === "answered" })));
-}
-
-/** "You approved merge_pull_request", after the tool call it was about. */
-function DecisionLine({ decision }: { decision: Decision }) {
-  const Mark = decision.approved ? Check : X;
-  return (
-    <p data-decision={decision.id} className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
-      <Mark className="size-3.5 shrink-0" aria-hidden="true" />
-      <span className="min-w-0 break-words">
-        You {decision.approved ? "approved" : "denied"}{" "}
-        {decision.tool ? <span className="text-foreground font-mono text-xs">{decision.tool}</span> : "the request"}
-      </span>
-    </p>
-  );
 }
 
 export function suggestedPrompts(instructions?: string): string[] {
@@ -139,18 +96,14 @@ async function consumeSse(
   }
 }
 
-/** A run waiting on you: approve or deny a tool call, or answer the agent's question. */
 function PendingInputCard({
   agentId,
-  agentName,
   input,
   onResolved,
 }: {
   agentId: string;
-  agentName: string;
   input: PendingInputView;
-  /** Called once the answer is in; `approved` is false for a denial. */
-  onResolved: (approved: boolean) => void;
+  onResolved: () => void;
 }) {
   const [answer, setAnswer] = useState("");
   const [busy, setBusy] = useState(false);
@@ -164,7 +117,7 @@ function PendingInputCard({
         method: "POST",
         body: { ...payload, wait: false },
       });
-      onResolved(payload.approved !== false);
+      onResolved();
     } catch (caught) {
       setError((caught as Error).message);
     } finally {
@@ -179,29 +132,29 @@ function PendingInputCard({
       : typeof promptObj.message === "string"
         ? promptObj.message
         : typeof promptObj.tool === "string"
-          ? <>{agentName} wants to run <Tag>{promptObj.tool}</Tag></>
+          ? `Approve tool call "${promptObj.tool}"?`
           : input.kind === "approval"
-            ? `${agentName} wants your approval to go on.`
-            : `${agentName} needs an answer to go on.`;
+            ? "Approve this action?"
+            : "The agent needs your input";
 
   return (
-    <div data-input-id={input.id} className="bg-card grid gap-3 border border-l-3 border-l-foreground p-4 text-sm/5">
-      <div className="grid gap-1.5">
-        <StatusBadge status={STATUS.needsInput} />
-        <p className="font-medium">{questionText}</p>
+    <div data-input-id={input.id} className="bg-card space-y-3 border p-4 text-sm">
+      <div className="flex items-center gap-2">
+        <Badge variant="info">{input.kind}</Badge>
+        <span className="font-medium">{questionText}</span>
       </div>
       {promptObj.args !== undefined && (
-        <pre className="bg-muted max-h-40 overflow-auto border px-3 py-2 font-mono text-xs/5">
+        <pre className="bg-muted max-h-40 overflow-auto p-2 font-mono text-xs">
           {JSON.stringify(promptObj.args, null, 2)}
         </pre>
       )}
-      {error && <p role="alert" className="text-destructive text-[13px]/5">{error}</p>}
+      {error && <p role="alert" className="text-destructive text-xs">{error}</p>}
       {input.kind === "approval" ? (
         <div className="flex gap-2">
-          <Button disabled={busy} onClick={() => void respond({ approved: true })}>
-            {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Approve
+          <Button size="sm" disabled={busy} onClick={() => void respond({ approved: true })}>
+            {busy && <Loader2 className="animate-spin" />}Approve
           </Button>
-          <Button variant="outline" disabled={busy} onClick={() => void respond({ approved: false })}>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void respond({ approved: false })}>
             Deny
           </Button>
         </div>
@@ -215,14 +168,13 @@ function PendingInputCard({
           }}
         >
           <Input
-            aria-label="Your answer"
             placeholder="Type your answer…"
             value={answer}
             disabled={busy}
             onChange={event => setAnswer(event.target.value)}
           />
-          <Button type="submit" disabled={busy || !answer.trim()}>
-            {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Reply
+          <Button size="sm" type="submit" disabled={busy || !answer.trim()}>
+            {busy && <Loader2 className="animate-spin" />}Reply
           </Button>
         </form>
       )}
@@ -230,52 +182,14 @@ function PendingInputCard({
   );
 }
 
-/** A tool call in the transcript: its name, with a mark for done, failed or running. Open it for what went in and out. */
-function ToolChip({ name, status, args, result }: {
-  name: string;
-  status: "running" | "done" | "error";
-  args?: string;
-  result?: string;
-}) {
-  const mark = (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "size-1.5 shrink-0",
-        status === "error" ? "bg-destructive" : status === "done" ? "bg-muted-foreground" : "bg-chart-1 motion-safe:animate-pulse",
-      )}
-    />
-  );
-  return (
-    <Collapsible className="bg-card w-fit max-w-full border text-xs data-open:w-full">
-      <CollapsibleTrigger className="group/chip hover:bg-muted/60 focus-visible:ring-ring flex h-7 max-w-full cursor-pointer items-center gap-2 px-2.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset">
-        {mark}
-        <span className="text-foreground min-w-0 truncate font-mono font-medium">{status === "running" ? `${name}…` : name}</span>
-        {status === "error" && <span className="text-destructive shrink-0">failed</span>}
-        <ChevronRight className="text-muted-foreground size-3 shrink-0 transition-transform duration-150 group-data-panel-open/chip:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="grid gap-2 border-t p-2.5">
-          {args && <pre className="bg-muted max-h-48 overflow-auto px-2.5 py-2 font-mono text-xs/5">{args}</pre>}
-          {result !== undefined && <pre className="bg-muted max-h-48 overflow-auto px-2.5 py-2 font-mono text-xs/5">{result.slice(0, 4000) || "(empty)"}</pre>}
-          {!args && result === undefined && <p className="text-muted-foreground px-0.5">No details yet.</p>}
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
-  );
-}
-
 export function ConsoleAgentChat({
   agentId,
-  agentName = "The agent",
   repoId,
   branch,
   instructions,
   onAgentChanged,
 }: {
   agentId: string;
-  /** How the transcript names the agent: "pr-reviewer wants to run …". */
-  agentName?: string;
   repoId: string | null;
   branch: string;
   instructions?: string;
@@ -303,26 +217,13 @@ export function ConsoleAgentChat({
     };
   }, []);
 
-  const composer = useRef<HTMLTextAreaElement>(null);
-  // On a desktop the Chat tab opens ready to type. Not on phones or tablets, where focus would raise the keyboard.
-  useEffect(() => {
-    if (window.matchMedia?.("(hover: hover) and (pointer: fine) and (min-width: 1024px)").matches) {
-      composer.current?.focus({ preventScroll: true });
-    }
-  }, []);
-
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [compaction, setCompaction] = useState<{ id: string; upToSeq: number; summary: string } | null>(null);
   const [pendingInputs, setPendingInputs] = useState<PendingInputView[]>([]);
-  // Approvals answered or denied, from the runs; and the ones answered here that the runs don't show yet.
-  const [decided, setDecided] = useState<Decision[]>([]);
-  const [justDecided, setJustDecided] = useState<Decision[]>([]);
   const [streamingText, setStreamingText] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [queuedCount, setQueuedCount] = useState(0);
-  // The latest run, when it failed: said at the end of the transcript, since a failed run leaves no reply.
-  const [lastFailed, setLastFailed] = useState<RunRecord | null>(null);
   const [connected, setConnected] = useState(false);
   const [loadError, setLoadError] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -335,9 +236,6 @@ export function ConsoleAgentChat({
   const fileInput = useRef<HTMLInputElement>(null);
 
   const cursorRef = useRef(0);
-  // Read through a ref: the page may pass a new callback on every render, and that must not reconnect the stream.
-  const agentChanged = useRef(onAgentChanged);
-  agentChanged.current = onAgentChanged;
 
   const loadSnapshot = useCallback(async () => {
     try {
@@ -356,10 +254,7 @@ export function ConsoleAgentChat({
       const queued = (runState.runs ?? []).filter(r => r.status === "queued").length;
       setIsRunning(Boolean(runState.activeRunId) || activeRuns.length > 0);
       setQueuedCount(queued);
-      const latest = [...(runState.runs ?? [])].sort((a, b) => b.startedAt - a.startedAt)[0];
-      setLastFailed(latest?.status === "failed" ? latest : null);
       setPendingInputs((inputsRes.runs ?? []).flatMap(r => r.inputs ?? []).filter(i => i.status === "pending"));
-      setDecided(decisionsFrom(runState.runs ?? []));
       if (runState.cursor > cursorRef.current) cursorRef.current = runState.cursor;
       setLoadError(undefined);
     } catch (caught) {
@@ -423,7 +318,7 @@ export function ConsoleAgentChat({
           setStreamingText("");
           setLiveTools([]);
           void loadSnapshot();
-          agentChanged.current?.();
+          onAgentChanged?.();
           break;
       }
     };
@@ -459,7 +354,7 @@ export function ConsoleAgentChat({
       controller.abort();
       clearTimeout(reconnectTimer);
     };
-  }, [agentId, loadSnapshot]);
+  }, [agentId, loadSnapshot, onAgentChanged]);
 
   // Auto-scroll to bottom when messages or streaming text grow
   useEffect(() => {
@@ -484,7 +379,7 @@ export function ConsoleAgentChat({
           });
           targetRepoId = ensured.repoId;
           targetRef = ensured.branch || targetRef;
-          agentChanged.current?.();
+          onAgentChanged?.();
         }
         const puts = await Promise.all(
           files.map(async file => ({
@@ -538,7 +433,14 @@ export function ConsoleAgentChat({
     }
   }
 
-
+  async function stopRun() {
+    try {
+      await api(`/v2/agents/${encodeURIComponent(agentId)}/abort`, { method: "POST", body: {} });
+      await loadSnapshot();
+    } catch (caught) {
+      setSendError((caught as Error).message);
+    }
+  }
 
   // Group tool result messages by toolCallId so assistant tool calls render with their results
   const toolResults = new Map<string, { text: string; isError?: boolean }>();
@@ -549,190 +451,151 @@ export function ConsoleAgentChat({
   }
 
   const visibleMessages = messages.filter(m => m.role === "user" || m.role === "assistant");
-
-  // Each decision goes after the tool call it was about, else after its run's last message, else at the end.
-  const decisions = [...decided, ...justDecided.filter(mine => !decided.some(known => known.id === mine.id))];
-  const linesAfter = new Map<number, Decision[]>();
-  const trailing: Decision[] = [];
-  for (const decision of decisions) {
-    const host = visibleMessages.find(m => m.content.toolCalls?.some(call => call.id === decision.toolCallId))
-      ?? visibleMessages.findLast(m => m.runId === decision.runId);
-    if (host) linesAfter.set(host.seq, [...(linesAfter.get(host.seq) ?? []), decision]);
-    else trailing.push(decision);
-  }
-  const toolName = (decision: Decision) => decision.tool
-    ?? visibleMessages.flatMap(m => m.content.toolCalls ?? []).find(call => call.id === decision.toolCallId)?.name;
   const starters = suggestedPrompts(instructions);
-  const working = isRunning && pendingInputs.length === 0;
+  const statusLine = !connected && loading
+    ? "Connecting…"
+    : pendingInputs.length > 0
+      ? "Waiting for your answer"
+      : isRunning
+        ? "Working on your message"
+        : "Ready";
 
   return (
-    <div ref={frame} className="console-agent-chat flex min-h-0 flex-col">
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="flex w-full max-w-[720px] flex-col gap-6 pt-2 pb-6">
-          {loadError && <p role="alert" className="text-destructive border-destructive/50 bg-card border px-3.5 py-3 text-[13px]/5">{loadError}</p>}
+    <div ref={frame} className="console-agent-chat flex min-h-0 flex-col border bg-background">
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+          {loadError && <p role="alert" className="text-destructive border border-destructive p-3 text-sm">{loadError}</p>}
 
           {compaction?.summary && (
-            <Collapsible className="bg-card border text-[13px]/5">
-              <CollapsibleTrigger className="group/summary text-muted-foreground hover:text-foreground focus-visible:ring-ring flex h-9 w-full cursor-pointer items-center gap-2 px-3.5 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset">
-                <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/summary:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
-                Earlier messages were summarized
-              </CollapsibleTrigger>
-              <CollapsibleContent>
-                <p className="border-t px-3.5 py-3 whitespace-pre-wrap">{compaction.summary}</p>
-              </CollapsibleContent>
-            </Collapsible>
+            <details className="bg-muted border px-3 py-2 text-xs">
+              <summary className="text-muted-foreground cursor-pointer">
+                Compacted history through message #{compaction.upToSeq}
+              </summary>
+              <p className="mt-2 whitespace-pre-wrap">{compaction.summary}</p>
+            </details>
           )}
 
-          {loading && visibleMessages.length === 0 && (
-            <div aria-busy="true" aria-label="Loading the conversation" className="grid gap-6">
-              <Skeleton className="ml-auto h-12 w-2/3" />
-              <div className="grid gap-2">
-                <Skeleton className="h-3.5 w-full" />
-                <Skeleton className="h-3.5 w-11/12" />
-                <Skeleton className="h-3.5 w-3/5" />
-              </div>
-            </div>
-          )}
-
-          {!loading && visibleMessages.length === 0 && !streamingText && !isRunning && (
-            <div className="py-16 text-center">
-              <p className="text-sm/5 font-medium">Start a conversation</p>
-              <p className="text-muted-foreground mt-1 text-[13px]/5">It remembers everything you say here, run after run.</p>
-              <div className="mt-5 flex flex-wrap justify-center gap-2">
+          {!loading && visibleMessages.length === 0 && !streamingText && (
+            <div className="py-12 text-center">
+              <p className="text-muted-foreground mb-4 text-sm">Start a conversation with this agent.</p>
+              <div className="flex flex-wrap justify-center gap-2">
                 {starters.map(prompt => (
-                  <Button
+                  <button
                     key={prompt}
-                    variant="outline"
-                    className="h-auto max-w-full py-1.5 text-left whitespace-normal"
+                    type="button"
+                    className="bg-card hover:bg-accent border px-3 py-2 text-left text-xs transition-colors"
                     onClick={() => void sendPrompt(prompt)}
                   >
                     {prompt}
-                  </Button>
+                  </button>
                 ))}
               </div>
             </div>
           )}
 
           {visibleMessages.map(msg => (
-            <Fragment key={msg.seq}>
-              <div className={msg.role === "user" ? "flex justify-end" : "flex min-w-0 flex-col gap-2"}>
-                {msg.role === "user" ? (
-                  <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm/5">
-                    <div className="break-words whitespace-pre-wrap">{msg.content.text ?? ""}</div>
-                    {msg.content.files && msg.content.files.length > 0 && (
-                      <div className="text-muted-foreground mt-2 flex flex-wrap gap-1 font-mono text-xs">
-                        {msg.content.files.map(f => (
-                          <span key={f.path} className="bg-background border px-1.5 py-0.5">{f.path}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    {!!msg.content.toolCalls?.length && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {msg.content.toolCalls.map(tc => {
-                          const res = toolResults.get(tc.id);
-                          return (
-                            <ToolChip
-                              key={tc.id}
-                              name={tc.name}
-                              status={res?.isError ? "error" : "done"}
-                              args={tc.argumentsJson || JSON.stringify(tc.args ?? {}, null, 2)}
-                              result={res?.text}
-                            />
-                          );
-                        })}
-                      </div>
-                    )}
-                    {msg.content.text && <AgentMarkdown text={msg.content.text} />}
-                  </>
-                )}
-              </div>
-              {linesAfter.get(msg.seq)?.map(decision => <DecisionLine key={decision.id} decision={{ ...decision, tool: toolName(decision) }} />)}
-            </Fragment>
-          ))}
-
-          {trailing.map(decision => <DecisionLine key={decision.id} decision={{ ...decision, tool: toolName(decision) }} />)}
-
-          {(streamingText || liveTools.length > 0) && (
-            <div className="flex min-w-0 flex-col gap-2">
-              {liveTools.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {liveTools.map(tool => (
-                    <ToolChip
-                      key={tool.id}
-                      name={tool.name}
-                      status={tool.status}
-                      args={tool.args ? JSON.stringify(tool.args, null, 2) : undefined}
-                      result={tool.result}
-                    />
-                  ))}
+            <div key={msg.seq} className={msg.role === "user" ? "flex justify-end" : "flex flex-col gap-2"}>
+              {msg.role === "user" ? (
+                <div className="bg-muted max-w-[85%] border px-4 py-2.5 text-sm">
+                  <div className="text-muted-foreground mb-1 text-[11px] font-medium">You</div>
+                  <div className="whitespace-pre-wrap">{msg.content.text ?? ""}</div>
+                  {msg.content.files && msg.content.files.length > 0 && (
+                    <div className="text-muted-foreground mt-2 flex flex-wrap gap-1 font-mono text-[11px]">
+                      {msg.content.files.map(f => (
+                        <span key={f.path} className="bg-background border px-1.5 py-0.5">{f.path}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {msg.content.toolCalls?.map(tc => {
+                    const res = toolResults.get(tc.id);
+                    return (
+                      <details key={tc.id} className="bg-card border text-xs">
+                        <summary className="text-muted-foreground flex cursor-pointer items-center gap-2 px-3 py-2">
+                          <span
+                            aria-hidden="true"
+                            className={`size-2 ${res?.isError ? "bg-destructive" : "bg-[var(--chart-1)]"}`}
+                          />
+                          <span className="font-mono font-medium text-foreground">{tc.name}</span>
+                        </summary>
+                        <div className="space-y-2 border-t p-3">
+                          <pre className="bg-muted max-h-48 overflow-auto p-2 font-mono text-xs">
+                            {tc.argumentsJson || JSON.stringify(tc.args ?? {}, null, 2)}
+                          </pre>
+                          {res && (
+                            <pre className="bg-muted max-h-48 overflow-auto p-2 font-mono text-xs">
+                              {res.text.slice(0, 4000)}
+                            </pre>
+                          )}
+                        </div>
+                      </details>
+                    );
+                  })}
+                  {msg.content.text && <AgentMarkdown text={msg.content.text} />}
                 </div>
               )}
+            </div>
+          ))}
+
+          {(streamingText || liveTools.length > 0) && (
+            <div className="space-y-2">
+              {liveTools.map(tool => (
+                <details key={tool.id} className="bg-card border text-xs">
+                  <summary className="text-muted-foreground flex cursor-pointer items-center gap-2 px-3 py-2">
+                    <span
+                      aria-hidden="true"
+                      className={`size-2 ${
+                        tool.status === "error"
+                          ? "bg-destructive"
+                          : tool.status === "done"
+                            ? "bg-[var(--chart-1)]"
+                            : "animate-pulse bg-muted-foreground"
+                      }`}
+                    />
+                    <span className="font-mono font-medium text-foreground">
+                      {tool.status === "running" ? `Running ${tool.name}…` : tool.name}
+                    </span>
+                  </summary>
+                  <div className="space-y-2 border-t p-3">
+                    {tool.args && (
+                      <pre className="bg-muted max-h-48 overflow-auto p-2 font-mono text-xs">
+                        {JSON.stringify(tool.args, null, 2)}
+                      </pre>
+                    )}
+                    {tool.result && (
+                      <pre className="bg-muted max-h-48 overflow-auto p-2 font-mono text-xs">
+                        {tool.result.slice(0, 4000)}
+                      </pre>
+                    )}
+                  </div>
+                </details>
+              ))}
               {streamingText && <AgentMarkdown text={streamingText} streaming />}
             </div>
           )}
 
           {pendingInputs.map(input => (
-            <PendingInputCard
-              key={input.id}
-              agentId={agentId}
-              agentName={agentName}
-              input={input}
-              onResolved={approved => {
-                if (input.kind === "approval") {
-                  setJustDecided(current => [
-                    ...current.filter(decision => decision.id !== input.id),
-                    { id: input.id, runId: input.runId, toolCallId: input.toolCallId, tool: toolOf(input), approved },
-                  ]);
-                }
-                setPendingInputs(current => current.filter(pending => pending.id !== input.id));
-                void loadSnapshot();
-                // The header's Needs input goes once the agent says so.
-                agentChanged.current?.();
-              }}
-            />
+            <PendingInputCard key={input.id} agentId={agentId} input={input} onResolved={() => void loadSnapshot()} />
           ))}
-
-          {lastFailed && !isRunning && !streamingText && (
-            <Alert variant="destructive">
-              <AlertTriangle />
-              <AlertTitle>The last run failed · {formatDateTime(lastFailed.startedAt)}</AlertTitle>
-              <AlertDescription>{errorLabel(lastFailed.error?.code)}. The run shows the full error and what led to it.</AlertDescription>
-              <AlertAction>
-                <Link
-                  to={`agents/${agentId}/runs?run=${encodeURIComponent(lastFailed.id)}`}
-                  className="text-foreground text-[13px]/5 font-medium whitespace-nowrap underline underline-offset-4"
-                >
-                  Open run
-                </Link>
-              </AlertAction>
-            </Alert>
-          )}
-
-          {working && (
-            <p role="status" className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
-              <span aria-hidden="true" className="bg-chart-1 size-1.5 motion-safe:animate-pulse" />
-              Working…
-              {queuedCount > 0 && <span>· {queuedCount} more queued</span>}
-            </p>
-          )}
-          {!loading && !connected && (
-            <p className="text-muted-foreground text-xs/4">Reconnecting for live updates…</p>
-          )}
         </div>
       </div>
 
+      <p role="status" className="mx-auto w-full max-w-[760px] px-4 py-2 text-xs text-muted-foreground">
+        {statusLine}
+        {queuedCount > 0 ? ` · ${queuedCount} queued` : ""}
+      </p>
+
       <form
-        className="w-full max-w-[720px] shrink-0 pb-1"
+        className="mx-auto w-full max-w-[760px] shrink-0 px-4 pb-3"
         onSubmit={event => {
           event.preventDefault();
           void sendPrompt();
         }}
       >
-        {sendError && <p role="alert" className="text-destructive mb-2 text-[13px]/5">{sendError}</p>}
-        <div className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-card border p-2 transition-shadow">
+        {sendError && <p role="alert" className="text-destructive mb-2 text-sm">{sendError}</p>}
+        <div className="border bg-card p-2 focus-within:ring-1 focus-within:ring-ring">
           {files.length > 0 && (
             <div className="mb-1 flex flex-wrap gap-1 px-1">
               {files.map((file, index) => (
@@ -740,22 +603,20 @@ export function ConsoleAgentChat({
                   type="button"
                   key={`${file.name}-${index}`}
                   disabled={sending}
-                  className="bg-muted hover:bg-accent inline-flex h-6 cursor-pointer items-center gap-1 border px-2 font-mono text-xs transition-colors"
+                  className="bg-muted border px-2 py-0.5 font-mono text-xs"
                   aria-label={`Remove ${file.name}`}
                   onClick={() => setFiles(curr => curr.filter((_, at) => at !== index))}
                 >
-                  {file.name}
-                  <X className="size-3" aria-hidden="true" />
+                  {file.name} ×
                 </button>
               ))}
             </div>
           )}
           <textarea
-            ref={composer}
             disabled={sending}
             aria-label="Message"
             rows={2}
-            className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none md:text-sm/6"
+            className="max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-sm outline-none"
             placeholder="Message the agent…"
             value={draft}
             onChange={event => setDraft(event.target.value)}
@@ -776,34 +637,44 @@ export function ConsoleAgentChat({
               event.target.value = "";
             }}
           />
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1">
             <Button
               type="button"
               variant="ghost"
               size="icon-sm"
               aria-label="Attach files"
-              className="text-muted-foreground hover:text-foreground"
+              title="Attach files (uploads to agent repository)"
               disabled={sending}
               onClick={() => fileInput.current?.click()}
             >
-              <Paperclip />
+              <Paperclip className="size-4" />
             </Button>
-            <div className="flex-1" />
-            {working && (
-              <div className="flex items-center gap-1">
-                <ToggleGroup size="sm" value={[mode]} onValueChange={value => setMode(value[0] as "queue" | "steer")} aria-label="While it's working">
-                  <ToggleGroupItem value="queue">Queue</ToggleGroupItem>
-                  <ToggleGroupItem value="steer">Interrupt</ToggleGroupItem>
-                </ToggleGroup>
-                <InfoTip label="About Queue and Interrupt" side="top" align="end">
-                  Queue waits for the current run to finish. Interrupt sends your message into the run now. Alt+Enter
-                  interrupts from the keyboard.
-                </InfoTip>
-              </div>
+            {isRunning && (
+              <button
+                type="button"
+                aria-pressed={mode === "steer"}
+                title="Send immediately to steer the active run (Alt+Enter)"
+                className="px-2 py-1 text-xs text-muted-foreground aria-pressed:bg-accent aria-pressed:text-foreground"
+                onClick={() => setMode(mode === "queue" ? "steer" : "queue")}
+              >
+                Steer instead
+              </button>
             )}
-            <Button type="submit" size="sm" disabled={sending || !draft.trim()} className={cn(sending && "cursor-progress")}>
-              {sending ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <ArrowUp data-icon="inline-start" />}
-              Send
+            <div className="flex-1" />
+            {isRunning && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Stop"
+                title="Stop agent"
+                onClick={() => void stopRun()}
+              >
+                <Square className="size-4" />
+              </Button>
+            )}
+            <Button size="sm" type="submit" disabled={sending || !draft.trim()}>
+              {sending ? "Sending…" : "Send"}
             </Button>
           </div>
         </div>

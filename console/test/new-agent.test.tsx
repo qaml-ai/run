@@ -35,7 +35,7 @@ async function openNewAgent(name: string, lookup: Response) {
   render(<AgentsPage />);
   await screen.findByRole("link", { name: listed.key });
   fireEvent.click(screen.getByRole("button", { name: "New agent" }));
-  fireEvent.change(screen.getByLabelText("Name"), { target: { value: name } });
+  fireEvent.change(screen.getByLabelText("Key"), { target: { value: name } });
   return { requests, create: screen.getByRole<HTMLButtonElement>("button", { name: "Create agent" }) };
 }
 

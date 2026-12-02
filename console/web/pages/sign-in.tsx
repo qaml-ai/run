@@ -3,7 +3,6 @@ import { Github } from "lucide-react";
 import { PixelButton } from "@/components/ui/pixel-button";
 import { Separator } from "@/components/ui/separator";
 import { AuthLayout } from "@/components/auth-layout";
-import { GoogleMark } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
 import { api, useApi } from "@/lib/api";
 import { Input } from "@/components/ui/input";
@@ -12,24 +11,13 @@ import { startNext } from "@/lib/onboarding";
 import { consoleLoginUrl, signupSource } from "@/lib/signup-source";
 import { PasswordForm, SignUpForm } from "@/pages/password-sign-in";
 
-/**
- * The words for a failed sign-in. The server sends a short sentence ("GitHub sign-in was cancelled"); an identity
- * provider can send a bare code (`access_denied`). Codes never reach the page; sentences end with a period and say
- * what to do next.
- */
-export function signInError(raw: string, { email = false }: { email?: boolean } = {}): string {
-  const text = raw.trim();
-  if (!text) return "";
-  const again = email ? "Try again, or sign in with email." : "Try again.";
-  const provider = (name: string) => (name.toLowerCase() === "github" ? "GitHub" : "Google");
-  const cancelled = /^(github|google) sign-in was cancelled/i.exec(text);
-  if (cancelled) return `${provider(cancelled[1])} sign-in was cancelled. ${again}`;
-  const unavailable = /^(github|google) sign-in is not configured/i.exec(text);
-  if (unavailable) return `${provider(unavailable[1])} sign-in isn't available right now.${email ? " Sign in with email instead." : ""}`;
-  if (/^sign-in expired or was tampered with/i.test(text)) return "Your sign-in expired before it finished. Try again.";
-  if (text === "access_denied") return `Sign-in was cancelled. ${again}`;
-  if (/^[a-z0-9_.-]+$/i.test(text)) return `Sign-in didn't finish. ${again}`;
-  return /[.!?]$/.test(text) ? text : `${text}.`;
+/** Google's "G", in the button's color: the console is monochrome. */
+function GoogleMark({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true" fill="currentColor">
+      <path d="M12 10.2v3.9h5.5c-.2 1.3-1.6 3.9-5.5 3.9-3.3 0-6-2.7-6-6.1s2.7-6.1 6-6.1c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.8 3.3 14.6 2.3 12 2.3 6.6 2.3 2.3 6.6 2.3 12s4.3 9.7 9.7 9.7c5.6 0 9.3-3.9 9.3-9.5 0-.6-.1-1.1-.2-1.6H12z" />
+    </svg>
+  );
 }
 
 type Mode = "signin" | "signup";
@@ -78,24 +66,24 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     }
   }
   const providers = !!(methods.data?.github || methods.data?.google);
-  const error = signInError(new URLSearchParams(location.search).get("error") ?? "", { email: !!methods.data?.password });
+  const error = new URLSearchParams(location.search).get("error") ?? "";
   const shown: Mode = mode;
 
   return (
     <AuthLayout>
       <div className="flex flex-col gap-6">
         <div className="flex flex-col items-center gap-2 text-center">
-          <h1 className="text-xl/7 font-semibold tracking-tight text-balance">
-            {shown === "signup" ? "Create your camelRun account" : "Sign in to camelRun"}
+          <h1 className="text-xl font-semibold tracking-tight">
+            {shown === "signup" ? "Create your camelRun account" : "camelRun"}
           </h1>
-          <p className="text-muted-foreground text-sm/5 text-balance">
-            {shown === "signin"
-              ? "Sign in or create an account to host AI agents that remember."
-              : "Host AI agents that remember, and run them from your code."}
-          </p>
+          {shown === "signin" && (
+            <p className="text-muted-foreground text-sm text-balance">
+              Sign in or create an account to host durable agents.
+            </p>
+          )}
         </div>
 
-        <ErrorAlert error={oauthError || error || undefined} title="Sign-in didn't finish" className="mb-0" />
+        <ErrorAlert error={oauthError || error || undefined} title="Sign-in failed" className="mb-0" />
 
         {needsInvite && (
           <div className="grid gap-1.5">
@@ -104,7 +92,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           </div>
         )}
         {shown === "signup" && !methods.data?.signup && (
-          <p className="text-muted-foreground text-sm/5">Create your account with GitHub or Google.</p>
+          <p className="text-sm text-muted-foreground">Create your account with GitHub or Google using a verified primary email address.</p>
         )}
         {providers && (
           <div className="flex flex-col gap-3">
@@ -137,7 +125,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
             <p className="text-muted-foreground text-center text-xs text-balance">
               {needsInvite
                 ? "New accounts require an operator-issued invite code."
-                : <>New accounts include <span className="font-mono">$1</span> of starter credit, no card needed.</>}
+                : <>New accounts include <span className="font-mono">$1</span> starter credit — no card required.</>}
             </p>
           </div>
         )}
@@ -150,7 +138,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               </div>
             )}
             {shown === "signup" && methods.data?.signup ? (
-              <SignUpForm onSignedIn={onSignedIn} next={next} source={source} secondary={providers} turnstileSiteKey={siteKey} inviteCode={inviteCode} />
+              <SignUpForm onSignedIn={onSignedIn} next={next} source={source} turnstileSiteKey={siteKey} inviteCode={inviteCode} />
             ) : shown === "signin" ? (
               <PasswordForm onSignedIn={onSignedIn} next={next} secondary={providers} turnstileSiteKey={siteKey} />
             ) : null}
@@ -158,7 +146,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               <p className="text-muted-foreground text-center text-sm">
                 {shown === "signin" ? (
                   <>
-                    {providers ? "Prefer email?" : "New to camelRun?"}{" "}
+                    Prefer email?{" "}
                     <button
                       type="button"
                       className="text-foreground underline underline-offset-4"

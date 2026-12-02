@@ -263,15 +263,6 @@ test("capChangeEffect and computeFundingHeadroom name what a cap would refuse", 
     balanceUsd: 0, monthlyCapUsd: 5, monthSpendUsd: 990, todaySpendUsd: 30, trailingDailyUsd: 236, now, tenantId: "tnt_y" });
   assert.equal(internal.status, "warn", "over an alert-only cap is a warning, not a block");
   assert.equal(capChangeEffect(internal, { monthlyCapUsd: 5 }, false, false, now).requiresConfirmation, false);
-  // A cap typed "at" spend that rounds a fraction of a cent above it, with no trailing rate to project from.
-  const fresh = computeFundingHeadroom({
-    tenantId: "tnt_z", billingMode: "prepaid", configuredFirstParty: false, operator: false, hardMonthlyCap: false,
-    balanceUsd: 2, monthlyCapUsd: 1000, monthSpendUsd: 0.160035, todaySpendUsd: 0.160035, trailingDailyUsd: 0, now,
-  });
-  const atSpend = capChangeEffect(fresh, { monthlyCapUsd: 0.1600351 }, false, false, now);
-  assert.equal(atSpend.requiresConfirmation, true, "within a cent of month-to-date spend is at the cap");
-  assert.match(atSpend.message, /at or below this tenant's month-to-date spend/);
-  assert.equal(capChangeEffect(fresh, { monthlyCapUsd: 5 }, false, false, now).requiresConfirmation, false, "real headroom, no rate: no confirm");
 });
 
 test("an agent run refused at admission (before any run row) writes funding_blocked", async t => {

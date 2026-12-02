@@ -1,5 +1,0 @@
-# OpenAI Agents API: network policies enforced, faster session creation
-
-`openai_hosted` environments now honour `network.access`. `disabled` gives the session no egress and `restricted` with `allowed_domains` lets it reach only those hosts, in the sandbox and in `web_search`/`web_fetch`, enforced by the same network policy as native `/v2` agents and the Managed Agents API. Before, both were refused with a 400. `blocked_domains` (a denylist) is still refused. The importer carries an OpenAI session's network policy over.
-
-`POST /openai/v1/agents/sessions` now makes one TenantDO call before it reaches the agent, takes a Durable Object the account keeps ready, and starts the first turn (`input`) in the call that configures the agent. With `stream: true`, `agent.session.created` goes out as soon as the session exists. The response carries a `Server-Timing` header. A first turn that cannot start (for example for lack of credit) now fails the request with its error, and no session is left behind.

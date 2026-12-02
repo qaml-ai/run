@@ -8,7 +8,6 @@
  *   item         → built from the camelRun agent's history, ids `item_<turn>_<n>` (n = position in the turn)
  *   function tool→ camelRun custom tool with `client: true` (parks on a pending input until the tool result arrives)
  */
-import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
@@ -325,66 +324,9 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
 
 export type EnvironmentResource = Json & { type: "none" | "openai_hosted" };
 
-/**
- * An `openai_hosted` environment's `network` → camelRun's network policy (`lib/network-policy.ts`), the one native
- * `/v2` agents and the Managed Agents facade enforce:
- *
- * - `enabled` (or no `network`): unrestricted, no policy.
- * - `disabled`: no hosts. The sandbox reaches nothing, and `web_search`/`web_fetch` return nothing.
- * - `restricted` with `allowed_domains`: those hosts only (an exact name, or `*.example.com` for its subdomains).
- *   `restricted` with no lists allows no host.
- *
- * OpenAI's environment has no package-manager switch, so package registries are not added. `blocked_domains` (a
- * denylist) cannot be expressed as an allowlist and stays a 400.
- */
-export function normalizeEnvironmentNetwork(raw: unknown, param: string): { access: "enabled" | "disabled" | "restricted"; allowed_domains: string[] } {
-  if (raw === undefined || raw === null) return { access: "enabled", allowed_domains: [] };
-  if (!isObj(raw)) throw invalid("`network` must be an object.", param);
-  const access = raw.access ?? "enabled";
-  if (access !== "enabled" && access !== "disabled" && access !== "restricted") {
-    throw invalid("`network.access` must be enabled, disabled or restricted.", `${param}.access`);
-  }
-  const list = (v: unknown, field: string): unknown[] => {
-    if (v === undefined || v === null) return [];
-    if (!Array.isArray(v)) throw invalid(`\`network.${field}\` must be an array of domains.`, `${param}.${field}`);
-    return v;
-  };
-  const allowed = list(raw.allowed_domains, "allowed_domains");
-  const blocked = list(raw.blocked_domains, "blocked_domains");
-  if (blocked.length > 0) {
-    throw unsupported(
-      "`network.blocked_domains` (camelRun's network policy is an allowlist: use `access: restricted` with `allowed_domains`)",
-      `${param}.blocked_domains`,
-    );
-  }
-  if (access !== "restricted" && allowed.length > 0) {
-    throw invalid("`network.allowed_domains` needs `access: restricted`.", `${param}.allowed_domains`);
-  }
-  if (allowed.length > MAX_ALLOWED_HOSTS) {
-    throw invalid(`\`network.allowed_domains\` holds at most ${MAX_ALLOWED_HOSTS} domains.`, `${param}.allowed_domains`);
-  }
-  const hosts: string[] = [];
-  allowed.forEach((h, i) => {
-    const host = normalizeHostPattern(h);
-    if (!host) {
-      throw invalid(
-        `\`network.allowed_domains[${i}]\`: '${String(h).slice(0, 100)}' is not a domain (use 'example.com' or '*.example.com'; no scheme, port, path or IP address).`,
-        `${param}.allowed_domains`,
-      );
-    }
-    if (!hosts.includes(host)) hosts.push(host);
-  });
-  return { access, allowed_domains: hosts };
-}
-
-/** The camelRun network policy of an environment (null: unrestricted). */
-export function environmentNetworkPolicy(env: EnvironmentResource | { type: "none" }): NetworkPolicy | null {
-  if (env.type !== "openai_hosted") return null;
-  const net = (env.network ?? { access: "enabled" }) as Json;
-  if (net.access === "enabled") return null;
-  // Anything but `enabled`, including a value this version does not know, allows no more than its list.
-  return { allowedHosts: net.access === "restricted" && Array.isArray(net.allowed_domains) ? (net.allowed_domains as string[]) : [] };
-}
+const NETWORK_NOTE =
+  "camelRun's sandbox has no egress allowlist: network access is always enabled, so `network.access` " +
+  "'disabled' and 'restricted' (and `allowed_domains`/`blocked_domains`) cannot be honoured";
 
 /** Validates an `openai_hosted` environment's parameters (session `environment` or `POST /agents/environments`). */
 export function normalizeHostedEnvironment(raw: Json, id: string, param: string): EnvironmentResource {
@@ -396,7 +338,12 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string)
   }
   if (raw.environment_template_id !== undefined) throw unsupported("Environment templates", `${param}.environment_template_id`);
   if (isObj(raw.desktop) && raw.desktop.enabled === true) throw unsupported("environment.desktop", `${param}.desktop`);
-  const network = normalizeEnvironmentNetwork(raw.network, `${param}.network`);
+  const net = raw.network;
+  if (net !== undefined && net !== null) {
+    if (!isObj(net)) throw invalid("`network` must be an object.", `${param}.network`);
+    const listed = (Array.isArray(net.allowed_domains) && net.allowed_domains.length > 0) || (Array.isArray(net.blocked_domains) && net.blocked_domains.length > 0);
+    if (net.access !== "enabled" || listed) throw unsupported(NETWORK_NOTE, `${param}.network`);
+  }
   if (raw.container_size !== undefined && raw.container_size !== "small" && raw.container_size !== "medium" && raw.container_size !== "large") {
     throw invalid("Unknown `container_size`.", `${param}.container_size`);
   }
@@ -405,7 +352,7 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string)
     type: "openai_hosted",
     capability_directories: [],
     files: [],
-    network,
+    network: { access: "enabled", allowed_domains: [] },
     packages: { npm: [], python: [], system: [] },
     plugins: [],
     skills: [],
@@ -425,7 +372,6 @@ export interface CamelAgentBody extends Json {
   tools: Json[];
   mcpServers: McpServerSpec[];
   builtins: string[];
-  network?: NetworkPolicy;
 }
 
 const THINKING: Record<string, string> = { none: "off", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh" };
@@ -467,7 +413,6 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   }
   if (cfg.multi_agent.enabled) builtins.add("delegate");
   const effort = cfg.reasoning.effort;
-  const network = environmentNetworkPolicy(environment);
   return {
     model: camelModel(cfg.model),
     instructions: cfg.instructions ?? "",
@@ -475,7 +420,6 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     mcpServers,
     builtins: [...builtins],
     ...(effort ? { thinkingLevel: THINKING[effort] ?? "medium" } : {}),
-    ...(network ? { network } : {}),
   };
 }
 

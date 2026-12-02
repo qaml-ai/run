@@ -1,248 +1,124 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { Check } from "lucide-react";
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
-import { Skeleton } from "@/components/ui/skeleton";
-import { SetupBand } from "@/components/brand";
-import { ErrorAlert } from "@/components/common";
-import { DocsLink } from "@/components/info-tip";
-import { onStarterCredit, STARTER_MODEL } from "@/components/billing-banner";
-import { type AgentSummary, type Billing } from "@/lib/api";
-import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
-import { Link, navigate } from "@/lib/router";
-import { cn } from "@/lib/utils";
-import { CallFromCode, CreateKey, Playground, RunResult, usePlayground } from "./start-code";
+import { useEffect, useState } from "react";
+import { ArrowLeft, Code, Play } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { FirstRunPanel } from "@/components/brand";
+import { LearnMore, PageHeader } from "@/components/common";
+import { formatUsd, type Billing } from "@/lib/api";
+import { startFrom, type Start, type useOnboarding } from "@/lib/onboarding";
+import { Link } from "@/lib/router";
+import { CodePath, Playground, playgroundDescription } from "./start-code";
 
-type StepId = "try" | "key" | "code";
-const ORDER: StepId[] = ["try", "key", "code"];
-/** While step 3 is open and waiting, its steps refresh this often. */
-const WAIT_POLL_MS = 3_000;
+function CreditNeeded({ billing }: { billing?: Billing }) {
+  if (!billing) return null;
+  const starter = Math.max(0, billing.starterCreditUsd ?? 0);
+  const infra = Math.max(0, billing.infraCreditUsd ?? 0);
+  if (billing.balanceUsd > 0 || starter > 0) return null;
+  if (infra > 0) {
+    return (
+      <Alert className="mb-0">
+        <AlertTitle>Starter credit used</AlertTitle>
+        <AlertDescription>
+          Add credit on <Link className="underline underline-offset-4" to="billing">Billing</Link> for platform models, or connect your own key on{" "}
+          <Link className="underline underline-offset-4" to="models">Models &amp; keys</Link> (<span className="font-mono">{formatUsd(infra)}</span> own-key compute credit available).
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  return (
+    <Alert className="mb-0">
+      <AlertTitle>Balance is empty</AlertTitle>
+      <AlertDescription>
+        Add credit on <Link className="underline underline-offset-4" to="billing">Billing</Link> or configure your own provider key on{" "}
+        <Link className="underline underline-offset-4" to="models">Models &amp; keys</Link> to run agents.
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 /**
- * Get started: one task list from "I just signed up" to "my code called an agent". A compact band, then three steps
- * as an accordion with only the current one open. When the code step finishes in this browser session, the page turns
- * into "Your agent is live": what the code ran and three ways on. Any other time a finished account opens the guide,
- * it sees the three steps done and "You're set up."
+ * The console's home for a new account: what camelRun is, then the code path and in-browser playground.
  */
-export function GetStartedPage({ billing, onboarding, reloadBilling }: {
+export function GetStartedPage({
+  billing,
+  onboarding,
+  onBillingChange,
+}: {
   billing?: Billing;
   onboarding: ReturnType<typeof useOnboarding>;
-  /** Reads the credit again (the sidebar's and the playground's cost line), once a playground run has settled. */
-  reloadBilling?: () => unknown;
+  onBillingChange?: () => void;
 }) {
-  // Home shows this page at /console/; its own address is /console/start (?start=code opens step 3).
+  const [start, setStartState] = useState<Start | undefined>(() => startFrom(location.search));
   useEffect(() => {
     if (location.pathname !== "/console/") return;
     history.replaceState(null, "", `/console/start${location.search}`);
     dispatchEvent(new PopStateEvent("popstate"));
   }, []);
-
-  const [apiKey, setApiKey] = useState<string>();
-  const steps = onboarding.code;
-  const done: Record<StepId, boolean> = {
-    try: steps[0].done,
-    key: !!apiKey || steps[1].done,
-    code: steps[2].done,
+  const setStart = (next?: Start) => {
+    history.replaceState(null, "", `/console/start${next ? `?start=${next}` : ""}`);
+    dispatchEvent(new PopStateEvent("popstate"));
+    setStartState(next);
   };
-  const ready = onboarding.loaded || onboarding.failed;
-  const current = ORDER.find(id => !done[id]);
-  const finished = onboarding.loaded && !current;
-  const agent = codeAgent(onboarding.agentList);
-  // The console's own sign-in key isn't one of the account's keys.
-  const tokenCount = userTokens(onboarding.tokenList).length;
-  // The code step finished while this browser session watched it wait, so that run came from the snippet.
-  const live = !!onboarding.live;
-  const fromCode = live || agent?.key === FIRST_AGENT_KEY;
-  const reload = () => void onboarding.reload();
-  const chat = usePlayground({ agents: onboarding.agentList, billing, onRan: reload, onSettled: () => void reloadBilling?.() });
-
-  // Only the current step is open at first (step 3 for ?start=code, none once all are done); people can open any step.
-  const [open, setOpen] = useState<string[]>();
-  useEffect(() => {
-    if (ready && !open) setOpen(startFrom(location.search) ? ["code"] : current ? [current] : []);
-  }, [ready, open, current]);
-  const goTo = (id: StepId) => setOpen([id]);
-  usePoll(onboarding.reload, WAIT_POLL_MS, !!open?.includes("code") && !done.code);
-
-  if (finished && live) return <SetupDone agent={agent} />;
-
-  const index = current ? ORDER.indexOf(current) + 1 : undefined;
-  const loadError = onboarding.tokens.error ?? onboarding.agents.error ?? onboarding.usage.error;
-  const keyLine = apiKey
-    ? "You created a key named Quickstart."
-    : `You have ${tokenCount} API key${tokenCount === 1 ? "" : "s"}.`;
-
-  const items: { id: StepId; title: string; todo: ReactNode; summary: ReactNode; body: ReactNode }[] = [
-    {
-      id: "try",
-      title: "Talk to an agent",
-      todo: billing && onStarterCredit(billing)
-        ? <>Send it a message. It runs on <span className="font-mono">{billing.starterCreditModel ?? STARTER_MODEL}</span>, paid from your starter credit.</>
-        : "Send it a message. No code or setup needed.",
-      summary: <>You talked to an agent called <span className="font-mono">playground</span>.</>,
-      body: <Playground chat={chat} billing={billing} onContinue={() => goTo(done.key ? "code" : "key")} />,
-    },
-    {
-      id: "key",
-      title: "Create an API key",
-      todo: "Your code sends this key with every request. You'll see it once.",
-      summary: keyLine,
-      body: (
-        <CreateKey
-          count={tokenCount}
-          created={apiKey}
-          onCreated={token => {
-            setApiKey(token);
-            void onboarding.tokens.reload();
-          }}
-          onContinue={() => goTo("code")}
+  if (start) {
+    return (
+      <>
+        <Button variant="ghost" size="sm" className="mb-3 -ml-2" onClick={() => setStart(undefined)}>
+          <ArrowLeft />Back to Get started
+        </Button>
+        <PageHeader
+          title="Connect from your code"
+          docs="quickstart"
+          description="Try an agent here first, then run one from your own code against the camelRun v2 API."
         />
-      ),
-    },
-    {
-      id: "code",
-      title: "Call your agent from code",
-      todo: "A few lines of curl, TypeScript or Python, run from your terminal.",
-      summary: !agent
-        ? "Your code ran an agent."
-        : fromCode
-          ? <>Your code ran <span className="font-mono">{agent.key}</span>.</>
-          : <>Your agents have run, most recently <span className="font-mono">{agent.key}</span>.</>,
-      body: <CallFromCode apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} />,
-    },
-  ];
-
-  return (
-    <div className="flex flex-col gap-6">
-      <SetupBand eyebrow={index ? `GET STARTED · STEP ${index} OF 3` : "GET STARTED"} title="Run your first agent">
-        An agent is a conversation that keeps its memory and files between runs. Try one here, then run your own from your code.
-      </SetupBand>
-
-      {onboarding.failed && <ErrorAlert error={loadError} title="Your progress didn't load" className="mb-0" />}
-
-      {!ready ? (
-        <div className="bg-card flex flex-col divide-y border" aria-busy="true">
-          {ORDER.map(id => (
-            <div key={id} className="flex items-start gap-3.5 px-4 py-4 sm:px-5">
-              <Skeleton className="size-6" />
-              <div className="flex flex-1 flex-col gap-2 pt-0.5">
-                <Skeleton className="h-4 w-48" />
-                <Skeleton className="h-3.5 w-72 max-w-full" />
-              </div>
-            </div>
-          ))}
+        <div className="flex flex-col gap-4">
+          <CreditNeeded billing={billing} />
+          <CodePath billing={billing} onboarding={onboarding} onBillingChange={onBillingChange} />
         </div>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {finished && (
-            <p role="status" className="flex items-center gap-2 text-sm/5 font-medium">
-              <Check aria-hidden="true" className="size-4 shrink-0" />
-              You&apos;re set up.
-            </p>
-          )}
-          <Accordion value={open ?? []} onValueChange={value => setOpen(value as string[])} className="bg-card border">
-            {items.map((item, at) => {
-              const state = done[item.id] ? "done" : item.id === current ? "current" : "later";
-              return (
-                <AccordionItem key={item.id} value={item.id} className="px-4 sm:px-5">
-                  <AccordionTrigger className="py-4">
-                    <StepHeading n={at + 1} title={item.title} state={state} line={state === "done" ? item.summary : item.todo} />
-                  </AccordionTrigger>
-                  <AccordionContent className="pb-5 sm:pl-[38px]">{item.body}</AccordionContent>
-                </AccordionItem>
-              );
-            })}
-          </Accordion>
-        </div>
-      )}
-
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
-        {!finished && (
-          <button
-            type="button"
-            className="text-muted-foreground hover:text-foreground decoration-muted-foreground/40 hover:decoration-foreground focus-visible:ring-ring cursor-pointer text-[13px]/5 font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-            onClick={() => {
-              skipSetup();
-              navigate("");
-            }}
-          >
-            Skip setup
-          </button>
-        )}
-        <DocsLink page="quickstart" className="ml-auto" />
-      </div>
-    </div>
-  );
-}
-
-/** A step's row: the numbered box (a check once done), the title, and one line: what to do, or what was done. */
-function StepHeading({ n, title, line, state }: { n: number; title: string; line: ReactNode; state: "done" | "current" | "later" }) {
+      </>
+    );
+  }
   return (
-    <span className="flex min-w-0 flex-1 items-start gap-3.5">
-      <span
-        aria-hidden="true"
-        className={cn(
-          "flex size-6 shrink-0 items-center justify-center border font-mono text-xs",
-          state === "done" && "border-foreground bg-foreground text-background",
-          state === "current" && "border-foreground",
-          state === "later" && "text-muted-foreground",
-        )}
+    <>
+      <FirstRunPanel
+        art="liquid"
+        eyebrow="GET STARTED"
+        title="Durable agents, hosted"
+        action={<LearnMore page="concepts">How camelRun works</LearnMore>}
       >
-        {state === "done" ? <Check className="size-3.5" /> : n}
-      </span>
-      <span className="min-w-0">
-        <span
-          className={cn(
-            "block text-[15px]/6 font-semibold",
-            state === "later" && "text-muted-foreground group-data-panel-open/accordion-trigger:text-foreground",
-          )}
-        >
-          {title}
-          {state === "done" && <span className="sr-only"> (done)</span>}
-        </span>
-        <span className="text-muted-foreground block text-[13px]/5 font-normal">{line}</span>
-      </span>
-    </span>
-  );
-}
-
-/** Where to go once an agent runs from code: three quiet links, each with what it's for. No cards: one action leads. */
-const NEXT: { title: string; text: string; to: string }[] = [
-  { title: "Give it tools", text: "built-ins, your own API, or MCP servers", to: "definitions" },
-  { title: "Connect Telegram, Slack or email", text: "people message your agent where they already are", to: "integrations/channels" },
-  { title: "Watch it run", text: "what's running, what each run did, and what it cost", to: "overview" },
-];
-
-/**
- * The code step finished in this browser session: the band says the agent is live, the result row quotes what the code
- * ran with the page's one primary action, Open agent, and "Next" lists three ways on as plain links.
- */
-function SetupDone({ agent }: { agent?: AgentSummary }) {
-  return (
-    <div className="animate-in fade-in flex flex-col gap-6 duration-150 motion-reduce:animate-none">
-      <SetupBand eyebrow="YOU'RE SET UP" title="Your agent is live">
-        It keeps its conversation and files, so the next run picks up where this one left off.
-      </SetupBand>
-      {agent && (
-        <div role="status" className="bg-card border px-4 py-4 sm:px-5">
-          <RunResult agent={agent} primary />
-        </div>
-      )}
-      <section aria-labelledby="setup-next" className="flex flex-col gap-2">
-        <h2 id="setup-next" className="text-muted-foreground text-[13px]/5 font-medium">Next</h2>
-        <ul className="flex flex-col gap-2">
-          {NEXT.map(item => (
-            <li key={item.to} className="text-sm/5 text-pretty">
-              <Link
-                to={item.to}
-                className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-              >
-                {item.title}
-              </Link>
-              <span className="text-muted-foreground">: {item.text}</span>
-            </li>
-          ))}
-        </ul>
-      </section>
-    </div>
+        camelRun v2 runs your agents on Cloudflare Durable Objects and container sandboxes: the model loop, durable history, Git-backed repositories, and tools. Try one below, or connect from your code.
+      </FirstRunPanel>
+      <div className="mt-4 flex flex-col gap-4">
+        <CreditNeeded billing={billing} />
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2"><Play className="size-4" />Try an agent right now</CardTitle>
+            <CardDescription>{playgroundDescription(billing)}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Playground
+              billing={billing}
+              agents={onboarding.agentList}
+              onRan={() => {
+                void onboarding.agents.reload();
+                void onboarding.usage.reload();
+                onBillingChange?.();
+              }}
+            />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2"><Code className="size-4" />Connect from your code</CardTitle>
+            <CardDescription>
+              Create a tenant API key and run a durable agent from TypeScript, Python, or curl against the camelRun v2 API.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button variant="outline" onClick={() => setStart("code")}>Connect with code</Button>
+          </CardContent>
+        </Card>
+      </div>
+    </>
   );
 }

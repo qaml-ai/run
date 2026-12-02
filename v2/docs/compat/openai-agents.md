@@ -70,7 +70,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | Endpoint | Status | Notes |
 | --- | --- | --- |
 | `POST/GET /agents`, `GET/POST/DELETE /agents/{id}` | Supported | Cursor pages (`after`, `limit` ≤ 100, `order`) |
-| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment`, `input`, `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded). `vault_ids` and `review: auto_review` are 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`) |
+| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment`, `input`, `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded). `vault_ids` and `review: auto_review` are 400 |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options` |
@@ -79,7 +79,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
 | `GET /agents/sessions/{id}/traces`, `/subagents` | Stub | Empty lists. camelRun keeps neither for a session |
-| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id` |
+| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted` with `network.access: enabled` only. Usable as `environment_id` |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` targets only (`new_session` is 400). A manual invocation starts a turn now |
 | `/vaults`, `/vaults/{id}/credentials` | Not supported | 400. Put MCP credentials in `transport.authorization` or `headers`, model keys in camelRun provider keys |
@@ -92,35 +92,10 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
   `connection_origin: environment`, and `web_search.allowed_domains`.
 - **Environment fields:** `self_hosted`, `files`, `plugins`, `skills`, `setup_commands`, `packages`, `env`,
   `capability_directories`, `desktop` and `environment_template_id`.
-- **Network denylists.** `network.blocked_domains`: camelRun's network policy is an allowlist. Use
-  `access: restricted` with `allowed_domains`.
+- **Network policy.** `network.access: disabled | restricted` and `allowed_domains`/`blocked_domains` are rejected:
+  **camelRun's sandbox has no egress allowlist**. Network access is always on, so a policy that limits it cannot be
+  honoured, and the facade says so rather than ignore it.
 - **Input:** `input_image` content (in messages and in tool outputs).
-
-## Network policy
-
-An `openai_hosted` environment's `network` becomes the session agent's camelRun network policy, the same one native
-`/v2` agents (`network: { allowedHosts, packageManagers }`) and the Managed Agents facade enforce
-(`v2/worker/src/lib/network-policy.ts`):
-
-| `network` | camelRun policy |
-| --- | --- |
-| omitted, or `access: enabled` | Unrestricted |
-| `access: disabled` | `{ allowedHosts: [] }`: no egress |
-| `access: restricted`, `allowed_domains: [...]` | `{ allowedHosts: [...] }`: only those hosts |
-| `access: restricted` with no lists | `{ allowedHosts: [] }` |
-| `blocked_domains` (non-empty) | 400 `unsupported_parameter` |
-
-- **The sandbox** (`bash` and the file tools) starts with its internet off. Every HTTP and HTTPS request goes through
-  camelRun's egress gateway, which forwards only allowed hosts. No other protocol, raw IP or public DNS gets out.
-- **`web_search` and `web_fetch`** are held to the same hosts. That is stricter than OpenAI, whose environment policy
-  does not cover its hosted web search.
-- **Domains** are host names: `example.com` matches only itself, `*.example.com` only its subdomains. A scheme, port,
-  path or IP address is a 400. At most 256.
-- **Packages.** OpenAI's environment has no package-manager switch, so package registries are not added. An
-  allowlist that needs `pypi.org` or `registry.npmjs.org` names them.
-- **Fixed per session.** The policy is read once, when the session is created, as at OpenAI.
-- **Import.** `POST /_camelrun/import` carries the policy over and lists it in `warnings`. A policy camelRun cannot
-  express (a denylist) is imported as `access: disabled`: narrower, never wider.
 
 ## Errors
 
@@ -179,7 +154,7 @@ It reads the customer's data through the real API (`OpenAI-Beta: agents=v1`), wi
   Secrets cannot be exported. MCP servers that had credentials are listed in `needs_reentry` too.
 - **Assistants** are reported as not importable: the Assistants API was shut down on 2026-08-26.
 
-Dropped tools and environment settings are listed in `warnings`, and so is each network policy imported.
+Dropped tools, environment settings and network policies are listed in `warnings`.
 
 **The key:**
 
@@ -213,7 +188,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 
 ## Gaps
 
-- **No network denylist:** `blocked_domains` is a 400 (see Network policy).
+- **No egress control** (see above).
 - **Text only:** images in input and tool output are rejected.
 - **No MCP approvals.** OpenAI's MCP tools have no approval setting in this API version, and camelRun never issues
   `mcp_approval_request`, so the approval results are 400.
