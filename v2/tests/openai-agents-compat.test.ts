@@ -271,9 +271,10 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
       assert.equal((err.error as { code?: string }).code, "unsupported_parameter");
       return true;
     });
+    // A denylist cannot be expressed as camelRun's allowlist: refused, never ignored.
     await assert.rejects(
-      agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", network: { access: "disabled" } } }),
-      (err: unknown) => err instanceof OpenAI.BadRequestError && /no egress allowlist/.test(err.message),
+      agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } }),
+      (err: unknown) => err instanceof OpenAI.BadRequestError && (err.error as { code?: string }).code === "unsupported_parameter" && /blocked_domains/.test(err.message),
     );
     await assert.rejects(agents.vaults.list(), (err: unknown) => err instanceof OpenAI.BadRequestError);
     await assert.rejects(agents.retrieve("agent_doesnotexist"), (err: unknown) => {
@@ -283,6 +284,46 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     });
     const anon = new OpenAI({ baseURL: `${base}/openai/v1`, apiKey: "not-a-camelrun-key", maxRetries: 0 });
     await assert.rejects(anon.beta.agents.list(), (err: unknown) => err instanceof OpenAI.AuthenticationError);
+  });
+
+  await t.test("environment network: disabled and restricted become the session agent's enforced network policy", async () => {
+    const policyOf = async (id: string) => {
+      const res = await fetch(`${base}/v2/agents/oai_${id}`, { headers: { authorization: `Bearer ${keyA}` } });
+      assert.equal(res.status, 200, await res.clone().text());
+      return ((await res.json()) as { network?: unknown }).network ?? null;
+    };
+    const hosted = (network: unknown) => ({ type: "openai_hosted", network }) as never;
+    const open = await agents.sessions.create({ agent_id: agentId, environment: hosted({ access: "enabled" }) });
+    assert.equal(await policyOf(open.id), null);
+    const none = await agents.sessions.create({ agent_id: agentId, environment: hosted({ access: "disabled" }) });
+    assert.deepEqual(await policyOf(none.id), { allowedHosts: [] });
+    assert.deepEqual((none.environment as { network?: unknown }).network, { access: "disabled", allowed_domains: [] });
+    const some = await agents.sessions.create({
+      agent_id: agentId,
+      environment: hosted({ access: "restricted", allowed_domains: ["Earthquake.USGS.gov", "*.example.com", "earthquake.usgs.gov"] }),
+    });
+    assert.deepEqual(await policyOf(some.id), { allowedHosts: ["*.example.com", "earthquake.usgs.gov"] });
+    assert.deepEqual((some.environment as { network?: unknown }).network, { access: "restricted", allowed_domains: ["earthquake.usgs.gov", "*.example.com"] });
+    const empty = await agents.sessions.create({ agent_id: agentId, environment: hosted({ access: "restricted" }) });
+    assert.deepEqual(await policyOf(empty.id), { allowedHosts: [] });
+    // A stored environment keeps its policy for every session that names it.
+    const env = await agents.environments.create({ environment: { type: "openai_hosted", network: { access: "restricted", allowed_domains: ["pypi.org"] } } } as never);
+    const onEnv = await agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", environment_id: env.id } as never });
+    assert.deepEqual(await policyOf(onEnv.id), { allowedHosts: ["pypi.org"] });
+    // Bad policies are 400s naming the field.
+    for (const [network, param] of [
+      [{ access: "enabled", allowed_domains: ["example.com"] }, "environment.network.allowed_domains"],
+      [{ access: "restricted", allowed_domains: ["https://example.com/x"] }, "environment.network.allowed_domains"],
+      [{ access: "restricted", allowed_domains: ["10.0.0.1"] }, "environment.network.allowed_domains"],
+      [{ access: "sometimes" }, "environment.network.access"],
+    ] as const) {
+      await assert.rejects(agents.sessions.create({ agent_id: agentId, environment: hosted(network) }), (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.equal((err.error as { param?: string }).param, param, JSON.stringify(network));
+        return true;
+      });
+    }
+    for (const s of [open, none, some, empty, onEnv]) await agents.sessions.delete(s.id);
   });
 
   await t.test("sessions: create with input, wait for idle, items and turns", async () => {
@@ -360,6 +401,57 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.match(result.output_text, /Streamed hello/);
     const s = await agents.sessions.retrieve(result.session_id);
     assert.equal(s.status, "idle");
+  });
+
+  await t.test("sessions.create hot path: one authorize step, ordered events, spend limit, errors in order", async () => {
+    const post = (body: unknown, key = keyA, raw?: string) =>
+      fetch(`${base}/openai/v1/agents/sessions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: raw ?? JSON.stringify(body),
+      });
+    // No input: authorize (key, agent, spare), prepare (TenantDO), init (AgentDO). Nothing is read back.
+    const plain = await post({ agent_id: agentId, environment: { type: "none" }, spend_control: { limit: 3 } });
+    assert.equal(plain.status, 200, await plain.clone().text());
+    assert.match(plain.headers.get("server-timing") ?? "", /^authorize;dur=\d+, prepare;dur=\d+, init;dur=\d+, state;dur=\d+$/);
+    const s1 = (await plain.json()) as { id: string; status: string };
+    assert.equal(s1.status, "idle");
+    assert.equal((await agents.sessions.retrieve(s1.id)).id, s1.id);
+    // With input and a spend limit: the first turn starts in the same AgentDO call, with the session's limit.
+    const withInput = await post({ agent_id: agentId, environment: { type: "none" }, input: "Hot path hello", spend_control: { limit: 2.5 } });
+    assert.equal(withInput.status, 200, await withInput.clone().text());
+    const s2 = (await withInput.json()) as { id: string; status: string };
+    assert.ok(["in_progress", "idle"].includes(s2.status), s2.status);
+    const runs = (await (await fetch(`${base}/v2/agents/oai_${s2.id}/runs`, { headers: { authorization: `Bearer ${keyA}` } })).json()) as { runs: Array<{ id: string }> };
+    assert.equal(runs.runs.length, 1);
+    // Streamed: agent.session.created first, then the turn, then idle and [DONE].
+    const streamed = await post({ agent_id: agentId, environment: { type: "none" }, input: "Hot stream hello", stream: true });
+    assert.equal(streamed.status, 200);
+    assert.match(streamed.headers.get("server-timing") ?? "", /^authorize;dur=\d+, prepare;dur=\d+, init;dur=\d+$/);
+    const text = await streamed.text();
+    const types = text.split("\n").filter((l) => l.startsWith("data: {")).map((l) => (JSON.parse(l.slice(6)) as { type: string }).type);
+    assert.equal(types[0], "agent.session.created", types.join(","));
+    // (The mock model answers at once, possibly before the stream's socket opens: then there are no deltas, and the
+    // message arrives whole in item.added/item.done.)
+    for (const want of ["agent.session.turn.created", "agent.session.turn.in_progress", "agent.session.turn.completed", "agent.session.idle"]) {
+      assert.ok(types.includes(want), `${want} in ${types.join(",")}`);
+    }
+    assert.ok(types.indexOf("agent.session.turn.created") < types.indexOf("agent.session.turn.in_progress"));
+    assert.ok(types.indexOf("agent.session.turn.in_progress") < types.indexOf("agent.session.turn.completed"));
+    assert.match(text, /Hot stream hello/);
+    assert.ok(text.trimEnd().endsWith("data: [DONE]"));
+    // Errors keep their order: the key before the body, the body before the agent.
+    assert.equal((await post(null, "cr_live_not-a-key", "{not json")).status, 401);
+    assert.equal((await post(null, keyA, "{not json")).status, 400);
+    assert.equal((await post({ agent_id: "agent_missing", environment: { type: "none" } })).status, 404);
+    assert.equal((await post({ agent_id: agentId, environment: { type: "openai_hosted", environment_id: "env_missing" } })).status, 404);
+    // Another tenant's agent is not found.
+    assert.equal((await post({ agent_id: agentId, environment: { type: "none" } }, keyB)).status, 404);
+    // The spare agent objects are not sessions.
+    const listed: string[] = [];
+    for await (const s of agents.sessions.list()) listed.push(s.id);
+    assert.ok(listed.every((id) => id.startsWith("sess_")), listed.join(","));
+    for (const id of [s1.id, s2.id]) await agents.sessions.delete(id);
   });
 
   await t.test("events.stream emits the turn lifecycle with no replay", async () => {
@@ -454,7 +546,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.ok(report.needs_reentry.some((r) => r.object === "mcp_server" && r.server_label === "crm"));
     assert.equal(report.assistants.importable, false);
     assert.ok(report.warnings.some((w) => w.includes("computer_use")));
-    assert.ok(report.warnings.some((w) => w.includes("egress allowlist")));
+    assert.ok(report.warnings.some((w) => w.includes("network access 'restricted' to 1 domain(s) is enforced")), JSON.stringify(report.warnings));
 
     const imported = await agents.retrieve("agent_imported01");
     assert.equal(imported.name, "Imported helper");

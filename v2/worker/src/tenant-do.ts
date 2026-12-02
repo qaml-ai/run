@@ -3481,7 +3481,7 @@ export class TenantDO extends DurableObject<Env> {
     preacquireRunId?: string;
     /**
      * A compat document written in the same transaction as the index row (a Managed Agents session), with the
-     * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
+     * resolved agent id at `agentIdField` (`field` or `field.sub`). Refused (409) unless the agent is new.
      */
     compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
   }): Promise<{
@@ -3650,7 +3650,12 @@ export class TenantDO extends DurableObject<Env> {
       if (params.compatPut) {
         if (!created) throw new ApiError(409, "agent_exists", `Agent '${params.key}' already exists`);
         const c = params.compatPut;
-        this.compatPutSync(c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
+        // `agentIdField` is a top-level field (`camelAgentId`) or one level down (`camel.agentId`).
+        const [field, sub] = c.agentIdField.split(".", 2) as [string, string | undefined];
+        const doc = sub === undefined
+          ? { ...c.doc, [field]: agentId }
+          : { ...c.doc, [field]: { ...((c.doc[field] ?? {}) as Record<string, unknown>), [sub]: agentId } };
+        this.compatPutSync(c.namespace, c.id, doc, c.parent);
       }
 
       let slotAcquired = false;
