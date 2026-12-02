@@ -1,4 +1,6 @@
 import { seedOpenRouterPrices } from "../../worker/src/pi/openrouter-prices.ts";
+import { getAgentStub } from "../../worker/src/agent-do.ts";
+import { getTenantStub } from "../../worker/src/tenant-rpc.ts";
 import { requestsDefaultModel } from "../../worker/src/starter-credit.ts";
 import runtime, { AgentDO as CurrentAgentDO, TenantDO as CurrentTenantDO } from "../../worker/src/index.ts";
 import type { Env, StartRunHints } from "../../worker/src/types.ts";
@@ -25,7 +27,9 @@ export class TenantDO extends CurrentTenantDO {
 
   override async getProfile() {
     await this.ctx.storage.put("profileCalls", ((await this.ctx.storage.get<number>("profileCalls")) ?? 0) + 1);
-    return super.getProfile();
+    const profile = await super.getProfile();
+    if (profile && this.skew === "old-tenant") delete profile.effectiveDefaultModel;
+    return profile;
   }
 
   override async acquireSlot(...args: Parameters<CurrentTenantDO["acquireSlot"]>) {
@@ -90,6 +94,7 @@ export class TenantDO extends CurrentTenantDO {
     if (this.skew === "old-tenant") {
       delete prep.defaultModel;
       delete prep.effectiveModel;
+      delete prep.followsDefault;
     }
     return { ...prep, prefetchedProvider: await this.oldPrefetch(prep.agentId, prep.prefetchedProvider) };
   }
@@ -142,6 +147,20 @@ export class AgentDO extends CurrentAgentDO {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const { pathname, searchParams } = new URL(request.url);
+    if (pathname.startsWith("/_test/old-worker/") && request.method === "POST") {
+      const tenantId = pathname.slice("/_test/old-worker/".length);
+      const tenant = getTenantStub(env, tenantId);
+      const key = "rollback";
+      const prep = await tenant.authorizeAndPrepareAgent({
+        key, input: {}, credKind: "admin", candidateAgentId: "agt_rollback", candidateTokenHash: "fixture",
+        candidateSealedToken: "fixture", defaultModel: env.DEFAULT_MODEL!,
+      });
+      // This is main's upsert: an old Worker only knows about the initialModel argument.
+      const result = await getAgentStub(env, prep.agentId).initAgent({
+        id: prep.agentId, key, tenantId, initialModel: prep.model,
+      });
+      return Response.json({ prepared: prep.model, stored: result.config.model, followsDefault: prep.followsDefault });
+    }
     if (pathname.startsWith("/_test/observations/")) {
       const tenant = env.TENANT_DO.getByName(pathname.slice("/_test/observations/".length));
       const fixture = tenant as typeof tenant & Pick<TenantDO, "observation">;

@@ -1360,6 +1360,7 @@ async function getAgentTarget(
     agentId: prep.agentId,
     balanceUsd: prep.balanceUsd,
     modelIndexUpdates: prep.modelIndexUpdates,
+    defaultModel: prep.defaultModel,
     stub: getAgentStub(env, prep.agentId),
   };
 }
@@ -1534,8 +1535,7 @@ export async function upsertKeyedAgent(
   }
 
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
-  const followsDefault = requestsDefaultModel(prep.model);
-  const model = followsDefault ? prep.effectiveModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : prep.model;
+  const { model, followsDefault } = prep;
   try {
     initResult = await agentStub.initAgent(
       {
@@ -1649,7 +1649,7 @@ export async function upsertKeyedAgent(
     }
   }
 
-  const snapshot = await correctDefaultModelSnapshot(tenantStub, prep.model, initResult.config);
+  const snapshot = followsDefault ? await correctDefaultModelSnapshot(tenantStub, initResult.config) : undefined;
   return {
     body: {
       id: prep.agentId,
@@ -1672,6 +1672,16 @@ app.get("/v2/agents", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, "agent:read");
   const tenant = getTenantStub(c.env, auth.tenantId);
+  const { limit, cursor, order, prefix, definitionId } = c.req.query();
+  if (limit !== undefined || cursor !== undefined) {
+    if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)) || Number(limit) < 1)) {
+      throw new ApiError(400, "invalid_request", "limit must be a positive integer");
+    }
+    if (order !== undefined && order !== "id" && order !== "recent") {
+      throw new ApiError(400, "invalid_request", "order must be id or recent");
+    }
+    return c.json(await tenant.listAgents({ limit: limit === undefined ? undefined : Math.min(200, Number(limit)), cursor, order, prefix, definitionId }));
+  }
   try {
     return c.json(await tenant.listAgentsView());
   } catch (error) {
@@ -1681,13 +1691,14 @@ app.get("/v2/agents", async (c) => {
 });
 
 app.get("/v2/agents/:idOrKey", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
+  const { stub, defaultModel } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
   // MCP and webhook tool headers are write-only: agent tokens with agent:read are handed to browsers.
-  return c.json(redactAgentConfigFields(await stub.getState() as unknown as Record<string, unknown>));
+  const { followsDefault, ...state } = await stub.getState(defaultModel);
+  return c.json(redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model }));
 });
 
 app.patch("/v2/agents/:idOrKey/model", async (c) => {
-  const { auth, stub, modelIndexUpdates } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
+  const { auth, stub, modelIndexUpdates, defaultModel } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
   const body = await c.req.json().catch(() => null) as { model?: unknown; expectedModel?: unknown; keyScope?: unknown } | null;
   if (typeof body?.model !== "string" || !body.model.trim() ||
       typeof body.expectedModel !== "string" || !body.expectedModel.trim()) {
@@ -1701,7 +1712,7 @@ app.patch("/v2/agents/:idOrKey/model", async (c) => {
   }
   const followsDefault = requestsDefaultModel(body.model);
   const model = followsDefault
-    ? (await getTenantStub(c.env, auth.tenantId).getMe()).defaultModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+    ? defaultModel ?? (await getTenantStub(c.env, auth.tenantId).getMe()).defaultModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
     : body.model.trim();
   return c.json(await stub.updateModelIfIdle(
     model,

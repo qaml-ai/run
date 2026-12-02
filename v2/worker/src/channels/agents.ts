@@ -1,7 +1,7 @@
 import { getAgentStub } from "../agent-do.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
-import { DEFAULT_MODEL_ID } from "../pi/models.ts";
+import { concreteModelId } from "../pi/models.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import { getTenantStub } from "../tenant-do.ts";
@@ -58,10 +58,13 @@ export async function ensureChannelAgent(
   }
   const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
   const followsDefault = requestsDefaultModel(config.model);
-  const mergedModel = followsDefault ? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : config.model!;
-  const indexedModel = followsDefault ? "camelrun/default" : mergedModel;
   const mergedInstructions = config.instructions ?? `Channel agent for ${channel.name}.`;
   const existing = await tenantStub.resolveAgent(agentKey);
+  const adoptDefault = followsDefault && existing?.model !== "camelrun/default";
+  let model = config.model;
+  if (followsDefault) {
+    model = adoptDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : undefined;
+  }
   // Files tools provision a workspace lazily. Keep it on later deliveries unless the channel or definition
   // explicitly selects (or clears) a repo.
   const repoId = config.repoId !== undefined ? config.repoId : existing?.repoId ?? null;
@@ -73,7 +76,8 @@ export async function ensureChannelAgent(
     const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
     const sealedToken = await sealSecret(token, vaultSecret(env));
     await tenantStub.upsertAgentIndex({
-      id: agentId, key: agentKey, tokenHash, sealedToken, model: indexedModel, repoId, branch, definitionSlug: channel.definition,
+      id: agentId, key: agentKey, tokenHash, sealedToken, repoId, branch, definitionSlug: channel.definition,
+      model: followsDefault ? "camelrun/default" : config.model!, keyScope: config.keyScope,
     });
   } else {
     await tenantStub.updateAgentRepo(agentId, repoId, branch);
@@ -83,8 +87,9 @@ export async function ensureChannelAgent(
     id: agentId,
     tenantId: channel.tenantId,
     key: agentKey,
-    model: mergedModel,
-    followsDefault,
+    model,
+    followsDefault: adoptDefault,
+    defaultModel: adoptDefault ? model : undefined,
     thinkingLevel: config.thinkingLevel ?? null,
     keyScope: config.keyScope ?? null,
     instructions: mergedInstructions,
@@ -106,6 +111,6 @@ export async function ensureChannelAgent(
     dreaming: { enabled: config.dreaming?.enabled ?? false, idleSeconds: config.dreaming?.idleSeconds ?? 3600 },
     ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
   });
-  if (!existing) await correctDefaultModelSnapshot(tenantStub, indexedModel, result.config);
+  if (adoptDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
   return { agentId, created: !existing };
 }

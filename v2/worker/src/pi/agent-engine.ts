@@ -461,6 +461,7 @@ export class PiAgentEngine {
 
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
+  private modelsNeedRefresh = false;
   private currentModelId!: string; // Installed together with currentModels, before the harness opens.
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
   // Workflow tool steps may run while this agent also has a parked or running model turn.
@@ -543,7 +544,7 @@ export class PiAgentEngine {
       onCrashLoop: (strikes) => host.failRunsForCrashLoop(strikes),
       open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
-        if (!this.currentModels) {
+        if (!this.currentModels || this.modelsNeedRefresh) {
           await this.refreshModels(cfg);
         }
 
@@ -620,6 +621,7 @@ export class PiAgentEngine {
 
   async ensureStarted(): Promise<void> {
     if (!this.harness.isOpen()) await this.harness.pi();
+    else if (this.modelsNeedRefresh) await this.refreshModels(this.host.getConfig());
     // If the DO was evicted mid-run and woken by its pi wake alarm, rehydrate the active run tracker
     // so post-eviction billing, spend limits, outputSchema, and terminal settlement continue.
     const tracker = this.activeTracker ?? this.getOrRehydrateActiveTracker();
@@ -1064,7 +1066,7 @@ export class PiAgentEngine {
 
   private async recordVmBillableMs(billableMs: number, standaloneByok?: boolean, standaloneModel?: string): Promise<void> {
     if (!Number.isFinite(billableMs) || billableMs <= 0) return;
-    const tracker = standaloneModel ? null : this.toolTracker();
+    const tracker = this.getOrRehydrateActiveTracker();
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
     if (tracker?.needsLegacyDefault) await this.pinLegacyModel(tracker, cfg);
@@ -2207,9 +2209,12 @@ export class PiAgentEngine {
   }
 
   async assertRunAdmission(cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {
-    cfg = await this.resolveDefaultConfig(cfg, hints?.defaultModel);
+    // Channel deliveries have no prepare RPC. Read their default and admission balance together.
+    const profile = requestsDefaultModel(cfg.model) && !hints?.defaultModel && !hints?.prefetchedBilling
+      ? await getTenantStub(this.host.env, cfg.tenantId).getProfile() : undefined;
+    cfg = await this.resolveDefaultConfig(cfg, hints?.defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel);
     if (isMockModel(cfg.model)) return;
-    const billing = hints?.prefetchedBilling ?? await getTenantStub(this.host.env, cfg.tenantId).getProfile();
+    const billing = hints?.prefetchedBilling ?? profile ?? await getTenantStub(this.host.env, cfg.tenantId).getProfile();
     try {
       assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
     } catch (error) {
@@ -2244,10 +2249,8 @@ export class PiAgentEngine {
     return resolved;
   }
 
-  private async assertVmComputeCredits(cfg: AgentConfig, insideActiveRun = false) {
-    const tracker = insideActiveRun ? this.getOrRehydrateActiveTracker() : null;
-    if (tracker?.needsLegacyDefault) await this.pinLegacyModel(tracker, cfg);
-    cfg = tracker ? { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope } : await this.resolveDefaultConfig(cfg);
+  private async assertVmComputeCredits(cfg: AgentConfig) {
+    cfg = await this.resolveDefaultConfig(cfg);
     const { isByok } = await resolveTenantByokProvider(
       this.host.env,
       cfg.tenantId,
@@ -2760,6 +2763,7 @@ export class PiAgentEngine {
       onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
     });
     this.currentModelId = cfg.model;
+    this.modelsNeedRefresh = false;
   }
 
   private async buildUserInputWithFiles(
@@ -4779,16 +4783,9 @@ export class PiAgentEngine {
     });
   }
 
-  async syncModelChange(cfg: AgentConfig): Promise<void> {
-    if (!this.rootReady && !this.hasPiRootConversation()) return;
-    cfg = await this.resolveDefaultConfig(cfg);
-    await this.ensureStarted();
-    await this.refreshModels(cfg);
-    const modelRef = parsePiModelRef(cfg.model, this.host.env);
-    await this.harness.setModel({
-      provider: modelRef.provider,
-      id: modelRef.modelId,
-    });
+  invalidateModel(): void {
+    // Keep the installed registry usable by in-flight compaction. The next start rebuilds it.
+    this.modelsNeedRefresh = true;
     this.lastAppliedAgentConfigFp = "";
   }
 
@@ -4837,18 +4834,17 @@ export class PiAgentEngine {
   async executeBashStep(
     command: string,
     opts?: Record<string, unknown>,
-    insideActiveRun = false,
   ): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
     const cfg = this.host.getConfig();
     if (!(cfg.builtins ?? []).includes("bash")) {
       throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
     }
-    const { isByok, model } = await this.assertVmComputeCredits(cfg, insideActiveRun);
+    const { isByok, model } = await this.assertVmComputeCredits(cfg);
     const pendingSettlements: Promise<void>[] = [];
     let recordedBillableMs = 0;
     const execEnv = this.buildExecutionEnv({
       standaloneByok: isByok,
-      standaloneModel: insideActiveRun ? undefined : model,
+      standaloneModel: model,
       onStandaloneSettlement: (p) => pendingSettlements.push(p),
       onBillableMs: (ms) => {
         recordedBillableMs += ms;
@@ -4934,11 +4930,11 @@ export class PiAgentEngine {
     if (customSpec?.client && !customSpec.url) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
     }
-    const vmBilling = toolName === "bash" ? await this.assertVmComputeCredits(cfg, insideActiveRun) : undefined;
+    const vmBilling = toolName === "bash" ? await this.assertVmComputeCredits(cfg) : undefined;
     const pendingSettlements: Promise<void>[] = [];
     const execEnv = this.buildExecutionEnv({
       standaloneByok: vmBilling?.isByok,
-      standaloneModel: insideActiveRun ? undefined : vmBilling?.model,
+      standaloneModel: vmBilling?.model,
       onStandaloneSettlement: (p) => pendingSettlements.push(p),
     });
     const fakeApi = {

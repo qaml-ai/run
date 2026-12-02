@@ -128,6 +128,7 @@ interface AgentListEntry {
 }
 
 interface AgentListOptions {
+  order?: "recent" | "id";
   limit?: number;
   cursor?: string;
   prefix?: string;
@@ -1218,21 +1219,38 @@ export class TenantDO extends DurableObject<Env> {
     ).one().total);
   }
 
+  private starterOnly(profile: TenantProfile, starterCreditUsd: number) {
+    return profile.balanceUsd <= 0 && starterCreditUsd > 0 && profile.billingMode !== "internal" && !platformCreditReserve(this.env, profile.id);
+  }
+
   private starterModelSettings(profile: TenantProfile, workerDefault = this.env.DEFAULT_MODEL) {
     const starter = this.readStarterCredit();
     const starterCreditUsd = starter?.remainingUsd ?? 0;
     const starterCreditModel = starter?.allowedModel ?? STARTER_CREDIT_MODEL;
     const platformDefaultModel = expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
-    const starterOnly = profile.balanceUsd <= 0 && starterCreditUsd > 0 && profile.billingMode !== "internal" && !platformCreditReserve(this.env, profile.id);
     const defaultModel = profile.defaultModel
       ? expandModelAlias(profile.defaultModel, { DEFAULT_MODEL: workerDefault })
-      : starterOnly ? starterCreditModel : platformDefaultModel;
+      : this.starterOnly(profile, starterCreditUsd) ? starterCreditModel : platformDefaultModel;
     return { starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel: profile.defaultModel, platformDefaultModel };
   }
 
   async getSettings() {
-    const settings = this.starterModelSettings(this.requireProfile());
+    const profile = this.requireProfile();
+    const settings = this.starterModelSettings(profile);
+    const starterOnly = this.starterOnly(profile, settings.starterCreditUsd);
+    const defaultModelBlockedByStarterCredit = starterOnly && settings.accountDefaultModel !== null &&
+      settings.defaultModel !== settings.starterCreditModel &&
+      !this.findSealedProviderRow(getProviderLookupCandidates(this.env, settings.defaultModel).candidates);
+    const agents = this.ctx.storage.sql.exec<{ followDefault: number; ownModel: number; ownModelInKeySet: number }>(
+      `SELECT COUNT(*) FILTER (WHERE model = 'camelrun/default') AS followDefault,
+              COUNT(*) FILTER (WHERE model <> 'camelrun/default') AS ownModel,
+              COUNT(*) FILTER (WHERE model <> 'camelrun/default' AND key_scope IS NOT NULL) AS ownModelInKeySet
+       FROM agents_index`,
+    ).one();
     return {
+      agents,
+      defaultModelBlockedByStarterCredit,
+      ...(starterOnly && { starterCreditModel: settings.starterCreditModel }),
       defaultModel: settings.accountDefaultModel,
       platformDefaultModel: settings.platformDefaultModel,
       effectiveDefaultModel: settings.defaultModel,
@@ -1278,13 +1296,23 @@ export class TenantDO extends DurableObject<Env> {
 
   async getProfile(): Promise<(TenantProfile & PlatformBilling & {
     defaultModel: string;
+    effectiveDefaultModel?: string;
     starterCreditModel: string;
     accountDefaultModel?: string | null;
     platformDefaultModel?: string;
   }) | null> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
-    return profile && { ...profile, ...this.starterModelSettings(profile), monthSpendUsd: this.getMonthSpendUsd() };
+    if (!profile) return null;
+    const settings = this.starterModelSettings(profile);
+    return {
+      ...profile,
+      ...settings,
+      // A rolled-back Decisions Worker uses this field for its starter/platform routing.
+      defaultModel: this.starterOnly(profile, settings.starterCreditUsd) ? settings.starterCreditModel : settings.platformDefaultModel,
+      effectiveDefaultModel: settings.defaultModel,
+      monthSpendUsd: this.getMonthSpendUsd(),
+    };
   }
 
   private abuseControls(): TenantAbuseControls {
@@ -3637,6 +3665,7 @@ export class TenantDO extends DurableObject<Env> {
     canReceiveAgentToken: boolean;
     sealedToken?: string;
     effectiveModel?: string;
+    followsDefault?: true;
     defaultModel?: string;
     model: string;
     keyScope: string | null;
@@ -3721,8 +3750,9 @@ export class TenantDO extends DurableObject<Env> {
       const sealedToken = existing?.sealedToken ?? params.candidateSealedToken;
 
       const requestedModel = params.input.model ?? defCfg?.model ?? existing?.model;
-      const model = requestsDefaultModel(requestedModel) ? "camelrun/default" : requestedModel!;
-      const concrete = model === "camelrun/default" ? settings.defaultModel : concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+      const followsDefault = requestsDefaultModel(requestedModel);
+      const model = followsDefault ? settings.defaultModel : requestedModel!;
+      const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
       const keyScope =
         params.input.keyScope !== undefined
           ? (params.input.keyScope?.trim() || null)
@@ -3785,7 +3815,7 @@ export class TenantDO extends DurableObject<Env> {
         params.key,
         tokenHash,
         sealedToken,
-        model,
+        followsDefault ? "camelrun/default" : model,
         keyScope,
         repoId,
         branch,
@@ -3817,6 +3847,7 @@ export class TenantDO extends DurableObject<Env> {
         agentId,
         sealedToken,
         model,
+        followsDefault,
         keyScope,
         repoId,
         lineage,
@@ -3854,6 +3885,7 @@ export class TenantDO extends DurableObject<Env> {
       effectiveModel: txResult.concrete,
       defaultModel: settings.defaultModel,
       model: txResult.model,
+      ...(txResult.followsDefault && { followsDefault: true }),
       keyScope: txResult.keyScope,
       repoId: txResult.repoId,
       lineage: txResult.lineage,
@@ -4011,6 +4043,7 @@ export class TenantDO extends DurableObject<Env> {
     tokenHash: string;
     sealedToken: string;
     model: string;
+    keyScope?: string | null;
     repoId: string | null;
     branch: string;
     definitionSlug: string | null;
@@ -4018,10 +4051,11 @@ export class TenantDO extends DurableObject<Env> {
     this.requireProfile();
     const now = Date.now();
     this.ctx.storage.sql.exec(
-      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, repo_id, branch, definition_slug, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model,
+         key_scope = CASE WHEN ?11 THEN excluded.key_scope ELSE agents_index.key_scope END,
          repo_id = excluded.repo_id,
          branch = excluded.branch,
          definition_slug = COALESCE(excluded.definition_slug, agents_index.definition_slug),
@@ -4031,10 +4065,12 @@ export class TenantDO extends DurableObject<Env> {
       entry.tokenHash,
       entry.sealedToken,
       entry.model,
+      entry.keyScope?.trim() || null,
       entry.repoId,
       entry.branch,
       entry.definitionSlug,
       now,
+      entry.keyScope === undefined ? 0 : 1,
     );
   }
 
@@ -4189,12 +4225,13 @@ export class TenantDO extends DurableObject<Env> {
       .one();
     const total = Number(totalRow.cnt ?? 0);
 
+    const order = opts.order === "id" ? "id ASC" : "updated_at DESC, id DESC";
     const pageParams = [...params, limit, offset];
     const limitIdx = params.length + 1;
     const offsetIdx = params.length + 2;
     const rows = this.ctx.storage.sql
       .exec<AgentIndexRow>(
-        `SELECT * FROM agents_index ${whereSql} ORDER BY updated_at DESC, id DESC LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`,
+        `SELECT * FROM agents_index ${whereSql} ORDER BY ${order} LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`,
         ...pageParams,
       )
       .toArray();

@@ -3,7 +3,7 @@ import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
-  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentSummary,
+  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
@@ -198,6 +198,16 @@ export class CamelRun {
     },
   };
 
+  private listAgents(): Promise<AgentSummary[]>;
+  private listAgents(options: ListAgentsOptions): Promise<AgentListPage>;
+  private async listAgents(options?: ListAgentsOptions): Promise<AgentSummary[] | AgentListPage> {
+    if (options) {
+      const query = buildQuery({ ...options, limit: options.limit ?? 50 });
+      return this.requestJson("GET", `/v2/agents${query}`);
+    }
+    return unwrapList<AgentSummary>(await this.requestJson("GET", "/v2/agents"), "agents");
+  }
+
   readonly agents = {
     upsert: async (key: string, config: AgentConfig): Promise<AgentHandle> => {
       const localTools = (config.tools ?? []).filter(isLocalTool);
@@ -216,7 +226,7 @@ export class CamelRun {
       if (options?.tools && options.tools.length > 0) await handle.ensureToolSession();
       return handle;
     },
-    list: async (): Promise<AgentSummary[]> => unwrapList<AgentSummary>(await this.requestJson("GET", "/v2/agents"), "agents"),
+    list: this.listAgents.bind(this),
     delete: (idOrKey: string): Promise<{ deleted: boolean }> => {
       for (const h of this.activeHandles) {
         if (h.id === idOrKey || h.key === idOrKey) { h.close(); this.activeHandles.delete(h); }

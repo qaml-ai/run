@@ -361,15 +361,20 @@ Standard error envelope:
   `/v2/me`. Today one: the account default model (V2-L15).
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6.1-terra",
-    "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true }
+    "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
+    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 } }
   ```
-  `defaultModel: null` follows the platform default. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
+  `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
+  credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
+  the default, those with a model of their own, and how many of those use a model key set. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
   left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
   set does not count); `camelrun/fast` and `camelrun/strong` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
   `GET /v2/models`), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
   default stops working later (its key removed, the model retired), `GET` says so with `defaultModelAvailable: false`
   and `defaultModelUnavailableReason`, and runs on it fail with their usual code; nothing falls back to another model.
+  On an account with only starter credit, a default that credit doesn't pay for (and no key of the account's own for
+  its provider) is `defaultModelUnavailableReason: "starter_credit_only"`; `PATCH` still accepts it.
   The default applies to agents that follow it and to `POST /v2/runs` and `POST /v2/runs/text` without a `model`; not
   to `/v2/decisions`, which keeps its own default.
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
@@ -469,7 +474,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     then the platform default (V2-L15). `effectiveModel` is the concrete model it runs on now. A change of the default
     applies from each following agent's next run; a run under way or paused for input keeps its model. An agent made
     before the account default existed keeps the model it stored; `PATCH /v2/agents/:idOrKey/model` with
-    `{ "model": "camelrun/default", "expectedModel": "<its model>" }` makes it follow the default.
+    `{ "model": "camelrun/default", "expectedModel": "<its model>" }` makes it follow the default. An agent with a key
+    scope follows only if its scope holds a key for the default's provider (a scope never falls back to the account's
+    or camelRun's keys): otherwise `409 model_unavailable` with `unavailableReason: "no_tenant_key"`. The change is
+    stored at once and applies from the agent's next run.
   - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
     effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
     its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
@@ -519,7 +527,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     run has `error: { code, providerError? }`, the run's error code (`providerError` only with `model_error`).
     `failures24h` is `{ runs, agents }`: the account's failed runs in the last 24 hours and how many agents they came
     from. `running` still means the agent holds a concurrency slot. Each agent also has `effectiveModel` (the concrete
-    model it runs on now; `model` is `camelrun/default` for one that follows the account default) and `keyScope`. An agent reports from its first run after this
+    model it runs on now; `model` is `camelrun/default` for one that follows the account default) and `keyScope`.
+    The list holds the 200 most recently active agents; `?limit=<1-200>&cursor=<nextCursor>` pages through every agent
+    instead (`{ agents, nextCursor?, total }`), and `&order=id` keeps the order stable while agents run. An agent reports from its first run after this
     change, with no backfill: until then `latestRun` is `null`. Reports go through the agent's durable outbox, so
     `latestRun` can trail the run by a few seconds. While a release rolls out, the list can come without
     `failures24h` and the three new fields.

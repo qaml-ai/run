@@ -653,7 +653,7 @@ async function startPreparedAgentRun(
     } else {
       const profile = await tenantStub.getProfile();
       balanceUsd = profile?.balanceUsd;
-      defaultModel = profile?.defaultModel;
+      defaultModel = profile?.effectiveDefaultModel ?? profile?.defaultModel;
     }
     const stub = getAgentStub(env, entry.id);
     try {
@@ -1501,8 +1501,8 @@ function createTenantMcpServer(
     readAnn,
     async ({ agent }) => {
       const { stub } = await resolveAgentOrThrow(agent);
-      const state = await stub.getState();
-      return redactAgentConfigFields(state as unknown as Record<string, unknown>);
+      const { followsDefault, ...state } = await stub.getState();
+      return redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model });
     },
     { scope: "agent:read" },
   );
@@ -1558,7 +1558,7 @@ function createTenantMcpServer(
         agentId: string;
         tenantId: string;
         model: string;
-        effectiveModel?: string;
+        followsDefault?: boolean;
         defaultModel?: string;
         repoId: string | null;
         lineage: string | null;
@@ -1580,12 +1580,10 @@ function createTenantMcpServer(
         const created = !existing;
         const agentId = existing?.id ?? candidateAgentId;
         const requestedModel = input.model ?? defCfg?.model ?? existing?.model;
-        const model = requestsDefaultModel(requestedModel)
-          ? "camelrun/default"
-          : requestedModel!;
-        const effectiveModel = model === "camelrun/default"
+        const followsDefault = requestsDefaultModel(requestedModel);
+        const model = followsDefault
           ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
-          : model;
+          : requestedModel!;
         const repoId =
           input.repoId !== undefined
             ? input.repoId
@@ -1601,7 +1599,8 @@ function createTenantMcpServer(
           key: trimmedKey,
           tokenHash: existing?.tokenHash ?? minted.tokenHash,
           sealedToken: existing?.sealedToken ?? candidateSealedToken,
-          model,
+          model: followsDefault ? "camelrun/default" : model,
+          keyScope: input.keyScope !== undefined ? input.keyScope : defCfg?.keyScope,
           repoId,
           branch,
           definitionSlug: input.definition ?? existing?.definition ?? null,
@@ -1610,7 +1609,8 @@ function createTenantMcpServer(
           agentId,
           tenantId,
           model,
-          effectiveModel,
+          followsDefault,
+          defaultModel: followsDefault ? model : undefined,
           repoId,
           lineage,
           branch,
@@ -1653,8 +1653,7 @@ function createTenantMcpServer(
             }
           : undefined;
 
-      const followsDefault = requestsDefaultModel(prep.model);
-      const model = followsDefault ? prep.effectiveModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : prep.model;
+      const { model, followsDefault } = prep;
       const initResult = await getAgentStub(env, prep.agentId).initAgent({
         id: prep.agentId,
         tenantId: prep.tenantId,
@@ -1664,7 +1663,7 @@ function createTenantMcpServer(
           input.keyScope !== undefined ? input.keyScope?.trim() || null : defCfg?.keyScope,
         initialModel: model,
         followsDefault,
-        defaultModel: prep.defaultModel ?? prep.effectiveModel,
+        defaultModel: prep.defaultModel,
         instructions: input.instructions ?? defCfg?.instructions,
         ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
@@ -1690,7 +1689,7 @@ function createTenantMcpServer(
               : undefined,
         dreaming: dreamingCfg,
       });
-      await correctDefaultModelSnapshot(tenantStub, prep.model, initResult.config);
+      if (followsDefault) await correctDefaultModelSnapshot(tenantStub, initResult.config);
 
       return {
         id: prep.agentId,

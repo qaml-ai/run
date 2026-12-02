@@ -485,6 +485,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
           key: "chatgpt-helper",
           model: "mock/echo",
           instructions: "Helpful OAuth agent",
+          keyScope: "oauth-keys",
         },
       },
     },
@@ -493,6 +494,11 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.equal(upsertRes.status, 200);
   const upsertMsg = await readMcpJson(upsertRes);
   assert.equal(upsertMsg?.result?.isError, undefined, JSON.stringify(upsertMsg));
+
+  const listed = await readMcpJson(await postMcp("/mcp", {
+    jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "list_agents", arguments: { prefix: "chatgpt-helper" } },
+  }, tokens.access_token));
+  assert.equal(JSON.parse(listed?.result?.content[0].text).agents[0].keyScope, "oauth-keys");
 
   const sendRes = await postMcp(
     "/mcp",

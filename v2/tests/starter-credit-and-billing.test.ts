@@ -21,9 +21,10 @@ const { default: app, AgentDO, SignupGuardDO, TenantDO, VoiceCallDO } = await im
 const { handleSpeechRequest } = await import("../worker/src/media.ts");
 const { hashPassword, mintTenantApiKey, sealSecret, sha256Hex } = await import("../worker/src/crypto.ts");
 const { seedOpenRouterPrices, resetOpenRouterPriceCache } = await import("../worker/src/pi/openrouter-prices.ts");
+const { PiHarnessHost } = await import("../worker/src/pi/harness-host.ts");
 const { CamelRun } = await import("../sdk/src/index.ts");
 const { ensureChannelAgent } = await import("../worker/src/channels/agents.ts");
-const { AgentDO: SkewAgentDO } = await import("./fixtures/byok-prefetch-skew-worker.ts");
+const { default: skewWorker, AgentDO: SkewAgentDO } = await import("./fixtures/byok-prefetch-skew-worker.ts");
 const { deliverDueSettlements, enqueueSettlement, SETTLEMENT_OUTBOX_SCHEMA } = await import("../worker/src/pi/settlement-outbox.ts");
 const { executeStatelessRun } = await import("../worker/src/stateless-run.ts");
 const { runDecisionClassifier } = await import("../worker/src/decisions.ts");
@@ -151,6 +152,7 @@ test("account settings validate account-wide availability and override starter c
   const initial = {
     defaultModel: null, platformDefaultModel: env.DEFAULT_MODEL,
     effectiveDefaultModel: STARTER_CREDIT_MODEL, defaultModelAvailable: true,
+    starterCreditModel: STARTER_CREDIT_MODEL, agents: { followDefault: 0, ownModel: 0, ownModelInKeySet: 0 },
   };
   assert.deepEqual(await sdk.settings.get(), initial);
   const readKey = await mintTenantApiKey("test");
@@ -178,25 +180,135 @@ test("account settings validate account-wide availability and override starter c
   const set = await sdk.settings.update({ defaultModel: " camelrun/fast " });
   assert.deepEqual(set, { ...initial, defaultModel: "camelrun/fast", effectiveDefaultModel: "openrouter/meta/muse-ember" });
   assert.deepEqual(await (await request({ unused: 1 })).json(), set);
-  for (const view of [await sdk.me(), await tenant.getProfile(), await tenant.getBillingSummary()]) {
+  for (const view of [await sdk.me(), await tenant.getBillingSummary()]) {
     assert.equal(view?.defaultModel, set.effectiveDefaultModel);
     assert.equal(view?.accountDefaultModel, set.defaultModel);
     assert.equal(view?.platformDefaultModel, initial.platformDefaultModel);
   }
+  const profile = await tenant.getProfile();
+  assert.equal(profile?.defaultModel, STARTER_CREDIT_MODEL, "old Decisions Workers read the starter model here");
+  assert.equal(profile?.effectiveDefaultModel, set.effectiveDefaultModel);
   await tenant.deleteProvider("openrouter");
-  assert.deepEqual(await sdk.settings.get(), { ...set, defaultModelAvailable: false, defaultModelUnavailableReason: "platform_key_missing" });
+  assert.deepEqual(await sdk.settings.get(), { ...set, defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" });
+  // A platform key makes this selectable. Only the starter model can use the remaining credit.
+  const cashModel = await sdk.settings.update({ defaultModel: "openai/gpt-4o" });
+  assert.equal(cashModel.defaultModelUnavailableReason, "starter_credit_only");
+  assert.equal(cashModel.defaultModelAvailable, false);
+  assert.deepEqual(await sdk.settings.get(), cashModel);
   assert.deepEqual(await sdk.settings.update({ defaultModel: null }), initial);
   await settle("exhaust-starter", 1);
   assert.equal((await sdk.settings.get()).effectiveDefaultModel, initial.platformDefaultModel);
   const catalog = t.mock.method(tenant, "listProviders", async () => { throw new Error("catalog unavailable"); });
   assert.deepEqual(await sdk.settings.get(), {
-    defaultModel: null, effectiveDefaultModel: initial.platformDefaultModel, platformDefaultModel: initial.platformDefaultModel,
+    defaultModel: null, effectiveDefaultModel: initial.platformDefaultModel, platformDefaultModel: initial.platformDefaultModel, agents: initial.agents,
   });
   catalog.mock.restore();
   env.CAMELFS_BACKEND = "cloudflare";
   await invalid({ defaultModel: "mock/test" }, "mock_model_disabled");
   env.ALLOW_MOCK_MODELS = "1";
   assert.equal((await sdk.settings.update({ defaultModel: "mock/test" })).defaultModelAvailable, true);
+});
+
+test("a rolled-back Worker passes a concrete initialModel to an old AgentDO", async t => {
+  const { env, tenant, ctx } = await setup(t, 5);
+  await tenant.updateSettings({ defaultModel: "mock/account" });
+  bindTestAgents(t, env, () => true);
+  const response = await skewWorker.fetch(new Request("https://test/_test/old-worker/test", { method: "POST" }), env, ctx as unknown as ExecutionContext);
+  assert.deepEqual(await response.json(), { prepared: "mock/account", stored: "mock/account", followsDefault: true });
+  assert.equal((await tenant.resolveAgent("rollback"))?.model, "camelrun/default");
+});
+
+test("index upserts preserve the key scope for an older caller and honor an explicit clear", async t => {
+  const { tenant } = await setup(t);
+  const entry = { id: "child", key: "child", tokenHash: "hash", sealedToken: "sealed", model: "mock/child",
+    repoId: null, branch: "main", definitionSlug: null };
+  await tenant.upsertAgentIndex({ ...entry, keyScope: "first" });
+  await tenant.upsertAgentIndex(entry);
+  assert.equal((await tenant.resolveAgent(entry.id))?.keyScope, "first");
+  await tenant.upsertAgentIndex({ ...entry, keyScope: "second" });
+  assert.equal((await tenant.resolveAgent(entry.id))?.keyScope, "second");
+  await tenant.upsertAgentIndex({ ...entry, keyScope: null });
+  assert.equal((await tenant.resolveAgent(entry.id))?.keyScope, null);
+});
+
+test("settings count all agents and REST pages by id while updated_at changes", async t => {
+  const { db, env, tenant, ctx } = await setup(t, 5);
+  env.DEFAULT_MODEL = "mock/platform";
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const sdk = new CamelRun({ apiKey: key.token, baseUrl: "https://test",
+    fetch: async (input, init) => app.fetch(new Request(input, init), env, ctx as unknown as ExecutionContext) });
+  t.after(() => sdk.close());
+  const ids = Array.from({ length: 207 }, (_, n) => `agent-${String(n).padStart(3, "0")}`);
+  const insert = db.prepare(`INSERT INTO agents_index
+    (id, agent_key, token_hash, sealed_token, model, key_scope, branch, definition_slug, created_at, updated_at)
+    VALUES (?, ?, ?, 'sealed', ?, ?, 'main', ?, 0, ?)`);
+  ids.forEach((id, n) => insert.run(id, id, id, n % 3 ? "mock/own" : "camelrun/default",
+    n % 3 !== 2 ? "customer" : null, n === 206 ? "last" : null, n));
+  assert.deepEqual((await sdk.settings.get()).agents, { followDefault: 69, ownModel: 138, ownModelInKeySet: 69 });
+  assert.equal((await sdk.agents.list()).length, 200);
+  assert.equal((await sdk.agents.list({ limit: 1 })).agents[0]?.id, ids.at(-1));
+  const first = await sdk.agents.list({ limit: 300, order: "id" });
+  assert.equal(first.total, 207);
+  assert.equal(first.agents.length, 200);
+  assert.equal(first.agents[1]?.keyScope, "customer");
+  assert.ok(first.nextCursor);
+  db.prepare("UPDATE agents_index SET updated_at = 999 WHERE id = ?").run(ids[0]);
+  const last = await sdk.agents.list({ cursor: first.nextCursor, order: "id" });
+  assert.equal(last.nextCursor, undefined);
+  assert.equal(last.total, 207);
+  assert.deepEqual([...first.agents, ...last.agents].map(a => a.id), ids);
+  const filtered = await sdk.agents.list({ prefix: "agent-2", definitionId: "last", order: "id" });
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.agents[0]?.id, ids.at(-1));
+});
+
+test("idle model PATCH checks the agent's scope and only calls the tenant for authorization, keys and index sync", async t => {
+  const { db, env, tenant, ctx } = await setup(t, 5);
+  env.ALLOW_DEV_VAULT_SECRET = "1";
+  const { get, states } = bindTestAgents(t, env);
+  const key = await mintTenantApiKey("test");
+  await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+  const request = (path: string, method: string, body: unknown) => app.fetch(new Request("https://test/v2/agents/" + path, {
+    method, headers: { authorization: `Bearer ${key.token}`, "content-type": "application/json" }, body: JSON.stringify(body),
+  }), env, ctx as unknown as ExecutionContext);
+  const { id } = await (await request("switch", "PUT", { model: "mock/before" })).json() as { id: string };
+  await get(id).startRun({ prompt: "initialize a conversation", wait: true });
+  const state = states.get(id)!;
+  await state.drain();
+  // A hibernated harness has a persisted root. PATCH must leave it closed.
+  const cold = new AgentDO(state.ctx, env);
+  env.AGENT_DO = { idFromName: (id: string) => id, get: () => cold } as unknown as Env["AGENT_DO"];
+  const pi = t.mock.method(PiHarnessHost.prototype, "pi");
+  const methods: string[] = [];
+  const counted = new Proxy(tenant, { get(target, property) {
+    const value = Reflect.get(target, property, target);
+    if (typeof value !== "function") return value;
+    return (...args: unknown[]) => { methods.push(String(property)); return Reflect.apply(value, target, args); };
+  } });
+  env.TENANT_DO = { idFromName: (id: string) => id, get: () => counted } as unknown as Env["TENANT_DO"];
+  const patch = (model: string, expectedModel: string, keyScope?: string | null) =>
+    request("switch/model", "PATCH", { model, expectedModel, keyScope });
+  const alias = "camelrun/default";
+  await tenant.updateSettings({ defaultModel: "mock/after" });
+  assert.equal((await patch(alias, "mock/before")).status, 200);
+  assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "updateAgentModel"]);
+  assert.equal((await patch("mock/scoped", alias, "customer")).status, 200);
+  assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "updateAgentModel"]);
+  db.prepare("UPDATE agents_index SET key_scope = NULL WHERE id = ?").run(id);
+  await tenant.updateSettings({ defaultModel: "openai/gpt-4o" });
+  const refused = await patch(alias, "mock/scoped");
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: { code: "model_unavailable", unavailableReason: "no_tenant_key",
+    message: "Model key set 'customer' has no openai key, so this agent can't follow the account default (openai/gpt-4o)." } });
+  assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "listProviders"]);
+  await tenant.setProviderSecret("openai-responses", "fixture", undefined, undefined, { scope: "customer" });
+  assert.equal((await patch(alias, "mock/scoped")).status, 200);
+  assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "listProviders", "updateAgentModel"]);
+  assert.equal(pi.mock.callCount(), 0);
+  await tenant.updateSettings({ defaultModel: "mock/after" });
+  assert.match((await cold.startRun({ prompt: "hello", wait: true })).text!, /mock\/after/);
+  await state.drain();
 });
 
 test("stateless routes reuse the leased default and fall back to the profile with an old slot result", async t => {
@@ -323,7 +435,7 @@ test("default model uses and settles the account or scoped key, and refuses a re
       body: JSON.stringify({ model: "camelrun/default", expectedModel: "camelrun/default", keyScope }),
     }), env, state.ctx as unknown as ExecutionContext);
     assert.equal(response.status, 200);
-    getMe.mock.resetCalls(); // Updating an idle conversation can resolve the default outside the run.
+    assert.equal(getMe.mock.callCount(), 0);
   };
   for (const [keyScope, expected] of [[null, "account"], ["customer", "scoped"]] as const) {
     if (keyScope) await client.agents.upsert("follows", { queue: { mode: "batch", windowMs: 10 } });
@@ -458,7 +570,7 @@ test("forked and delegated children inherit their parent's default across AgentD
       await tenant.updateSettings({ defaultModel: concrete });
       const { states, get } = bindTestAgents(t, env, id => oldChild && id !== "parent");
       const parent = get("parent");
-      await parent.initAgent({ tenantId: "test", id: "parent", key: "parent", model: concrete, followsDefault: true, builtins: ["delegate"] });
+      await parent.initAgent({ tenantId: "test", id: "parent", key: "parent", model: concrete, followsDefault: true, keyScope: "parent-keys", builtins: ["delegate"] });
       await parent.forkAgent({ key: "fork", forkRepo: false });
       const run = await parent.startRun({ prompt: 'Start a child [CALL:spawn_agent {"prompt":"hello","key":"delegated"}]', wait: true });
       assert.equal(run.status, "completed", JSON.stringify(run.error));
@@ -468,7 +580,10 @@ test("forked and delegated children inherit their parent's default across AgentD
         assert.ok(indexed, key);
         const expected = oldChild ? concrete : "camelrun/default";
         assert.equal(indexed.model, expected, key);
-        assert.equal((await get(indexed.id).getState()).model, expected, key);
+        assert.equal(indexed.keyScope, "parent-keys", key);
+        const state = await get(indexed.id).getState();
+        assert.equal(state.model, concrete, key);
+        assert.equal(Boolean(state.followsDefault), !oldChild, key);
       }
     });
   }
@@ -688,7 +803,9 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
     const stored = async (key: string, model = expected) => {
       const entry = await tenant.resolveAgent(key);
       assert.equal(entry?.model, model, key + " index");
-      assert.equal((await get(entry!.id).getState()).model, model, key + " config");
+      const state = await get(entry!.id).getState();
+      assert.equal(state.model, model === "camelrun/default" ? STARTER_CREDIT_MODEL : model, key + " config");
+      assert.equal(Boolean(state.followsDefault), model === "camelrun/default", key);
     };
 
     const mcpKey = `mcp-${version}`;
@@ -716,7 +833,11 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
 
     const channelKey = `channel-${version}`;
     await ensureChannelAgent(env, channel, channelKey);
-    await stored(channelKey, version === "current" ? "camelrun/default" : platform);
+    await stored(channelKey);
+    const getMe = t.mock.method(tenant, "getMe");
+    await ensureChannelAgent(env, channel, channelKey);
+    assert.equal(getMe.mock.callCount(), version === "current" ? 0 : 1);
+    getMe.mock.restore();
     const agent = get((await tenant.resolveAgent(restKey))!.id);
     const run = await agent.startRun({ prompt: "hello", wait: true });
     assert.equal(run.status, "completed", JSON.stringify(run.error));

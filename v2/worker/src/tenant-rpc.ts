@@ -87,8 +87,8 @@ export function getTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string): Rp
 }
 
 /** An older AgentDO ignores followsDefault and stores the concrete fallback. Keep its index entry in sync. */
-export async function correctDefaultModelSnapshot(tenant: RpcStub<TenantDO>, indexedModel: string, stored: AgentConfig) {
-  if (indexedModel === "camelrun/default" && stored.model !== indexedModel) {
+export async function correctDefaultModelSnapshot(tenant: RpcStub<TenantDO>, stored: AgentConfig) {
+  if (stored.model !== "camelrun/default") {
     await tenant.updateAgentModel(stored.id, stored.model, stored.updatedAt, stored.keyScope ?? null);
     return stored.model;
   }

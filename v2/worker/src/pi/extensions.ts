@@ -2160,14 +2160,11 @@ async function upsertChildAgent(
       tokenHash,
       sealedToken,
       model: indexedModel,
+      keyScope: opts.keyScope,
       repoId: opts.repoId,
       branch: opts.branch,
       definitionSlug: opts.definitionSlug ?? null,
     });
-    const normalizedKeyScope = opts.keyScope?.trim() || null;
-    if (normalizedKeyScope && typeof tenantStub.updateAgentModel === "function") {
-      await tenantStub.updateAgentModel(id, indexedModel, Date.now(), normalizedKeyScope);
-    }
   }
 
   const result = await getAgentStub(env, id).initAgent({
@@ -2199,7 +2196,7 @@ async function upsertChildAgent(
     lineage: opts.lineage,
     branch: opts.branch,
   });
-  if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, indexedModel, result.config);
+  if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
 
   return { id, key };
 }

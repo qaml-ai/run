@@ -24,7 +24,7 @@ import {
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
-import { concreteModelId } from "./pi/models.ts";
+import { concreteModelId, getProviderLookupCandidates } from "./pi/models.ts";
 import {
   deliverDueSettlements,
   closeRunAgentSegmentSql,
@@ -3137,9 +3137,25 @@ export class AgentDO extends DurableObject<Env> {
     followsDefault?: boolean,
   ): Promise<{ model: string; keyScope?: string | null; changed: boolean }> {
     this.ensureSql();
-    const cfg = this.requireConfig();
+    let cfg = this.requireConfig();
     const model = followsDefault ? "camelrun/default" : concreteModel;
     const nextScope = keyScope !== undefined ? (keyScope?.trim() || null) : (cfg.keyScope ?? null);
+    if (followsDefault && nextScope) {
+      const lookup = getProviderLookupCandidates(this.env, concreteModel, nextScope);
+      if (!lookup.isMock) {
+        const providers = await getTenantStub(this.env, cfg.tenantId).listProviders(nextScope);
+        // Another update or run may have arrived during the lookup. Check against the live config below.
+        cfg = this.requireConfig();
+        if (keyScope === undefined && cfg.keyScope !== nextScope) {
+          throw new ApiError(409, "model_changed", "The agent model key set changed");
+        }
+        if (!providers.some(({ provider }) => lookup.candidates.includes(provider))) {
+          throw new ApiError(409, "model_unavailable",
+            `Model key set '${nextScope}' has no ${lookup.explicitProvider ?? lookup.candidates[0]} key, so this agent can't follow the account default (${concreteModel}).`,
+            { unavailableReason: "no_tenant_key" });
+        }
+      }
+    }
     if (cfg.model === model && (cfg.keyScope ?? null) === nextScope) {
       await this.syncIndexedModel(cfg);
       return { model, ...(nextScope ? { keyScope: nextScope } : {}), changed: false };
@@ -3156,7 +3172,7 @@ export class AgentDO extends DurableObject<Env> {
     }
     const updated: AgentConfig = { ...cfg, model, keyScope: nextScope, updatedAt: Date.now() };
     this.writeConfig(updated);
-    await this.ensurePiEngine().syncModelChange(updated);
+    this.piEngine?.invalidateModel();
     await this.syncIndexedModel(updated);
     return { model, ...(nextScope ? { keyScope: nextScope } : {}), changed: true };
   }
@@ -3372,8 +3388,9 @@ export class AgentDO extends DurableObject<Env> {
     };
   }
 
-  async getState(): Promise<
+  async getState(defaultModel?: string): Promise<
     AgentConfig & {
+      followsDefault?: true;
       status: "running" | "idle";
       activeRunId: string | null;
       messageCount: number;
@@ -3391,7 +3408,9 @@ export class AgentDO extends DurableObject<Env> {
       key: cfg.key,
       tenantId: cfg.tenantId,
       engine: "pi",
-      model: cfg.model,
+      // Older Workers use model for image capability checks. New configuration views use the follow flag.
+      model: cfg.model === "camelrun/default" ? (await this.ensurePiEngine().resolveDefaultConfig(cfg, defaultModel)).model : cfg.model,
+      ...(cfg.model === "camelrun/default" && { followsDefault: true }),
       ...(cfg.thinkingLevel !== undefined ? { thinkingLevel: cfg.thinkingLevel } : {}),
       keyScope: cfg.keyScope ?? null,
       instructions: cfg.instructions,
@@ -3898,6 +3917,7 @@ export class AgentDO extends DurableObject<Env> {
       tokenHash,
       sealedToken,
       model: sourceCfg.model,
+      keyScope: sourceCfg.keyScope,
       repoId: forkedRepoId,
       branch: forkedBranch,
       definitionSlug: sourceCfg.definition ?? null,
@@ -3940,7 +3960,7 @@ export class AgentDO extends DurableObject<Env> {
         page: { first, last: true },
       });
       if (followsDefault && !seeded.followsDefault) {
-        await correctDefaultModelSnapshot(tenantStub, sourceCfg.model, forkedConfig);
+        await correctDefaultModelSnapshot(tenantStub, forkedConfig);
       }
     } catch (error) {
       // A half-seeded child must not be served: it carries `fork_seeding` until its last page
@@ -4214,7 +4234,7 @@ export class AgentDO extends DurableObject<Env> {
             output: run.output,
           };
         },
-        runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts, insideActiveRun),
+        runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
         runCommitStep: (msg) => engine.executeCommitStep(msg),
         runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun),
       },

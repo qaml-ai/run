@@ -562,7 +562,7 @@ describe("F5: webhook/channel SSRF protection, no-redirect, and signed-only repl
         return channels.get(id) ?? null;
       },
       async resolveAgent() {
-        return { id: "agt_ch01", key: "ch_agent", repoId: null, branch: "refs/heads/main" };
+        return { id: "agt_ch01", key: "ch_agent", model: "camelrun/default", repoId: null, branch: "refs/heads/main" };
       },
       async updateAgentRepo() {},
     };

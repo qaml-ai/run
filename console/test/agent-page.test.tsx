@@ -115,6 +115,10 @@ function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", ov
     if (path === `${agentApi}/schedules`) return json({ schedules });
     if (path === "/console/v2/models") return json([]);
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
+    // The research model key set holds no Azure key: it can't run the account default.
+    if (path === "/console/v2/models?include=unavailable&keyScope=research") {
+      return json([{ id: "azure/gpt-6.1-terra", provider: "azure", modelId: "gpt-6.1-terra", input: ["text"], cost: { input: 1, output: 2 }, available: false, unavailableReason: "scope_excludes_platform" }]);
+    }
     return json({});
   }));
 
@@ -304,6 +308,14 @@ describe("AgentPage", () => {
     // The header names the model it runs on, not the alias.
     expect(screen.getAllByText("azure/gpt-6.1-terra").length).toBeGreaterThan(0);
     expect(screen.queryByText("camelrun/default")).toBeNull();
+  });
+
+  it("doesn't offer the account default to an agent whose model key set can't run it, and says why", async () => {
+    renderAgentPage("/settings", "idle", { keyScope: "research" });
+
+    const line = await screen.findByText(/^Has a model of its own\. Its model key set/);
+    expect(line.textContent).toBe("Has a model of its own. Its model key set research has no Azure key, so it can't use the account default (azure/gpt-6.1-terra).");
+    expect(screen.queryByRole("button", { name: /^Use account default/ })).toBeNull();
   });
 
   it("switches an agent with its own model to the account default on Save", async () => {
