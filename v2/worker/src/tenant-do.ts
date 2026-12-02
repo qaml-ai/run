@@ -5073,6 +5073,22 @@ export class TenantDO extends DurableObject<Env> {
     return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
   }
 
+  /** Pairing in the ChannelDO names the owner; it is kept here so updates and a fresh ChannelDO know it. */
+  async setChannelOwner(channelId: string, owner: string | null): Promise<void> {
+    this.requireProfile();
+    const row = this.readChannelRow(channelId);
+    if (!row?.adapter_json) return;
+    const json = JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf>;
+    json.access = { ...json.access, ...(owner ? { owner } : {}) };
+    if (!owner) delete json.access.owner;
+    this.ctx.storage.sql.exec(`UPDATE channels SET adapter_json = ?2 WHERE id = ?1`, channelId, JSON.stringify(json));
+  }
+
+  async setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> {
+    this.requireProfile();
+    this.ctx.storage.sql.exec(`UPDATE channels SET status = ?2, status_reason = ?3 WHERE id = ?1 AND adapter IS NOT NULL`, channelId, status, reason);
+  }
+
   /**
    * #1388: whether this TenantDO stores a channel's agent. The Worker asks before it creates or changes a channel with
    * `agent`, so a TenantDO still on older code (up to a day after a deploy) refuses instead of dropping the field and
@@ -5104,22 +5120,6 @@ export class TenantDO extends DurableObject<Env> {
     }
     const updated = this.readChannelRow(channelId)!;
     return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
-  }
-
-  /** Pairing in the ChannelDO names the owner; it is kept here so updates and a fresh ChannelDO know it. */
-  async setChannelOwner(channelId: string, owner: string | null): Promise<void> {
-    this.requireProfile();
-    const row = this.readChannelRow(channelId);
-    if (!row?.adapter_json) return;
-    const json = JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf>;
-    json.access = { ...json.access, ...(owner ? { owner } : {}) };
-    if (!owner) delete json.access.owner;
-    this.ctx.storage.sql.exec(`UPDATE channels SET adapter_json = ?2 WHERE id = ?1`, channelId, JSON.stringify(json));
-  }
-
-  async setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> {
-    this.requireProfile();
-    this.ctx.storage.sql.exec(`UPDATE channels SET status = ?2, status_reason = ?3 WHERE id = ?1 AND adapter IS NOT NULL`, channelId, status, reason);
   }
 
   async deleteChannel(channelId: string): Promise<boolean> {
