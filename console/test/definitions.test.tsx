@@ -156,6 +156,20 @@ it("counts agents that use the definition in its row", async () => {
   expect(await within(row).findByRole("cell", { name: "2 agents" })).toBeTruthy();
 });
 
+it("omits the channel test agent from Used by while keeping the real conversation and channel", async () => {
+  const conversation = "ch_ch_support_t_42___03b45fe980";
+  renderDefinitions({
+    agents: [
+      { id: "agt_test", key: "ch_ch_support_console-test_012345abcd", definition: "support" },
+      { id: "agt_chat", key: conversation, definition: "support" },
+    ],
+    channels: [{ id: "ch_support", name: "Support bot", kind: "telegram", definition: "support" }],
+  });
+  const row = within(await screen.findByRole("row", { name: /support/ }));
+  const cell = await row.findByRole("cell", { name: new RegExp(conversation + ".*1 channel") });
+  expect(within(cell).getByRole("link", { name: conversation }).getAttribute("href")).toBe("/console/agents/agt_chat");
+});
+
 it("links the one agent that uses it and counts the channels that answer with it, from one list request each", async () => {
   const fetch = renderDefinitions({
     agents: [{ id: "agt_a", key: "support-agent", definition: "support" }],

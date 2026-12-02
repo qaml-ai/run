@@ -21,7 +21,7 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbP
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Disclosure } from "@/components/disclosure";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -485,7 +485,7 @@ function HeaderSection() {
         <Caption>A place with link tabs (Integrations): one title, the tabs, then each tab's TabIntro: a sentence and its add action (the same verb as its empty state). Never a second title.</Caption>
         <IntegrationsHeader active="integrations/channels" />
         <TabIntro action={<Button><Plus data-icon="inline-start" />Add channel</Button>} className="pb-0">
-          Messages in: each Telegram or Slack message, email or HTTP request starts a run.
+          Each Telegram or Slack message, email or HTTP request starts a run.
         </TabIntro>
       </Specimen>
     </Section>
@@ -762,15 +762,13 @@ function DisclosureSection() {
         </Specimen>
         <div className="grid grid-cols-1 gap-4">
           <Specimen>
-            <Collapsible defaultOpen>
-              <CollapsibleTrigger className="text-[13px] font-medium underline underline-offset-4">What this channel can't do yet</CollapsibleTrigger>
-              <CollapsibleContent>
-                <ul className="text-muted-foreground grid list-[square] gap-1 pt-3 pl-4 text-[13px]/5">
-                  <li>There's no Add to Slack button yet: you make the Slack app yourself, for one workspace.</li>
-                  <li>It can't answer as an agent you already made: each conversation gets its own.</li>
-                </ul>
-              </CollapsibleContent>
-            </Collapsible>
+            <Caption>Disclosure: a detail sheet's rarer parts, folded, with Advanced's trigger and spacing.</Caption>
+            <Disclosure title="What this channel can't do yet" defaultOpen>
+              <ul className="text-muted-foreground grid list-disc gap-1.5 pl-4 text-[13px]/5">
+                <li>There's no Add to Slack button yet: you make the Slack app yourself, for one workspace.</li>
+                <li>It can't answer as an agent you already have: each conversation gets its own.</li>
+              </ul>
+            </Disclosure>
           </Specimen>
           <Specimen>
             <Tabs defaultValue="model">

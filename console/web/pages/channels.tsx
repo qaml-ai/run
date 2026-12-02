@@ -1,7 +1,7 @@
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowUpRight, Check, ChevronRight, Copy, ExternalLink, Globe, ListChecks, Loader2, Mail, MessageSquare,
-  Pencil, Plus, Power, RefreshCw, Send, Slack, Trash2, type LucideIcon,
+  AlertTriangle, ArrowRight, ArrowUpRight, Check, Copy, ExternalLink, Globe, Loader2, Mail, MessageSquare,
+  KeyRound, Pencil, PlugZap, Plus, Power, Send, Slack, Trash2, type LucideIcon,
 } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import {
@@ -11,7 +11,7 @@ import {
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -22,19 +22,23 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Advanced } from "@/components/advanced";
 import { CodeBlock, CopyButton, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
+import { Disclosure } from "@/components/disclosure";
+import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { SecretReveal } from "@/components/secret-reveal";
 import { Status, StatusBadge } from "@/components/status";
 import {
-  api, ApiError, canonicalApiOrigin, CHANNEL_ACCESS, CHANNEL_SCOPES, isLegacyChannel, useApi,
+  api, canonicalApiOrigin, CHANNEL_ACCESS, CHANNEL_SCOPES, isLegacyChannel, useApi,
   type AgentSummary, type Channel, type ChannelAccessMode, type ChannelAdapter, type ChannelEvent, type ChannelLimits,
   type ChannelPairing, type ChannelScope, type ChannelSummary, type ChannelTestResult, type ChannelUndeliveredPart,
   type Definition,
 } from "@/lib/api";
-import { revealFirstInvalid } from "@/lib/focus";
+import { activityRows, rowAgentKey, slackAppMade, slackChannelMessageSeen, type ActivityRow } from "@/lib/channel-activity";
+import { revealFirstInvalid, revealSoon } from "@/lib/focus";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { runStatus, type StatusDisplay } from "@/lib/status";
@@ -45,15 +49,18 @@ import { agentSetup, ownAgents } from "@/pages/definitions";
  * Integrations › Channels: where messages come in. Telegram, Slack (your own app, made from a manifest), email (an
  * address of its own) and HTTP (your app posts) run on the channel core; older Slack-webhook, email-webhook and plain
  * HTTP rows still list, open, test and delete. API: /v2/channels (docs/guides/channels.md).
+ *
+ * A channel's sheet reads top to bottom: its state (the list's word, beside its name) with at most one alert and that
+ * state's one action; where people reach it; a test; its activity; then details and limits, folded.
  */
 
 type Kind = ChannelAdapter;
 
-const KINDS: Record<Kind, { label: string; icon: LucideIcon; card: string; placeholder: string }> = {
-  telegram: { label: "Telegram", icon: Send, card: "A bot people message on Telegram.", placeholder: "support-bot" },
-  slack: { label: "Slack", icon: Slack, card: "Answers @mentions and DMs, through a Slack app you make.", placeholder: "support-slack" },
-  email: { label: "Email", icon: Mail, card: "An address of its own that answers emails.", placeholder: "support-email" },
-  http: { label: "HTTP", icon: Globe, card: "Your app posts messages and gets the reply back.", placeholder: "in-app-help" },
+const KINDS: Record<Kind, { label: string; icon: LucideIcon; card: string; placeholders: string[] }> = {
+  telegram: { label: "Telegram", icon: Send, card: "A bot people message on Telegram.", placeholders: ["help-bot", "support-bot", "team-bot"] },
+  slack: { label: "Slack", icon: Slack, card: "Answers @mentions and DMs, through a Slack app you make.", placeholders: ["support-slack", "help-slack", "team-help"] },
+  email: { label: "Email", icon: Mail, card: "An address of its own that answers emails.", placeholders: ["support-email", "help-inbox", "inbox"] },
+  http: { label: "HTTP", icon: Globe, card: "Your app posts messages and gets the reply back.", placeholders: ["in-app-help", "app-help", "web-help"] },
 };
 const KIND_ORDER: Kind[] = ["telegram", "slack", "email", "http"];
 
@@ -73,8 +80,12 @@ function kindLabel(channel: Channel) {
 const platformOf = (channel: Channel) =>
   channel.adapter === "telegram" ? "Telegram" : kindOf(channel) === "slack" ? "Slack" : undefined;
 
+/** "bot", "app" or "address": what people write to, in sentences. */
+const thingOf = (kind: string) => (kind === "email" ? "address" : kind === "slack" ? "app" : "bot");
+
 const NONE = "__default__";
 const AGENT = "agent:";
+const DAY_MS = 86_400_000;
 
 function KindIcon({ kind, className }: { kind: string; className?: string }) {
   const Icon = KINDS[kind as Kind]?.icon ?? Globe;
@@ -98,16 +109,6 @@ function inboundUrl(channel: Channel) {
   return `${origin}/channels/webhook/${encodeURIComponent(channel.id)}`;
 }
 
-/** The URL without its origin, which every channel shares: what tells channels apart in a list. */
-function urlPath(url: string) {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.pathname}${parsed.search}`;
-  } catch {
-    return url;
-  }
-}
-
 const emailAddress = (channel: Channel) =>
   channel.address ?? (typeof channel.settings?.address === "string" ? channel.settings.address : undefined) ?? channel.account?.address;
 
@@ -120,7 +121,9 @@ function accountLine(channel: Channel): string | undefined {
   return undefined;
 }
 
-const isHttpsUrl = (value: string) => /^https:\/\/\S+$/i.test(value.trim());
+/** The link to a Telegram bot, or undefined before Telegram has told us its username. */
+const botLink = (channel: Channel) => (channel.adapter === "telegram" && channel.account?.username ? `https://t.me/${channel.account.username}` : undefined);
+
 const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
 
 /** "Support Slack" → "support-slack", for the definition a copied agent setup is saved as. */
@@ -136,6 +139,16 @@ function randomSecret() {
 
 const splitEntries = (text: string) => text.split(/[\s,]+/).map(entry => entry.trim()).filter(Boolean);
 
+/** A channel name someone already uses (names are only for telling channels apart, so case doesn't count). */
+const takenName = (name: string, channels: Channel[] | undefined, except?: string) =>
+  channels?.find(channel => channel.id !== except && channel.name.trim().toLowerCase() === name.trim().toLowerCase());
+
+/** The first of a kind's example names that no channel has, shown as "e.g. help-bot". */
+function examplePlaceholder(kind: Kind, channels: Channel[] | undefined) {
+  const free = KINDS[kind].placeholders.find(name => !takenName(name, channels));
+  return `e.g. ${free ?? `${KINDS[kind].placeholders[0]}-2`}`;
+}
+
 // ---- what a channel is doing
 
 /** Telegram, Slack and email channels pair: the first person to send the pairing code becomes the owner. */
@@ -144,6 +157,12 @@ const pairs = (channel: Channel) => !isLegacyChannel(channel) && channel.adapter
 /** Access that answers no one until an owner pairs: "only me", and email's "my domain" (the owner's domain). */
 const ownerNeeded = (channel: Channel) =>
   pairs(channel) && (channel.access?.mode === "owner" || (channel.adapter === "email" && channel.access?.mode === "workspace"));
+
+/**
+ * Pairing that's optional: on an allowlist the listed people get in without it, and pairing lets you in too. Slack's
+ * workspace mode lets everyone in the workspace in, so nobody pairs.
+ */
+const pairingOptional = (channel: Channel) => pairs(channel) && channel.access?.mode === "allowlist";
 
 /** Active, but nobody it would answer yet: it needs an owner and none has paired. */
 function needsPairing(channel: Channel, paired = !!channel.access?.owner) {
@@ -157,7 +176,14 @@ const cantReply = (channel: Channel) => isLegacyChannel(channel) && channel.kind
 const disconnected = (channel: Channel) =>
   channel.status === "disabled" && !!channel.statusReason && channel.statusReason !== "disabled_by_owner";
 
-/** The list's status: muted words when all is well or it was turned off, a badge when it needs you. */
+/**
+ * Turning off works where the API refuses messages to an off channel: Telegram, Slack and email. An HTTP channel takes
+ * requests whatever its status, so it isn't offered there.
+ */
+const switchable = (channel: Channel) =>
+  !isLegacyChannel(channel) && channel.adapter !== "http" && (channel.status === "active" || channel.status === "disabled") && !disconnected(channel);
+
+/** The list's status, and the sheet's: muted words when all is well or it was turned off, a badge when it needs you. */
 function channelStatus(channel: Channel, paired?: boolean): StatusDisplay {
   if (cantReply(channel)) return { tone: "attention", label: "Can't reply" };
   if (isLegacyChannel(channel)) return { tone: null, label: "Ready" };
@@ -168,6 +194,40 @@ function channelStatus(channel: Channel, paired?: boolean): StatusDisplay {
   return { tone: null, label: "Ready" };
 }
 
+/** The list puts what needs you first: setup, then a platform that let go, then replies with nowhere to go, then pairing. */
+const ATTENTION: Record<string, number> = { "Needs setup": 0, Disconnected: 1, "Can't reply": 2, "Not paired": 3 };
+const attentionRank = (channel: Channel) => ATTENTION[channelStatus(channel).label] ?? 4;
+
+/**
+ * What forwarding mail to an email channel does, for its access: forwarded mail keeps its original sender, so the
+ * channel answers it only when Who can use it lets that sender in.
+ */
+function emailReachHelp(channel: Channel, domain?: string) {
+  const forwarding = "Email it, or forward your own address to it. Forwarded mail keeps its original sender, and replies go to them from this address";
+  switch (channel.access?.mode) {
+    case "anyone": return `${forwarding}: the agent answers your customers.`;
+    case "allowlist": return `${forwarding}, but only senders on the allowlist get an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
+    case "workspace": return `${forwarding}, but only senders at ${domain ?? "your domain"} get an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
+    default: return `${forwarding}, but only your own address gets an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
+  }
+}
+
+/** Who reaches a Slack channel, and how, for its access. */
+function slackReachLine(channel: Channel, team: string) {
+  switch (channel.access?.mode) {
+    case "owner": return `Only you, once you've paired: @mention the app in a channel it's in, or message it directly.`;
+    case "allowlist": return "You and the people on the list @mention the app in a channel it's in, or message it directly.";
+    case "anyone": return "Anyone who can reach the app, in a channel it's in or directly, including people from other workspaces in shared channels.";
+    default: return `In ${team}, people @mention the app in a channel it's in, or message it directly.`;
+  }
+}
+
+/** What being off means for the people who write to it. */
+function offSentence(channel: Channel) {
+  if (channel.adapter === "email") return "Mail to it bounces until you turn it on.";
+  return "Messages to it get no answer until you turn it on.";
+}
+
 // ---- who can write, and which agent answers
 
 const ACCESS_LABEL: Record<ChannelAccessMode, string> = { owner: "Only me", allowlist: "Allowlist", workspace: "Workspace", anyone: "Anyone" };
@@ -175,26 +235,39 @@ const ACCESS_LABEL: Record<ChannelAccessMode, string> = { owner: "Only me", allo
 const accessLabel = (kind: string, mode: ChannelAccessMode) =>
   mode === "workspace" && kind === "email" ? "My domain" : ACCESS_LABEL[mode];
 
-function accessHelp(kind: Kind, mode: ChannelAccessMode): string {
+/** The domain "My domain" lets in: the one of the address that paired. */
+const ownerDomain = (owner: string | null | undefined) => (owner?.includes("@") ? owner.slice(owner.lastIndexOf("@") + 1) : undefined);
+
+/** Who each choice lets in. `created` is false on a channel that exists (Edit), where pairing may already be done. */
+function accessHelp(kind: Kind, mode: ChannelAccessMode, options: { created: boolean; domain?: string; team?: string }): string {
   switch (mode) {
     case "owner":
-      return kind === "email"
-        ? "Only your own address, once you pair with it."
-        : `Only you, once you pair with the ${kind === "slack" ? "app" : "bot"}.`;
+      if (!options.created) return kind === "email" ? "Only the address that paired with it." : `Only the ${kind === "slack" ? "Slack" : "Telegram"} account that paired with it.`;
+      return kind === "email" ? "Only your own address. You pair from it after you add the channel." : `Only you. You pair with the ${thingOf(kind)} after you add it.`;
     case "allowlist":
       return kind === "email"
-        ? "You, and the addresses or @domains you list."
-        : kind === "slack" ? "You, and the people you list by @handle or member ID." : "You, and the people you list by @username or user ID.";
+        ? "You, and the addresses or @domains you list. Forwarded customer mail is answered only when its sender is on the list."
+        : kind === "slack" ? "You, and the people you list by Slack member ID." : "You, and the people you list by @username or user ID.";
     case "workspace":
-      return kind === "email" ? "Anyone at your own address's domain, once you pair." : "Everyone in the workspace the app is installed in.";
+      if (kind === "email") {
+        return `${options.domain ? `Everyone with an address at ${options.domain}` : "Everyone at the domain of the address you pair from"}, writing from their own mailbox. Forwarded customer mail isn't answered.`;
+      }
+      return `Everyone in ${options.team ?? "the Slack workspace the app is installed in"}. Nobody needs to pair.`;
     case "anyone":
-      return "Anyone who finds it. Every message spends your credit; the limits still apply.";
+      return `Anyone who finds the ${thingOf(kind)}. Every message spends your credit; the limits still apply.`;
   }
 }
 
+const ALLOW_HELP: Record<Kind, ReactNode> = {
+  telegram: "Separate them with commas or new lines. Don't know someone's username? Ask them to message the bot. They'll show up in Activity, where you can allow them.",
+  slack: "Separate them with commas or new lines. A member ID is in each person's Slack profile, under ⋮ › Copy member ID.",
+  email: "Separate them with commas or new lines. @example.com lets in everyone at that domain.",
+  http: "",
+};
+
 const ALLOW_PLACEHOLDER: Record<Kind, string> = {
   telegram: "@alice, 123456789",
-  slack: "@alice, U0123ABCD",
+  slack: "U0123ABCD, U0456EFGH",
   email: "me@example.com, @example.com",
   http: "",
 };
@@ -226,40 +299,185 @@ const SCOPE_LABEL: Record<ChannelScope, string> = {
   key: "Your own rule",
 };
 
-function scopeLabel(kind: string, scope: ChannelScope) {
-  if (kind === "http" && scope === "thread") return "One agent per threadId";
-  if (kind === "http" && scope === "user") return "One agent per endUser";
-  return SCOPE_LABEL[scope] ?? scope;
-}
+const scopeLabel = (scope: ChannelScope) => SCOPE_LABEL[scope] ?? scope;
 
-/** What a scope means for whoever writes in, in one sentence. */
-function scopeLine(kind: string | undefined, scope: ChannelScope) {
+/** What a scope means for whoever writes in, in one sentence, in the platform's own words. */
+function scopeLine(kind: string, scope: ChannelScope) {
   switch (scope) {
     case "thread":
-      return kind === "http"
-        ? "Each threadId gets its own agent, so it remembers that conversation."
-        : "Each thread becomes its own agent, so it remembers that conversation.";
-    case "chat": return "Each chat or channel gets its own agent, so it remembers everything said there.";
-    case "user": return kind === "http" ? "Each endUser gets their own agent, which remembers them." : "Each person gets their own agent, which remembers them across chats.";
-    case "shared": return "One agent answers everyone, in the right thread, and remembers every conversation.";
-    case "key": return "Your key template decides which agent answers.";
+      if (kind === "telegram") return "Each chat gets its own agent (each topic, in a group with topics), so it remembers that conversation.";
+      if (kind === "slack") return "Each thread gets its own agent: an @mention starts a thread, and the agent remembers it.";
+      if (kind === "email") return "Each email thread gets its own agent, which remembers it.";
+      return "Messages with the same threadId share an agent, which remembers the conversation.";
+    case "chat":
+      return kind === "slack"
+        ? "Each Slack channel or direct message gets one agent, which remembers everything said there."
+        : "Each chat gets one agent, which remembers everything said there.";
+    case "user":
+      return kind === "http" ? "Each endUser gets an agent of their own, which remembers them." : "Each person gets an agent of their own, which remembers them across chats.";
+    case "shared":
+      return "One agent answers everyone, in the right place, and remembers every conversation.";
+    case "key":
+      return "Your key template decides which agent answers.";
   }
 }
 
-const LIMIT_FIELDS: { key: keyof ChannelLimits; label: string }[] = [
-  { key: "perSenderPerMinute", label: "Per person, each minute" },
-  { key: "perSenderPerDay", label: "Per person, each day" },
-  { key: "perChannelPerDay", label: "Everyone, each day" },
-  { key: "proactivePerDay", label: "Messages it starts, each day" },
+const LIMIT_FIELDS: { key: keyof ChannelLimits; label: string; tip: string }[] = [
+  {
+    key: "perSenderPerMinute",
+    label: "Messages per sender per minute",
+    tip: "How many messages one person can send in a minute. Past it, they're told once to slow down, then ignored until it resets.",
+  },
+  {
+    key: "perSenderPerDay",
+    label: "Messages per sender per day",
+    tip: "How many messages one person can send in a day. Past it, they're told once, then ignored until it resets.",
+  },
+  {
+    key: "perChannelPerDay",
+    label: "Messages per day in total",
+    tip: "How many messages the channel takes in a day, from everyone together. Past it, messages are turned away until it resets.",
+  },
+  {
+    key: "proactivePerDay",
+    label: "Messages it sends first, per day",
+    tip: "Reminders and follow-ups the agent sends on its own, without being asked.",
+  },
 ];
 
 /** Proactive messages (`send_channel_message`) are for Telegram, Slack and email agents. */
 const limitFields = (kind: Kind) => (kind === "http" ? LIMIT_FIELDS.slice(0, 3) : LIMIT_FIELDS);
 
+/** The API's defaults (v2/worker/src/channels/types.ts): email is stricter, since anyone can write to an address. */
+const DEFAULT_LIMITS: Record<Kind, ChannelLimits> = {
+  telegram: { perSenderPerMinute: 10, perSenderPerDay: 200, perChannelPerDay: 1000, proactivePerDay: 100 },
+  slack: { perSenderPerMinute: 10, perSenderPerDay: 200, perChannelPerDay: 1000, proactivePerDay: 100 },
+  http: { perSenderPerMinute: 10, perSenderPerDay: 200, perChannelPerDay: 1000, proactivePerDay: 100 },
+  email: { perSenderPerMinute: 3, perSenderPerDay: 50, perChannelPerDay: 500, proactivePerDay: 100 },
+};
+
+type LimitInputs = Record<keyof ChannelLimits, string>;
+
+const limitInputs = (limits: Partial<ChannelLimits> | undefined): LimitInputs => {
+  const out = {} as LimitInputs;
+  for (const field of LIMIT_FIELDS) out[field.key] = String(limits?.[field.key] ?? "");
+  return out;
+};
+
+const badLimit = (value: string) => value.trim() !== "" && !/^[1-9]\d*$/.test(value.trim());
+
+/** The limits that differ from `from`, as numbers: what a create or a save sends. */
+function changedLimits(kind: Kind, inputs: LimitInputs, from: Partial<ChannelLimits> | undefined): Partial<ChannelLimits> {
+  const out: Partial<ChannelLimits> = {};
+  for (const field of limitFields(kind)) {
+    const value = Number(inputs[field.key]);
+    if (inputs[field.key].trim() && value !== from?.[field.key]) out[field.key] = value;
+  }
+  return out;
+}
+
+/** The inputs as numbers, where they are numbers. */
+const numericLimits = (inputs: LimitInputs): Partial<ChannelLimits> =>
+  Object.fromEntries(Object.entries(inputs).filter(([, value]) => /^[1-9]\d*$/.test(value.trim())).map(([key, value]) => [key, Number(value)]));
+
+/** "10 a minute and 200 a day per sender · 1,000 a day in total": a channel's limits, in Details. */
+function limitsLine(limits: ChannelLimits) {
+  const n = (value: number) => value.toLocaleString("en-US");
+  return `${n(limits.perSenderPerMinute)} a minute and ${n(limits.perSenderPerDay)} a day per sender · ${n(limits.perChannelPerDay)} a day in total`;
+}
+
+/** The four limits (three for HTTP), each with what it caps in an InfoTip. */
+function LimitsFieldset({ kind, value, onChange, checked, idPrefix }: {
+  kind: Kind;
+  value: LimitInputs;
+  onChange: (next: LimitInputs) => void;
+  checked: boolean;
+  idPrefix: string;
+}) {
+  const invalid = checked && limitFields(kind).some(field => badLimit(value[field.key]));
+  return (
+    <fieldset className="grid gap-3">
+      <legend className="mb-2 text-[13px]/5 font-medium">Limits</legend>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {limitFields(kind).map(field => (
+          <div key={field.key} className="grid content-end gap-1.5">
+            <div className="flex items-center gap-1">
+              <Label htmlFor={`${idPrefix}-limit-${field.key}`} className="font-normal">{field.label}</Label>
+              <InfoTip label={`About ${field.label.toLowerCase()}`}>{field.tip}</InfoTip>
+            </div>
+            <Input
+              id={`${idPrefix}-limit-${field.key}`}
+              inputMode="numeric"
+              className="font-mono"
+              value={value[field.key]}
+              {...invalidProps(checked && badLimit(value[field.key]), `${idPrefix}-limits`)}
+              onChange={event => onChange({ ...value, [field.key]: event.target.value })}
+            />
+          </div>
+        ))}
+      </div>
+      {invalid
+        ? <p id={errorId(`${idPrefix}-limits`)} role="alert" className="text-destructive text-xs/4">Limits are whole numbers from 1.</p>
+        : <p className="text-muted-foreground text-xs/4">Past a limit, the sender is told once, then ignored until it resets.</p>}
+    </fieldset>
+  );
+}
+
 const CREDENTIAL_LABEL: Record<string, string> = { botToken: "Bot token", signingSecret: "Signing secret" };
+
+/** How each kind works, in two sentences: the header's InfoTip. */
+function howItWorks(channel: Channel): string {
+  if (isLegacyChannel(channel)) {
+    if (channel.kind === "slack") return "An older Slack channel: Slack posts @mentions to its URL, and replies go to its incoming webhook. It keeps working, but new features need a new Slack channel.";
+    if (channel.kind === "email") return "An older email channel with no address: your mail service posts each email to its URL, and you send the replies.";
+    return "An older HTTP channel: your server posts each message to its URL and gets the reply in the response. It keeps working, but it can't be limited; a new HTTP channel can.";
+  }
+  switch (channel.adapter) {
+    case "telegram": return "In a direct message it answers everything. In a group it answers when someone mentions it or replies to it, and photos, documents and voice notes up to 20 MB are saved to the agent's files.";
+    case "slack": return "It answers when someone @mentions it in a channel it's in, in a thread under that message, and when someone messages it directly. Files people share are saved to the agent's files.";
+    case "email": return "Each email thread is one conversation, and replies come from its address in the same thread. Attachments are saved to the agent's files.";
+    default: return "Your server posts each message to its URL and gets the reply in the response. Messages with the same threadId share an agent that remembers them.";
+  }
+}
+
+const LIMITS: Record<string, string[]> = {
+  telegram: [
+    "In groups it only answers mentions and replies to it.",
+    "Files over 20 MB don't reach the agent.",
+    "It can't answer as an agent you already have: each conversation gets its own.",
+  ],
+  slack: [
+    "There's no Add to Slack button yet: you make the Slack app yourself, for one workspace.",
+    "In a channel it answers @mentions only; the rest of a thread is context.",
+    "It can't answer as an agent you already have: each conversation gets its own.",
+  ],
+  email: [
+    "Replies come from this address, not your own domain.",
+    "Automatic mail (auto-replies, bounces, mailing lists) is dropped.",
+    "It can't answer as an agent you already have: each email thread gets its own.",
+  ],
+  http: [
+    "It can't answer as an agent you already have: each threadId or endUser gets its own.",
+    "Its URL, reply URL and signing secret can't be changed: add a new channel for new ones.",
+    "It can't be turned off: it takes requests until you delete it.",
+  ],
+  "legacy-slack": [
+    "It answers @mentions in the one Slack channel its incoming webhook posts to. Direct messages don't reach it.",
+    "Its incoming webhook and signing secret can't be changed. A new Slack channel replies through your own Slack app instead.",
+  ],
+  "legacy-email": [
+    "It has no address: your mail service, or a script of yours, posts each email here, and you send the replies.",
+    "A new Email channel gets an address of its own.",
+  ],
+  "legacy-http": [
+    "Its URL, reply URL and signing secret can't be changed.",
+    "It can't be turned off, limited, or answer one person at a time. A new HTTP channel can.",
+  ],
+};
 
 // ---- small pieces
 
+/** A numbered list of plain steps (how to use an HTTP channel). */
 function Steps({ children }: { children: ReactNode }) {
   return <ol className="grid gap-3">{children}</ol>;
 }
@@ -273,63 +491,84 @@ function Step({ n, children }: { n: number; children: ReactNode }) {
   );
 }
 
-/** A closed section that names what's in it; opening and closing animate. */
-function Disclosure({ title, meta, defaultOpen, children }: { title: string; meta?: ReactNode; defaultOpen?: boolean; children: ReactNode }) {
+type StepState = "done" | "current" | "next";
+
+/** A checklist step that ticks from the channel's real state. Only the current one shows what to do; opening animates. */
+function CheckStep({ n, title, state, children }: { n: number; title: string; state: StepState; children?: ReactNode }) {
   return (
-    <Collapsible defaultOpen={defaultOpen}>
-      <CollapsibleTrigger className="group/disclosure text-foreground focus-visible:ring-ring focus-visible:ring-offset-background flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left text-[13px]/5 font-medium outline-none focus-visible:ring-2 focus-visible:ring-offset-2">
-        <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-data-panel-open/disclosure:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
-        {title}
-        {meta && <span className="text-muted-foreground min-w-0 truncate font-normal">· {meta}</span>}
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="grid gap-4 pt-3 pl-5">{children}</div>
-      </CollapsibleContent>
-    </Collapsible>
+    <li className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-3 text-[13px]/5">
+      <span
+        aria-hidden="true"
+        className={cn(
+          "flex size-6 items-center justify-center border font-mono text-xs",
+          state === "done" && "border-foreground bg-foreground text-background",
+          state === "next" && "text-muted-foreground",
+        )}
+      >
+        {state === "done" ? <Check className="size-3.5" /> : n}
+      </span>
+      <div className="min-w-0 pt-0.5">
+        <p className={cn("font-medium", state === "next" && "text-muted-foreground font-normal", state === "done" && "text-muted-foreground")}>
+          {title}
+          <span className="sr-only">{state === "done" ? ", done" : state === "current" ? ", to do now" : ""}</span>
+        </p>
+        <Collapsible open={state === "current" && !!children}>
+          <CollapsibleContent>
+            <div className="grid gap-3 pt-2 [&_code]:font-mono [&_code]:text-xs [&_strong]:font-medium">{children}</div>
+          </CollapsibleContent>
+        </Collapsible>
+      </div>
+    </li>
   );
 }
 
 /** A value to copy: its label, the value in Geist Mono, a copy button, and an optional line under it. */
-function CopyField({ label, value, help, copyLabel }: { label: string; value: string; help?: ReactNode; copyLabel?: string }) {
+function CopyField({ label, value, help, copyLabel }: { label?: string; value: string; help?: ReactNode; copyLabel?: string }) {
   return (
     <div className="grid gap-2">
-      <span className="text-[13px]/5 font-medium">{label}</span>
+      {label && <span className="text-[13px]/5 font-medium">{label}</span>}
       <div className="bg-muted flex min-h-9 min-w-0 items-center gap-1 border py-1 pr-0.5 pl-3">
         <code className="min-w-0 flex-1 font-mono text-[13px]/5 break-all">{value}</code>
-        <CopyButton value={value} label={copyLabel ?? `Copy ${label.toLowerCase()}`} />
+        <CopyButton value={value} label={copyLabel ?? `Copy ${(label ?? "it").toLowerCase()}`} />
       </div>
-      {help && <p className="text-muted-foreground text-xs/4">{help}</p>}
+      {help && <p className="text-muted-foreground text-xs/4 text-pretty">{help}</p>}
     </div>
   );
 }
 
-/** The first line of a channel's sheet when all is well, or it's off by choice: muted, with an icon that says so. */
-function StatusLine({ icon, children, action }: { icon: ReactNode; children: ReactNode; action?: ReactNode }) {
+/** A live wait (pairing, Slack's first message): the signal-blue pixel Get started uses for "waiting". */
+function LiveLine({ children }: { children: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-      <p className="text-muted-foreground flex items-center gap-1.5 text-[13px]/5 [&_svg]:size-3.5 [&_svg]:shrink-0">
-        {icon}
-        {children}
-      </p>
-      {action}
-    </div>
+    <p role="status" className="text-muted-foreground flex items-center gap-2.5 text-[13px]/5">
+      <span aria-hidden="true" className="bg-chart-1 size-1.5 shrink-0 motion-safe:animate-pulse" />
+      {children}
+    </p>
   );
 }
 
-function ExternalButton({ href, children, variant = "default" }: { href: string; children: ReactNode; variant?: "default" | "outline" }) {
+/** Something that just worked, in muted words with a check. With an `id`, it can take focus (`tabIndex -1`). */
+function DoneLine({ children, id }: { children: ReactNode; id?: string }) {
   return (
-    <Button variant={variant} render={<a href={href} target="_blank" rel="noreferrer" />}>
+    <p id={id} tabIndex={id ? -1 : undefined} role="status" className="text-muted-foreground flex items-start gap-1.5 text-[13px]/5 outline-none">
+      <Check className="text-foreground mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+      <span>{children}</span>
+    </p>
+  );
+}
+
+function ExternalButton({ href, children, variant = "default", size = "default" }: {
+  href: string;
+  children: ReactNode;
+  variant?: "default" | "outline";
+  size?: "default" | "sm";
+}) {
+  return (
+    <Button variant={variant} size={size} render={<a href={href} target="_blank" rel="noreferrer" />}>
       {children}
       <ArrowUpRight data-icon="inline-end" />
     </Button>
   );
 }
-
-const slackApps = (
-  <a href="https://api.slack.com/apps" target="_blank" rel="noreferrer" className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4">
-    api.slack.com/apps<ExternalLink className="size-3" aria-hidden="true" />
-  </a>
-);
 
 const botFather = (
   <a href="https://t.me/BotFather" target="_blank" rel="noreferrer" className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4">
@@ -348,19 +587,24 @@ function invalidProps(invalid: unknown, describedBy: string) {
   return invalid ? { "aria-invalid": true as const, "aria-describedby": errorId(describedBy) } : {};
 }
 
-function Field({ id, label, optional, help, warning, error, children }: {
+function Field({ id, label, optional, info, help, warning, error, children }: {
   id?: string;
   label: string;
   optional?: boolean;
+  /** An InfoTip beside the label. */
+  info?: ReactNode;
   help?: ReactNode;
   /** Said in place of the help when a choice leaves something open. */
   warning?: string;
-  error?: string;
+  error?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className="grid gap-2">
-      <Label htmlFor={id} optional={optional}>{label}</Label>
+      <div className="flex items-center gap-1">
+        <Label htmlFor={id} optional={optional}>{label}</Label>
+        {info}
+      </div>
       {children}
       {error
         ? <p id={id && errorId(id)} role="alert" className="text-destructive text-xs/4">{error}</p>
@@ -371,86 +615,131 @@ function Field({ id, label, optional, help, warning, error, children }: {
               {warning}
             </p>
           )
-          : help && <p className="text-muted-foreground text-xs/4">{help}</p>}
+          : help && <p className="text-muted-foreground text-xs/4 text-pretty">{help}</p>}
     </div>
   );
 }
 
+/** The open sheet's title (it takes focus when a sheet's contents change under the keyboard, as after Add channel). */
+const sheetTitle = () => document.querySelector<HTMLElement>('[data-slot="sheet-content"] [data-slot="sheet-title"]');
+
+/** Phones only: a field that a change just showed is scrolled to, without opening the keyboard. */
+const isPhone = () => typeof matchMedia === "function" && matchMedia("(max-width: 639px)").matches;
+
 // ---- who can use it
 
-function AccessField({ kind, value, onChange, error, idPrefix }: {
+function AccessField({ kind, value, onChange, error, idPrefix, created, domain, team, limits }: {
   kind: Kind;
   value: AccessState;
   onChange: (next: AccessState) => void;
   /** Shown after a submit that it stopped. */
   error?: string;
   idPrefix: string;
+  /** Adding a channel (pairing comes after), rather than editing one. */
+  created: boolean;
+  /** Email: the domain "My domain" lets in, once someone has paired. */
+  domain?: string;
+  /** Slack: the workspace the app is in. */
+  team?: string;
+  /** The per-sender limits, for Anyone's warning. */
+  limits?: Partial<ChannelLimits>;
 }) {
   const modes = CHANNEL_ACCESS[kind];
   const labelId = `${idPrefix}-access-label`;
+  const blockRef = useRef<HTMLDivElement>(null);
+
+  function choose(mode: ChannelAccessMode) {
+    onChange({ ...value, mode });
+    // What the choice adds (the allowlist, Anyone's consent) can open below the fold: bring it into view.
+    if (mode === "allowlist" || mode === "anyone") revealSoon(() => blockRef.current, "nearest");
+  }
+
   return (
     <div className="grid gap-2">
-      <span id={labelId} className="text-[13px]/5 font-medium">Who can use it</span>
-      <ToggleGroup
-        value={[value.mode]}
-        onValueChange={next => onChange({ ...value, mode: next[0] as ChannelAccessMode })}
-        aria-labelledby={labelId}
-        className="w-full"
-      >
+      <div className="flex items-center gap-1">
+        <span id={labelId} className="text-[13px]/5 font-medium">Who can use it</span>
+        {kind === "email" && (
+          <InfoTip label="About who can email it" docs="channels">
+            We answer only mail we can confirm came from its sender. Unless anyone can use it, mail we can't confirm (some
+            forwarding breaks that proof) never reaches the agent, and forwarded mail is answered only when Who can use it
+            lets its original sender in.
+          </InfoTip>
+        )}
+      </div>
+      <ToggleGroup value={[value.mode]} onValueChange={next => { if (next[0]) choose(next[0] as ChannelAccessMode); }} aria-labelledby={labelId} className="w-full">
         {modes.map(mode => <ToggleGroupItem key={mode} value={mode} className="flex-1 px-2">{accessLabel(kind, mode)}</ToggleGroupItem>)}
       </ToggleGroup>
       {/* "Anyone" says it in its warning, below. */}
-      {value.mode !== "anyone" && <p className="text-muted-foreground text-xs/4">{accessHelp(kind, value.mode)}</p>}
-      {value.mode === "allowlist" && (
-        <Field
-          id={`${idPrefix}-allow`}
-          label="Allowlist"
-          error={error && splitEntries(value.allow).length === 0 ? error : undefined}
-          help={kind === "email" ? "Separate them with commas or new lines." : "Separate them with commas or new lines. You can use it as well, once you pair."}
-        >
-          <Textarea
+      {value.mode !== "anyone" && <p className="text-muted-foreground text-xs/4">{accessHelp(kind, value.mode, { created, domain, team })}</p>}
+      <div ref={blockRef} className="mt-1 grid scroll-mb-4 gap-2 empty:hidden">
+        {value.mode === "allowlist" && (
+          <Field
             id={`${idPrefix}-allow`}
-            rows={2}
-            className="font-mono"
-            spellCheck={false}
-            placeholder={ALLOW_PLACEHOLDER[kind]}
-            value={value.allow}
-            {...invalidProps(error && splitEntries(value.allow).length === 0, `${idPrefix}-allow`)}
-            onChange={event => onChange({ ...value, allow: event.target.value })}
-          />
-        </Field>
-      )}
-      {value.mode === "anyone" && (
-        <Alert variant="warning" className="mt-1">
-          <AlertTriangle />
-          <AlertTitle>Anyone can use this agent</AlertTitle>
-          <AlertDescription>
-            <p>
-              Anyone who finds the {kind === "email" ? "address" : kind === "slack" ? "app" : "bot"} can message it, and every message
-              spends your credit. The channel's limits still apply.
-            </p>
-            <label className="text-foreground mt-2.5 flex items-start gap-2">
-              <Checkbox
-                className="mt-0.5"
-                checked={value.confirmed}
-                onCheckedChange={checked => onChange({ ...value, confirmed: checked === true })}
-                {...invalidProps(error && !value.confirmed, `${idPrefix}-confirm`)}
-              />
-              I understand anyone can use it and spend my credit
-            </label>
-            {error && !value.confirmed && <p id={errorId(`${idPrefix}-confirm`)} role="alert" className="text-destructive mt-1.5 text-xs/4">{error}</p>}
-          </AlertDescription>
-        </Alert>
-      )}
+            label="Allowlist"
+            error={error && splitEntries(value.allow).length === 0 ? error : undefined}
+            help={ALLOW_HELP[kind]}
+          >
+            <Textarea
+              id={`${idPrefix}-allow`}
+              rows={2}
+              className="font-mono"
+              spellCheck={false}
+              placeholder={ALLOW_PLACEHOLDER[kind]}
+              value={value.allow}
+              {...invalidProps(error && splitEntries(value.allow).length === 0, `${idPrefix}-allow`)}
+              onChange={event => onChange({ ...value, allow: event.target.value })}
+            />
+          </Field>
+        )}
+        {value.mode === "anyone" && (
+          <Alert variant="warning" className="mt-1">
+            <AlertTriangle />
+            <AlertTitle>Anyone can message this {thingOf(kind)}</AlertTitle>
+            <AlertDescription>
+              <p>
+                {kind === "slack"
+                  ? "Anyone who can reach the app can message it, including people from other workspaces in shared channels, and every message spends your credit."
+                  : kind === "email"
+                    ? "Anyone who finds the address can write to it, including the customers whose mail you forward, and every message spends your credit."
+                    : "Anyone who finds the bot can message it, and every message spends your credit."}
+                {limits?.perSenderPerMinute && limits.perSenderPerDay
+                  ? ` Each sender can send ${limits.perSenderPerMinute} a minute and ${limits.perSenderPerDay} a day; change that under Advanced.`
+                  : " The channel's limits still apply."}
+              </p>
+              <label className="text-foreground mt-2.5 flex items-start gap-2">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={value.confirmed}
+                  onCheckedChange={checked => onChange({ ...value, confirmed: checked === true })}
+                  {...invalidProps(error && !value.confirmed, `${idPrefix}-confirm`)}
+                />
+                I understand anyone can use it and spend my credit
+              </label>
+              {error && !value.confirmed && <p id={errorId(`${idPrefix}-confirm`)} role="alert" className="text-destructive mt-1.5 text-xs/4">{error}</p>}
+            </AlertDescription>
+          </Alert>
+        )}
+      </div>
     </div>
   );
 }
 
 function ScopeField({ kind, value, onChange, id }: { kind: Kind; value: ChannelScope; onChange: (scope: ChannelScope) => void; id: string }) {
   const scopes = CHANNEL_SCOPES[kind].includes(value) ? CHANNEL_SCOPES[kind] : [...CHANNEL_SCOPES[kind], value];
-  const items = scopes.map(scope => ({ value: scope, label: scopeLabel(kind, scope) }));
+  const items = scopes.map(scope => ({ value: scope, label: scopeLabel(scope) }));
   return (
-    <Field id={id} label="Conversations" help={scopeLine(kind, value)}>
+    <Field
+      id={id}
+      label="Conversations"
+      info={
+        <InfoTip label="About conversations" docs="channels">
+          {kind === "http"
+            ? "Send a threadId with each message to keep a conversation together, or an endUser for one agent per person. Each conversation is an agent of its own, listed in Agents."
+            : "Each conversation gets an agent of its own, so it remembers what was said there. They're listed in Agents, with names that start with ch_."}
+        </InfoTip>
+      }
+      help={scopeLine(kind, value)}
+    >
       <Select value={value} onValueChange={next => onChange(next as ChannelScope)} items={items}>
         <SelectTrigger id={id} className="w-full"><SelectValue /></SelectTrigger>
         <SelectContent>
@@ -463,104 +752,118 @@ function ScopeField({ kind, value, onChange, id }: { kind: Kind; value: ChannelS
 
 // ---- pairing
 
+/**
+ * A pairing code this page holds: the API shows a code once (when it's made), so the page keeps it while it's open.
+ * `repair`: made while someone was already paired (someone else pairing in their place).
+ */
+type HeldCode = ChannelPairing & { madeAt?: number; repair?: boolean };
+
+/** The code a create, connect or turn-on response came with: the API makes one when nobody is paired. */
+const heldCode = (channel: Channel): HeldCode | undefined => channel.pairingCode
+  ? { code: channel.pairingCode, expiresAt: channel.pairingExpiresAt ?? 0, pairUrl: channel.pairUrl ?? null, madeAt: Date.now(), repair: false }
+  : undefined;
+
+/** Who the owner is, in words: an address is shown, a platform's user id never is. */
+function ownerWords(channel: Channel, owner: string) {
+  if (owner.includes("@")) return owner;
+  return `your ${channel.adapter === "slack" ? "Slack" : "Telegram"} account`;
+}
+
+/** Who pairs, as the API defines it: only the owner pairs; the people it lets in never do. */
+function whoPairs(channel: Channel, repairing: boolean): string {
+  const you = channel.adapter === "email" ? "which address is yours" : `which ${channel.adapter === "slack" ? "Slack" : "Telegram"} account is you`;
+  if (repairing) return "A new code lets someone else pair. Whoever sends it first becomes the owner in your place.";
+  switch (channel.access?.mode) {
+    case "allowlist": return `Pairing tells camelRun ${you}, so you can use it too. The people on the list don't pair.`;
+    case "workspace": return "Pairing tells camelRun which address is yours. Everyone at its domain can then write to it.";
+    default: return `Pairing tells camelRun ${you}, so Only me works. Other people don't pair.`;
+  }
+}
+
+/** The code, shown once, with exactly what to send; and a live line until it's used. */
 function PairingPanel({ channel, pairing }: { channel: Channel; pairing: ChannelPairing }) {
-  const kind = channel.adapter;
+  const message = `pair ${pairing.code}`;
   return (
     <div className="bg-card grid gap-3 border p-3.5">
-      {kind === "telegram" && pairing.pairUrl ? (
+      {channel.adapter === "telegram" && pairing.pairUrl ? (
         <>
-          <p className="text-[13px]/5">Open the bot and press <strong className="font-medium">Start</strong>. You become its owner, and your messages reach the agent.</p>
-          <div><ExternalButton href={pairing.pairUrl}>Open bot to pair</ExternalButton></div>
-          <p className="text-muted-foreground text-xs/4">Or send the bot <code className="text-foreground font-mono">/start {pairing.code}</code>.</p>
+          <div><ExternalButton href={pairing.pairUrl}>Open the bot to pair</ExternalButton></div>
+          <p className="text-muted-foreground text-xs/4 text-pretty">
+            It opens Telegram, where you press Start and the code is sent for you. Or send the bot this message yourself:
+          </p>
+          <CopyField value={message} copyLabel="Copy the pairing message" />
         </>
-      ) : kind === "email" ? (
+      ) : channel.adapter === "email" ? (
         <>
-          <p className="text-[13px]/5">From your own address, send the channel an email with <code className="font-mono text-xs">pair {pairing.code}</code> as its subject. Your address becomes its owner.</p>
-          {pairing.pairUrl && <div><ExternalButton href={pairing.pairUrl} variant="outline">Write the email</ExternalButton></div>}
+          <p className="text-[13px]/5">From your own address, send it an email with this subject:</p>
+          <CopyField value={message} copyLabel="Copy the subject" />
+          {pairing.pairUrl && <div><ExternalButton href={pairing.pairUrl} variant="outline" size="sm">Write the email</ExternalButton></div>}
         </>
       ) : (
-        <p className="text-[13px]/5">In Slack, send the app a direct message: <code className="font-mono text-xs">pair {pairing.code}</code>. You become its owner, and your messages reach the agent.</p>
+        <>
+          <p className="text-[13px]/5">In Slack, send the app this direct message:</p>
+          <CopyField value={message} copyLabel="Copy the pairing message" />
+        </>
       )}
-      <div className="bg-muted flex min-h-9 min-w-0 items-center gap-1 border py-1 pr-0.5 pl-3">
-        <code className="min-w-0 flex-1 font-mono text-[13px]/5 break-all">{pairing.code}</code>
-        <CopyButton value={pairing.code} label="Copy pairing code" />
-      </div>
+      <LiveLine>Waiting for you to send the code…</LiveLine>
       {pairing.expiresAt > 0 && <p className="text-muted-foreground text-xs/4">The code works once, until {formatDateTime(pairing.expiresAt)}.</p>}
     </div>
   );
 }
 
-/** Pair with a channel: the code from create (or a new one), or who is paired now. */
-function Pairing({ channel, owner, pairing, onPairing }: {
-  channel: Channel;
-  owner?: string | null;
-  pairing?: ChannelPairing;
-  onPairing: (pairing: ChannelPairing) => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  async function make() {
-    setBusy(true);
-    setError(undefined);
-    try {
-      onPairing(await api<ChannelPairing>(`${channelPath(channel.id)}/pair`, { method: "POST" }));
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <>
-      {owner ? (
-        <p className="text-[13px]/5">
-          Paired with <code className="font-mono text-xs">{owner}</code>, its owner. A new code lets someone else pair instead.
-        </p>
-      ) : !pairing && (
-        <p className="text-[13px]/5">Pairing makes you its owner: send it a one-time code, and your messages reach the agent.</p>
-      )}
-      {pairing && <PairingPanel channel={channel} pairing={pairing} />}
-      <ErrorAlert error={error} title="No pairing code" className="mb-0" />
-      {channel.status === "active" && (
-        <div>
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => void make()}>
-            {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-            {pairing || owner ? "New pairing code" : "Get a pairing code"}
-          </Button>
-        </div>
-      )}
-    </>
-  );
-}
+// ---- Slack: one checklist, from the app to its first message
 
-// ---- Slack: the app from its manifest, then its credentials
+const slackTokenProblem = (token: string) => {
+  const value = token.trim();
+  if (!value) return "Paste the app's bot token. It starts with xoxb-.";
+  if (value.startsWith("xapp-")) return "That's an app-level token (xapp-). Paste the bot token: it starts with xoxb-, under OAuth & Permissions.";
+  if (value.startsWith("xoxp-")) return "That's a user token (xoxp-). Paste the bot token: it starts with xoxb-.";
+  if (!value.startsWith("xoxb-")) return "That isn't a bot token. Bot tokens start with xoxb-.";
+  return undefined;
+};
+
+const slackSecretProblem = (secret: string) => {
+  const value = secret.trim();
+  if (!value) return "Paste the app's signing secret.";
+  if (!/^[a-f0-9]{16,128}$/.test(value)) return "That isn't a signing secret: it's a string of letters a–f and digits, under Basic Information › App Credentials.";
+  return undefined;
+};
+
+/** What Slack (or our check) said about the pasted keys, beside the field it's about, in plain words. */
+function slackRefusal(message: string): { field: "token" | "secret"; message: string } {
+  if (/signingSecret|signing secret/i.test(message)) return { field: "secret", message: "That signing secret wasn't accepted. Copy it again from Basic Information › App Credentials." };
+  if (/does not look like/i.test(message)) return { field: "token", message: "That isn't a bot token. Bot tokens start with xoxb-." };
+  return { field: "token", message: `Slack didn't accept the bot token: ${message.replace(/^[^:]*credentials[^:]*:\s*/i, "")}` };
+}
 
 function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected: (channel: Channel) => void }) {
   const [botToken, setBotToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const tokenError = !botToken.trim() ? "Paste the app's bot token. It starts with xoxb-." : undefined;
-  const secretError = !signingSecret.trim() ? "Paste the app's signing secret." : undefined;
+  const [refused, setRefused] = useState<{ field: "token" | "secret"; message: string }>();
+  const tokenId = `slack-token-${channel.id}`;
+  const secretId = `slack-secret-${channel.id}`;
+  const tokenError = (checked ? slackTokenProblem(botToken) : undefined) ?? (refused?.field === "token" ? refused.message : undefined);
+  const secretError = (checked ? slackSecretProblem(signingSecret) : undefined) ?? (refused?.field === "secret" ? refused.message : undefined);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     setChecked(true);
-    if (tokenError || secretError) {
+    setRefused(undefined);
+    if (slackTokenProblem(botToken) || slackSecretProblem(signingSecret)) {
       revealFirstInvalid(form);
       return;
     }
     setBusy(true);
-    setError(undefined);
     try {
       onConnected(await api<Channel>(channelPath(channel.id), {
         method: "PATCH",
         body: { credentials: { botToken: botToken.trim(), signingSecret: signingSecret.trim() } },
       }));
     } catch (caught) {
-      setError((caught as Error).message);
+      setRefused(slackRefusal((caught as Error).message));
       revealFirstInvalid(form);
     } finally {
       setBusy(false);
@@ -568,58 +871,144 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
   }
 
   return (
-    <Steps>
-      <Step n={1}>
-        <p>Make the Slack app from its manifest and install it to your workspace. The manifest already points Slack at this channel.</p>
-        {channel.installUrl && <div><ExternalButton href={channel.installUrl} variant="outline">Create the Slack app</ExternalButton></div>}
-      </Step>
-      <Step n={2}>
-        <p>Paste the app's bot token and signing secret.</p>
-        <form onSubmit={submit} noValidate className="grid gap-4">
-          <ErrorAlert error={error} title="Slack didn't accept them" className="mb-0" />
-          <Field
-            id={`slack-token-${channel.id}`}
-            label="Bot token"
-            error={checked ? tokenError : undefined}
-            help={<>In the app, under <strong>OAuth &amp; Permissions</strong>, after you install it.</>}
-          >
-            <Input
-              id={`slack-token-${channel.id}`}
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="xoxb-…"
-              className="font-mono"
-              value={botToken}
-              {...invalidProps(checked && tokenError, `slack-token-${channel.id}`)}
-              onChange={event => setBotToken(event.target.value)}
-            />
-          </Field>
-          <Field
-            id={`slack-secret-${channel.id}`}
-            label="Signing secret"
-            error={checked ? secretError : undefined}
-            help={<>In the app, under <strong>Basic Information</strong>. It lets camelRun check that messages come from Slack.</>}
-          >
-            <Input
-              id={`slack-secret-${channel.id}`}
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              className="font-mono"
-              value={signingSecret}
-              {...invalidProps(checked && secretError, `slack-secret-${channel.id}`)}
-              onChange={event => setSigningSecret(event.target.value)}
-            />
-          </Field>
-          <div>
-            <Button type="submit" disabled={busy}>
-              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Connect Slack
-            </Button>
+    <form onSubmit={submit} noValidate className="grid gap-4">
+      <Field
+        id={tokenId}
+        label="Bot token"
+        error={tokenError}
+        help={<>In the app, under <strong>OAuth &amp; Permissions</strong>, after you install it. It starts with xoxb-.</>}
+      >
+        <Input
+          id={tokenId}
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="xoxb-…"
+          className="font-mono"
+          value={botToken}
+          {...invalidProps(tokenError, tokenId)}
+          onChange={event => {
+            setBotToken(event.target.value);
+            if (refused?.field === "token") setRefused(undefined);
+          }}
+        />
+      </Field>
+      <Field
+        id={secretId}
+        label="Signing secret"
+        error={secretError}
+        help={<>In the app, under <strong>Basic Information</strong>. It lets camelRun check that messages come from Slack.</>}
+      >
+        <Input
+          id={secretId}
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          className="font-mono"
+          value={signingSecret}
+          {...invalidProps(secretError, secretId)}
+          onChange={event => {
+            setSigningSecret(event.target.value);
+            if (refused?.field === "secret") setRefused(undefined);
+          }}
+        />
+      </Field>
+      <div>
+        <Button type="submit" disabled={busy}>
+          {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Connect Slack
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * Slack's setup as one checklist that ticks from what the channel has seen: Slack checking the app's address (as the app
+ * is made from our link), the keys being accepted, pairing (Only me needs it before it answers anyone), and a first
+ * message from a Slack channel (the app is in one).
+ */
+function SlackChecklist({ channel, events, onConnected, pair }: {
+  channel: Channel;
+  events?: ChannelEvent[];
+  onConnected: (channel: Channel) => void;
+  /** Only me: pairing is a step. Its state, and what to show while it's the current one. */
+  pair?: { paired: boolean; content: ReactNode };
+}) {
+  const pending = channel.status === "pending_credentials";
+  // Made in Slack: Slack checked the app's address. Or the person says so (the check can come late, or not at all).
+  const [madeAnyway, setMadeAnyway] = useState(false);
+  const made = !pending || madeAnyway || (!!events && slackAppMade(events));
+  const paired = !pair || pair.paired;
+  const steps: { title: string; state: StepState; body: ReactNode }[] = [
+    {
+      title: "Create the Slack app",
+      state: made ? "done" : "current",
+      body: (
+        <>
+          <p className="text-muted-foreground">
+            Our link opens Slack with the app already filled in for this channel. Pick your workspace, create the app, then
+            install it to the workspace.
+          </p>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            {channel.installUrl && <ExternalButton href={channel.installUrl}>Create the Slack app</ExternalButton>}
+            <button type="button" className="text-foreground cursor-pointer text-[13px]/5 underline underline-offset-4" onClick={() => setMadeAnyway(true)}>
+              I've made it
+            </button>
           </div>
-        </form>
-      </Step>
-    </Steps>
+        </>
+      ),
+    },
+    {
+      title: "Connect it",
+      state: !pending ? "done" : made ? "current" : "next",
+      body: (
+        <>
+          <p className="text-muted-foreground">
+            Paste two values from the app's pages in Slack (find the app at{" "}
+            <a href="https://api.slack.com/apps" target="_blank" rel="noreferrer" className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4">
+              your Slack apps<ExternalLink className="size-3" aria-hidden="true" />
+            </a>).
+          </p>
+          <SlackConnect channel={channel} onConnected={onConnected} />
+        </>
+      ),
+    },
+    ...(pair ? [{
+      title: "Pair with it",
+      state: (pending ? "next" : pair.paired ? "done" : "current") as StepState,
+      body: pair.content,
+    }] : []),
+    {
+      title: "Invite it to a channel",
+      state: !pending && paired ? "current" : "next",
+      body: (
+        <>
+          <p className="text-muted-foreground">
+            In Slack, open the channel your team will use and send this message (or type /invite and pick the app). Then
+            @mention the app there: it answers in a thread.
+          </p>
+          <CopyField value={`/invite @${channel.account?.username ?? channel.name}`} copyLabel="Copy the invite command" />
+          <LiveLine>Waiting for its first message from a Slack channel…</LiveLine>
+        </>
+      ),
+    },
+  ];
+  const step = steps.findIndex(item => item.state === "current") + 1;
+  return (
+    <section
+      aria-label="Finish setup in Slack"
+      className={cn("bg-card grid gap-3.5 border px-3.5 py-3", (pending || !paired) && "border-l-foreground border-l-3")}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+        <h3 className="text-[13px]/5 font-medium">Finish setup in Slack</h3>
+        <span className="text-muted-foreground text-xs/4 tabular-nums">Step {step} of {steps.length}</span>
+      </div>
+      <ol className="grid gap-3">
+        {steps.map((item, index) => (
+          <CheckStep key={item.title} n={index + 1} title={item.title} state={item.state}>{item.body}</CheckStep>
+        ))}
+      </ol>
+    </section>
   );
 }
 
@@ -681,17 +1070,18 @@ function ReconnectDialog({ channel, onClose, onReconnected }: {
             <DialogTitle>Reconnect {channel.name} to {slack ? "Slack" : "Telegram"}</DialogTitle>
             <DialogDescription>
               {slack
-                ? "Slack stopped accepting this channel's bot token. Reinstall the app in Slack, then paste the new token here."
+                ? "Slack stopped accepting this channel's bot token. Reinstall your app from its page in Slack, then paste the new bot token and signing secret here."
                 : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
             </DialogDescription>
           </DialogHeader>
-          {slack && <div><ExternalButton href={channel.installUrl ?? "https://api.slack.com/apps"} variant="outline">Install the app again</ExternalButton></div>}
+          {/* The app's own page, not the manifest link: that would make a second app. */}
+          {slack && <div><ExternalButton href="https://api.slack.com/apps" variant="outline">Open your Slack apps</ExternalButton></div>}
           <Field
             id={tokenId}
             label="Bot token"
             error={tokenError}
             help={slack
-              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>, after you install it.</>
+              ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>, after you reinstall it.</>
               : <>Send <code className="text-foreground font-mono">/token</code> to {botFather} and pick this bot.</>}
           >
             <Input
@@ -739,7 +1129,7 @@ function ReconnectDialog({ channel, onClose, onReconnected }: {
   );
 }
 
-// ---- how to use each kind
+// ---- how to use an HTTP channel (or an older webhook row)
 
 function SigningHelp({ url }: { url: string }) {
   const code = `import { createHmac } from "node:crypto";
@@ -824,8 +1214,8 @@ function SlackWebhookSteps() {
     <Steps>
       <Step n={1}>
         <p>
-          In your Slack app at {slackApps}, open <strong>Event Subscriptions</strong>, turn events on and paste the request URL above;
-          Slack checks it straight away. Under <strong>Subscribe to bot events</strong>, add <code>app_mention</code> and save.
+          In your Slack app, open <strong>Event Subscriptions</strong>, turn events on and paste the request URL above; Slack
+          checks it straight away. Under <strong>Subscribe to bot events</strong>, add <code>app_mention</code> and save.
         </p>
       </Step>
       <Step n={2}>
@@ -835,80 +1225,12 @@ function SlackWebhookSteps() {
   );
 }
 
-function HowItWorks({ channel }: { channel: Channel }) {
-  const shared = channel.scope === "shared";
-  if (channel.adapter === "telegram") {
-    return (
-      <ul className="grid list-disc gap-1.5 pl-4 text-[13px]/5">
-        <li>In a direct message it answers everything, and the reply appears as it's written.</li>
-        <li>In a group it answers when someone mentions it or replies to it. To let it read the rest as context, turn off privacy mode in {botFather}.</li>
-        <li>Photos, documents and voice notes up to 20 MB are saved to the agent's files.</li>
-        <li>{shared ? "One agent answers every chat." : "Each conversation shows up in Agents, as an agent whose name starts with ch_."}</li>
-      </ul>
-    );
-  }
-  if (channel.adapter === "slack") {
-    return (
-      <ul className="grid list-disc gap-1.5 pl-4 text-[13px]/5">
-        <li>Invite the app to a channel and mention it: it answers in a thread. Later messages in that thread reach it as context; mention it again to ask.</li>
-        <li>Direct messages to the app reach it too.</li>
-        <li>Files people share are saved to the agent's files.</li>
-        <li>To change the app's name or icon, open it at {slackApps}.</li>
-      </ul>
-    );
-  }
-  if (channel.adapter === "email") {
-    return (
-      <ul className="grid list-disc gap-1.5 pl-4 text-[13px]/5">
-        <li>Email the address. The reply comes from it, in the same thread, and a reply to any message joins that conversation.</li>
-        <li>Attachments are saved to the agent's files.</li>
-        <li>To use your own domain, forward its mail to this address. Replies still come from this address.</li>
-      </ul>
-    );
-  }
-  return null;
-}
-
-const LIMITS: Record<string, string[]> = {
-  telegram: [
-    "In groups it only answers mentions and replies to it.",
-    "Files over 20 MB don't reach the agent.",
-    "It can't answer as an agent you already made: each conversation gets its own.",
-  ],
-  slack: [
-    "There's no Add to Slack button yet: you make the Slack app yourself, for one workspace.",
-    "In a channel it answers @mentions only; the rest of a thread is context.",
-    "It can't answer as an agent you already made: each conversation gets its own.",
-  ],
-  email: [
-    "Replies come from this address, not your own domain.",
-    "Automatic mail (auto-replies, bounces, mailing lists) is dropped.",
-    "It can't answer as an agent you already made: each email thread gets its own.",
-  ],
-  http: [
-    "It can't answer as an agent you already made: each threadId or endUser gets its own.",
-    "Its URL, reply URL and signing secret can't be changed: add a new channel for new ones.",
-  ],
-  "legacy-slack": [
-    "It answers @mentions in the one Slack channel its incoming webhook posts to. Direct messages don't reach it.",
-    "Its incoming webhook and signing secret can't be changed. A new Slack channel replies through your own Slack app instead.",
-  ],
-  "legacy-email": [
-    "It has no address: your mail service, or a script of yours, posts each email here, and you send the replies.",
-    "A new Email channel gets an address of its own.",
-  ],
-  "legacy-http": [
-    "Its URL, reply URL and signing secret can't be changed.",
-    "It can't be turned off, limited, or answer one person at a time. A new HTTP channel can.",
-  ],
-};
-
-function Limits({ channel, kind }: { channel?: Channel; kind?: Kind }) {
-  const key = channel ? (isLegacyChannel(channel) ? `legacy-${channel.kind}` : channel.adapter!) : kind!;
+function CantDoYet({ channel }: { channel: Channel }) {
+  const key = isLegacyChannel(channel) ? `legacy-${channel.kind}` : channel.adapter!;
   const limits = LIMITS[key];
   if (!limits) return null;
   return (
-    <Disclosure title="What this channel can't do yet">
+    <Disclosure title="What this channel can't do yet" reveal>
       <ul className="text-muted-foreground grid list-disc gap-1.5 pl-4 text-[13px]/5">
         {limits.map(limit => <li key={limit}>{limit}</li>)}
       </ul>
@@ -916,22 +1238,24 @@ function Limits({ channel, kind }: { channel?: Channel; kind?: Kind }) {
   );
 }
 
-// ---- test it, and what happened
+// ---- test it
 
-function TestPanel({ channel }: { channel: Channel }) {
+function TestPanel({ channel, onTested }: { channel: Channel; onTested: () => void }) {
   const [text, setText] = useState("");
   const [result, setResult] = useState<ChannelTestResult>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const id = `test-${channel.id}`;
+  const platform = platformOf(channel);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!text.trim()) return;
+    if (!text.trim() || busy) return;
     setBusy(true);
     setError(undefined);
     try {
       setResult(await api<ChannelTestResult>(`${channelPath(channel.id)}/test`, { method: "POST", body: { text } }));
+      onTested();
     } catch (caught) {
       setError((caught as Error).message);
     } finally {
@@ -940,18 +1264,23 @@ function TestPanel({ channel }: { channel: Channel }) {
   }
 
   return (
-    <form onSubmit={submit} className="grid gap-3">
-      <p className="text-muted-foreground text-[13px]/5">
-        Runs this channel's agent on a private test conversation. {platformOf(channel) ? `Nothing is sent to ${platformOf(channel)}.` : "Nothing is sent out."}
-      </p>
-      <ErrorAlert error={error} title="The test didn't run" className="mb-0" />
-      <Label htmlFor={id} className="sr-only">Test message</Label>
-      <Textarea id={id} rows={2} placeholder="Write what someone might send…" value={text} onChange={event => setText(event.target.value)} />
-      <div>
-        <Button type="submit" variant="outline" disabled={busy || !text.trim()}>
-          {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Send test
-        </Button>
+    <section aria-labelledby={`${id}-title`} className="grid gap-3">
+      <div className="grid gap-1">
+        <h3 id={`${id}-title`} className="text-[13px]/5 font-medium">Send a test message</h3>
+        <p className="text-muted-foreground text-[13px]/5 text-pretty">
+          Runs this channel's agent on a private test conversation. {platform ? `Nothing is sent to ${platform}.` : "Nothing is sent out."}
+        </p>
       </div>
+      <form onSubmit={submit} className="grid gap-3">
+        <ErrorAlert error={error} title="The test didn't run" className="mb-0" />
+        <Label htmlFor={id} className="sr-only">Test message</Label>
+        <Textarea id={id} rows={2} placeholder="Write what someone might send…" value={text} onChange={event => setText(event.target.value)} />
+        <div>
+          <Button type="submit" variant="outline" disabled={!text.trim()} aria-busy={busy || undefined}>
+            {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Send test
+          </Button>
+        </div>
+      </form>
       {result && (
         <div className="bg-card grid gap-2 border p-3.5" aria-live="polite">
           <div className="text-muted-foreground flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs/4">
@@ -970,118 +1299,384 @@ function TestPanel({ channel }: { channel: Channel }) {
           {result.reply ? <AgentMarkdown text={result.reply} /> : <p className="text-muted-foreground text-[13px]/5">No reply text.</p>}
         </div>
       )}
-    </form>
+    </section>
   );
 }
 
-/** An event's type and outcome, in words. */
-const EVENT_WORDS: Record<string, string> = {
-  "inbound received": "Message received",
-  "inbound duplicate": "Same message again, ignored",
-  "inbound access_denied": "Turned away: not allowed",
-  "inbound rate_limited": "Turned away: over a limit",
-  "inbound rejected": "Refused",
-  "inbound dropped": "Ignored",
-  "inbound context_note": "Kept as context",
-  "turn run_started": "Run started",
-  "turn completed": "Run finished",
-  "turn failed": "Run failed",
-  "turn retry": "Run retried",
-  "turn cancelled": "Run stopped",
-  "turn input_required": "Waiting for an answer",
-  "turn empty_reply": "Run gave no reply",
-  "outbound sent": "Reply sent",
-  "outbound retry": "Reply retried",
-  "outbound uncertain": "Reply may not have arrived",
-  "outbound failed": "Reply not delivered",
-  "pairing code_issued": "Pairing code made",
-  "pairing paired": "Paired",
-  "pairing no_match": "Wrong pairing code",
-  "pairing rejected": "Pairing refused",
-  "input answered": "Question answered",
-  "action denied": "Answer refused",
-  "config updated": "Settings saved",
-  "channel disabled": "Turned off",
-  "proactive queued": "Message it started",
-};
+// ---- what happened: one row per message
 
-function eventWords(event: ChannelEvent) {
-  if (event.type === "test") return "Test run";
-  return EVENT_WORDS[`${event.type} ${event.outcome ?? ""}`] ?? [event.type, event.outcome].filter(Boolean).join(" ");
+type EventsResponse = { events: ChannelEvent[]; undelivered: ChannelUndeliveredPart[] };
+
+const eventsPath = (channel: Channel) => `${channelPath(channel.id)}/events?limit=100`;
+
+/**
+ * Where a message came from, in words, numbered per conversation so two people (or two Slack channels) read apart. The
+ * platform's own id goes in a tooltip; the log doesn't name senders or channels.
+ */
+function conversationPlace(channel: Channel, conversation: string | null, n?: number): { words: string; mono?: boolean; id?: string } {
+  const nth = n ? ` ${n}` : "";
+  if (!conversation) return { words: channel.adapter === "http" || isLegacyChannel(channel) ? "A request" : "A message" };
+  if (channel.adapter === "telegram") {
+    return /^\d+$/.test(conversation)
+      ? { words: `Person${nth} · direct message`, id: `Telegram user ${conversation}` }
+      : { words: `Group chat${nth}`, id: `Telegram chat ${conversation}` };
+  }
+  if (kindOf(channel) === "slack" && !isLegacyChannel(channel)) {
+    if (conversation.startsWith("D")) return { words: `Person${nth} · direct message`, id: `Slack conversation ${conversation}` };
+    if (conversation.startsWith("G")) return { words: `Private channel${nth}`, id: `Slack channel ${conversation}` };
+    return { words: `Slack channel${nth}`, id: `Slack channel ${conversation}` };
+  }
+  if (channel.adapter === "email") return { words: `Email thread${nth}`, id: `Thread ${conversation}` };
+  // HTTP: the ids your own server sent, so they're shown as they are.
+  if (conversation === "shared") return { words: "Shared conversation" };
+  if (conversation.startsWith("u_")) return { words: conversation.slice(2), mono: true, id: "endUser" };
+  return { words: conversation, mono: true, id: "threadId" };
 }
 
-const failedEvent = (event: ChannelEvent) =>
-  event.outcome === "failed" || event.outcome === "uncertain" || event.outcome === "rejected" || event.outcome === "access_denied";
+/** The kind of place a conversation is, for numbering: people, groups, channels and threads each count from 1. */
+function placeKind(channel: Channel, conversation: string) {
+  if (channel.adapter === "telegram") return /^\d+$/.test(conversation) ? "person" : "group";
+  if (channel.adapter === "slack") return conversation.startsWith("D") ? "person" : conversation.startsWith("G") ? "private" : "channel";
+  return channel.adapter === "email" ? "thread" : undefined;
+}
 
-function Activity({ channel }: { channel: Channel }) {
-  const res = useApi<{ events: ChannelEvent[]; undelivered: ChannelUndeliveredPart[] }>(`${channelPath(channel.id)}/events?limit=100`);
-  const events = res.data?.events;
-  const undelivered = res.data?.undelivered ?? [];
+/** A limit's name from the event log, in words. */
+function limitWords(channel: Channel, which: string | null) {
+  const limits = channel.limits;
+  if (which === "s1m") return `They sent more than ${limits?.perSenderPerMinute ?? "the allowed number of"} messages in a minute.`;
+  if (which === "s1d") return `They sent more than ${limits?.perSenderPerDay ?? "the allowed number of"} messages in a day.`;
+  if (which === "c1d") return limits?.perChannelPerDay ? `The channel took its ${limits.perChannelPerDay} messages for the day.` : "The channel took all its messages for the day.";
+  return "It was over one of the channel's limits.";
+}
+
+/** Why someone was turned away, in plain words. */
+function deniedWords(channel: Channel, reason: string | null) {
+  switch (reason) {
+    case "not_owner": return "Only the account that paired can use it.";
+    case "not_paired": return "Nobody has paired yet, so it answers no one.";
+    case "not_on_allowlist": return "They aren't on the allowlist.";
+    case "outside_workspace": return channel.adapter === "email" ? "Their address is outside your domain." : "They're outside the workspace.";
+    case "unverified_sender": return "Their address couldn't be confirmed, so it could be anyone.";
+    default: return "Who can use it doesn't include them.";
+  }
+}
+
+/** Why a reply didn't arrive, in plain words. */
+function undeliveredWords(channel: Channel, row: Extract<ActivityRow, { kind: "message" }>) {
+  const platform = platformOf(channel) ?? (channel.adapter === "email" ? "The mail service" : "The other side");
+  const tries = row.attempts && row.attempts > 1 ? ` after ${row.attempts} tries` : "";
+  if (row.undeliveredState === "uncertain") {
+    return "We can't tell whether it arrived: the connection dropped while it was being sent. It isn't sent again, so nobody gets it twice.";
+  }
+  const detail = row.detail ?? "";
+  if (/RECIPIENT|550|mailbox/i.test(detail)) return `The recipient's mail server refused it${tries}.`;
+  if (/blocked|forbidden|403/i.test(detail)) return `${platform} refused it: the person blocked the ${thingOf(kindOf(channel))}.`;
+  if (/not_in_channel|channel_not_found|chat not found/i.test(detail)) return `${platform} refused it: the ${thingOf(kindOf(channel))} can't post there anymore.`;
+  if (/429|rate|too many/i.test(detail)) return `${platform} was busy, and retrying stopped${tries}.`;
+  return `${platform} refused it${tries}.`;
+}
+
+/** A run's error code in words: "model_error" → "a model error". */
+const codeWords = (code: string) => (code === "model_error" ? "a model error" : code.replace(/[_-]+/g, " "));
+
+/** A message's outcome as one word: a badge when it needs you, muted words otherwise. */
+function OutcomeWord({ row }: { row: Extract<ActivityRow, { kind: "message" }> }) {
+  switch (row.outcome) {
+    case "delivered": return <Word>Delivered</Word>;
+    case "not_delivered": return <StatusBadge tone="destructive">Not delivered</StatusBadge>;
+    case "running": return <StatusBadge tone="live">Running</StatusBadge>;
+    case "needs_input": return <StatusBadge tone="attention">Needs input</StatusBadge>;
+    case "replying": return <Word>Replying</Word>;
+    case "no_reply": return <Word>No reply</Word>;
+    case "run_failed": return <StatusBadge tone="destructive">Failed</StatusBadge>;
+    case "answered": return <Word>Answered</Word>;
+    case "not_allowed": return <Word>Not allowed</Word>;
+    case "over_limit": return <Word>Over a limit</Word>;
+    case "context": return <Word>Read as context</Word>;
+    case "refused": return <Word>Refused</Word>;
+    default: return <Word>Waiting</Word>;
+  }
+}
+
+function Word({ children }: { children: string }) {
+  return <span className="text-muted-foreground text-[13px]/5 whitespace-nowrap">{children}</span>;
+}
+
+/** Why a message ended as it did, in a sentence under it (visible everywhere: no hover needed, on a phone too). */
+function outcomeReason(channel: Channel, row: Extract<ActivityRow, { kind: "message" }>): string | undefined {
+  const http = channel.adapter === "http" || isLegacyChannel(channel);
+  switch (row.outcome) {
+    case "not_delivered": return undeliveredWords(channel, row);
+    case "needs_input": return "The agent asked a question or for an approval, and is waiting for the answer.";
+    case "no_reply": return "The agent finished without a reply, or the run was stopped.";
+    case "run_failed": {
+      const code = row.detail?.split(":")[0];
+      return http ? "The run failed, and the request got the error." : `The agent couldn't finish${code ? ` (${codeWords(code)})` : ""}. The sender was told.`;
+    }
+    case "not_allowed": return deniedWords(channel, row.detail);
+    case "over_limit": return `${limitWords(channel, row.detail)} They were told once, then ignored until it reset.`;
+    case "context": return "A message in a thread the agent is in, not addressed to it. The agent reads it with the next one that is.";
+    case "refused": {
+      const detail = row.detail ?? "";
+      return detail.startsWith("disabled") ? "The channel was off." : detail === "pending_credentials" ? "It wasn't connected yet."
+        : /signature/.test(detail) ? "The request's signature didn't match." : "The request was refused.";
+    }
+    default: return undefined;
+  }
+}
+
+const SETTINGS_WORDS: Record<string, string> = {
+  added: "Channel added",
+  connected: "Connected to Slack",
+  turned_on: "Turned on",
+  turned_off: "Turned off",
+  reconnected: "Reconnected",
+  changed: "Settings changed",
+};
+
+function settingsWords(channel: Channel, row: Extract<ActivityRow, { kind: "settings" }>) {
+  if (row.change !== "disconnected") return SETTINGS_WORDS[row.change] ?? "Settings changed";
+  if (row.detail === "app_uninstalled") return "Slack disconnected it: the app was uninstalled";
+  if (row.detail === "credential_revoked") return `${platformOf(channel) ?? "The platform"} stopped accepting its bot token`;
+  return `${platformOf(channel) ?? "The platform"} turned it off`;
+}
+
+/**
+ * Lets someone the channel turned away in. Only Telegram private chats can: their chat id is the sender's user id,
+ * which the allowlist takes. Slack and email logs don't name the sender.
+ */
+function allowableSender(channel: Channel, row: ActivityRow): string | undefined {
+  if (row.kind !== "message" || row.outcome !== "not_allowed" || channel.adapter !== "telegram") return undefined;
+  if (!row.conversation || !/^\d+$/.test(row.conversation)) return undefined;
+  if (row.detail === "unverified_sender" || channel.access?.mode === "anyone") return undefined;
+  return row.conversation;
+}
+
+function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
+  channel: Channel;
+  /** Bumped after a test: read again now. */
+  refresh: number;
+  /** Bumped by the undelivered alert's Show: scroll to the first reply that didn't arrive. */
+  showUndelivered: number;
+  onChanged: () => void;
+}) {
+  // Re-read every 10 seconds while it's open (this list unmounts when the section closes), and right after a test.
+  const res = useApi<EventsResponse>(eventsPath(channel), 10_000);
+  const [shown, setShown] = useState(20);
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  const [allowing, setAllowing] = useState<{ sender: string; at: number }>();
+  const [allowed, setAllowed] = useState<string[]>([]);
+  const [allowedNote, setAllowedNote] = useState<string>();
+  const [error, setError] = useState<string>();
+  const first = useRef(true);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  const { reload } = res;
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    void reload();
+  }, [refresh, reload]);
+
+  const rows = useMemo(
+    () => (res.data ? activityRows(channel, res.data.events, res.data.undelivered) : undefined),
+    [channel, res.data],
+  );
+  const visible = useMemo(() => rows?.slice(0, shown), [rows, shown]);
+
+  // Each conversation's number, by the order they first appear (oldest first), per kind of place.
+  const numbers = useMemo(() => {
+    const out = new Map<string, number>();
+    const counts = new Map<string, number>();
+    for (const row of [...(rows ?? [])].reverse()) {
+      if ((row.kind !== "message" && row.kind !== "proactive") || !row.conversation || out.has(row.conversation)) continue;
+      const kind = placeKind(channel, row.conversation);
+      if (!kind) continue;
+      const n = (counts.get(kind) ?? 0) + 1;
+      counts.set(kind, n);
+      out.set(row.conversation, n);
+    }
+    return out;
+  }, [channel, rows]);
+
+  // Which agent each row's run lives on, where the log makes that certain (`rowAgentKey`). Worked out once per read.
+  useEffect(() => {
+    if (!visible?.length) return;
+    let cancelled = false;
+    void (async () => {
+      const next: Record<string, string> = {};
+      for (const row of visible) {
+        try {
+          const key = await rowAgentKey(channel, row);
+          if (key) next[row.key] = key;
+        } catch {
+          // No hashing here (an old browser): the row just has no link.
+        }
+      }
+      if (!cancelled) setKeys(current => (JSON.stringify(current) === JSON.stringify(next) ? current : next));
+    })();
+    return () => { cancelled = true; };
+  }, [channel, visible]);
+
+  // "Show" from the alert: once the rows are in, bring the first reply that didn't arrive into view.
+  const firstUndelivered = rows?.findIndex(row => row.kind === "message" && row.outcome === "not_delivered") ?? -1;
+  useEffect(() => {
+    if (!showUndelivered || firstUndelivered < 0) return;
+    if (firstUndelivered >= shown) setShown(firstUndelivered + 1);
+    revealSoon(() => listRef.current?.querySelector<HTMLElement>("[data-undelivered]"), "center");
+    // Only a new Show (or the rows arriving for it) scrolls.
+  }, [showUndelivered, firstUndelivered >= 0]);
+
+  const listed = new Set([...(channel.access?.allow ?? []), ...allowed].map(entry => entry.toLowerCase()));
+
+  async function allow(sender: string) {
+    setError(undefined);
+    const modeChanges = channel.access?.mode !== "allowlist";
+    try {
+      const current = channel.access?.allow ?? [];
+      await api(channelPath(channel.id), {
+        method: "PATCH",
+        body: { access: { mode: "allowlist", allow: [...new Set([...current, sender])] } },
+      });
+      setAllowed(list => [...list, sender]);
+      setAllowedNote(modeChanges
+        ? "Allowed. Who can use it is now Allowlist: you, and the people on it."
+        : "Allowed. They're on the allowlist now.");
+      revealSoon(() => document.getElementById(`allowed-${channel.id}`), "nearest", element => element.focus({ preventScroll: true }));
+      onChanged();
+    } catch (caught) {
+      setError((caught as Error).message);
+    }
+  }
+
+  function runLink(row: ActivityRow) {
+    const agent = keys[row.key];
+    if (!agent) return null;
+    const runId = row.kind === "message" || row.kind === "test" ? row.runId : null;
+    if (!runId && !(row.kind === "message" && (row.outcome === "answered" || row.outcome === "run_failed" || row.outcome === "no_reply" || row.outcome === "running"))) return null;
+    const to = `agents/${encodeURIComponent(agent)}/runs${runId ? `?run=${encodeURIComponent(runId)}` : ""}`;
+    return (
+      <Link to={to} className="text-foreground inline-flex shrink-0 items-center gap-0.5 underline-offset-4 hover:underline">
+        {runId ? "Open run" : "Open conversation"}<ArrowRight className="size-3" aria-hidden="true" />
+      </Link>
+    );
+  }
+
+  function title(row: ActivityRow) {
+    switch (row.kind) {
+      case "message":
+      case "proactive": {
+        const place = conversationPlace(channel, row.conversation, row.conversation ? numbers.get(row.conversation) : undefined);
+        const words = row.kind === "proactive" ? `Message it sent first · ${place.words}` : place.words;
+        const text = <span className={cn(place.mono && "font-mono text-xs/5")}>{words}</span>;
+        if (!place.id) return text;
+        return (
+          <Tooltip>
+            <TooltipTrigger delay={300} render={<span />} className="cursor-default">{text}</TooltipTrigger>
+            <TooltipContent side="top">{place.mono ? `${place.id}: ${place.words}` : place.id}</TooltipContent>
+          </Tooltip>
+        );
+      }
+      case "test": return "Test from the console";
+      case "pairing": return "Pairing message";
+      case "answer": return "Answer to the agent's question";
+      case "settings": return settingsWords(channel, row);
+    }
+  }
+
+  /** The word on the right, and the sentence under the row that says why (when there's something to say). */
+  function outcome(row: ActivityRow): { word: ReactNode; reason?: string } {
+    switch (row.kind) {
+      case "message": {
+        const sender = allowableSender(channel, row);
+        if (sender && listed.has(sender.toLowerCase())) return { word: <Word>Allowed</Word>, reason: "They're on the allowlist now." };
+        return { word: <OutcomeWord row={row} />, reason: outcomeReason(channel, row) };
+      }
+      case "test": return { word: <Status status={runStatus(row.status as ChannelTestResult["status"])} /> };
+      case "pairing":
+        return row.result === "paired" ? { word: <Word>Paired</Word> }
+          : row.result === "wrong_code" ? { word: <Word>Wrong code</Word>, reason: "The code was wrong, used or expired." }
+          : { word: <Word>Not confirmed</Word>, reason: "The sender couldn't be confirmed, so the code wasn't accepted." };
+      case "proactive":
+        return row.outcome === "delivered" ? { word: <Word>Delivered</Word> }
+          : row.outcome === "queued" ? { word: <Word>Sending</Word> }
+          : { word: <StatusBadge tone="destructive">Not delivered</StatusBadge>, reason: `${platformOf(channel) ?? "The other side"} refused it.` };
+      case "answer":
+        return row.result === "answered" ? { word: <Word>Answered</Word> }
+          : { word: <Word>Refused</Word>, reason: "Only the person who asked, the owner or an approver can answer." };
+      case "settings": return { word: null };
+    }
+  }
+
   return (
     <>
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-muted-foreground text-[13px]/5">The last 14 days: what arrived, what ran and what was sent. Never what was said.</p>
-        <Button size="sm" variant="outline" onClick={() => void res.reload()} disabled={res.loading}>
-          <RefreshCw data-icon="inline-start" className={cn(res.loading && "animate-spin")} />Refresh
-        </Button>
-      </div>
+      <p className="text-muted-foreground text-[13px]/5 text-pretty">
+        Messages from the last 14 days and what happened to each. It never keeps what was said: open a run to read it.
+      </p>
       <ErrorAlert error={res.error} title="Activity didn't load" className="mb-0" />
-      {undelivered.length > 0 && (
-        <Alert variant="warning">
-          <AlertTriangle />
-          <AlertTitle>{undelivered.length} {undelivered.length === 1 ? "reply" : "replies"} may not have been delivered</AlertTitle>
-          <AlertDescription>
-            <p>
-              Not sure: it may or may not have arrived, and it isn't sent again, so nobody gets it twice. Not delivered: it was
-              refused, or retrying stopped.
-            </p>
-            <ul className="mt-2 grid gap-1.5">
-              {undelivered.map(part => (
-                <li key={part.id} className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs/4">
-                  {part.state === "failed"
-                    ? <StatusBadge tone="destructive">Not delivered</StatusBadge>
-                    : <StatusBadge tone="attention">Not sure</StatusBadge>}
-                  <RelativeTime value={part.createdAt} className="text-muted-foreground" />
-                  <span className="text-muted-foreground">{part.attempts} {part.attempts === 1 ? "try" : "tries"}</span>
-                  {part.error && <code className="text-foreground min-w-0 font-mono break-all">{part.error}</code>}
-                </li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
-      )}
-      {!events ? (
+      <ErrorAlert error={error} title="They weren't allowed" className="mb-0" />
+      {allowedNote && <DoneLine id={`allowed-${channel.id}`}>{allowedNote}</DoneLine>}
+      {!visible ? (
         res.error ? null : <Skeleton className="h-24 w-full" />
-      ) : events.length === 0 ? (
-        <p className="text-muted-foreground text-[13px]/5">Nothing yet. Messages, runs and replies show up here.</p>
+      ) : visible.length === 0 ? (
+        <p className="text-muted-foreground text-[13px]/5">Nothing yet. Messages show up here as they arrive.</p>
       ) : (
-        <TableFrame className="max-h-80 overflow-y-auto">
-          <Table>
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                <TableHead>What happened</TableHead>
-                <TableHead numeric>When</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {events.map(event => (
-                <TableRow key={event.id} lines={event.detail || event.conversation ? 2 : 1}>
-                  <TableCell className="max-w-0 w-full">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      {failedEvent(event) && <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />}
-                      <span className="min-w-0 truncate">{eventWords(event)}</span>
-                    </span>
-                    {(event.detail || event.conversation) && (
-                      <TableMeta className="font-mono text-xs/[18px]">{[event.detail, event.conversation].filter(Boolean).join(" · ")}</TableMeta>
+        <ul ref={listRef} className="divide-y border-y" aria-label="Activity">
+          {visible.map((row, index) => {
+            const sender = allowableSender(channel, row);
+            const canAllow = sender && !listed.has(sender.toLowerCase());
+            const link = runLink(row);
+            const { word, reason } = outcome(row);
+            return (
+              <li
+                key={row.key}
+                data-undelivered={index === firstUndelivered ? "" : undefined}
+                className="grid min-h-11 scroll-my-6 gap-1 py-2.5"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <p className={cn("min-w-0 text-[13px]/5", row.kind === "settings" && "text-muted-foreground")}>{title(row)}</p>
+                  <div className="flex shrink-0 items-center gap-3 pt-px">
+                    {word}
+                    <RelativeTime value={row.at} className="text-muted-foreground w-14 text-right text-xs/5" />
+                  </div>
+                </div>
+                {(reason || link || canAllow) && (
+                  <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs/4">
+                    {reason && <span className="min-w-0 text-pretty">{reason}</span>}
+                    {link}
+                    {canAllow && (
+                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setAllowing({ sender: sender!, at: row.at })}>
+                        Allow
+                      </Button>
                     )}
-                  </TableCell>
-                  <TableCell numeric className="text-muted-foreground align-top pt-3.5"><RelativeTime value={event.at} /></TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </TableFrame>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
       )}
+      {rows && rows.length > shown && (
+        <div><Button size="sm" variant="outline" onClick={() => setShown(count => count + 20)}>Show more</Button></div>
+      )}
+      <AlertDialog open={!!allowing} onOpenChange={open => { if (!open) setAllowing(undefined); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Allow this person?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Telegram user <span className="text-foreground font-mono">{allowing?.sender}</span> wrote at {allowing ? formatDateTime(allowing.at) : ""}.
+              Only allow someone you asked to message the bot: the bot answers them from their next message, on your credit.
+              {channel.access?.mode !== "allowlist" && " Who can use it changes from Only me to Allowlist: you, and the people on the list."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { if (allowing) void allow(allowing.sender); }}>Allow</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 }
@@ -1090,276 +1685,171 @@ function Activity({ channel }: { channel: Channel }) {
 
 type ChannelDetail = Channel & { summary?: ChannelSummary };
 
+/** What the sheet of a channel made just now adds: the copied setup, and the older channel it replaces. */
+export interface JustAdded {
+  copied?: { slug: string; skipped: string[] };
+  replaces?: Channel;
+  /** An HTTP channel made with a signing secret (shown once, a step before). */
+  secret?: boolean;
+}
+
+/** What opening a channel asks for first: a pairing code, or the Reconnect dialog (from the list's row menu). */
+type Intent = "pair" | "reconnect";
+
 /**
- * A channel, top to bottom: its status (with what to do when something's wrong), where people reach it, a few details,
- * then pairing and setup (open until it's ready), a test, its activity, and what it can't do yet (closed).
+ * One channel's sheet contents (header, body, footer), inside a `SheetContent` its opener owns: the list's sheet, or
+ * the Add channel sheet once the channel exists, so that sheet never slides out and back in.
  */
-function ChannelBody({ channel, summary, created, secret, note, pairing, onPairing, onChanged, onTurnOn, onReconnect, onNewSlack }: {
-  channel: Channel;
-  summary?: ChannelSummary;
-  /** Just made: setup starts open, and there's no test or activity yet. */
-  created?: boolean;
-  /** The signing secret it was made with, shown this once. */
-  secret?: string;
-  /** Under the status: what else happened when it was made. */
-  note?: ReactNode;
-  pairing?: ChannelPairing;
-  onPairing: (pairing: ChannelPairing) => void;
-  /** It changed here (Slack connected): the new channel. */
-  onChanged: (channel: Channel) => void;
-  onTurnOn?: () => void;
-  /** Turned off by its platform: paste a new token. */
-  onReconnect?: () => void;
-  onNewSlack?: () => void;
+function ChannelView({ listed, pairing, onPairing, created, intent, notice, onClose, onEdit, onDelete, onNewSlack, onChanged }: {
+  listed: Channel;
+  /** A code made for it while this page is open (kept across closing and opening its sheet). */
+  pairing?: HeldCode;
+  onPairing: (pairing: HeldCode | undefined) => void;
+  created?: JustAdded;
+  intent?: Intent;
+  /** What just worked before this sheet opened (Edit's save), said under the alert. */
+  notice?: string;
+  onClose: () => void;
+  onEdit: (channel: Channel) => void;
+  onDelete: (channel: Channel) => void;
+  onNewSlack: (from: Channel) => void;
+  /** Something changed here: the list reads again. */
+  onChanged: () => void;
 }) {
+  const [local, setLocal] = useState<Channel>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [reconnecting, setReconnecting] = useState(false);
+  // Opened from the list's "Reconnect": the dialog opens once the sheet has focus, so closing it returns there (not to
+  // the list behind the sheet).
+  useEffect(() => {
+    if (intent !== "reconnect") return;
+    const timer = setTimeout(() => setReconnecting(true), 150);
+    return () => clearTimeout(timer);
+  }, [intent]);
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairError, setPairError] = useState<string>();
+  const [repairing, setRepairing] = useState(false);
+  const [justPaired, setJustPaired] = useState<string>();
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  // What just worked here (turned on, reconnected, Slack's first message), said once under the alert.
+  const [justDone, setJustDone] = useState<string | undefined>(notice);
+  // Bumped by the undelivered alert's Show: Activity scrolls to the first reply that didn't arrive.
+  const [showUndelivered, setShowUndelivered] = useState(0);
+  /** The line that says what just worked takes focus, so a keyboard isn't left on a button that went away. */
+  const focusDone = (onlyIfLost = false) => revealSoon(() => document.getElementById(`done-${listed.id}`), "nearest", element => {
+    // Something that happened elsewhere (a pairing) only takes focus that the change dropped, never focus in use.
+    const active = document.activeElement;
+    if (onlyIfLost && active && active !== document.body && active.isConnected) return;
+    element.focus({ preventScroll: true });
+  });
+
+  const live = pairing && pairing.expiresAt > Date.now() ? pairing : undefined;
+  // Holding a code: re-read the channel every 3 seconds until it's used. (The API only makes codes for a channel that's
+  // on, so holding one is enough to know.)
+  const res = useApi<ChannelDetail>(channelPath(listed.id), live ? 3_000 : undefined);
+  // When this read arrived, to tell a read made after a code from one made before it.
+  const readAt = useMemo(() => (res.data ? Date.now() : 0), [res.data]);
+  const channel: Channel = local ?? res.data ?? listed;
+  const summary = res.data?.summary;
   const legacy = isLegacyChannel(channel);
   const kind = kindOf(channel);
   const url = inboundUrl(channel);
-  const owner = summary?.owner ?? channel.access?.owner;
+  const owner = summary?.owner ?? channel.access?.owner ?? null;
   const paired = summary?.paired ?? !!owner;
+  const status = channelStatus(channel, paired);
   const unpaired = needsPairing(channel, paired);
   const pending = channel.status === "pending_credentials";
   const undelivered = (summary?.uncertain ?? 0) + (summary?.failed ?? 0);
   const address = emailAddress(channel);
   const credentials = Object.entries(channel.credentials ?? {});
-
-  const status = cantReply(channel) ? (
-    <Alert variant="warning">
-      <AlertTriangle />
-      <AlertTitle>Replies won't reach Slack: this channel has no incoming webhook URL.</AlertTitle>
-      <AlertDescription>
-        <p>An older Slack channel's webhook can't be added later. A new Slack channel replies through your own Slack app.</p>
-        {onNewSlack && <Button size="sm" className="mt-2.5" onClick={onNewSlack}><Plus data-icon="inline-start" />New Slack channel</Button>}
-      </AlertDescription>
-    </Alert>
-  ) : pending ? (
-    <Alert variant="warning">
-      <ListChecks />
-      <AlertTitle>{created ? "Two steps in Slack and it's live" : "Finish connecting it to Slack"}</AlertTitle>
-      <AlertDescription>Make the Slack app from its manifest, then paste its credentials below. Until then it answers no one.</AlertDescription>
-    </Alert>
-  ) : disconnected(channel) ? (
-    <Alert variant="warning">
-      <AlertTriangle />
-      <AlertTitle>
-        {channel.statusReason === "app_uninstalled"
-          ? "Slack turned it off: the app was uninstalled"
-          : `${platformOf(channel) ?? "The platform"} stopped accepting its bot token, so it's off`}
-      </AlertTitle>
-      <AlertDescription>
-        {channel.statusReason === "app_uninstalled"
-          ? "Install the app again, then paste its new bot token to turn it back on."
-          : "Paste a new bot token to turn it back on."}
-      </AlertDescription>
-      {onReconnect && (
-        <AlertAction><Button size="sm" variant="outline" onClick={onReconnect}>Reconnect</Button></AlertAction>
-      )}
-    </Alert>
-  ) : channel.status === "disabled" ? (
-    <StatusLine
-      icon={<Power />}
-      action={onTurnOn && <Button size="sm" variant="outline" onClick={onTurnOn}>Turn on</Button>}
-    >
-      Off: messages to it are turned away.
-    </StatusLine>
-  ) : unpaired ? (
-    <Alert variant="warning">
-      <ListChecks />
-      <AlertTitle>{created ? "Added. Pair with it to start" : "Not paired yet"}</AlertTitle>
-      <AlertDescription>Until you pair as its owner, it answers no one.</AlertDescription>
-    </Alert>
-  ) : created && channel.access?.mode === "anyone" && !legacy && kind !== "http" ? (
-    <StatusLine icon={<Check />}>Ready. Anyone can message it now, so there's nothing to pair.</StatusLine>
-  ) : (
-    <StatusLine icon={<Check />}>Ready</StatusLine>
-  );
-
-  // Where people reach it, with copy.
-  const reach = channel.adapter === "telegram" && channel.account?.username ? (
-    <CopyField label="Bot" value={`https://t.me/${channel.account.username}`} copyLabel="Copy bot link" help="People open this link in Telegram to message the bot." />
-  ) : channel.adapter === "email" && address ? (
-    <CopyField label="Address" value={address} help="Email it, or forward mail from your own domain to it." />
-  ) : channel.adapter === "slack" ? null : kind === "slack" ? (
-    <CopyField label="Request URL" value={url} help="Slack sends each @mention here." />
-  ) : (
-    <CopyField
-      label="URL"
-      value={url}
-      help={
-        !created ? "Keep it private. Unless the channel has a signing secret, anyone who has the URL can message your agent."
-          : secret ? "Requests need your API key or a signature made with the secret above."
-            : "Keep it private: without a signing secret, anyone who has the URL can message your agent."
-      }
-    />
-  );
-
-  // An older Slack channel that can't reply is fixed by a new channel, not by its steps: they stay closed.
-  const setupOpen = created || pending || unpaired || !!pairing;
-
-  return (
-    <>
-      {status}
-      {undelivered > 0 && !created && (
-        <Alert variant="warning">
-          <AlertTriangle />
-          <AlertTitle>{undelivered} {undelivered === 1 ? "reply" : "replies"} may not have been delivered</AlertTitle>
-          <AlertDescription>Activity, below, says which.</AlertDescription>
-        </Alert>
-      )}
-      {note}
-      {secret && (
-        <div className="grid gap-2">
-          <span className="text-[13px]/5 font-medium">Signing secret</span>
-          <SecretReveal value={secret} docs="channels" docsLabel="Channels docs">
-            Keep it on the server that posts to this channel: it signs each request, so the URL alone can't start runs.
-          </SecretReveal>
-        </div>
-      )}
-      {reach}
-      <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-4 gap-y-2 text-[13px]/5">
-        <dt className="text-muted-foreground">Answers with</dt>
-        <dd className="min-w-0">
-          {channel.definition
-            ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`}>{channel.definition}</RefLink>
-            : <span>No definition <span className="text-muted-foreground">(default model, no instructions)</span></span>}
-        </dd>
-        {channel.access && kind !== "http" && (
-          <>
-            <dt className="text-muted-foreground">Who can use it</dt>
-            <dd className="min-w-0">
-              {accessLabel(kind, channel.access.mode)}
-              {channel.access.mode === "allowlist" && channel.access.allow.length > 0 && (
-                <span className="text-muted-foreground block truncate font-mono text-xs/5">{channel.access.allow.join(", ")}</span>
-              )}
-              {pairs(channel) && (paired || ownerNeeded(channel)) && <span className="text-muted-foreground"> · {paired ? "paired" : "not paired"}</span>}
-            </dd>
-          </>
-        )}
-        {channel.scope && (
-          <>
-            <dt className="text-muted-foreground">Conversations</dt>
-            <dd className="min-w-0">
-              {scopeLabel(kind, channel.scope)}
-              {summary && (
-                <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
-              )}
-            </dd>
-          </>
-        )}
-        {channel.adapter === "slack" && channel.account?.team && (
-          <>
-            <dt className="text-muted-foreground">Workspace</dt>
-            <dd className="min-w-0 truncate">{channel.account.team}</dd>
-          </>
-        )}
-        {credentials.map(([name, masked]) => (
-          <div key={name} className="contents">
-            <dt className="text-muted-foreground">{CREDENTIAL_LABEL[name] ?? name}</dt>
-            <dd className="min-w-0"><code className="font-mono text-xs/5">{masked}</code></dd>
-          </div>
-        ))}
-        {(kind === "http" || legacy) && channel.outboundUrl && (
-          <>
-            <dt className="text-muted-foreground">{kind === "slack" ? "Incoming webhook" : "Reply URL"}</dt>
-            <dd className="min-w-0"><code className="block truncate font-mono text-xs/5">{channel.outboundUrl}</code></dd>
-          </>
-        )}
-        {channel.webhookSettings?.signatureHeader && (
-          <>
-            <dt className="text-muted-foreground">Signature</dt>
-            <dd className="min-w-0"><code className="font-mono text-xs">{channel.webhookSettings.signatureHeader}</code> header</dd>
-          </>
-        )}
-        <dt className="text-muted-foreground">Created</dt>
-        <dd className="min-w-0"><RelativeTime value={channel.createdAt} /></dd>
-      </dl>
-
-      {pending ? (
-        <Disclosure title="Connect it to Slack" defaultOpen>
-          <SlackConnect channel={channel} onConnected={onChanged} />
-        </Disclosure>
-      ) : pairs(channel) && channel.status === "active" ? (
-        <Disclosure title="Pairing" meta={paired ? "paired" : undefined} defaultOpen={unpaired || !!pairing}>
-          <Pairing channel={channel} owner={owner} pairing={pairing} onPairing={onPairing} />
-        </Disclosure>
-      ) : null}
-      {kind === "slack" && legacy ? (
-        <Disclosure title="Connect it to Slack" defaultOpen={setupOpen}><SlackWebhookSteps /></Disclosure>
-      ) : kind === "http" || legacy ? (
-        <Disclosure title="How to use it" defaultOpen={created}><HttpSteps channel={channel} url={url} /></Disclosure>
-      ) : !pending && (
-        <Disclosure title="How it works"><HowItWorks channel={channel} /></Disclosure>
-      )}
-      {!created && (
-        <>
-          <Disclosure title="Send a test message"><TestPanel channel={channel} /></Disclosure>
-          <Disclosure title="Activity" meta={undelivered > 0 ? `${undelivered} not delivered` : undefined}>
-            <Activity channel={channel} />
-          </Disclosure>
-        </>
-      )}
-      <Limits channel={channel} />
-    </>
-  );
-}
-
-function SheetTitleRow({ channel }: { channel: Channel }) {
-  return (
-    <SheetTitle className="flex min-w-0 items-center gap-2">
-      <KindIcon kind={kindOf(channel)} className="text-foreground" />
-      <span className="truncate">{channel.name}</span>
-    </SheetTitle>
-  );
-}
-
-function sheetDescription(channel: Channel, suffix?: string) {
-  const account = accountLine(channel);
-  const legacy = isLegacyChannel(channel);
-  return [`${kindLabel(channel)} channel${legacy ? " (legacy)" : ""}`, channel.adapter === "email" ? undefined : account, suffix].filter(Boolean).join(" · ");
-}
-
-// ---- one channel's sheet
-
-function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged }: {
-  listed: Channel;
-  onClose: () => void;
-  onEdit: (channel: Channel) => void;
-  onDelete: (channel: Channel) => void;
-  onNewSlack: () => void;
-  /** Something changed here: the list reads again. */
-  onChanged: () => void;
-}) {
-  // One request when it opens: the channel with its summary (owner, conversations, undelivered replies).
-  const res = useApi<ChannelDetail>(channelPath(listed.id));
-  const [local, setLocal] = useState<Channel>();
-  const [pairing, setPairing] = useState<ChannelPairing>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const [reconnecting, setReconnecting] = useState(false);
-  const channel: Channel = local ?? res.data ?? listed;
-  const summary = res.data?.summary;
-  const legacy = isLegacyChannel(channel);
-  const switchable = !legacy && (channel.status === "active" || channel.status === "disabled") && !disconnected(channel);
-  // Slack or Telegram turned it off: a new bot token turns it back on.
+  const fromName = typeof channel.settings?.fromName === "string" ? channel.settings.fromName : undefined;
   const reconnectable = disconnected(channel) && (channel.adapter === "slack" || channel.adapter === "telegram");
 
-  /** It changed here (Slack connected, or reconnected): show the new channel, then read it again with its summary. */
+  // Slack's checklist ticks from the event log: re-read every 5 seconds until its last step is done.
+  const slackApp = channel.adapter === "slack" && !legacy && !disconnected(channel) && channel.status !== "disabled";
+  const young = Date.now() - channel.createdAt < 14 * DAY_MS || (summary?.conversations ?? 0) === 0;
+  const watchSlack = slackApp && (pending || young);
+  const [slackDone, setSlackDone] = useState(false);
+  const slackEvents = useApi<EventsResponse>(watchSlack && !slackDone ? eventsPath(channel) : undefined, 5_000);
+  const channelMessage = !!slackEvents.data && slackChannelMessageSeen(slackEvents.data.events);
+  const showSlackChecklist = watchSlack && !slackDone && (pending || (!!slackEvents.data && !channelMessage));
+  // Finished while this sheet showed the checklist: say it worked, then fold the checklist away.
+  const checklistShown = useRef(false);
+  if (showSlackChecklist) checklistShown.current = true;
+  useEffect(() => {
+    if (!channelMessage) return;
+    setSlackDone(true);
+    if (checklistShown.current) setJustDone("It's live in Slack: it answered its first message in a channel.");
+  }, [channelMessage]);
+
+  // A held code is done with once a read shows it no longer waiting: for a channel nobody had paired, as soon as a read
+  // shows an owner; when someone else is pairing in the owner's place, once a read made after the code shows it gone.
+  // If this sheet saw it waiting, say so; opened again after it was used, the sheet just shows the paired state.
+  const [seen, setSeen] = useState<string>();
+  useEffect(() => {
+    if (!live || !summary) return;
+    if (summary.pairing?.expiresAt === live.expiresAt) {
+      setSeen(live.code);
+      return;
+    }
+    const used = live.repair ? readAt > (live.madeAt ?? 0) + 2_000 : summary.paired;
+    if (!used) return;
+    if (seen === live.code && summary.paired) {
+      setJustPaired(summary.owner ? ownerWords(channel, summary.owner) : `your ${platformOf(channel) ?? "own"} account`);
+      // The code's panel (and the button in it) goes away: the keyboard lands on the line that says it worked.
+      focusDone(true);
+    }
+    setRepairing(false);
+    onPairing(undefined);
+    onChanged();
+  }, [live, summary, seen, readAt, channel, onPairing, onChanged]);
+
+  async function makeCode() {
+    setPairBusy(true);
+    setPairError(undefined);
+    try {
+      const code = await api<ChannelPairing>(`${channelPath(channel.id)}/pair`, { method: "POST" });
+      onPairing({ ...code, madeAt: Date.now(), repair: paired });
+      setJustPaired(undefined);
+    } catch (caught) {
+      setPairError((caught as Error).message);
+    } finally {
+      setPairBusy(false);
+    }
+  }
+
+  // Opened from the list's "Pair": make the code straight away, unless one is waiting already.
+  const asked = useRef(false);
+  const detail = res.data;
+  useEffect(() => {
+    if (intent !== "pair" || asked.current || live || !detail) return;
+    asked.current = true;
+    if (needsPairing(detail, detail.summary?.paired)) void makeCode();
+  });
+
+  /** It changed here (Slack connected, reconnected): show the new channel, keep a code it came with, read it again. */
   function changed(updated: Channel) {
     setLocal(updated);
-    if (updated.pairingCode) setPairing({ code: updated.pairingCode, expiresAt: updated.pairingExpiresAt ?? 0, pairUrl: updated.pairUrl ?? null });
+    const code = heldCode(updated);
+    if (code) onPairing(code);
     void res.reload().then(() => setLocal(undefined));
     onChanged();
   }
 
-  async function setStatus(status: "active" | "disabled") {
+  async function setStatus(next: "active" | "disabled") {
     setBusy(true);
     setError(undefined);
     try {
-      setLocal(await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { status } }));
-      setPairing(undefined);
-      await res.reload();
-      setLocal(undefined);
-      onChanged();
+      const updated = await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { status: next } });
+      // Off, a code can't be used: let it go (turning on makes a new one if nobody is paired).
+      if (next === "disabled") onPairing(undefined);
+      setJustDone(next === "active"
+        ? needsPairing(updated, paired) ? "Turned on. Pair with it, and it answers you." : "Turned on. It answers messages again."
+        : undefined);
+      changed(updated);
+      if (next === "active") focusDone();
     } catch (caught) {
       setError((caught as Error).message);
     } finally {
@@ -1367,58 +1857,360 @@ function ChannelSheet({ listed, onClose, onEdit, onDelete, onNewSlack, onChanged
     }
   }
 
-  return (
-    <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-      <SheetContent>
-        <SheetHeader>
-          <SheetTitleRow channel={channel} />
-          <SheetDescription>{sheetDescription(channel)}</SheetDescription>
-        </SheetHeader>
-        <SheetBody>
-          <ErrorAlert error={error} title={channel.status === "disabled" ? "It didn't turn on" : "It didn't turn off"} className="mb-0" />
-          <ChannelBody
-            channel={channel}
-            summary={summary}
-            pairing={pairing}
-            onPairing={setPairing}
-            onChanged={changed}
-            onTurnOn={() => void setStatus("active")}
-            onReconnect={reconnectable ? () => setReconnecting(true) : undefined}
-            onNewSlack={onNewSlack}
-          />
-          <div className="border-t pt-4">
-            <Button variant="outline" size="sm" onClick={() => onDelete(channel)}><Trash2 data-icon="inline-start" />Delete channel</Button>
+  // ---- the state's one alert, and its one action
+
+  const stale = !live && summary?.pairing;
+  const staleLine = stale && !pairBusy && (
+    <p>You made a code at {formatDateTime(stale.expiresAt - DAY_MS)} that hasn't been used. Codes are shown only once, so get a new one here.</p>
+  );
+  // Slack with Only me pairs inside its checklist, as a step; everything else pairs from the alert.
+  const pairInChecklist = showSlackChecklist && ownerNeeded(channel);
+  const pairStep = pairInChecklist ? {
+    paired,
+    content: (
+      <>
+        <p className="text-muted-foreground">{whoPairs(channel, false)}</p>
+        {live ? <PairingPanel channel={channel} pairing={live} /> : (
+          <div className="grid gap-2">
+            {stale && <div className="text-muted-foreground">{staleLine}</div>}
+            <div>
+              <Button size="sm" disabled={pairBusy} onClick={() => void makeCode()}>
+                {pairBusy && <Loader2 data-icon="inline-start" className="animate-spin" />}{stale ? "Get a new code" : "Get a pairing code"}
+              </Button>
+            </div>
           </div>
-        </SheetBody>
-        {/* One row on phones too: three stacked buttons would take a third of the sheet. */}
-        <SheetFooter className="max-sm:flex-row max-sm:[&>*]:flex-1">
-          {switchable && channel.status === "active" && (
-            <Button variant="outline" className="sm:mr-auto" disabled={busy} onClick={() => void setStatus("disabled")}>
-              {busy ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <Power data-icon="inline-start" />}Turn off
-            </Button>
-          )}
-          <Button variant="outline" onClick={() => onEdit(channel)}><Pencil data-icon="inline-start" />Edit</Button>
-          <Button variant="outline" onClick={onClose}>Done</Button>
-        </SheetFooter>
-        {reconnecting && (
-          <ReconnectDialog
-            channel={channel}
-            onClose={() => setReconnecting(false)}
-            onReconnected={updated => {
-              setReconnecting(false);
-              changed(updated);
-            }}
-          />
         )}
-      </SheetContent>
-    </Sheet>
+        <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />
+      </>
+    ),
+  } : undefined;
+
+  const pairAlert = unpaired && !pairInChecklist && (
+    <div className="grid gap-3">
+      <Alert variant="warning">
+        <AlertTriangle />
+        <AlertTitle>Pair with it to start</AlertTitle>
+        <AlertDescription>
+          <p>{whoPairs(channel, false)} Until you pair, it answers no one.</p>
+          {staleLine}
+        </AlertDescription>
+        {!live && (
+          <AlertAction>
+            <Button size="sm" variant="outline" disabled={pairBusy} onClick={() => void makeCode()}>
+              {pairBusy && <Loader2 data-icon="inline-start" className="animate-spin" />}{stale ? "Get a new code" : "Pair"}
+            </Button>
+          </AlertAction>
+        )}
+      </Alert>
+      <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />
+      {live && <PairingPanel channel={channel} pairing={live} />}
+    </div>
+  );
+
+  const failedReplies = summary?.failed ?? 0;
+  const alert = cantReply(channel) ? (
+    <Alert variant="warning">
+      <AlertTriangle />
+      <AlertTitle>Replies can't reach Slack</AlertTitle>
+      <AlertDescription>This older channel has no incoming webhook, and one can't be added. A new Slack channel replies through your own Slack app.</AlertDescription>
+      <AlertAction><Button size="sm" variant="outline" onClick={() => onNewSlack(channel)}><Plus data-icon="inline-start" />New Slack channel</Button></AlertAction>
+    </Alert>
+  ) : disconnected(channel) ? (
+    <Alert variant="warning">
+      <AlertTriangle />
+      <AlertTitle>
+        {channel.statusReason === "app_uninstalled"
+          ? "Slack disconnected it: the app was uninstalled"
+          : `${platformOf(channel) ?? "The platform"} stopped accepting its bot token`}
+      </AlertTitle>
+      <AlertDescription>
+        {channel.adapter === "slack"
+          ? "Reinstall the app in Slack, then paste its new bot token and signing secret to turn it back on."
+          : "Get a new token from @BotFather and paste it to turn it back on."}
+      </AlertDescription>
+      {reconnectable && <AlertAction><Button size="sm" variant="outline" onClick={() => setReconnecting(true)}>Reconnect</Button></AlertAction>}
+    </Alert>
+  ) : channel.status === "disabled" && !legacy ? (
+    <Alert>
+      <Power />
+      <AlertTitle>It's off</AlertTitle>
+      <AlertDescription>{offSentence(channel)}</AlertDescription>
+      <AlertAction>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void setStatus("active")}>
+          {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Turn on
+        </Button>
+      </AlertAction>
+    </Alert>
+  ) : unpaired && !pairInChecklist ? pairAlert : undelivered > 0 && !pending ? (
+    <Alert variant="warning">
+      <AlertTriangle />
+      <AlertTitle>
+        {undelivered} {failedReplies === 0
+          ? `${undelivered === 1 ? "reply" : "replies"} may not have arrived`
+          : `${undelivered === 1 ? "reply wasn't" : "replies weren't"} delivered`}
+      </AlertTitle>
+      <AlertDescription>Activity shows which, and why.</AlertDescription>
+      <AlertAction>
+        <Button size="sm" variant="outline" onClick={() => {
+          setActivityOpen(true);
+          setShowUndelivered(count => count + 1);
+        }}>
+          Show
+        </Button>
+      </AlertAction>
+    </Alert>
+  ) : null;
+
+  // ---- the line under it, when something just worked
+
+  const just = justPaired ? <DoneLine id={`done-${channel.id}`}>Paired with {justPaired}. It's ready.</DoneLine>
+    : justDone ? <DoneLine id={`done-${channel.id}`}>{justDone}</DoneLine>
+    : created && status.label === "Ready" && !showSlackChecklist ? (
+      <DoneLine>
+        {channel.access?.mode === "anyone" && pairs({ ...channel, access: undefined })
+          ? "Added. Anyone can message it now, so there's nothing to pair."
+          : channel.access?.mode === "allowlist" ? `Added. It's ready for the ${channel.adapter === "email" ? "addresses" : "people"} you listed.`
+          : channel.access?.mode === "workspace" && channel.adapter === "slack" ? "Added. Everyone in the workspace can use it."
+          : "Added. It's ready."}
+      </DoneLine>
+    ) : null;
+
+  // ---- where people reach it
+
+  const reach = channel.adapter === "telegram" ? (
+    botLink(channel) && <CopyField label="Bot link" value={botLink(channel)!} copyLabel="Copy bot link" help="People open this link in Telegram to message the bot." />
+  ) : channel.adapter === "email" && address ? (
+    <CopyField label="Address" value={address} help={emailReachHelp(channel, ownerDomain(owner))} />
+  ) : channel.adapter === "slack" ? (
+    channel.status === "active" && channel.account?.team ? (
+      <div className="grid gap-1">
+        <span className="text-[13px]/5 font-medium">In Slack</span>
+        <p className="text-muted-foreground text-[13px]/5 text-pretty">{slackReachLine(channel, channel.account.team)}</p>
+      </div>
+    ) : null
+  ) : kind === "slack" ? (
+    <CopyField label="Request URL" value={url} help="Slack sends each @mention here." />
+  ) : (
+    <CopyField
+      label="URL"
+      value={url}
+      help={created?.secret
+        ? "Requests need your API key, or a signature made with the secret you just copied. Keep both on your server."
+        : "Requests need your API key, or a signature if the channel has a signing secret. Keep it on your server."}
+    />
+  );
+
+  // ---- details: what's rarely needed, folded once it's ready
+
+  // Open for a state that needs you: decided when the sheet opens, and once more when the channel is first read (the
+  // list may be behind), never on every change after.
+  const detailsKey = res.data ? "read" : "listed";
+  const detailsOpen = useRef({ key: "", open: false });
+  if (detailsOpen.current.key !== detailsKey) detailsOpen.current = { key: detailsKey, open: status.label !== "Ready" && !pending };
+
+  // Pairing matters where it decides who gets in: Only me, My domain, and (for you) an allowlist. Slack's workspace mode
+  // lets the workspace in, so it isn't talked about there.
+  const pairingMatters = ownerNeeded(channel) || pairingOptional(channel);
+  const pairingInDetails = !unpaired && pairingMatters && channel.status === "active";
+  const accessWords = channel.access && (() => {
+    const mode = channel.access.mode;
+    if (mode === "workspace" && channel.adapter === "email") return `My domain · ${ownerDomain(owner) ?? "set when you pair"}`;
+    if (mode === "workspace" && channel.adapter === "slack") return `Workspace · everyone in ${channel.account?.team ?? "it"}`;
+    return accessLabel(kind, mode);
+  })();
+  const details = (
+    <dl className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-[13px]/5">
+      <dt className="text-muted-foreground">Answers with</dt>
+      <dd className="min-w-0">
+        {channel.definition
+          ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`}>{channel.definition}</RefLink>
+          : <span>No definition <span className="text-muted-foreground">(default model, no instructions)</span></span>}
+      </dd>
+      {channel.access && kind !== "http" && !legacy && (
+        <>
+          <dt className="text-muted-foreground">Who can use it</dt>
+          <dd className="grid min-w-0 gap-1">
+            <span>
+              {accessWords}
+              {pairingMatters && (paired ? <span className="text-muted-foreground"> · paired with {owner ? ownerWords(channel, owner) : "you"}</span>
+                : ownerNeeded(channel) ? <span className="text-muted-foreground"> · not paired</span> : null)}
+            </span>
+            {channel.access.mode === "allowlist" && channel.access.allow.length > 0 && (
+              <Tooltip>
+                <TooltipTrigger delay={300} render={<span tabIndex={0} />} className="text-muted-foreground block cursor-default truncate font-mono text-xs/5 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                  {channel.access.allow.join(", ")}
+                </TooltipTrigger>
+                <TooltipContent side="top" className="max-w-72 font-mono text-xs">{channel.access.allow.join(", ")}</TooltipContent>
+              </Tooltip>
+            )}
+            {pairingInDetails && !live && (
+              <span>
+                <button type="button" className="text-foreground cursor-pointer text-[13px]/5 underline underline-offset-4 disabled:opacity-50" disabled={pairBusy} onClick={() => {
+                  setRepairing(paired);
+                  void makeCode();
+                }}>
+                  {paired ? "Let someone else pair" : "Pair, to use it yourself"}
+                </button>
+              </span>
+            )}
+          </dd>
+        </>
+      )}
+      {channel.scope && (
+        <>
+          <dt className="text-muted-foreground">Conversations</dt>
+          <dd className="min-w-0">
+            {scopeLabel(channel.scope)}
+            {summary && (
+              <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
+            )}
+          </dd>
+        </>
+      )}
+      {channel.limits && !legacy && (
+        <>
+          <dt className="text-muted-foreground">Limits</dt>
+          <dd className="min-w-0">{limitsLine(channel.limits)}</dd>
+        </>
+      )}
+      {channel.adapter === "slack" && channel.account?.team && channel.access?.mode !== "workspace" && (
+        <>
+          <dt className="text-muted-foreground">Workspace</dt>
+          <dd className="min-w-0 truncate">{channel.account.team}</dd>
+        </>
+      )}
+      {channel.adapter === "email" && address && (
+        <>
+          <dt className="text-muted-foreground">Replies come from</dt>
+          <dd className="min-w-0 break-words">
+            {fromName ? <>{fromName} <span className="text-muted-foreground font-mono text-xs/5">&lt;{address}&gt;</span></> : <span className="font-mono text-xs/5">{address}</span>}
+          </dd>
+        </>
+      )}
+      {credentials.map(([name, masked]) => (
+        <div key={name} className="contents">
+          <dt className="text-muted-foreground">{CREDENTIAL_LABEL[name] ?? name}</dt>
+          <dd className="min-w-0"><code className="font-mono text-xs/5">{masked}</code></dd>
+        </div>
+      ))}
+      {(kind === "http" || legacy) && channel.outboundUrl && (
+        <>
+          <dt className="text-muted-foreground">{kind === "slack" ? "Incoming webhook" : "Reply URL"}</dt>
+          <dd className="min-w-0"><code className="block truncate font-mono text-xs/5">{channel.outboundUrl}</code></dd>
+        </>
+      )}
+      {channel.webhookSettings?.signatureHeader && (
+        <>
+          <dt className="text-muted-foreground">Signature</dt>
+          <dd className="min-w-0"><code className="font-mono text-xs">{channel.webhookSettings.signatureHeader}</code> header</dd>
+        </>
+      )}
+      <dt className="text-muted-foreground">Added</dt>
+      <dd className="min-w-0"><RelativeTime value={channel.createdAt} /></dd>
+    </dl>
+  );
+
+  const menu: RowMenuItem[] = [];
+  if (switchable(channel)) {
+    menu.push(channel.status === "active"
+      ? { label: "Turn off", description: offSentence(channel).replace("until you turn it on", "while it's off"), icon: <Power />, onSelect: () => void setStatus("disabled") }
+      : { label: "Turn on", icon: <Power />, onSelect: () => void setStatus("active") });
+  }
+  const link = botLink(channel);
+  if (link) menu.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
+  else if (channel.adapter === "email" && address) menu.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
+  else if (channel.adapter === "http" || legacy) menu.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
+  menu.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => onDelete(channel) });
+
+  const description = [kindLabel(channel), accountLine(channel), legacy ? "legacy" : undefined].filter(Boolean).join(" · ");
+  const howTo = kind === "http" || legacy;
+
+  return (
+    <>
+      <SheetHeader>
+        <div className="flex min-w-0 items-center gap-2.5">
+          <SheetTitle tabIndex={-1} className="flex min-w-0 items-center gap-2 outline-none">
+            <KindIcon kind={kind} className="text-foreground" />
+            <span className="truncate">{channel.name}</span>
+          </SheetTitle>
+          <Status status={status} className="shrink-0" />
+          <RowMenu label={`More actions for ${channel.name}`} items={menu} align="end" className="-my-1 ml-auto shrink-0" />
+        </div>
+        <div className="flex min-w-0 items-center gap-1">
+          <SheetDescription className="min-w-0 truncate">{description}</SheetDescription>
+          <InfoTip label={`How ${kindLabel(channel)} channels work`} docs="channels">{howItWorks(channel)}</InfoTip>
+        </div>
+      </SheetHeader>
+      <SheetBody>
+        <ErrorAlert error={error} title={channel.status === "disabled" ? "It didn't turn on" : "It didn't turn off"} className="mb-0" />
+        {alert}
+        {just}
+        {created?.copied && (
+          <p className="text-muted-foreground text-[13px]/5 text-pretty">
+            The agent's setup is saved as the definition <RefLink to={`definitions?edit=${encodeURIComponent(created.copied.slug)}`}>{created.copied.slug}</RefLink>; edit it to change how this channel answers.
+            {created.copied.skipped.length ? ` Its ${created.copied.skipped.join(" and ")} weren't copied, because their keys can't be read back: add them to the definition.` : ""}
+          </p>
+        )}
+        {created?.replaces && (
+          <p className="text-muted-foreground text-[13px]/5 text-pretty">
+            Once this one works, delete {created.replaces.name}.{" "}
+            <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => onDelete(created.replaces!)}>
+              Delete {created.replaces.name}
+            </button>
+          </p>
+        )}
+        {showSlackChecklist && <SlackChecklist channel={channel} events={slackEvents.data?.events} onConnected={changed} pair={pairStep} />}
+        {reach}
+        {howTo && (
+          <Disclosure title="How to use it" defaultOpen={!!created}>
+            {kind === "slack" && legacy ? <SlackWebhookSteps /> : <HttpSteps channel={channel} url={url} />}
+          </Disclosure>
+        )}
+        {/* A test runs the channel's definition, so it works before Slack is connected too. */}
+        <TestPanel channel={channel} onTested={() => { setRefresh(count => count + 1); void res.reload(); }} />
+        <div id={`activity-${channel.id}`} className="scroll-mt-4">
+          <Disclosure title="Activity" meta={undelivered > 0 ? `${undelivered} not delivered` : undefined} open={activityOpen} onOpenChange={setActivityOpen} reveal>
+            <ActivityList channel={channel} refresh={refresh} showUndelivered={showUndelivered} onChanged={() => void res.reload().then(onChanged)} />
+          </Disclosure>
+        </div>
+        <Disclosure key={detailsKey} title="Details" defaultOpen={detailsOpen.current.open} reveal>
+          {details}
+          {pairingInDetails && (
+            <div className="grid gap-3 empty:hidden">
+              {(live || repairing) && <p className="text-muted-foreground text-[13px]/5 text-pretty">{whoPairs(channel, repairing)}</p>}
+              <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />
+              {live && <PairingPanel channel={channel} pairing={live} />}
+            </div>
+          )}
+        </Disclosure>
+        <CantDoYet channel={channel} />
+      </SheetBody>
+      {/* The same two on every channel, so nothing shifts when its state does. One row on phones. */}
+      <SheetFooter className="max-sm:flex-row max-sm:[&>*]:flex-1">
+        <Button id={`edit-${channel.id}`} variant="outline" className="sm:mr-auto" onClick={() => onEdit(channel)}><Pencil data-icon="inline-start" />Edit</Button>
+        <Button variant="outline" onClick={onClose}>Done</Button>
+      </SheetFooter>
+      {reconnecting && reconnectable && (
+        <ReconnectDialog
+          channel={channel}
+          onClose={() => setReconnecting(false)}
+          onReconnected={updated => {
+            setReconnecting(false);
+            setJustDone("Reconnected. It answers messages again.");
+            changed(updated);
+            focusDone();
+          }}
+        />
+      )}
+    </>
   );
 }
 
 // ---- edit a channel
 
-function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
+function EditChannelSheet({ channel, channels, definitions, onClose, onSaved }: {
   channel: Channel;
+  channels?: Channel[];
   definitions?: Definition[];
   onClose: () => void;
   onSaved: () => void;
@@ -1432,11 +2224,7 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
   const [access, setAccess] = useState<AccessState>({
     mode: initialMode, allow: (channel.access?.allow ?? []).join(", "), confirmed: initialMode === "anyone",
   });
-  const [limits, setLimits] = useState<Record<keyof ChannelLimits, string>>(() => {
-    const out = {} as Record<keyof ChannelLimits, string>;
-    for (const field of LIMIT_FIELDS) out[field.key] = String(channel.limits?.[field.key] ?? "");
-    return out;
-  });
+  const [limits, setLimits] = useState<LimitInputs>(() => limitInputs(channel.limits));
   const [botToken, setBotToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
   const [advanced, setAdvanced] = useState(false);
@@ -1446,13 +2234,10 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
 
   const hasAccess = !legacy && kind !== "http";
   const secrets = !legacy && (kind === "telegram" || kind === "slack");
-  const nameError = !name.trim() ? "Give the channel a name." : undefined;
+  const clash = name.trim() ? takenName(name, channels, channel.id) : undefined;
+  const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
   const accessError = hasAccess ? accessProblem(access) : undefined;
-  const badLimit = (key: keyof ChannelLimits) => {
-    const value = limits[key].trim();
-    return value !== "" && !/^[1-9]\d*$/.test(value);
-  };
-  const limitError = limitFields(kind).some(field => badLimit(field.key)) ? "Limits are whole numbers from 1." : undefined;
+  const limitError = limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
   const credentialError = kind === "slack" && !legacy && !!botToken.trim() !== !!signingSecret.trim()
     ? "Paste both the bot token and the signing secret." : undefined;
   const choices = [...(definitions ?? [])];
@@ -1482,11 +2267,7 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
           body.access = accessBody(access);
         }
       }
-      const limitBody: Partial<ChannelLimits> = {};
-      for (const field of limitFields(kind)) {
-        const value = Number(limits[field.key]);
-        if (limits[field.key].trim() && value !== channel.limits?.[field.key]) limitBody[field.key] = value;
-      }
+      const limitBody = changedLimits(kind, limits, channel.limits);
       if (Object.keys(limitBody).length) body.limits = limitBody;
       if (kind === "telegram" && botToken.trim()) body.credentials = { botToken: botToken.trim() };
       if (kind === "slack" && botToken.trim() && signingSecret.trim()) body.credentials = { botToken: botToken.trim(), signingSecret: signingSecret.trim() };
@@ -1510,7 +2291,7 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
 
   const contents = [
     ...(!legacy ? ["conversations", "limits"] : []),
-    ...(secrets ? [kind === "slack" ? "credentials" : "bot token"] : []),
+    ...(secrets ? [kind === "slack" ? "new bot token and signing secret" : "new bot token"] : []),
   ].join(", ");
   const masked = channel.credentials ?? {};
 
@@ -1520,17 +2301,17 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
         <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
             <SheetTitle>Edit {channel.name}</SheetTitle>
-            <SheetDescription>{sheetDescription(channel)}</SheetDescription>
+            <SheetDescription>{[kindLabel(channel), channel.adapter === "email" ? emailAddress(channel) : accountLine(channel)].filter(Boolean).join(" · ")}</SheetDescription>
           </SheetHeader>
           <SheetBody>
             <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
-            <Field id="edit-channel-name" label="Name" error={checked ? nameError : undefined} help="Only you see it, to tell channels apart.">
+            <Field id="edit-channel-name" label="Name" error={checked ? nameError : clash ? nameError : undefined} help="Only you see it, to tell channels apart.">
               <Input
                 id="edit-channel-name"
                 autoComplete="off"
                 spellCheck={false}
                 value={name}
-                {...invalidProps(checked && nameError, "edit-channel-name")}
+                {...invalidProps((checked && nameError) || clash, "edit-channel-name")}
                 onChange={event => setName(event.target.value)}
               />
             </Field>
@@ -1557,33 +2338,23 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
                 </SelectContent>
               </Select>
             </Field>
-            {hasAccess && <AccessField kind={kind} value={access} onChange={setAccess} error={checked ? accessError : undefined} idPrefix="edit-channel" />}
+            {hasAccess && (
+              <AccessField
+                kind={kind}
+                value={access}
+                onChange={setAccess}
+                error={checked ? accessError : undefined}
+                idPrefix="edit-channel"
+                created={false}
+                domain={ownerDomain(channel.access?.owner)}
+                team={channel.account?.team}
+                limits={channel.limits}
+              />
+            )}
             {contents && (
               <Advanced contents={contents} open={advanced} onOpenChange={setAdvanced} className="border-t pt-4">
                 {!legacy && <ScopeField kind={kind} value={scope} onChange={setScope} id="edit-channel-scope" />}
-                {!legacy && (
-                  <fieldset className="grid gap-3">
-                    <legend className="mb-2 text-[13px]/5 font-medium">Limits</legend>
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      {limitFields(kind).map(field => (
-                        <div key={field.key} className="grid gap-1.5">
-                          <Label htmlFor={`limit-${field.key}`} className="font-normal">{field.label}</Label>
-                          <Input
-                            id={`limit-${field.key}`}
-                            inputMode="numeric"
-                            className="font-mono"
-                            value={limits[field.key]}
-                            {...invalidProps(checked && badLimit(field.key), "edit-channel-limits")}
-                            onChange={event => setLimits(current => ({ ...current, [field.key]: event.target.value }))}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                    {checked && limitError
-                      ? <p id={errorId("edit-channel-limits")} role="alert" className="text-destructive text-xs/4">{limitError}</p>
-                      : <p className="text-muted-foreground text-xs/4">Messages a sender can start. Past a limit they're told once, then ignored until it resets.</p>}
-                  </fieldset>
-                )}
+                {!legacy && <LimitsFieldset kind={kind} value={limits} onChange={setLimits} checked={checked} idPrefix="edit-channel" />}
                 {secrets && (
                   <Field
                     id="edit-channel-token"
@@ -1635,19 +2406,38 @@ function EditChannelSheet({ channel, definitions, onClose, onSaved }: {
 
 // ---- add a channel
 
-function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated }: {
-  initialKind?: Kind;
+/** What Add channel can start with: a kind (the empty state's buttons), or a replacement for an older Slack channel. */
+interface Starting {
+  kind?: Kind;
+  name?: string;
+  definition?: string;
+  replaces?: Channel;
+}
+
+/** Props the channel's own sheet needs once Add channel has made it. */
+type ViewHandlers = Pick<Parameters<typeof ChannelView>[0], "onEdit" | "onDelete" | "onNewSlack" | "onChanged">;
+
+function NewChannelSheet({ starting, channels, definitions, agents, pairings, onPairing, onClose, onCreated, handlers }: {
+  starting: Starting;
+  channels?: Channel[];
   definitions?: Definition[];
   agents?: AgentSummary[];
+  pairings: Record<string, HeldCode>;
+  onPairing: (id: string, pairing: HeldCode | undefined) => void;
   onClose: () => void;
   onCreated: () => void;
+  handlers: ViewHandlers;
 }) {
+  const initialKind = starting.kind;
   const [kind, setKind] = useState<Kind | undefined>(initialKind);
-  const [name, setName] = useState("");
+  // The four cards fold into one line once a kind is picked; Change opens them again.
+  const [picking, setPicking] = useState(!initialKind);
+  const [name, setName] = useState(starting.name ?? "");
   // Nothing is picked until the person picks: a definition, an agent's setup to copy, or no definition.
-  const [definition, setDefinition] = useState("");
+  const [definition, setDefinition] = useState(starting.definition ?? "");
   const [access, setAccess] = useState<AccessState>({ mode: initialKind === "email" ? "allowlist" : "owner", allow: "", confirmed: false });
   const [scope, setScope] = useState<ChannelScope>("thread");
+  const [limits, setLimits] = useState<LimitInputs>(() => limitInputs(initialKind ? DEFAULT_LIMITS[initialKind] : undefined));
   const [botToken, setBotToken] = useState("");
   const [address, setAddress] = useState("");
   const [fromName, setFromName] = useState("");
@@ -1658,33 +2448,66 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [created, setCreated] = useState<{ channel: Channel; secret?: string }>();
-  const [pairing, setPairing] = useState<ChannelPairing>();
+  const [created, setCreated] = useState<Channel>();
+  // The secret made with an HTTP channel: its own step, until Continue.
+  const [secretStep, setSecretStep] = useState<string>();
+  const [sentSecret, setSentSecret] = useState(false);
   // Set when the channel answers with an agent's setup: the definition made from it, and what couldn't be copied.
   const [copied, setCopied] = useState<{ slug: string; skipped: string[] }>();
   const startable = ownAgents(agents);
+  // Definition → the agents of yours that run on it ("support-agent · support-triage runs on it").
+  const runsOn = useMemo(() => {
+    const out = new Map<string, string[]>();
+    for (const agent of startable) if (agent.definition) out.set(agent.definition, [...(out.get(agent.definition) ?? []), agent.key]);
+    return out;
+  }, [startable]);
+  // What the closed Select shows for each choice: the name alone.
+  const answerItems = [
+    { value: NONE, label: "No definition: default model, no instructions" },
+    ...(definitions ?? []).map(def => ({ value: def.slug, label: <span className="font-mono">{def.slug}</span> })),
+    ...startable.map(agent => ({ value: `${AGENT}${agent.id}`, label: <span><span className="font-mono">{agent.key}</span><span className="text-muted-foreground"> · a copy</span></span> })),
+  ];
+  // Nothing to choose from but "No definition" (a new account): it's chosen.
+  useEffect(() => {
+    if (definition === "" && definitions?.length === 0 && agents && startable.length === 0) setDefinition(NONE);
+  }, [definition, definitions, agents, startable.length]);
   const pickedAgent = definition.startsWith(AGENT) ? startable.find(agent => agent.id === definition.slice(AGENT.length)) : undefined;
+  // The definition the picked agent runs on, when it still exists: copying would freeze what using it keeps in step.
+  const agentDefinition = pickedAgent?.definition && definitions?.some(def => def.slug === pickedAgent.definition) ? pickedAgent.definition : undefined;
 
   const http = kind === "http";
   // A copied setup is saved as `<agent>-<channel>`, so each channel gets its own and none is overwritten.
   const namePart = slugPart(name);
   const copySlug = pickedAgent && namePart ? `${pickedAgent.key}-${namePart}` : undefined;
   const takenSlug = copySlug && definitions?.some(def => def.slug === copySlug) ? copySlug : undefined;
+  // The domain new addresses get, when an email channel already shows it.
+  const mailDomain = useMemo(() => {
+    const known = channels?.map(emailAddress).find(value => value?.includes("@"));
+    return known ? known.slice(known.lastIndexOf("@") + 1) : undefined;
+  }, [channels]);
 
-  const nameError = !name.trim() ? "Give the channel a name." : undefined;
+  const clash = name.trim() ? takenName(name, channels) : undefined;
+  const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
   const answerError = !definition ? "Pick what answers its messages: a definition, an agent's setup, or no definition." : undefined;
   const tokenError = kind === "telegram" && !botToken.trim() ? "Paste the bot token from @BotFather." : undefined;
   const accessError = kind && !http ? accessProblem(access) : undefined;
   const replyError = http && replyUrl.trim() && !isHttpUrl(replyUrl) ? "Use a URL that starts with https://." : undefined;
-  const invalid = !!(nameError || answerError || tokenError || accessError || replyError);
+  const limitError = kind && limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
+  const invalid = !!(nameError || answerError || tokenError || accessError || replyError || limitError);
 
   function choose(next: Kind) {
     setKind(next);
+    setPicking(false);
     setScope(CHANNEL_SCOPES[next][0]!);
+    setLimits(limitInputs(DEFAULT_LIMITS[next]));
     // Email is a public source: it starts on an allowlist. The others start with "only me".
     setAccess({ mode: next === "email" ? "allowlist" : "owner", allow: "", confirmed: false });
     setChecked(false);
     setError(undefined);
+    // The fields start where the cards were: take the person to the first one (on phones, without the keyboard).
+    revealSoon(() => document.getElementById("channel-name"), "start", element => {
+      if (!isPhone()) element.focus({ preventScroll: true });
+    });
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -1693,7 +2516,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
     if (!kind) return;
     setChecked(true);
     if (invalid || takenSlug) {
-      if (replyError) setAdvanced(true);
+      if (replyError || limitError) setAdvanced(true);
       revealFirstInvalid(form);
       return;
     }
@@ -1703,15 +2526,13 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
       // Answering with an agent's setup: save it as a definition of its own, then use that.
       let slug = definition !== NONE && !pickedAgent ? definition : undefined;
       if (pickedAgent && copySlug) {
-        const path = `/v2/definitions/${encodeURIComponent(copySlug)}`;
-        try {
-          await api<Definition>(path);
+        // Read the list again (not the slug, which 404s by design): one made since this sheet opened is never overwritten.
+        const { definitions: now } = await api<{ definitions: Definition[] }>("/v2/definitions");
+        if (now.some(def => def.slug === copySlug)) {
           throw new Error(`A definition named ${copySlug} already exists. Give the channel another name, or pick that definition instead.`);
-        } catch (caught) {
-          if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
         }
         const setup = await agentSetup(pickedAgent.id);
-        await api(path, { method: "PUT", body: setup.config });
+        await api(`/v2/definitions/${encodeURIComponent(copySlug)}`, { method: "PUT", body: setup.config });
         slug = copySlug;
         setCopied({ slug, skipped: setup.skipped });
         setDefinition(slug);
@@ -1721,6 +2542,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
         ...(fromName.trim() ? { fromName: fromName.trim() } : {}),
       };
       const sent = http ? secret.trim() : "";
+      const limitBody = changedLimits(kind, limits, DEFAULT_LIMITS[kind]);
       const channel = await api<Channel>("/v2/channels", {
         method: "POST",
         body: {
@@ -1731,13 +2553,25 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
           ...(!http ? { access: accessBody(access) } : {}),
           ...(kind === "telegram" ? { credentials: { botToken: botToken.trim() } } : {}),
           ...(kind === "email" && Object.keys(settings).length ? { settings } : {}),
+          ...(Object.keys(limitBody).length ? { limits: limitBody } : {}),
           ...(http && replyUrl.trim() ? { outboundUrl: replyUrl.trim() } : {}),
           ...(sent ? { secret: sent } : {}),
         },
       });
-      // Our secret is shown once, now.
-      setCreated({ channel, secret: sent || undefined });
-      if (channel.pairingCode) setPairing({ code: channel.pairingCode, expiresAt: channel.pairingExpiresAt ?? 0, pairUrl: channel.pairUrl ?? null });
+      const code = heldCode(channel);
+      if (code) onPairing(channel.id, code);
+      // Our secret is shown once, in a step of its own.
+      if (sent) {
+        setSecretStep(sent);
+        setSentSecret(true);
+      }
+      setCreated(channel);
+      // The form becomes the channel's view (or the secret step): focus goes to its first thing, not to the page.
+      revealSoon(
+        () => (sent ? document.querySelector<HTMLElement>('[data-slot="sheet-content"] [data-slot="secret-reveal"] button') : sheetTitle()),
+        "start",
+        element => element.focus({ preventScroll: true }),
+      );
       onCreated();
     } catch (caught) {
       setError((caught as Error).message);
@@ -1747,63 +2581,38 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
     }
   }
 
-  if (created) {
-    const channel = created.channel;
-    return (
-      <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-        <SheetContent>
-          <SheetHeader>
-            <SheetTitleRow channel={channel} />
-            <SheetDescription>{sheetDescription(channel, "just added")}</SheetDescription>
-          </SheetHeader>
-          <SheetBody>
-            <ChannelBody
-              channel={channel}
-              created
-              secret={created.secret}
-              pairing={pairing}
-              onPairing={setPairing}
-              onChanged={updated => {
-                setCreated(current => current && { ...current, channel: updated });
-                if (updated.pairingCode) setPairing({ code: updated.pairingCode, expiresAt: updated.pairingExpiresAt ?? 0, pairUrl: updated.pairUrl ?? null });
-                onCreated();
-              }}
-              note={copied && (
-                <p className="text-muted-foreground text-[13px]/5">
-                  The agent's setup is saved as the definition <RefLink to={`definitions?edit=${encodeURIComponent(copied.slug)}`}>{copied.slug}</RefLink>; edit it to change how this channel answers.
-                  {copied.skipped.length ? ` Its ${copied.skipped.join(" and ")} weren't copied, because their keys can't be read back: add them to the definition.` : ""}
-                </p>
-              )}
-            />
-          </SheetBody>
-          <SheetFooter>
-            <Button variant="outline" onClick={onClose}>Done</Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
-    );
-  }
+  // Only Continue leaves the secret: Escape, a click outside and the close button don't.
+  const dismissable = !secretStep;
+
+  const secretView = created && secretStep && (
+    <>
+      <SheetHeader>
+        <SheetTitle>Copy your signing secret now</SheetTitle>
+        <SheetDescription>You won't see it again. If you lose it, add a new channel: a channel's secret can't be changed.</SheetDescription>
+      </SheetHeader>
+      <SheetBody>
+        <SecretReveal value={secretStep} docs="channels" docsLabel="Channels docs">
+          Keep it on the server that posts to {created.name}. Sign each request with it, or send your API key instead.
+        </SecretReveal>
+      </SheetBody>
+      <SheetFooter>
+        <Button variant="outline" onClick={() => {
+          setSecretStep(undefined);
+          revealSoon(() => sheetTitle(), "start", element => element.focus({ preventScroll: true }));
+        }}>
+          Continue
+        </Button>
+      </SheetFooter>
+    </>
+  );
 
   const definitionField = (
-    <Field
-      id="channel-definition"
-      label="Answers with"
-      error={
-        checked && answerError ? answerError
-          : takenSlug ? `A definition named ${takenSlug} already exists. Give the channel another name, or pick that definition instead.`
-            : undefined
-      }
-      help={
-        pickedAgent
-          ? <>Saves a copy of <span className="text-foreground font-mono">{pickedAgent.key}</span>'s setup as the definition <span className="text-foreground font-mono">{copySlug ?? `${pickedAgent.key}-…`}</span>. Later changes to the agent won't apply to this channel.</>
-          : definition === NONE
-            ? "Each conversation's agent uses the default model, with no instructions or tools."
-            : definition
-              ? "Each conversation gets its own agent, made from this definition. Edits to the definition reach them from their next message."
-              : "The model, instructions and tools its agents start with."
-      }
-    >
-      <Select value={definition} onValueChange={value => setDefinition(String(value))}>
+    <div className="grid gap-2">
+      <Label htmlFor="channel-definition">Answers with</Label>
+      <p className="text-muted-foreground -mt-1 text-xs/4 text-pretty">
+        Each conversation gets its own agent, made from a definition. A channel can't answer as an agent you already have.
+      </p>
+      <Select value={definition} onValueChange={value => setDefinition(String(value))} items={answerItems}>
         <SelectTrigger id="channel-definition" className="w-full" {...invalidProps((checked && answerError) || takenSlug, "channel-definition")}>
           <SelectValue placeholder="Pick one" />
         </SelectTrigger>
@@ -1814,7 +2623,18 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
               <SelectSeparator />
               <SelectGroup>
                 <SelectLabel>Definitions</SelectLabel>
-                {(definitions ?? []).map(def => <SelectItem key={def.slug} value={def.slug}><span className="font-mono">{def.slug}</span></SelectItem>)}
+                {(definitions ?? []).map(def => {
+                  // Which of your agents run on it: the option that stays in step with them.
+                  const users = runsOn.get(def.slug);
+                  return (
+                    <SelectItem key={def.slug} value={def.slug}>
+                      <span>
+                        <span className="font-mono">{def.slug}</span>
+                        {users && <span className="text-muted-foreground"> · {users[0]}{users.length > 1 ? ` and ${users.length - 1} more` : ""} {users.length > 1 ? "run" : "runs"} on it</span>}
+                      </span>
+                    </SelectItem>
+                  );
+                })}
               </SelectGroup>
             </>
           )}
@@ -1825,7 +2645,7 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
                 <SelectLabel>Copy an agent's setup</SelectLabel>
                 {startable.map(agent => (
                   <SelectItem key={agent.id} value={`${AGENT}${agent.id}`}>
-                    <span><span className="font-mono">{agent.key}</span><span className="text-muted-foreground"> · agent</span></span>
+                    <span><span className="font-mono">{agent.key}</span><span className="text-muted-foreground"> · a copy that won't follow its changes</span></span>
                   </SelectItem>
                 ))}
               </SelectGroup>
@@ -1833,22 +2653,67 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
           )}
         </SelectContent>
       </Select>
-    </Field>
+      {checked && answerError ? (
+        <p id={errorId("channel-definition")} role="alert" className="text-destructive text-xs/4">{answerError}</p>
+      ) : takenSlug ? (
+        <p id={errorId("channel-definition")} role="alert" className="text-destructive text-xs/4">
+          A definition named {takenSlug} already exists. Give the channel another name, or pick that definition instead.
+        </p>
+      ) : pickedAgent ? (
+        <div className="grid gap-2">
+          {agentDefinition && (
+            <div className="bg-card flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border px-3 py-2.5">
+              <p className="min-w-0 flex-1 text-[13px]/5 text-pretty">
+                <span className="font-mono text-xs whitespace-nowrap">{pickedAgent.key}</span> runs on the definition{" "}
+                <span className="font-mono text-xs whitespace-nowrap">{agentDefinition}</span>. Use it, and later edits reach this channel too.
+              </p>
+              <Button type="button" size="sm" onClick={() => setDefinition(agentDefinition)}>
+                Use {agentDefinition}
+              </Button>
+            </div>
+          )}
+          <p className="text-muted-foreground text-xs/4 text-pretty">
+            Saves a copy of <span className="text-foreground font-mono">{pickedAgent.key}</span>'s setup as the definition <span className="text-foreground font-mono">{copySlug ?? `${pickedAgent.key}-…`}</span>. Later changes to the agent won't apply to this channel.
+          </p>
+        </div>
+      ) : definition === NONE ? (
+        <p className="text-muted-foreground text-xs/4">
+          Its agents use the default model, with no instructions or tools.
+          {definitions?.length === 0 && <> To give them instructions and tools, <Link to="definitions" className="text-foreground underline underline-offset-4">make a definition</Link> first.</>}
+        </p>
+      ) : definition ? (
+        <p className="text-muted-foreground text-xs/4">Edits to the definition reach its conversations from their next message.</p>
+      ) : null}
+    </div>
   );
 
-  return (
-    <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
-      <SheetContent>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <SheetHeader>
-            <SheetTitle>Add a channel</SheetTitle>
-            <SheetDescription>Each message that arrives starts a run.</SheetDescription>
-          </SheetHeader>
-          <SheetBody>
-            <ErrorAlert error={error} title="The channel wasn't added" className="mb-0" />
-            <div className="grid gap-2">
-              <span id="channel-kind-label" className="text-[13px]/5 font-medium">Where do messages come from?</span>
+  const picked = kind ? KINDS[kind] : undefined;
+  const kindInfo = kind && (
+    <InfoTip label={`What ${kind === "email" ? "an" : "a"} ${KINDS[kind].label} channel can't do yet`} docs="channels">
+      {(LIMITS[kind] ?? []).join(" ")}
+    </InfoTip>
+  );
+
+  const form = (
+    <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+      <SheetHeader>
+        <SheetTitle>Add channel</SheetTitle>
+        <SheetDescription>Each message that arrives starts a run.</SheetDescription>
+      </SheetHeader>
+      <SheetBody>
+        <ErrorAlert error={error} title="The channel wasn't added" className="mb-0" />
+        <div className="grid gap-2">
+          <div className="flex items-center gap-1">
+            <span id="channel-kind-label" className="text-[13px]/5 font-medium">Where do messages come from?</span>
+            <InfoTip label="What each kind needs" docs="channels">
+              Telegram needs a bot token from @BotFather, and Slack an app you create from our link. Email needs nothing: it
+              gets an address of its own. HTTP is for your own server.
+            </InfoTip>
+          </div>
+          <Collapsible open={picking}>
+            <CollapsibleContent>
               <RadioGroup
+                id="channel-kind"
                 aria-labelledby="channel-kind-label"
                 value={kind ?? null}
                 onValueChange={value => choose(value as Kind)}
@@ -1859,128 +2724,183 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
                   return <RadioGroupCard key={value} value={value} icon={<Icon />} title={KINDS[value].label} description={KINDS[value].card} />;
                 })}
               </RadioGroup>
-              <p className="text-muted-foreground text-xs/4">{scopeLine(kind, scope)}</p>
-            </div>
-            {kind && (
-              <>
-                <Field id="channel-name" label="Name" error={checked ? nameError : undefined} help="Only you see it, to tell channels apart.">
-                  <Input
-                    id="channel-name"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder={KINDS[kind].placeholder}
-                    value={name}
-                    {...invalidProps(checked && nameError, "channel-name")}
-                    onChange={event => setName(event.target.value)}
-                  />
-                </Field>
-                {kind === "telegram" && (
-                  <Field
-                    id="channel-bot-token"
-                    label="Bot token"
-                    error={checked ? tokenError : undefined}
-                    help={<>Message {botFather} on Telegram, send <code className="text-foreground font-mono">/newbot</code>, and paste the token it gives you.</>}
-                  >
+            </CollapsibleContent>
+          </Collapsible>
+          <Collapsible open={!picking && !!picked}>
+            <CollapsibleContent>
+              {picked && kind && (
+                <div className="bg-card flex min-w-0 items-center gap-3 border px-3 py-2.5">
+                  <KindIcon kind={kind} className="text-foreground" />
+                  <p className="min-w-0 flex-1 text-[13px]/5">
+                    <span className="font-medium">{picked.label}</span>
+                    <span className="text-muted-foreground"> · {picked.card}</span>
+                  </p>
+                  {kindInfo}
+                  <Button type="button" size="sm" variant="outline" onClick={() => setPicking(true)}>Change</Button>
+                </div>
+              )}
+            </CollapsibleContent>
+          </Collapsible>
+        </div>
+        {kind && (
+          <>
+            <Field id="channel-name" label="Name" error={checked ? nameError : clash ? nameError : undefined} help="Only you see it, to tell channels apart.">
+              <Input
+                id="channel-name"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={examplePlaceholder(kind, channels)}
+                className="scroll-mt-4"
+                value={name}
+                {...invalidProps((checked && nameError) || clash, "channel-name")}
+                onChange={event => setName(event.target.value)}
+              />
+            </Field>
+            {kind === "telegram" && (
+              <Field
+                id="channel-bot-token"
+                label="Bot token"
+                error={checked ? tokenError : undefined}
+                help={<>Message {botFather} on Telegram, send <code className="text-foreground font-mono">/newbot</code>, and paste the token it gives you.</>}
+              >
+                <Input
+                  id="channel-bot-token"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="123456789:AA…"
+                  className="font-mono"
+                  value={botToken}
+                  {...invalidProps(checked && tokenError, "channel-bot-token")}
+                  onChange={event => setBotToken(event.target.value)}
+                />
+              </Field>
+            )}
+            {kind === "slack" && (
+              <p className="text-muted-foreground text-[13px]/5 text-pretty">
+                {access.mode === "owner"
+                  ? "Four steps after you add it: create the Slack app from our link, paste its bot token and signing secret, pair with it from Slack, then invite it to a channel."
+                  : "Three steps after you add it: create the Slack app from our link, paste its bot token and signing secret, then invite it to a channel."}
+              </p>
+            )}
+            {kind === "email" && (
+              <div className="grid gap-5">
+                <Field id="channel-address" label="Address" optional help="Leave it empty and we pick one.">
+                  <div className="flex min-w-0 items-stretch">
                     <Input
-                      id="channel-bot-token"
-                      type="password"
+                      id="channel-address"
                       autoComplete="off"
                       spellCheck={false}
-                      placeholder="123456789:AA…"
+                      placeholder="support"
+                      className={cn("min-w-0 font-mono", mailDomain && "border-r-0")}
+                      value={address}
+                      onChange={event => setAddress(event.target.value)}
+                    />
+                    {mailDomain && (
+                      <span className="bg-muted text-muted-foreground flex shrink-0 items-center border px-2 font-mono text-xs">@{mailDomain}</span>
+                    )}
+                  </div>
+                </Field>
+                <Field id="channel-from-name" label="Sender name" optional help="Shown on its replies.">
+                  <Input id="channel-from-name" autoComplete="off" placeholder="Support" value={fromName} onChange={event => setFromName(event.target.value)} />
+                </Field>
+                <p className="text-muted-foreground text-[13px]/5 text-pretty">
+                  To answer mail sent to your own address (like support@yourcompany.com), forward it here. Forwarded mail keeps
+                  the customer as its sender, so choose Anyone below to answer your customers.
+                </p>
+              </div>
+            )}
+            {definitionField}
+            {!http && (
+              <AccessField kind={kind} value={access} onChange={setAccess} error={checked ? accessError : undefined} idPrefix="channel" created limits={numericLimits(limits)} />
+            )}
+            <Advanced
+              contents={http ? "conversations, limits, reply URL, signing secret" : "conversations, limits"}
+              open={advanced}
+              onOpenChange={setAdvanced}
+              className="border-t pt-4"
+            >
+              <ScopeField kind={kind} value={scope} onChange={setScope} id="channel-scope" />
+              <LimitsFieldset kind={kind} value={limits} onChange={setLimits} checked={checked} idPrefix="channel" />
+              {http && (
+                <>
+                  <Field
+                    id="channel-reply"
+                    label="Reply URL"
+                    optional
+                    error={checked ? replyError : undefined}
+                    help="We also POST each reply here as JSON, signed. Without one, read the reply from the response."
+                  >
+                    <Input
+                      id="channel-reply"
+                      type="url"
+                      autoComplete="off"
+                      spellCheck={false}
                       className="font-mono"
-                      value={botToken}
-                      {...invalidProps(checked && tokenError, "channel-bot-token")}
-                      onChange={event => setBotToken(event.target.value)}
+                      placeholder="https://example.com/replies"
+                      value={replyUrl}
+                      {...invalidProps(checked && replyError, "channel-reply")}
+                      onChange={event => setReplyUrl(event.target.value)}
                     />
                   </Field>
-                )}
-                {kind === "slack" && (
-                  <p className="text-muted-foreground flex items-start gap-2 text-[13px]/5">
-                    <ListChecks aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-                    <span>Two steps after you add it: make the Slack app from a link we give you, then paste its bot token and signing secret.</span>
-                  </p>
-                )}
-                {kind === "email" && (
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <Field id="channel-address" label="Address" optional help="The part before the @. Leave it empty and we pick one.">
-                      <Input id="channel-address" autoComplete="off" spellCheck={false} placeholder="support" className="font-mono" value={address} onChange={event => setAddress(event.target.value)} />
-                    </Field>
-                    <Field id="channel-from-name" label="Sender name" optional help="Shown on its replies.">
-                      <Input id="channel-from-name" autoComplete="off" placeholder="Support" value={fromName} onChange={event => setFromName(event.target.value)} />
-                    </Field>
-                  </div>
-                )}
-                {definitionField}
-                {!http && (
-                  <AccessField kind={kind} value={access} onChange={setAccess} error={checked ? accessError : undefined} idPrefix="channel" />
-                )}
-                {kind === "email" && (
-                  <p className="text-muted-foreground text-xs/4">
-                    Anyone can send email to an address, so mail whose sender can't be verified never reaches the agent unless it's open to anyone.
-                  </p>
-                )}
-                <Advanced
-                  contents={http ? "conversations, reply URL, signing secret" : "conversations"}
-                  open={advanced}
-                  onOpenChange={setAdvanced}
-                  className="border-t pt-4"
-                >
-                  <ScopeField kind={kind} value={scope} onChange={setScope} id="channel-scope" />
-                  {http && (
-                    <>
-                      <Field
-                        id="channel-reply"
-                        label="Reply URL"
-                        optional
-                        error={checked ? replyError : undefined}
-                        help="We also POST each reply here as JSON, signed. Without one, read the reply from the response."
-                      >
-                        <Input
-                          id="channel-reply"
-                          type="url"
-                          autoComplete="off"
-                          spellCheck={false}
-                          className="font-mono"
-                          placeholder="https://example.com/replies"
-                          value={replyUrl}
-                          {...invalidProps(checked && replyError, "channel-reply")}
-                          onChange={event => setReplyUrl(event.target.value)}
-                        />
-                      </Field>
-                      <Field
+                  <Field
+                    id="channel-secret"
+                    label="Signing secret"
+                    optional
+                    warning={!secret.trim() ? "Without a secret, anyone who has this channel's URL can start runs on your account." : undefined}
+                    help="Locks the URL: only requests with your API key or a valid signature get in. You'll see it once more after you add the channel."
+                  >
+                    <div className="flex gap-2">
+                      <Input
                         id="channel-secret"
-                        label="Signing secret"
-                        optional
-                        warning={!secret.trim() ? "Without a secret, anyone who has this channel's URL can start runs on your account." : undefined}
-                        help="Locks the URL: only requests with your API key or a valid signature get in. You'll see it once more after you add the channel."
-                      >
-                        <div className="flex gap-2">
-                          <Input
-                            id="channel-secret"
-                            autoComplete="off"
-                            spellCheck={false}
-                            className="font-mono"
-                            placeholder="No secret"
-                            value={secret}
-                            onChange={event => setSecret(event.target.value)}
-                          />
-                          <Button type="button" variant="outline" onClick={() => setSecret(randomSecret())}>Generate</Button>
-                        </div>
-                      </Field>
-                    </>
-                  )}
-                </Advanced>
-                <Limits kind={kind} />
-              </>
-            )}
-          </SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy || !kind}>
-              {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Create channel
-            </Button>
-          </SheetFooter>
-        </form>
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="font-mono"
+                        placeholder="No secret"
+                        value={secret}
+                        onChange={event => setSecret(event.target.value)}
+                      />
+                      <Button type="button" variant="outline" onClick={() => setSecret(randomSecret())}>Generate</Button>
+                    </div>
+                  </Field>
+                </>
+              )}
+            </Advanced>
+          </>
+        )}
+      </SheetBody>
+      <SheetFooter>
+        <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
+        <Button type="submit" disabled={busy || !kind}>
+          {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Add channel
+        </Button>
+      </SheetFooter>
+    </form>
+  );
+
+  const content = secretView || (created ? (
+    <ChannelView
+      listed={created}
+      pairing={pairings[created.id]}
+      onPairing={pairing => onPairing(created.id, pairing)}
+      created={{ copied, replaces: starting.replaces, secret: sentSecret }}
+      onClose={onClose}
+      {...handlers}
+    />
+  ) : form);
+
+  return (
+    <Sheet open onOpenChange={(open, details) => {
+      if (open) return;
+      if (!dismissable && (details?.reason === "escape-key" || details?.reason === "outside-press" || details?.reason === "close-press")) return;
+      onClose();
+    }}>
+      <SheetContent
+        showCloseButton={dismissable}
+        // A kind given (the empty state's buttons, a replacement): its first field. Otherwise the first kind.
+        initialFocus={() => (starting.kind ? document.getElementById("channel-name") : document.querySelector<HTMLElement>("#channel-kind [role=radio]")) ?? true}
+      >
+        {content}
       </SheetContent>
     </Sheet>
   );
@@ -1991,19 +2911,34 @@ function NewChannelSheet({ initialKind, definitions, agents, onClose, onCreated 
 export function ChannelsPage() {
   const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
   const defsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
-  // Add a channel, with Slack already chosen when it comes from a Slack channel that can't reply.
-  const [creating, setCreating] = useState<{ kind?: Kind }>();
-  // The agent list is only for "copy an agent's setup" in Add a channel: fetched once, when that opens.
+  // Add channel, maybe with a kind (the empty state), or prefilled to replace an older Slack channel.
+  const [creating, setCreating] = useState<Starting>();
+  // The agent list is only for "copy an agent's setup" in Add channel: fetched once, when that opens.
   const agentsRes = useApi<{ agents: AgentSummary[] }>(creating ? "/v2/agents" : undefined);
-  const [open, setOpen] = useState<Channel>();
+  // The open channel; `from: "edit"` when Edit sent it back (focus returns to its Edit button), with what was saved.
+  const [open, setOpen] = useState<{ channel: Channel; intent?: Intent; from?: "edit"; notice?: string }>();
   // Editing, and whether to go back to the channel's sheet after.
   const [editing, setEditing] = useState<{ channel: Channel; back: boolean }>();
   const [deleting, setDeleting] = useState<Channel>();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  // Pairing codes made while this page is open: the API never shows a code again, so a sheet opened again keeps it here.
+  const [pairings, setPairings] = useState<Record<string, HeldCode>>({});
 
-  const channels = channelsRes.data?.channels;
+  const channels = useMemo(() => {
+    const list = channelsRes.data?.channels;
+    return list && [...list].sort((a, b) => attentionRank(a) - attentionRank(b) || a.name.localeCompare(b.name));
+  }, [channelsRes.data]);
   const reload = () => void channelsRes.reload();
+
+  function setPairing(id: string, pairing: HeldCode | undefined) {
+    setPairings(current => {
+      const next = { ...current };
+      if (pairing) next[id] = pairing;
+      else delete next[id];
+      return next;
+    });
+  }
 
   async function remove(channel: Channel) {
     setError(undefined);
@@ -2011,10 +2946,12 @@ export function ChannelsPage() {
     try {
       const result = await api<{ deleted: boolean; disconnected?: boolean; disconnectError?: string }>(channelPath(channel.id), { method: "DELETE" });
       if (result.disconnectError || result.disconnected === false) {
-        setNotice(`We couldn't remove its webhook from ${platformOf(channel) ?? "the platform"}${result.disconnectError ? ` (${result.disconnectError})` : ""}. Remove it there to stop messages arriving.`);
+        setNotice(`We couldn't tell ${platformOf(channel) ?? "the platform"} to stop sending it messages${result.disconnectError ? ` (${result.disconnectError})` : ""}. ${channel.adapter === "slack" ? "Delete the app from your Slack apps page" : "Remove it there"} to stop messages arriving.`);
       }
-      setOpen(undefined);
+      if (open?.channel.id === channel.id) setOpen(undefined);
       await channelsRes.reload();
+      // The row is gone: the keyboard goes to Add channel (or the empty state's first kind).
+      revealSoon(() => document.getElementById("add-channel") ?? document.querySelector<HTMLElement>('[data-slot="empty-state"] button'), "nearest", element => element.focus({ preventScroll: true }));
     } catch (caught) {
       setError((caught as Error).message);
     }
@@ -2023,40 +2960,72 @@ export function ChannelsPage() {
   async function turn(channel: Channel, status: "active" | "disabled") {
     setError(undefined);
     try {
-      await api(channelPath(channel.id), { method: "PATCH", body: { status } });
+      const updated = await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { status } });
+      if (status === "disabled") setPairing(channel.id, undefined);
+      const code = heldCode(updated);
+      if (code) setPairing(channel.id, code);
       await channelsRes.reload();
     } catch (caught) {
       setError((caught as Error).message);
     }
   }
 
+  /** A legacy Slack channel that can't reply: a new Slack channel with its name and definition. */
+  function replace(from: Channel) {
+    setOpen(undefined);
+    setCreating({ kind: "slack", name: /\s/.test(from.name) ? `${from.name} app` : `${from.name}-app`, definition: from.definition ?? undefined, replaces: from });
+  }
+
   function rowItems(channel: Channel): RowMenuItem[] {
-    const items: RowMenuItem[] = [
-      { label: "Open", icon: <ListChecks />, onSelect: () => setOpen(channel) },
+    const items: RowMenuItem[] = [];
+    // What needs doing comes first.
+    const label = channelStatus(channel).label;
+    if (label === "Needs setup") items.push({ label: "Finish setup", icon: <PlugZap />, onSelect: () => setOpen({ channel }) });
+    if (label === "Disconnected" && (channel.adapter === "slack" || channel.adapter === "telegram")) {
+      items.push({ label: "Reconnect", icon: <PlugZap />, onSelect: () => setOpen({ channel, intent: "reconnect" }) });
+    }
+    if (label === "Not paired") items.push({ label: "Pair", icon: <KeyRound />, onSelect: () => setOpen({ channel, intent: "pair" }) });
+    if (label === "Can't reply") items.push({ label: "New Slack channel", icon: <Plus />, onSelect: () => replace(channel) });
+    items.push(
+      { label: "Open", icon: <ArrowRight />, onSelect: () => setOpen({ channel }) },
       { label: "Edit", icon: <Pencil />, onSelect: () => setEditing({ channel, back: false }) },
-    ];
-    if (!isLegacyChannel(channel) && channel.status === "active") {
-      items.push({ label: "Turn off", description: "Messages to it are turned away until you turn it on.", icon: <Power />, onSelect: () => void turn(channel, "disabled") });
-    } else if (!isLegacyChannel(channel) && channel.status === "disabled" && !disconnected(channel)) {
+    );
+    if (switchable(channel) && channel.status === "active") {
+      items.push({ label: "Turn off", description: offSentence(channel).replace("until you turn it on", "while it's off"), icon: <Power />, onSelect: () => void turn(channel, "disabled") });
+    } else if (switchable(channel) && channel.status === "disabled") {
       items.push({ label: "Turn on", icon: <Power />, onSelect: () => void turn(channel, "active") });
     }
+    const link = botLink(channel);
     const address = channel.adapter === "email" ? emailAddress(channel) : undefined;
-    if (address) {
+    if (link) {
+      items.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
+    } else if (address) {
       items.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
     } else if (channel.adapter === "http" || isLegacyChannel(channel)) {
       const url = inboundUrl(channel);
       items.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
     }
-    items.push({ label: "Delete channel", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
+    items.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
     return items;
   }
 
-  const addButton = <Button onClick={() => setCreating({})}><Plus data-icon="inline-start" />Add channel</Button>;
+  const handlers: ViewHandlers = {
+    onEdit: channel => {
+      setOpen(undefined);
+      setCreating(undefined);
+      setEditing({ channel, back: true });
+    },
+    onDelete: channel => setDeleting(channel),
+    onNewSlack: from => replace(from),
+    onChanged: reload,
+  };
+
+  const addButton = <Button id="add-channel" onClick={() => setCreating({})}><Plus data-icon="inline-start" />Add channel</Button>;
 
   return (
     <>
       <TabIntro action={channels?.length ? addButton : undefined}>
-        Messages in: each Telegram or Slack message, email or HTTP request starts a run.
+        Each Telegram or Slack message, email or HTTP request starts a run.
       </TabIntro>
       <ErrorAlert error={channelsRes.error ?? error} />
       {notice && (
@@ -2070,7 +3039,16 @@ export function ChannelsPage() {
       {!channels ? (
         channelsRes.error ? null : <Skeleton className="h-48 w-full" />
       ) : channels.length === 0 ? (
-        <EmptyState icon={<MessageSquare />} title="No channels yet" action={addButton} docs="channels" docsLabel="Channels docs">
+        <EmptyState
+          icon={<MessageSquare />}
+          title="No channels yet"
+          action={KIND_ORDER.map(value => {
+            const Icon = KINDS[value].icon;
+            return <Button key={value} variant="outline" onClick={() => setCreating({ kind: value })}><Icon data-icon="inline-start" />{KINDS[value].label}</Button>;
+          })}
+          docs="channels"
+          docsLabel="Channels docs"
+        >
           Connect Telegram, Slack, email or your own app. Each message starts a run, and each conversation gets an agent that remembers it.
         </EmptyState>
       ) : (
@@ -2080,9 +3058,9 @@ export function ChannelsPage() {
               <TableRow className="hover:bg-transparent">
                 <TableHead>Name</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>Access</TableHead>
-                <TableHead>Definition</TableHead>
-                <TableHead numeric>Created</TableHead>
+                <TableHead>Who can use it</TableHead>
+                <TableHead>Answers with</TableHead>
+                <TableHead numeric>Added</TableHead>
                 <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
@@ -2094,26 +3072,29 @@ export function ChannelsPage() {
                 const account = accountLine(channel);
                 const status = channelStatus(channel);
                 return (
-                  <TableRow key={channel.id} lines={2} className="cursor-pointer max-sm:h-auto" onClick={() => setOpen(channel)}>
+                  <TableRow key={channel.id} lines={2} className="cursor-pointer max-sm:h-auto" onClick={() => setOpen({ channel })}>
                     <TableCell className="max-sm:w-full max-sm:max-w-0 max-sm:py-2.5 sm:max-w-72">
                       <button
                         type="button"
                         className="group/name focus-visible:ring-ring focus-visible:ring-offset-background flex max-w-full min-w-0 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
                         onClick={event => {
                           event.stopPropagation();
-                          setOpen(channel);
+                          setOpen({ channel });
                         }}
                       >
                         <KindIcon kind={kind} />
                         <span className="sr-only">{label}: </span>
                         <TableName className="underline-offset-4 group-hover/name:underline">{channel.name}</TableName>
                       </button>
-                      <TableMeta className="pl-6">
-                        {/* Phones have no Status column: anything but Ready leads the line, so it's never cut off. */}
-                        {status.label !== "Ready" && <span className={cn("sm:hidden", status.tone && "text-foreground")}>{status.label} · </span>}
-                        {label}
-                        {legacy && <> · legacy</>}
-                        {account && <> · <span className={cn(channel.adapter === "email" && "font-mono text-xs")}>{account}</span></>}
+                      <TableMeta className="flex min-w-0 items-center gap-1.5 pl-6">
+                        {/* Phones have no Status column: a state that needs you leads the line as a badge. */}
+                        {status.tone && <StatusBadge status={status} className="sm:hidden" />}
+                        <span className="min-w-0 truncate">
+                          {!status.tone && status.label !== "Ready" && <span className="sm:hidden">{status.label} · </span>}
+                          {label}
+                          {legacy && <> · legacy</>}
+                          {account && <> · <span className={cn(channel.adapter === "email" && "font-mono text-xs")}>{account}</span></>}
+                        </span>
                       </TableMeta>
                     </TableCell>
                     <TableCell className="max-sm:hidden"><Status status={status} /></TableCell>
@@ -2137,32 +3118,32 @@ export function ChannelsPage() {
         </TableFrame>
       )}
       {open && (
-        <ChannelSheet
-          key={open.id}
-          listed={open}
-          onClose={() => setOpen(undefined)}
-          onEdit={channel => {
-            setOpen(undefined);
-            setEditing({ channel, back: true });
-          }}
-          onDelete={channel => setDeleting(channel)}
-          onNewSlack={() => {
-            setOpen(undefined);
-            setCreating({ kind: "slack" });
-          }}
-          onChanged={reload}
-        />
+        <Sheet open onOpenChange={value => { if (!value) setOpen(undefined); }}>
+          <SheetContent initialFocus={() => (open.from === "edit" ? document.getElementById(`edit-${open.channel.id}`) : null) ?? true}>
+            <ChannelView
+              key={open.channel.id}
+              listed={open.channel}
+              intent={open.intent}
+              notice={open.notice}
+              pairing={pairings[open.channel.id]}
+              onPairing={pairing => setPairing(open.channel.id, pairing)}
+              onClose={() => setOpen(undefined)}
+              {...handlers}
+            />
+          </SheetContent>
+        </Sheet>
       )}
       {editing && (
         <EditChannelSheet
           channel={editing.channel}
+          channels={channelsRes.data?.channels}
           definitions={defsRes.data?.definitions}
           onClose={() => {
-            if (editing.back) setOpen(editing.channel);
+            if (editing.back) setOpen({ channel: editing.channel, from: "edit" });
             setEditing(undefined);
           }}
           onSaved={() => {
-            if (editing.back) setOpen(editing.channel);
+            if (editing.back) setOpen({ channel: editing.channel, from: "edit", notice: "Saved." });
             setEditing(undefined);
             reload();
           }}
@@ -2170,14 +3151,18 @@ export function ChannelsPage() {
       )}
       {creating && (
         <NewChannelSheet
-          initialKind={creating.kind}
+          starting={creating}
+          channels={channelsRes.data?.channels}
           definitions={defsRes.data?.definitions}
           agents={agentsRes.data?.agents}
+          pairings={pairings}
+          onPairing={setPairing}
           onClose={() => setCreating(undefined)}
           onCreated={() => {
             reload();
             void defsRes.reload();
           }}
+          handlers={handlers}
         />
       )}
       <AlertDialog open={!!deleting} onOpenChange={value => { if (!value) setDeleting(undefined); }}>
@@ -2202,8 +3187,8 @@ export function ChannelsPage() {
 function deleteSentence(channel: Channel) {
   if (isLegacyChannel(channel)) return "Messages sent to its URL will be turned away.";
   switch (channel.adapter) {
-    case "telegram": return "The bot stops answering, and its webhook is removed from Telegram.";
-    case "slack": return "The Slack app stops getting answers; delete the app itself at api.slack.com/apps.";
+    case "telegram": return "The bot stops answering, and Telegram stops sending it messages.";
+    case "slack": return "The Slack app stops getting answers. Delete the app itself from your Slack apps page.";
     case "email": return "Its address stops taking mail, and can be given to a new channel.";
     default: return "Messages sent to its URL will be turned away.";
   }
