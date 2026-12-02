@@ -161,13 +161,13 @@ describe("browser sessions: lifecycle", () => {
 
   it("never bills more than a session's 4-hour lifetime or less than nothing, whatever its timestamps say", async () => {
     const h = harness({ settings: { maxSessions: 4 } });
-    h.clock.at = 5_000_000;
+    h.clock.at = 20_000_000;
     await h.manager.open({ name: "ancient" }, ctx);
     await h.manager.open({ name: "future" }, ctx);
     // A bad timestamp: an acquire time at the epoch, and one after the close.
     (h.manager.store as unknown as { sql: SqlStorage }).sql.exec("UPDATE browser_sessions SET acquired_at = 1 WHERE id = 'ancient'");
-    (h.manager.store as unknown as { sql: SqlStorage }).sql.exec("UPDATE browser_sessions SET acquired_at = 9000000 WHERE id = 'future'");
-    h.clock.at = 5_010_000;
+    (h.manager.store as unknown as { sql: SqlStorage }).sql.exec("UPDATE browser_sessions SET acquired_at = 30000000 WHERE id = 'future'");
+    h.clock.at = 20_010_000;
     const logs: string[] = [];
     const { warn } = console;
     console.warn = (line: unknown) => void logs.push(String(line));
@@ -179,7 +179,7 @@ describe("browser sessions: lifecycle", () => {
     }
     assert.deepEqual(h.usage.map((u) => [u.ref, u.usage.browserMsUsed]), [["session:ancient", SESSION_LIMITS.maxLifetimeMs], ["session:future", 0]]);
     const clamped = logs.map((l) => JSON.parse(l) as Record<string, unknown>).filter((e) => e.event === "browser_session_ms_clamped");
-    assert.deepEqual(clamped.map((e) => [e.sessionId, e.measuredMs, e.billedMs]), [["ancient", 5_009_999, SESSION_LIMITS.maxLifetimeMs], ["future", -3_990_000, 0]]);
+    assert.deepEqual(clamped.map((e) => [e.sessionId, e.measuredMs, e.billedMs]), [["ancient", 20_009_999, SESSION_LIMITS.maxLifetimeMs], ["future", -9_990_000, 0]]);
   });
 
   it("reconciles with Browser Run's recorded time later and never charges again", async () => {
