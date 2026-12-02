@@ -44,14 +44,18 @@ const {
   executeStatelessRun,
 } = await import("../worker/src/stateless-run.ts");
 const { VoiceCallDO } = await import("../worker/src/voice-call-do.ts");
+const { ApiError } = await import("../worker/src/types.ts");
 const {
   deliverChannelReplyMessage,
   deliverWebhookMessage,
   MAX_WEBHOOK_RETRY_AFTER_MS,
   parseRetryAfterMs,
+  parseWebhookEvents,
   processEventsQueueBatch,
+  storedWebhookEvents,
   WEBHOOK_SUCCESS_RECORD_MS,
   WebhookRetryableError,
+  webhookSubscribes,
 } = await import("../worker/src/webhooks.ts");
 const { executeAgentWorkflow } = await import("../worker/src/workflows.ts");
 
@@ -1316,7 +1320,9 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
 describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async channel replies", () => {
   async function webhookFixture() {
     const sealedSecret = await sealSecret("test-hook", VAULT_SECRET);
-    const targets = [{ id: "wh_1", url: "https://hooks.example.com/events", events: ["*"], sealedSecret }];
+    const targets: { id: string; url: string; events: unknown; sealedSecret: string }[] = [
+      { id: "wh_1", url: "https://hooks.example.com/events", events: ["*"], sealedSecret },
+    ];
     const batches: WebhookDeliveryResult[][] = [];
     const tenant = {
       async listEnabledWebhookTargets() { return targets; },
@@ -1331,6 +1337,87 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     } as unknown as Env;
     return { env, item, tenant, targets, batches };
   }
+
+  it("delivers matching webhooks when an old TenantDO returns malformed events", async t => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const { url, sealedSecret } = targets[0]!;
+    const subscriptions = {
+      single: "run.completed", number: 5, object: { length: 1 }, mixed: ["run.completed", 7, ""], blank: "   ", all: ["*"],
+    };
+    targets.splice(0, 1, ...Object.entries(subscriptions).map(([id, events]) => ({ id, events, url: `${url}/${id}`, sealedSecret })));
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    const warn = t.mock.method(console, "warn", () => {});
+    for (const eventType of ["run.completed", "run.completed", "run.failed"]) {
+      send.mock.resetCalls();
+      warn.mock.resetCalls();
+      await deliverWebhookMessage(env, { ...item, eventType }, true);
+      const expected = eventType === "run.failed" ? ["all"] : ["all", "mixed", "single"];
+      assert.deepEqual(send.mock.calls.map(call => String(call.arguments[0])).sort(), expected.map(id => `${url}/${id}`));
+      assert.deepEqual(batches.at(-1)!.map(r => r.webhookId).sort(), expected);
+      assert.deepEqual(warn.mock.calls.map(call => call.arguments), ["number", "object", "blank"].map(webhookId => [{
+        message: "Webhook skipped: its events are not a list of event types", webhookId,
+        tenantId: item.tenantId, eventId: item.eventId, eventType,
+      }]));
+    }
+  });
+
+  it("delivers a hook with missing events and skips one with null events from an old tenant", async t => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const hook = targets[0]!;
+    hook.events = undefined;
+    targets.push({ ...hook, id: "wh_null", events: null });
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    const warn = t.mock.method(console, "warn", () => {});
+    await deliverWebhookMessage(env, item);
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual(batches.flat().map(r => r.webhookId), [hook.id]);
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]?.webhookId), ["wh_null"]);
+  });
+
+  it("validates the events supplied at webhook creation", () => {
+    const names = ["run.completed", " run.failed "];
+    assert.equal(parseWebhookEvents(names), names);
+    for (const value of [undefined, null, []]) assert.deepEqual(parseWebhookEvents(value), ["*"]);
+    for (const value of ["run.completed", 5, {}, true, [1], [""], ["  "], [null], ["ok", 2]]) {
+      assert.throws(() => parseWebhookEvents(value), (err: unknown) =>
+        err instanceof ApiError && err.status === 400 && err.code === "invalid_request" &&
+        err.message === 'events must be an array of event type strings, such as ["run.completed"]. Leave it out to get every event.');
+    }
+  });
+
+  it("passes only validated events to an old TenantDO on webhook creation", async () => {
+    const tenantId = "tnt_old";
+    const key = await mintTenantApiKey(tenantId);
+    const inputs: unknown[] = [];
+    const tenant = {
+      verifyApiKey: () => ({ tenantId, keyId: key.id, scopes: ["*"] }),
+      createWebhook(input: { events?: unknown }) { inputs.push(input.events); return {}; },
+    };
+    const env = { TENANT_DO: mockDoNamespace(new Map([[tenantId, tenant]])) } as unknown as Env;
+    for (const [events, status] of [["run.completed", 400], [undefined, 201], [null, 201], [[], 201], [["run.completed"], 201]] as const) {
+      const res = await app.fetch(new Request("https://fixture.test/v2/webhooks", {
+        method: "POST", headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://hooks.example.com/events", events }),
+      }), env, {} as ExecutionContext);
+      assert.equal(res.status, status);
+    }
+    assert.deepEqual(inputs, [["*"], ["*"], ["*"], ["run.completed"]]);
+  });
+
+  it("normalises usable stored event names and preserves opt-in subscriptions", () => {
+    const cases: [unknown, string[] | null, boolean][] = [
+      [undefined, null, true], [null, null, false], [true, null, false], [5, null, false],
+      [{ length: 1 }, null, false], ["   ", null, false], [[7, "", " "], null, false],
+      [[], [], true], [["*"], ["*"], true], ["run.completed", ["run.completed"], true],
+      [["run.completed", 7, ""], ["run.completed"], true], [" run.completed ", [" run.completed "], false],
+    ];
+    for (const [value, stored, matches] of cases) {
+      assert.deepEqual(storedWebhookEvents(value), stored);
+      assert.equal(webhookSubscribes(value, "run.completed"), matches);
+      assert.equal(webhookSubscribes(value, "usage.tool_recorded"), false);
+    }
+    assert.equal(webhookSubscribes([7, "usage.tool_recorded"], "usage.tool_recorded"), true);
+  });
 
   it("parseRetryAfterMs parses seconds and HTTP-dates with clamping", () => {
     assert.equal(parseRetryAfterMs("12"), 12_000);

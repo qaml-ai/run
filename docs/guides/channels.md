@@ -120,6 +120,8 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
   SSE instead.
 - Send `Idempotency-Key` (or your `webhookSettings.idHeader`) and a retry starts no second run for seven days.
 - A channel with an `outboundUrl` also POSTs each reply there, signed with `X-CamelRun-Signature`.
+- An HTTP channel can't be turned off yet (`status: "disabled"` is refused). To stop one, delete it or stop sending to
+  its URL. One that shows `disabled` from before still takes requests; `PATCH` it with `status: "active"`.
 - Every existing `webhookSettings` option (custom signatures, tokens, `whsec_` keys, prompt prefixes, delivery-id
   headers, `conversationKey`) works as before, and so does the legacy `/channels/webhook/:id` URL.
 

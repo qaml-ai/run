@@ -466,6 +466,13 @@ export async function updateChannelRecord(
   if (input.status !== undefined && input.status !== "active" && input.status !== "disabled") {
     throw new ApiError(400, "invalid_request", 'status is "active" or "disabled"');
   }
+  if (adapter === "http" && input.status === "disabled") {
+    throw new ApiError(400, "invalid_request", "An HTTP channel can't be turned off yet. To stop it, delete the channel or remove its URL from your server.");
+  }
+  if (adapter === "http" && input.status === "active" && status !== "active") {
+    status = "active";
+    statusReason = undefined;
+  }
   if (reconnect && adapter !== "http") {
     const current = credentials ?? (runtime.sealedCredentials ? JSON.parse(await openSecret(runtime.sealedCredentials, vaultSecret(env))) as Record<string, string> : null);
     if (!current && getAdapter(adapter).manifest.secrets.length) {

@@ -400,7 +400,13 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - `POST /v2/moderations/images`: raw `image/jpeg` or `image/png` body (up to 5 MiB). Wraps OpenAI `omni-moderation-latest` fail-closed and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (repo-local skill folders such as `.agents/skills/*/SKILL.md` are not supported: nothing reads them; upload them with `PUT /v2/skills/:slug`), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
-- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default) is `["*"]`, every type except opt-in ones.
+- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
+  - `events` must be an array of event type strings, none blank, kept as sent (V2-L20). Anything else is
+    `400 invalid_request` and nothing is created. Webhooks created before this check can hold a string or an array
+    with other entries: delivery reads a string as the one type it names, keeps an array's non-blank strings, and
+    sends nothing to a webhook whose `events` is anything else (a log line names its id), while the account's other
+    webhooks are delivered as usual. `GET /v2/webhooks` returns the list delivery uses, or `events: null` for that last case:
+    delete the webhook and add it again. An account object not yet on this release returns `events` as stored.
   - `GET /v2/webhooks` reports each endpoint's latest delivery attempt (V2-L12): `lastDelivery`
     (`{ at, eventId, eventType, ok, status, error, attempt, durationMs }`, or `null` before the first), `lastSuccessAt`
     and `consecutiveFailures` (failed attempts since the last success, retries included). `status` is the HTTP status,
@@ -447,10 +453,13 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
   `pairingExpiresAt` unless access is `anyone`.
 - `GET /v2/channels` -> `{ channels }`. `GET /v2/channels/:id` -> the channel plus `summary: { owner, paired, pairing,
-  conversations, uncertain, failed, pending }`.
+  conversations, uncertain, failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log.
 - `PATCH /v2/channels/:id`: `name`, `definition`, `agentConfig`, `credentials` (re-checked; Telegram's webhook is
   registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`.
   `kind`, `outboundUrl`, `secret`, `webhookSettings` and an email `address` can't change.
+  - An `http` channel can't be turned off yet: `status: "disabled"` is `400 invalid_request` (V2-L20); delete the
+    channel, or stop sending to its URL. Before this release it was stored but never checked, so an `http` channel that
+    shows `disabled` still takes requests. `status: "active"` sets it back to `active` and clears `statusReason`.
 - `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
   address is released).
 - `POST /v2/channels/:id/pair` -> `201 { code, expiresAt, pairUrl }`: a new single-use code for 24 hours. The first
@@ -458,7 +467,8 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   becomes `access.owner`.
 - `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail
   }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed", attempts, error, createdAt }] }`. 14
-  days, never message bodies.
+  days, never message bodies. Older rows are never returned, even before the channel's daily cleanup deletes them
+  (V2-L20). Each channel runs that cleanup while it holds anything to expire, and a write that logs a row arms it.
 - `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms }`: the channel's definition
   on a private test conversation; nothing is posted to the platform.
 - `POST /v2/channels/:id/inbound`: the platform's URL. Telegram, Slack: verified on the raw body (Telegram

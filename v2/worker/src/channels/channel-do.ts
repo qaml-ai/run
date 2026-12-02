@@ -43,6 +43,16 @@ import { framePrompt, pairingCodeIn } from "./channel-do-pure.ts";
 
 const DEDUPE_MS = 7 * 86_400_000;
 const EVENT_LOG_MS = 14 * 86_400_000;
+// The daily alarm stays armed while any row subject to cleanup remains (V2-L20).
+const RETENTION = [
+  ["events", "", "at", EVENT_LOG_MS],
+  ["dedupe", "", "at", DEDUPE_MS],
+  ["inbox", "state != 'pending'", "created_at", 86_400_000],
+  ["outbox", "state != 'pending'", "created_at", EVENT_LOG_MS],
+  ["turns", "status = 'done'", "started_at", 86_400_000],
+  ["run_events", "", "at", DEDUPE_MS],
+  ["pending_inputs", "state != 'pending'", "created_at", EVENT_LOG_MS],
+] as const;
 const INBOX_MAX_ATTEMPTS = 6;
 const OUTBOX_MAX_ATTEMPTS = 8;
 const STREAM_MIN_INTERVAL_MS = 1_000;
@@ -95,6 +105,8 @@ export class ChannelDO extends DurableObject<Env> {
   private cfg: ChannelRuntimeConfig | null = null;
   private secretsCache: { key: string; credentials: Record<string, string>; webhookSecret: string } | null = null;
   private draining: Promise<void> | null = null;
+  /** An alarm is known to be armed, so a logged row needs no retention check until the next one is scheduled (V2-L20). */
+  private retentionArmed = false;
   private turnChains = new Map<string, Promise<unknown>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -166,6 +178,11 @@ export class ChannelDO extends DurableObject<Env> {
       "INSERT INTO events (at, type, event_id, conversation, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
       Date.now(), type, fields.eventId ?? null, fields.conversation ?? null, outcome, fields.detail?.slice(0, 300) ?? null,
     );
+    if (!this.retentionArmed) {
+      this.retentionArmed = true;
+      // ingest can log inside transactionSync. Prune after it commits.
+      this.ctx.waitUntil(Promise.resolve().then(() => this.keepRetention()));
+    }
   }
 
   // ---- Configuration ----
@@ -221,6 +238,7 @@ export class ChannelDO extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.sqlReady = false;
+    this.retentionArmed = false;
     this.cfg = null;
     this.secretsCache = null;
     return { ok: true, disconnected, ...(error ? { error } : {}) };
@@ -392,24 +410,35 @@ export class ChannelDO extends DurableObject<Env> {
       }
     }
     if (candidates.length === 0) {
-      // Daily cleanup while the channel holds anything worth expiring.
-      const any = sql.exec("SELECT 1 FROM dedupe LIMIT 1").toArray().length > 0;
+      const any = RETENTION.some(([table, condition]) =>
+        sql.exec(`SELECT 1 FROM ${table}${condition ? ` WHERE ${condition}` : ""} LIMIT 1`).toArray().length > 0);
       if (any) candidates.push(now + 86_400_000);
     }
-    if (candidates.length === 0) return;
+    if (candidates.length === 0) {
+      this.retentionArmed = false;
+      return;
+    }
     await this.ctx.storage.setAlarm(Math.max(now, Math.min(...candidates)));
+    this.retentionArmed = true;
+  }
+
+  /** A write that logs without draining: drop what has expired, and arm the cleanup unless an earlier alarm is set. */
+  private async keepRetention(): Promise<void> {
+    try {
+      this.cleanup();
+      if (await this.ctx.storage.getAlarm() === null) await this.scheduleAlarm();
+    } catch (error) {
+      this.retentionArmed = false;
+      console.error(JSON.stringify({ type: "channel_retention_failed", error: (error as Error)?.message }));
+    }
   }
 
   private cleanup(): void {
     const sql = this.sql();
     const now = Date.now();
-    sql.exec("DELETE FROM dedupe WHERE at < ?1", now - DEDUPE_MS);
-    sql.exec("DELETE FROM events WHERE at < ?1", now - EVENT_LOG_MS);
-    sql.exec("DELETE FROM inbox WHERE state != 'pending' AND created_at < ?1", now - 86_400_000);
-    sql.exec("DELETE FROM outbox WHERE state != 'pending' AND created_at < ?1", now - EVENT_LOG_MS);
-    sql.exec("DELETE FROM turns WHERE status = 'done' AND started_at < ?1", now - 86_400_000);
-    sql.exec("DELETE FROM run_events WHERE at < ?1", now - DEDUPE_MS);
-    sql.exec("DELETE FROM pending_inputs WHERE state != 'pending' AND created_at < ?1", now - EVENT_LOG_MS);
+    for (const [table, condition, timestamp, window] of RETENTION) {
+      sql.exec(`DELETE FROM ${table} WHERE ${condition ? `${condition} AND ` : ""}${timestamp} < ?1`, now - window);
+    }
   }
 
   private async drainInbox(): Promise<void> {
@@ -1363,8 +1392,8 @@ export class ChannelDO extends DurableObject<Env> {
   async listEvents(input: { limit?: number; before?: number } = {}): Promise<{ events: Row[] }> {
     const limit = Math.min(500, Math.max(1, input.limit ?? 100));
     const events = this.sql().exec(
-      "SELECT id, at, type, event_id AS eventId, conversation, outcome, detail FROM events WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
-      input.before ?? null, limit,
+      "SELECT id, at, type, event_id AS eventId, conversation, outcome, detail FROM events WHERE (?1 IS NULL OR id < ?1) AND at >= ?3 ORDER BY id DESC LIMIT ?2",
+      input.before ?? null, limit, Date.now() - EVENT_LOG_MS,
     ).toArray();
     return { events };
   }
@@ -1374,7 +1403,10 @@ export class ChannelDO extends DurableObject<Env> {
     const sql = this.sql();
     const pairingRaw = this.kvGet("pairing");
     const pairing = pairingRaw ? JSON.parse(pairingRaw) as { expiresAt: number } | null : null;
-    const count = (state: string) => sql.exec<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE state = ?1", state).one().n;
+    const since = Date.now() - EVENT_LOG_MS;
+    const count = (state: string) => sql.exec<{ n: number }>(
+      "SELECT count(*) AS n FROM outbox WHERE state = ?1 AND created_at >= ?2", state, since,
+    ).one().n;
     return {
       owner: cfg?.access.owner ?? null,
       paired: Boolean(cfg?.access.owner),
@@ -1382,14 +1414,15 @@ export class ChannelDO extends DurableObject<Env> {
       conversations: sql.exec<{ n: number }>("SELECT count(*) AS n FROM threads").one().n,
       uncertain: count("uncertain"),
       failed: count("failed"),
-      pending: count("pending"),
+      pending: sql.exec<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE state = 'pending'").one().n,
     };
   }
 
   /** The outbox rows the console shows: uncertain and failed sends, newest first, without their bodies. */
   async listUndelivered(): Promise<{ parts: Row[] }> {
     const parts = this.sql().exec(
-      "SELECT id, target_key AS conversation, run_id AS runId, state, attempts, error, created_at AS createdAt FROM outbox WHERE state IN ('uncertain', 'failed') ORDER BY id DESC LIMIT 100",
+      "SELECT id, target_key AS conversation, run_id AS runId, state, attempts, error, created_at AS createdAt FROM outbox WHERE state IN ('uncertain', 'failed') AND created_at >= ?1 ORDER BY id DESC LIMIT 100",
+      Date.now() - EVENT_LOG_MS,
     ).toArray();
     return { parts };
   }
