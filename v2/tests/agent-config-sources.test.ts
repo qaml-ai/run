@@ -1,0 +1,229 @@
+/**
+ * An agent made from a definition, a channel or a Managed Agents import has the tool list, approvals, network,
+ * workspace and sandbox settings its sources give it (lib/agent-policy.ts), as one made with them in the request has.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+import { resolveAgentPolicy } from "../worker/src/lib/agent-policy.ts";
+import type { BuiltinSuite } from "../worker/src/types.ts";
+
+const ADMIN_SECRET = "agent-config-sources-admin";
+const VAULT_SECRET = "agent-config-sources-vault-32-bytes!!";
+const ANTHROPIC_KEY = "sk-ant-api03-config-sources-0001";
+
+const LIMITED = {
+  builtins: ["files", "bash"] as BuiltinSuite[],
+  builtinTools: [] as string[],
+  approvalRequired: ["bash"],
+  network: { allowedHosts: ["example.com"] },
+  workspace: { readOnlyPaths: ["ref"] },
+};
+
+describe("resolveAgentPolicy", () => {
+  it("takes each field from the last layer that sets it, keeping an empty list and null", () => {
+    assert.deepEqual(resolveAgentPolicy({ ...LIMITED, sandbox: { packages: { pip: ["requests"] } } }, null, {}), {
+      builtinTools: [],
+      approvalRequired: ["bash"],
+      network: { allowedHosts: ["example.com"] },
+      workspace: { readOnlyPaths: ["ref"] },
+      sandbox: { packages: { pip: ["requests"] } },
+    });
+    assert.deepEqual(resolveAgentPolicy(LIMITED, { network: null }, { workspace: null, builtinTools: null }), {
+      builtinTools: null,
+      approvalRequired: ["bash"],
+      network: null,
+      workspace: null,
+    });
+    assert.deepEqual(resolveAgentPolicy(null, {}, {}), {});
+    assert.throws(() => resolveAgentPolicy({ network: "everything" as never }), /network/);
+  });
+});
+
+const ENVIRONMENT = {
+  id: "env_011CONFIGSRC",
+  type: "environment",
+  name: "reviewed",
+  metadata: { "camelrun.workspace": "read_only" },
+  config: { type: "cloud", networking: { type: "unrestricted" } },
+  archived_at: null,
+};
+const SRC_AGENT = {
+  id: "agent_011CONFIGSRC",
+  type: "agent",
+  name: "Imported",
+  description: null,
+  system: "Be brief.",
+  model: { id: "mock/echo" },
+  tools: [{ type: "agent_toolset_20260401" }],
+  mcp_servers: [],
+  skills: [],
+  metadata: {},
+  multiagent: null,
+  version: 1,
+  created_at: "2026-10-01T00:00:00.000Z",
+  updated_at: "2026-10-01T00:00:00.000Z",
+  archived_at: null,
+};
+const SESSION = {
+  id: "sesn_011CONFIGSRC",
+  type: "session",
+  agent: SRC_AGENT,
+  environment_id: ENVIRONMENT.id,
+  title: "imported",
+  metadata: {},
+  vault_ids: [],
+  resources: [],
+  created_at: "2026-10-03T00:00:00.000Z",
+  updated_at: "2026-10-03T00:05:00.000Z",
+  archived_at: null,
+};
+
+describe("agents made from definitions, channels and imports", () => {
+  let dir: string;
+  let fake: Server;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let url: string;
+  let apiKey: string;
+
+  const call = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${url}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${apiKey}`, "content-type": "application/json",
+        ...(path === "/v2/mcp" ? { accept: "application/json, text/event-stream" } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let json: Record<string, any> = {};
+    try { json = JSON.parse(text); } catch { /* not JSON */ }
+    return { status: res.status, body: json, text };
+  };
+  const policyOf = async (key: string) => {
+    const got = await call("GET", `/v2/agents/${encodeURIComponent(key)}`);
+    assert.equal(got.status, 200, got.text);
+    const { builtinTools, approvalRequired, network, workspace, sandbox } = got.body;
+    return { builtinTools, approvalRequired, network, workspace, sandbox };
+  };
+  const limited = { builtinTools: [], approvalRequired: ["bash"], network: { allowedHosts: ["example.com"] }, workspace: { readOnlyPaths: ["ref"] }, sandbox: undefined };
+
+  before(async () => {
+    fake = createServer((req, res) => {
+      const path = new URL(req.url ?? "/", "http://fake").pathname;
+      const send = (body: unknown, status = 200) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.headers["x-api-key"] !== ANTHROPIC_KEY) return send({ type: "error", error: { type: "authentication_error", message: "bad key" } }, 401);
+      const page = (data: unknown[]) => send({ data, next_page: null });
+      switch (path) {
+        case "/v1/agents": return page([SRC_AGENT]);
+        case `/v1/agents/${SRC_AGENT.id}/versions`: return page([SRC_AGENT]);
+        case `/v1/agents/${SRC_AGENT.id}`: return send(SRC_AGENT);
+        case "/v1/environments": return page([ENVIRONMENT]);
+        case "/v1/sessions": return page([SESSION]);
+        case `/v1/sessions/${SESSION.id}`: return send(SESSION);
+        case `/v1/sessions/${SESSION.id}/events`: return page([]);
+        case "/v1/vaults": case "/v1/memory_stores": return page([]);
+        default: return send({ type: "error", error: { type: "not_found_error", message: path } }, 404);
+      }
+    });
+    await new Promise<void>((resolve) => fake.listen(0, "127.0.0.1", resolve));
+    dir = mkdtempSync(join(tmpdir(), "agent-config-sources-"));
+    const config = join(dir, "wrangler.json");
+    writeFileSync(config, JSON.stringify({
+      name: "agent-config-sources-test",
+      main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
+      compatibility_date: "2026-11-05",
+      compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+      vars: {
+        ADMIN_SECRET,
+        VAULT_SECRET,
+        CAMELFS_URL: "",
+        CAMELFS_VM_PREWARM: "off",
+        DEFAULT_MODEL: "mock/echo",
+        ALLOW_MOCK_MODELS: "1",
+        COMPAT_ANTHROPIC_API_ORIGIN: `http://127.0.0.1:${(fake.address() as { port: number }).port}`,
+      },
+      r2_buckets: [
+        { binding: "MEDIA_BUCKET", bucket_name: "agent-config-sources-media" },
+        { binding: "CAMELFS_BUCKET", bucket_name: "agent-config-sources-camelfs" },
+      ],
+      durable_objects: {
+        bindings: [
+          { name: "TENANT_DO", class_name: "TenantDO" },
+          { name: "AGENT_DO", class_name: "AgentDO" },
+          { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+          { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+        ],
+      },
+      migrations: [
+        { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
+        { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },
+      ],
+    }));
+    worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", server: { hostname: "127.0.0.1", port: 0 }, inspector: false } });
+    url = (await worker.url).toString().replace(/\/$/, "");
+    ({ apiKey } = await CamelRun.createTenant({ baseUrl: url, adminKey: ADMIN_SECRET, name: "config-sources", initialCreditsUsd: 5 }));
+    const def = await call("PUT", "/v2/definitions/limited", { model: "mock/echo", ...LIMITED });
+    assert.equal(def.status, 200, def.text);
+  });
+
+  after(async () => {
+    await worker?.dispose();
+    await new Promise<void>((resolve) => fake?.close(() => resolve()));
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("PUT /v2/agents with a definition takes its settings, and the request's own override them", async () => {
+    assert.equal((await call("PUT", "/v2/agents/from-def", { definition: "limited" })).status, 201);
+    assert.deepEqual(await policyOf("from-def"), limited);
+    const overridden = await call("PUT", "/v2/agents/from-def-open", { definition: "limited", builtinTools: null, network: null, workspace: null });
+    assert.equal(overridden.status, 201, overridden.text);
+    assert.deepEqual(await policyOf("from-def-open"), { ...limited, builtinTools: undefined, network: undefined, workspace: undefined });
+  });
+
+  it("a definition's sandbox environment is refused where environments can't be built, leaving no agent", async () => {
+    assert.equal((await call("PUT", "/v2/definitions/with-env", { model: "mock/echo", sandbox: { packages: { pip: ["requests"] } } })).status, 200);
+    const put = await call("PUT", "/v2/agents/from-env-def", { definition: "with-env" });
+    assert.equal(put.status, 501, put.text);
+    assert.equal(put.body.error?.code, "environment_unsupported");
+    assert.equal((await call("GET", "/v2/agents/from-env-def")).status, 404);
+  });
+
+  it("a channel's agent takes its definition's settings and the channel's own", async () => {
+    const channel = await call("POST", "/v2/channels", { kind: "http", definition: "limited", agentConfig: { approvalRequired: ["files*"] } });
+    assert.equal(channel.status, 201, channel.text);
+    const delivery = await call("POST", `/v2/channels/${channel.body.id}/inbound`, { text: "hello" });
+    assert.equal(delivery.status, 202, delivery.text);
+    assert.deepEqual(await policyOf(delivery.body.agentKey), { ...limited, approvalRequired: ["files*"] });
+  });
+
+  it("the Hosted MCP upsert_agent takes its definition's settings", async () => {
+    const res = await call("POST", "/v2/mcp", {
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "upsert_agent", arguments: { key: "from-mcp", definition: "limited" } },
+    });
+    assert.equal(res.status, 200, res.text);
+    assert.doesNotMatch(res.text, /"isError":true/, res.text);
+    assert.deepEqual(await policyOf("from-mcp"), limited);
+  });
+
+  it("an imported Managed Agents session runs under its environment's workspace policy", async () => {
+    const res = await fetch(`${url}/anthropic/v1/_camelrun/import`, {
+      method: "POST",
+      headers: { "x-api-key": apiKey, "content-type": "application/json" },
+      body: JSON.stringify({ anthropic_api_key: ANTHROPIC_KEY }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200, text);
+    const policy = await policyOf(`cma_${SESSION.id}`);
+    assert.equal(policy.workspace?.readOnly, true, JSON.stringify(policy));
+  });
+});

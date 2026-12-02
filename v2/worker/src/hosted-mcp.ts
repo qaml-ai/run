@@ -23,6 +23,7 @@ import {
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
+import { assertAgentPolicyStored, assertAgentPolicySupported, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { getTenantStub, type RepoRecord } from "./tenant-do.ts";
 import {
   ApiError,
@@ -1657,7 +1658,23 @@ function createTenantMcpServer(
           : undefined;
 
       const { model, followsDefault } = prep;
-      const initResult = await getAgentStub(env, prep.agentId).initAgent({
+      // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts), confirmed by the
+      // agent's object before and after; an agent this call created is removed again when they are not.
+      const policy = resolveAgentPolicy(defCfg, input);
+      const agentStub = getAgentStub(env, prep.agentId);
+      const confirmed = async <T>(step: () => Promise<T> | T): Promise<T> => {
+        try {
+          return await step();
+        } catch (err) {
+          if (prep.created) {
+            await startAgentDeletion(env, { tenantId: prep.tenantId, agentId: prep.agentId }).catch(() => {});
+            await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
+          }
+          throw err;
+        }
+      };
+      await confirmed(() => assertAgentPolicySupported(agentStub, policy));
+      const initResult = await agentStub.initAgent({
         id: prep.agentId,
         tenantId: prep.tenantId,
         key: trimmedKey,
@@ -1673,6 +1690,7 @@ function createTenantMcpServer(
         tools: input.tools ?? defCfg?.tools,
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
         builtins: input.builtins ?? defCfg?.builtins,
+        ...policy,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
         queue: queueCfg,
         repoId: prep.repoId,
@@ -1692,6 +1710,7 @@ function createTenantMcpServer(
               : undefined,
         dreaming: dreamingCfg,
       });
+      await confirmed(() => assertAgentPolicyStored(policy, initResult.config));
       if (followsDefault) await correctDefaultModelSnapshot(tenantStub, initResult.config);
 
       return {

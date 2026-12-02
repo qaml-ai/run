@@ -1,4 +1,5 @@
 import { getAgentStub } from "../agent-do.ts";
+import { assertAgentPolicyStored, assertAgentPolicySupported, resolveAgentPolicy } from "../lib/agent-policy.ts";
 import { openConfigHeaders } from "../lib/tool-header-seal.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
@@ -69,6 +70,16 @@ export async function ensureChannelAgent(
   // The channel's header values are stored sealed (V2-L16); the agent gets them opened and seals its own copy.
   channelCfg = await openConfigHeaders(env, channel.tenantId, channelCfg);
   const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
+  // Every delivery applies the definition and channel's policy in full: a field neither sets is cleared, as the
+  // fields below are.
+  const resolved = resolveAgentPolicy(defCfg, channelCfg);
+  const policy = {
+    builtinTools: resolved.builtinTools ?? null,
+    approvalRequired: resolved.approvalRequired ?? [],
+    network: resolved.network ?? null,
+    workspace: resolved.workspace ?? null,
+    sandbox: resolved.sandbox ?? null,
+  };
   const followsDefault = requestsDefaultModel(config.model);
   const mergedInstructions = config.instructions ?? `Channel agent for ${channel.name}.`;
   const existing = await tenantStub.resolveAgent(agentKey);
@@ -83,6 +94,9 @@ export async function ensureChannelAgent(
   const repo = repoId ? await tenantStub.getRepo(repoId) : null;
   const branch = config.branch ?? existing?.branch ?? "refs/heads/main";
   const agentId = existing?.id ?? randomId("agt", 8);
+  const agentStub = getAgentStub(env, agentId);
+  // Asked before anything is written: an object on older code would store the config without the policy.
+  await assertAgentPolicySupported(agentStub, policy);
 
   if (!existing) {
     const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
@@ -95,7 +109,7 @@ export async function ensureChannelAgent(
     await tenantStub.updateAgentRepo(agentId, repoId, branch);
   }
 
-  const result = await getAgentStub(env, agentId).initAgent({
+  const result = await agentStub.initAgent({
     id: agentId,
     tenantId: channel.tenantId,
     key: agentKey,
@@ -111,6 +125,7 @@ export async function ensureChannelAgent(
     mcpServers: config.mcpServers ?? [],
     toolIdentity: config.toolIdentity ?? null,
     builtins: config.builtins ?? [],
+    ...policy,
     skills: config.skills ?? [],
     repoId,
     lineage: repo?.lineage ?? null,
@@ -123,6 +138,8 @@ export async function ensureChannelAgent(
     dreaming: { enabled: config.dreaming?.enabled ?? false, idleSeconds: config.dreaming?.idleSeconds ?? 3600 },
     ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
   });
+  // Nothing runs before this returns: the delivery starts its run only after.
+  assertAgentPolicyStored(policy, result.config);
   if (adoptDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
   return { agentId, created: !existing };
 }

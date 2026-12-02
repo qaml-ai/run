@@ -105,6 +105,10 @@ Standard error envelope:
     (a copy saved under a new slug), under the same rules. A `***` with nothing to keep (a new or renamed item, a new
     host, a name used twice, or a value that was itself saved as `***`) is `400 redacted_value_unmatched`, and nothing
     is saved. When a placeholder needs it, a `secretsFrom` that names no definition is `404 definition_not_found`.
+  - A definition's `builtinTools`, `approvalRequired`, `network`, `workspace` and `sandbox` apply to every agent made
+    from it: by `PUT /v2/agents/:key` with `definition`, by a channel (with the channel's `agentConfig` over them) and
+    by the Hosted MCP `upsert_agent`. A field the request or channel sets wins, `null` and an empty list included. A
+    `sandbox` where environments can't be built is `501 environment_unsupported`, as in the request.
 
 ### Domain Skills (`/v2/skills`)
 Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs follow `^[a-z0-9][a-z0-9/_-]{0,127}$` (supports flat slugs like `sql-storage` and slash-namespaced slugs like `camel-bots/sql-storage`; no `..`, no leading/trailing `/`). Each skill is capped at 512 KiB total across `markdown` (`SKILL.md`) and up to 50 relative reference files in `files`.

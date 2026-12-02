@@ -795,6 +795,30 @@ function environmentSandbox(cfg: Json): SandboxEnvironment | null {
   return sandbox;
 }
 
+/**
+ * The camelRun policy (networking, workspace access, packages) of a session on `environment`, for new and imported
+ * sessions alike. An imported session whose environment is unknown gets no network (limited, no hosts) rather than
+ * unrestricted egress, and the bare image. An imported environment's packages camelRun cannot install are reported on
+ * the environment (needs_action, refusing new sessions); the imported transcript is still copied without them.
+ */
+function sessionPolicy(
+  cmaEnv: Env,
+  environment: Json | null,
+  agent: Json,
+  opts?: { imported?: boolean },
+): { network: NetworkPolicy | null; workspace: WorkspaceAccess | undefined; sandbox: SandboxEnvironment | null } {
+  const workspace = sessionWorkspace(environment, useCloudflareCamelfsBackend(cmaEnv));
+  if (!environment) return { network: NO_NETWORK, workspace, sandbox: null };
+  const network = sessionNetwork(environment, agent, opts);
+  let sandbox: SandboxEnvironment | null = null;
+  try {
+    sandbox = environmentSandbox((environment.config ?? {}) as Json);
+  } catch (err) {
+    if (!opts?.imported) throw err;
+  }
+  return { network, workspace, sandbox };
+}
+
 const PACKAGE_MANAGERS = ["apt", "cargo", "gem", "go", "npm", "pip"] as const;
 /** No egress at all: an imported session whose environment is unknown. */
 const NO_NETWORK: NetworkPolicy = { allowedHosts: [] };
@@ -2402,12 +2426,13 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const camelKey = `cma_${id}`;
     // The environment's networking and workspace policy are read once, here: the session keeps them, as its agent
     // config is kept.
-    const network = sessionNetwork(env, snapshot);
+    const policy = sessionPolicy(cma.env, env, snapshot);
+    const network = policy.network;
     // A read_only memory store's directory is a read-only path of the workspace, enforced by the sandbox and the
     // lineage (holder policy).
-    const workspace = memory.memoryWorkspace(sessionWorkspace(env, useCloudflareCamelfsBackend(cma.env)), mounts);
+    const workspace = memory.memoryWorkspace(policy.workspace, mounts);
     assertResourcesWritable(workspace, resourceInputs);
-    const sandbox = environmentSandbox(((env.config ?? {}) as Json));
+    const sandbox = policy.sandbox;
     // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
     const skillSlugs = await resolveSkillRefs(skillRefDeps(cma), snapshot.skills);
     const route = await modelRoute(cma, authorized);
@@ -2761,23 +2786,13 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       },
       createSession: async (session, messages, files) => {
         const camelKey = `cma_${session.id as string}`;
-        // An imported session runs under its environment's networking. With no environment to read it from, its
-        // networking is unknown: it gets none (limited, no hosts) rather than unrestricted egress.
+        // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy).
         const envDoc = await cma.tenant.compatGet(NS_ENV, String(session.environment_id ?? ""));
-        const network = envDoc
-          ? sessionNetwork(envDoc.environment as Json, session.agent as Json, { imported: true })
-          : NO_NETWORK;
-        // Its environment's packages install as for a new session. Packages camelRun cannot install are reported on the
-        // environment (needs_action, refusing new sessions); the imported transcript is still copied without them.
-        let sandbox: SandboxEnvironment | null = null;
-        try {
-          sandbox = envDoc ? environmentSandbox(((envDoc.environment as Json).config ?? {}) as Json) : null;
-        } catch {
-          sandbox = null;
-        }
+        const { network, workspace, sandbox } = sessionPolicy(cma.env, (envDoc?.environment as Json | undefined) ?? null, session.agent as Json, { imported: true });
         const config: AgentUpsertInput = {
           ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }),
           ...(network ? { network } : {}),
+          ...(workspace ? { workspace } : {}),
           ...(sandbox ? { sandbox } : {}),
         };
         // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
