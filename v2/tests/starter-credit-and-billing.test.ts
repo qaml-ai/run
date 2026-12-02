@@ -301,7 +301,9 @@ test("idle model PATCH checks the agent's scope and only calls the tenant for au
   assert.equal(refused.status, 409);
   assert.deepEqual(await refused.json(), { error: { code: "model_unavailable", unavailableReason: "no_tenant_key",
     message: "Model key set 'customer' has no openai key, so this agent can't follow the account default (openai/gpt-4o)." } });
-  assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "listProviders"]);
+  // The refusal heals the index row that lost the agent's scope.
+  assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "listProviders", "updateAgentModel"]);
+  assert.equal(db.prepare("SELECT key_scope FROM agents_index WHERE id = ?").get(id)?.key_scope, "customer");
   await tenant.setProviderSecret("openai-responses", "fixture", undefined, undefined, { scope: "customer" });
   assert.equal((await patch(alias, "mock/scoped")).status, 200);
   assert.deepEqual(methods.splice(0), ["authorizeAndPrepareRun", "listProviders", "updateAgentModel"]);
