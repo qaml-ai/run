@@ -269,7 +269,7 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
 // ---- Analytics alerts ----
 
 export const ANALYTICS_DATASET = "camelrun_runs_prod";
-const DEFAULT_ACCOUNT_ID = "85bbd288051330fb51ee1c86031a299b";
+export const DEFAULT_ACCOUNT_ID = "85bbd288051330fb51ee1c86031a299b";
 
 /** Platform-key failure classes and how many in 15 minutes page. One missing key or deployment is already a gap. */
 export const ANALYTICS_ALERT_THRESHOLDS = {

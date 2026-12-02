@@ -10,6 +10,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Release notes](release-notes.md): rollout requirements and incompatible changes
 - [Configuration](configuration.md): environment variables, starting a runtime
 - [Operations MCP server](ops-mcp.md): `/ops/mcp`, the team's operations endpoint: connecting, who may, the reports, audited transcript reads (`transcript`, `account_agents`) and the abuse-control actions
+- [Customer health](customer-health.md): did each customer's agents work: runs, failures by error code, failed tools, boot times and spend per account; the new-customers list and the `ops.customer_attention` alert
 - [Scan login](scan-login.md) covers provisioning, one-time tokens, and removing access for an authorized scanner.
 - [Lambda managed computers](microvm-computers.md): image builds, runtime settings, IAM and metering
 - [Deploying into your own Cloudflare account](deploy-your-own-cloudflare.md): resources, configs, secrets, deploy order, upgrades, troubleshooting

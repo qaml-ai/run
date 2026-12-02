@@ -106,7 +106,7 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
   });
   assert.equal(initialized.result.serverInfo?.name, "camelrun-ops");
   const listed = await rpc("tools/list");
-  assert.equal(listed.result.tools?.length, 22);
+  assert.equal(listed.result.tools?.length, 23);
   assert.ok(listed.result.tools?.some((tool) => tool.name === "suspend_account"));
   // Both suspension actions forward the admin key and the operator identity as an explicit POST.
   for (const [name, path] of [["suspend_account", "/v2/admin/ops/account/suspend"], ["unsuspend_account", "/v2/admin/ops/account/unsuspend"]]) {

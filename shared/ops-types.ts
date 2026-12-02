@@ -598,3 +598,63 @@ export function maskSecrets(text: string): string {
     )
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, "$1[hidden]");
 }
+
+/** Why an account needs a look, most serious first (`GET /v2/admin/ops/customer-health`). */
+export type AdminAttentionReason =
+  | "first_runs_failed"
+  | "consecutive_failures"
+  | "abandoned_after_error"
+  | "failed_runs"
+  | "tool_failures"
+  | "no_second_session"
+  | "no_runs";
+
+/**
+ * One account's "did it work" view: counts from its agents' stored run rows over the window, never content. Money is
+ * integer USD micros. Tool failures are calls recorded `ok: false` (a shell command's nonzero exit is one).
+ */
+export interface AdminCustomerHealth {
+  account: AdminAccountName & { staff: boolean };
+  window_days: number;
+  first_run_at: string | null;
+  last_run_at: string | null;
+  runs: {
+    total: number;
+    completed: number;
+    failed: number;
+    cancelled: number;
+    /** Not finished yet: queued, running or waiting for input. */
+    open: number;
+    /** completed / (completed + failed + cancelled); null with no finished run. */
+    completion_rate: number | null;
+  };
+  failed_by_code: { code: string; runs: number }[];
+  tools: { name: string; calls: number; failed: number }[];
+  tool_calls: number;
+  tool_failures: number;
+  /** Finished runs whose last tool call failed, and how many of those runs failed. */
+  ended_after_tool_failure: { runs: number; failed: number };
+  /** Longest run of consecutive failed runs among the newest runs. */
+  consecutive_failures: number;
+  /** The account's first finished runs (oldest first): status and error code only. */
+  first_runs: { status: string; error_code: string | null; at: string }[];
+  active_days: number;
+  spend: number;
+  /** Workspace VM boots in the window (Analytics Engine `vm_boot`); null when analytics is not readable. */
+  sandbox_boot: { boots: number; reused: number; p50_ms: number | null; p95_ms: number | null } | null;
+  agents: { listed: number; with_runs: number; truncated: boolean };
+  attention: { score: number; reasons: AdminAttentionReason[] };
+}
+
+export interface AdminCustomerHealthReport {
+  schema_version: 1;
+  generated_at: string;
+  mode: "account" | "new_customers";
+  /** account: the runs window; new_customers: the signup window (runs since signup). */
+  window_days: number;
+  /** Boot times come from Analytics Engine; `reason` says why they are missing. */
+  sandbox_boot: { available: boolean; reason?: string };
+  accounts: AdminCustomerHealth[];
+  /** new_customers: accounts in the signup window left out, by why. */
+  excluded?: { staff: number; operator: number; unreadable: number; over_limit: number };
+}

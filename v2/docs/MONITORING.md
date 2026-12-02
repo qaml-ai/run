@@ -162,6 +162,7 @@ alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers L
 | `ops.analytics_alert` | a failure class reached its threshold in the last 15 minutes | `tick`, `window`, `spikes: [{ class, count, threshold, models }]` |
 | `ops.funding_blocked` | an operator tenant got a 402 `monthly_cap_exceeded` or `insufficient_credits`; at once, at most once an hour per tenant | `tenantId`, `code`, `message`, `model`, `billing`, `surface`, `headroom` |
 | `ops.funding_warning` | the cron found an operator tenant at 80% or 100% of its cap (once per month per cap value), a day's spend over 3x its trailing rate (once a day), or an operator tenant on prepaid billing (once a day) | `tenantId`, `warnings: [{ kind, detail }]`, `headroom` |
+| `ops.customer_attention` | the hourly cron found an account that signed up in the last 14 days (not staff, not an operator account) whose first 3 finished runs include a failure, or whose runs failed twice in a row; at most once a day per account and never twice for the same evidence | `tenantId`, `signedUpAt`, `reasons`, `runs`, `firstRuns: [{ status, errorCode }]`, `consecutiveFailures`, `failedByCode`, `toolFailures`, `endedAfterToolFailure`, `lastRunAt`; no names or content (`docs/operations/customer-health.md`) |
 | `tenant.suspension_detected`, `tenant.suspended`, `tenant.vm_recovery_required` | abuse controls (`docs/SIGNUP_ABUSE.md`) | as before |
 
 ### Set up the ops alert tenant (a human, once)
@@ -174,7 +175,7 @@ curl -fsS -X POST https://run.camelai.com/v2/admin/tenants -H "X-Admin-Key: $ADM
 # 2. Subscribe the receiver (a PagerDuty/Opsgenie/Slack-workflow webhook URL, or a camelRun channel) to the alerts.
 curl -fsS -X POST https://run.camelai.com/v2/webhooks -H "Authorization: Bearer $(jq -r .apiKey "$TMPDIR/ops.json")" \
   -H 'content-type: application/json' \
-  -d '{"url":"https://<receiver>","events":["ops.canary_failed","ops.analytics_alert","ops.funding_blocked","ops.funding_warning","tenant.suspension_detected","tenant.suspended","tenant.vm_recovery_required"]}'
+  -d '{"url":"https://<receiver>","events":["ops.canary_failed","ops.analytics_alert","ops.funding_blocked","ops.funding_warning","ops.customer_attention","tenant.suspension_detected","tenant.suspended","tenant.vm_recovery_required"]}'
 # 3. Point the Worker at it (a dashboard var, kept by keep_vars), then remove the temp file.
 #    Dashboard: Workers > camelrun-v2-prod > Settings > Variables > OPS_ABUSE_ALERT_TENANT_ID = <tenantId>
 rm -f "$TMPDIR/ops.json"

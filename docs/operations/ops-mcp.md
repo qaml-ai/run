@@ -72,6 +72,7 @@ current incomplete day.
 | `account` | Required `tenant`: account ID matching `[A-Za-z0-9_.:@-]{1,200}`; optional `days`: integer 1–365, default 30 | Identity and limits, balances, model usage, daily responses, agent configuration, channel names, integration counts and MCP clients |
 | `invites` | None | Invite IDs, notes, expiry, remaining uses and revocation status; secret codes are never listed |
 | `legacy-github-inventory` | None | Count of accounts with a GitHub username alias and no immutable GitHub ID; no account mutation |
+| `customer_health` | Optional `tenantId`, `days` (1–90) and `limit` (1–100); forwards to `customer-health` | Did each customer's agents work: runs, completion rate, failed runs by error code, failed tool calls per tool, runs that ended on a failed tool, boot times, spend; the new-customers list by attention score. See `docs/operations/customer-health.md` |
 
 The `mcp` report measures OAuth token activity, not individual MCP calls. Its `limitations` field explains the
 attribution and retention limits. The `account` report includes the backend's masked, truncated agent system-prompt
@@ -90,6 +91,7 @@ this separate, audited path instead.
 | Tool | HTTP | Inputs | Returns |
 |---|---|---|---|
 | `account_agents` | `GET /v2/admin/ops/account/agents` | `tenantId`; optional `limit` (agents, 1–200, default 50) and `runs` (recent runs per agent, 1–20, default 5) | Each agent's id, key, model and latest run; run counts by status; the newest runs' status, error code, tool-call and tool-error counts, files-changed count and cost (USD). No prompts, answers or tool output, and no audit row |
+| `customer_health` | `GET /v2/admin/ops/customer-health` | optional `tenantId`, `days` (1–90; the signup window, default 14, or with `tenantId` the runs window, default 30) and `limit` (list only, 1–100, default 50) | Without `tenantId`, accounts that signed up in the window (staff and operator accounts left out) sorted by an attention score; with it, that account. Each: runs by status and completion rate, failed runs by error code, tool calls and failed calls per tool name, runs that ended on a failed tool call, failure streak, first runs, sandbox boot p50/p95, spend (USD micros), first and last run. Counts only, no audit row. See `docs/operations/customer-health.md` |
 | `transcript` | `GET /v2/admin/ops/account/transcript` | `tenantId`, `agentId` (id or key), required `reason` (1–500 characters); optional `runId`, `after` (the previous page's `page.nextAfter`), `limit` (messages, 1–100, default 50), `summary`, `match` | A page of messages: user and assistant text, tool calls (name and arguments) and tool results (`ok`, `exitCode`, output); with `runId`, the run's status, error, usage, tool outcomes, files changed and final-message length |
 
 Without `runId`, `transcript` pages through the agent's whole history in order. With `runId` it scans from the run's

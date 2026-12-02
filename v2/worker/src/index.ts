@@ -82,6 +82,7 @@ import {
   servePerAgentMcp,
 } from "./hosted-mcp.ts";
 import { runScheduledMonitoring } from "./canary.ts";
+import { runCustomerAttentionMonitor } from "./customer-health.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
@@ -3097,8 +3098,17 @@ export default {
   ): Promise<void> {
     await processEventsQueueBatch(batch, env);
   },
-  // The canary and analytics alerts (`canary.ts`); only the production config has the cron trigger.
+  // The canary and analytics alerts (`canary.ts`) every tick, and once an hour (the tick in the first quarter of the
+  // hour) the new-customer failure alert (`customer-health.ts`); only the production config has the cron trigger.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    await runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime);
+    const hourly = new Date(controller.scheduledTime).getUTCMinutes() < 15;
+    await Promise.all([
+      runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime),
+      hourly
+        ? runCustomerAttentionMonitor(env, controller.scheduledTime).catch((error: unknown) => {
+          console.error(JSON.stringify({ event: "customer_attention_monitor_crashed", error: error instanceof Error ? error.message : String(error) }));
+        })
+        : undefined,
+    ]);
   },
 };
