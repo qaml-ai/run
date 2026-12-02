@@ -23,7 +23,9 @@ async function unavailableReason(env: Env, tenantId: string, model: string) {
 
 type Settings = Awaited<ReturnType<TenantDO["getSettings"]>>;
 
-async function withAvailability(env: Env, tenantId: string, settings: Settings) {
+async function withAvailability(env: Env, tenantId: string, { defaultModelBlockedByStarterCredit, ...settings }: Settings, catalogChecked = false) {
+  if (defaultModelBlockedByStarterCredit) return { ...settings, defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" };
+  if (catalogChecked) return { ...settings, defaultModelAvailable: true };
   try {
     const reason = await unavailableReason(env, tenantId, settings.defaultModel ?? settings.effectiveDefaultModel);
     return { ...settings, defaultModelAvailable: !reason, ...(reason && { defaultModelUnavailableReason: reason }) };
@@ -59,6 +61,5 @@ export async function updateAccountSettings(env: Env, tenantId: string, body: un
     }
   }
   const settings = await getTenantStub(env, tenantId).updateSettings(patch).catch(error => settingsRpcError(error, "updateSettings"));
-  if (patch.defaultModel) return { ...settings, defaultModelAvailable: true };
-  return withAvailability(env, tenantId, settings);
+  return withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
 }

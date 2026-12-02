@@ -30,6 +30,9 @@ export interface DefaultOption {
   model?: string;
   /** The value that means the default: "" (send no model) or "camelrun/default" (store it, to follow). */
   value: string;
+  /** Not offered (an agent whose model key set can't run it); `note` says why, in place of the model. */
+  disabled?: boolean;
+  note?: string;
 }
 
 /** The list's first row: the default itself, not a model. */
@@ -198,13 +201,14 @@ function DefaultRow({ option }: { option: DefaultOption }) {
   return (
     <Combobox.Item
       value={DEFAULT_ITEM}
-      className="data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2"
+      disabled={option.disabled}
+      className="data-disabled:text-muted-foreground data-disabled:cursor-not-allowed data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2"
     >
       <Combobox.ItemIndicator className="flex items-center">
         <Check className="size-3.5" aria-hidden="true" />
       </Combobox.ItemIndicator>
       <span className="col-start-2 truncate">{option.label}</span>
-      <span className="text-muted-foreground col-start-3 max-w-48 truncate font-mono text-xs/4 max-sm:col-start-2 max-sm:max-w-none">{option.model}</span>
+      <span className={cn("text-muted-foreground col-start-3 max-w-48 truncate text-xs/4 max-sm:col-start-2 max-sm:max-w-none", !option.note && "font-mono")}>{option.note ?? option.model}</span>
     </Combobox.Item>
   );
 }

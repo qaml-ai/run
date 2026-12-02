@@ -678,7 +678,7 @@ export function ModelsPage() {
       <ErrorAlert error={providersRes.error ?? modelsRes.error ?? error} />
       <SettingsSections>
         {/* Account-wide, so not while a model key set is open. */}
-        {!keySet && <DefaultModelSection ownKeys={own} onAddKey={provider => setDialog({ provider })} />}
+        {!keySet && <DefaultModelSection onAddKey={provider => setDialog({ provider })} />}
         <OwnKeys
           providers={providers}
           keySet={keySet}

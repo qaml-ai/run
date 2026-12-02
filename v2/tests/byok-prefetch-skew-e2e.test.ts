@@ -103,7 +103,7 @@ async function start(t: TestContext, oldTenant: boolean, skew?: "old-tenant" | "
     } while (Date.now() < deadline);
     assert.fail("settlement was not delivered");
   };
-  return { create, run, hint, lookups, checkRun, call, response, observation, settlement, port };
+  return { tenantId: tenant.tenantId, create, run, hint, lookups, checkRun, call, response, observation, settlement, port };
 }
 
 test("an old TenantDO's fast alias and OpenAI record produce only OpenRouter requests with the OpenRouter key", { timeout: 30_000 }, async t => {
@@ -172,6 +172,9 @@ test("new Worker and old TenantDO keep snapshot creation, settings errors and st
   assert.equal(agent.model, "mock/platform");
   assert.match(agent.run!.text, /mock\/platform/);
   assert.match((await w.run(agent.id)).text, /mock\/platform/);
+  const getMe = Number(await w.observation("getMeCalls"));
+  await w.call("/v2/agents/snapshot/model", "PATCH", { model: "camelrun/default", expectedModel: "mock/platform" });
+  assert.equal(Number(await w.observation("getMeCalls")), getMe + 1, "PATCH reads the old tenant's missing default hint once");
   const profiles = Number(await w.observation("profileCalls"));
   const out = await w.call("/v2/runs", "POST", { input: "hello" }) as { text: string };
   assert.match(out.text, /mock\/platform/);
@@ -230,11 +233,18 @@ for (const skew of ["old-agent", "current"] as const) {
     const inbound = () => w.call(`/v2/channels/${channel.id}/inbound`, "POST", { text: "hello" }) as Promise<{ agentKey: string; status: string }>;
     const delivery = await inbound();
     assert.equal(delivery.status, "completed");
-    const channelModel = skew === "old-agent" ? "mock/platform" : "camelrun/default";
-    await checkStored(delivery.agentKey, channelModel);
+    await checkStored(delivery.agentKey);
     await w.create(delivery.agentKey, "mock/pinned");
     await inbound();
-    await checkStored(delivery.agentKey, channelModel);
+    await checkStored(delivery.agentKey);
+    const beforeDelivery = Number(await w.observation("getMeCalls"));
+    await inbound();
+    assert.equal(Number(await w.observation("getMeCalls")) - beforeDelivery, skew === "old-agent" ? 1 : 0);
+    if (skew === "old-agent") {
+      assert.deepEqual(await w.call(`/_test/old-worker/${w.tenantId}`, "POST"), {
+        prepared: fast, stored: fast, followsDefault: true,
+      });
+    }
 
     await w.call("/v2/settings", "PATCH", { defaultModel: null });
     const run = await w.run(agent.id);
@@ -258,6 +268,12 @@ test("default-following agent uses its scope's own key and refuses a missing sco
   w.checkRun(run, "fixture-scope");
   assert.deepEqual(await w.settlement(run.id), { model: fast, byok: true });
   await w.call(url, "DELETE");
+  await w.create("scoped", "mock/pinned");
+  const refused = await w.response("/v2/agents/scoped/model", "PATCH", { model: "camelrun/default", expectedModel: "mock/pinned" });
+  assert.equal(refused.status, 409);
+  assert.deepEqual(await refused.json(), { error: { code: "model_unavailable", unavailableReason: "no_tenant_key",
+    message: `Model key set 'customer' has no openrouter key, so this agent can't follow the account default (${fast}).` } });
+  await w.create("scoped", "camelrun/default");
   const failed = await w.run(agent.id);
   assert.equal(failed.status, "failed");
   assert.equal(failed.error?.code, "missing_provider_key");

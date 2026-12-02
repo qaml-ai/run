@@ -1558,7 +1558,7 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
         return null;
       },
       async resolveAgent() {
-        return { id: "agt_ch_r6", key: "ch_key", model: "mock/default", repoId: null, branch: "refs/heads/main" };
+        return { id: "agt_ch_r6", key: "ch_key", model: "camelrun/default", repoId: null, branch: "refs/heads/main" };
       },
       async updateAgentRepo() {},
     };

@@ -116,7 +116,7 @@ export async function executeStatelessRun(
   await tenant.admitAbuseRun(runId);
   const useDefault = requestsDefaultModel(body.model);
   const profile = useDefault && !defaultModel ? await tenant.getProfile() : undefined;
-  const model = concreteModelId(useDefault ? defaultModel ?? profile?.defaultModel : body.model, env);
+  const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)

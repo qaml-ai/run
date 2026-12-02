@@ -53,6 +53,16 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       res.end(responsesSse("BYOK OpenAI summary"));
       return;
     }
+    if (path === "/camelfs/v1/vms") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ vmId: "vm_workflow", leaseExpiresAt: Date.now() + 600_000 }));
+      return;
+    }
+    if (path === "/camelfs/v1/vms/vm_workflow/exec") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ exitCode: 0, stdout: "ok", stderr: "", durationMs: 1, billableMs: 100_000 }));
+      return;
+    }
     if (path === "/camelfs/v1/lineages") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ lineage: "lin_dream_test", defaultRef: "refs/heads/main", commit: "c0", tree: "t0" }));
@@ -246,25 +256,37 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     assert.equal(((await brokeToolBashRes.json()) as { error: { code: string } }).error.code, "insufficient_credits");
   });
 
-  await t.test("recordVmBillableMs settles standalone workflow VM usage through outbox to TenantDO", async () => {
-    const agent = await fundedCamel.agents.upsert("wf-vm-billing", {
-      model: "azure/gpt-6.2-sol",
-      builtins: ["bash", "workflows"],
-    });
+  await t.test("workflow bash charges an active run up to its limit, then settles standalone under the new default", async () => {
+    await fundedCamel.settings.update({ defaultModel: "mock/run" });
+    const agent = await fundedCamel.agents.upsert("wf-vm-billing", { builtins: ["bash", "workflows", "human"] });
+    const paused = await agent.run('Pause [CALL:ask_human {"question":"Continue?"}]', { spendLimitUsd: 0.004 });
+    assert.equal(paused.status, "input_required");
+    await fundedCamel.settings.update({ defaultModel: "mock/standalone" });
 
-    // Simulate 100 seconds of standalone VM compute (100 * 0.00005 = $0.005)
-    const billRes = await rawFixture(`agent/${agent.id}/standalone-vm`, { billableMs: 100_000 });
-    assert.equal(billRes.status, 200);
+    const bash = async () => {
+      const res = await rawFixture(`agent/${agent.id}/bash`, { command: "echo ok" });
+      assert.equal(res.status, 200, await res.clone().text());
+      assert.equal(((await res.json()) as { billableMs: number }).billableMs, 100_000);
+    };
+    const ledger = async () => (await (await rawFixture(`tenant/${fundedOwner.tenantId}/ledger`)).json()) as
+      Array<{ refId: string; amountUsd: number }>;
+    const standalone = (rows: Awaited<ReturnType<typeof ledger>>) => rows.filter(r => r.refId.startsWith(`vm:${agent.id}:`));
+    await bash();
+    assert.deepEqual(standalone(await ledger()), []);
+    const resumed = await agent.answerInput(paused.inputs[0]!.id, { answer: "yes", wait: true });
+    assert.equal(resumed.status, "failed");
+    assert.equal(typeof resumed.error === "object" && resumed.error?.code, "spend_limit_exceeded");
+    assert.equal(resumed.usage?.vmMs, 100_000);
+    assert.ok((resumed.usage?.costUsd ?? 0) >= 0.005);
 
-    const ledgerRes = await rawFixture(`tenant/${fundedOwner.tenantId}/ledger`);
-    const ledger = (await ledgerRes.json()) as Array<{ refId: string; amountUsd: number; kind: string }>;
-    const vmEntry = ledger.find((r) => r.refId.startsWith(`vm:${agent.id}:`));
-    assert.ok(vmEntry, `expected vm settlement in ledger: ${JSON.stringify(ledger)}`);
-    assert.equal(vmEntry.amountUsd, -0.005);
-
-    const usageRes = await rawFixture(`tenant/${fundedOwner.tenantId}/usage`);
-    const usage = (await usageRes.json()) as Array<{ model: string; vmMs: number; costUsd: number }>;
-    assert.ok(usage.some((u) => u.vmMs >= 100_000), `expected vmMs in usage_daily: ${JSON.stringify(usage)}`);
+    await bash();
+    const charged = await ledger();
+    assert.ok(charged.some(r => r.refId === `run:${paused.id}` && r.amountUsd <= -0.005));
+    assert.deepEqual(standalone(charged).map(r => r.amountUsd), [-0.005]);
+    const usage = await (await rawFixture(`tenant/${fundedOwner.tenantId}/usage`)).json() as Array<{ model: string; vmMs: number }>;
+    for (const model of ["mock/run", "mock/standalone"]) {
+      assert.equal(usage.find(u => u.model === model)?.vmMs, 100_000, model);
+    }
 
     // BYOK standalone VM billing draws from infraCredit instead of charging platform balance
     const grantRes = await worker.fetch(`${origin}/v2/admin/ops/account/credits`, {

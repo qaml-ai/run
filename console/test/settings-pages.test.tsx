@@ -381,19 +381,26 @@ describe("billing settings", () => {
 });
 
 describe("default model", () => {
+  const counts = (followDefault: number, ownModel: number, ownModelInKeySet = 0) => ({ followDefault, ownModel, ownModelInKeySet });
   const platform: AccountSettings = {
     defaultModel: null, platformDefaultModel: "azure/gpt-6.1-terra", effectiveDefaultModel: "azure/gpt-6.1-terra", defaultModelAvailable: true,
+    agents: counts(0, 0),
   };
-  const agent = (id: string, key: string, model: string): AgentSummary => ({
-    id, key, model, repoId: null, branch: "refs/heads/main", definition: null, createdAt: 1, updatedAt: 2,
+  const agent = (id: string, key: string, model: string, keyScope: string | null = null): AgentSummary => ({
+    id, key, model, keyScope, repoId: null, branch: "refs/heads/main", definition: null, createdAt: 1, updatedAt: 2,
   });
   const me: Partial<Me> = { balanceUsd: 20, defaultModel: "azure/gpt-6.1-terra" };
-  // The section is labelled "Default model" too; the picker is its button.
+  // The section is labelled "Account default" too; the picker is its button.
   const picker = () => screen.queryAllByLabelText("Account default").find(element => element.tagName === "BUTTON");
 
-  function renderDefault(settings: AccountSettings | (() => Response), options: { agents?: AgentSummary[]; me?: Partial<Me>; busy?: string[] } = {}) {
+  function renderDefault(settings: AccountSettings | (() => Response), options: {
+    agents?: AgentSummary[]; me?: Partial<Me>; refuse?: Record<string, string>; pageSize?: number;
+  } = {}) {
     const writes: { method: string; path: string; body: unknown }[] = [];
+    const pages: string[] = [];
     let current = typeof settings === "function" ? undefined : { ...settings };
+    const all = options.agents ?? [];
+    const size = options.pageSize ?? 200;
     vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
       const method = init?.method ?? "GET";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -403,90 +410,106 @@ describe("default model", () => {
         if (method === "PATCH") current = { ...current, defaultModel: body.defaultModel, effectiveDefaultModel: body.defaultModel ?? current.platformDefaultModel, defaultModelAvailable: true };
         return json(current);
       }
-      if (path === "/console/v2/agents") return json({ agents: options.agents ?? [] });
+      if (path.startsWith("/console/v2/agents?")) {
+        pages.push(path);
+        const query = new URLSearchParams(path.slice(path.indexOf("?") + 1));
+        const from = Number(query.get("cursor") ?? 0);
+        const next = from + size;
+        return json({ agents: all.slice(from, next), total: all.length, ...(next < all.length ? { nextCursor: String(next) } : {}) });
+      }
       if (path === "/console/v2/me") return json(options.me ?? me);
       if (path === "/console/v2/providers") return json({ providers: [] });
       if (path.startsWith("/console/v2/models")) return json([includedModel]);
       const switched = /^\/console\/v2\/agents\/([^/]+)\/model$/.exec(path);
       if (switched && method === "PATCH") {
-        if (options.busy?.includes(switched[1])) {
-          return new Response(JSON.stringify({ error: { code: "agent_busy", message: "The agent has work in progress" } }), { status: 409 });
-        }
+        const code = options.refuse?.[switched[1]];
+        if (code) return new Response(JSON.stringify({ error: { code, message: code } }), { status: 409 });
         return json({ model: "camelrun/default", changed: true });
       }
       throw new Error(`Unexpected request: ${method} ${path}`);
     }));
     render(<ModelsPage />);
-    return writes;
+    return { writes, pages };
   }
 
-  it("names the platform default, then switches agents with a model of their own and reports a busy one", async () => {
-    const writes = renderDefault(platform, {
-      agents: [
-        agent("agt_f", "follower", "camelrun/default"), agent("agt_a", "alpha", "openai/gpt-5"),
-        agent("agt_b", "beta", "anthropic/claude-sonnet-4-5"), { ...agent("agt_s", "scoped", "gemini/gemini-2.5-pro"), keyScope: "research" },
-      ],
-      busy: ["agt_b"],
+  it("counts every agent on the server, walks them all page by page, and names who didn't switch and why", async () => {
+    const many = Array.from({ length: 450 }, (_, index) => agent(`agt_${String(index).padStart(3, "0")}`, `bot-${index}`, "openai/gpt-5"));
+    const { writes, pages } = renderDefault({ ...platform, agents: counts(1, 452, 1) }, {
+      agents: [agent("agt_f", "follower", "camelrun/default"), ...many, agent("agt_b", "beta", "anthropic/claude-sonnet-4-5"), agent("agt_s", "scoped", "gemini/gemini-2.5-pro", "research")],
+      refuse: { agt_b: "agent_busy", agt_007: "model_unavailable" },
     });
 
-    // Every agent with its own model is counted; the one in a model key set can't switch here.
-    expect(await screen.findByText("3 agents have a model of their own. 2 can switch.")).toBeTruthy();
+    // The line says why the key-set agent keeps its model; the button counts the rest.
+    expect(await screen.findByText("452 agents have a model of their own. 1 uses a model key set, so it keeps its model.")).toBeTruthy();
     expect(picker()?.textContent).toBe("Platform default (azure/gpt-6.1-terra)");
-    fireEvent.click(screen.getByRole("button", { name: "Switch 2 to the default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch 451 to the default" }));
 
-    const dialog = within(await screen.findByRole("alertdialog", { name: "Switch 2 agents to the account default?" }));
-    expect(dialog.getByText(/^From their next run they use/).textContent).toContain("azure/gpt-6.1-terra");
-    // One in a model key set is left out, and the dialog says why.
-    expect(dialog.getByText("scoped").closest("p")?.textContent).toBe("scoped stays as it is: it uses a model key set. Switch it from its settings.");
-    expect(dialog.getByRole("link", { name: "scoped" }).getAttribute("href")).toBe("/console/agents/agt_s/settings");
-    fireEvent.click(dialog.getByRole("button", { name: "Show the 2 agents" }));
-    expect(dialog.getByText("alpha")).toBeTruthy();
-    expect(dialog.getByText("beta")).toBeTruthy();
-    expect(dialog.queryByText("follower")).toBeNull();
-    fireEvent.click(dialog.getByRole("button", { name: "Switch 2 agents" }));
-
-    const done = await screen.findByText(/^Switched 1 agent\./);
-    expect(done.textContent).toBe("Switched 1 agent. beta is busy: switch it when its run ends. ");
-    expect(within(done).getByRole("link", { name: "beta" }).getAttribute("href")).toBe("/console/agents/agt_b/settings");
-    expect(writes.filter(write => write.method === "PATCH").map(write => [write.path, write.body]).sort()).toEqual([
-      ["/console/v2/agents/agt_a/model", { model: "camelrun/default", expectedModel: "openai/gpt-5" }],
-      ["/console/v2/agents/agt_b/model", { model: "camelrun/default", expectedModel: "anthropic/claude-sonnet-4-5" }],
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Switch 451 agents to the account default?" }));
+    expect(await dialog.findByRole("button", { name: "Show the 451 agents" })).toBeTruthy();
+    expect(pages).toEqual([
+      "/console/v2/agents?limit=200&order=id",
+      "/console/v2/agents?limit=200&order=id&cursor=200",
+      "/console/v2/agents?limit=200&order=id&cursor=400",
     ]);
-    expect(screen.getByRole("button", { name: "Switch 2 to the default" })).toBeTruthy();
+    expect(dialog.getByText("scoped").closest("p")?.textContent).toBe("scoped keeps its model: it uses a model key set, whose keys may not cover the default. Switch it from its settings.");
+    fireEvent.click(dialog.getByRole("button", { name: "Switch 451 agents" }));
+
+    const done = await screen.findByText("Switched 449 agents to the default.");
+    const block = within(done.closest("[role=status]") as HTMLElement);
+    expect(block.getByText(/is busy: switch it when its run ends\.$/).textContent).toBe("beta is busy: switch it when its run ends.");
+    expect(block.getByText(/can't follow the default/).textContent).toBe("bot-7 can't follow the default: its model key set has no key for azure/gpt-6.1-terra.");
+    expect(block.getByRole("link", { name: "bot-7" }).getAttribute("href")).toBe("/console/agents/agt_007/settings");
+    expect(writes.filter(write => write.method === "PATCH")).toHaveLength(451);
+    expect(writes.find(write => write.path === "/console/v2/agents/agt_000/model")?.body).toEqual({ model: "camelrun/default", expectedModel: "openai/gpt-5" });
   });
 
-  it("goes back to the platform default with Save, saying when it applies", async () => {
-    const writes = renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5" });
+  it("names every key-set agent the switch leaves out, behind a fold", async () => {
+    renderDefault({ ...platform, agents: counts(0, 3, 2) }, {
+      agents: [agent("agt_a", "alpha", "openai/gpt-5"), agent("agt_s1", "scoped-one", "gemini/gemini-2.5-pro", "research"), agent("agt_s2", "scoped-two", "gemini/gemini-2.5-pro", "sales")],
+    });
+
+    expect(await screen.findByText("3 agents have a model of their own. 2 use model key sets, so they keep theirs.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Switch 1 to the default" }));
+    const dialog = within(await screen.findByRole("alertdialog", { name: "Switch alpha to the account default?" }));
+    expect(await dialog.findByText("2 agents in model key sets keep their model: those keys may not cover the default. Switch them from their settings.")).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Show the 2 in model key sets" }));
+    expect(dialog.getByRole("link", { name: "scoped-one" })).toBeTruthy();
+    expect(dialog.getByRole("link", { name: "scoped-two" })).toBeTruthy();
+  });
+
+  it("goes back to the platform default with Save, saying how many agents move", async () => {
+    const { writes } = renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5", agents: counts(3, 0) });
 
     await waitFor(() => expect(picker()?.textContent).toBe("openai/gpt-5"));
     fireEvent.click(picker()!);
     fireEvent.click(await screen.findByRole("option", { name: /^Platform default/ }));
-    expect(screen.getByRole("status").textContent).toBe("New agents use azure/gpt-6.1-terra from now on.");
+    expect(screen.getByRole("status").textContent).toBe("3 agents that follow the default switch to azure/gpt-6.1-terra at their next run.");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     expect(await screen.findByText("Saved. Agents that follow the default use it from their next run.")).toBeTruthy();
     expect(writes).toEqual([{ method: "PATCH", path: "/console/v2/settings", body: { defaultModel: null } }]);
     expect(picker()?.textContent).toBe("Platform default (azure/gpt-6.1-terra)");
-    // Nothing to switch: every listed agent follows the default.
-    expect(screen.queryByRole("button", { name: /^Switch/ })).toBeNull();
+    // Nothing to switch: every agent follows the default.
+    expect(screen.queryByRole("button", { name: /to the default$/ })).toBeNull();
   });
 
-  it("warns when the default can't run, and why", async () => {
-    renderDefault({ ...platform, defaultModel: "xai/grok", effectiveDefaultModel: "xai/grok", defaultModelAvailable: false, defaultModelUnavailableReason: "no_tenant_key" });
+  it("warns when the default can't run, offers its fix, and doesn't offer the switch", async () => {
+    renderDefault({ ...platform, defaultModel: "xai/grok", effectiveDefaultModel: "xai/grok", defaultModelAvailable: false, defaultModelUnavailableReason: "no_tenant_key", agents: counts(0, 4) });
 
     const warning = await screen.findByText(/needs your xAI key/);
     expect(warning.closest("p")?.textContent).toBe("xai/grok needs your xAI key, so agents that follow the default can't run. Add your xAI key or pick another model.");
-    // Nothing offers to move more agents onto it; the fix is one click away.
     expect(screen.queryByRole("button", { name: /to the default$/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Add xAI key" }));
     expect(await screen.findByRole("dialog", { name: "Add xAI key" })).toBeTruthy();
   });
 
-  it("says starter credit covers one model when the default is another", async () => {
-    renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5" }, {
-      me: { balanceUsd: 0, starterCreditUsd: 1, starterCreditModel: "azure/gpt-6-luna", defaultModel: "openai/gpt-5" },
-    });
+  it("on starter credit: names the model agents really run on, and the server's reason a default can't run", async () => {
+    renderDefault({ ...platform, effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" });
+    await waitFor(() => expect(picker()?.textContent).toBe("Starter credit's model (azure/gpt-6-luna)"));
+    expect(screen.getByRole("status").textContent).toBe("Your starter credit pays for azure/gpt-6-luna, so that's what agents that follow the default run on. Once you add credit, they move to azure/gpt-6.1-terra.");
+    cleanup();
 
+    renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5", starterCreditModel: "azure/gpt-6-luna", defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" });
     const warning = await screen.findByText(/only pays for/);
     expect(warning.closest("p")?.textContent).toBe("Your starter credit only pays for azure/gpt-6-luna. Agents that follow the default can't run on openai/gpt-5 until you add credit or a key.");
     expect(screen.getByRole("link", { name: "Add credit" }).getAttribute("href")).toBe("/console/settings/billing");

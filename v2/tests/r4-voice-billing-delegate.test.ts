@@ -815,7 +815,7 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   const { createCamelRunDelegateExtension } = await import("../worker/src/pi/extensions.ts");
 
   const initCalls: Array<Record<string, unknown>> = [];
-  const indexModelUpdates: Array<{ agentId: string; model: string; keyScope: string | null | undefined }> = [];
+  const indexWrites: Array<{ keyScope?: string | null }> = [];
 
   const definitions = new Map<string, { slug: string; config: Record<string, unknown> }>([
     ["def-with-scope", { slug: "def-with-scope", config: { model: "anthropic/claude-sonnet-4", keyScope: "org_def" } }],
@@ -829,9 +829,8 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
     async resolveAgent() {
       return null;
     },
-    async upsertAgentIndex() {},
-    async updateAgentModel(agentId: string, model: string, _rev: number, keyScope?: string | null) {
-      indexModelUpdates.push({ agentId, model, keyScope });
+    async upsertAgentIndex(entry: { keyScope?: string | null }) {
+      indexWrites.push(entry);
     },
   };
 
@@ -887,17 +886,17 @@ test("F5: delegated child agents inherit parent keyScope or definition keyScope 
   const delegateScoped = extScoped.tools.find((t) => t.name === "delegate")!;
   await delegateScoped.execute({ prompt: "work 1", key: "child-inherit" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
-  assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_parent");
+  assert.equal(indexWrites.at(-1)?.keyScope, "org_parent");
 
   // 2. Parent with keyScope="org_parent", definition specifies keyScope="org_def" -> uses "org_def"
   await delegateScoped.execute({ prompt: "work 2", key: "child-def-override", definition: "def-with-scope" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_def");
-  assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_def");
+  assert.equal(indexWrites.at(-1)?.keyScope, "org_def");
 
   // 3. Parent with keyScope="org_parent", definition omits keyScope -> inherits "org_parent"
   await delegateScoped.execute({ prompt: "work 3", key: "child-def-inherit", definition: "def-no-scope" }, fakeApi(), {} as never);
   assert.equal(initCalls.at(-1)?.keyScope, "org_parent");
-  assert.equal(indexModelUpdates.at(-1)?.keyScope, "org_parent");
+  assert.equal(indexWrites.at(-1)?.keyScope, "org_parent");
 
   // 4. Parent with keyScope=null, no definition -> keyScope is null
   const extUnscoped = createCamelRunDelegateExtension({ env, config: makeConfig(null) });

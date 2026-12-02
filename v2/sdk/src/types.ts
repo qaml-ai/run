@@ -44,6 +44,8 @@ export interface CreateTenantOptions extends CamelRunAdminOptions { name: string
 export interface CreatedTenant { tenantId: string; name: string; apiKey: string; balanceUsd: number; }
 
 export interface AccountSettings {
+  agents: { followDefault: number; ownModel: number; ownModelInKeySet: number };
+  starterCreditModel?: string;
   defaultModel: string | null;
   platformDefaultModel: string;
   effectiveDefaultModel: string;
@@ -243,6 +245,20 @@ export interface LatestRun {
   status: Exclude<RunStatus, "queued">;
   at: number;
   error?: { code: string; providerError?: string };
+}
+
+export interface ListAgentsOptions {
+  limit?: number;
+  cursor?: string;
+  prefix?: string;
+  definitionId?: string;
+  order?: "recent" | "id";
+}
+
+export interface AgentListPage {
+  agents: AgentSummary[];
+  nextCursor?: string;
+  total: number;
 }
 
 export interface AgentSummary {

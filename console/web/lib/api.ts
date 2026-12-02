@@ -236,7 +236,19 @@ export interface AccountSettings {
   effectiveDefaultModel: string;
   /** False when the default can't run now (a key removed, a model retired); missing if it couldn't be checked. */
   defaultModelAvailable?: boolean;
-  defaultModelUnavailableReason?: Model["unavailableReason"];
+  /** `starter_credit_only`: the account has only starter credit, which pays for another model, and no key of its own. */
+  defaultModelUnavailableReason?: Model["unavailableReason"] | "starter_credit_only";
+  /** Set while the account has only starter credit: the one model it pays for. */
+  starterCreditModel?: string;
+  /** Every agent of the account, counted on the server (no cap): following the default, or with a model of its own. */
+  agents?: { followDefault: number; ownModel: number; ownModelInKeySet: number };
+}
+
+/** `GET /v2/agents?limit=&cursor=&order=id`: one page of every agent, walked to the end with `nextCursor`. */
+export interface AgentPage {
+  agents: AgentSummary[];
+  nextCursor?: string;
+  total: number;
 }
 
 /** `GET /v2/agents`. `failures24h` counts every agent, not only the 200 listed; missing from older servers. */

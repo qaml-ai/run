@@ -10,9 +10,10 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { ApiError, type AgentDetail, type BuiltinSuite } from "@/lib/api";
+import { ApiError, useApi, type AgentDetail, type BuiltinSuite, type Model } from "@/lib/api";
 import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
+import { providerName } from "@/lib/providers";
 import { Link } from "@/lib/router";
 import { unlistedTools } from "@/lib/tools";
 import { cn } from "@/lib/utils";
@@ -83,6 +84,13 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   const [saved, setSaved] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const accountDefault = useAccountDefault();
+  // An agent in a model key set calls providers with that set's keys only: its picker shows what the set can run, and
+  // the account default isn't offered when the set has no key for it.
+  const scope = agent.keyScope ?? null;
+  const scopedModels = useApi<Model[]>(scope ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(scope)}` : undefined).data;
+  const defaultInScope = scope && accountDefault ? scopedModels?.find(entry => entry.id === accountDefault) : undefined;
+  const defaultBlocked = !!defaultInScope && !defaultInScope.available;
+  const blockedProvider = accountDefault ? providerName(accountDefault.split("/")[0] ?? "") : "";
   useEffect(() => {
     if (!saved) return;
     const timer = setTimeout(() => setSaved(false), 4_000);
@@ -163,7 +171,13 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 id="settings-model"
                 value={model}
                 onChange={value => set({ model: value })}
-                defaultOption={{ label: "Account default", model: accountDefault, value: FOLLOW_DEFAULT }}
+                models={scope ? scopedModels : undefined}
+                defaultOption={{
+                  label: "Account default",
+                  model: accountDefault,
+                  value: FOLLOW_DEFAULT,
+                  ...(defaultBlocked && model !== FOLLOW_DEFAULT ? { disabled: true, note: `Needs a ${blockedProvider} key in ${scope}` } : {}),
+                }}
                 placeholder="Pick a model"
                 clearable={false}
                 aria-invalid={problems.model ? true : undefined}
@@ -171,10 +185,22 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
             </div>
             {problems.model ? (
               <p role="alert" className="text-destructive mt-2 text-xs/4">{problems.model}</p>
+            ) : model === FOLLOW_DEFAULT && defaultBlocked ? (
+              <p className="text-foreground mt-2 text-xs/4">
+                Follows the account default, but its model key set <span className="font-mono">{scope}</span> has no {blockedProvider} key,
+                so its runs fail. Pick a model it can run, or add the key in{" "}
+                <Link to="settings/models" className="underline underline-offset-4">Models</Link>.
+              </p>
             ) : model === FOLLOW_DEFAULT ? (
               <p className="text-muted-foreground mt-2 text-xs/4">
                 Follows the account default. Change it in{" "}
                 <Link to="settings/models" className="text-foreground underline underline-offset-4">Models</Link>.
+              </p>
+            ) : defaultBlocked ? (
+              // Not offered: it would be refused.
+              <p className="text-muted-foreground mt-2 text-xs/4">
+                Has a model of its own. Its model key set <span className="font-mono">{scope}</span> has no {blockedProvider} key, so it
+                can't use the account default (<span className="font-mono">{accountDefault}</span>).
               </p>
             ) : (
               // A quiet way back to the default for an agent with a model of its own.

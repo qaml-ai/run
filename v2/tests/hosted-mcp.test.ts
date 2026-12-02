@@ -1277,11 +1277,13 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(deleted.isError, false);
   assert.equal(deleted.json().deleted, true);
 
-  const follower = await callTenantTool("upsert_agent", { key: "mcp-default-follower" });
+  const follower = await callTenantTool("upsert_agent", { key: "mcp-default-follower", keyScope: "mcp-keys" });
   assert.equal(follower.isError, false);
   assert.equal(follower.json().model, "camelrun/default");
   const followerState = await callTenantTool("get_agent", { agent: "mcp-default-follower" });
   assert.equal(followerState.json().model, "camelrun/default");
+  const followers = await callTenantTool("list_agents", { prefix: "mcp-default-follower" });
+  assert.equal(followers.json().agents[0].keyScope, "mcp-keys");
 });
 
 test("v2 ingress routes /mcp, /v2/mcp, /v2/agents/:id/mcp, and protected-resource metadata directly to V2", async (t) => {

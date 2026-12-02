@@ -1258,6 +1258,10 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
 
     await camel.settings.update({ defaultModel: "mock/first" });
     assert.equal((await patchModel("mock/sol", apiKey, "camelrun/default")).body.model, "camelrun/default");
+    assert.deepEqual((await camel.settings.get()).agents, { followDefault: 1, ownModel: 0, ownModelInKeySet: 0 });
+    const page = await camel.agents.list({ order: "id", limit: 1 });
+    assert.equal(page.total, 1);
+    assert.equal(page.agents[0]?.model, "camelrun/default");
     const first = await agent.run('Pause [CALL:ask_human {"question":"Continue?"}]');
     assert.equal(first.status, "input_required");
     const next = await agent.submit("next", { idempotencyKey: "new-default", supersedeInputs: false });
