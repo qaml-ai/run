@@ -446,7 +446,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
    * A subagent's new events since the last read, as steps placed in time: subagent.created (once it has its first
    * task), its new turns, its new history, and its turns' status changes. Its steering runs fold into their turns.
    */
-  const childSteps = async (t: ChildTrack): Promise<Step[]> => {
+  const childSteps = async (t: ChildTrack): Promise<{ steps: Step[]; commit: () => void }> => {
     const runs = await t.src.readRuns();
     learnChild(t, runs);
     const messages: HistoryMessage[] = [];
@@ -460,27 +460,35 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       if (h.messages.length < 200) break;
     }
     const steps: Step[] = [];
+    // Nothing of the track changes until `commit`: a read that fails later in the same re-read (another child's, the
+    // child list) leaves this batch to be read again, not skipped.
+    const status = new Map(t.turnStatus);
+    let announced = t.announced;
+    const commit = () => {
+      t.announced = announced;
+      t.cursor = cursor;
+      t.turnStatus = status;
+    };
     let announce: Step | null = null;
-    if (!t.announced) {
+    if (!announced) {
       // Recorded before its run starts: announced once its task is written (or its run ended without one).
-      if (messages.length === 0 && !runs.some((r) => TERMINAL_RUN.has(r.status))) return steps;
+      if (messages.length === 0 && !runs.some((r) => TERMINAL_RUN.has(r.status))) return { steps, commit: () => {} };
       const firstMsg = messages[0];
       const first =
         firstMsg && firstMsg.role === "user"
           ? { text: typeof firstMsg.content.text === "string" ? firstMsg.content.text : "", at: firstMsg.createdAt }
           : { text: "", at: Math.min(...runs.map((r) => r.startedAt), Date.now()) };
-      t.announced = true;
+      announced = true;
       const subagent = deps.subagents!.render(t.row, first);
       announce = { at: first.at, run: () => write({ type: "agent.session.subagent.created", subagent }) };
       steps.push(announce);
     }
-    t.cursor = cursor;
     const sorted = [...runs].sort((a, b) => a.startedAt - b.startedAt);
     for (const r of sorted) {
-      if (t.turnStatus.has(r.id) || t.aliases.has(r.id)) continue;
+      if (status.has(r.id) || t.aliases.has(r.id)) continue;
       const turn = turnFromRun(r, deps.sessionId, t.row.id, t.row.id);
       const started = r.status !== "queued";
-      t.turnStatus.set(r.id, started ? "running" : "queued");
+      status.set(r.id, started ? "running" : "queued");
       steps.push({
         at: r.startedAt,
         run: () => {
@@ -499,9 +507,9 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       });
     }
     for (const r of sorted) {
-      const prev = t.turnStatus.get(r.id);
+      const prev = status.get(r.id);
       if (prev === undefined || prev === r.status || t.aliases.has(r.id)) continue;
-      t.turnStatus.set(r.id, r.status);
+      status.set(r.id, r.status);
       const turn = turnFromRun(r, deps.sessionId, t.row.id, t.row.id);
       if (r.status === "running" && prev === "queued") {
         steps.push({ at: r.startedAt, run: () => write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: r.id, turn }) });
@@ -517,14 +525,14 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     }
     // The subagent exists before anything it does.
     if (announce) announce.at = Math.min(...steps.map((x) => x.at));
-    return steps;
+    return { steps, commit };
   };
 
   /** The subagents' steps since the last read; children that are idle and unchanged are not read. */
-  const subagentSteps = async (): Promise<Step[][]> => {
+  const subagentSteps = async (): Promise<{ steps: Step[]; commit: () => void }[]> => {
     if (!deps.subagents) return [];
     const rows = await deps.subagents.list();
-    const out: Step[][] = [];
+    const out: { steps: Step[]; commit: () => void }[] = [];
     for (const row of rows) {
       let t = children.get(row.id);
       if (!t) t = newChild(row, false);
@@ -539,8 +547,8 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         continue;
       }
       if (childActive(t) || !t.announced) attachChild(t);
-      t.dirty = false;
-      out.push(await childSteps(t));
+      const read = await childSteps(t);
+      out.push({ steps: read.steps, commit: () => { t.dirty = false; read.commit(); } });
     }
     return out;
   };
@@ -584,16 +592,23 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       }
     }
     // New history, the session agent's and its subagents', in time order.
+    // The cursors move only once every read of this batch succeeded, just before its events go out: a read that
+    // throws (the child list, a child's history) leaves the whole batch, the session agent's answer included, for the
+    // next re-read.
     const rootSteps: Step[] = [];
+    let rootCursor = cursor;
     for (let page = 0; page < 20; page++) {
-      const h = await deps.readHistory({ after: cursor, limit: 200 });
+      const h = await deps.readHistory({ after: rootCursor, limit: 200 });
       for (const m of h.messages) {
-        cursor = Math.max(cursor, m.seq);
+        rootCursor = Math.max(rootCursor, m.seq);
         rootSteps.push({ at: m.createdAt, run: () => rootMessage(m) });
       }
       if (h.messages.length < 200) break;
     }
-    for (const step of mergeSteps([rootSteps, ...(await subagentSteps())])) step.run();
+    const childReads = await subagentSteps();
+    cursor = rootCursor;
+    for (const read of childReads) read.commit();
+    for (const step of mergeSteps([rootSteps, ...childReads.map((r) => r.steps)])) step.run();
     // Function calls the client can answer now.
     let newActions = false;
     for (const p of state.pending) {

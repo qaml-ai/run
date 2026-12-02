@@ -637,16 +637,33 @@ export function renderSession(doc: SessionDoc, state: StreamState): Json {
   };
 }
 
-/** Records the cost of ended turns, so `spend_control.consumed` survives camelRun's 64-run window. */
+/**
+ * Records the cost of ended turns, so `spend_control.consumed` survives camelRun's 64-run window. `doc` can be a copy
+ * read long ago (an open event stream holds one for up to 30 minutes), so the costs are merged by run id into the
+ * session as TenantDO holds it now, and only `costs` changes: a spend-limit, metadata or tool-result update made since
+ * stays. A cost already recorded is never counted again.
+ */
 async function settleCosts(ctx: Ctx, doc: SessionDoc, state: StreamState): Promise<void> {
-  let changed = false;
-  for (const r of state.runs) {
-    if ((r.status === "completed" || r.status === "failed" || r.status === "cancelled") && doc.costs[r.id] === undefined) {
-      doc.costs[r.id] = r.usage?.costUsd ?? 0;
-      changed = true;
+  const ended = state.runs.filter((r) => r.status === "completed" || r.status === "failed" || r.status === "cancelled");
+  if (!ended.some((r) => doc.costs[r.id] === undefined)) return;
+  try {
+    const current = (await docGet(ctx, KIND_SESSION, doc.id)) as SessionDoc | null;
+    // A session deleted meanwhile stays deleted.
+    if (!current) return;
+    let changed = false;
+    for (const r of ended) {
+      if (current.costs[r.id] === undefined) {
+        current.costs[r.id] = r.usage?.costUsd ?? 0;
+        changed = true;
+      }
     }
+    if (changed) await saveSession(ctx, current);
+    // The caller's copy learns the costs too, so what it renders next counts them.
+    doc.costs = { ...current.costs };
+  } catch (err) {
+    // Not fatal to a read: the next read settles again (the runs are still in the window).
+    console.warn(JSON.stringify({ event: "oai_settle_costs_failed", sessionId: doc.id, error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300) }));
   }
-  if (changed) await saveSession(ctx, doc).catch(() => {});
 }
 
 async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean, strictVaults = true): Promise<{ id: string }> {
@@ -1846,10 +1863,21 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       if (m?.[1] && v[0] !== undefined) metaFilter[m[1]] = v[0];
     }
     const filters = Object.entries(metaFilter);
+    if (filters.length === 0) {
+      // Unfiltered: one storage page of exactly `limit`, and its continuation is `has_more`.
+      const page = await docList(ctx, KIND_SESSION, { ...q, parent: agentId });
+      const out: Json[] = [];
+      for (const d of page.docs) out.push(renderSession(d as SessionDoc, await readState(ctx, d as SessionDoc)));
+      return json(listOf(out, page.hasMore));
+    }
+    // Filtered by metadata: scan storage pages of 100 until `limit` matches, then look ahead for one more match before
+    // calling the page final. The scan reads at most 20 storage pages (2,000 sessions) per request; when it stops
+    // there with storage left, `has_more` is true (the next page continues after the last session returned).
     const out: Json[] = [];
     let after = q.after;
     let hasMore = false;
-    for (let scan = 0; scan < 20 && out.length < q.limit; scan++) {
+    let exhausted = false;
+    scan: for (let scan = 0; scan < 20; scan++) {
       const page = await docList(ctx, KIND_SESSION, { ...q, after, parent: agentId, limit: 100 });
       for (const d of page.docs) {
         const doc = d as SessionDoc;
@@ -1857,15 +1885,16 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
         if (filters.some(([k, v]) => doc.metadata[k] !== v)) continue;
         if (out.length >= q.limit) {
           hasMore = true;
-          break;
+          break scan;
         }
         out.push(renderSession(doc, await readState(ctx, doc)));
       }
-      if (hasMore || !page.hasMore) {
-        hasMore = hasMore || (page.hasMore && out.length >= q.limit);
+      if (!page.hasMore) {
+        exhausted = true;
         break;
       }
     }
+    if (!hasMore && !exhausted && out.length > 0) hasMore = true;
     return json(listOf(out, hasMore));
   }));
   app.get("/agents/sessions/:id", h(async (ctx, c) => {

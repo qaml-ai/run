@@ -384,3 +384,42 @@ describe("OpenAI Agents stream: a delta behind the history", () => {
     assert.ok(!events.some((ev) => ev.type === "agent.session.turn.output_text.delta"));
   });
 });
+
+describe("OpenAI Agents stream: a failed read keeps its batch (#1446)", () => {
+  it("sends the session agent's answer before turn.completed when the child-list read fails once after the history read", async () => {
+    const s = delegatingSession();
+    let lists = 0;
+    const list = s.deps.subagents!.list;
+    // The baseline's list succeeds; the first re-read's fails after the root history (with the answer) was read.
+    s.deps.subagents!.list = async () => {
+      lists++;
+      if (lists === 2) throw new Error("AgentDO listChildAgents: network connection lost");
+      return list();
+    };
+    const controller = new AbortController();
+    const res = await sessionEventStream(s.deps, {
+      signal: controller.signal,
+      endWhenIdle: true,
+      maxMs: 20_000,
+      // No live text deltas (no socket): the answer can only come from the history.
+      start: async () => {
+        s.root.history = [
+          { seq: 1, runId: ROOT_RUN, role: "user", content: { text: "Say hi." }, createdAt: 1_000 },
+          { seq: 2, runId: ROOT_RUN, role: "assistant", content: { text: "hi" }, createdAt: 1_100 },
+        ];
+        s.root.runs = [run(ROOT_RUN, 1_000, 1_200, "completed")];
+      },
+    });
+    const reader = res.body!.getReader();
+    const events: Array<Record<string, any>> = [];
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    assert.ok(lists >= 3, "the failed read was retried");
+    const answers = events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.item?.role === "assistant");
+    assert.equal(answers.length, 1, JSON.stringify(events.map((e) => e.type)));
+    assert.equal(answers[0]!.item.content[0].text, "hi");
+    const completed = events.findIndex((ev) => ev.type === "agent.session.turn.completed");
+    assert.ok(completed > events.indexOf(answers[0]!), "the answer goes out before turn.completed");
+    assert.equal(events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.item?.role === "user").length, 1, "nothing is sent twice");
+  });
+});

@@ -76,7 +76,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST/GET /agents`, `GET/POST/DELETE /agents/{id}` | Supported | Cursor pages (`after`, `limit` ≤ 100, `order`) |
 | `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with `inline` and `file_id` `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded), `vault_ids` (see Vaults). `review: auto_review` is 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
-| `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
+| `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters. `has_more` is true exactly when another session follows (see Pages) |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`, `vault_ids` (replaces them; `null` or `[]` clears). Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
 | `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call (text, or `input_text` and `input_image` parts). `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
 | `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
@@ -146,6 +146,10 @@ does, read from the child agent as the session's own events are (its runs, its h
 - **Order.** Within one read, the session agent's new history and its subagents' events go out in time order: the
   `create_subagent_call`, then `subagent.created`, the subagent's turn, and the `agent_message` with its answer after
   that turn ends.
+- **A failed read loses nothing.** The stream moves its history cursors (the session agent's and each subagent's) and
+  its turn state only after every read of a batch succeeded, just before that batch's events go out. A read that
+  fails (listing the children, a child's runs or history) leaves the whole batch, the session agent's answer
+  included, for the next read (at most 2 s later), so `finalResult()` still gets the answer before `turn.completed`.
 - **The SDK's helpers are unaffected.** `sessions.stream` and `finalResult()` follow the first turn with
   `subagent_id: null` (the root turn) and ignore subagent turns, as at OpenAI ("Subagent turn events do not end the
   stream"). Subagents call camelRun builtins only, so their turns have no `function_call` items for `toolHandlers`.
@@ -537,6 +541,11 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   `agent.session.turn.item.done`. A session object whose `required_actions` contains anything but handled function
   calls ends it with `requires_action`.
 - Pages are `{ object: "list", data, first_id, last_id, has_more }`, and the next page uses `after=<last id>`.
+  `GET /agents/sessions` without a metadata filter reads one storage page of `limit` and passes its continuation on.
+  With `metadata[key]=value` it scans stored sessions 100 at a time and, once `limit` match, looks ahead for one more
+  match before it answers `has_more: false`. One request scans at most 2,000 sessions: when it stops there with
+  sessions left, `has_more` is true and the next page continues the scan. Limit: if those 2,000 hold no match at all,
+  the page is empty with `has_more: false` (an empty page has no `last_id` to continue from).
 
 ## Gaps
 
@@ -551,7 +560,11 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   - The stream reads history from where it opened, but polls every 2 s besides following the live WebSocket.
   - When a stream opens during a turn longer than 200 history messages, item positions in that turn can be off.
 - **Usage covers recent runs only.** `usage` and turn usage come from camelRun's last 64 runs. `spend_control.consumed`
-  also adds the cost of turns the facade saw end.
+  also adds the cost of turns the facade saw end. A read (or an open event stream) that sees a turn end records its
+  cost by run id into the session as TenantDO holds it at that moment, changing only `costs`: a `spend_control`,
+  `metadata` or tool-result idempotency update made while a stream was open stays, and a cost is never counted twice.
+  The record is a read then a write of the session document, not one atomic step, so an update landing in the same
+  few milliseconds can still be overwritten (it then shows its old value; nothing else is lost).
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
