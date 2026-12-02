@@ -138,6 +138,12 @@ Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs f
 Any `openrouter/<id>` model can be named, including ids not in `GET /v2/models`. Platform-credit runs bill the cost
 OpenRouter reports for the call, else tokens at OpenRouter's published price (cached 6h, stale copy served if the
 refresh fails). With no known price the run fails with `400 model_price_unknown`; BYOK runs are unaffected.
+While an earlier call's cost on such a model could not be read from OpenRouter, a platform-credit run on it (started,
+queued or scheduled) fails with `model_cost_unresolved` before any provider call, as `POST /v2/runs` does; runs on the
+tenant's own key go ahead. A run keeps the payer it started with: a run that waited for an answer or recovered after a
+restart finishes on platform credentials if it started on them, even when the tenant added its own key meanwhile (the
+next run uses that key). Usage the provider reports on a response it then fails (Azure's `content_filter`) is billed,
+in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's key the platform model charge is $0.
 
 - `PUT /v2/agents/:key` (`upsert`):
   ```json
@@ -432,7 +438,7 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent.
 - `POST /v2/decisions`: `{ input, choices: ["billing", "technical", "spam"], instructions?, model? }` -> `{ choice, confidence, scores, costUsd }`.
-  Also `{ state, questions }` and `{ items }` (structured). `model` is used exactly; without one it is
+  Also `{ state, questions }` and `{ items }` (structured; a batch settles as one charge whose `/v2/usage` `responses` is the number of items the model answered, an answer that then fails validation included). `model` is used exactly; without one it is
   `typesafe/jev-1.14` (canonical `openrouter/typesafe/jev-1.14`), on OpenRouter's System One API, billed OpenRouter's
   reported cost (list price $0.042 per million input tokens). No OpenRouter key: `missing_provider_key`. A question left
   without a usable answer: `502 decision_answer_missing`. Other hosts are named by the id: `cloudflare/typesafe/jev-1.14.0`,

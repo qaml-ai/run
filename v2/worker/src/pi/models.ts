@@ -1416,6 +1416,14 @@ export function wrapStreamsWithOverrides(
       let reasoningRetried = false;
       let reasoningRetryError: string | undefined;
       let originRetries = 0;
+      // MONEY: usage a refused attempt reported (an image the provider's filter rejected after reading the request)
+      // rides on the response that ends the call, so the billing hook meters both attempts, once (#1441).
+      let carried: Usage | undefined;
+      const withCarried = (...messages: Array<AssistantMessage | undefined>) => {
+        if (!carried) return;
+        for (const msg of new Set(messages)) if (msg) msg.usage = addUsage(msg.usage, carried);
+        carried = undefined;
+      };
       let attemptModel = model;
       let attemptOptions = options;
       try {
@@ -1531,6 +1539,7 @@ export function wrapStreamsWithOverrides(
             if (willRetry) {
               retryReason = errMsg;
               held.length = 0;
+              if (hasReportedUsage(failure.error)) carried = addUsage(carried, failure.error.usage);
               attempt++;
               continue;
             }
@@ -1543,6 +1552,7 @@ export function wrapStreamsWithOverrides(
                 error: scrubProviderError(errMsg),
               }));
             }
+            withCarried(failure.error);
             flushHeld();
             out.push(failure);
             out.end(failure.error);
@@ -1577,6 +1587,7 @@ export function wrapStreamsWithOverrides(
               ];
             }
           }
+          withCarried(done?.message, finalMsg);
           flushHeld();
           if (done) out.push(done);
           out.end(finalMsg);
@@ -1585,6 +1596,7 @@ export function wrapStreamsWithOverrides(
       } catch (err) {
         const failure = errorEvent(err);
         if (!options?.signal?.aborted) logError(failure.error.errorMessage ?? "", false);
+        withCarried(failure.error);
         flushHeld();
         out.push(failure);
         out.end(failure.error);
@@ -2734,23 +2746,73 @@ export interface StreamPiModelRequest {
   promptCacheKey?: string;
   signal?: AbortSignal;
   prefetchedCredentials?: Record<string, ProviderCredentials | null>;
+  /** The call's correlation id in model error analytics (a stateless run's id, a decision's id). */
+  runId?: string;
+}
+
+/** What one provider response used, for billing. */
+export interface MeteredResponse {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
+  costUsd: number;
+  /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
+  costPending?: { generationId: string | null };
+  costUnknown?: true;
+  message: AssistantMessage;
 }
 
 export type PiModelStreamChunk =
   | Exclude<ModelStreamChunk, { type: "done" }>
-  | {
-      type: "done";
-      inputTokens: number;
-      outputTokens: number;
-      stopReason: string;
-      cacheReadTokens?: number;
-      /** Platform-credit USD for this response known now (responseCost); the caller bills 0 for BYOK. */
-      costUsd: number;
-      /** Read from OpenRouter afterwards: the caller owes it with owePendingModelCost (platform credits only). */
-      costPending?: { generationId: string | null };
-      costUnknown?: true;
-      message: AssistantMessage;
-    };
+  | ({ type: "done"; stopReason: string } & MeteredResponse)
+  /**
+   * A response that failed after the provider reported usage (Azure's `content_filter`, a cut-off stream): bill it,
+   * then the stream throws the error (#1441). Never sent for a response without usage.
+   */
+  | ({ type: "metered" } & MeteredResponse);
+
+/** `a` plus `b`, tokens and cost; `a` may be missing. */
+function addUsage(a: Usage | undefined, b: Usage): Usage {
+  if (!a) return JSON.parse(JSON.stringify(b)) as Usage;
+  return {
+    ...a,
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    totalTokens: a.totalTokens + b.totalTokens,
+    cost: {
+      input: a.cost.input + b.cost.input,
+      output: a.cost.output + b.cost.output,
+      cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+      cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+      total: a.cost.total + b.cost.total,
+    },
+  };
+}
+
+function meteredResponse(ref: { provider: string; modelId: string }, message: AssistantMessage): MeteredResponse {
+  const uncachedInput = message.usage?.input ?? 0;
+  const cacheReadTokens = message.usage?.cacheRead ?? 0;
+  const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
+  const cost = responseCost(`${ref.provider}/${ref.modelId}`, message);
+  return {
+    inputTokens: uncachedInput + cacheReadTokens + cacheWriteTokens,
+    outputTokens: message.usage?.output ?? 0,
+    cacheReadTokens,
+    costUsd: cost.costUsd,
+    ...(cost.pending ? { costPending: cost.pending } : {}),
+    ...(cost.unknown ? { costUnknown: true as const } : {}),
+    message,
+  };
+}
+
+/** Whether a failed response carries usage the provider will bill. */
+function hasReportedUsage(message: AssistantMessage | undefined): message is AssistantMessage {
+  const u = message?.usage;
+  return Boolean(u && (u.input > 0 || u.output > 0 || u.cacheRead > 0 || u.cacheWrite > 0 || (u.cost?.total ?? 0) > 0));
+}
 
 /** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
 function modelApiError(raw: string | undefined): ApiError {
@@ -2768,6 +2830,7 @@ export async function* streamPiModel(
     agentId: req.agentId,
     definitionSlug: req.definitionSlug,
     getBillingMode: () => req.billingMode ?? "",
+    getRunId: () => req.runId,
     keyScope: req.keyScope ?? null,
     rawModel: req.model,
     prefetchedCredentials: req.prefetchedCredentials,
@@ -2852,6 +2915,8 @@ export async function* streamPiModel(
     } else if (ev.type === "done") {
       finalMessage = ev.message;
     } else if (ev.type === "error") {
+      // MONEY: usage the provider reported on a failed response is billed before the error (#1441).
+      if (hasReportedUsage(ev.error)) yield { type: "metered", ...meteredResponse(ref, ev.error) };
       if (req.signal?.aborted) {
         throw req.signal.reason instanceof Error
           ? req.signal.reason
@@ -2865,6 +2930,7 @@ export async function* streamPiModel(
     finalMessage = await eventStream.result();
   }
   if (finalMessage.stopReason === "error" || finalMessage.stopReason === "aborted") {
+    if (hasReportedUsage(finalMessage)) yield { type: "metered", ...meteredResponse(ref, finalMessage) };
     if (req.signal?.aborted) {
       throw req.signal.reason instanceof Error
         ? req.signal.reason
@@ -2873,28 +2939,7 @@ export async function* streamPiModel(
     throw modelApiError(finalMessage.errorMessage);
   }
 
-  const uncachedInput = finalMessage.usage?.input ?? 0;
-  const cacheReadTokens = finalMessage.usage?.cacheRead ?? 0;
-  const cacheWriteTokens = finalMessage.usage?.cacheWrite ?? 0;
-  const inputTokens = uncachedInput + cacheReadTokens + cacheWriteTokens;
-  const outputTokens = finalMessage.usage?.output ?? 0;
-
-  yield {
-    type: "done",
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    stopReason: finalMessage.stopReason,
-    ...(() => {
-      const cost = responseCost(`${ref.provider}/${ref.modelId}`, finalMessage);
-      return {
-        costUsd: cost.costUsd,
-        ...(cost.pending ? { costPending: cost.pending } : {}),
-        ...(cost.unknown ? { costUnknown: true as const } : {}),
-      };
-    })(),
-    message: finalMessage,
-  };
+  yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };
 }
 
 export async function completePiModel(

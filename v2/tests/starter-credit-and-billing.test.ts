@@ -1365,3 +1365,166 @@ test("standalone compaction settles the Terra request and its original key after
     });
   }
 });
+
+// ---- #1441: the payer, usage and identity of each model call ----
+
+/** Azure's answer when its content filter stops a response it already billed. */
+function azureFiltered(inputTokens = 100, outputTokens = 5) {
+  const events = [
+    { type: "response.created", response: { id: "r", status: "in_progress" } },
+    { type: "response.incomplete", response: { id: "r", status: "incomplete", incomplete_details: { reason: "content_filter" }, usage: { input_tokens: inputTokens, output_tokens: outputTokens } } },
+  ];
+  return new Response(events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+}
+
+/** An Azure answer whose text streams as deltas (what `streamPiModel` callers read). */
+function azureText(text: string, inputTokens: number, outputTokens = 20) {
+  const message = { type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+  const events = [
+    { type: "response.output_item.added", output_index: 0, item: { ...message, status: "in_progress", content: [] } },
+    { type: "response.content_part.added", item_id: "m", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+    { type: "response.output_text.delta", item_id: "m", output_index: 0, content_index: 0, delta: text },
+    { type: "response.output_item.done", output_index: 0, item: message },
+    { type: "response.completed", response: { id: "r", status: "completed", usage: { input_tokens: inputTokens, output_tokens: outputTokens } } },
+  ];
+  return new Response(events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+}
+
+test("a resumed run keeps the payer it started with; the next run uses a key added meanwhile (#1441)", async t => {
+  for (const c of [
+    { name: "openai", model: "openai/gpt-5.5", platformHost: "api.openai.com", provider: "openai" },
+    // The tenant's key is saved under an alias the openai provider also reads.
+    { name: "openai alias", model: "openai/gpt-5.5", platformHost: "api.openai.com", provider: "openai-responses" },
+  ]) {
+    await t.test(c.name, async t => {
+      const { tenant, env } = await setup(t, 5);
+      env.VAULT_SECRET = "payer-resume-vault";
+      const state = objectState(t);
+      const agent = new AgentDO(state.ctx, env);
+      await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: c.model, builtins: ["human"] });
+      const hosts: string[] = [];
+      let calls = 0;
+      t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = new Request(input, init);
+        hosts.push(new URL(req.url).hostname);
+        const item = ++calls === 1
+          ? { type: "function_call", id: "fc_1", call_id: "ask1", name: "ask_human", arguments: '{"question":"Continue?"}' }
+          : { type: "message", id: "m", role: "assistant", status: "completed", content: [{ type: "output_text", text: "done" }] };
+        return azureResponse(item);
+      });
+      const parked = await agent.startRun({ prompt: "Ask me", wait: true });
+      assert.equal(parked.status, "input_required", JSON.stringify(parked.error));
+      assert.notEqual(parked.usage.byok, true);
+      // While it waits, the tenant adds its own key.
+      await tenant.setProviderSecret(c.provider, "tenant-fixture", "https://tenant.example.test", undefined, { apiStyle: "openai-responses" });
+      const before = await tenant.getBillingSummary();
+      const resumed = await agent.respondToInput(parked.inputs[0]!.id, { answer: "yes", wait: true });
+      assert.equal(resumed.status, "completed", JSON.stringify(resumed.error));
+      await state.drain();
+      assert.deepEqual(hosts, [c.platformHost, c.platformHost], "the resumed call went to the platform's endpoint");
+      assert.notEqual(resumed.usage.byok, true);
+      const after = await tenant.getBillingSummary();
+      assert.ok(after.monthSpendUsd > before.monthSpendUsd, "and was debited to platform credit");
+
+      calls = 1;
+      const next = await agent.startRun({ prompt: "Again", wait: true });
+      assert.equal(next.status, "completed", JSON.stringify(next.error));
+      assert.equal(hosts.at(-1), "tenant.example.test", "the next run uses the tenant's key");
+      assert.equal(next.usage.byok, true);
+      await state.drain();
+    });
+  }
+});
+
+test("a platform-funded run on a model with an unresolved cost fails before any provider call (#1441)", async t => {
+  const { tenant, env } = await setup(t, 5);
+  seedOpenRouterPrices({});
+  t.after(resetOpenRouterPriceCache);
+  env.OPENROUTER_API_KEY = "sk-or-platform";
+  env.VAULT_SECRET = "unresolved-cost-vault";
+  const router = "openrouter/openrouter/auto";
+  // An earlier call with no generation id: unresolved at once.
+  await tenant.owePendingCost({ refId: "cost:earlier", model: router, generationId: null });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    // Not retryable: the tenant-key run fails at once, after reaching the provider.
+    return Response.json({ error: { message: "bad request", type: "invalid_request_error" } }, { status: 400 });
+  });
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: router });
+  const immediate = await agent.startRun({ prompt: "Hello", wait: true });
+  assert.equal(immediate.error?.code, "model_cost_unresolved", JSON.stringify(immediate));
+  // Queued behind another run: refused when it starts.
+  const first = await agent.startRun({ prompt: "one", wait: false });
+  const queued = await agent.startRun({ prompt: "two", wait: true });
+  assert.equal(queued.error?.code, "model_cost_unresolved", JSON.stringify(queued));
+  assert.equal((await agent.getRun(first.id)).error?.code, "model_cost_unresolved");
+  assert.equal(calls, 0, "no provider call");
+  // With the tenant's own key the run is not paid by camelRun: it goes ahead.
+  await tenant.setProviderSecret("openrouter", "tenant-or-key");
+  const byok = await agent.startRun({ prompt: "Hello", wait: true });
+  assert.notEqual(byok.error?.code, "model_cost_unresolved", JSON.stringify(byok));
+  assert.ok(calls > 0, "the tenant-key run reached the provider");
+  await state.drain();
+});
+
+test("usage the provider reports on a filtered response is billed: stateless runs and both decision forms (#1441)", async t => {
+  const { tenant, env } = await setup(t, 5);
+  t.mock.method(globalThis, "fetch", async () => azureFiltered(100, 5));
+  const settled: Array<{ refId: string; inputTokens: number; outputTokens: number; costUsd: number; byok?: boolean }> = [];
+  const settleUsage = tenant.settleUsage.bind(tenant);
+  t.mock.method(tenant, "settleUsage", async (input: Parameters<typeof settleUsage>[0]) => {
+    settled.push(input);
+    return settleUsage(input);
+  });
+  const model = STARTER_CREDIT_MODEL;
+  await assert.rejects(() => executeStatelessRun(env, "test", { model, input: "hello" }));
+  await assert.rejects(() => runDecisionClassifier(env, "test", { model, input: "hello", choices: ["yes", "no"] }));
+  await assert.rejects(() => runDecisionClassifier(env, "test", { model, state: "hello", questions: { spam: { type: "noul", instructions: "Spam?" } } } as never));
+  assert.deepEqual(settled.map((s) => s.refId.split(":")[0]), ["srun", "dec", "dec"]);
+  for (const s of settled) {
+    assert.equal(s.inputTokens, 100, JSON.stringify(s));
+    assert.equal(s.outputTokens, 5, JSON.stringify(s));
+    assert.ok(s.costUsd > 0, "platform credit pays the platform's call");
+  }
+
+  // On the tenant's key the provider is paid by the tenant: no platform model charge.
+  env.VAULT_SECRET = "filtered-usage-vault";
+  await tenant.setProviderSecret("openai", "tenant-fixture", "https://tenant.example.test", undefined, { apiStyle: "openai-responses" });
+  settled.length = 0;
+  await assert.rejects(() => executeStatelessRun(env, "test", { model: "openai/gpt-5.5", input: "hello" }));
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0]!.costUsd, 0);
+  assert.equal(settled[0]!.byok, true);
+  assert.equal(settled[0]!.inputTokens, 100);
+});
+
+test("a decision batch counts each metered response, one with invalid output included (#1441)", async t => {
+  const { tenant, env } = await setup(t, 50);
+  let n = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const text = ++n === 37 ? "not json" : JSON.stringify({ answers: { spam: { noul: 0.25 } } });
+    return azureText(text, 50);
+  });
+  const settleUsage = tenant.settleUsage.bind(tenant);
+  const settled: Array<Parameters<typeof settleUsage>[0]> = [];
+  t.mock.method(tenant, "settleUsage", async (input: Parameters<typeof settleUsage>[0]) => {
+    settled.push(input);
+    return settleUsage(input);
+  });
+  const out = await runDecisionClassifier(env, "test", {
+    model: STARTER_CREDIT_MODEL,
+    items: Array.from({ length: 100 }, (_, i) => ({ state: `item ${i}`, questions: { spam: { type: "noul", instructions: "Spam?" } } })),
+  } as never) as unknown as { results: Array<{ error?: unknown }> };
+  assert.equal(out.results.filter((r) => r.error).length, 1, JSON.stringify(out.results.slice(0, 2)));
+  assert.equal(n, 100);
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0]!.responseCount, 100);
+  assert.equal(settled[0]!.inputTokens, 5_000);
+  assert.equal(settled[0]!.outputTokens, 2_000);
+  const usage = (await tenant.getUsageDays(1)).filter((row) => row.model === STARTER_CREDIT_MODEL);
+  assert.equal(usage.reduce((sum, row) => sum + row.responses, 0), 100);
+  assert.equal(Number(usage.reduce((sum, row) => sum + row.cost, 0).toFixed(8)), Number(settled[0]!.costUsd.toFixed(8)));
+});

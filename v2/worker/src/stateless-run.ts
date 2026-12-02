@@ -228,6 +228,8 @@ export async function executeStatelessRun(
         outputSchema: body.outputSchema ?? null,
         signal,
         prefetchedCredentials,
+        runId,
+        billingMode: isByok ? "byok" : "platform",
       })) {
         if (chunk.type === "text_delta") {
           stepText += chunk.delta;
@@ -238,7 +240,8 @@ export async function executeStatelessRun(
             argumentsJson: chunk.argumentsJson,
             args: chunk.args,
           });
-        } else if (chunk.type === "done") {
+        } else if (chunk.type === "done" || chunk.type === "metered") {
+          // `metered`: a failed response the provider billed; counted here, settled with the run, then it throws.
           responseCount += 1;
           const cacheRead = chunk.cacheReadTokens ?? 0;
           addModelUsage(usage, model, chunk.inputTokens, chunk.outputTokens, cacheRead, 0, chunk.costUsd);
@@ -246,6 +249,7 @@ export async function executeStatelessRun(
             pendingCosts.push({ model: `${chunk.message.provider}/${chunk.message.model}`, generationId: chunk.costPending?.generationId ?? null });
           }
           if (cacheRead) onCacheRead?.(cacheRead);
+          if (chunk.type === "metered") continue;
           if (wasReasoningRetried(chunk.message)) usage.reasoningRetries = (usage.reasoningRetries ?? 0) + 1;
           assistantMessage = chunk.message;
         }
