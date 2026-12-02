@@ -50,7 +50,7 @@ const forPeople = (message: string) => message.replace(/\s*Send confirm: true to
 
 /** The 409 that asks to confirm a consequence, with what the API worked out. */
 function confirmation(error: unknown) {
-  if (!(error instanceof ApiError) || error.code !== "confirmation_required") return undefined;
+  if (!(error instanceof ApiError) || error.status !== 409 || error.code !== "confirmation_required") return undefined;
   const effect = (error.body as { effect?: BillingConfirmationEffect } | undefined)?.effect;
   return { chargesNow: effect?.chargesNow, message: forPeople(effect?.message ?? error.message) };
 }
@@ -65,6 +65,17 @@ function Reveal({ show, children }: { show: boolean; children: ReactNode }) {
     <Collapsible open={show}>
       <CollapsibleContent><div className="pt-4">{last.current}</div></CollapsibleContent>
     </Collapsible>
+  );
+}
+
+export function ChargeWarning({ show, children }: { show: boolean; children: ReactNode }) {
+  return (
+    <Reveal show={show}>
+      <Alert variant="warning">
+        <TriangleAlert />
+        <AlertDescription className="text-foreground">{children}</AlertDescription>
+      </Alert>
+    </Reveal>
   );
 }
 
@@ -107,6 +118,43 @@ export function readStripeExit(): StripeExit | undefined {
 function leaveForStripe(url: string, billing: Billing, setupWithSettings = false) {
   rememberStripeExit(autoTopUpOf(billing), billing.balanceUsd, setupWithSettings);
   window.location.assign(url);
+}
+
+/** Add credit and Confirm card both open a payment checkout. Its request id and confirmation belong to one order. */
+export function useCreditCheckout(amountUsd: number, saveCard: boolean, auto: AutoTopUp | undefined, balanceUsd: number) {
+  const [order, setOrder] = useState<{
+    amountUsd: number; saveCard: boolean; requestId: string; asked?: ReturnType<typeof confirmation>;
+  }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const working = useRef(false);
+  if (order && (order.amountUsd !== amountUsd || order.saveCard !== saveCard)) setOrder(undefined);
+
+  async function openCheckout() {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
+    setError(undefined);
+    const payment = order ?? { amountUsd, saveCard, requestId: crypto.randomUUID() };
+    if (!order) setOrder(payment);
+    try {
+      const { url } = await api<{ url: string }>("/v2/billing/checkout", {
+        body: { amountUsd, requestId: payment.requestId, ...(saveCard && { saveCard: true }), ...(order?.asked && { confirm: true }) },
+      });
+      rememberStripeExit(auto, balanceUsd);
+      window.location.assign(url);
+    } catch (caught) {
+      const asked = confirmation(caught);
+      if (asked?.chargesNow && saveCard) setOrder({ ...payment, asked });
+      else setError(messageOf(caught));
+      working.current = false;
+      setBusy(false);
+    }
+  }
+
+  const asked = order?.asked;
+  const label = busy ? "Opening Stripe…" : asked?.chargesNow ? `Pay, then charge ${formatUsd(asked.chargesNow.chargeUsd)}` : "Continue to payment";
+  return { openCheckout, busy, error, message: asked?.message, label };
 }
 
 // ---------------------------------------------------------------- the section
@@ -616,17 +664,12 @@ function AutoTopUpDialog({ billing, auto, spend, perDay, onOpen, onClose, reload
                 error={amountError()}
               />
             </div>
-            <Reveal show={!!charge || !!asked}>
-              <Alert variant="warning">
-                <TriangleAlert />
-                <AlertDescription className="text-foreground">
-                  {charge && belowUsd !== undefined
-                    ? viaStripe ? <SaveCardDescription charge={charge} credit={credit} below={belowUsd} />
-                      : chargeSentence(credit, belowUsd, charge, turningOn, name)
-                    : asked?.message}
-                </AlertDescription>
-              </Alert>
-            </Reveal>
+            <ChargeWarning show={!!charge || !!asked}>
+              {charge && belowUsd !== undefined
+                ? viaStripe ? <SaveCardDescription charge={charge} credit={credit} below={belowUsd} />
+                  : chargeSentence(credit, belowUsd, charge, turningOn, name)
+                : asked?.message}
+            </ChargeWarning>
             <Reveal show={amountOk}>
               {amountOk && <ChargeBreakdown amountUsd={amountUsd} total="Each charge" />}
             </Reveal>
@@ -899,24 +942,8 @@ function RemoveCardDialog({ billing, perDay, auto, onClose, reload }: DialogProp
 
 /** A card the bank wants approved: one payment on Stripe with the cardholder there confirms it and resumes auto top-up. */
 function ConfirmCardDialog({ billing, auto, onClose }: DialogProps) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
   const amountUsd = auto.amountUsd ?? 0;
-  // The same payment retried keeps its request id, so a slow first attempt can't pay twice.
-  const [requestId] = useState(() => crypto.randomUUID());
-
-  async function go() {
-    if (busy) return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const { url } = await api<{ url: string }>("/v2/billing/checkout", { body: { amountUsd, requestId, saveCard: true } });
-      leaveForStripe(url, billing);
-    } catch (caught) {
-      setError(messageOf(caught));
-      setBusy(false);
-    }
-  }
+  const { busy, error, openCheckout, message, label } = useCreditCheckout(amountUsd, true, auto, billing.balanceUsd);
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
@@ -928,10 +955,13 @@ function ConfirmCardDialog({ billing, auto, onClose }: DialogProps) {
           </DialogDescription>
         </DialogHeader>
         <ErrorAlert error={error} title="Checkout didn't open" className="mb-0" />
-        <ChargeBreakdown amountUsd={amountUsd} total="Total" />
+        <div>
+          <ChargeBreakdown amountUsd={amountUsd} total="Total" />
+          <ChargeWarning show={!!message}>{message}</ChargeWarning>
+        </div>
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-          <PixelButton disabled={busy} loading={busy} onClick={() => void go()}>{busy ? "Opening Stripe…" : "Continue to payment"}</PixelButton>
+          <PixelButton disabled={busy} loading={busy} onClick={() => void openCheckout()}>{label}</PixelButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

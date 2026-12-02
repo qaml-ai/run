@@ -12,7 +12,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
-  AutoTopUpSection, BillingDialogs, CapRow, readStripeExit, rememberStripeExit, type BillingDialog, type StripeExit,
+  AutoTopUpSection, BillingDialogs, CapRow, ChargeWarning, readStripeExit, useCreditCheckout, type BillingDialog, type StripeExit,
 } from "@/components/auto-top-up";
 import { ChargingMessage, creditState, creditUsage, lasts, onStarterCredit, spendRate, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { ErrorAlert, PageHeader } from "@/components/common";
@@ -55,38 +55,16 @@ function AddCreditDialog({ auto, balanceUsd, reached, onClose }: {
   const [choice, setChoice] = useState("10");
   const [saveCard, setSaveCard] = useState(false);
   const offerCard = !!auto && !auto.card;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const working = useRef(false);
-  const attempt = useRef<{ amount: number; saveCard: boolean; requestId: string } | null>(null);
   const amount = Number(choice);
+  const { busy, error, openCheckout, message, label } = useCreditCheckout(amount, offerCard && saveCard, auto, balanceUsd);
   const cents = Math.round(amount * 100);
   const valid = choice.trim() !== "" && Number.isFinite(amount)
     && Math.abs(amount * 100 - cents) < 1e-6 && amount >= 5 && amount <= 1000;
   const fee = Math.round(cents * 550 / 10_000) / 100;
 
-  async function submit(event: FormEvent) {
+  function submit(event: FormEvent) {
     event.preventDefault();
-    if (working.current || !valid) return;
-    working.current = true;
-    setBusy(true);
-    setError(undefined);
-    // The same amount retried keeps its request id, so a slow first attempt can't buy twice.
-    const saving = offerCard && saveCard;
-    if (attempt.current?.amount !== amount || attempt.current.saveCard !== saving) {
-      attempt.current = { amount, saveCard: saving, requestId: crypto.randomUUID() };
-    }
-    try {
-      const result = await api<{ url: string }>("/v2/billing/checkout", {
-        body: { amountUsd: amount, requestId: attempt.current.requestId, ...(saving ? { saveCard: true } : {}) },
-      });
-      rememberStripeExit(auto, balanceUsd);
-      window.location.assign(result.url);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-      working.current = false;
-      setBusy(false);
-    }
+    if (valid) void openCheckout();
   }
 
   return (
@@ -125,17 +103,20 @@ function AddCreditDialog({ auto, balanceUsd, reached, onClose }: {
             </dl>
           )}
           {offerCard && (
-            <label className="flex cursor-pointer items-start gap-2.5 text-[13px]/5">
-              <Checkbox className="mt-0.5" checked={saveCard} disabled={busy} onCheckedChange={checked => setSaveCard(checked === true)} />
-              <span className="grid gap-0.5">
-                <span className="font-medium">Save this card for auto top-up</span>
-                <span className="text-muted-foreground text-xs/4 text-pretty">Next, you'll choose when auto top-up adds credit.</span>
-              </span>
-            </label>
+            <div>
+              <label className="flex cursor-pointer items-start gap-2.5 text-[13px]/5">
+                <Checkbox className="mt-0.5" checked={saveCard} disabled={busy} onCheckedChange={checked => setSaveCard(checked === true)} />
+                <span className="grid gap-0.5">
+                  <span className="font-medium">Save this card for auto top-up</span>
+                  <span className="text-muted-foreground text-xs/4 text-pretty">Next, you'll choose when auto top-up adds credit.</span>
+                </span>
+              </label>
+              <ChargeWarning show={!!message}>{message}</ChargeWarning>
+            </div>
           )}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-            <PixelButton type="submit" disabled={!valid || busy} loading={busy}>{busy ? "Opening Stripe…" : "Continue to payment"}</PixelButton>
+            <PixelButton type="submit" disabled={!valid || busy} loading={busy}>{label}</PixelButton>
           </DialogFooter>
         </form>
       </DialogContent>

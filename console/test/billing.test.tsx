@@ -1197,6 +1197,72 @@ describe("the card", () => {
   });
 });
 
+describe("a payment followed by an automatic top-up", () => {
+  const message = (credit: string) => `With this payment's ${credit} of credit, your credit will be $5.00, under $100.00, so auto top-up then charges $1,055.00 to your card, adding $1,000.00 of credit.`;
+  function checkout(credit: string) {
+    return stubApi(call => {
+      if (call.path !== "/v2/billing/checkout") return undefined;
+      if (!call.body.saveCard || call.body.confirm) return json({ url: "#stripe-payment" });
+      const words = `${message(credit)} Send confirm: true to apply it.`;
+      return json({
+        error: { code: "confirmation_required", message: words },
+        effect: { chargesNow: { topUps: 1, chargeUsd: 1055 }, message: words },
+      }, 409);
+    });
+  }
+
+  function open(action: "Add credit" | "Confirm card") {
+    const addCredit = action === "Add credit";
+    renderPage(account({
+      balanceUsd: addCredit ? 0 : -995, monthlyCapUsd: 1000,
+      autoTopUp: autoWith({ status: "paused", pausedReason: addCredit ? "card_missing" : "authentication_required",
+        thresholdUsd: 100, amountUsd: 1000, card: addCredit ? null : VISA }),
+    }));
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    const dialog = within(screen.getByRole("dialog"));
+    if (addCredit) {
+      fireEvent.change(dialog.getByLabelText("Amount (USD)"), { target: { value: "5" } });
+      fireEvent.click(dialog.getByRole("checkbox", { name: /Save this card/ }));
+    }
+    return dialog;
+  }
+
+  it.each(["Add credit", "Confirm card"] as const)("%s shows the warning, then confirms the same payment and leaves for Stripe", async action => {
+    const credit = action === "Add credit" ? "$5.00" : "$1,000.00";
+    const calls = checkout(credit);
+    const dialog = open(action);
+    fireEvent.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    const confirm = await dialog.findByRole("button", { name: "Pay, then charge $1,055.00" });
+    const warning = dialog.getByRole("alert");
+    expect(warning.getAttribute("data-variant")).toBe("warning");
+    expect(warning.textContent).toBe(message(credit));
+    expect(dialog.queryByText(/Send confirm/)).toBeNull();
+    expect(window.location.hash).toBe("");
+    const first = writes(calls)[0].body;
+    expect(first).toEqual({ amountUsd: action === "Add credit" ? 5 : 1000, requestId: expect.any(String), saveCard: true });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(window.location.hash).toBe("#stripe-payment"));
+    expect(writes(calls).map(call => call.body)).toEqual([first, { ...first, confirm: true }]);
+  });
+
+  it.each(["amount", "save card"])("editing %s clears the Add credit warning and starts a new payment", async field => {
+    const calls = checkout("$5.00");
+    const dialog = open("Add credit");
+    fireEvent.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    await dialog.findByRole("button", { name: "Pay, then charge $1,055.00" });
+    if (field === "amount") fireEvent.change(dialog.getByLabelText("Amount (USD)"), { target: { value: "20" } });
+    else fireEvent.click(dialog.getByRole("checkbox", { name: /Save this card/ }));
+    await waitFor(() => expect(dialog.queryByRole("alert")).toBeNull());
+    fireEvent.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    await waitFor(() => expect(writes(calls)).toHaveLength(2));
+    const [first, second] = writes(calls);
+    expect(second.body.requestId).not.toBe(first.body.requestId);
+    expect(second.body).toEqual({
+      amountUsd: field === "amount" ? 20 : 5, requestId: expect.any(String), ...(field === "amount" && { saveCard: true }),
+    });
+  });
+});
+
 describe("links into Billing", () => {
   beforeEach(() => { vi.useFakeTimers({ now: Date.UTC(2026, 11, 2, 15), toFake: ["Date"] }); stubApi(); });
   afterEach(() => { vi.useRealTimers(); });
