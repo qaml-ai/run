@@ -111,6 +111,25 @@ export interface WebhookView {
   events: string[];
   enabled: boolean;
   createdAt: number;
+  lastDelivery?: WebhookDelivery | null;
+  lastSuccessAt?: number | null;
+  consecutiveFailures?: number;
+}
+
+/** A webhook's latest delivery attempt as `GET /v2/webhooks` reports it (V2-L12). `error` is a fixed code, never text. */
+export interface WebhookDelivery {
+  at: number;
+  eventId: string;
+  eventType: string;
+  ok: boolean;
+  status: number | null;
+  error: `http_${number}` | "timeout" | "redirect" | "invalid_webhook_url" | "network" | null;
+  attempt: number;
+  durationMs: number;
+}
+
+export interface WebhookDeliveryResult extends WebhookDelivery {
+  webhookId: string;
 }
 
 export interface WebhookTargetRecord {
@@ -118,6 +137,9 @@ export interface WebhookTargetRecord {
   url: string;
   events: string[];
   sealedSecret: string;
+  /** When the latest delivery was recorded and when one last worked (V2-L12); absent from TenantDOs before it. */
+  lastDeliveryAt?: number | null;
+  lastSuccessAt?: number | null;
 }
 
 export interface ChannelView {
@@ -725,6 +747,18 @@ export class TenantDO extends DurableObject<Env> {
         v TEXT NOT NULL
       );
     `);
+    // V2-L12: keep only the latest delivery on each existing endpoint.
+    const webhookColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(webhooks)").toArray();
+    for (const [column, type] of [
+      ["last_delivery_json", "TEXT"],
+      ["last_delivery_at", "INTEGER"],
+      ["last_success_at", "INTEGER"],
+      ["consecutive_failures", "INTEGER NOT NULL DEFAULT 0"],
+    ]) {
+      if (!webhookColumns.some(({ name }) => name === column)) {
+        this.ctx.storage.sql.exec(`ALTER TABLE webhooks ADD COLUMN ${column} ${type}`);
+      }
+    }
     const channelColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(channels)").toArray();
     if (!channelColumns.some(({ name }) => name === "webhook_settings_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN webhook_settings_json TEXT");
@@ -4278,7 +4312,11 @@ export class TenantDO extends DurableObject<Env> {
         events_json: string;
         enabled: number;
         created_at: number;
-      }>(`SELECT id, url, events_json, enabled, created_at FROM webhooks ORDER BY created_at DESC`)
+        last_delivery_json: string | null;
+        last_success_at: number | null;
+        consecutive_failures: number;
+      }>(`SELECT id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures
+          FROM webhooks ORDER BY created_at DESC`)
       .toArray();
     return rows.map((r) => ({
       id: r.id,
@@ -4286,14 +4324,43 @@ export class TenantDO extends DurableObject<Env> {
       events: JSON.parse(r.events_json) as string[],
       enabled: Boolean(r.enabled),
       createdAt: r.created_at,
+      lastDelivery: r.last_delivery_json === null ? null : JSON.parse(r.last_delivery_json) as WebhookDelivery,
+      lastSuccessAt: r.last_success_at,
+      consecutiveFailures: r.consecutive_failures,
     }));
+  }
+
+  async recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> {
+    if (!Array.isArray(results) || !results.length || this.neverInitialized() || !this.readProfileOrNull()) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const result of results.slice(0, 100)) {
+        if (!result || typeof result !== "object") continue;
+        const { webhookId, at, eventId, eventType, ok, status, error, attempt, durationMs } = result;
+        if (
+          typeof webhookId !== "string" || typeof eventId !== "string" || typeof eventType !== "string" ||
+          typeof ok !== "boolean" || !Number.isSafeInteger(at) || !Number.isSafeInteger(attempt) || attempt < 1 ||
+          !Number.isSafeInteger(durationMs) || durationMs < 0 || (status !== null && !Number.isSafeInteger(status))
+        ) continue;
+        if (
+          error !== null && error !== "timeout" && error !== "redirect" && error !== "invalid_webhook_url" &&
+          error !== "network" && !(status !== null && error === `http_${status}`)
+        ) continue;
+        this.ctx.storage.sql.exec(
+          `UPDATE webhooks SET last_delivery_json = ?1, last_delivery_at = ?2,
+             last_success_at = CASE WHEN ?3 THEN ?2 ELSE last_success_at END,
+             consecutive_failures = CASE WHEN ?3 THEN 0 ELSE consecutive_failures + 1 END
+           WHERE id = ?4 AND (last_delivery_at IS NULL OR last_delivery_at <= ?2)`,
+          JSON.stringify({ at, eventId, eventType, ok, status, error, attempt, durationMs }), at, Number(ok), webhookId,
+        );
+      }
+    });
   }
 
   async listEnabledWebhookTargets(): Promise<WebhookTargetRecord[]> {
     if (!this.readProfileOrNull()) return [];
     const rows = this.ctx.storage.sql
-      .exec<{ id: string; url: string; events_json: string; sealed_secret: string }>(
-        `SELECT id, url, events_json, sealed_secret FROM webhooks WHERE enabled = 1`,
+      .exec<{ id: string; url: string; events_json: string; sealed_secret: string; last_delivery_at: number | null; last_success_at: number | null }>(
+        `SELECT id, url, events_json, sealed_secret, last_delivery_at, last_success_at FROM webhooks WHERE enabled = 1`,
       )
       .toArray();
     return rows.map((r) => ({
@@ -4301,6 +4368,8 @@ export class TenantDO extends DurableObject<Env> {
       url: r.url,
       events: JSON.parse(r.events_json) as string[],
       sealedSecret: r.sealed_secret,
+      lastDeliveryAt: r.last_delivery_at,
+      lastSuccessAt: r.last_success_at,
     }));
   }
 

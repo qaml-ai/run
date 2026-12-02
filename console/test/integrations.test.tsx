@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Channel, ChannelEvent, ChannelSummary, Webhook } from "../web/lib/api";
 import { formatDateTime } from "../web/lib/format";
 import { ChannelsPage } from "../web/pages/channels";
-import { WebhooksPage } from "../web/pages/webhooks";
+import { deliveryProblem, WebhooksPage } from "../web/pages/webhooks";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -953,28 +953,28 @@ describe("channels", () => {
 describe("webhooks", () => {
   it("creates a webhook for all events and shows the returned secret once", async () => {
     const writes = renderWebhooks();
-    const dialog = await openNew("New webhook", "New webhook");
+    const dialog = await openNew("Add webhook", "Add webhook");
     fireEvent.change(dialog.getByLabelText("Endpoint URL"), { target: { value: webhook.url } });
     expect(dialog.getByRole("checkbox", { name: "All events" }).getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Add webhook" }));
 
     const confirmation = within(await screen.findByRole("dialog", { name: "Copy your signing secret now" }));
     expect(writes).toEqual([{ method: "POST", path: webhooksPath, body: { url: webhook.url, events: ["*"] } }]);
     expect(confirmation.getByText("SHOWN ONCE")).toBeTruthy();
     expect(confirmation.getByText(signingSecret)).toBeTruthy();
     fireEvent.click(confirmation.getByRole("button", { name: "Done" }));
-    await openNew("New webhook", "New webhook");
+    await openNew("Add webhook", "Add webhook");
     expect(screen.queryByText(signingSecret)).toBeNull();
   });
 
   it("sends only the selected run events", async () => {
     const writes = renderWebhooks();
-    const dialog = await openNew("New webhook", "New webhook");
+    const dialog = await openNew("Add webhook", "Add webhook");
     fireEvent.change(dialog.getByLabelText("Endpoint URL"), { target: { value: webhook.url } });
     fireEvent.click(dialog.getByRole("checkbox", { name: "All events" }));
     fireEvent.click(dialog.getByRole("checkbox", { name: /^Run finished/ }));
     fireEvent.click(dialog.getByRole("checkbox", { name: /^Run failed/ }));
-    fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Add webhook" }));
 
     await screen.findByRole("dialog", { name: "Copy your signing secret now" });
     expect(writes).toEqual([{ method: "POST", path: webhooksPath, body: { url: webhook.url, events: ["run.completed", "run.failed"] } }]);
@@ -982,9 +982,9 @@ describe("webhooks", () => {
 
   it("rejects an invalid endpoint URL without posting", async () => {
     const writes = renderWebhooks();
-    const dialog = await openNew("New webhook", "New webhook");
+    const dialog = await openNew("Add webhook", "Add webhook");
     fireEvent.change(dialog.getByLabelText("Endpoint URL"), { target: { value: "invalid-url" } });
-    fireEvent.click(dialog.getByRole("button", { name: "Create webhook" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Add webhook" }));
 
     expect(dialog.getByRole("alert").textContent).toBe("Use a URL that starts with https://.");
     expect(writes).toEqual([]);
@@ -997,6 +997,81 @@ describe("webhooks", () => {
 
     expect(within(all).getByRole("cell", { name: "All events" })).toBeTruthy();
     expect(within(runs).getByRole("cell", { name: "Run finished, Run failed" })).toBeTruthy();
+  });
+
+  const at = Date.now() - 2 * 3_600_000;
+  const delivered = { at: Date.now() - 4 * 60_000, eventId: "evt_ok", eventType: "run.completed", ok: true, status: 200, error: null, attempt: 1, durationMs: 120 };
+  const failedDelivery = { at, eventId: "evt_bad", eventType: "run.failed", ok: false, status: 500, error: "http_500", attempt: 3, durationMs: 90 };
+  /** The Last delivery cell as it reads on screen (relative times; their exact times are for screen readers). */
+  const lastDeliveryText = (row: HTMLElement) => {
+    const cell = within(row).getAllByRole("cell")[3].cloneNode(true) as HTMLElement;
+    cell.querySelectorAll(".sr-only").forEach(node => node.remove());
+    return cell.textContent;
+  };
+
+  it("reads a healthy webhook quietly: Ready, and when it last delivered", async () => {
+    renderWebhooks([{ ...webhook, lastDelivery: delivered, lastSuccessAt: delivered.at, consecutiveFailures: 0 }]);
+    const element = await screen.findByRole("row", { name: /example\.com\/orders/ });
+    const row = within(element);
+    expect(row.getByText("Ready").getAttribute("data-slot")).toBe("status-text");
+    expect(lastDeliveryText(element)).toBe("Delivered · 4m ago");
+    expect(row.queryByText("Failed")).toBeNull();
+  });
+
+  it("puts a failing webhook first, with a Failed badge, the problem in words, and how long it has failed", async () => {
+    renderWebhooks([
+      { ...webhook, id: "wh_ok", url: "https://example.com/ok", createdAt: 5, lastDelivery: delivered, lastSuccessAt: delivered.at, consecutiveFailures: 0 },
+      { ...webhook, lastDelivery: failedDelivery, lastSuccessAt: at - 86_400_000, consecutiveFailures: 3 },
+    ]);
+    const rows = await screen.findAllByRole("row");
+    expect(rows[1].textContent).toMatch(/example\.com\/orders/);
+    const row = within(rows[1]);
+    expect(row.getAllByText("Failed")[0].closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("destructive");
+    expect(lastDeliveryText(rows[1])).toBe("Server error (500) · 2h ago3 failed attempts in a row · last delivered 1d ago");
+  });
+
+  it("never claims a webhook never worked, and shows nothing sent as an en dash", async () => {
+    renderWebhooks([
+      { ...webhook, lastDelivery: { ...failedDelivery, status: null, error: "timeout" }, lastSuccessAt: null, consecutiveFailures: 1 },
+      { ...webhook, id: "wh_new", url: "https://example.com/new", lastDelivery: null, lastSuccessAt: null, consecutiveFailures: 0 },
+    ]);
+    // Successes are only on record since delivery status began: no success on record says nothing about before.
+    expect(lastDeliveryText(await screen.findByRole("row", { name: /example\.com\/orders/ })))
+      .toBe("No answer in 10 seconds · 2h ago1 failed attempt");
+    const fresh = within(screen.getByRole("row", { name: /example\.com\/new/ }));
+    expect(fresh.getByText("Nothing sent yet")).toBeTruthy();
+  });
+
+  it("reads Ready with no delivery figures while the account's data runs older code", async () => {
+    renderWebhooks([webhook]);
+    const element = await screen.findByRole("row", { name: /example\.com\/orders/ });
+    expect(within(element).getByText("Ready")).toBeTruthy();
+    expect(within(element).getByText("Not reported yet")).toBeTruthy();
+  });
+
+  it("shows a switched-off webhook as Off in muted words, never a badge", async () => {
+    renderWebhooks([{ ...webhook, enabled: false, lastDelivery: null, lastSuccessAt: null, consecutiveFailures: 0 }]);
+    const row = within(await screen.findByRole("row", { name: /example\.com\/orders/ }));
+    expect(row.getAllByText(/^Off/)[0]).toBeTruthy();
+    expect(row.getByText("Off").getAttribute("data-slot")).toBe("status-text");
+    expect(row.queryByText("Paused")).toBeNull();
+  });
+});
+
+describe("deliveryProblem", () => {
+  const base = { at: 0, eventId: "evt", eventType: "run.completed", ok: false, attempt: 1, durationMs: 1 };
+  it.each([
+    [{ status: 503, error: "http_503" }, "Server error (503)"],
+    [{ status: 404, error: "http_404" }, "Not found (404)"],
+    [{ status: 401, error: "http_401" }, "Not allowed (401)"],
+    [{ status: 429, error: "http_429" }, "Too many requests (429)"],
+    [{ status: 400, error: "http_400" }, "Refused (400)"],
+    [{ status: null, error: "timeout" }, "No answer in 10 seconds"],
+    [{ status: null, error: "redirect" }, "Redirect not followed"],
+    [{ status: null, error: "invalid_webhook_url" }, "Blocked URL"],
+    [{ status: null, error: "network" }, "Couldn't connect"],
+  ])("says %j as %s", (delivery, words) => {
+    expect(deliveryProblem({ ...base, ...delivery })).toBe(words);
   });
 });
 

@@ -2809,7 +2809,7 @@ export class AgentDO extends DurableObject<Env> {
           } else if (message.kind === "channel_event") {
             await getChannelStub(this.env, message.event.channelId).onRunEvent(message.event);
           } else {
-            await deliverWebhookMessage(this.env, message, required === 1);
+            await deliverWebhookMessage(this.env, message, required === 1, attempts + 1);
           }
           if (!stopping()) {
             this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);

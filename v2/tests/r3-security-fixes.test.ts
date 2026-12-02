@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, describe, it } from "node:test";
+import type { WebhookDeliveryResult } from "../worker/src/tenant-do.ts";
 import type { AgentConfig, Env, PendingInputView, RunRecord } from "../worker/src/types.ts";
 import { FakeToolRuntime } from "./helpers/fake-tool-api.ts";
 
@@ -405,9 +406,16 @@ describe("F5: webhook/channel SSRF protection, no-redirect, and signed-only repl
     });
 
     const sealedSecret = await sealSecret("wh-secret", VAULT_SECRET);
+    const batches: WebhookDeliveryResult[][] = [];
     const tenantStub = {
       async listEnabledWebhookTargets() {
-        return [{ id: "wh_1", url: "https://hooks.example.com/redirect", events: ["*"], sealedSecret }];
+        return [
+          { id: "wh_1", url: "https://hooks.example.com/redirect", events: ["*"], sealedSecret },
+          { id: "wh_2", url: "http://169.254.169.254/latest/meta-data/", events: ["*"], sealedSecret },
+        ];
+      },
+      async recordWebhookDeliveries(results: WebhookDeliveryResult[]) {
+        batches.push(results);
       },
     };
     const env = {
@@ -427,9 +435,19 @@ describe("F5: webhook/channel SSRF protection, no-redirect, and signed-only repl
           createdAt: Date.now(),
           payload: {},
         }),
-      /fetch failed/,
+      // The second hook fails validation before the first one's fetch returns: the first error to happen is thrown,
+      // as Promise.all did before results were recorded.
+      (error: unknown) => (error as { code?: string }).code === "invalid_webhook_url",
     );
     assert.equal(seenInits[0]?.redirect, "manual");
+    // Both results land together, in one record call.
+    assert.equal(seenInits.length, 1);
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0]!.map(({ webhookId, ok, status, error }) => ({ webhookId, ok, status, error }))
+      .sort((a, b) => a.webhookId.localeCompare(b.webhookId)), [
+      { webhookId: "wh_1", ok: false, status: 302, error: "redirect" },
+      { webhookId: "wh_2", ok: false, status: null, error: "invalid_webhook_url" },
+    ]);
 
     await assert.rejects(
       () =>

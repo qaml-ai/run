@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { CamelRun } from "../sdk/src/index.ts";
+import { CamelRun, type WebhookDelivery } from "../sdk/src/index.ts";
 
 const ADMIN_SECRET = "test-admin-secret-write-amp";
 const TOOL_NAME = "write_amp_tool";
@@ -106,7 +106,7 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   });
   t.after(() => worker.dispose());
   const baseUrl = (await worker.url).origin;
-  const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Write amp", initialCreditsUsd: 5 });
+  const { tenantId, apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "Write amp", initialCreditsUsd: 5 });
   const camel = new CamelRun({ baseUrl, apiKey });
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });
@@ -163,10 +163,19 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   const hooked = await agent.run("with a webhook");
   assert.equal(hooked.status, "completed");
   const hookDeadline = Date.now() + 10_000;
-  while (!hookEvents.some((e) => e.startsWith("run.")) && Date.now() < hookDeadline) {
+  let [endpoint] = await camel.webhooks.list();
+  while ((!endpoint?.lastDelivery || !hookEvents.some((e) => e.startsWith("run."))) && Date.now() < hookDeadline) {
     await new Promise((r) => setTimeout(r, 200));
+    [endpoint] = await camel.webhooks.list();
   }
   assert.ok(hookEvents.some((e) => e.startsWith("run.")), `webhook deliveries: ${JSON.stringify(hookEvents)}`);
+  assert.equal(endpoint?.lastDelivery?.ok, true);
+  assert.ok(hookEvents.includes(endpoint.lastDelivery.eventType));
+  assert.equal(endpoint.lastDelivery.status, 200);
+  assert.equal(endpoint.lastDelivery.attempt, 1);
+  assert.equal(endpoint.lastDelivery.error, null);
+  assert.equal(endpoint.lastSuccessAt, endpoint.lastDelivery.at);
+  assert.equal(endpoint.consecutiveFailures, 0);
 
   // Regression: the periodic job's own re-arm sees its running row (past time) and used to skip the
   // push, after which the row was deleted and nothing stayed scheduled. With a pending deadline
@@ -180,4 +189,38 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   assert.ok(jobs[0]!.time <= dueAt + 1_000, `periodic job must fire by the pending deadline: ${JSON.stringify(jobs)}`);
 
   assert.ok(counters.rowsWritten <= 220, `rows written per run: ${counters.rowsWritten}`);
+
+  await t.test("latest webhook status counts failures, resets on success and ignores stale results", async () => {
+    const eventType = "fixture.delivery";
+    const { id } = await camel.webhooks.create({ url: `${providerUrl}/hook`, events: [eventType] });
+    const record = async (...results: unknown[]) => {
+      const res = await worker.fetch(`https://test/test-webhook-deliveries/${tenantId}`, {
+        method: "POST", body: JSON.stringify(results),
+      });
+      assert.equal(res.status, 204);
+    };
+    const check = async (delivery: WebhookDelivery | null, failures: number, lastSuccessAt: number | null) => {
+      const hook = (await camel.webhooks.list()).find(h => h.id === id);
+      assert.deepEqual(hook?.lastDelivery, delivery);
+      assert.equal(hook.consecutiveFailures, failures);
+      assert.equal(hook.lastSuccessAt, lastSuccessAt);
+    };
+    const first: WebhookDelivery = {
+      at: 100, eventId: "evt_retry", eventType, ok: false, status: 429, error: "http_429", attempt: 1, durationMs: 5,
+    };
+    const second = { ...first, attempt: 2, at: 200 };
+    const success = { ...second, attempt: 3, at: 300, ok: true, status: 200, error: null };
+    await check(null, 0, null);
+    await record({ webhookId: id, ...first, ignored: "extra field" });
+    await check(first, 1, null);
+    await record({ webhookId: id, ...second });
+    await check(second, 2, null);
+    await record({ webhookId: id, ...success });
+    await check(success, 0, success.at);
+    await record({ webhookId: id, ...first });
+    await check(success, 0, success.at);
+    const later = { ...first, eventId: "evt_later", at: 400 };
+    await record(null, { webhookId: id, ...later }, { webhookId: id, ...later, at: 500, error: "free text" });
+    await check(later, 1, success.at);
+  });
 });

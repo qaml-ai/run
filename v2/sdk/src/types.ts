@@ -440,7 +440,28 @@ export interface ModelInfo {
 }
 export interface ListModelsOptions { provider?: string; includeUnavailable?: boolean; keyScope?: string; }
 
-export interface WebhookEndpoint { id: string; url: string; events: string[]; enabled?: boolean; secret?: string; createdAt?: number; }
+export type WebhookDeliveryError = `http_${number}` | "timeout" | "redirect" | "invalid_webhook_url" | "network";
+export interface WebhookDelivery {
+  at: number;
+  eventId: string;
+  eventType: string;
+  ok: boolean;
+  status: number | null;
+  error: WebhookDeliveryError | null;
+  attempt: number;
+  durationMs: number;
+}
+export interface WebhookEndpoint {
+  id: string;
+  url: string;
+  events: string[];
+  enabled?: boolean;
+  secret?: string;
+  createdAt?: number;
+  lastDelivery?: WebhookDelivery | null;
+  lastSuccessAt?: number | null;
+  consecutiveFailures?: number;
+}
 
 export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
 export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
