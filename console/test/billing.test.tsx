@@ -1000,6 +1000,28 @@ describe("the monthly cap dialog", () => {
     expect(block()).toContain("Auto top-up can add no more top-ups this month.");
   });
 
+  it("counts the credit from a charging top-up once in both dialogs", () => {
+    stubApi();
+    const data = account({
+      monthlyCapUsd: 100, monthSpendUsd: 80, balanceUsd: 1,
+      autoTopUp: autoWith({
+        status: "charging", amountUsd: 10, chargeUsd: 10.55, monthCreditUsd: 10,
+        charging: { amountUsd: 10, chargeUsd: 10.55, since: Date.now(), sentToStripe: true },
+        // An older server can still report two top-ups based on the posted balance.
+        remainingThisMonth: { topUps: 2, chargeUsd: 21.1 },
+      }),
+    });
+    renderPage(data);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(text(dialog())).toContain("Your $100.00 monthly cap allows 1 more top-up this month: $10.00 of credit, $10.55 charged with fees.");
+    expect(within(dialog()).getByRole("button", { name: /^Save$/ })).toBeTruthy();
+    cleanup();
+
+    open({ ...data, monthlyCapUsd: 99 });
+    type("100");
+    expect(block()).toBe("Your agents can spend up to $20.00 more this month, and auto top-up can add up to 1 more top-up ($10.00 of credit, $10.55 with fees).");
+  });
+
   it.each([true, false, undefined])("describes the open charge when lowering the cap with sentToStripe=%s", sentToStripe => {
     const charging = { amountUsd: 25, chargeUsd: 26.38, since: Date.now(), ...(sentToStripe === undefined ? {} : { sentToStripe }) };
     open(account({ usage: ninePixty(), autoTopUp: autoWith({ status: "charging", charging }) }));
@@ -1017,7 +1039,7 @@ describe("the monthly cap dialog", () => {
     check("420", "warning", `At your recent spend, agents reach this cap in about 19 hours. New runs then can't start until Jan 1 (UTC).${noTopUps}`);
     check("1000", "default", "Your agents can spend up to $587.70 more this month, and auto top-up can add up to 12 more top-ups ($600.00 of credit, $633.00 with fees).");
     vi.setSystemTime(Date.UTC(2026, 11, 31, 12));
-    check("480", "default", `Your agents can spend up to $67.70 more this month.${topUps}add up to 2 more top-ups ($100.00 of credit, $105.50 with fees).`);
+    check("480", "default", `Your agents can spend up to $67.70 more this month.${topUps}add up to 1 more top-up ($50.00 of credit, $52.75 with fees).`);
     check("420", "default", `Your agents can spend up to $7.70 more this month.${noTopUps}`);
   });
 

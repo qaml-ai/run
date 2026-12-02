@@ -135,6 +135,10 @@ function Value({ first, second }: { first: ReactNode; second?: ReactNode }) {
   );
 }
 
+function inFlightCreditUsd(auto: AutoTopUp | undefined) {
+  return auto?.status === "charging" && auto.charging ? auto.charging.amountUsd : 0;
+}
+
 function AutoTopUpRow({ auto, billing, spend, busy, onOpen, onTurnOff }: {
   auto: AutoTopUp; billing: Billing; spend: number | undefined; busy: boolean;
   onOpen(dialog: BillingDialog): void; onTurnOff(): void;
@@ -163,9 +167,11 @@ function AutoTopUpRow({ auto, billing, spend, busy, onOpen, onTurnOff }: {
     );
   }
   const cap = billing.monthlyCapUsd;
+  const credit = billing.balanceUsd;
   const left = auto.amountUsd && spend !== undefined
-    ? Math.min(auto.remainingThisMonth.topUps, remainingTopUps(cap, spend, billing.balanceUsd, auto.monthCreditUsd, auto.amountUsd))
+    ? Math.min(auto.remainingThisMonth.topUps, remainingTopUps(cap, spend, credit + inFlightCreditUsd(auto), auto.monthCreditUsd, auto.amountUsd))
     : auto.remainingThisMonth.topUps;
+  const remaining = left > 0 ? `Up to ${left} more ${left === 1 ? "top-up" : "top-ups"} this month` : "No more top-ups this month";
   const reached = cap > 0 && spend !== undefined && spend >= cap;
   const second = auto.status === "charging" ? (
     // Muted, not signal blue: blue means an agent at work.
@@ -181,7 +187,7 @@ function AutoTopUpRow({ auto, billing, spend, busy, onOpen, onTurnOff }: {
         : `Resumes ${nextMonthStart()}: your credit already reaches the monthly cap`
   ) : auto.status === "paused" ? (
     "Paused"
-  ) : left > 0 ? `Up to ${left} more ${left === 1 ? "top-up" : "top-ups"} this month` : "No more top-ups this month";
+  ) : remaining;
   return (
     <SettingsRow label={label} action>
       <Value first={<span><Settings auto={auto} /></span>} second={second} />
@@ -503,7 +509,7 @@ function AutoTopUpDialog({ billing, auto, spend, perDay, onOpen, onClose, reload
     ? chargeNow({ creditUsd: credit, capUsd: cap, spendUsd: spent, monthCreditUsd: auto.monthCreditUsd, belowUsd, amountUsd })
     : undefined;
   const charge = asked ? asked.charge : charges;
-  const left = amountOk ? remainingTopUps(cap, spent, credit, auto.monthCreditUsd, amountUsd) : 0;
+  const left = amountOk ? remainingTopUps(cap, spent, credit + inFlightCreditUsd(auto), auto.monthCreditUsd, amountUsd) : 0;
 
   const helper = (usd: number | undefined, ok: boolean, range: string, warnUnderHalfDay: boolean) => {
     if (!perDay || !ok || usd === undefined) return range;
@@ -684,7 +690,7 @@ function CapDialog({ billing, spend, perDay, onClose, reload }: Omit<DialogProps
     else kind = next > current ? "raise" : "lower";
   }
   const room = valid ? Math.max(0, next - spent) : 0;
-  const topUps = valid && canTopUp ? remainingTopUps(next, spent, credit, auto.monthCreditUsd, amount) : 0;
+  const topUps = valid && canTopUp ? remainingTopUps(next, spent, credit + inFlightCreditUsd(auto), auto.monthCreditUsd, amount) : 0;
   const topUpEffect = topUps > 0
     ? <>add up to {topUps} more {topUps === 1 ? "top-up" : "top-ups"} (<Money usd={timesUsd(topUps, amount)} /> of credit, <Money usd={timesUsd(topUps, chargeUsd(amount))} /> with fees).</>
     : <>add no more top-ups this month.</>;
