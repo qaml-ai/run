@@ -15,6 +15,6 @@ func firecrackerServiceCgroup() (string, error) {
 	return "", fmt.Errorf("the Firecracker jailer requires Linux")
 }
 
-func prepareFirecrackerJail(_, _, _, _ string) (string, error) {
-	return "", fmt.Errorf("the Firecracker jailer requires Linux")
+func prepareFirecrackerJail(_, _, _ string, _ int) error {
+	return fmt.Errorf("the Firecracker jailer requires Linux")
 }
