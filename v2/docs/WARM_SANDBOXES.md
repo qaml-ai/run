@@ -110,7 +110,8 @@ after it was paused is stopped as before (final sync, unmount, container destroy
 
 **Bound.** At most 540 s: a paused VM must stop before `CamelfsContainerDO`'s 10-minute orphan alarm. Its ref lease
 (600 s from its boot or last reuse) still applies, so a VM is never kept beyond its lease either. Unset or `0` keeps the
-old behaviour. Production sets 540: an idle VM lives at most about 10 minutes.
+old behaviour. Production sets 0 (off): with cold boots near 1 s, a resumed turn (1.1 s on the pilot) saved about
+1.3 s over a cold one (2.4 s), at the cost of a paused container for up to 540 s per idle period. 540 restores it.
 
 **Billing.** Unchanged for tenants: VM time is billed per command (each exec's `billableMs`), never for boots, pauses or
 idle time. Keep-warm costs the platform an idle container for up to `CAMELFS_VM_KEEPWARM_S` per idle period, about
