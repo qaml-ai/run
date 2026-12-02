@@ -25,6 +25,7 @@ import { sendOpsAlert } from "./canary.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, reportFundingBlocked, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
+import { foldAgentKey, prefixRangeEnd } from "./lib/agent-key-prefix.ts";
 import { AlarmJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./browser.ts";
 import {
@@ -931,6 +932,7 @@ export class TenantDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec(`ALTER TABLE agents_index ADD COLUMN ${column} ${type}`);
       }
     }
+    this.ensureAgentKeyFolded(agentColumns.some(({ name }) => name === "agent_key_lc"));
     // V2-L13: start attributing new settlements at table creation. Old usage remains unattributed.
     const sql = this.ctx.storage.sql;
     if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_agent_daily'").toArray().length) {
@@ -996,6 +998,29 @@ export class TenantDO extends DurableObject<Env> {
     `);
     this.ensureOpsAggregates();
     this.schemaReady = true;
+  }
+
+  /**
+   * V2-L27: `agent_key_lc` is the key lowercased (foldAgentKey), with its own index, so `GET /v2/agents?prefix=`
+   * matches keys ignoring case through an index range instead of a scan. Both agents_index inserts set it; no
+   * statement changes `agent_key`. Rows with no folded key are filled at every start, through the index (a start with
+   * none reads no rows): the first start on this code fills every row (two rows written per agent, once), and a start
+   * after a rollback fills the rows the older code inserted without it. Folding runs in JavaScript, not SQLite's
+   * lower() (ASCII only), so a backfilled row folds as a newly inserted one does.
+   */
+  private ensureAgentKeyFolded(hasColumn: boolean): void {
+    const sql = this.ctx.storage.sql;
+    if (!hasColumn) sql.exec("ALTER TABLE agents_index ADD COLUMN agent_key_lc TEXT");
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_agents_key_lc ON agents_index(agent_key_lc)");
+    const unfolded = sql.exec<{ id: string; agent_key: string }>(
+      "SELECT id, agent_key FROM agents_index WHERE agent_key_lc IS NULL",
+    ).toArray();
+    if (!unfolded.length) return;
+    this.ctx.storage.transactionSync(() => {
+      for (const row of unfolded) {
+        sql.exec("UPDATE agents_index SET agent_key_lc = ?1 WHERE id = ?2", foldAgentKey(row.agent_key), row.id);
+      }
+    });
   }
 
   /**
@@ -4073,8 +4098,8 @@ export class TenantDO extends DurableObject<Env> {
 
       const now = Date.now();
       this.ctx.storage.sql.exec(
-        `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+        `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
            key_scope = excluded.key_scope,
            repo_id = excluded.repo_id,
@@ -4093,6 +4118,7 @@ export class TenantDO extends DurableObject<Env> {
         definitionSlug,
         featuresJson,
         now,
+        foldAgentKey(params.key),
       );
 
       if (params.compatPut) {
@@ -4323,8 +4349,8 @@ export class TenantDO extends DurableObject<Env> {
     this.requireProfile();
     const now = Date.now();
     this.ctx.storage.sql.exec(
-      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12)
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model,
          key_scope = CASE WHEN ?11 THEN excluded.key_scope ELSE agents_index.key_scope END,
@@ -4343,6 +4369,7 @@ export class TenantDO extends DurableObject<Env> {
       entry.definitionSlug,
       now,
       entry.keyScope === undefined ? 0 : 1,
+      foldAgentKey(entry.key),
     );
   }
 
@@ -4479,12 +4506,24 @@ export class TenantDO extends DurableObject<Env> {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (prefix) {
-      params.push(prefix.length, prefix, prefix.length, prefix);
-      const p1 = params.length - 3;
-      const p2 = params.length - 2;
-      const p3 = params.length - 1;
-      const p4 = params.length;
-      clauses.push(`(substr(agent_key, 1, ?${p1}) = ?${p2} OR substr(id, 1, ?${p3}) = ?${p4})`);
+      // V2-L27: the key ignoring case, through idx_agents_key_lc; the id as given or lowercased, through its primary
+      // key. Each is an index range [prefix, the next string after every string starting with it).
+      const ranges: string[] = [];
+      const range = (column: string, start: string) => {
+        params.push(start);
+        const end = prefixRangeEnd(start);
+        if (end === null) {
+          ranges.push(`${column} >= ?${params.length}`);
+        } else {
+          params.push(end);
+          ranges.push(`(${column} >= ?${params.length - 1} AND ${column} < ?${params.length})`);
+        }
+      };
+      const folded = foldAgentKey(prefix);
+      range("agent_key_lc", folded);
+      range("id", prefix);
+      if (folded !== prefix) range("id", folded);
+      clauses.push(`(${ranges.join(" OR ")})`);
     }
     if (definitionId) {
       params.push(definitionId);
