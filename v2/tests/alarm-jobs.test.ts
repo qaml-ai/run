@@ -16,6 +16,13 @@ import { CamelRun } from "../sdk/src/index.ts";
 
 const ADMIN_SECRET = "test-admin-secret-alarm-jobs";
 const MINUTE = 60_000;
+/**
+ * How far a test moves an object's clock ahead before pushing jobs it runs by hand. The object arms
+ * a real platform alarm at a job's time, so a job due a second from real now could fire on its own
+ * (on a slow runner) before the test's `runDue`, running it twice or out of order. Jobs a test
+ * drives by hand are pushed an hour into real time, where no platform alarm reaches them.
+ */
+const LEAD = 60 * MINUTE;
 
 interface JobRow { id: string; fn: string; time: number; interval_ms: number | null; errors: number; retry: string | null }
 interface JobsState { alarm: number | null; now: number; rows: JobRow[]; dueAt: Record<string, number> }
@@ -136,7 +143,8 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
 
   await t.test("runs due jobs in order: one-shot, interval, re-pushed, failing", async () => {
     const call = jobs("running");
-    const now = Date.now();
+    await call("advance", LEAD);
+    const now = Date.now() + LEAD;
     await call("push", { id: "late", fn: "f", time: now + 2 * MINUTE });
     await call("push", { id: "early", fn: "f", time: now + 1_000 });
     await call("push", { id: "tick", fn: "g", time: now + 2_000, intervalMs: MINUTE });
@@ -162,7 +170,8 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
 
   await t.test("a failing job follows its explicit policy: best-effort is dropped after 5, retry stays and is reported", async () => {
     const call = jobs("policy");
-    const now = Date.now();
+    await call("advance", LEAD);
+    const now = Date.now() + LEAD;
     await call("push", { id: "dream", fn: "f", time: now + 1_000, retry: "best-effort" });
     await call("push", { id: "periodic", fn: "f", time: now + 1_000, retry: "retry" });
     await call("setBehaviour", "dream", "throw");
