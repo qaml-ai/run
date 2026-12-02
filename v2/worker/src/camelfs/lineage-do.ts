@@ -46,8 +46,8 @@ import {
   DEFAULT_REF,
   encodeCommitBytes,
   encodeTreeBytes,
+  containerKeyForVm,
   encodeVmId,
-  encodeVmIdOnUniqueContainer,
   filterListEntries,
   getCommit,
   getObject,
@@ -259,6 +259,9 @@ export interface CamelFsLineageStorageStats {
   warnBytes: number;
   errorBytes: number;
 }
+
+/** The VM id whose container object a lineage created ahead of its next cold boot (pretouchNextContainer). */
+const PRETOUCHED_VM_KEY = "pretouched-vm-v1";
 
 /**
  * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs, and one
@@ -565,6 +568,35 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (pending[0]) return { owned: true, data: toBytes(pending[0].data) };
     const hot = this.getHotBlob(hash);
     return hot ? { owned: true, data: hot } : { owned: true };
+  }
+
+  /**
+   * The first call into a container Durable Object that does not exist yet took 360-940 ms on the pilot, longer than the
+   * container start (a unique-id object took as long, so it is the object's creation, not the name lookup). A lineage
+   * therefore creates its next cold boot's container object ahead of time: after it is created and after each cold
+   * boot, it picks the next VM id and touches that object (`CamelfsContainerDO.pretouch`: nothing starts, nothing is
+   * bound, it holds no data and costs nothing while idle). The next cold boot takes the id once (`takePretouchedVmId`);
+   * the object is bound to that VM only when the boot's `prestart` binds it, as any container is.
+   */
+  private pretouchNextContainer(): void {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    const meta = this.getLineageMeta();
+    if (!ns || !meta || this.env.CAMELFS_CONTAINER_URL) return;
+    const vmId = encodeVmId(meta.lineage);
+    this.ctx.storage.kv.put(PRETOUCHED_VM_KEY, vmId);
+    this.ctx.waitUntil(ns.get(ns.idFromName(containerKeyForVm(vmId))).pretouch(vmId).catch((err: unknown) => {
+      // Only latency: the next cold boot creates its object on its first call, as before.
+      console.warn(JSON.stringify({ event: "camelfs_container_pretouch_failed", error: String(err).slice(0, 200) }));
+    }));
+  }
+
+  /** The pretouched VM id for this cold boot, used once; null when there is none. */
+  private takePretouchedVmId(): string | null {
+    const vmId = this.ctx.storage.kv.get<string>(PRETOUCHED_VM_KEY);
+    if (!vmId) return null;
+    this.ctx.storage.kv.delete(PRETOUCHED_VM_KEY);
+    // A VM id is used once: never one a VM row already has.
+    return this.getVmRow(vmId) ? null : vmId;
   }
 
   private countOutbox(): number {
@@ -1144,6 +1176,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (initTreeBytes && initCommitBytes) {
       this.triggerAsyncOutboxFlush();
     }
+    this.pretouchNextContainer();
 
     return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash };
   }
@@ -2115,10 +2148,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
     const warm = network ? ({ result: "limited" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
-    // A cold boot's container gets a unique-id Durable Object: no global existence check on its first call.
-    const vmId = warm.result === "hit"
-      ? encodeVmId(meta.lineage, warm.slot)
-      : encodeVmIdOnUniqueContainer(meta.lineage, this.env.CAMELFS_CONTAINER_DO) ?? encodeVmId(meta.lineage);
+    // A cold boot uses the container object this lineage touched ahead of time (see pretouchNextContainer), when it has one.
+    const pretouched = warm.result === "hit" ? null : this.takePretouchedVmId();
+    const vmId = warm.result === "hit" ? encodeVmId(meta.lineage, warm.slot) : pretouched ?? encodeVmId(meta.lineage);
+    marks.containerPretouched = pretouched ? 1 : 0;
     const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
     const [admitted, started] = await Promise.allSettled([admitting, starting]);
@@ -2201,6 +2234,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
+    if (warm.result !== "hit") this.pretouchNextContainer();
 
     return {
       vmId,

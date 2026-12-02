@@ -1,7 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { containerKeyForVm, containerObjectIdForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
+import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 
@@ -218,7 +218,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   async initializeLineage(vmId: string, network?: NetworkPolicy | null): Promise<{ egressKey: string }> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
-    if (!lineage || !ns || !this.ctx.id.equals(containerObjectIdForVm(ns, vmId))) {
+    if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
       throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
     }
     const bound = await this.ctx.storage.get<string>("bound-vm-v1");
@@ -242,6 +242,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts });
     // The egress this container will start with, echoed so the caller can confirm it (lib/sandbox-policy.ts).
     return { egressKey: keyOf(await this.allowedHosts()) };
+  }
+
+  /**
+   * Creates this container's Durable Object ahead of its VM's cold boot (`CamelfsLineageDO.pretouchNextContainer`), so
+   * the boot's first call does not pay the object's creation. It starts nothing and binds nothing: the VM's `prestart`
+   * binds it later, exactly as it binds an object it meets for the first time. One small key makes the object exist.
+   */
+  async pretouch(vmId: string): Promise<void> {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (!decodeVmLineage(vmId) || vmPoolSlot(vmId) || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
+      throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
+    }
+    if (!(await this.ctx.storage.get("pretouched-at-v1"))) await this.ctx.storage.put("pretouched-at-v1", Date.now());
   }
 
   /**
@@ -762,7 +775,7 @@ export async function callContainerDaemon<T>(
   let text: string;
 
   const containerKey = containerKeyForVm(vmId);
-  const containerStub = env.CAMELFS_CONTAINER_DO?.get(containerObjectIdForVm(env.CAMELFS_CONTAINER_DO, vmId));
+  const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKey));
   // Bind before the VM can start fetching. Later exec/collect/ack calls keep the immutable
   // binding and need no additional inter-DO RPC on their request path.
   if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
@@ -849,7 +862,7 @@ export async function prestartContainer(
   }
   if (!ns) return null;
   const calledAt = Date.now();
-  const started = await ns.get(containerObjectIdForVm(ns, vmId)).prestart(vmId, network);
+  const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network);
   assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "" }, {
     networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
     accessKey: "",
@@ -882,7 +895,7 @@ async function readDaemonResponseText(res: Response): Promise<string> {
 
 export async function destroyContainerInstance(env: Env, vmId: string): Promise<void> {
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
-    const stub = env.CAMELFS_CONTAINER_DO.get(containerObjectIdForVm(env.CAMELFS_CONTAINER_DO, vmId));
+    const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKeyForVm(vmId)));
     await (stub as unknown as CamelfsContainerDO).destroyContainer();
   }
 }

@@ -91,6 +91,23 @@ test("V2-L4: container outbound binding enforces durable lineage ownership witho
     { url: `http://other.internal/objects/${aliceHash}` },
     { method: "POST" },
   ]) assert.equal((await get("alice", aliceHash, options)).status, 404);
+  // A boot mounts before its outbox reaches R2, so the gateway serves unflushed blobs from the lineage DO
+  // (readOwnedBlob): only to the lineage's own container, and a foreign one stays indistinguishable from a missing one.
+  for (const [lineage, content] of [["alice", "alice-unflushed"], ["bob", "bob-unflushed"]] as const) {
+    await call(lineage, "write", { puts: [{ path: "unflushed.txt", content }] });
+    await call(lineage, "flush");
+    assert.deepEqual(await call(lineage, "unflush", { hash: blobHash(content), content }), { inR2: false });
+  }
+  const pendingOwn = await get("alice", blobHash("alice-unflushed"));
+  assert.equal(pendingOwn.status, 200, "an unflushed blob is served from its own lineage");
+  assert.equal(await pendingOwn.text(), "alice-unflushed");
+  assert.equal(pendingOwn.headers.get("Cache-Control"), "private, no-store");
+  const pendingForeign = await get("alice", blobHash("bob-unflushed"));
+  assert.equal(pendingForeign.status, 404, "another lineage's unflushed blob is not served");
+  const pendingMissing = await get("alice", "e".repeat(64));
+  assert.equal(await pendingForeign.text(), await pendingMissing.text(), "a foreign unflushed blob looks missing");
+  assert.equal((await get("bob", blobHash("alice-unflushed"))).status, 404, "nor the other way round");
+  assert.equal((await get("bob", blobHash("bob-unflushed"))).status, 200);
   await call("alice", "flush");
   await call("alice", "forget");
   await call("alice", "tree-loads");
