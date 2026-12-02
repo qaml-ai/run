@@ -30,7 +30,7 @@ export type SessionClosedBy = "close" | "idle" | "run_end" | "agent_delete" | "m
 
 /** A billed session's close: the closing run (null outside a run), the opening run and its stored event identity. */
 export interface SessionBill {
-  /** The run the session closed in, or null (the idle reaper, agent delete, a retried bill). */
+  /** The run the session closed in, or null (the idle reaper, an ephemeral session at run end, agent delete). */
   runId: string | null;
   /** The run that opened the session: it funds the session and names its event. */
   ownerRunId: string | null;
@@ -102,6 +102,7 @@ export const SESSION_LIMITS = Object.freeze({
   settleMs: 3_000,
   liveViewDefaultMs: 10 * 60_000,
   liveViewMaxMs: 60 * 60_000,
+  /** Reconciling a closed Chromium session with Browser Run's recorded times: attempts, 30 s apart and growing. */
   pendingBillAttempts: 6,
   pendingBillRetryMs: 30_000,
 });
@@ -155,12 +156,18 @@ export interface SessionManagerHost {
   connectionIdleMs?: number;
 }
 
-/** A session bill waiting for Browser Run's recorded times (rows written before `closedBy` existed lack it). */
+/**
+ * A closed Chromium session waiting for Browser Run's recorded start and end, to reconcile what was billed at close
+ * (`billedMs`) with what Browser Run measured. A row without `billedMs` was written before billing moved to the close
+ * (it waited for Browser Run to bill at all): it is billed on its measured time when it comes due. Rows written before
+ * `closedBy` existed lack it.
+ */
 interface PendingBillInput {
   row: SessionRow;
   closedAt: number;
   runId?: string | null;
   closedBy?: SessionClosedBy;
+  billedMs?: number;
 }
 
 export interface ActionContext {
@@ -435,6 +442,8 @@ export class BrowserSessionManager {
     const capped = countsAgainstTenantCap({ provider: driver.provider, engine });
     if (capped) await this.acquireTenantLease(id);
     let remoteId: string | null;
+    // MONEY: a Chromium session's billed time starts when it is asked for, as Browser Run's own record does.
+    const acquireStartedAt = this.now();
     try {
       // Browser Run's keep-alive is its cap, not the idle timeout: camelRun's reaper closes the session at its idle
       // timeout (which Live View can raise), and Browser Run's own close is only the backstop.
@@ -461,7 +470,7 @@ export class BrowserSessionManager {
       title: null,
       idleMs,
       createdAt: now,
-      acquiredAt: now,
+      acquiredAt: acquireStartedAt,
       lastUsedAt: now,
       closedAt: null,
       closeReason: null,
@@ -669,7 +678,8 @@ export class BrowserSessionManager {
         // the browser closes itself after its keep-alive
       }
     }
-    await this.bill(this.store.get(id) ?? row, closedAt, 0, opts.runId ?? null, sessionClosedBy(reason));
+    // The billed time ends once the browser was told to close, as Browser Run's record of the session does.
+    await this.bill(this.store.get(id) ?? row, closedAt, this.now(), opts.runId ?? null, sessionClosedBy(reason));
     await this.armReap();
     return { closed: true, ...(profileSaved !== undefined ? { profileSaved } : {}), ...(note ? { note } : {}) };
   }
@@ -695,15 +705,17 @@ export class BrowserSessionManager {
   }
 
   /**
-   * MONEY: a session's browser time. Chromium on Browser Run is billed on the start and end times Browser Run records
-   * for the session (`getSession`); while it has not recorded the end yet, the bill waits (`browser_pending_bills`)
-   * and is retried by the alarm. Only when Browser Run never reports it is the measured wall time billed, logged as
-   * `browser_session_ms_measured`. Kitesurf is billed on its connected spans only (its browser exists only while
-   * connected: torn down after 30 s without a call and between turns, then rebuilt), summed from connect to teardown;
-   * a tenant's CDP browser ($0, the tenant's own bill) is recorded with the measured wall time. Every bill is at the
-   * rate captured when the session opened (`sessionUsdPerHour`).
+   * MONEY: a session's browser time, billed once, at its close, so a session closed in its run is on that run's usage
+   * and receipt. Chromium and a tenant's CDP browser ($0, the tenant's own bill) are billed on the measured time from
+   * asking Browser Run for the browser to telling it to close (`releasedAt`); Kitesurf on its connected spans only (its
+   * browser exists only while connected: torn down after 30 s without a call and between turns, then rebuilt), summed
+   * from connect to teardown. Every bill is at the rate captured when the session opened (`sessionUsdPerHour`).
+   *
+   * Browser Run's own record of a Chromium session (`getSession`) is what Cloudflare charges camelRun, but it reports
+   * the end only some time after the close (minutes, in production). It is not waited for: it reconciles the bill
+   * afterwards (`settlePending`), logged as `browser_session_reconciled` with both times, and never charges again.
    */
-  private async bill(row: SessionRow, closedAt: number, attempts: number, runId: string | null, closedBy: SessionClosedBy): Promise<void> {
+  private async bill(row: SessionRow, closedAt: number, releasedAt: number, runId: string | null, closedBy: SessionClosedBy): Promise<void> {
     const openMs = Math.max(0, closedAt - row.createdAt);
     const bill: SessionBill = {
       runId,
@@ -715,29 +727,67 @@ export class BrowserSessionManager {
     };
     // A Kitesurf session opened before spans were recorded (no captured rate) keeps the wall time it was opened under.
     const spans = row.engine === "kitesurf" && typeof row.usdPerHour === "number";
-    const measured = spans ? Math.max(0, row.connectedMs ?? 0) : Math.max(0, closedAt - row.acquiredAt);
-    const usage = (ms: number): BrowserUsage => ({ provider: row.provider, billing: row.provider === "cdp" ? "tenant" : "platform", engine: row.engine, browserMsUsed: ms });
+    const elapsed = spans ? row.connectedMs ?? 0 : releasedAt - row.acquiredAt;
+    // No session stays open past its maximum lifetime (the reaper closes it then), so no bill is longer: a late reaper
+    // or a bad timestamp cannot bill more than 4 hours, and a clock that went backwards bills nothing.
+    const measured = Math.min(SESSION_LIMITS.maxLifetimeMs, Math.max(0, Number.isFinite(elapsed) ? elapsed : 0));
+    if (measured !== elapsed) {
+      console.warn(JSON.stringify({ event: "browser_session_ms_clamped", sessionId: row.id, engine: row.engine, measuredMs: elapsed, billedMs: measured }));
+    }
+    this.host.onUsage(
+      { provider: row.provider, billing: row.provider === "cdp" ? "tenant" : "platform", engine: row.engine, browserMsUsed: measured },
+      `session:${row.id}`,
+      bill,
+    );
     if (row.provider === "cloudflare" && row.engine === "chromium" && row.remoteId) {
-      let times: { startTime?: number; endTime?: number } | null = null;
-      try {
-        const driver = await this.host.driver(row.provider, row.engine);
-        times = await driver.recordedTimes(row.remoteId);
-      } catch {
-        times = null;
-      }
-      if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
-        this.store.deletePendingBill(row.id);
-        this.host.onUsage(usage(times.endTime - times.startTime), `session:${row.id}`, bill);
-        return;
-      }
-      if (attempts < SESSION_LIMITS.pendingBillAttempts) {
-        this.store.putPendingBill(row.id, { row: { ...row, sealedState: null, snapshot: null }, closedAt, runId, closedBy }, closedAt + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
-        return;
-      }
-      console.warn(JSON.stringify({ event: "browser_session_ms_measured", sessionId: row.id, engine: row.engine, ms: measured, reason: "Browser Run did not report the session's end time" }));
+      this.store.putPendingBill(
+        row.id,
+        { row: { ...row, sealedState: null, snapshot: null }, closedAt, runId, closedBy, billedMs: measured } satisfies PendingBillInput,
+        releasedAt + SESSION_LIMITS.pendingBillRetryMs,
+        1,
+      );
+    }
+  }
+
+  /**
+   * A closed Chromium session's billed time against Browser Run's recorded start and end: logged once Browser Run
+   * reports the end (`browser_session_reconciled`), or as `browser_session_unreconciled` after the last attempt. It
+   * charges nothing: the session was billed at its close. A pending row from before billing moved to the close (no
+   * `billedMs`, never billed) is billed now, on its measured time, then reconciled.
+   */
+  private async settlePending(input: PendingBillInput, attempts: number): Promise<void> {
+    const { row, closedAt } = input;
+    if (input.billedMs === undefined) {
+      this.store.deletePendingBill(row.id);
+      await this.bill(row, closedAt, closedAt, input.runId ?? null, input.closedBy ?? "close");
+      return;
+    }
+    let times: { startTime?: number; endTime?: number } | null = null;
+    let error: string | undefined;
+    try {
+      const driver = await this.host.driver(row.provider, row.engine);
+      times = await driver.recordedTimes(row.remoteId);
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+    if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
+      this.store.deletePendingBill(row.id);
+      const recordedMs = times.endTime - times.startTime;
+      console.log(JSON.stringify({
+        event: "browser_session_reconciled", sessionId: row.id, engine: row.engine,
+        billedMs: input.billedMs, recordedMs, deltaMs: recordedMs - input.billedMs,
+      }));
+      return;
+    }
+    if (attempts < SESSION_LIMITS.pendingBillAttempts) {
+      this.store.putPendingBill(row.id, input, this.now() + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
+      return;
     }
     this.store.deletePendingBill(row.id);
-    this.host.onUsage(usage(measured), `session:${row.id}`, bill);
+    console.warn(JSON.stringify({
+      event: "browser_session_unreconciled", sessionId: row.id, engine: row.engine, billedMs: input.billedMs,
+      reason: error ? `Browser Run's session record could not be read: ${error}` : "Browser Run did not report the session's end time",
+    }));
   }
 
   /** Closes the ephemeral sessions of a run that ended, and takes its credentials out of the others. */
@@ -760,12 +810,11 @@ export class BrowserSessionManager {
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) await this.close(row.id, reason).catch(() => {});
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
-      const { row, closedAt, runId, closedBy } = bill.input as PendingBillInput;
-      await this.bill(row, closedAt, SESSION_LIMITS.pendingBillAttempts, runId ?? null, closedBy ?? "close").catch(() => {});
+      await this.settlePending(bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts).catch(() => {});
     }
   }
 
-  /** The alarm's job: close idle and expired sessions, retry pending bills, forget old closed rows. Answers the next due time. */
+  /** The alarm's job: close idle and expired sessions, reconcile closed ones, forget old closed rows. Answers the next due time. */
   async reap(): Promise<number | null> {
     const now = this.now();
     for (const row of this.store.listOpen()) {
@@ -778,8 +827,7 @@ export class BrowserSessionManager {
       if (lastUsed + row.idleMs <= now) await this.close(row.id, "idle_timeout").catch(() => {});
     }
     for (const bill of this.store.duePendingBills(now)) {
-      const { row, closedAt, runId, closedBy } = bill.input as PendingBillInput;
-      await this.bill(row, closedAt, bill.attempts, runId ?? null, closedBy ?? "close").catch(() => {});
+      await this.settlePending(bill.input as PendingBillInput, bill.attempts).catch(() => {});
     }
     this.store.deleteExpiredClosed(now);
     return this.store.nextDueAt(SESSION_LIMITS.maxLifetimeMs);

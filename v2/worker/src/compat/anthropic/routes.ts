@@ -411,8 +411,24 @@ async function putAgent(cma: Cma, agent: Json): Promise<void> {
   await cma.tenant.compatPut(NS_AGENT, id, { agent });
 }
 
+/**
+ * Structured output (a JSON format or schema the reply must follow) is not part of the Managed Agents agent or session
+ * API, and camelRun does not apply one to a facade agent: a request that sets one is refused, never run without it.
+ */
+const STRUCTURED_OUTPUT_FIELDS = ["output_config", "output_format", "response_format", "outputs"] as const;
+
+function rejectStructuredOutput(body: Json, where: string): void {
+  for (const k of STRUCTURED_OUTPUT_FIELDS) {
+    if (body[k] !== undefined && body[k] !== null) {
+      throw notSupported(`${where}.${k} (structured output: ask for the format in the agent's system prompt or the user message)`);
+    }
+  }
+}
+
 function buildAgent(env: Env, body: Json, base: Json | null): Json {
   const merged: Json = { ...(base ?? {}) };
+  rejectStructuredOutput(body, "agent");
+  if (body.model !== null && typeof body.model === "object") rejectStructuredOutput(body.model as Json, "agent.model");
   if (body.multiagent !== undefined && body.multiagent !== null) {
     throw notSupported("multiagent (use camelRun's `delegate` builtin for sub-agents)");
   }
@@ -1638,6 +1654,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         else if (r.type !== "agent") throw invalid("agent.type must be 'agent' or 'agent_with_overrides'");
       } else throw invalid("agent is required");
       if (!ID_RE.test(agentId)) throw notFound("Agent", agentId);
+      rejectStructuredOutput(body, "session");
+      if (overrides) rejectStructuredOutput(overrides, "agent");
+      if (overrides && overrides.model !== null && typeof overrides.model === "object") rejectStructuredOutput(overrides.model as Json, "agent.model");
       if (typeof body.environment_id !== "string" || !ID_RE.test(body.environment_id)) throw invalid("environment_id is required");
       if (body.resources !== undefined && body.resources !== null && !Array.isArray(body.resources)) throw invalid("resources must be an array");
       const resources = (Array.isArray(body.resources) ? body.resources : []) as unknown[];

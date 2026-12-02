@@ -37,7 +37,8 @@ interface Harness {
   manager: BrowserSessionManager;
   browser: FakeBrowser;
   usage: Array<{ usage: BrowserUsage; ref: string; bill: SessionBill }>;
-  clock: { skew: number };
+  /** `at` fixes the clock (exact billed times); otherwise it is real time plus `skew`. */
+  clock: { skew: number; at?: number };
   recorded: { times: { startTime?: number; endTime?: number } | null };
 }
 
@@ -51,7 +52,7 @@ function harness(opts: {
   const browser = new FakeBrowser({ pages: structuredClone(PAGES), persistent: engine === "chromium", unsupported: engine === "kitesurf" ? ["Cloudflare.getLiveView"] : [] });
   const usage: Harness["usage"] = [];
   const settings: BrowserSessionSettings = { provider: "cloudflare", engine, ...opts.settings };
-  const clock = { skew: 0 };
+  const clock: Harness["clock"] = { skew: 0 };
   const recorded: Harness["recorded"] = { times: null };
   let remote = 0;
   const driver = (provider: "cloudflare" | "cdp", eng: string): SessionDriver => ({
@@ -68,7 +69,7 @@ function harness(opts: {
   const manager = new BrowserSessionManager({
     sql: nodeSqlStorage(),
     env: { VAULT_SECRET: "browser-session-test-vault-secret-32b", BROWSER: undefined as never },
-    now: () => Date.now() + clock.skew,
+    now: () => clock.at ?? Date.now() + clock.skew,
     settings: () => settings,
     driver: async (provider, eng) => driver(provider, eng),
     credentialRecord: async () => null,
@@ -143,8 +144,9 @@ async function tenantObject(t: TestContext) {
 describe("browser session billing: price and rate", () => {
   it("bills a 15-minute Chromium session exactly $0.03 at $0.12 per browser-hour, to the millisecond", async () => {
     const h = harness();
+    h.clock.at = 1_000_000;
     await h.manager.open({ name: "q" }, ctx);
-    h.recorded.times = { startTime: 1_000, endTime: 1_000 + 15 * 60_000 };
+    h.clock.at = 1_000_000 + 15 * 60_000;
     await executeSessionTool(h.manager, "browser_close", { session: "q" }, ctx);
     assert.equal(h.usage.length, 1);
     const { usage, bill } = h.usage[0]!;
@@ -158,6 +160,7 @@ describe("browser session billing: price and rate", () => {
   it("captures the rate when a session opens: a price change never reprices an open session, and older sessions keep $0.09", async () => {
     const h = harness({ settings: { maxSessions: 4 } });
     const original = BROWSER_PRICE_USD_PER_HOUR.chromium;
+    h.clock.at = 1_000_000;
     try {
       await h.manager.open({ name: "before" }, ctx);
       assert.equal(h.manager.store.get("before")?.usdPerHour, 0.12, "the rate is on the session row");
@@ -168,7 +171,7 @@ describe("browser session billing: price and rate", () => {
       await h.manager.open({ name: "legacy" }, ctx);
       (h.manager.store as unknown as { sql: SqlStorage }).sql.exec("UPDATE browser_sessions SET usd_per_hour = NULL WHERE id = 'legacy'");
       assert.equal(h.manager.store.get("legacy")?.usdPerHour, null);
-      h.recorded.times = { startTime: 1_000, endTime: 3_601_000 };
+      h.clock.at = 1_000_000 + 3_600_000;
       await h.manager.closeAll("t");
     } finally {
       BROWSER_PRICE_USD_PER_HOUR.chromium = original;

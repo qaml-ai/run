@@ -33,7 +33,7 @@ export async function browserRunQuickAction(
  * Browser Run sessions through the same binding (Chromium; documented at
  * https://developers.cloudflare.com/browser-run/reference/browser-binding-api/): `acquire` a session with a keep-alive,
  * `connectSession` for a session-pinned WebSocket, `closeSession`, and `getSession` for the start and end times Browser
- * Run records (what a session is billed on). A binding without these methods (the self-host shim) answers
+ * Run records (a session's bill, made at its close on camelRun's measured time, is reconciled against them). A binding without these methods (the self-host shim) answers
  * `browser_sessions_unsupported`, never a stateless stand-in.
  */
 export interface BrowserSessionBinding {
