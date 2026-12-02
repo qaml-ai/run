@@ -19,6 +19,7 @@ import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
+import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
 import { UsedByCell, type UsedByAgent } from "@/components/used-by";
 import {
@@ -29,7 +30,7 @@ import { revealSoon } from "@/lib/focus";
 import { useSearch } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
-import { cn } from "@/lib/utils";
+import { cn, sameItems } from "@/lib/utils";
 
 /** The config fields this form shows. Saving replaces them; every other field of the saved definition is kept. */
 const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd"] as const;
@@ -187,15 +188,18 @@ export function DefinitionSheet({
   const { mode } = editing;
   const source = mode === "new" ? undefined : editing.definition;
   const cfg: DefinitionConfig = source?.config ?? {};
-  const [slug, setSlug] = useState(mode === "copy" ? `${source!.slug}-copy` : source?.slug ?? "");
+  const startSlug = mode === "copy" ? `${source!.slug}-copy` : source?.slug ?? "";
+  // A new definition starts with the same tools as a new agent.
+  const startTools = mode === "new" ? DEFAULT_TOOLS : cfg.builtins ?? [];
+  const startSpend = cfg.spendLimitUsd !== undefined ? String(cfg.spendLimitUsd) : "";
+  const [slug, setSlug] = useState(startSlug);
   // A definition with this name that the list didn't show, found by the check right before creating.
   const [taken, setTaken] = useState<Definition>();
   const [model, setModel] = useState(cfg.model ?? "");
   const accountDefault = useAccountDefault();
   const [instructions, setInstructions] = useState(cfg.instructions ?? "");
-  // A new definition starts with the same tools as a new agent.
-  const [builtins, setBuiltins] = useState<BuiltinSuite[]>(mode === "new" ? DEFAULT_TOOLS : cfg.builtins ?? []);
-  const [spend, setSpend] = useState(cfg.spendLimitUsd !== undefined ? String(cfg.spendLimitUsd) : "");
+  const [builtins, setBuiltins] = useState<BuiltinSuite[]>(startTools);
+  const [spend, setSpend] = useState(startSpend);
   const [keySet, setKeySet] = useState(cfg.keyScope ?? "");
   const [servers, setServers] = useState<ServerRow[]>(() => serverRows(cfg.mcpServers));
   const [serversTouched, setServersTouched] = useState(false);
@@ -219,6 +223,12 @@ export function DefinitionSheet({
   const spendInvalid = spend.trim() !== "" && !(Number.isFinite(Number(spend)) && Number(spend) >= 0);
   const serversInvalid = serversTouched && servers.some(rowInvalid);
   const invalid = spendInvalid || serversInvalid;
+
+  // Anything typed or picked is an edit: Escape, a click outside and the close button ask before dropping it.
+  const dirty = name !== startSlug || !!fromAgent || serversTouched || model !== (cfg.model ?? "")
+    || instructions.trim() !== (cfg.instructions ?? "").trim() || !sameItems(builtins, startTools)
+    || spend.trim() !== startSpend || keySet.trim() !== (cfg.keyScope ?? "");
+  const guard = useSheetGuard(dirty, onClose, mode === "edit" ? `Your edits to ${source!.slug} haven't been saved.` : "Your new definition hasn't been saved.");
 
   /** Opening Advanced at the foot of a long form scrolls it up, so what opened is in view. */
   function openAdvanced(open: boolean) {
@@ -322,8 +332,9 @@ export function DefinitionSheet({
   }
 
   return (
-    <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
+    <Sheet open onOpenChange={guard.onOpenChange}>
       <SheetContent>
+        {guard.prompt}
         <form onSubmit={save} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
             <SheetTitle className="break-words">{mode === "edit" ? source!.slug : "New definition"}</SheetTitle>

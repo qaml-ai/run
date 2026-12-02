@@ -11,6 +11,7 @@ import { Advanced } from "@/components/advanced";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { SecretReveal } from "@/components/secret-reveal";
+import { isDismissal, useSheetGuard } from "@/components/sheet-guard";
 import {
   api, CHANNEL_ACCESS, CHANNEL_SCOPES, isLegacyChannel, type AgentSummary, type Channel, type ChannelScope,
   type Definition,
@@ -28,6 +29,10 @@ import {
 import { LimitsFieldset, AccessField, ScopeField } from "./fields";
 import { type HeldCode, heldCode } from "./pairing";
 import { ChannelView } from "./sheet";
+
+/** Limits typed differently from the ones the form started with. */
+const limitsEdited = (limits: LimitInputs, from: LimitInputs) =>
+  (Object.keys(from) as (keyof LimitInputs)[]).some(key => limits[key].trim() !== from[key]);
 
 // ---- edit a channel
 
@@ -58,6 +63,11 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
 
   const hasAccess = !legacy && kind !== "http";
   const secrets = !legacy && (kind === "telegram" || kind === "slack");
+  // Anything typed or picked is an edit, a pasted token included: Escape, a click outside and the close button ask first.
+  const dirty = name !== channel.name || definition !== (channel.definition ?? NONE) || scope !== (channel.scope ?? CHANNEL_SCOPES[kind][0])
+    || access.mode !== initialMode || access.allow !== (channel.access?.allow ?? []).join(", ")
+    || limitsEdited(limits, limitInputs(channel.limits)) || !!botToken.trim() || !!signingSecret.trim();
+  const guard = useSheetGuard(dirty, onClose, `Your edits to ${channel.name} haven't been saved.`);
   const clash = name.trim() ? takenName(name, channels, channel.id) : undefined;
   const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
   const accessError = hasAccess ? accessProblem(access) : undefined;
@@ -120,8 +130,9 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   const masked = channel.credentials ?? {};
 
   return (
-    <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
+    <Sheet open onOpenChange={guard.onOpenChange}>
       <SheetContent>
+        {guard.prompt}
         <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
             <SheetTitle>Edit {channel.name}</SheetTitle>
@@ -268,7 +279,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const [fromName, setFromName] = useState("");
   const [replyUrl, setReplyUrl] = useState("");
   // HTTP channels start with a signing secret of ours, so their URL alone can't start runs; people can clear it.
-  const [secret, setSecret] = useState(randomSecret);
+  const [startSecret] = useState(randomSecret);
+  const [secret, setSecret] = useState(startSecret);
   const [advanced, setAdvanced] = useState(false);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -319,6 +331,15 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const replyError = http && replyUrl.trim() && !isHttpUrl(replyUrl) ? "Use a URL that starts with https://." : undefined;
   const limitError = kind && limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
   const invalid = !!(nameError || answerError || tokenError || accessError || replyError || limitError);
+
+  // Anything typed or picked is an edit, a pasted token included, until the channel is made. Picking a kind alone isn't.
+  const dirty = !created && (
+    name.trim() !== (starting.name ?? "").trim() || (!!definition && definition !== NONE && definition !== (starting.definition ?? ""))
+    || !!botToken.trim() || !!address.trim() || !!fromName.trim() || !!replyUrl.trim() || secret !== startSecret || !!access.allow.trim()
+    || (!!kind && (access.mode !== (kind === "email" ? "allowlist" : "owner") || scope !== CHANNEL_SCOPES[kind][0]
+      || limitsEdited(limits, limitInputs(DEFAULT_LIMITS[kind]))))
+  );
+  const guard = useSheetGuard(dirty, onClose, "Your new channel hasn't been added.");
 
   function choose(next: Kind) {
     setKind(next);
@@ -717,15 +738,15 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
 
   return (
     <Sheet open onOpenChange={(open, details) => {
-      if (open) return;
-      if (!dismissable && (details?.reason === "escape-key" || details?.reason === "outside-press" || details?.reason === "close-press")) return;
-      onClose();
+      if (!open && !dismissable && isDismissal(details)) return;
+      guard.onOpenChange(open, details);
     }}>
       <SheetContent
         showCloseButton={dismissable}
         // A kind given (the empty state's buttons, a replacement): its first field. Otherwise the first kind.
         initialFocus={() => (starting.kind ? document.getElementById("channel-name") : document.querySelector<HTMLElement>("#channel-kind [role=radio]")) ?? true}
       >
+        {guard.prompt}
         {content}
       </SheetContent>
     </Sheet>
