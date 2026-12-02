@@ -82,6 +82,7 @@ import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
+import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "./lib/tool-header-seal.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
@@ -441,6 +442,12 @@ export class AgentDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
     this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
     this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
+    const configColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(config)").toArray();
+    if (!configColumns.some((column) => column.name === "headers_sealed_by")) {
+      // `headerSealState` of config_json: the key ids that sealed its header values, "plain" while any is plain,
+      // "" none. NULL: written by code from before sealing (V2-L16), not yet checked.
+      this.ctx.storage.sql.exec("ALTER TABLE config ADD COLUMN headers_sealed_by TEXT");
+    }
     const vmSessionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
     if (!vmSessionColumns.some((column) => column.name === "policy_key")) {
       // `sandboxPolicyKey` of the policy the cached VM was booted under ("": unrestricted and writable).
@@ -602,13 +609,40 @@ export class AgentDO extends DurableObject<Env> {
     const now = Math.max(Date.now(), (this.cachedConfig?.updatedAt ?? 0) + 1);
     const normalized: AgentConfig = { ...cfg, engine: "pi", updatedAt: now };
     this.ctx.storage.sql.exec(
-      `INSERT INTO config (id, config_json, updated_at)
-       VALUES (1, ?1, ?2)
-       ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
+      `INSERT INTO config (id, config_json, updated_at, headers_sealed_by)
+       VALUES (1, ?1, ?2, ?3)
+       ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at,
+         headers_sealed_by = excluded.headers_sealed_by`,
       JSON.stringify(normalized),
       now,
+      headerSealState(normalized),
     );
     this.cachedConfig = normalized;
+  }
+
+  /**
+   * Lazy migration of a config stored before header sealing (V2-L16): its plain MCP and webhook header values are
+   * sealed in place, keeping updatedAt. Runs on a write, a state read and a run's start, so an idle agent is sealed
+   * the next time it is used. A write that lands during the sealing wins and is sealed on its own path.
+   */
+  private async sealStoredHeaders(): Promise<void> {
+    this.ensureSql();
+    const cfg = this.readConfigOrNull();
+    if (!cfg || !needsHeaderSealing(this.env, cfg)) return;
+    const sealed = await sealConfigHeaders(this.env, cfg.tenantId, cfg);
+    if (this.readConfigOrNull() !== cfg) return;
+    const normalized: AgentConfig = { ...sealed, engine: "pi" };
+    this.ctx.storage.sql.exec(
+      `UPDATE config SET config_json = ?1, headers_sealed_by = ?2 WHERE id = 1`,
+      JSON.stringify(normalized),
+      headerSealState(normalized),
+    );
+    this.cachedConfig = normalized;
+  }
+
+  /** A config as an RPC result carries it: header values opened, so no sealed value leaves this object. */
+  private async configForRpc<T extends AgentConfig>(cfg: T): Promise<T> {
+    return openConfigHeaders(this.env, cfg.tenantId, cfg);
   }
 
   /**
@@ -1761,6 +1795,9 @@ export class AgentDO extends DurableObject<Env> {
     if (this.destroying) {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
+    // A run is the read that seals a config from before header sealing (awaited only when there is something to seal).
+    const unsealed = this.readConfigOrNull();
+    if (unsealed && needsHeaderSealing(this.env, unsealed)) await this.sealStoredHeaders();
     const cfg = this.requireConfig();
     const prompt = String(body.prompt ?? "");
     const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
@@ -3124,6 +3161,9 @@ export class AgentDO extends DurableObject<Env> {
     initialRun?: { input: StartRunInput; hints?: StartRunHints },
   ): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
     this.ensureSql();
+    // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
+    await this.sealStoredHeaders();
+    incoming = await sealConfigHeaders(this.env, incoming.tenantId, incoming);
     const existing = this.readConfigOrNull();
     const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
     // Every create and model change lands here (the API, Hosted MCP, channels, delegated children, the facades): a
@@ -3262,14 +3302,14 @@ export class AgentDO extends DurableObject<Env> {
         );
       }
       const run = await this.enqueueOrRunPi(initialRun.input, initialRun.hints);
-      return { config: merged, created: !existing, run };
+      return { config: await this.configForRpc(merged), created: !existing, run };
     }
 
     await indexSync;
     if (existing) {
       await this.scheduleNextAlarm();
     }
-    return { config: merged, created: !existing };
+    return { config: await this.configForRpc(merged), created: !existing };
   }
 
   private async syncIndexedModel(config: AgentConfig): Promise<void> {
@@ -3390,7 +3430,7 @@ export class AgentDO extends DurableObject<Env> {
     page?: { first: boolean; last: boolean };
   }): Promise<{ seeded: true; followsDefault?: boolean }> {
     this.ensureSql();
-    const cfg: AgentConfig = { ...payload.config, engine: "pi" };
+    const cfg: AgentConfig = { ...(await sealConfigHeaders(this.env, payload.config.tenantId, payload.config)), engine: "pi" };
     const page = payload.page ?? { first: true, last: true };
     if (page.first) {
       // Marked before anything is copied; cleared only once the last page and the id map committed.
@@ -3553,7 +3593,12 @@ export class AgentDO extends DurableObject<Env> {
     }
   > {
     this.ensureSql();
-    const cfg = this.requireConfig();
+    this.requireConfig();
+    await this.sealStoredHeaders();
+    const stored = this.requireConfig();
+    // Header values opened for the caller (it redacts them for API responses, or writes them back).
+    const opened = await this.configForRpc(stored);
+    const cfg = { ...stored, tools: opened.tools, mcpServers: opened.mcpServers };
     const latestRunRow = this.ctx.storage.sql
       .exec<{ id: string }>(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 1`)
       .toArray()[0];
@@ -4316,8 +4361,9 @@ export class AgentDO extends DurableObject<Env> {
       definitionSlug: sourceCfg.definition ?? null,
     });
 
+    // Header values travel opened (the child may still run code from before sealing) and the child seals its own.
     const forkedConfig: AgentConfig = {
-      ...sourceCfg,
+      ...(await this.configForRpc(sourceCfg)),
       model,
       id: newAgentId,
       key: newKey,

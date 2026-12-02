@@ -22,6 +22,9 @@
     "NEW_TENANT_QUOTAS_ENABLED": "false",
     "AUTO_SUSPEND_ENABLED": "true",
     "AUTO_SUSPEND_MODE": "log",
+    // MCP and webhook header sealing (V2-L16), deploy 1 of 2: open sealed values, store plain. Remove this line (seal)
+    // once this deploy is over 24 h old, so every Durable Object runs code that opens sealed values.
+    "TOOL_HEADER_SEALING": "read",
     "STRIPE_MODE": "live",
     "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
     "CAMELFS_BACKEND": "cloudflare",

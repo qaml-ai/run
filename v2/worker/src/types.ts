@@ -108,6 +108,11 @@ export interface Env {
   VAULT_SECRET: string;
   /** "1": tests and local development may run without VAULT_SECRET on a fixed value (`vaultSecret` in crypto.ts); ignored on production runtimes. */
   ALLOW_DEV_VAULT_SECRET?: string;
+  /**
+   * MCP and webhook tool headers at rest (`lib/tool-header-seal.ts`, V2-L16): "seal" (default) seals them when stored;
+   * "read" stores them as given and still opens sealed ones (the first of the two rollout deploys).
+   */
+  TOOL_HEADER_SEALING?: string;
   CONSOLE_SESSION_SECRET?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;
   SCAN_LOGIN_SECRET?: string;

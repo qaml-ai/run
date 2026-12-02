@@ -11,6 +11,7 @@ import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
+import { configJsonNeedsSealing, configJsonSealState, headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders, sealConfigJson } from "./lib/tool-header-seal.ts";
 import { languageInput } from "./lib/language.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "./lib/compat-timers.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
@@ -876,7 +877,16 @@ export class TenantDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec(`ALTER TABLE webhooks ADD COLUMN ${column} ${type}`);
       }
     }
+    // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
+    // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
+    const definitionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(definitions)").toArray();
+    if (!definitionColumns.some(({ name }) => name === "headers_sealed_by")) {
+      this.ctx.storage.sql.exec("ALTER TABLE definitions ADD COLUMN headers_sealed_by TEXT");
+    }
     const channelColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(channels)").toArray();
+    if (!channelColumns.some(({ name }) => name === "headers_sealed_by")) {
+      this.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN headers_sealed_by TEXT");
+    }
     if (!channelColumns.some(({ name }) => name === "webhook_settings_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN webhook_settings_json TEXT");
     }
@@ -3291,16 +3301,41 @@ export class TenantDO extends DurableObject<Env> {
     }
     // A definition's model is every new agent's default: a retired one is refused here, not at each agent's first run.
     assertModelNotRetired(normalizedConfig.model, this.env);
+    // Stored with its header values sealed; the result carries them as given.
+    const stored = await sealConfigHeaders(this.env, this.requireProfile().id, normalizedConfig);
     const now = Date.now();
     this.ctx.storage.sql.exec(
-      `INSERT INTO definitions (slug, config_json, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?3)
-       ON CONFLICT(slug) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
+      `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by)
+       VALUES (?1, ?2, ?3, ?3, ?4)
+       ON CONFLICT(slug) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at,
+         headers_sealed_by = excluded.headers_sealed_by`,
       slug,
-      JSON.stringify(normalizedConfig),
+      JSON.stringify(stored),
       now,
+      headerSealState(stored),
     );
-    return { slug, config: normalizedConfig, updatedAt: now };
+    return { slug, config: await openConfigHeaders(this.env, this.requireProfile().id, stored), updatedAt: now };
+  }
+
+  /**
+   * A stored definition as an RPC result carries it: header values opened, so no sealed value leaves this object (an
+   * AgentDO still on code from before sealing could not open one). A row from before sealing is sealed in place
+   * first (lazy migration, V2-L16), unless a write changed it meanwhile.
+   */
+  private async definitionForRpc(row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
+    const tenantId = this.requireProfile().id;
+    const config = JSON.parse(row.config_json) as AgentUpsertInput;
+    if (needsHeaderSealing(this.env, config)) {
+      const sealed = await sealConfigHeaders(this.env, tenantId, config);
+      this.ctx.storage.sql.exec(
+        `UPDATE definitions SET config_json = ?2, headers_sealed_by = ?3 WHERE slug = ?1 AND config_json = ?4`,
+        row.slug,
+        JSON.stringify(sealed),
+        headerSealState(sealed),
+        row.config_json,
+      );
+    }
+    return openConfigHeaders(this.env, tenantId, config);
   }
 
   async getDefinition(slug: string): Promise<{
@@ -3319,7 +3354,7 @@ export class TenantDO extends DurableObject<Env> {
     if (!row) return null;
     return {
       slug: row.slug,
-      config: JSON.parse(row.config_json) as AgentUpsertInput,
+      config: await this.definitionForRpc(row),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -3334,12 +3369,12 @@ export class TenantDO extends DurableObject<Env> {
         `SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC`,
       )
       .toArray();
-    return rows.map((r) => ({
+    return Promise.all(rows.map(async (r) => ({
       slug: r.slug,
-      config: JSON.parse(r.config_json) as AgentUpsertInput,
+      config: await this.definitionForRpc(r),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
-    }));
+    })));
   }
 
   async deleteDefinition(slug: string): Promise<boolean> {
@@ -4127,7 +4162,8 @@ export class TenantDO extends DurableObject<Env> {
       lineage: txResult.lineage,
       branch: txResult.branch,
       definitionSlug: txResult.definitionSlug,
-      definitionConfig: txResult.defCfg,
+      // Opened for the AgentDO it is copied into, which seals it again.
+      definitionConfig: txResult.defCfg && await openConfigHeaders(this.env, profile.id, txResult.defCfg),
       slotAcquired: txResult.slotAcquired,
       prefetchedProvider,
     };
@@ -4900,16 +4936,19 @@ export class TenantDO extends DurableObject<Env> {
       ? await sealSecret(input.secret, vaultSecret(this.env))
       : null;
     const createdAt = Date.now();
+    // MCP and webhook header values sealed at rest (V2-L16). The channel's ChannelDO keeps them sealed, and
+    // ensureChannelAgent opens them for the agent it creates.
+    const agentConfigJson = await sealConfigJson(this.env, profile.id, JSON.stringify(input.agentConfig ?? {}));
 
     this.ctx.storage.sql.exec(
       `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at,
-         adapter, adapter_json, sealed_credentials, sealed_webhook_secret, status, status_reason)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+         adapter, adapter_json, sealed_credentials, sealed_webhook_secret, status, status_reason, headers_sealed_by)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`,
       id,
       kind,
       name,
       input.definition ?? null,
-      JSON.stringify(input.agentConfig ?? {}),
+      agentConfigJson,
       input.outboundUrl ?? null,
       sealedSecret,
       settings === undefined ? null : JSON.stringify(settings),
@@ -4920,6 +4959,7 @@ export class TenantDO extends DurableObject<Env> {
       adapterRecord?.sealedWebhookSecret ?? null,
       adapterRecord?.status ?? null,
       adapterRecord?.statusReason ?? null,
+      configJsonSealState(agentConfigJson),
     );
     const row = this.readChannelRow(id);
     return channelViewOf(row!);
@@ -4927,6 +4967,21 @@ export class TenantDO extends DurableObject<Env> {
 
   private readChannelRow(channelId: string): ChannelRow | null {
     return (this.ctx.storage.sql.exec(`SELECT * FROM channels WHERE id = ?1 LIMIT 1`, channelId).toArray()[0] as unknown as ChannelRow | undefined) ?? null;
+  }
+
+  /** The row, with a pre-sealing agent config sealed in place first (lazy migration, V2-L16). */
+  private async readSealedChannelRow(channelId: string, tenantId: string): Promise<ChannelRow | null> {
+    const row = this.readChannelRow(channelId);
+    if (!row || !configJsonNeedsSealing(this.env, row.agent_config_json)) return row;
+    const sealed = await sealConfigJson(this.env, tenantId, row.agent_config_json);
+    this.ctx.storage.sql.exec(
+      `UPDATE channels SET agent_config_json = ?2, headers_sealed_by = ?3 WHERE id = ?1 AND agent_config_json = ?4`,
+      channelId,
+      sealed,
+      configJsonSealState(sealed),
+      row.agent_config_json,
+    );
+    return this.readChannelRow(channelId);
   }
 
   async listChannels(): Promise<ChannelView[]> {
@@ -4949,7 +5004,7 @@ export class TenantDO extends DurableObject<Env> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
-    const row = this.readChannelRow(channelId);
+    const row = await this.readSealedChannelRow(channelId, profile.id);
     if (!row) return null;
     return {
       ...channelViewOf(row),
@@ -4964,7 +5019,7 @@ export class TenantDO extends DurableObject<Env> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
-    const row = this.readChannelRow(channelId);
+    const row = await this.readSealedChannelRow(channelId, profile.id);
     return row ? channelRuntimeOf(row, profile.id) : null;
   }
 
@@ -4979,21 +5034,25 @@ export class TenantDO extends DurableObject<Env> {
     adapterRecord?: ChannelAdapterRecord;
   }): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
     const profile = this.requireProfile();
-    const row = this.readChannelRow(channelId);
+    const row = await this.readSealedChannelRow(channelId, profile.id);
     if (!row) return null;
+    const agentConfigJson = patch.agentConfig !== undefined
+      ? await sealConfigJson(this.env, profile.id, JSON.stringify(patch.agentConfig))
+      : row.agent_config_json;
     this.ctx.storage.sql.exec(
       `UPDATE channels SET name = ?2, definition_slug = ?3, agent_config_json = ?4,
          adapter_json = coalesce(?5, adapter_json), sealed_credentials = coalesce(?6, sealed_credentials),
-         status = coalesce(?7, status), status_reason = ?8
+         status = coalesce(?7, status), status_reason = ?8, headers_sealed_by = ?9
        WHERE id = ?1`,
       channelId,
       patch.name?.trim() || row.name,
       patch.definition !== undefined ? patch.definition : row.definition_slug,
-      patch.agentConfig !== undefined ? JSON.stringify(patch.agentConfig) : row.agent_config_json,
+      agentConfigJson,
       patch.adapterRecord ? JSON.stringify(adapterJsonOf(patch.adapterRecord)) : null,
       patch.adapterRecord?.sealedCredentials ?? null,
       patch.adapterRecord?.status ?? null,
       patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
+      configJsonSealState(agentConfigJson),
     );
     const updated = this.readChannelRow(channelId)!;
     return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };

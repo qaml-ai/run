@@ -68,6 +68,7 @@ import { FILE_LIMITS } from "../lib/limits.ts";
 import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
+import { openToolHeaders } from "../lib/tool-header-seal.ts";
 import {
   discoverMcpTools,
   invokeMcpTool,
@@ -1638,10 +1639,12 @@ async function discoverStandardMcpTools(
   const safeUrl = assertSafeWebhookUrl(server.url, options.env).toString();
   const fetchImpl = options.fetch;
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
+  // Sealed header values (V2-L16) are opened for each transport only; one that can't be opened fails the turn by name.
+  const headers = await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers);
   // connect() takes no signal; the deadline, SSRF check, no-redirect, and size cap ride on the transport's fetch.
   const transport = new StreamableHttpTransport({
     url: safeUrl,
-    headers: server.headers,
+    headers,
     openGetStream: false,
     fetch: createSafeMcpFetch(options.env, EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
   });
@@ -1670,7 +1673,7 @@ async function discoverStandardMcpTools(
             const callClient = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
             const callTransport = new StreamableHttpTransport({
               url: callUrl,
-              headers: server.headers,
+              headers: await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers),
               openGetStream: false,
               fetch: createSafeMcpFetch(
                 options.env,
