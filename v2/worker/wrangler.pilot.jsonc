@@ -10,6 +10,9 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
+    // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
+    "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
     "OPS_REPORT_SOURCE": "live",
     "PUBLIC_HOSTNAMES": "run-v2-pilot.camelai.dev",

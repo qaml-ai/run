@@ -173,6 +173,12 @@ export { ChannelDO } from "./channels/channel-do.ts";
 export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
+// The durable_object engine of durable tasks (lib/durable-task.ts), and the class each task runs on it.
+export { DurableTaskDO } from "./lib/durable-task-do.ts";
+import { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
+import { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
+import { registerDurableWorkflows } from "./lib/durable-task.ts";
+registerDurableWorkflows({ agent_deletion: AgentDeletionWorkflow, ops_rollup: OpsRollupWorkflow });
 import { scheduleOpsRollup } from "./ops-rollup.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
 

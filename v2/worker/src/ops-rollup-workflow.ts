@@ -2,7 +2,8 @@
  * The ops rollup Workflow (`ops-rollup.ts` holds its steps; `v2/docs/OPS_ROLLUP.md`). Its own file so code that only
  * reads the rollup does not import `cloudflare:workers`' WorkflowEntrypoint.
  */
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
+import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import {
   OPS_ROLLUP_BATCH,
   OPS_ROLLUP_CUSTOMER_HEALTH,
@@ -17,7 +18,7 @@ import type { Env } from "./types.ts";
 
 const STEP = { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" }, timeout: "5 minutes" } as const;
 
-export class OpsRollupWorkflow extends WorkflowEntrypoint<Env, OpsRollupParams> {
+export class OpsRollupWorkflow extends DurableWorkflow<Env, OpsRollupParams> {
   async run(event: Readonly<WorkflowEvent<OpsRollupParams>>, step: WorkflowStep): Promise<OpsRollupTotals> {
     const { slot, asOf } = event.payload;
     const registered = await step.do("registry", STEP, () => copyRegistry(this.env, slot, asOf));

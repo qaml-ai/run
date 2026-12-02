@@ -14,6 +14,9 @@
   "compatibility_date": "2026-11-05",
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   "vars": {
+    // Durable tasks (agent deletion, the ops rollup) run on camelRun's own engine, one DurableTaskDO per task
+    // instance, since a runtime outside Cloudflare has no Workflows (docs/operations/self-host.md#durable-tasks).
+    "DURABLE_TASK_ENGINE": "durable_object",
     // Cross-tenant ops reports wake every TenantDO ("live"); "d1" needs an OPS_DB D1 and the ops-rollup Workflow
     // (docs/operations/self-host.md#ops-reports).
     "OPS_REPORT_SOURCE": "live",
@@ -41,8 +44,6 @@
     "producers": [{ "binding": "EVENTS_QUEUE", "queue": "camelrun-events" }],
     "consumers": [{ "queue": "camelrun-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 5 }]
   },
-  // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
-  "workflows": [{ "name": "camelrun-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }],
   "durable_objects": {
     "bindings": [
       { "name": "SIGNUP_GUARD_DO", "class_name": "SignupGuardDO" },
@@ -52,6 +53,8 @@
       { "name": "CHANNEL_DO", "class_name": "ChannelDO" },
       { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" },
       { "name": "BROWSER_SHIM_SESSIONS", "class_name": "BrowserShimSessionDO" },
+      // The durable_object engine of durable tasks (DURABLE_TASK_ENGINE): agent deletion runs here.
+      { "name": "DURABLE_TASK_DO", "class_name": "DurableTaskDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
       { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }
     ]
@@ -73,6 +76,7 @@
       ]
     },
     { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] },
-    { "tag": "self-host-browser-sessions-v1", "new_sqlite_classes": ["BrowserShimSessionDO"] }
+    { "tag": "self-host-browser-sessions-v1", "new_sqlite_classes": ["BrowserShimSessionDO"] },
+    { "tag": "durable-tasks-v1", "new_sqlite_classes": ["DurableTaskDO"] }
   ]
 }

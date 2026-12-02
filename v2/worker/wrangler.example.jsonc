@@ -13,6 +13,9 @@
   ],
   // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
   "vars": {
+    // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
+    // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
+    "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
     "OPS_REPORT_SOURCE": "d1",
     // Your public hostname(s), comma-separated, primary first. Required by the ingress; the Worker uses it for OAuth.

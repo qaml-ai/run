@@ -1,10 +1,11 @@
 /**
- * The agent-deletion Workflow (`agent-deletion.ts` describes the steps). Its own module, so code that imports AgentDO
- * (and `startAgentDeletion`) does not load `cloudflare:workflows`.
+ * The agent-deletion durable task (`agent-deletion.ts` describes the steps), on either engine (`lib/durable-task.ts`). Its
+ * own module, so code that imports AgentDO (and `startAgentDeletion`) does not load `cloudflare:workflows`.
  */
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep, type WorkflowStepConfig } from "cloudflare:workers";
+import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import { getAgentStub, requireDeletionSupport, type AgentDeletionParams } from "./agent-deletion.ts";
+import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
 
@@ -13,7 +14,7 @@ async function plain<T>(result: Promise<T>): Promise<T> {
   return structuredClone(await result) as T;
 }
 
-export class AgentDeletionWorkflow extends WorkflowEntrypoint<Env, AgentDeletionParams> {
+export class AgentDeletionWorkflow extends DurableWorkflow<Env, AgentDeletionParams> {
   /** Step retries; a test fixture shortens the delays. */
   protected readonly retries: Record<"step" | "flush" | "vm", WorkflowStepConfig> = {
     step: { retries: { limit: 10, delay: "10 seconds", backoff: "exponential" }, timeout: "5 minutes" },

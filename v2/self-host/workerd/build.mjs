@@ -7,7 +7,8 @@
 //   cd dist/self-host-workerd && ADMIN_SECRET=... VAULT_SECRET=... workerd serve camelrun.capnp --experimental
 //
 // The config binds AI and BROWSER to the AiShim and BrowserShim entrypoints (BrowserShim's sessions to
-// BrowserShimSessionDO), R2 to R2ShimDO, and runs CamelfsContainerDO's container on the local Docker engine.
+// BrowserShimSessionDO), R2 to R2ShimDO, durable tasks to DurableTaskDO (DURABLE_TASK_ENGINE=durable_object), and runs
+// CamelfsContainerDO's container on the local Docker engine.
 // See docs/operations/self-host.md.
 //
 // Options (environment): CAMELRUN_PORT (8787), CAMELRUN_DATA (absolute dir for DO storage,
@@ -120,12 +121,15 @@ const api :Workerd.Worker = (
       `(name = "AGENTCORE_DO", durableObjectNamespace = "AgentCoreDO")`,
       `(name = "CAMELFS_LINEAGE_DO", durableObjectNamespace = "CamelfsLineageDO")`,
       `(name = "CAMELFS_CONTAINER_DO", durableObjectNamespace = "CamelfsContainerDO")`,
+      // Durable tasks (agent deletion) on camelRun's own engine: workerd has no Workflows (docs/operations/self-host.md#durable-tasks).
+      text("DURABLE_TASK_ENGINE", "durable_object"),
+      `(name = "DURABLE_TASK_DO", durableObjectNamespace = "DurableTaskDO")`,
       `(name = "CODEMODE_SANDBOX", durableObjectNamespace = (className = "CodemodeSandbox", serviceName = "codemode"))`,
     ].join(",\n    ")}
   ],
   durableObjectNamespaces = [
     ${[
-      ...["TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO", "SignupGuardDO", "AgentCoreDO", "CamelfsLineageDO", "R2ShimDO", "BrowserShimSessionDO"].map(sqlite),
+      ...["TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO", "SignupGuardDO", "AgentCoreDO", "CamelfsLineageDO", "R2ShimDO", "BrowserShimSessionDO", "DurableTaskDO"].map(sqlite),
       `(className = "CamelfsContainerDO", uniqueKey = "camelrun-v2-CamelfsContainerDO", enableSql = true,
       container = (
         imageName = "${IMAGE}",

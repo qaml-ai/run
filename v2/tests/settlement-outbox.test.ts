@@ -75,6 +75,7 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
+      DURABLE_TASK_ENGINE: "cloudflare_workflows",
       ADMIN_SECRET: adminKey,
       VAULT_SECRET: "fixture-settlement-vault-32-bytes!!",
       DEFAULT_MODEL: "azure/gpt-6.2-sol",

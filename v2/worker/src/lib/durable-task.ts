@@ -2,22 +2,30 @@
  * Durable multi-step work that must finish even if the request that asked for it does not: agent deletion today, and
  * the other flows that move onto it (automations, abuse stops, base snapshots, ops rollups).
  *
- * One engine runs it: Cloudflare Workflows, through the Worker's `workflows` bindings (production, Cloudflare
- * self-host deploys and `wrangler dev`, whose Miniflare runs Workflows locally). A runtime without the binding (plain
- * workerd from `npm run build:self-host:workerd`) has no engine: `durableTask` throws `503 workflows_not_configured`
- * and the work is refused, never run inline in the request. `/v2/health/deep` reports each task's engine.
+ * Each deployment selects one engine with the var `DURABLE_TASK_ENGINE` (docs/operations/self-host.md#durable-tasks):
+ * - `cloudflare_workflows`: Cloudflare Workflows, through the Worker's `workflows` bindings (`DURABLE_TASKS`).
+ *   camelRun's own deploys and the Cloudflare examples.
+ * - `durable_object`: camelRun's own engine (`lib/durable-task-do.ts`), one `DurableTaskDO` per instance, driven by
+ *   its alarm. The self-host configs (plain workerd, `wrangler dev`, celld), where there are no Workflows.
  *
- * Rules every task follows (docs/operations/self-host.md#durable-tasks):
+ * Both run the same classes (`lib/durable-workflow.ts`: a `DurableWorkflow` is a `WorkflowEntrypoint`) with the same
+ * step semantics. Nothing is chosen silently: an unset or unknown engine, an engine whose binding is missing, or a
+ * config that binds the other engine's pieces too is refused with a named 503 (never run inline in the request), and
+ * `/v2/health/deep` reports each task's engine or that error under `durableTasks`.
+ *
+ * Rules every task follows:
  * - The instance id is deterministic (`durableTaskId`), so one occurrence starts exactly once: a second `start` with
  *   the same id joins the first (`created: false`) instead of running it again.
- * - Durable Objects update lazily (`code_update_strategy: deferred`, up to a day), so a Workflow on new code can reach
+ * - Durable Objects update lazily (`code_update_strategy: deferred`, up to a day), so a task on new code can reach
  *   an object still on old code. Each step asks the object for its capability first and refuses (retryably) when it
  *   is missing, as `lib/sandbox-policy.ts` does.
  * - Params and step results hold only concrete ids and versioned payloads (`v`), never stubs or whole configs.
  */
+import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
+import type { DurableTaskDO } from "./durable-task-do.ts";
 import { ApiError } from "../types.ts";
 
-/** The tasks, by the Worker binding that runs each. */
+/** The tasks, by the Worker binding that runs each on Cloudflare Workflows. */
 export const DURABLE_TASKS = {
   agent_deletion: "AGENT_DELETION_WORKFLOW",
   ops_rollup: "OPS_ROLLUP_WORKFLOW",
@@ -28,7 +36,23 @@ export const DURABLE_TASKS = {
 } as const;
 export type DurableTaskName = keyof typeof DURABLE_TASKS;
 
-export type DurableTaskEngine = "cloudflare_workflows" | "not_configured";
+export const DURABLE_TASK_ENGINES = ["cloudflare_workflows", "durable_object"] as const;
+export type DurableTaskEngine = (typeof DURABLE_TASK_ENGINES)[number];
+
+/** The `durable_object` engine's namespace binding (class `DurableTaskDO`). */
+export const DURABLE_TASK_DO_BINDING = "DURABLE_TASK_DO";
+
+/**
+ * What `/v2/health/deep` reports per task: the engine that runs it, or why none does (each the code of the 503 a
+ * start would answer, without its `durable_task_` prefix where it has one).
+ */
+export type DurableTaskEngineReport =
+  | DurableTaskEngine
+  | "engine_not_selected"
+  | "engine_unknown"
+  | "engine_mismatch"
+  | "not_configured"
+  | "class_not_registered";
 
 /** Cloudflare Workflows' instance states, plus `unknown` for one this code does not know. */
 export type DurableTaskState =
@@ -44,16 +68,16 @@ export interface DurableTaskStatus {
 
 export interface DurableTask<P> {
   readonly name: DurableTaskName;
-  readonly engine: Exclude<DurableTaskEngine, "not_configured">;
+  readonly engine: DurableTaskEngine;
   /** Starts instance `id` once. `created: false`: an instance with this id already exists (in any state). */
   start(id: string, params: P): Promise<{ id: string; created: boolean }>;
   /** The instance's state, or null when there is none with this id. */
   status(id: string): Promise<DurableTaskStatus | null>;
-  /** Runs an errored or terminated instance again from its start (finished steps are not replayed by Workflows). */
+  /** Runs an instance again from its start, with the same params; its earlier step results are discarded. */
   restart(id: string): Promise<void>;
 }
 
-/** Workflow instance ids: `^[a-zA-Z0-9_][a-zA-Z0-9-_]*$`, at most 100 characters. */
+/** Workflow instance ids: `^[a-zA-Z0-9_][a-zA-Z0-9-_]*$`, at most 100 characters. Both engines keep this rule. */
 export const DURABLE_TASK_ID_MAX = 100;
 const ID_SAFE = /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/;
 
@@ -70,31 +94,146 @@ export async function durableTaskId(prefix: string, ...parts: Array<string | num
   return `${safe.slice(0, DURABLE_TASK_ID_MAX - hex.length - 1)}-${hex}`;
 }
 
-type Binding<P> = Workflow<P>;
-
-function bindingOf<P>(env: object, name: DurableTaskName): Binding<P> | undefined {
-  return (env as Record<string, unknown>)[DURABLE_TASKS[name]] as Binding<P> | undefined;
+export function isValidDurableTaskId(id: string): boolean {
+  return id.length > 0 && id.length <= DURABLE_TASK_ID_MAX && ID_SAFE.test(id);
 }
 
-export function durableTaskEngine(env: object, name: DurableTaskName): DurableTaskEngine {
-  return bindingOf(env, name) ? "cloudflare_workflows" : "not_configured";
+// ---- The classes, for the durable_object engine ------------------------------------------------------------------
+
+/** What the `durable_object` engine constructs: a `DurableWorkflow` subclass (`lib/durable-workflow.ts`). */
+export interface DurableWorkflowClass {
+  new (ctx: ExecutionContext, env: never): { run(event: WorkflowEvent<unknown>, step: WorkflowStep): Promise<unknown> };
 }
 
-/** Every task's engine, for `/v2/health/deep`. */
-export function durableTaskEngines(env: object): Record<DurableTaskName, DurableTaskEngine> {
-  return Object.fromEntries(
-    (Object.keys(DURABLE_TASKS) as DurableTaskName[]).map((name) => [name, durableTaskEngine(env, name)]),
-  ) as Record<DurableTaskName, DurableTaskEngine>;
+const CLASSES = new Map<string, DurableWorkflowClass>();
+
+/**
+ * Registers the class that runs task `name` on the `durable_object` engine (Workflows find theirs by the binding's
+ * `class_name`). `index.ts` registers every task's class at module load; a test fixture re-registers its own.
+ */
+export function registerDurableWorkflow(name: string, cls: DurableWorkflowClass): void {
+  CLASSES.set(name, cls);
+}
+
+export function registerDurableWorkflows(classes: Partial<Record<DurableTaskName, DurableWorkflowClass>>): void {
+  for (const [name, cls] of Object.entries(classes)) if (cls) registerDurableWorkflow(name, cls);
+}
+
+/** The registered class of task `name`, or undefined. */
+export function durableWorkflowClass(name: string): DurableWorkflowClass | undefined {
+  return CLASSES.get(name);
+}
+
+// ---- Engine selection --------------------------------------------------------------------------------------------
+
+type EnvRecord = Record<string, unknown>;
+
+function workflowBinding<P>(env: object, name: DurableTaskName): Workflow<P> | undefined {
+  return (env as EnvRecord)[DURABLE_TASKS[name]] as Workflow<P> | undefined;
+}
+
+function taskNamespace(env: object): DurableObjectNamespace<DurableTaskDO> | undefined {
+  return (env as EnvRecord)[DURABLE_TASK_DO_BINDING] as DurableObjectNamespace<DurableTaskDO> | undefined;
+}
+
+/** The engine `DURABLE_TASK_ENGINE` selects, or the 503 that says why there is none. Never a default. */
+export function selectedDurableTaskEngine(env: object): DurableTaskEngine {
+  const raw = (env as EnvRecord).DURABLE_TASK_ENGINE;
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) {
+    throw new ApiError(
+      503,
+      "durable_task_engine_not_selected",
+      `DURABLE_TASK_ENGINE is not set. Set it to ${DURABLE_TASK_ENGINES.join(" or ")} in the Worker's vars: ` +
+        "durable tasks are refused rather than run on an engine nobody chose (docs/operations/self-host.md#durable-tasks)",
+    );
+  }
+  if (!(DURABLE_TASK_ENGINES as readonly string[]).includes(value)) {
+    throw new ApiError(
+      503,
+      "durable_task_engine_unknown",
+      `DURABLE_TASK_ENGINE is "${value.slice(0, 40)}", not one of ${DURABLE_TASK_ENGINES.join(", ")} (docs/operations/self-host.md#durable-tasks)`,
+    );
+  }
+  return value as DurableTaskEngine;
 }
 
 export function workflowsNotConfigured(name: DurableTaskName): ApiError {
   return new ApiError(
     503,
     "workflows_not_configured",
-    `${name} needs the Workflow binding ${DURABLE_TASKS[name]} (wrangler "workflows"), and this deployment has none. ` +
-      "It is refused rather than run inline: see docs/operations/self-host.md#durable-tasks",
+    `${name} runs on Cloudflare Workflows here (DURABLE_TASK_ENGINE=cloudflare_workflows) and needs the Workflow binding ` +
+      `${DURABLE_TASKS[name]} (wrangler "workflows"), which this deployment has none of. It is refused rather than run ` +
+      "inline: see docs/operations/self-host.md#durable-tasks",
   );
 }
+
+function taskDoNotConfigured(name: DurableTaskName): ApiError {
+  return new ApiError(
+    503,
+    "durable_task_do_not_configured",
+    `${name} runs on the durable_object engine here (DURABLE_TASK_ENGINE=durable_object) and needs the Durable Object ` +
+      `binding ${DURABLE_TASK_DO_BINDING} (class DurableTaskDO), which this deployment has none of: see docs/operations/self-host.md#durable-tasks`,
+  );
+}
+
+function engineMismatch(name: DurableTaskName): ApiError {
+  return new ApiError(
+    503,
+    "durable_task_engine_mismatch",
+    `DURABLE_TASK_ENGINE=durable_object, but this deployment also binds the Workflow ${DURABLE_TASKS[name]}: one engine ` +
+      "runs each task, so remove the Workflow binding or select cloudflare_workflows (docs/operations/self-host.md#durable-tasks)",
+  );
+}
+
+function classNotRegistered(name: DurableTaskName): ApiError {
+  return new ApiError(
+    503,
+    "durable_task_class_not_registered",
+    `${name} has no class registered for the durable_object engine (registerDurableWorkflow in worker/src/index.ts)`,
+  );
+}
+
+/** The engine that runs task `name`, after every check `durableTask` makes; throws the named 503 otherwise. */
+function checkedEngine(env: object, name: DurableTaskName): DurableTaskEngine {
+  const engine = selectedDurableTaskEngine(env);
+  if (engine === "cloudflare_workflows") {
+    if (!workflowBinding(env, name)) throw workflowsNotConfigured(name);
+    return engine;
+  }
+  if (workflowBinding(env, name)) throw engineMismatch(name);
+  if (!taskNamespace(env)) throw taskDoNotConfigured(name);
+  if (!durableWorkflowClass(name)) throw classNotRegistered(name);
+  return engine;
+}
+
+const REPORTS: Record<string, DurableTaskEngineReport> = {
+  durable_task_engine_not_selected: "engine_not_selected",
+  durable_task_engine_unknown: "engine_unknown",
+  durable_task_engine_mismatch: "engine_mismatch",
+  workflows_not_configured: "not_configured",
+  durable_task_do_not_configured: "not_configured",
+  durable_task_class_not_registered: "class_not_registered",
+};
+
+export function durableTaskEngine(env: object, name: DurableTaskName): DurableTaskEngineReport {
+  try {
+    return checkedEngine(env, name);
+  } catch (error) {
+    const report = error instanceof ApiError ? REPORTS[error.code] : undefined;
+    if (!report) throw error;
+    return report;
+  }
+}
+
+/** Every task's engine (or why it has none), for `/v2/health/deep`. */
+export function durableTaskEngines(env: object): Record<DurableTaskName, DurableTaskEngineReport> {
+  return Object.fromEntries(
+    (Object.keys(DURABLE_TASKS) as DurableTaskName[]).map((name) => [name, durableTaskEngine(env, name)]),
+  ) as Record<DurableTaskName, DurableTaskEngineReport>;
+}
+
+// ---- The task handle ---------------------------------------------------------------------------------------------
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -109,10 +248,13 @@ function isNotFound(error: unknown): boolean {
 
 const STATES = new Set<DurableTaskState>(["queued", "running", "paused", "errored", "terminated", "complete", "waiting", "waitingForPause"]);
 
-/** The task `name`; throws `503 workflows_not_configured` when its binding is absent. */
+/** The task `name` on the deployment's engine; throws the named 503 when it has none (see `checkedEngine`). */
 export function durableTask<P>(env: object, name: DurableTaskName): DurableTask<P> {
-  const binding = bindingOf<P>(env, name);
-  if (!binding) throw workflowsNotConfigured(name);
+  const engine = checkedEngine(env, name);
+  return engine === "cloudflare_workflows" ? workflowsTask<P>(workflowBinding<P>(env, name)!, name) : durableObjectTask<P>(env, name);
+}
+
+function workflowsTask<P>(binding: Workflow<P>, name: DurableTaskName): DurableTask<P> {
   return {
     name,
     engine: "cloudflare_workflows",
@@ -140,6 +282,36 @@ export function durableTask<P>(env: object, name: DurableTaskName): DurableTask<
     },
     async restart(id) {
       await (await binding.get(id)).restart();
+    },
+  };
+}
+
+/** The object of one instance: task and id together, as Workflows keeps each Workflow's ids apart. */
+export function durableTaskStub(env: object, task: string, id: string): DurableObjectStub<DurableTaskDO> {
+  const ns = taskNamespace(env);
+  if (!ns) throw new ApiError(503, "durable_task_do_not_configured", `${DURABLE_TASK_DO_BINDING} is not bound`);
+  return ns.get(ns.idFromName(`${task}/${id}`));
+}
+
+function durableObjectTask<P>(env: object, name: DurableTaskName): DurableTask<P> {
+  const checkId = (id: string) => {
+    if (!isValidDurableTaskId(id)) throw new ApiError(400, "invalid_request", `durable task id "${id.slice(0, 120)}" is not valid`);
+  };
+  return {
+    name,
+    engine: "durable_object",
+    async start(id, params) {
+      checkId(id);
+      const { created } = await durableTaskStub(env, name, id).start(name, id, params as unknown);
+      return { id, created };
+    },
+    async status(id) {
+      checkId(id);
+      return (await durableTaskStub(env, name, id).status()) as DurableTaskStatus | null;
+    },
+    async restart(id) {
+      checkId(id);
+      await durableTaskStub(env, name, id).restart();
     },
   };
 }

@@ -215,6 +215,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
+          DURABLE_TASK_ENGINE: "cloudflare_workflows",
           ADMIN_SECRET,
           VAULT_SECRET,
           CAMELFS_URL: "http://127.0.0.1:9",

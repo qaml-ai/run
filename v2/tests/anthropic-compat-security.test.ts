@@ -164,6 +164,7 @@ describe("Managed Agents facade security", () => {
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
+          DURABLE_TASK_ENGINE: "cloudflare_workflows",
           ADMIN_SECRET,
           VAULT_SECRET,
           CAMELFS_URL: "http://127.0.0.1:9",

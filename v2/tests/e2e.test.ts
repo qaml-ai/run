@@ -469,6 +469,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
                 TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "TenantDO" },
                 AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "AgentDO" },
                 VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2", exportName: "VoiceCallDO" },
+                DURABLE_TASK_ENGINE: { type: "text", value: "cloudflare_workflows" },
                 AGENT_DELETION_WORKFLOW: { type: "workflow", name: "camelrun-worker-v2-agent-deletion", worker: "camelrun-worker-v2", exportName: "AgentDeletionWorkflow" },
                 CODEMODE_SANDBOX: {
                   type: "durable-object",

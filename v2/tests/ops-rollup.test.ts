@@ -29,6 +29,7 @@ async function startRollupWorker(t: TestContext, opts: { main?: string; tenantCl
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
+      DURABLE_TASK_ENGINE: "cloudflare_workflows",
       ADMIN_SECRET: ADMIN_KEY,
       VAULT_SECRET,
       OPS_INTERNAL_DOMAINS: "camelai.com,qaml.ai",

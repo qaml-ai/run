@@ -298,6 +298,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
+        DURABLE_TASK_ENGINE: "cloudflare_workflows",
         ADMIN_SECRET: admin,
         VAULT_SECRET: "fixture-mcp-vault-32-bytes-minimum",
         PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",

@@ -17,7 +17,6 @@ running deletion. See `v2/docs/API_V2.md`.
   Agents `DELETE /agents/sessions/:id` are synchronous in those APIs: they wait up to 5 seconds for the deletion, and
   answer as before (`session_deleted`, `agent.session.deleted`) once the session is gone (it is at once, and its
   agent refuses new runs); a deletion that failed is a `503`, never reported as deleted.
-- `503 agent_update_pending` while an agent's Durable Object still runs the previous release, and
-  `503 workflows_not_configured` on a deployment without Workflows (plain workerd self-host).
-- New Worker binding `AGENT_DELETION_WORKFLOW` (class `AgentDeletionWorkflow`), in every config. `/v2/health/deep`
+- `503 agent_update_pending` while an agent's Durable Object still runs the previous release.
+- New Worker binding `AGENT_DELETION_WORKFLOW` (class `AgentDeletionWorkflow`) in the Cloudflare configs. `/v2/health/deep`
   reports each durable task's engine under `durableTasks`.
