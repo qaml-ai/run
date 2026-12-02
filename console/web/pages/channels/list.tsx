@@ -1,0 +1,325 @@
+import { useMemo, useState } from "react";
+import {
+  AlertTriangle, ArrowRight, Copy, MessageSquare, KeyRound, Pencil, PlugZap, Plus, Power, Trash2,
+} from "lucide-react";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyState, ErrorAlert, TabIntro } from "@/components/common";
+import { RelativeTime } from "@/components/relative-time";
+import { RowMenu, type RowMenuItem } from "@/components/row-menu";
+import { Status, StatusBadge } from "@/components/status";
+import { api, isLegacyChannel, useApi, type AgentSummary, type Channel, type Definition } from "@/lib/api";
+import { revealSoon } from "@/lib/focus";
+import { cn } from "@/lib/utils";
+import {
+  KINDS, KIND_ORDER, channelPath, kindOf, kindLabel, platformOf, KindIcon, inboundUrl, emailAddress, accountLine,
+  botLink, switchable, channelStatus, attentionRank, offSentence, accessSummary,
+} from "./shared";
+import { type HeldCode, heldCode } from "./pairing";
+import { type Intent, ChannelView } from "./sheet";
+import { EditChannelSheet, type Starting, type ViewHandlers, NewChannelSheet } from "./form";
+
+// ---- the page
+
+export function ChannelsPage() {
+  const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
+  const defsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
+  // Add channel, maybe with a kind (the empty state), or prefilled to replace an older Slack channel.
+  const [creating, setCreating] = useState<Starting>();
+  // The agent list is only for "copy an agent's setup" in Add channel: fetched once, when that opens.
+  const agentsRes = useApi<{ agents: AgentSummary[] }>(creating ? "/v2/agents" : undefined);
+  // The open channel; `from: "edit"` when Edit sent it back (focus returns to its Edit button), with what was saved.
+  const [open, setOpen] = useState<{ channel: Channel; intent?: Intent; from?: "edit"; notice?: string }>();
+  // Editing, and whether to go back to the channel's sheet after.
+  const [editing, setEditing] = useState<{ channel: Channel; back: boolean }>();
+  const [deleting, setDeleting] = useState<Channel>();
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
+  // Pairing codes made while this page is open: the API never shows a code again, so a sheet opened again keeps it here.
+  const [pairings, setPairings] = useState<Record<string, HeldCode>>({});
+  // The channel the Add sheet made and now shows, so deleting it can close that sheet.
+  const [createdId, setCreatedId] = useState<string>();
+
+  const channels = useMemo(() => {
+    const list = channelsRes.data?.channels;
+    return list && [...list].sort((a, b) => attentionRank(a) - attentionRank(b) || a.name.localeCompare(b.name));
+  }, [channelsRes.data]);
+  const reload = () => void channelsRes.reload();
+
+  function setPairing(id: string, pairing: HeldCode | undefined) {
+    setPairings(current => {
+      const next = { ...current };
+      if (pairing) next[id] = pairing;
+      else delete next[id];
+      return next;
+    });
+  }
+
+  async function remove(channel: Channel) {
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await api<{ deleted: boolean; disconnected?: boolean; disconnectError?: string }>(channelPath(channel.id), { method: "DELETE" });
+      // A Slack channel never connected has nothing on Slack's side to disconnect (the API skips it and says false).
+      const leftConnected = result.disconnectError || (result.disconnected === false && channel.status !== "pending_credentials");
+      if (leftConnected) {
+        setNotice(`We couldn't tell ${platformOf(channel) ?? "the platform"} to stop sending it messages${result.disconnectError ? ` (${result.disconnectError})` : ""}. ${channel.adapter === "slack" ? "Delete the app from your Slack apps page" : "Remove it there"} to stop messages arriving.`);
+      }
+      if (open?.channel.id === channel.id) setOpen(undefined);
+      // Deleted from the Add sheet's own view (its `…` menu): that sheet closes too.
+      if (createdId === channel.id) setCreating(undefined);
+      setPairing(channel.id, undefined);
+      await channelsRes.reload();
+      // The row is gone: the keyboard goes to Add channel (or the empty state's first kind).
+      revealSoon(() => document.getElementById("add-channel") ?? document.querySelector<HTMLElement>('[data-slot="empty-state"] button'), "nearest", element => element.focus({ preventScroll: true }));
+    } catch (caught) {
+      setError((caught as Error).message);
+    }
+  }
+
+  async function turn(channel: Channel, status: "active" | "disabled") {
+    setError(undefined);
+    try {
+      const updated = await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { status } });
+      if (status === "disabled") setPairing(channel.id, undefined);
+      const code = heldCode(updated);
+      if (code) setPairing(channel.id, code);
+      await channelsRes.reload();
+    } catch (caught) {
+      setError((caught as Error).message);
+    }
+  }
+
+  /** A legacy Slack channel that can't reply: a new Slack channel with its name and definition. */
+  function replace(from: Channel) {
+    setOpen(undefined);
+    setCreating({ kind: "slack", name: /\s/.test(from.name) ? `${from.name} app` : `${from.name}-app`, definition: from.definition ?? undefined, replaces: from });
+  }
+
+  function rowItems(channel: Channel): RowMenuItem[] {
+    const items: RowMenuItem[] = [];
+    // What needs doing comes first.
+    const label = channelStatus(channel).label;
+    if (label === "Needs setup") items.push({ label: "Finish setup", icon: <PlugZap />, onSelect: () => setOpen({ channel }) });
+    if (label === "Disconnected" && (channel.adapter === "slack" || channel.adapter === "telegram")) {
+      items.push({ label: "Reconnect", icon: <PlugZap />, onSelect: () => setOpen({ channel, intent: "reconnect" }) });
+    }
+    if (label === "Not paired") items.push({ label: "Pair", icon: <KeyRound />, onSelect: () => setOpen({ channel, intent: "pair" }) });
+    if (label === "Can't reply") items.push({ label: "New Slack channel", icon: <Plus />, onSelect: () => replace(channel) });
+    items.push(
+      { label: "Open", icon: <ArrowRight />, onSelect: () => setOpen({ channel }) },
+      { label: "Edit", icon: <Pencil />, onSelect: () => setEditing({ channel, back: false }) },
+    );
+    if (switchable(channel) && channel.status === "active") {
+      items.push({ label: "Turn off", description: offSentence(channel).replace("until you turn it on", "while it's off"), icon: <Power />, onSelect: () => void turn(channel, "disabled") });
+    } else if (switchable(channel) && channel.status === "disabled") {
+      items.push({ label: "Turn on", icon: <Power />, onSelect: () => void turn(channel, "active") });
+    }
+    const link = botLink(channel);
+    const address = channel.adapter === "email" ? emailAddress(channel) : undefined;
+    if (link) {
+      items.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
+    } else if (address) {
+      items.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
+    } else if (channel.adapter === "http" || isLegacyChannel(channel)) {
+      const url = inboundUrl(channel);
+      items.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
+    }
+    items.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
+    return items;
+  }
+
+  const handlers: ViewHandlers = {
+    onEdit: channel => {
+      setOpen(undefined);
+      setCreating(undefined);
+      setEditing({ channel, back: true });
+    },
+    onDelete: channel => setDeleting(channel),
+    onNewSlack: from => replace(from),
+    onChanged: reload,
+  };
+
+  const addButton = <Button id="add-channel" onClick={() => setCreating({})}><Plus data-icon="inline-start" />Add channel</Button>;
+
+  return (
+    <>
+      <TabIntro action={channels?.length ? addButton : undefined}>
+        Each Telegram or Slack message, email or HTTP request starts a run.
+      </TabIntro>
+      <ErrorAlert error={channelsRes.error ?? error} />
+      {notice && (
+        <Alert variant="warning" className="mb-4">
+          <AlertTriangle />
+          <AlertTitle>Deleted, but it may still get messages</AlertTitle>
+          <AlertDescription>{notice}</AlertDescription>
+          <AlertAction><Button size="sm" variant="ghost" onClick={() => setNotice(undefined)}>Dismiss</Button></AlertAction>
+        </Alert>
+      )}
+      {!channels ? (
+        channelsRes.error ? null : <Skeleton className="h-48 w-full" />
+      ) : channels.length === 0 ? (
+        <EmptyState
+          icon={<MessageSquare />}
+          title="No channels yet"
+          action={KIND_ORDER.map(value => {
+            const Icon = KINDS[value].icon;
+            return <Button key={value} variant="outline" onClick={() => setCreating({ kind: value })}><Icon data-icon="inline-start" />{KINDS[value].label}</Button>;
+          })}
+          docs="channels"
+          docsLabel="Channels docs"
+        >
+          Connect Telegram, Slack, email or your own app. Each message starts a run, and each conversation gets an agent that remembers it.
+        </EmptyState>
+      ) : (
+        <TableFrame>
+          <Table>
+            <TableHeader className="max-sm:hidden">
+              <TableRow className="hover:bg-transparent">
+                <TableHead>Name</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Who can use it</TableHead>
+                <TableHead>Answers with</TableHead>
+                <TableHead numeric>Added</TableHead>
+                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {channels.map(channel => {
+                const kind = kindOf(channel);
+                const label = kindLabel(channel);
+                const legacy = isLegacyChannel(channel);
+                const account = accountLine(channel);
+                const status = channelStatus(channel);
+                return (
+                  <TableRow key={channel.id} lines={2} className="cursor-pointer max-sm:h-auto" onClick={() => setOpen({ channel })}>
+                    <TableCell className="max-sm:w-full max-sm:max-w-0 max-sm:py-2.5 sm:max-w-72">
+                      <button
+                        type="button"
+                        className="group/name focus-visible:ring-ring focus-visible:ring-offset-background flex max-w-full min-w-0 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+                        onClick={event => {
+                          event.stopPropagation();
+                          setOpen({ channel });
+                        }}
+                      >
+                        <KindIcon kind={kind} />
+                        <span className="sr-only">{label}: </span>
+                        <TableName className="underline-offset-4 group-hover/name:underline">{channel.name}</TableName>
+                      </button>
+                      <TableMeta className="flex min-w-0 items-center gap-1.5 pl-6">
+                        {/* Phones have no Status column: a state that needs you leads the line as a badge. */}
+                        {status.tone && <StatusBadge status={status} className="sm:hidden" />}
+                        <span className="min-w-0 truncate">
+                          {!status.tone && status.label !== "Ready" && <span className="sm:hidden">{status.label} · </span>}
+                          {label}
+                          {legacy && <> · legacy</>}
+                          {account && <> · <span className={cn(channel.adapter === "email" && "font-mono text-xs")}>{account}</span></>}
+                        </span>
+                      </TableMeta>
+                    </TableCell>
+                    <TableCell className="max-sm:hidden"><Status status={status} /></TableCell>
+                    <TableCell className="max-sm:hidden">
+                      {channel.access && !legacy && kind !== "http" ? accessSummary(channel) : <EmptyCell label="No access settings" />}
+                    </TableCell>
+                    <TableCell className="max-sm:hidden">
+                      {channel.definition
+                        ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`}>{channel.definition}</RefLink>
+                        : <EmptyCell label="No definition" />}
+                    </TableCell>
+                    <TableCell numeric className="text-muted-foreground max-sm:hidden"><RelativeTime value={channel.createdAt} /></TableCell>
+                    <TableCell className="text-right max-sm:align-top max-sm:pt-2.5">
+                      <RowMenu label={`Actions for ${channel.name}`} items={rowItems(channel)} />
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </TableFrame>
+      )}
+      {open && (
+        <Sheet open onOpenChange={value => { if (!value) setOpen(undefined); }}>
+          <SheetContent initialFocus={() => (open.from === "edit" ? document.getElementById(`edit-${open.channel.id}`) : null) ?? true}>
+            <ChannelView
+              key={open.channel.id}
+              listed={open.channel}
+              intent={open.intent}
+              notice={open.notice}
+              pairing={pairings[open.channel.id]}
+              onPairing={pairing => setPairing(open.channel.id, pairing)}
+              onClose={() => setOpen(undefined)}
+              {...handlers}
+            />
+          </SheetContent>
+        </Sheet>
+      )}
+      {editing && (
+        <EditChannelSheet
+          channel={editing.channel}
+          channels={channelsRes.data?.channels}
+          definitions={defsRes.data?.definitions}
+          onClose={() => {
+            if (editing.back) setOpen({ channel: editing.channel, from: "edit" });
+            setEditing(undefined);
+          }}
+          onSaved={updated => {
+            const code = updated && heldCode(updated);
+            if (code) setPairing(editing.channel.id, code);
+            if (editing.back) setOpen({ channel: editing.channel, from: "edit", notice: "Saved." });
+            setEditing(undefined);
+            reload();
+          }}
+        />
+      )}
+      {creating && (
+        <NewChannelSheet
+          starting={creating}
+          channels={channelsRes.data?.channels}
+          definitions={defsRes.data?.definitions}
+          agents={agentsRes.data?.agents}
+          pairings={pairings}
+          onPairing={setPairing}
+          onClose={() => setCreating(undefined)}
+          onCreated={channel => {
+            setCreatedId(channel.id);
+            reload();
+            void defsRes.reload();
+          }}
+          handlers={handlers}
+        />
+      )}
+      <AlertDialog open={!!deleting} onOpenChange={value => { if (!value) setDeleting(undefined); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleting && deleteSentence(deleting)} The agents it made keep their conversations.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete channel</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
+/** What deleting a channel does on its platform. */
+function deleteSentence(channel: Channel) {
+  if (isLegacyChannel(channel)) return "Messages sent to its URL will be turned away.";
+  switch (channel.adapter) {
+    case "telegram": return "The bot stops answering, and Telegram stops sending it messages.";
+    case "slack": return "The Slack app stops getting answers. Delete the app itself from your Slack apps page.";
+    case "email": return "Its address stops taking mail, and can be given to a new channel.";
+    default: return "Messages sent to its URL will be turned away.";
+  }
+}
