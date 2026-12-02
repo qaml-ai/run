@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -34,11 +34,16 @@ function loadDirModules(dir: string) {
   return modules;
 }
 
+/**
+ * Every file under `dir`. The entry types come from the directory listing itself, with no `stat` per entry: a live
+ * Durable Object's SQLite `-shm`/`-wal` file can vanish between the listing and a `stat`. Reading the files is the
+ * caller's (which allows exactly those two to be gone).
+ */
 function filesUnder(dir: string): string[] {
   const out: string[] = [];
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry);
-    if (statSync(full).isDirectory()) out.push(...filesUnder(full));
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...filesUnder(full));
     else out.push(full);
   }
   return out;

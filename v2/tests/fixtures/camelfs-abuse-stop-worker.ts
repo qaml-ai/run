@@ -1,5 +1,5 @@
 import { CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
-import { TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
+import { TENANT_ABUSE_JOB, TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
@@ -17,7 +17,12 @@ export class TenantDO extends RuntimeTenantDO {
   async fixture(action: string): Promise<void> {
     if (action === "suspend") this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='fixture suspension',suspended_at=?", Date.now());
     if (action === "reject-vm") this.ctx.storage.kv.put("reject-vm", true);
-    if (action === "age-vm") this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
+    if (action === "age-vm") {
+      // 55 minutes nobody observed: no sampling ran in them, and none runs before the test's next step (the recheck a
+      // recovery schedules a second out would otherwise confirm the VM alive and charge them as observed time).
+      this.ctx.storage.sql.exec("UPDATE abuse_vms SET accounted_at=accounted_at-? WHERE id='fixture-vm'",55*60_000);
+      await this.alarmJobs.push({ id: TENANT_ABUSE_JOB, fn: TENANT_ABUSE_JOB, time: Date.now() + 10 * 60_000, retry: "retry" });
+    }
     if (action === "recorded-55") {
       await this.raiseAbuseQuota({vmMinutesPerDay:60},"fixture");
       this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),55*60_000);

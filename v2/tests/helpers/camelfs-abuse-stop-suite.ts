@@ -85,7 +85,9 @@ export function camelfsAbuseStopSuite(engine: DurableTaskEngine): void {
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
   const call = async <T>(action: string, status = 200): Promise<T> => {
-    const response = await worker.fetch(`https://fixture.test/${action}`, { signal: AbortSignal.timeout(20_000) });
+    const response = await worker.fetch(`https://fixture.test/${action}`, { signal: AbortSignal.timeout(20_000) }).catch((error: unknown) => {
+      throw new Error(`fixture action ${action}: ${error instanceof Error ? error.message : String(error)}`);
+    });
     assert.equal(response.status, status, await response.clone().text());
     return response.json() as Promise<T>;
   };
