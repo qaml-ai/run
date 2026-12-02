@@ -253,8 +253,10 @@ What each engine needs:
   the binding.
 - **The account's own CDP browser** (`browser: { provider: "cdp" }`): no deployment settings; a tenant `cdp` provider
   record.
-- **Self-host (`v2/self-host/`)**: the `BrowserShim` has no session methods, so `browser_open` on the Cloudflare
-  provider fails with `browser_sessions_unsupported`; agents there use a `cdp` provider record for sessions.
+- **Self-host (`v2/self-host/`)**: the `BrowserShim` runs Chromium sessions as browser contexts on the operator's
+  Chrome (`BROWSER_CDP_URL`), kept by its `BrowserShimSessionDO`. There's no Live View there, and Kitesurf sessions
+  need Browser Run (`browser_engine_unsupported`), so open sessions with `engine: "chromium"`. See
+  `docs/operations/self-host.md`.
 
 ## Errors
 

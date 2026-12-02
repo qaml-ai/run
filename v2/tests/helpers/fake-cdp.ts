@@ -73,6 +73,10 @@ function answer(method: string, params: Record<string, unknown>, state: { url: s
   switch (method) {
     case "Target.createTarget":
       return { targetId: "T1" };
+    case "Target.createBrowserContext":
+      return { browserContextId: "QA-CTX" };
+    case "Target.disposeBrowserContext":
+      return {};
     case "Target.attachToTarget":
       return { sessionId: "S1" };
     case "Page.navigate":

@@ -59,7 +59,8 @@ export interface Env {
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;
   /**
-   * Cloudflare Browser Run. The code assumes it is bound and uses only `quickAction`, all of it in
+   * Cloudflare Browser Run. The code assumes it is bound and uses `quickAction` and the Chromium session methods
+   * (`acquire`, `connectSession`, `closeSession`, `getSession`, `history`), all of it in
    * `worker/src/bindings/browser.ts`; self-hosters bind the CDP shim in `v2/self-host/` in its place.
    */
   BROWSER: BrowserRun;

@@ -6,12 +6,16 @@
 //   npm run build:self-host:workerd               # from v2/, after npm ci
 //   cd dist/self-host-workerd && ADMIN_SECRET=... VAULT_SECRET=... workerd serve camelrun.capnp --experimental
 //
-// The config binds AI and BROWSER to the AiShim and BrowserShim entrypoints, R2 to R2ShimDO, and runs
-// CamelfsContainerDO's container on the local Docker engine. See docs/operations/self-host.md.
+// The config binds AI and BROWSER to the AiShim and BrowserShim entrypoints (BrowserShim's sessions to
+// BrowserShimSessionDO), R2 to R2ShimDO, and runs CamelfsContainerDO's container on the local Docker engine.
+// See docs/operations/self-host.md.
 //
 // Options (environment): CAMELRUN_PORT (8787), CAMELRUN_DATA (absolute dir for DO storage,
 // default dist/self-host-workerd/data), CAMELFS_IMAGE (camelfs:selfhost), DOCKER_SOCKET
-// (unix:/var/run/docker.sock), EGRESS_IMAGE (the proxy-everything image miniflare pins).
+// (unix:/var/run/docker.sock), EGRESS_IMAGE (the proxy-everything image miniflare pins), and the shim settings
+// written into the config as text: WEB_SEARCH_DEFAULT_PROVIDER, SELF_HOST_SEARCH_PROVIDERS, BROWSER_KITESURF_CDP_URL,
+// BROWSER_CDP_URL, SELF_HOST_WORKERS_AI_ACCOUNT_ID, SELF_HOST_WORKERS_AI_URL. Secrets (keys, tokens, CDP headers) are
+// read from workerd's environment when it starts, never written into the config.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -98,8 +102,14 @@ const api :Workerd.Worker = (
       text("SELF_HOST_SEARCH_PROVIDERS", process.env.SELF_HOST_SEARCH_PROVIDERS ?? JSON.stringify({ ceramic: "brave" })),
       text("BROWSER_KITESURF_CDP_URL", process.env.BROWSER_KITESURF_CDP_URL ?? "ws://127.0.0.1:9222/devtools/browser"),
       text("BROWSER_CDP_URL", process.env.BROWSER_CDP_URL ?? ""),
-      // Search keys and CDP headers come from workerd's environment; an unset one is left unbound.
-      ...["BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "PARALLEL_API_KEY", "BROWSER_KITESURF_CDP_HEADERS", "BROWSER_CDP_HEADERS"].map(fromEnv),
+      `(name = "BROWSER_SHIM_SESSIONS", durableObjectNamespace = "BrowserShimSessionDO")`,
+      text("SELF_HOST_WORKERS_AI_ACCOUNT_ID", process.env.SELF_HOST_WORKERS_AI_ACCOUNT_ID ?? ""),
+      text("SELF_HOST_WORKERS_AI_URL", process.env.SELF_HOST_WORKERS_AI_URL ?? ""),
+      // Search keys, the Workers AI token and CDP headers come from workerd's environment; an unset one is left unbound.
+      ...[
+        "BRAVE_SEARCH_API_KEY", "EXA_API_KEY", "PARALLEL_API_KEY", "SELF_HOST_WORKERS_AI_API_TOKEN",
+        "BROWSER_KITESURF_CDP_HEADERS", "BROWSER_CDP_HEADERS",
+      ].map(fromEnv),
       text("R2_SHIM_BUCKETS", "MEDIA_BUCKET=camelrun-media,CAMELFS_BUCKET=camelrun-camelfs"),
       `(name = "R2_SHIM", durableObjectNamespace = "R2ShimDO")`,
       `(name = "TENANT_DO", durableObjectNamespace = "TenantDO")`,
@@ -115,7 +125,7 @@ const api :Workerd.Worker = (
   ],
   durableObjectNamespaces = [
     ${[
-      ...["TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO", "SignupGuardDO", "AgentCoreDO", "CamelfsLineageDO", "R2ShimDO"].map(sqlite),
+      ...["TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO", "SignupGuardDO", "AgentCoreDO", "CamelfsLineageDO", "R2ShimDO", "BrowserShimSessionDO"].map(sqlite),
       `(className = "CamelfsContainerDO", uniqueKey = "camelrun-v2-CamelfsContainerDO", enableSql = true,
       container = (
         imageName = "${IMAGE}",

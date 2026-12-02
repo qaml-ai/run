@@ -3,7 +3,8 @@
  * See `docs/operations/self-host.md`.
  *
  * - `AiShim` and `BrowserShim` (`shims.ts`): bind them as `AI` and `BROWSER`, as service bindings back into this
- *   Worker's own entrypoints.
+ *   Worker's own entrypoints. `BrowserShimSessionDO` (`browser-sessions.ts`, bound as `BROWSER_SHIM_SESSIONS`) keeps
+ *   the BrowserShim's Chromium sessions.
  * - `R2ShimDO` (`r2-shim.ts`): plain workerd has no R2. With the var
  *   `R2_SHIM_BUCKETS="MEDIA_BUCKET=media,CAMELFS_BUCKET=camelfs"` and the SQLite DO binding `R2_SHIM`, every handler
  *   and Durable Object gets those bindings from the shim. A runtime with real R2 (wrangler dev, celld, Cloudflare)
@@ -63,6 +64,7 @@ export class CamelfsBlobGateway extends runtime.CamelfsBlobGateway {
 }
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
+export { BrowserShimSessionDO } from "./browser-sessions.ts";
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {

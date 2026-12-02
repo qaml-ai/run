@@ -1886,6 +1886,55 @@
       "note": "BrowserShim: headers for the Chrome connection (JSON)"
     },
     {
+      "name": "BROWSER_SHIM_SESSIONS",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "BrowserShim: BrowserShimSessionDO, the Chromium sessions (browser contexts) on BROWSER_CDP_URL"
+    },
+    {
+      "name": "SELF_HOST_WORKERS_AI_ACCOUNT_ID",
+      "kind": "var",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "AiShim.run: Cloudflare account whose Workers AI REST API runs Cloudflare-hosted decision models"
+    },
+    {
+      "name": "SELF_HOST_WORKERS_AI_API_TOKEN",
+      "kind": "secret",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "AiShim.run: API token for that Workers AI REST API (Workers AI Read)"
+    },
+    {
+      "name": "SELF_HOST_WORKERS_AI_URL",
+      "kind": "var",
+      "workers": [
+        "self-host"
+      ],
+      "required": "self-host",
+      "feature": "self-host",
+      "default": null,
+      "doc": "docs/operations/self-host.md",
+      "note": "AiShim.run: base URL of a server with the Workers AI REST API (POST {base}/run), instead of api.cloudflare.com"
+    },
+    {
       "name": "CLOUDFLARE_API_TOKEN",
       "kind": "deploy",
       "workers": [
