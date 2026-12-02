@@ -55,8 +55,17 @@ function renderTokens(tokens: ApiToken[], createdToken?: string) {
     throw new Error(`Unexpected request: ${init?.method} ${path}`);
   });
   vi.stubGlobal("fetch", fetch);
-  render(<TokensPage />);
-  return fetch;
+  const view = render(<TokensPage />);
+  return Object.assign(fetch, {
+    /**
+     * Runs the effects of the render that showed the list. That render follows a fetch, outside
+     * `act`, so React runs its effects on a later task: until then Base UI has not attached a
+     * tooltip trigger's native `mouseenter` listener, and a hover sent first never opens it (on a
+     * loaded runner the test got there first). A render inside `act` runs pending effects before
+     * it starts.
+     */
+    settle: () => view.rerender(<TokensPage />),
+  });
 }
 
 function renderBilling(overrides: Partial<Billing> = {}) {
@@ -84,10 +93,11 @@ afterEach(() => {
 
 describe("API key settings", () => {
   it("shows the short key, full access, and last-used status", async () => {
-    renderTokens([backendKey]);
+    const page = renderTokens([backendKey]);
 
     // The file's first render (and the tooltip's delay) can pass a second on a loaded CI runner.
     const row = within(await screen.findByRole("row", { name: /Backend/ }, { timeout: 3000 }));
+    page.settle();
     expect(row.getByText("Backend")).toBeTruthy();
     // The whole hint: the stored beginning's last four, and "…" because the key goes on past them.
     const keyCell = within(row.getByRole("cell", { name: "cr_live_…1234…" }));

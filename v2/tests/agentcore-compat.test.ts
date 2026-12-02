@@ -12,7 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -41,6 +41,7 @@ import {
 } from "@aws-sdk/client-bedrock-agentcore-control";
 import { SignatureV4 } from "@smithy/signature-v4";
 import { CamelRun } from "../sdk/src/index.ts";
+import { walkFiles } from "./helpers/agentcore-harness.ts";
 
 const MfResponse = Response;
 
@@ -78,14 +79,14 @@ function loadDirModules(dir: string) {
   return modules;
 }
 
-function walkFiles(dir: string): string[] {
-  const out: string[] = [];
-  for (const e of readdirSync(dir)) {
-    const p = join(dir, e);
-    if (statSync(p).isDirectory()) out.push(...walkFiles(p));
-    else out.push(p);
+/** A file's bytes, or "" when it is gone: SQLite removes a `-wal`/`-shm` file between the listing and the read. */
+function readIfPresent(file: string): string {
+  try {
+    return readFileSync(file).toString("latin1");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
   }
-  return out;
 }
 
 // ---------------- fake AWS ----------------
@@ -710,7 +711,7 @@ test("POST /v2/import/agentcore translates a fake AWS account, reports what cann
   // Credential hygiene: nothing secret in any response, in Durable Object storage on disk, or in the logs.
   const everything = [text, JSON.stringify(again), JSON.stringify(defs), JSON.stringify(skill)].join("\n");
   for (const s of ALL_SECRETS) assert.ok(!everything.includes(s), `response leaked ${s.slice(0, 6)}...`);
-  const stored = walkFiles(h.persistDir).map((f) => readFileSync(f).toString("latin1")).join("\n");
+  const stored = walkFiles(h.persistDir).map(readIfPresent).join("\n");
   assert.ok(stored.includes("Where is order 42?") && stored.includes("You are Acme support"), "the scan reads the real Durable Object files");
   for (const s of [...ALL_SECRETS, LONG_TERM.accessKeyId, STS_SESSION.accessKeyId, DIRECT_SESSION.accessKeyId]) {
     assert.ok(!stored.includes(s), `storage holds ${s.slice(0, 6)}...`);
