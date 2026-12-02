@@ -332,6 +332,79 @@ describe("compatibility observability and inputs against the Worker", () => {
     assert.equal((await all(agents.sessions.traces.list(plain.id))).length, 1);
   });
 
+  it("OpenAI: the stream announces a subagent and streams its own turn; sessions.stream still ends on the root turn", async () => {
+    const agents = openai.beta.agents;
+    const session = await agents.sessions.create({
+      environment: { type: "none" },
+      agent: { model: "mock/default", instructions: "Delegate.", tools: [], multi_agent: { enabled: true, max_concurrent_subagents: 2 } } as never,
+    });
+    const controller = new AbortController();
+    const events = await agents.sessions.events.stream(session.id, {}, { signal: controller.signal });
+    const seen: Array<Record<string, any>> = [];
+    const rootEnded = () => seen.some((e) => e.type === "agent.session.turn.completed" && e.turn.subagent_id === null);
+    const reading = (async () => {
+      try {
+        for await (const ev of events) {
+          seen.push(ev as unknown as Record<string, any>);
+          if (ev.type === "agent.session.idle" && rootEnded()) break;
+        }
+      } catch {
+        // aborted
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 300));
+    await agents.sessions.events.create(session.id, {
+      events: [{ type: "agent.session.input.message", input: [{ role: "user", content: [{ type: "input_text", text: 'Delegate [CALL:delegate {"prompt":"uppercase red"}]' }] }] }],
+    });
+    await Promise.race([reading, new Promise((r) => setTimeout(r, 30_000))]);
+    controller.abort();
+    assert.ok(rootEnded(), seen.map((e) => e.type).join(","));
+
+    const subs = await all(agents.sessions.subagents.list(session.id));
+    assert.equal(subs.length, 1);
+    const sub = subs[0]!;
+    // agent.session.subagent.created carries the subagent as the API shows it.
+    const created = seen.filter((e) => e.type === "agent.session.subagent.created");
+    assert.equal(created.length, 1);
+    assert.deepEqual(Object.keys(created[0]!).sort(), ["event_id", "subagent", "type"]);
+    assert.deepEqual(created[0]!.subagent, sub);
+
+    // The subagent's own turn: created, in progress, its items, completed; every turn object names it.
+    const [childTurn] = await all(agents.sessions.subagents.turns.list(sub.id, { session_id: session.id }));
+    const childEvents = seen.filter((e) => e.turn_id === childTurn!.id);
+    const lifecycle = childEvents.filter((e) => /^agent\.session\.turn\.(created|in_progress|completed)$/.test(e.type));
+    assert.deepEqual(lifecycle.map((e) => e.type), ["agent.session.turn.created", "agent.session.turn.in_progress", "agent.session.turn.completed"]);
+    for (const e of lifecycle) {
+      assert.equal(e.turn.subagent_id, sub.id);
+      assert.equal(e.session_id, session.id);
+    }
+    assert.deepEqual(lifecycle.at(-1)!.turn, childTurn);
+    // Its items, as the subagent items endpoint lists them.
+    const childItems = await all(agents.sessions.subagents.items.list(sub.id, { session_id: session.id, order: "asc" }));
+    assert.deepEqual(
+      childEvents.filter((e) => e.type === "agent.session.turn.item.done").map((e) => e.item),
+      childItems,
+    );
+
+    // In order: the session agent's create call, the subagent, its turn, then the answer back and the root turn's end.
+    const at = (pred: (e: Record<string, any>) => boolean) => seen.findIndex(pred);
+    const createCall = at((e) => e.type === "agent.session.turn.item.added" && e.item.type === "create_subagent_call");
+    const subCreated = at((e) => e.type === "agent.session.subagent.created");
+    const childStart = at((e) => e.type === "agent.session.turn.created" && e.turn_id === childTurn!.id);
+    const childEnd = at((e) => e.type === "agent.session.turn.completed" && e.turn_id === childTurn!.id);
+    const answer = at((e) => e.type === "agent.session.turn.item.done" && e.item.type === "agent_message" && e.item.sender_agent_id === sub.id);
+    const rootEnd = at((e) => e.type === "agent.session.turn.completed" && e.turn.subagent_id === null);
+    assert.ok(createCall >= 0 && createCall < subCreated && subCreated < childStart && childStart < childEnd && childEnd < answer && answer < rootEnd, JSON.stringify({ createCall, subCreated, childStart, childEnd, answer, rootEnd }));
+
+    // The SDK's sessions.stream ends on the root turn, not on the subagent's, and its result is the root's answer.
+    const result = await agents.sessions.stream(session.id, { input: 'Again [CALL:delegate {"prompt":"uppercase blue"}]' }).finalResult();
+    assert.equal(result.turn.subagent_id, null);
+    assert.equal(result.turn.status, "completed");
+    assert.ok(result.messages.length > 0 && result.messages.every((m) => m.turn_id === result.turn_id), JSON.stringify(result.messages));
+    const rootTurns = await all(agents.sessions.turns.list(session.id));
+    assert.ok(rootTurns.some((t) => t.id === result.turn_id));
+  });
+
   it("OpenAI: input_image (the audit's request) reaches the model and comes back in the items", async () => {
     const agents = openai.beta.agents;
     const body = {

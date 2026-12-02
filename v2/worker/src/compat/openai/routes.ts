@@ -784,6 +784,26 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
     },
     renderSession: (state: StreamState) => renderSession(doc, state),
     settle: (state: StreamState) => settleCosts(ctx, doc, state),
+    // The children the session agent delegates to, as subagents with their own turns (only its own `children` table).
+    subagents: doc.config.multi_agent.enabled
+      ? {
+          list: () => childRows(ctx, doc),
+          open: (row: ChildAgentRow) => {
+            const child = getAgentStub(ctx.env, row.childAgentId);
+            return {
+              connect: async () => {
+                const res = await child.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
+                return res.status === 101 ? (res.webSocket ?? null) : null;
+              },
+              readRuns: async () => (await child.getRunState()).runs as RunRecord[],
+              readHistory: async (opts: { after?: number; before?: number; limit: number }) => ({
+                messages: (await child.getHistory(opts)).messages as unknown as HistoryMessage[],
+              }),
+            };
+          },
+          render: (row: ChildAgentRow, first: { text: string; at: number }) => renderSubagent(row, doc.id, doc.agent_id, first),
+        }
+      : undefined,
   };
 }
 

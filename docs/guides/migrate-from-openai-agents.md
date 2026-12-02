@@ -80,7 +80,9 @@ later messages.
 
 **Delegation.** With `multi_agent: { enabled: true }`, each child the agent delegates to is a subagent:
 `sessions.subagents.list`, its items and turns work, and the session's items show `create_subagent_call` and
-`agent_message`. `sessions.traces.list` returns an OTLP trace per finished turn.
+`agent_message`. The session stream announces each one (`agent.session.subagent.created`) and carries its own turns
+and items (`turn.subagent_id` set); `sessions.stream` still ends on the root turn. `sessions.traces.list` returns an
+OTLP trace per finished turn.
 
 ## What is different
 
