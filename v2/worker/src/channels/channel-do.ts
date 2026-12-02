@@ -188,16 +188,19 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Configuration ----
 
-  /** TenantDO pushes the channel's configuration after create and every update. */
-  async configure(cfg: ChannelRuntimeConfig): Promise<{ ok: true }> {
+  /**
+   * TenantDO pushes the channel's configuration after create and every update. `clearOwner` is an explicit unpair:
+   * the paired owner is dropped. The reply names the owner now stored, so the caller can confirm it.
+   */
+  async configure(cfg: ChannelRuntimeConfig, options: { clearOwner?: boolean } = {}): Promise<{ ok: true; owner: string | null }> {
     // Header values in the agent config stay sealed in this object's storage (V2-L16); sealed ones are kept.
     cfg = { ...cfg, agentConfigJson: await sealConfigJson(this.env, cfg.tenantId, cfg.agentConfigJson) };
     const previous = this.cfg ?? this.readConfig();
     this.cfg = cfg;
     this.secretsCache = null;
     this.kvSet("config", JSON.stringify(cfg));
-    if (previous && previous.access.owner && !cfg.access.owner) {
-      // An update that does not name the owner keeps the paired one.
+    if (!options.clearOwner && previous && previous.access.owner && !cfg.access.owner) {
+      // An update that does not name the owner keeps the paired one; an explicit unpair (clearOwner) does not.
       cfg.access.owner = previous.access.owner;
       this.kvSet("config", JSON.stringify(cfg));
     }
@@ -208,7 +211,7 @@ export class ChannelDO extends DurableObject<Env> {
       const next = Math.max(Date.now(), outbox);
       if (alarm === null || next < alarm) await this.ctx.storage.setAlarm(next);
     }
-    return { ok: true };
+    return { ok: true, owner: cfg.access.owner ?? null };
   }
 
   private readConfig(): ChannelRuntimeConfig | null {

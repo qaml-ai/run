@@ -282,6 +282,19 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     assert.equal(callsOf("tg:sendMessage").filter(call => String(call.body.text).includes("dropped reply")).length, 1, "never re-sent: Telegram does not deduplicate");
   });
 
+  await t.test("telegram: access.owner null unpairs the owner, and their next message is refused", async () => {
+    const patched = await json(await request(`/v2/channels/${tg.id}`, "PATCH", { access: { owner: null } }, auth));
+    assert.equal(patched.access.owner, undefined);
+    const view = await json(await request(`/v2/channels/${tg.id}`, "GET", undefined, auth));
+    assert.equal(view.access.owner, undefined);
+    assert.equal(view.summary.paired, false);
+    const before = sentTexts(42).length;
+    await tgUpdate(tg.id, tgSecret, tgText(42, 42, "after unpairing"));
+    await waitFor("not_paired", async () => (await events(tg.id)).events.find((e: any) => e.outcome === "access_denied" && e.detail === "not_paired"));
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    assert.equal(sentTexts(42).length, before, "no turn for the former owner");
+  });
+
   let open: any;
   await t.test("telegram: 'anyone' needs confirming; inbound limits answer once and drop the rest", async () => {
     const refused = await request("/v2/channels", "POST", { kind: "telegram", credentials: { botToken: TG_TOKEN }, access: { mode: "anyone" } }, auth);
