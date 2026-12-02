@@ -18,7 +18,7 @@ const hooks = registerHooks({
   },
 });
 const { default: app, TenantDO } = await import("../worker/src/index.ts");
-const { capTranscriptText, redactTranscriptText, toolOutcome, TRANSCRIPT_TOOL_OUTPUT_CHARS } = await import("../worker/src/ops-transcripts.ts");
+const { capTranscriptText, redactArgs, redactTranscriptText, toolOutcome, TRANSCRIPT_TOOL_OUTPUT_CHARS } = await import("../worker/src/ops-transcripts.ts");
 hooks.deregister();
 
 const ADMIN = "test-admin-ops-transcripts";
@@ -177,6 +177,23 @@ test("transcript redaction covers bearer tokens, keys, URL credentials, emails a
   assert.deepEqual(toolOutcome("bash", "out\n<harness>\n[error] Command exited with code 127\n</harness>", true), { ok: false, exitCode: 127 });
   assert.deepEqual(toolOutcome("bash", "Command exited with code 3 (printed by the program)", false), { ok: true, exitCode: 0 });
   assert.deepEqual(toolOutcome("web_fetch", "boom", true), { ok: false, exitCode: null });
+});
+
+test("tool arguments under credential field names are replaced whole, at any depth", () => {
+  const { value } = redactArgs({
+    command: "deploy",
+    env: { API_KEY: "plainopaquevalue1", PATH: "/usr/bin", nested: { client_secret: { v: "opaque2" } } },
+    headers: { Authorization: "Basic opaque3", Accept: "application/json" },
+    accessToken: ["opaque4"],
+  });
+  const json = JSON.stringify(value);
+  for (const secret of ["plainopaquevalue1", "opaque2", "opaque3", "opaque4"]) assert.ok(!json.includes(secret), `${secret} survived: ${json}`);
+  assert.deepEqual(value, {
+    command: "deploy",
+    env: { API_KEY: "[redacted]", PATH: "/usr/bin", nested: { client_secret: "[redacted]" } },
+    headers: { Authorization: "[redacted]", Accept: "application/json" },
+    accessToken: "[redacted]",
+  });
 });
 
 test("transcript requires admin auth and a reason, and writes nothing without one", async (t) => {
