@@ -449,12 +449,14 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   });
 
   await t.test("http: legacy webhook channels keep their behaviour on the core; end users get their own agents and streams", async () => {
-    const legacy = await json(await request("/v2/channels", "POST", { kind: "http", definition: "asker" }, auth), 201);
+    const legacy = await json(await request("/v2/channels", "POST", { kind: "http" }, auth), 201);
     assert.equal(legacy.adapter, undefined, "a plain http channel stays the legacy shape");
     const first = await json(await request(`/v2/channels/${legacy.id}/inbound`, "POST", { text: "legacy hello" }, { "idempotency-key": "k1" }), 202);
     assert.equal(first.status, "completed");
     assert.match(first.reply, /legacy hello/);
     assert.equal(first.agentKey, `ch_${legacy.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_default`);
+    const channelAgent = await json(await request(`/v2/agents/${first.agentKey}`, "GET", undefined, auth));
+    assert.equal(channelAgent.model, "camelrun/default");
     const dup = await json(await request(`/v2/channels/${legacy.id}/inbound`, "POST", { text: "legacy hello" }, { "idempotency-key": "k1" }), 202);
     assert.equal(dup.duplicate, true);
     const embed = await json(await request("/v2/channels", "POST", { kind: "http", definition: "asker", scope: "user" }, auth), 201);

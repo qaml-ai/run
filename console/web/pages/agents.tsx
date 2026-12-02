@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Bot, Copy, Plus, Search, Trash2 } from "lucide-react";
 import { DeleteAgentDialog, DuplicateAgentDialog } from "@/components/agent-dialogs";
+import { AgentModel } from "@/components/agent-model";
 import { NewAgentSheet } from "@/components/agent-new-sheet";
 import { EmptyState, ErrorAlert } from "@/components/common";
 import { PageHeader } from "@/components/page-header";
@@ -71,7 +72,7 @@ export function AgentsPage() {
     if (filter === "running" && agentStatus(agent).label !== STATUS.running.label) return false;
     if (filter === "needs-you" && !needsYou(agent)) return false;
     if (filter === "failed" && !failedToday(agent)) return false;
-    if (needle) return `${agent.key} ${agent.id} ${agent.model} ${agent.definition ?? ""}`.toLowerCase().includes(needle);
+    if (needle) return `${agent.key} ${agent.id} ${agent.model} ${agent.effectiveModel ?? ""} ${agent.definition ?? ""}`.toLowerCase().includes(needle);
     return true;
   });
   const previews = useAgentPreviews(shown.slice(0, 30));
@@ -294,7 +295,7 @@ function AgentRow({ agent, failures, preview, onDuplicate, onDelete }: {
           {preview === undefined ? <span className="opacity-60">Loading…</span> : preview || "No messages yet"}
         </TableMeta>
         <p className="text-muted-foreground mt-0.5 flex min-w-0 items-center gap-1.5 text-xs/4 lg:hidden">
-          <span className="truncate font-mono">{agent.model}</span>
+          <span className="truncate font-mono"><AgentModel agent={agent} /></span>
           {agent.definition && <span className="hidden shrink-0 font-mono sm:inline">· {agent.definition}</span>}
           <span className="shrink-0 sm:hidden">· {detail ?? <RelativeTime value={agent.updatedAt} />}</span>
         </p>
@@ -303,7 +304,7 @@ function AgentRow({ agent, failures, preview, onDuplicate, onDelete }: {
         <Status status={status} />
         {detail && <span className="text-muted-foreground mt-0.5 block text-xs/4 whitespace-nowrap">{detail}</span>}
       </TableCell>
-      <TableCell className="text-muted-foreground hidden font-mono text-xs lg:table-cell">{agent.model}</TableCell>
+      <TableCell className="text-muted-foreground hidden font-mono text-xs lg:table-cell"><AgentModel agent={agent} /></TableCell>
       <TableCell className="hidden xl:table-cell">
         {agent.definition
           ? <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink>

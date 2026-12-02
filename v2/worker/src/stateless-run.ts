@@ -6,7 +6,7 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { DEFAULT_MODEL_ID, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
+import { concreteModelId, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import {
@@ -102,6 +102,7 @@ export async function executeStatelessRun(
   signal?: AbortSignal,
   confirmUsage = false,
   onCacheRead?: (tokens: number) => void,
+  defaultModel?: string,
 ) {
   if (typeof body.input !== "string") {
     throw new ApiError(400, "invalid_request", "`input` must be a string");
@@ -114,8 +115,8 @@ export async function executeStatelessRun(
   const tenant = getTenantStub(env, tenantId);
   await tenant.admitAbuseRun(runId);
   const useDefault = requestsDefaultModel(body.model);
-  const profile = useDefault ? await tenant.getProfile() : undefined;
-  const model = useDefault ? profile?.defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : body.model!.trim();
+  const profile = useDefault && !defaultModel ? await tenant.getProfile() : undefined;
+  const model = concreteModelId(useDefault ? defaultModel ?? profile?.defaultModel : body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)

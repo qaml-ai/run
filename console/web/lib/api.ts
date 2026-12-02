@@ -107,7 +107,11 @@ export interface Me {
   balanceUsd: number;
   starterCreditUsd?: number;
   starterCreditModel?: string;
+  /** What an agent that follows the default runs on now: the account default, else the platform's. */
   defaultModel?: string;
+  /** The account default as set (null: the platform default); missing from older servers. */
+  accountDefaultModel?: string | null;
+  platformDefaultModel?: string;
   tier: string;
   busyAgents: { active: number; limit: number };
   email?: string;
@@ -204,7 +208,12 @@ export interface AgentLatestRun {
 export interface AgentSummary {
   id: string;
   key: string;
+  /** `camelrun/default` for an agent that follows the account default. */
   model: string;
+  /** The model it runs on now; missing from older servers. */
+  effectiveModel?: string;
+  /** Its model key set, if any; missing from older servers. */
+  keyScope?: string | null;
   repoId: string | null;
   branch: string;
   definition: string | null;
@@ -216,6 +225,18 @@ export interface AgentSummary {
   needsInput?: boolean;
   /** Its failed runs in the last 24 hours. */
   failedRuns24h?: number;
+}
+
+/** `GET` and `PATCH /v2/settings` (V2-L15). Older servers answer 503 `settings_unavailable`. */
+export interface AccountSettings {
+  /** The account default; null follows the platform default. */
+  defaultModel: string | null;
+  platformDefaultModel: string;
+  /** What an agent that follows the default runs on now. */
+  effectiveDefaultModel: string;
+  /** False when the default can't run now (a key removed, a model retired); missing if it couldn't be checked. */
+  defaultModelAvailable?: boolean;
+  defaultModelUnavailableReason?: Model["unavailableReason"];
 }
 
 /** `GET /v2/agents`. `failures24h` counts every agent, not only the 200 listed; missing from older servers. */

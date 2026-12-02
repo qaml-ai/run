@@ -114,6 +114,7 @@ function renderAgentPage(suffix = "", status: AgentDetail["status"] = "idle", ov
     if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages });
     if (path === `${agentApi}/schedules`) return json({ schedules });
     if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     return json({});
   }));
 
@@ -290,6 +291,31 @@ describe("AgentPage", () => {
     const links = screen.getAllByRole("link", { name: "support-agent" });
     expect(links.length).toBe(3);
     for (const link of links) expect(link.getAttribute("href")).toBe("/console/definitions?edit=support-agent");
+  });
+
+  it("says an agent follows the account default and shows what it runs on", async () => {
+    renderAgentPage("/settings", "idle", { model: "camelrun/default" });
+
+    const field = await screen.findByLabelText("Model");
+    await waitFor(() => expect(field.textContent).toBe("Account default (azure/gpt-6.1-terra)"));
+    expect(screen.getByText(/^Follows the account default\. Change it in/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/console/settings/models");
+    expect(screen.queryByRole("button", { name: /^Use account default/ })).toBeNull();
+    // The header names the model it runs on, not the alias.
+    expect(screen.getAllByText("azure/gpt-6.1-terra").length).toBeGreaterThan(0);
+    expect(screen.queryByText("camelrun/default")).toBeNull();
+  });
+
+  it("switches an agent with its own model to the account default on Save", async () => {
+    const writes = renderAgentPage("/settings");
+
+    expect(await screen.findByText("Has a model of its own.")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Use account default (azure/gpt-6.1-terra)" }));
+    await waitFor(() => expect(screen.getByLabelText("Model").textContent).toBe("Account default (azure/gpt-6.1-terra)"));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(writes.some(write => write.startsWith(`PATCH ${agentApi}/model`))).toBe(true));
+    const patch = writes.find(write => write.startsWith(`PATCH ${agentApi}/model`))!;
+    expect(JSON.parse(patch.slice(patch.indexOf("{")))).toMatchObject({ model: "camelrun/default", expectedModel: agent.model });
   });
 
   it("confirms Stop run with the primary button, not a destructive one", async () => {

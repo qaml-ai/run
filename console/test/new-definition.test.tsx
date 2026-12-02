@@ -23,6 +23,7 @@ function renderDefinitions(slug: string, lookup = json(listed)) {
     if (path === "/console/v2/definitions") return json({ definitions: [listed] });
     if (path === "/console/v2/agents") return json({ agents: [] });
     if (path === "/console/v2/channels") return json({ channels: [] });
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v2/models") {
       return json([{ id: "openai/gpt-5", provider: "openai", modelId: "gpt-5", available: true, input: ["text"], cost: { input: 1, output: 2 } }]);
     }

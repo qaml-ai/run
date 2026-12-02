@@ -1,4 +1,5 @@
 import { requestsDefaultModel } from "./starter-credit.ts";
+import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -643,19 +644,23 @@ async function startPreparedAgentRun(
     }
     let slotAcquired = false;
     let balanceUsd: number | undefined;
+    let defaultModel: string | undefined;
     if (preacquireRunId) {
       const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id);
       slotAcquired = true;
       balanceUsd = lease.balanceUsd;
+      defaultModel = lease.defaultModel;
     } else {
       const profile = await tenantStub.getProfile();
       balanceUsd = profile?.balanceUsd;
+      defaultModel = profile?.defaultModel;
     }
     const stub = getAgentStub(env, entry.id);
     try {
       const run = await stub.startRun(body, {
         runId: preacquireRunId,
         preacquiredSlot: slotAcquired,
+        defaultModel,
         prefetchedBalanceUsd: balanceUsd,
       });
       return { agentId: entry.id, stub, run };
@@ -683,6 +688,7 @@ async function startPreparedAgentRun(
     const run = await stub.startRun(body, {
       runId: preacquireRunId,
       preacquiredSlot: prep.slotAcquired,
+      defaultModel: prep.defaultModel,
       prefetchedProvider: prep.prefetchedProvider,
       prefetchedBalanceUsd: prep.balanceUsd,
       prefetchedBilling: prep.billing,
@@ -1552,6 +1558,8 @@ function createTenantMcpServer(
         agentId: string;
         tenantId: string;
         model: string;
+        effectiveModel?: string;
+        defaultModel?: string;
         repoId: string | null;
         lineage: string | null;
         branch: string;
@@ -1573,8 +1581,11 @@ function createTenantMcpServer(
         const agentId = existing?.id ?? candidateAgentId;
         const requestedModel = input.model ?? defCfg?.model ?? existing?.model;
         const model = requestsDefaultModel(requestedModel)
-          ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+          ? "camelrun/default"
           : requestedModel!;
+        const effectiveModel = model === "camelrun/default"
+          ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
+          : model;
         const repoId =
           input.repoId !== undefined
             ? input.repoId
@@ -1599,6 +1610,7 @@ function createTenantMcpServer(
           agentId,
           tenantId,
           model,
+          effectiveModel,
           repoId,
           lineage,
           branch,
@@ -1641,14 +1653,18 @@ function createTenantMcpServer(
             }
           : undefined;
 
+      const followsDefault = requestsDefaultModel(prep.model);
+      const model = followsDefault ? prep.effectiveModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : prep.model;
       const initResult = await getAgentStub(env, prep.agentId).initAgent({
         id: prep.agentId,
         tenantId: prep.tenantId,
         key: trimmedKey,
-        model: input.model !== undefined || defCfg?.model !== undefined ? prep.model : undefined,
+        model: input.model !== undefined || defCfg?.model !== undefined ? model : undefined,
         keyScope:
           input.keyScope !== undefined ? input.keyScope?.trim() || null : defCfg?.keyScope,
-        initialModel: prep.model,
+        initialModel: model,
+        followsDefault,
+        defaultModel: prep.defaultModel ?? prep.effectiveModel,
         instructions: input.instructions ?? defCfg?.instructions,
         ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
@@ -1674,6 +1690,7 @@ function createTenantMcpServer(
               : undefined,
         dreaming: dreamingCfg,
       });
+      await correctDefaultModelSnapshot(tenantStub, prep.model, initResult.config);
 
       return {
         id: prep.agentId,
@@ -1740,14 +1757,15 @@ function createTenantMcpServer(
       const normalizedSkills =
         patch.skills !== undefined ? normalizeSkillSelectors(patch.skills) : undefined;
 
-      const model = patch.model === undefined ? undefined : requestsDefaultModel(patch.model)
+      const followsDefault = patch.model !== undefined && requestsDefaultModel(patch.model);
+      const model = followsDefault
         ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
-        : patch.model.trim();
+        : patch.model?.trim();
       const initResult = await stub.initAgent({
         id: entry.id,
         tenantId,
         key: entry.key,
-        ...(model !== undefined ? { model } : {}),
+        ...(model !== undefined ? { model, followsDefault } : {}),
         ...(patch.keyScope !== undefined ? { keyScope: patch.keyScope?.trim() || null } : {}),
         ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
         ...(patch.language !== undefined ? { language: languageInput(patch.language) } : {}),

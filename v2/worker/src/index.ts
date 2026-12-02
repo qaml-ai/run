@@ -80,6 +80,7 @@ import {
 } from "./hosted-mcp.ts";
 import { runScheduledMonitoring } from "./canary.ts";
 import { deepHealth } from "./health-deep.ts";
+import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
@@ -100,9 +101,9 @@ import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp } from "./compat/openai/routes.ts";
-import { DEFAULT_MODEL_ID } from "./pi/models.ts";
+import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
-import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { correctDefaultModelSnapshot, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { getTenantStub, isScanLoginTenantId, legacyGithubMissingEmail, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
@@ -425,6 +426,18 @@ app.get("/v2/me", async (c) => {
   assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
   const me = await getTenantStub(c.env, auth.tenantId).getMe();
   return c.json(me);
+});
+
+app.get("/v2/settings", async (c) => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
+  return c.json(await getAccountSettings(c.env, auth.tenantId));
+});
+
+app.patch("/v2/settings", async (c) => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth, "*", { disallowOAuth: true });
+  return c.json(await updateAccountSettings(c.env, auth.tenantId, await c.req.json().catch(() => null)));
 });
 
 app.post("/v2/tokens", async (c) => {
@@ -1521,16 +1534,20 @@ export async function upsertKeyedAgent(
   }
 
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
+  const followsDefault = requestsDefaultModel(prep.model);
+  const model = followsDefault ? prep.effectiveModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : prep.model;
   try {
     initResult = await agentStub.initAgent(
       {
         id: prep.agentId,
         tenantId: prep.tenantId,
         key,
-        model: input.model !== undefined || defCfg?.model !== undefined ? prep.model : undefined,
+        model: input.model !== undefined || defCfg?.model !== undefined ? model : undefined,
         thinkingLevel: input.thinkingLevel !== undefined ? input.thinkingLevel : defCfg?.thinkingLevel,
         keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
-        initialModel: prep.model,
+        initialModel: model,
+        followsDefault,
+        defaultModel: prep.defaultModel,
         instructions: input.instructions ?? defCfg?.instructions,
         ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
         definition: input.definition,
@@ -1598,6 +1615,7 @@ export async function upsertKeyedAgent(
             hints: {
               runId: preacquireRunId,
               preacquiredSlot: prep.slotAcquired,
+              defaultModel: prep.defaultModel,
               prefetchedProvider: prep.prefetchedProvider,
               prefetchedBilling: prep.billing,
               prefetchedBalanceUsd: prep.balanceUsd,
@@ -1631,6 +1649,7 @@ export async function upsertKeyedAgent(
     }
   }
 
+  const snapshot = await correctDefaultModelSnapshot(tenantStub, prep.model, initResult.config);
   return {
     body: {
       id: prep.agentId,
@@ -1639,6 +1658,7 @@ export async function upsertKeyedAgent(
       repoId: prep.repoId,
       branch: prep.branch,
       model: initResult.config.model,
+      effectiveModel: snapshot ? concreteModelId(snapshot, env) : prep.effectiveModel,
       language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,
@@ -1679,13 +1699,15 @@ app.patch("/v2/agents/:idOrKey/model", async (c) => {
   if (!modelIndexUpdates) {
     throw new ApiError(503, "model_update_unavailable", "The tenant is still using an earlier runtime version");
   }
-  const model = requestsDefaultModel(body.model)
+  const followsDefault = requestsDefaultModel(body.model);
+  const model = followsDefault
     ? (await getTenantStub(c.env, auth.tenantId).getMe()).defaultModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
     : body.model.trim();
   return c.json(await stub.updateModelIfIdle(
     model,
     body.expectedModel.trim(),
     body.keyScope === undefined ? undefined : (body.keyScope?.trim() || null),
+    followsDefault,
   ));
 });
 
@@ -1962,9 +1984,9 @@ app.post("/v2/runs", async (c) => {
   const tenant = getTenantStub(c.env, auth.tenantId);
   const leaseId = randomId("srun", 8);
   await tenant.checkRateLimit("runs");
-  await tenant.acquireSlot(leaseId, leaseId);
+  const slot = await tenant.acquireSlot(leaseId, leaseId);
   try {
-    const out = await executeStatelessRun(c.env, auth.tenantId, body, c.req.raw.signal);
+    const out = await executeStatelessRun(c.env, auth.tenantId, body, c.req.raw.signal, false, undefined, slot.defaultModel);
     return c.json(out);
   } finally {
     // The lease expires on its own (600 s) if this release is lost; nothing about money depends on it.
@@ -2014,7 +2036,7 @@ app.post("/v2/runs/text", async (c) => {
     // version during deferred upgrades, so they only receive the original billing and quota RPCs.
     await getTenantStub(c.env, `camelrun:text-run-admission:${auth.tenantId}`).claimTextRun(key);
     await tenant.checkRateLimit("runs");
-    await tenant.acquireSlot(leaseId, leaseId, timeoutMs);
+    const slot = await tenant.acquireSlot(leaseId, leaseId, timeoutMs);
     acquired = true;
     signal.throwIfAborted();
     const reply = await executeStatelessRun(c.env, auth.tenantId, {
@@ -2022,12 +2044,12 @@ app.post("/v2/runs/text", async (c) => {
       instructions,
       ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
       outputSchema,
-      model: trimmedModel ?? c.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+      model: trimmedModel ?? undefined,
       ...(validatedImages
         ? { images: validatedImages.map(({ contentType, base64 }) => ({ mediaType: contentType, data: base64 })) }
         : {}),
       maxSteps: 1,
-    }, signal, true);
+    }, signal, true, undefined, slot.defaultModel);
     signal.throwIfAborted();
     return c.json(reply);
   } catch (error) {

@@ -983,7 +983,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       method: "tools/call",
       params: {
         name: "upsert_agent",
-        arguments: { key: "agent-b", model: "mock/echo", instructions: "Second agent" },
+        arguments: { key: "agent-b", instructions: "Second agent" },
       },
     },
     hostedTokens.access_token,
@@ -994,7 +994,8 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   ).json()) as { id: string; key: string };
   const agentBRec = (await (
     await ingressFetch("/v2/agents/agent-b", { headers: { Authorization: `Bearer ${alice.apiKey}` } })
-  ).json()) as { id: string; key: string };
+  ).json()) as { id: string; key: string; model: string };
+  assert.equal(agentBRec.model, "camelrun/default", "OAuth MCP upserts preserve the default selection");
   assert.ok(agentARec.id.startsWith("agt_"));
   assert.ok(agentBRec.id.startsWith("agt_"));
 

@@ -23,7 +23,8 @@ import {
 } from "./pi/parent-notify-outbox.ts";
 import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
-import { DEFAULT_MODEL_ID } from "./pi/models.ts";
+import { requestsDefaultModel } from "./starter-credit.ts";
+import { concreteModelId } from "./pi/models.ts";
 import {
   deliverDueSettlements,
   closeRunAgentSegmentSql,
@@ -39,6 +40,7 @@ import { deliverRunReports, enqueueRunReport, RUN_REPORT_SCHEMA, runReportDueAt 
 import { parseRunFiles } from "./run-files.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
+import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
 import { getChannelStub } from "./channels/stub.ts";
 import type { ChannelRunEvent } from "./channels/types.ts";
 import {
@@ -147,7 +149,7 @@ export class AgentDO extends DurableObject<Env> {
   private static readonly MAINTENANCE_MAX_FAILURES = 5;
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
-  private preRunHints = new Map<string, StartRunHints>();
+  private preRunHints = new Map<string, StartRunHints & { refreshSlot?: boolean }>();
   private activeRunId: string | null = null;
   private firstRunReportSeq: number | null = null;
   private runReportDrain: Promise<void> | null = null;
@@ -1410,8 +1412,14 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   /** Admission failures and explicit cancellations can finish without a live Pi tracker. */
-  private recordTerminalRunAnalytics(runId: string): void {
+  private recordTerminalRunAnalytics(runId: string, defaultModel?: string): void {
     if (!this.env.ANALYTICS) return;
+    const pending = this.emitTerminalRunAnalytics(runId, defaultModel);
+    if (pending) this.ctx.waitUntil(pending);
+  }
+
+  /** Records at once when the run's concrete model is known; returns a promise only when it must be resolved. */
+  private emitTerminalRunAnalytics(runId: string, defaultModel?: string): Promise<void> | void {
     try {
       const cfg = this.readConfigOrNull();
       if (!cfg) return;
@@ -1424,8 +1432,9 @@ export class AgentDO extends DurableObject<Env> {
         error_json: string | null;
         tool_call_count: number;
         files_changed_count: number;
+        billing_model: string | null;
       }>(
-        `SELECT status, started_at, ended_at, usage_json, error_json,
+        `SELECT status, billing_model, started_at, ended_at, usage_json, error_json,
                 json_array_length(tool_calls_json) AS tool_call_count,
                 json_array_length(files_changed_json) AS files_changed_count
          FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
@@ -1434,13 +1443,14 @@ export class AgentDO extends DurableObject<Env> {
       if (!row || (row.status !== "completed" && row.status !== "failed" && row.status !== "cancelled")) return;
       const usage = JSON.parse(row.usage_json) as RunUsage;
       const error = row.error_json ? JSON.parse(row.error_json) as { code?: string; message?: string } : null;
-      recordCamelRunAnalytics(this.env.ANALYTICS, {
-        event: row.status === "completed" ? "run_completed" : row.status === "failed" ? "run_failed" : "run_cancelled",
+      const status = row.status;
+      const record = (model: string) => recordCamelRunAnalytics(this.env.ANALYTICS, {
+        event: status === "completed" ? "run_completed" : status === "failed" ? "run_failed" : "run_cancelled",
         tenantId: cfg.tenantId,
         agentId: cfg.id,
         runId,
-        status: row.status,
-        model: cfg.model,
+        status,
+        model,
         definitionSlug: cfg.definition ?? "",
         billingMode: usage.byok ? "byok" : "platform",
         errorCode: error?.code,
@@ -1450,6 +1460,11 @@ export class AgentDO extends DurableObject<Env> {
         toolCallCount: row.tool_call_count,
         filesChangedCount: row.files_changed_count,
       });
+      const known = !requestsDefaultModel(row.billing_model) ? row.billing_model!
+        : !requestsDefaultModel(cfg.model) ? cfg.model
+          : defaultModel?.trim() || null;
+      if (known) return void record(concreteModelId(known, this.env));
+      return this.ensurePiEngine().resolveDefaultConfig(cfg).then(({ model }) => record(model)).catch(() => {});
     } catch {
       // Optional analytics must never affect run state or delivery.
     }
@@ -1772,13 +1787,15 @@ export class AgentDO extends DurableObject<Env> {
       }
     }
 
-    if (
-      hints &&
-      (hints.preacquiredSlot ||
-        hints.prefetchedProvider !== undefined ||
-        hints.prefetchedBalanceUsd !== undefined)
-    ) {
-      this.preRunHints.set(runId, hints);
+    if (hints) {
+      // A turn waiting behind another one takes its default and credentials when it can actually start.
+      const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null;
+      const waiting = requestsDefaultModel(cfg.model) && (batchWindow || this.ctx.storage.sql.exec(
+        "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
+      ).toArray().length > 0);
+      this.preRunHints.set(runId, waiting
+        ? { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true }
+        : hints);
     }
 
     const now = Date.now();
@@ -1940,15 +1957,28 @@ export class AgentDO extends DurableObject<Env> {
 
     let slotAcquired = false;
     this.activeRunId = runId;
-    const hints = this.preRunHints.get(runId);
+    let hints = this.preRunHints.get(runId);
     this.preRunHints.delete(runId);
 
     try {
-      if (hints?.preacquiredSlot) {
-        slotAcquired = true;
-      } else {
-        await tenantStub.acquireSlot(runId, cfg.id);
-        slotAcquired = true;
+      slotAcquired = hints?.preacquiredSlot ?? false;
+      if (!slotAcquired || hints?.refreshSlot) {
+        try {
+          const slot = hints?.refreshSlot
+            ? await tenantStub.acquireSlot(runId, cfg.id, undefined, { keyScope })
+            : await tenantStub.acquireSlot(runId, cfg.id);
+          hints = {
+            ...hints,
+            defaultModel: slot.defaultModel,
+            prefetchedBalanceUsd: slot.balanceUsd,
+            prefetchedProvider: slot.prefetchedProvider ?? hints?.prefetchedProvider,
+          };
+          slotAcquired = true;
+        } catch (error) {
+          if (!slotAcquired || extractApiError(error)?.status !== 429) throw error;
+          // This turn was admitted before it queued. Its lease can expire while waiting.
+          hints = undefined;
+        }
       }
 
       const files: Array<{ lineage: string; file: RunFile }> = [];
@@ -2002,7 +2032,7 @@ export class AgentDO extends DurableObject<Env> {
           this.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
         }
       });
-      if (didFinish) this.recordTerminalRunAnalytics(runId);
+      if (didFinish) this.recordTerminalRunAnalytics(runId, hints?.defaultModel);
       const failedRecord = this.materializeRunRecord(runId);
       this.finalizeFollowers(failedRecord, batchedFollowerIds);
     } finally {
@@ -2826,7 +2856,10 @@ export class AgentDO extends DurableObject<Env> {
 
       // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
       // retry charge-owed rows whose delivery to TenantDO failed.
-      reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
+      await reconcileUnsettledRuns(this.ctx.storage.sql, {
+        tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key,
+        fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
+      }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
       if (stopping()) return;
       await this.flushRunReports();
@@ -2948,6 +2981,9 @@ export class AgentDO extends DurableObject<Env> {
       tenantId: string;
       key: string;
       initialModel?: string;
+      /** Older objects store the concrete model supplied alongside this flag. */
+      followsDefault?: boolean;
+      defaultModel?: string;
       compactOnIdle?: Partial<CompactOnIdleConfig> | null;
       toolIdentity?: AgentConfig["toolIdentity"] | null;
     },
@@ -2955,6 +2991,7 @@ export class AgentDO extends DurableObject<Env> {
   ): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
     this.ensureSql();
     const existing = this.readConfigOrNull();
+    const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
     const now = Date.now();
     const resolvedCompactOnIdle =
       incoming.compactOnIdle !== undefined
@@ -2965,12 +3002,9 @@ export class AgentDO extends DurableObject<Env> {
       tenantId: incoming.tenantId,
       key: incoming.key,
       engine: "pi",
-      model:
-        incoming.model ??
-        existing?.model ??
-        incoming.initialModel ??
-        this.env.DEFAULT_MODEL ??
-        DEFAULT_MODEL_ID,
+      model: incoming.followsDefault && requestedModel !== undefined
+        ? "camelrun/default"
+        : requestedModel ?? existing?.model ?? "camelrun/default",
       ...(incoming.thinkingLevel !== undefined
         ? { thinkingLevel: incoming.thinkingLevel }
         : existing?.thinkingLevel !== undefined
@@ -3053,14 +3087,15 @@ export class AgentDO extends DurableObject<Env> {
       );
     }
     this.writeConfig(merged);
-    if (!existing) {
-      recordCamelRunAnalytics(this.env.ANALYTICS, {
+    if (!existing && this.env.ANALYTICS) {
+      const resolved = this.ensurePiEngine().resolveDefaultConfig(merged, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
+      this.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(this.env.ANALYTICS, {
         event: "agent_created",
         tenantId: merged.tenantId,
         agentId: merged.id,
-        model: merged.model,
+        model,
         definitionSlug: merged.definition ?? "",
-      });
+      })).catch(() => {}));
     }
     const indexSync =
       existing && (incoming.model !== undefined || incoming.keyScope !== undefined)
@@ -3096,12 +3131,14 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   async updateModelIfIdle(
-    model: string,
+    concreteModel: string,
     expectedModel: string,
     keyScope?: string | null,
+    followsDefault?: boolean,
   ): Promise<{ model: string; keyScope?: string | null; changed: boolean }> {
     this.ensureSql();
     const cfg = this.requireConfig();
+    const model = followsDefault ? "camelrun/default" : concreteModel;
     const nextScope = keyScope !== undefined ? (keyScope?.trim() || null) : (cfg.keyScope ?? null);
     if (cfg.model === model && (cfg.keyScope ?? null) === nextScope) {
       await this.syncIndexedModel(cfg);
@@ -3176,10 +3213,11 @@ export class AgentDO extends DurableObject<Env> {
    */
   async seedFork(payload: {
     config: AgentConfig;
+    followsDefault?: boolean;
     piEntries: EntryRecord[];
     entryMeta?: ForkEntryMeta[];
     page?: { first: boolean; last: boolean };
-  }): Promise<{ seeded: true }> {
+  }): Promise<{ seeded: true; followsDefault?: boolean }> {
     this.ensureSql();
     const cfg: AgentConfig = { ...payload.config, engine: "pi" };
     const page = payload.page ?? { first: true, last: true };
@@ -3188,11 +3226,11 @@ export class AgentDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec(
         `INSERT INTO runtime_kv (k, v) VALUES ('fork_seeding', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
       );
-      this.writeConfig(cfg);
+      this.writeConfig(payload.followsDefault ? { ...cfg, model: "camelrun/default" } : cfg);
     }
     await this.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta, page);
     if (page.last) this.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'fork_seeding'`);
-    return { seeded: true };
+    return { seeded: true, ...(payload.followsDefault && { followsDefault: this.requireConfig().model === "camelrun/default" }) };
   }
 
   async importHistory(body: {
@@ -3815,6 +3853,8 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(409, "conflict", `Agent with key '${newKey}' already exists`);
     }
 
+    const followsDefault = requestsDefaultModel(sourceCfg.model);
+    const model = followsDefault ? (await this.ensurePiEngine().resolveDefaultConfig(sourceCfg)).model : sourceCfg.model;
     let forkedRepoId: string | null = null;
     let forkedLineage: string | null = null;
     let forkedBranch = sourceCfg.branch || "refs/heads/main";
@@ -3865,6 +3905,7 @@ export class AgentDO extends DurableObject<Env> {
 
     const forkedConfig: AgentConfig = {
       ...sourceCfg,
+      model,
       id: newAgentId,
       key: newKey,
       engine: "pi",
@@ -3886,18 +3927,21 @@ export class AgentDO extends DurableObject<Env> {
       let first = true;
       for await (const page of this.ensurePiEngine().exportForkPages(forkPlan)) {
         if (pending) {
-          await forkedStub.seedFork({ config: forkedConfig, piEntries: pending.entries, entryMeta: pending.entryMeta, page: { first, last: false } });
+          await forkedStub.seedFork({ config: forkedConfig, followsDefault, piEntries: pending.entries, entryMeta: pending.entryMeta, page: { first, last: false } });
           first = false;
         }
         pending = page;
       }
-      await forkedStub.seedFork({
+      const seeded = await forkedStub.seedFork({
         config: forkedConfig,
+        followsDefault,
         piEntries: pending?.entries ?? [],
         entryMeta: pending?.entryMeta ?? [],
         page: { first, last: true },
       });
-
+      if (followsDefault && !seeded.followsDefault) {
+        await correctDefaultModelSnapshot(tenantStub, sourceCfg.model, forkedConfig);
+      }
     } catch (error) {
       // A half-seeded child must not be served: it carries `fork_seeding` until its last page
       // commits, and is removed here (best effort, each step independent).
@@ -4170,7 +4214,7 @@ export class AgentDO extends DurableObject<Env> {
             output: run.output,
           };
         },
-        runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
+        runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts, insideActiveRun),
         runCommitStep: (msg) => engine.executeCommitStep(msg),
         runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun),
       },
@@ -4244,10 +4288,10 @@ export class AgentDO extends DurableObject<Env> {
             tenantId: cfg.tenantId,
             agentId: cfg.id,
             agentKey: cfg.key,
-            model: cfg.model,
+            fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
           };
           while (hasUnreconciledRuns(this.ctx.storage.sql)) {
-            reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
+            await reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
           }
         }
         const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());

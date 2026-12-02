@@ -3,6 +3,7 @@ import { withFundingReport } from "./funding-guard.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
+  concreteModelId,
   isReasoningModel,
   parsePiModelRef,
   assertPlatformModelPriced,
@@ -1352,14 +1353,16 @@ export async function runDecisionClassifier(
     const profile = wantsDefault ? await getTenantStub(env, tenantId).getProfile() : undefined;
     const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !isInternalBilling(profile, !!platformCreditReserve(env, tenantId));
     let model = resolveDecisionModel(env, raw);
+    // Decisions retain their original starter/platform alias and their independent omitted-model default.
     if (wantsDefault && raw !== undefined) {
-      model = profile?.defaultModel ?? model;
+      model = starterOnly ? profile.starterCreditModel ?? profile.defaultModel
+        : profile?.platformDefaultModel ?? profile?.defaultModel ?? model;
     } else if (starterOnly && !validateCommonOptions(req).keyScope) {
       const byok = decisionModelSpec(model)?.host !== "cloudflare" && (await resolveTenantByokProvider(env, tenantId, model)).isByok;
-      if (!byok) model = profile.defaultModel;
+      if (!byok) model = profile.starterCreditModel ?? profile.defaultModel;
     }
     try {
-      const out = await runDecisionOnce(env, tenantId, { ...req, model } as DecisionEndpointRequest, signal, profile);
+      const out = await runDecisionOnce(env, tenantId, { ...req, model: concreteModelId(model, env) } as DecisionEndpointRequest, signal, profile);
       return {
         ...out,
         model,

@@ -22,6 +22,7 @@ async function openNewAgent(name: string, lookup: Response) {
     if (path === "/console/v2/agents") return json({ agents: [listed] });
     if (path.includes("/history?")) return json({ messages: [] });
     if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v2/definitions") return json({ definitions: [] });
     if (path === "/console/v2/repos") return json({ repos: [] });
     requests.push(`${init.method} ${path}`);
@@ -63,6 +64,19 @@ it("creates a free name after a 404 and opens the returned agent id", async () =
   fireEvent.click(create);
   await waitFor(() => expect(location.pathname).toBe("/console/agents/agt_new"));
   expect(requests).toEqual(["GET /console/v2/agents/new-bot", "PUT /console/v2/agents/new-bot"]);
+});
+
+it("starts on the account default, names its model, and sends no model so the agent follows it", async () => {
+  const lookup = json({ error: { code: "agent_not_found", message: "Agent 'new-bot' not found" } }, 404);
+  const { create } = await openNewAgent("new-bot", lookup);
+  const field = screen.getByLabelText("Model");
+  await waitFor(() => expect(field.textContent).toBe("Account default (azure/gpt-6.1-terra)"));
+  // Already the default: nothing to clear back to.
+  expect(screen.queryByRole("button", { name: "Use the account default" })).toBeNull();
+  fireEvent.click(create);
+  await waitFor(() => expect(location.pathname).toBe("/console/agents/agt_new"));
+  const put = vi.mocked(fetch).mock.calls.find(([path, init]) => path === "/console/v2/agents/new-bot" && init?.method === "PUT");
+  expect(JSON.parse(String(put?.[1]?.body))).not.toHaveProperty("model");
 });
 
 it("shows a failed lookup and allows a retry without sending a PUT", async () => {

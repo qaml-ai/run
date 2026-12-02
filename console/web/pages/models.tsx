@@ -25,6 +25,7 @@ import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
 import { formatPricePerMillion, formatTokens } from "@/lib/format";
 import { PROVIDERS, providerName } from "@/lib/providers";
 import { cn } from "@/lib/utils";
+import { DefaultModelSection } from "./default-model";
 
 const API_STYLES = [
   ["openai-chat", "OpenAI Chat Completions"],
@@ -672,10 +673,12 @@ export function ModelsPage() {
           <p>Add your own key for a provider to have it bill you instead, and to use models that need your key.</p>
         </>}
         docs="models-and-keys"
-        description="Every model your agents can use, and what each costs."
+        description="The model your agents use by default, every model they can use, and what each costs."
       />
       <ErrorAlert error={providersRes.error ?? modelsRes.error ?? error} />
       <SettingsSections>
+        {/* Account-wide, so not while a model key set is open. */}
+        {!keySet && <DefaultModelSection ownKeys={own} onAddKey={provider => setDialog({ provider })} />}
         <OwnKeys
           providers={providers}
           keySet={keySet}

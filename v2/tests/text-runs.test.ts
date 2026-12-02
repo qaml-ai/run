@@ -122,6 +122,16 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
       body: JSON.stringify(body),
     });
 
+  await t.test("both stateless routes use the account default when model is omitted", async () => {
+    await client.settings.update({ defaultModel: "mock/account" });
+    const text = await postText({ input: "hi", timeoutMs: 5000 });
+    assert.equal(text.status, 200);
+    assert.match((await text.json() as { text: string }).text, /mock\/account/);
+    const run = await client.runs.create({ input: "hi" });
+    assert.match(run.text, /mock\/account/);
+    await client.settings.update({ defaultModel: null });
+  });
+
   await t.test("attaches images natively to the default (env.DEFAULT_MODEL azure/gpt-6.2-sol) Responses request", async () => {
     const before = captured.length;
     const res = await postText({

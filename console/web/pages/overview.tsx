@@ -1,6 +1,7 @@
 import { useMemo, type MouseEvent, type ReactNode } from "react";
 import { Activity, ArrowRight, Plus } from "lucide-react";
 import { DailyBars, LineLabel, ShareBar, shortModel } from "@/components/charts";
+import { AgentModel } from "@/components/agent-model";
 import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
@@ -288,14 +289,14 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
                   <TableName to={`agents/${agent.id}`}>{agent.key}</TableName>
                   {/* The Agents list's order: model, then when. */}
                   <TableMeta className="sm:hidden">
-                    <span className="font-mono text-xs">{shortModel(agent.model)}</span> · <RelativeTime value={agent.updatedAt} />
+                    <span className="font-mono text-xs"><AgentModel agent={agent} short={shortModel} suffix={false} /></span> · <RelativeTime value={agent.updatedAt} />
                   </TableMeta>
                 </TableCell>
                 <TableCell className="w-0 text-right sm:w-auto sm:text-left">
                   <Status status={agentStatus(agent)} />
                 </TableCell>
                 <TableCell className="text-muted-foreground hidden max-w-0 truncate font-mono text-xs sm:table-cell">
-                  {agent.model}
+                  <AgentModel agent={agent} />
                 </TableCell>
                 <TableCell numeric className="text-muted-foreground hidden sm:table-cell">
                   <RelativeTime value={agent.updatedAt} />

@@ -567,7 +567,22 @@ export interface StartRunInput {
   channelWatch?: { channelId: string; tenantId: string; stream: boolean };
 }
 
+export function accountSettingsPatch(body: unknown): { defaultModel?: string | null } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiError(400, "invalid_request", "Settings must be an object");
+  }
+  if (!("defaultModel" in body)) return {};
+  const value = body.defaultModel;
+  if (value === null) return { defaultModel: null };
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 200) {
+    throw new ApiError(400, "invalid_request", "defaultModel must be a non-empty string of at most 200 characters or null");
+  }
+  return { defaultModel: value.trim() };
+}
+
 export interface StartRunHints {
+  /** Concrete account default at admission. Older TenantDOs omit it. */
+  defaultModel?: string;
   runId?: string;
   preacquiredSlot?: boolean;
   /**
@@ -712,11 +727,14 @@ export class ApiError extends Error {
   /** With code `model_error`: the provider error's subtype, when known (RunErrorShape.providerError). */
   readonly providerError?: string;
 
-  constructor(status: number, code: string, message: string, extra?: { providerError?: string }) {
+  readonly unavailableReason?: string;
+
+  constructor(status: number, code: string, message: string, extra?: { providerError?: string; unavailableReason?: string }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    if (extra?.unavailableReason) this.unavailableReason = extra.unavailableReason;
     if (extra?.providerError) this.providerError = extra.providerError;
   }
 }
@@ -727,17 +745,18 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string; providerError?: string } | null {
+): { status: number; code: string; message: string; providerError?: string; unavailableReason?: string } | null {
   if (err instanceof ApiError) {
     return {
       status: err.status,
       code: err.code,
       message: err.message,
+      ...(err.unavailableReason ? { unavailableReason: err.unavailableReason } : {}),
       ...(err.providerError ? { providerError: err.providerError } : {}),
     };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown; unavailableReason?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -746,6 +765,7 @@ export function extractApiError(
           typeof record.message === "string" && record.message.length > 0
             ? record.message
             : record.code,
+        ...(typeof record.unavailableReason === "string" ? { unavailableReason: record.unavailableReason } : {}),
         ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),
       };
     }
@@ -770,7 +790,8 @@ export function errorResponse(status: number, code: string, message: string, pro
 export function toApiErrorResponse(err: unknown): Response {
   const apiErr = extractApiError(err);
   if (apiErr) {
-    return errorResponse(apiErr.status, apiErr.code, apiErr.message, apiErr.providerError);
+    const { status, ...error } = apiErr;
+    return jsonResponse({ error }, status);
   }
   const message = err instanceof Error ? err.message : String(err);
   return errorResponse(500, "internal_error", message);

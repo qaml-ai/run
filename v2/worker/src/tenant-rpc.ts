@@ -1,5 +1,5 @@
 import type { TenantDO } from "./tenant-do.ts";
-import { ApiError, extractApiError, type Env, type RpcStub } from "./types.ts";
+import { ApiError, extractApiError, type AgentConfig, type Env, type RpcStub } from "./types.ts";
 import type { AbuseStatus } from "./abuse-controls.ts";
 
 const abuseMethods = new Set([
@@ -84,4 +84,12 @@ export function compatibleTenantStub(stub: RpcStub<TenantDO>, tenantId: string):
 export function getTenantStub(env: Pick<Env, "TENANT_DO">, tenantId: string): RpcStub<TenantDO> {
   if (!tenantId) throw new ApiError(400, "missing_tenant", "Missing tenant identifier");
   return compatibleTenantStub(env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>,tenantId);
+}
+
+/** An older AgentDO ignores followsDefault and stores the concrete fallback. Keep its index entry in sync. */
+export async function correctDefaultModelSnapshot(tenant: RpcStub<TenantDO>, indexedModel: string, stored: AgentConfig) {
+  if (indexedModel === "camelrun/default" && stored.model !== indexedModel) {
+    await tenant.updateAgentModel(stored.id, stored.model, stored.updatedAt, stored.keyScope ?? null);
+    return stored.model;
+  }
 }

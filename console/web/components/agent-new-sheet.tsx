@@ -15,6 +15,7 @@ import {
   api, ApiError, useApi, type AgentSummary, type BuiltinSuite, type Definition, type Model, type RepoRecord,
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
+import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn } from "@/lib/utils";
 
@@ -67,6 +68,8 @@ function NewAgentForm({ agents, onCancel, onCreated }: {
   const [error, setError] = useState<string>();
 
   const models = useApi<Model[]>("/v2/models");
+  // With no model chosen the agent follows the account default; the field says which model that is today.
+  const accountDefault = useAccountDefault();
   const definitions = useApi<{ definitions: Definition[] }>("/v2/definitions");
   const repos = useApi<{ repos: RepoRecord[] }>("/v2/repos");
 
@@ -186,8 +189,8 @@ function NewAgentForm({ agents, onCancel, onCreated }: {
             <div className="bg-card flex items-start justify-between gap-3 border px-3 py-2.5">
               <div className="min-w-0">
                 <p className="text-[13px]/5">Uses this definition's model, instructions and tools.</p>
-                <p className="text-muted-foreground font-mono text-xs/5 break-words">
-                  {chosen?.config.model ?? "Default model"}
+                <p className="text-muted-foreground text-xs/5 break-words">
+                  {chosen?.config.model ? <span className="font-mono">{chosen.config.model}</span> : "Account default"}
                   {" · "}
                   {toolCount(chosen?.config.builtins?.length ?? 0)}
                 </p>
@@ -208,8 +211,15 @@ function NewAgentForm({ agents, onCancel, onCreated }: {
         {ownSetup && (
           <>
             <div className="grid gap-2">
-              <Label htmlFor="agent-model" optional>Model</Label>
-              <ModelCombobox id="agent-model" value={model} onChange={setModel} models={models.data} />
+              <Label htmlFor="agent-model">Model</Label>
+              <ModelCombobox
+                id="agent-model"
+                value={model}
+                onChange={setModel}
+                models={models.data}
+                defaultOption={{ label: "Account default", model: accountDefault, value: "" }}
+              />
+              {!model && <p className="text-muted-foreground text-xs/4">Changes when you change the account default.</p>}
             </div>
             <div className="grid gap-2">
               <Label htmlFor="agent-instructions" optional>Instructions</Label>

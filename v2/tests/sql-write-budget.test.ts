@@ -115,7 +115,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     main: fileURLToPath(new URL("./fixtures/sql-write-budget-worker.ts", import.meta.url)),
     compatibility_date: "2026-03-24",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "mock/default" },
+    vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini" },
     durable_objects: {
       bindings: [
         { name: "TENANT_DO", class_name: "TenantDO" },
@@ -134,7 +134,6 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });
 
   const makeAgent = (key: string) => camel.agents.upsert(key, {
-    model: "openrouter/openai/gpt-4o-mini",
     builtins: [],
     tools: [{
       name: TOOL_NAME,

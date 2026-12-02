@@ -35,6 +35,8 @@ export class TenantDO extends RuntimeTenantDO {
     const result = options ? await super.listAgents(options) : await super.listAgents();
     if (await this.ctx.storage.get("report-mode") === "old") {
       for (const entry of Array.isArray(result) ? result : result.agents) {
+        Reflect.deleteProperty(entry, "effectiveModel");
+        Reflect.deleteProperty(entry, "keyScope");
         Reflect.deleteProperty(entry, "latestRun");
         Reflect.deleteProperty(entry, "needsInput");
       }

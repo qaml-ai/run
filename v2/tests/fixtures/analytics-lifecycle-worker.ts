@@ -5,6 +5,8 @@ type DataPoint = NonNullable<Parameters<AnalyticsEngineDataset["writeDataPoint"]
 
 interface FinishTracker {
   runId: string;
+  billingModel: string;
+  billingKeyScope: string | null;
   startedAt: number;
   accumulatedText: string;
   baselineEntryId: number | null;
@@ -82,6 +84,8 @@ export class AnalyticsLifecycleAgent extends AgentDO {
     );
     const tracker: FinishTracker = {
       runId: "run",
+      billingModel: "azure/gpt-6-luna",
+      billingKeyScope: null,
       startedAt,
       accumulatedText: "",
       baselineEntryId: null,

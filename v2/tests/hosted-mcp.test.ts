@@ -665,6 +665,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(gotAgent.isError, false);
   const gotAgentData = gotAgent.json();
   assert.equal(gotAgentData.id, agent1.id);
+  assert.equal(gotAgentData.model, "openai/gpt-4o-mini", "the agent inherits the definition's model");
   assert.equal(gotAgentData.key, "mcp-agent-1");
   assert.deepEqual(gotAgentData.queue, { mode: "batch", windowMs: 250 });
   assert.deepEqual(gotAgentData.dreaming, { enabled: true, idleSeconds: 1800 });
@@ -1275,6 +1276,12 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const deleted = await callTenantTool("delete_agent", { agent: "mcp-agent-1" });
   assert.equal(deleted.isError, false);
   assert.equal(deleted.json().deleted, true);
+
+  const follower = await callTenantTool("upsert_agent", { key: "mcp-default-follower" });
+  assert.equal(follower.isError, false);
+  assert.equal(follower.json().model, "camelrun/default");
+  const followerState = await callTenantTool("get_agent", { agent: "mcp-default-follower" });
+  assert.equal(followerState.json().model, "camelrun/default");
 });
 
 test("v2 ingress routes /mcp, /v2/mcp, /v2/agents/:id/mcp, and protected-resource metadata directly to V2", async (t) => {

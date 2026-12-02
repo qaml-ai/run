@@ -148,7 +148,7 @@ import {
 import {
   assertPlatformModelPriced,
   buildPiModels,
-  DEFAULT_MODEL_ID,
+  concreteModelId,
   hasKnownModelPrice,
   accrueAgentTime,
   calculatePiCostUsd,
@@ -305,6 +305,7 @@ type RunProgressEvent =
 interface ActiveRunTracker {
   runId: string;
   billingModel: string;
+  needsLegacyDefault?: boolean;
   billingKeyScope: string | null;
   startedAt: number;
   /** Start of the open `running` segment billed as agent time (null while paused for input / not running). Mirrors runs.agent_seg_started_at. */
@@ -460,6 +461,7 @@ export class PiAgentEngine {
 
   private readonly host: PiAgentHost;
   private readonly registry: Registry = createRegistry();
+  private currentModelId!: string; // Installed together with currentModels, before the harness opens.
   private currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
   // Workflow tool steps may run while this agent also has a parked or running model turn.
   private readonly standaloneTool = new AsyncLocalStorage<boolean>();
@@ -557,7 +559,7 @@ export class PiAgentEngine {
               const cur = this.host.readConfigOrNull();
               const override = cur?.compactThresholdTokens;
               if (typeof override === "number" && Number.isFinite(override) && override > 0) {
-                const modelStr = cur?.model ?? cfg.model;
+                const modelStr = this.currentModelId;
                 const ref = parsePiModelRef(modelStr, this.host.env);
                 const realContextWindow =
                   this.currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow ??
@@ -588,7 +590,7 @@ export class PiAgentEngine {
               }
               // Compact at 85% of the window, not at window - 16k: a thread with no real usage yet (an imported
               // history, a long tool round) is only estimated, and dense text tokenizes past pi's estimate.
-              const modelStr = cur?.model ?? cfg.model;
+              const modelStr = this.currentModelId;
               let contextWindow: number | undefined;
               try {
                 const ref = parsePiModelRef(modelStr, this.host.env);
@@ -738,7 +740,8 @@ export class PiAgentEngine {
     return {
       runId: row.id,
       billingKeyScope: row.billing_key_scope,
-      billingModel: row.billing_model ?? this.host.getConfig().model,
+      billingModel: concreteModelId(row.billing_model ?? this.host.getConfig().model, this.host.env),
+      needsLegacyDefault: requestsDefaultModel(row.billing_model ?? this.host.getConfig().model),
       startedAt: existingRec.startedAt,
       agentSegStartedAt: isRunning ? row.agent_seg_started_at : null,
       actor: row.actor ?? undefined,
@@ -850,6 +853,7 @@ export class PiAgentEngine {
 
   private buildExecutionEnv(opts?: {
     standaloneByok?: boolean;
+    standaloneModel?: string;
     onStandaloneSettlement?: (promise: Promise<void>) => void;
     onBillableMs?: (billableMs: number) => void;
   }) {
@@ -897,8 +901,9 @@ export class PiAgentEngine {
           opts?.onBillableMs?.(billableMs);
         }
         this.vmWarmAt = Date.now();
-        const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok);
-        if (pending) opts?.onStandaloneSettlement?.(pending);
+        const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok, opts?.standaloneModel);
+        this.host.ctx.waitUntil(pending);
+        opts?.onStandaloneSettlement?.(pending);
       },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
       awaitVmPrewarm: () => this.vmPrewarm ?? Promise.resolve(),
@@ -1057,12 +1062,14 @@ export class PiAgentEngine {
     this.renewConcurrencySlotIfDue(tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
   }
 
-  private recordVmBillableMs(billableMs: number, standaloneByok?: boolean): Promise<void> | void {
+  private async recordVmBillableMs(billableMs: number, standaloneByok?: boolean, standaloneModel?: string): Promise<void> {
     if (!Number.isFinite(billableMs) || billableMs <= 0) return;
-    const tracker = this.getOrRehydrateActiveTracker();
+    const tracker = standaloneModel ? null : this.toolTracker();
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
-    const addedCost = calculatePiCostUsd(cfg.model, 0, 0, billableMs, 0);
+    if (tracker?.needsLegacyDefault) await this.pinLegacyModel(tracker, cfg);
+    const model = tracker?.billingModel ?? standaloneModel ?? (await this.resolveDefaultConfig(cfg)).model;
+    const addedCost = calculatePiCostUsd(model, 0, 0, billableMs, 0);
     if (!tracker) {
       // MONEY: standalone VM execution (e.g. workflow bash step outside an active run) must still
       // record a durable charge-owed row in SQLite and flush it to TenantDO.
@@ -1072,7 +1079,7 @@ export class PiAgentEngine {
         kind: "vm",
         input: {
           responseCount: 0,
-          model: cfg.model,
+          model,
           inputTokens: 0,
           outputTokens: 0,
           vmMs: billableMs,
@@ -1082,9 +1089,7 @@ export class PiAgentEngine {
           ...(standaloneByok ? { byok: true } : {}),
         },
       };
-      const pending = this.owe(owed);
-      this.host.ctx.waitUntil(pending);
-      return pending;
+      return this.owe(owed);
     }
     this.renewConcurrencySlotIfDue(tracker);
     tracker.usage.vmMs += billableMs;
@@ -2191,14 +2196,18 @@ export class PiAgentEngine {
     });
   }
 
-  private async resolveDefaultConfig(cfg: AgentConfig): Promise<AgentConfig> {
-    if (!requestsDefaultModel(cfg.model)) return cfg;
-    const me = await getTenantStub(this.host.env, cfg.tenantId).getMe();
-    return { ...cfg, model: me.defaultModel ?? this.host.env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID };
+  async resolveDefaultConfig(cfg: AgentConfig, defaultModel?: string): Promise<AgentConfig> {
+    let requested = cfg.model;
+    if (requestsDefaultModel(requested)) {
+      const hint = typeof defaultModel === "string" ? defaultModel.trim() : "";
+      requested = hint || (await getTenantStub(this.host.env, cfg.tenantId).getMe()).defaultModel;
+    }
+    const model = concreteModelId(requested, this.host.env);
+    return model === cfg.model ? cfg : { ...cfg, model };
   }
 
   async assertRunAdmission(cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {
-    cfg = await this.resolveDefaultConfig(cfg);
+    cfg = await this.resolveDefaultConfig(cfg, hints?.defaultModel);
     if (isMockModel(cfg.model)) return;
     const billing = hints?.prefetchedBilling ?? await getTenantStub(this.host.env, cfg.tenantId).getProfile();
     try {
@@ -2235,8 +2244,10 @@ export class PiAgentEngine {
     return resolved;
   }
 
-  private async assertVmComputeCredits(cfg: AgentConfig): Promise<{ isByok: boolean }> {
-    cfg = await this.resolveDefaultConfig(cfg);
+  private async assertVmComputeCredits(cfg: AgentConfig, insideActiveRun = false) {
+    const tracker = insideActiveRun ? this.getOrRehydrateActiveTracker() : null;
+    if (tracker?.needsLegacyDefault) await this.pinLegacyModel(tracker, cfg);
+    cfg = tracker ? { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope } : await this.resolveDefaultConfig(cfg);
     const { isByok } = await resolveTenantByokProvider(
       this.host.env,
       cfg.tenantId,
@@ -2245,22 +2256,22 @@ export class PiAgentEngine {
       cfg.keyScope ?? null,
     );
     if (platformCreditReserve(this.host.env, cfg.tenantId)) {
-      return { isByok };
+      return { isByok, model: cfg.model };
     }
     const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
     const profile = await tenantStub.getProfile();
     const report = { tenantId: cfg.tenantId, model: cfg.model, billing: isByok ? "byok" : "platform", surface: "vm" } as const;
     if (!isByok && !isMockModel(cfg.model)) {
       await withFundingReport(this.host.env, report, () => assertPlatformFunds(profile, cfg.model));
-      return { isByok };
+      return { isByok, model: cfg.model };
     }
     if ((profile?.balanceUsd ?? 0) > 0 || isInternalBilling(profile)) {
-      return { isByok };
+      return { isByok, model: cfg.model };
     }
     if (isByok) {
       const infra = await tenantStub.getInfraCredit().catch(() => null);
       if ((infra?.remainingUsd ?? 0) > 0) {
-        return { isByok };
+        return { isByok, model: cfg.model };
       }
     }
     const error = new ApiError(
@@ -2408,7 +2419,7 @@ export class PiAgentEngine {
           runId: tracker.runId,
           actor: tracker.actor,
           context: cfg.toolIdentity?.context,
-          model: cfg.model,
+          model: tracker.billingModel,
           kind: ev.kind ?? "response",
           input: ev.inputTokens,
           output: ev.outputTokens,
@@ -2558,7 +2569,7 @@ export class PiAgentEngine {
       return { created: false };
     }
 
-    const initialChange = this.buildAgentChange(curCfg, maxTurns);
+    const initialChange = this.buildAgentChange(await this.resolveDefaultConfig(curCfg, this.currentModelId), maxTurns);
     const { created } = await this.harness.root({
       agent: initialChange,
     });
@@ -2580,6 +2591,7 @@ export class PiAgentEngine {
     messages: readonly StoredMessage[],
     opts?: { append?: boolean; compaction?: LegacyCompactionRow | null },
   ): Promise<{ imported: number; alreadyImported: boolean; messageCount: number }> {
+    cfg = await this.resolveDefaultConfig(cfg);
     await this.ensureStarted();
     await this.ensureExtensionsInstalled(cfg);
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
@@ -2700,6 +2712,17 @@ export class PiAgentEngine {
     return { imported, alreadyImported: false, messageCount };
   }
 
+  /** Runs from before billing_model existed can lack their snapshot. Pin the fallback on first recovery. */
+  private async pinLegacyModel(tracker: ActiveRunTracker, cfg: AgentConfig, defaultModel?: string) {
+    const resolved = await this.resolveDefaultConfig(cfg, defaultModel);
+    tracker.billingModel = resolved.model;
+    tracker.needsLegacyDefault = false;
+    this.host.ctx.storage.sql.exec(
+      "UPDATE runs SET billing_model = ?1 WHERE id = ?2 AND (billing_model IS NULL OR billing_model = 'camelrun/default')",
+      resolved.model, tracker.runId,
+    );
+  }
+
   private async refreshModels(
     cfg: AgentConfig,
     opts?: {
@@ -2708,7 +2731,12 @@ export class PiAgentEngine {
     },
   ): Promise<void> {
     const tracker = this.getOrRehydrateActiveTracker();
-    if (tracker && !opts) cfg = { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope };
+    if (tracker && !opts) {
+      if (tracker.needsLegacyDefault) await this.pinLegacyModel(tracker, this.host.getConfig());
+      cfg = { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope };
+    } else {
+      cfg = await this.resolveDefaultConfig(cfg, opts?.hints?.defaultModel);
+    }
     const keyScope = opts?.keyScope !== undefined ? opts.keyScope : (cfg.keyScope ?? null);
     if (tracker?.usage.byok && !opts) {
       const resolved = await resolveTenantByokProvider(this.host.env, cfg.tenantId, cfg.model, undefined, keyScope);
@@ -2731,6 +2759,7 @@ export class PiAgentEngine {
       blockedImages: this.getBlockedImagesStore(),
       onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
     });
+    this.currentModelId = cfg.model;
   }
 
   private async buildUserInputWithFiles(
@@ -3304,11 +3333,11 @@ export class PiAgentEngine {
     if (!cfg) return;
     let enqueued: string[] = [];
     try {
-      enqueued = reconcileUnsettledRuns(this.host.ctx.storage.sql, {
+      enqueued = await reconcileUnsettledRuns(this.host.ctx.storage.sql, {
         tenantId: cfg.tenantId,
         agentId: cfg.id,
         agentKey: cfg.key,
-        model: cfg.model,
+        fallbackModel: async () => (await this.resolveDefaultConfig(cfg)).model,
       });
     } catch (error) {
       logSettlementFailure({
@@ -3461,7 +3490,7 @@ export class PiAgentEngine {
           agentId: cfg.id,
           runId: tracker.runId,
           status: terminal.status,
-          model: cfg.model,
+          model: tracker.billingModel,
           errorCode: completed ? "" : terminal.error.code,
           errorSummary: completed ? "" : terminal.error.message,
           definitionSlug: cfg.definition ?? "",
@@ -3495,8 +3524,9 @@ export class PiAgentEngine {
     hints?: StartRunHints;
     slotAcquired: boolean;
   }): Promise<RunRecord> {
-    const cfg = await this.resolveDefaultConfig(this.host.getConfig());
-    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
+    const config = this.host.getConfig();
+    const tenantStub = getTenantStub(this.host.env, config.tenantId);
+    let billingModel: string | null = null;
     const { runId, prompt, actor, outputSchema, maxSteps, hints } = params;
     let { spendLimitUsd } = params;
     let slotAcquired = params.slotAcquired;
@@ -3512,11 +3542,12 @@ export class PiAgentEngine {
       this.host.ctx.storage.transactionSync(() => {
         closeRunAgentSegmentSql(this.host.ctx.storage.sql, runId);
         const updated = this.host.ctx.storage.sql.exec(
-          `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
+          `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2, billing_model = COALESCE(billing_model, ?4)
            WHERE id = ?3 AND status IN ('queued', 'running')`,
           JSON.stringify({ code, message }),
           Date.now(),
           runId,
+          billingModel,
         );
         if (updated.rowsWritten > 0) {
           didFinish = true;
@@ -3528,65 +3559,67 @@ export class PiAgentEngine {
       return this.host.materializeRunRecord(runId);
     };
 
-    if (spendLimitUsd !== null && spendLimitUsd <= 0) {
-      return failImmediately(
-        "spend_limit_exceeded",
-        `Run spend limit exceeded ($0.000000 >= $${spendLimitUsd.toFixed(6)})`,
-      );
-    }
-
-    const effectiveScope = params.keyScope !== undefined ? params.keyScope : cfg.keyScope ?? null;
-    const { isByok, prefetchedProvider } = await resolveTenantByokProvider(
-      this.host.env,
-      cfg.tenantId,
-      cfg.model,
-      hints?.prefetchedProvider,
-      effectiveScope,
-    );
-
-    if (!isMockModel(cfg.model) && !isByok && !hasKnownModelPrice(cfg.model, this.host.env)) {
-      return failImmediately(
-        "model_price_unknown",
-        `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
-      );
-    }
-
-    if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
-      const balanceUsd =
-        hints?.prefetchedBalanceUsd !== undefined
-          ? hints.prefetchedBalanceUsd
-          : (await tenantStub.getProfile())?.balanceUsd;
-      try {
-        await assertByokInfraFunds(this.host.env, cfg.tenantId, balanceUsd);
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "insufficient_credits") {
-          return failImmediately("insufficient_credits", err.message);
-        }
-        throw err;
-      }
-    }
-
-    if (!isMockModel(cfg.model) && !isByok) {
-      try {
-        // Queued and scheduled runs can start after other usage has settled.
-        const billing = await tenantStub.getProfile();
-        const available = assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
-        if (billing && Number.isFinite(available) && (billing.balanceUsd <= 0 || billing.monthlyCapUsd > 0)) {
-          spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
-        }
-      } catch (err) {
-        await reportFundingBlocked(this.host.env, err, { tenantId: cfg.tenantId, model: cfg.model, billing: "platform", surface: "run" });
-        if (err instanceof ApiError) return failImmediately(err.code, err.message);
-        throw err;
-      }
-    }
-
     try {
-      await this.ensureStarted();
+      const cfg = await this.resolveDefaultConfig(config, hints?.defaultModel);
+      billingModel = cfg.model;
+      if (spendLimitUsd !== null && spendLimitUsd <= 0) {
+        return failImmediately(
+          "spend_limit_exceeded",
+          `Run spend limit exceeded ($0.000000 >= $${spendLimitUsd.toFixed(6)})`,
+        );
+      }
+
+      const effectiveScope = params.keyScope !== undefined ? params.keyScope : cfg.keyScope ?? null;
+      const { isByok, prefetchedProvider } = await resolveTenantByokProvider(
+        this.host.env,
+        cfg.tenantId,
+        cfg.model,
+        hints?.prefetchedProvider,
+        effectiveScope,
+      );
+
+      if (!isMockModel(cfg.model) && !isByok && !hasKnownModelPrice(cfg.model, this.host.env)) {
+        return failImmediately(
+          "model_price_unknown",
+          `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
+        );
+      }
+
+      if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
+        const balanceUsd =
+          hints?.prefetchedBalanceUsd !== undefined
+            ? hints.prefetchedBalanceUsd
+            : (await tenantStub.getProfile())?.balanceUsd;
+        try {
+          await assertByokInfraFunds(this.host.env, cfg.tenantId, balanceUsd);
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "insufficient_credits") {
+            return failImmediately("insufficient_credits", err.message);
+          }
+          throw err;
+        }
+      }
+
+      if (!isMockModel(cfg.model) && !isByok) {
+        try {
+          // Queued and scheduled runs can start after other usage has settled.
+          const billing = await tenantStub.getProfile();
+          const available = assertPlatformFunds(billing, cfg.model, Boolean(platformCreditReserve(this.host.env, cfg.tenantId)));
+          if (billing && Number.isFinite(available) && (billing.balanceUsd <= 0 || billing.monthlyCapUsd > 0)) {
+            spendLimitUsd = Math.min(spendLimitUsd ?? available, available);
+          }
+        } catch (err) {
+          await reportFundingBlocked(this.host.env, err, { tenantId: cfg.tenantId, model: cfg.model, billing: "platform", surface: "run" });
+          if (err instanceof ApiError) return failImmediately(err.code, err.message);
+          throw err;
+        }
+      }
+
       await this.refreshModels(cfg, {
         keyScope: effectiveScope,
         hints: { ...(hints ?? {}), prefetchedProvider },
       });
+      await this.ensureStarted();
       if (!isMockModel(cfg.model)) {
         const ref = parsePiModelRef(cfg.model, this.host.env);
         const providerObj = this.currentModels?.getProvider(ref.provider);
@@ -3895,7 +3928,8 @@ export class PiAgentEngine {
     }
 
     if (!tracker.slotAcquired) {
-      await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
+      const slot = await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
+      if (tracker.needsLegacyDefault) await this.pinLegacyModel(tracker, this.host.getConfig(), slot.defaultModel);
       tracker.slotAcquired = true;
       tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
     }
@@ -4151,7 +4185,7 @@ export class PiAgentEngine {
   async runIdleCompaction(cfg: AgentConfig, latestAt: number): Promise<boolean> {
     const idleCfg = cfg.compactOnIdle;
     if (!idleCfg?.enabled) return false;
-    cfg = await this.resolveDefaultConfig(cfg);
+    cfg = await this.resolveDefaultConfig(cfg, this.getOrRehydrateActiveTracker()?.billingModel);
 
     await this.ensureStarted();
     await this.refreshModels(cfg);
@@ -4263,7 +4297,7 @@ export class PiAgentEngine {
     summary?: string;
     keepLast?: number;
   }): Promise<{ summary: string; upToSeq: number; compactedCount: number }> {
-    const cfg = await this.resolveDefaultConfig(this.host.getConfig());
+    const cfg = await this.resolveDefaultConfig(this.host.getConfig(), this.getOrRehydrateActiveTracker()?.billingModel);
     await this.refreshModels(cfg);
     await this.ensureRoot(cfg);
 
@@ -4706,6 +4740,7 @@ export class PiAgentEngine {
     };
     let idMap = new Map<number, number>();
     if (page.first) {
+      cfg = await this.resolveDefaultConfig(cfg);
       sql.exec(`DELETE FROM fork_seed_idmap`);
       await this.refreshModels(cfg);
       await this.ensureExtensionsInstalled(cfg);
@@ -4746,6 +4781,7 @@ export class PiAgentEngine {
 
   async syncModelChange(cfg: AgentConfig): Promise<void> {
     if (!this.rootReady && !this.hasPiRootConversation()) return;
+    cfg = await this.resolveDefaultConfig(cfg);
     await this.ensureStarted();
     await this.refreshModels(cfg);
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
@@ -4801,16 +4837,18 @@ export class PiAgentEngine {
   async executeBashStep(
     command: string,
     opts?: Record<string, unknown>,
+    insideActiveRun = false,
   ): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
     const cfg = this.host.getConfig();
     if (!(cfg.builtins ?? []).includes("bash")) {
       throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
     }
-    const { isByok } = await this.assertVmComputeCredits(cfg);
+    const { isByok, model } = await this.assertVmComputeCredits(cfg, insideActiveRun);
     const pendingSettlements: Promise<void>[] = [];
     let recordedBillableMs = 0;
     const execEnv = this.buildExecutionEnv({
       standaloneByok: isByok,
+      standaloneModel: insideActiveRun ? undefined : model,
       onStandaloneSettlement: (p) => pendingSettlements.push(p),
       onBillableMs: (ms) => {
         recordedBillableMs += ms;
@@ -4896,14 +4934,11 @@ export class PiAgentEngine {
     if (customSpec?.client && !customSpec.url) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
     }
-    let standaloneByok: boolean | undefined;
-    if (toolName === "bash") {
-      const credits = await this.assertVmComputeCredits(cfg);
-      standaloneByok = credits.isByok;
-    }
+    const vmBilling = toolName === "bash" ? await this.assertVmComputeCredits(cfg, insideActiveRun) : undefined;
     const pendingSettlements: Promise<void>[] = [];
     const execEnv = this.buildExecutionEnv({
-      standaloneByok,
+      standaloneByok: vmBilling?.isByok,
+      standaloneModel: insideActiveRun ? undefined : vmBilling?.model,
       onStandaloneSettlement: (p) => pendingSettlements.push(p),
     });
     const fakeApi = {

@@ -155,6 +155,7 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | built-in suites | **Tools** |
 | provider key, BYOK | **your own model key**; "provider key" on Models only |
 | key scope | **Model key set** |
+| `camelrun/default`, the account's default model | **Account default**, with the model it runs on today: "Account default (azure/gpt-6.1-terra)"; an agent on it **follows the default** (in lists, "azure/gpt-6.1-terra · default"); one with its own model **has a model of its own**. With none set, **Platform default**. Never show the alias |
 | platform key | **Included** ("billed from your credit") |
 | vm time, sandbox time, agent time | **Running time** ("agents at work"), the last row of any model list, under a rule |
 | responses | **Model calls** |

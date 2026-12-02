@@ -180,8 +180,8 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
   }
 
   it("sends one search event per answered search: platform, fallback and the tenant's own key (BYOK)", async () => {
+    await camel.settings.update({ defaultModel: "mock/account" });
     const agent = await camel.agents.upsert("searcher", {
-      model: "mock/default",
       builtins: ["web_search"],
       toolIdentity: { subject: "owner", context: CONTEXT },
     });
@@ -211,7 +211,7 @@ describe("usage.tool_recorded for web searches and browser calls", () => {
     const responses = await eventsOf(run.id, "response", 1);
     for (const { event: model } of responses) {
       assert.deepEqual(Object.keys(model.data).sort(), ["actor", "agentId", "cacheRead", "context", "cost", "input", "kind", "model", "output", "runId"]);
-      assert.equal(model.data.model, "mock/default");
+      assert.equal(model.data.model, "mock/account");
       assert.equal(model.data.actor, "user-1");
       assert.equal(model.data.runId, run.id);
       assert.equal((model.data.cost as { source: string }).source, "catalog");

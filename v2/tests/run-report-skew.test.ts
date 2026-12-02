@@ -5,7 +5,9 @@ import { reportFixture, until, type AgentListView } from "./helpers/run-report.t
 test("new AgentDO retains reports until the old TenantDO upgrades", { timeout: 90_000 }, async t => {
   const f = await reportFixture(t);
   const fresh = (await f.call<AgentListView["agents"]>("tenant", "list"))[0]!;
-  const { latestRun, needsInput, ...oldFields } = fresh;
+  const { latestRun, needsInput, effectiveModel, keyScope, ...oldFields } = fresh;
+  assert.equal(effectiveModel, fresh.model);
+  assert.equal(keyScope, null);
   assert.equal(latestRun, null);
   assert.equal(needsInput, false);
   await f.mode("old");
