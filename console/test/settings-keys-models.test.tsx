@@ -144,20 +144,21 @@ describe("New key", () => {
 });
 
 describe("API keys page copy", () => {
-  it("says every key is live, with and without keys", async () => {
+  it("keeps the page's sentence on where keys belong, and says every key is live", async () => {
     renderTokens([backendKey]);
-    expect(await screen.findByText("Your server sends a key with every request. Every key is live: there's no test mode.")).toBeTruthy();
+    expect(await screen.findByText("Your server sends a key with every request. Keep it there, never in a browser or app.")).toBeTruthy();
     cleanup();
     renderTokens([]);
     expect(await screen.findByText(/Your server uses a key to start agents and send them runs\. Every key is live: there's no test mode\./)).toBeTruthy();
   });
 
-  it("says how a browser or app gets an agent token, with the API keys docs", async () => {
+  it("says in two sentences that there's no test mode and how a browser or app gets an agent token, with the docs", async () => {
     renderTokens([backendKey]);
     fireEvent.click(await screen.findByRole("button", { name: "About api keys" }));
-    const tip = await screen.findByText(/An app uses an agent token/);
+    expect(await screen.findByText("Every key is live: there's no test mode.")).toBeTruthy();
+    const tip = await screen.findByText(/uses an agent token/);
     expect(tip.textContent).toBe(
-      "An app uses an agent token (agt_tok_…) instead. Your server gets one back when it creates an agent (PUT /v2/agents/:key), and it reaches only that agent.",
+      "A browser or phone app uses an agent token (agt_tok_…) instead: your server gets one when it creates an agent, and it reaches only that agent.",
     );
     expect(screen.getByRole("link", { name: /API keys docs/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/authentication");
   });
@@ -183,10 +184,10 @@ describe("provider keys", () => {
 
     const options = (await screen.findAllByRole("option")).map(option => option.textContent);
     expect(options).toContain("OpenAI · API key");
-    expect(options).toContain("ChatGPT plan · Codex models");
+    expect(options).toContain("ChatGPT plan · access token");
     expect(options.some(option => option?.includes("Responses"))).toBe(false);
     fireEvent.change(screen.getByRole("combobox", { name: "Search providers" }), { target: { value: "codex" } });
-    expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual(["ChatGPT plan · Codex models"]);
+    expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual(["ChatGPT plan · access token"]);
     fireEvent.click(screen.getByRole("option", { name: /ChatGPT plan/ }));
 
     const titled = within(await screen.findByRole("dialog", { name: "Add ChatGPT plan key" }));

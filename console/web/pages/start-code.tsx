@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { AlertCircle, ArrowRight, ArrowUp, Check, Info, Loader2 } from "lucide-react";
+import { AlertCircle, ArrowRight, ArrowUp, Check, Info, Loader2, TriangleAlert } from "lucide-react";
+import { Advanced } from "@/components/advanced";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import { Button } from "@/components/ui/button";
 import { PixelButton } from "@/components/ui/pixel-button";
@@ -26,6 +27,27 @@ function CreditWays() {
       <Link className={LINK} to="settings/billing?add=credit">Add credit</Link> or{" "}
       <Link className={LINK} to="settings/models">use your own model key</Link> to run models.
     </>
+  );
+}
+
+/**
+ * Credit for Get started's runs: out of credit (none of your own and no starter credit), and blocked when there's no
+ * free credit for your own model key either, so a run can only fail.
+ */
+function creditCheck(billing?: Billing) {
+  const outOfCredit = !!billing && billing.balanceUsd <= 0 && !onStarterCredit(billing);
+  return { outOfCredit, blocked: outOfCredit && (billing?.infraCreditUsd ?? 0) <= 0 };
+}
+
+/** Out of credit, beside what it stops (step 1's Send, step 3's run): what to do about it. */
+function OutOfCredit({ id, blocked }: { id?: string; blocked: boolean }) {
+  return (
+    <p id={id} className="flex items-start gap-2 text-[13px]/5">
+      {blocked
+        ? <TriangleAlert aria-hidden="true" className="text-destructive mt-0.5 size-4 shrink-0" />
+        : <Info aria-hidden="true" className="text-muted-foreground mt-0.5 size-4 shrink-0" />}
+      <span className={cn(!blocked && "text-muted-foreground")}>{blocked && <>You&apos;re out of credit. </>}<CreditWays /></span>
+    </p>
   );
 }
 
@@ -174,9 +196,7 @@ export function Playground({ chat, billing, onContinue }: {
   const followedUp = exchanges.some(exchange => exchange.prompt === FOLLOW_UP);
   // Starter credit still pays for the playground's model.
   const onStarter = !!billing && onStarterCredit(billing);
-  const outOfCredit = !!billing && billing.balanceUsd <= 0 && !onStarter;
-  // With free credit for your own model key a run may still go through; with no credit at all it can only fail.
-  const blocked = outOfCredit && (billing?.infraCreditUsd ?? 0) <= 0;
+  const { outOfCredit, blocked } = creditCheck(billing);
   const reason = useId();
   const last = exchanges.at(-1);
   // Opening the step (again, or after a reload) shows the last thing said to the playground.
@@ -206,8 +226,8 @@ export function Playground({ chat, billing, onContinue }: {
                     <p className="text-muted-foreground text-xs">
                       This reply cost <span className="font-mono">{formatUsdPrecise(exchange.costUsd)}</span>
                       {billing && (onStarter
-                        ? <> from your <span className="font-mono">{formatUsd(starterCredit(billing))}</span> of starter credit</>
-                        : <> from your <span className="font-mono">{formatUsd(billing.balanceUsd)}</span> credit</>)}.
+                        ? <>. <span className="font-mono">{formatUsd(starterCredit(billing))}</span> of starter credit left</>
+                        : <>. <span className="font-mono">{formatUsd(billing.balanceUsd)}</span> of credit left</>)}.
                     </p>
                   )}
                 </div>
@@ -227,12 +247,7 @@ export function Playground({ chat, billing, onContinue }: {
         </div>
       )}
 
-      {outOfCredit && (
-        <p id={reason} className="text-muted-foreground flex items-start gap-2 text-[13px]/5">
-          <Info aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <span>{blocked && <>You&apos;re out of credit. </>}<CreditWays /></span>
-        </p>
-      )}
+      {outOfCredit && <OutOfCredit id={reason} blocked={blocked} />}
 
       {suggestions.length > 0 && (
         <div className="flex flex-col gap-2">
@@ -268,8 +283,10 @@ export function Playground({ chat, billing, onContinue }: {
           <textarea
             aria-label="Message"
             rows={2}
-            className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none md:text-sm/6"
-            placeholder="Message the agent…"
+            disabled={blocked}
+            aria-describedby={blocked ? reason : undefined}
+            className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none disabled:cursor-not-allowed md:text-sm/6"
+            placeholder={blocked ? "Add credit to send a message" : "Message the agent…"}
             value={draft}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
@@ -381,7 +398,7 @@ export function CreateKey({ count, created, onCreated, onContinue }: {
         )}
       </div>
       <p className="text-muted-foreground text-xs/4">
-        It&apos;s named Quickstart. Rename or revoke it any time in{" "}
+        It&apos;s named Quickstart. Rotate or revoke it any time in{" "}
         <Link className={LINK} to="settings/api-keys">API keys</Link>.
       </p>
     </div>
@@ -473,24 +490,28 @@ function RunCommand({ file, command }: { file: string; command: string }) {
 const SNIPPET = "[&_pre]:text-xs/5";
 const MONO = "text-foreground font-mono text-xs";
 
-/**
- * Two short notes under the code: the asynchronous path beside `"wait": true` (the API waits by default; with
- * `"wait": false` it answers at once and a webhook's "Run finished" event or the run itself carries the reply), and the
- * SDKs, which this code doesn't need.
- */
-function CodeNotes() {
+/** Under the TypeScript and Python code: the language's SDK, for later. The code above needs nothing installed. */
+function SdkLine({ install }: { install: string }) {
   return (
-    <ul className="text-muted-foreground flex flex-col gap-1.5 text-[13px]/5 text-pretty">
-      <li>
+    <p className="text-muted-foreground text-[13px]/5 text-pretty">
+      There&apos;s an SDK too: <code className={cn(MONO, "whitespace-nowrap")}>{install}</code>.{" "}
+      <DocsLink page="quickstart" />
+    </p>
+  );
+}
+
+/**
+ * The asynchronous path beside `"wait": true`, closed by default: the API waits by default; with `"wait": false` it
+ * answers at once, and a webhook's "Run finished" event or the run itself carries the reply.
+ */
+function NotWaiting() {
+  return (
+    <Advanced contents="not waiting for the reply">
+      <p className="text-muted-foreground text-[13px]/5 text-pretty">
         With <code className={cn(MONO, "whitespace-nowrap")}>&quot;wait&quot;: false</code> the call returns at once, and the
         reply comes by <Link className={LINK} to="integrations/webhooks">webhook</Link> or when you read the run.
-      </li>
-      <li>
-        There are SDKs too: <code className={cn(MONO, "whitespace-nowrap")}>npm install @camelai/run@^2</code> and{" "}
-        <code className={cn(MONO, "whitespace-nowrap")}>pip install camelai-run</code>. This code doesn&apos;t need them.{" "}
-        <DocsLink page="quickstart" />
-      </li>
-    </ul>
+      </p>
+    </Advanced>
   );
 }
 
@@ -498,7 +519,7 @@ function CodeNotes() {
  * Pill tabs over one snippet, two notes (not waiting, and the SDKs), then a live line that turns into the result once
  * the code runs the agent.
  */
-export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true }: {
+export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, billing }: {
   /** The key created in step 2 on this page, if any. */
   apiKey?: string;
   hasKeys: boolean;
@@ -507,8 +528,11 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true }: 
   agent?: AgentSummary;
   /** The run was seen arriving from the snippet (see `RunResult`). */
   fromCode?: boolean;
+  /** Out of credit, the code's run can't go through: the step says so above its waiting line. */
+  billing?: Billing;
 }) {
   const code = snippets(canonicalApiOrigin(), apiKey);
+  const { outOfCredit, blocked } = creditCheck(billing);
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[13px]/5">
@@ -539,13 +563,16 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true }: 
         <TabsContent value="typescript" className="flex min-w-0 flex-col gap-3">
           <CodeBlock code={code.typescript} filename="agent.mts" language="typescript" className={SNIPPET} />
           <RunCommand file="agent.mts" command={code.commands.typescript} />
+          <SdkLine install="npm install @camelai/run@^2" />
         </TabsContent>
         <TabsContent value="python" className="flex min-w-0 flex-col gap-3">
           <CodeBlock code={code.python} filename="agent.py" language="python" className={SNIPPET} />
           <RunCommand file="agent.py" command={code.commands.python} />
+          <SdkLine install="pip install camelai-run" />
         </TabsContent>
       </Tabs>
-      <CodeNotes />
+      <NotWaiting />
+      {outOfCredit && <OutOfCredit blocked={blocked} />}
       <RunListener done={done} agent={agent} fromCode={fromCode} />
     </div>
   );

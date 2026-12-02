@@ -345,13 +345,18 @@ export function WebhooksPage() {
                     <TableRow key={hook.id} lines={failed ? 2 : 1} className="max-sm:h-13">
                       <TableCell className="max-sm:w-full max-sm:max-w-0 max-sm:py-2.5 sm:max-w-xs">
                         <TableName className="min-w-0">{hook.url}</TableName>
-                        {/* Phones have no Status or Last delivery column: a failure leads the line, as a badge. */}
+                        {/* Phones have no Status or Last delivery column: a failure leads the line, as a badge; a delivery
+                            that worked leads it in words, before the events. */}
                         <TableMeta className="flex min-w-0 items-center gap-1.5 sm:hidden">
                           {failed && <StatusBadge status={status} />}
                           <span className="min-w-0 truncate">
                             {failed
                               ? <>{deliveryProblem(failed)} · <RelativeTime value={failed.at} /></>
-                              : <>{!hook.enabled && "Off · "}{eventsText(hook.events)}</>}
+                              : <>
+                                {!hook.enabled && "Off · "}
+                                {hook.enabled && hook.lastDelivery?.ok && <>Delivered <RelativeTime value={hook.lastDelivery.at} /> · </>}
+                                {eventsText(hook.events)}
+                              </>}
                           </span>
                         </TableMeta>
                       </TableCell>

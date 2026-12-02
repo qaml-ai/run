@@ -92,7 +92,7 @@ it("renders the supplied title when embedded with a ref and change callback", as
   expect(screen.getByText("Workspace files")).toBeTruthy();
 });
 
-it("loads only opened folders, reuses them via breadcrumbs, and counts descendants on demand", async () => {
+it("loads only opened folders, reuses them via breadcrumbs, and counts files it has already read", async () => {
   const requests: [string, string][] = [];
   const contents: Record<string, { path: string; type: string; size?: number }[]> = {
     "": [{ path: "docs", type: "dir" }, { path: "README.md", type: "file", size: 42 }],
@@ -104,7 +104,7 @@ it("loads only opened folders, reuses them via breadcrumbs, and counts descendan
     const dir = url.searchParams.get("path")!, recursive = url.searchParams.get("recursive")!;
     if (url.pathname !== repoPath + "/ls" || url.searchParams.get("at") !== repo.defaultRef) throw new Error(path);
     requests.push([dir, recursive]);
-    return json({ entries: recursive === "1" && dir === "docs" ? contents["docs/api"] : contents[dir] });
+    return json({ entries: contents[dir] });
   }));
   render(<RepoBrowser repoId={repo.repoId} />);
   const open = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
@@ -123,12 +123,13 @@ it("loads only opened folders, reuses them via breadcrumbs, and counts descendan
   await open("All files");
   expect(requests).toEqual([["", "0"], ["docs", "0"], ["docs/api", "0"]]);
 
-  fireEvent.click(screen.getAllByRole("button", { name: "Size · docs" })[0]);
-  await screen.findByRole("cell", { name: "1 file" });
+  // A folder shows its file count once it has been opened and holds no folders of its own; otherwise the empty dash.
+  // Neither reads anything more.
+  expect(screen.getByRole("cell", { name: "Not counted yet" })).toBeTruthy();
   await open("docs");
-  await open("All files");
   expect(screen.getByRole("cell", { name: "1 file" })).toBeTruthy();
-  expect(requests).toEqual([["", "0"], ["docs", "0"], ["docs/api", "0"], ["docs", "1"]]);
+  expect(screen.queryByRole("button", { name: /Size/ })).toBeNull();
+  expect(requests).toEqual([["", "0"], ["docs", "0"], ["docs/api", "0"]]);
 });
 
 it("keeps late folder failures off other folders and retries when the folder is reopened", async () => {

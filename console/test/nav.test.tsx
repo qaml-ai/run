@@ -103,6 +103,10 @@ describe("v2 console navigation", () => {
     expect(documentTitle("settings/billing")).toBe("Billing · Settings · camelRun");
     expect(documentTitle("integrations/webhooks")).toBe("Webhooks · Integrations · camelRun");
     expect(documentTitle("agents/agt_1/runs")).toBe("Agents · camelRun");
+    // Once the page has its name, a tab other than the first leads.
+    expect(documentTitle("agents/agt_1/runs", false, "support-triage")).toBe("Runs · support-triage · Agents · camelRun");
+    expect(documentTitle("agents/agt_1", false, "support-triage")).toBe("support-triage · Agents · camelRun");
+    expect(documentTitle("repos/repo_1/history", false, "docs")).toBe("History · docs · Repositories · camelRun");
     expect(documentTitle("nope")).toBe("Page not found · camelRun");
   });
 

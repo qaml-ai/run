@@ -74,13 +74,14 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   under the header and tabs (which keep the left edge), the transcript and composer share a centred 768px reading
   column.
 - **Notices** (out of credit, a moved v1 account) sit at the top of the page column, as `Alert`s, the same way on every
-  page. Out of credit, Add credit is said once: in that notice, in Billing's Credit panel (Billing hides the notice),
-  or in Get started's step 1 beside a disabled Send (Get started hides it while step 1 is to do); never in the Credit
-  row. Low credit
-  only marks the Credit row ("· low") and Billing ("Running low"). Credit is low under $2 (starter credit, under 20¢),
-  or when it lasts less than a week at the recent spend: the average a day over the last seven full UTC days, from
-  `/v2/billing`'s `usage`, once spending began three days back. Billing says how long it lasts ("Lasts about 5 weeks
-  at your recent spend"), and "Too early to tell how long it lasts" before that.
+  page. Out of credit, Add credit is said once per view: in that notice, in Billing's Credit panel (Billing hides the
+  notice), or in the Get started step it stops (step 1 beside a disabled composer, step 3 above "Waiting for a run";
+  Get started hides the notice while step 1 is to do); never in the Credit row. Low credit only marks the Credit row
+  ("· low") and Billing ("Running low"). Credit is low under $2 (starter credit, under 20¢), or when it lasts less
+  than a week at the recent spend: the average a day over the last seven full UTC days of the spend that credit pays
+  for (starter credit pays for its one model first), from `/v2/billing`'s `usage`, once spending began three days
+  back. Billing says how long it lasts ("Lasts about 5 weeks at your recent spend"), and "Too early to tell how long it
+  lasts" before that.
 - **Unsaved edits** register `useNavigationGuard` (`web/lib/router.tsx`): leaving asks through `NavigationPrompt`
   ("Discard unsaved changes?" · Keep editing · Discard), Back and Forward included, and closing the tab asks through
   the browser. An agent's own tabs keep its draft and never ask. A sheet with unsaved edits asks the same way

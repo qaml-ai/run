@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Download, Eye, File, FileText, Folder, FolderOpen, Image, ListTree, Loader2, Trash2, Upload } from "lucide-react";
+import { Download, Eye, File, FileText, Folder, FolderOpen, Image, Loader2, Trash2, Upload } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -9,7 +9,7 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbP
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { RowMenu } from "@/components/row-menu";
@@ -228,7 +228,8 @@ interface FolderListing {
   entries?: RepoLsEntry[];
   stale?: boolean;
   error?: string;
-  count?: number | "loading";
+  /** Its files, once a listing of it shows them all (it has no folders of its own). */
+  count?: number;
 }
 
 function BrowserAtRef({
@@ -248,12 +249,11 @@ function BrowserAtRef({
     setFolders(current => new Map(current).set(path, { ...current.get(path), ...patch }));
   }, []);
 
-  const load = useCallback((path: string, countOnly = false) => {
-    const params = new URLSearchParams({ at: refName, path, recursive: countOnly ? "1" : "0" });
-    const key = (countOnly ? "count:" : "list:") + path;
+  const load = useCallback((path: string) => {
+    const params = new URLSearchParams({ at: refName, path, recursive: "0" });
+    const key = "list:" + path;
     const existing = pending.current.get(key);
     if (existing) return existing;
-    if (countOnly) updateFolder(path, { count: "loading" });
     const request = api<{ entries: RepoLsEntry[] }>(`/v2/repos/${encodeURIComponent(repoId)}/ls?${params}`)
       .catch(caught => {
         if (caught.status === 404) return { entries: [] };
@@ -261,15 +261,13 @@ function BrowserAtRef({
       })
       .then(({ entries = [] }) => {
         if (pending.current.get(key) !== request) return;
-        // A shallow listing already gives the exact count for a folder without subfolders.
-        const count = countOnly || !entries.some(entry => entry.type === "dir")
-          ? { count: entries.filter(entry => entry.type === "file").length } : {};
-        updateFolder(path, countOnly ? count : { entries, stale: false, error: undefined, ...count });
+        // A shallow listing gives the exact count for a folder without subfolders.
+        const count = !entries.some(entry => entry.type === "dir") ? entries.filter(entry => entry.type === "file").length : undefined;
+        updateFolder(path, { entries, stale: false, error: undefined, count });
       })
       .catch(caught => {
         if (pending.current.get(key) !== request) return;
-        if (countOnly) updateFolder(path, { count: undefined });
-        updateFolder(countOnly ? folderOf(path) : path, { error: (caught as Error).message });
+        updateFolder(path, { error: (caught as Error).message });
       })
       .finally(() => {
         if (pending.current.get(key) === request) pending.current.delete(key);
@@ -295,10 +293,7 @@ function BrowserAtRef({
     // A write can create or remove the last file under any ancestor. Sibling listings still apply.
     const ancestors = [""];
     for (let path = dir; path; path = folderOf(path)) ancestors.push(path);
-    for (const path of ancestors) {
-      pending.current.delete("list:" + path);
-      pending.current.delete("count:" + path);
-    }
+    for (const path of ancestors) pending.current.delete("list:" + path);
     setFolders(current => {
       const next = new Map(current);
       for (const path of ancestors) next.set(path, { entries: current.get(path)?.entries, stale: true });
@@ -342,21 +337,11 @@ function BrowserAtRef({
   const here = sorted.filter(entry => entry.type === "file");
   const crumbs = dir ? dir.split("/").filter(Boolean) : [];
   const empty = !!entries && !sortedFolders.length && !here.length;
+  // Folders load one at a time, so a folder's file count is known once it has been opened (and has no folders of its
+  // own); until then its Size is the empty dash.
   const folderSize = (path: string) => {
     const count = folders.get(path)?.count;
-    if (typeof count === "number") return count === 1 ? "1 file" : `${count} files`;
-    return (
-      <Button
-        variant="ghost" size="icon-sm" aria-label={`Size · ${nameOf(path)}`} disabled={count === "loading"}
-        onClick={event => {
-          event.stopPropagation();
-          updateFolder(dir, { error: undefined });
-          void load(path, true);
-        }}
-      >
-        {count === "loading" ? <Loader2 className="animate-spin" /> : <ListTree />}
-      </Button>
-    );
+    return count === undefined ? undefined : count === 1 ? "1 file" : `${count} files`;
   };
   const pick = () => input.current?.click();
   const uploadButton = (
@@ -471,9 +456,9 @@ function BrowserAtRef({
                       <Folder className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
                       <TableName className="underline-offset-4 group-hover/name:underline">{nameOf(path)}</TableName>
                     </button>
-                    <TableMeta className="pl-6 sm:hidden">{folderSize(path)}</TableMeta>
+                    {folderSize(path) && <TableMeta className="pl-6 sm:hidden">{folderSize(path)}</TableMeta>}
                   </TableCell>
-                  <TableCell numeric className="text-muted-foreground max-sm:hidden">{folderSize(path)}</TableCell>
+                  <TableCell numeric className="text-muted-foreground max-sm:hidden">{folderSize(path) ?? <EmptyCell label="Not counted yet" />}</TableCell>
                   {/* Same height as a file row's … button, so every row is 44px or more. */}
                   <TableCell><span aria-hidden="true" className="block size-7" /></TableCell>
                 </TableRow>

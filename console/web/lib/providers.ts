@@ -17,7 +17,7 @@ export const PROVIDERS: readonly {
 }[] = [
   { id: "anthropic", name: "Anthropic" },
   { id: "openai", name: "OpenAI", hint: "API key" },
-  { id: "openai-codex", name: "ChatGPT plan", hint: "Codex models", secret: "ChatGPT access token" },
+  { id: "openai-codex", name: "ChatGPT plan", hint: "access token", secret: "ChatGPT access token" },
   { id: "gemini", name: "Google Gemini" },
   { id: "openrouter", name: "OpenRouter" },
   { id: "xai", name: "xAI" },

@@ -67,11 +67,11 @@ it("titles the active detail page once its name loads and clears it on navigatio
   render(<App />);
   await waitFor(() => expect(document.title).toBe("Agents · camelRun"));
   await act(async () => agent.resolve(Response.json({ id: "agt_1", key: "support", model: "test", repoId: null })));
-  expect(document.title).toBe("support · Agents · camelRun");
+  expect(document.title).toBe("Files · support · Agents · camelRun");
   act(() => navigate("repos/repo_1/history"));
   expect(document.title).toBe("Repositories · camelRun");
   await act(async () => repo.resolve(Response.json({ repoId: "repo_1", name: "Support files", defaultRef: "refs/heads/main" })));
-  expect(document.title).toBe("Support files · Repositories · camelRun");
+  expect(document.title).toBe("History · Support files · Repositories · camelRun");
   act(() => navigate("repos"));
   expect(document.title).toBe("Repositories · camelRun");
 });
