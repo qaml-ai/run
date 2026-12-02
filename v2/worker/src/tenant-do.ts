@@ -4490,6 +4490,37 @@ export class TenantDO extends DurableObject<Env> {
     return {
       agents: agents.map(agent => ({ ...agent, failedRuns24h: counts.get(agent.id) ?? 0 })),
       failures24h,
+      counts: this.readAgentStatusCounts(),
+    };
+  }
+
+  /**
+   * Account-wide agent counts for the unpaged list (V2-L26), so the console's Needs you counts every agent, not the
+   * ones it loaded. One scan of `agents_index` (about one row read per agent), less the failed agents that hold a live
+   * lease, found from the leases (about two rows read per lease), so a failed agent costs no lookup of its own. No
+   * index on `last_run_status`: run reports set it twice per run, and an index would add rows written to every run.
+   * `latestFailed` matches the console's Failed status: the latest run failed and the agent holds no run slot.
+   * Channel test agents (`ch_<channel>_console-test[_<10 hex>]`, isChannelTestAgent in console/web/lib/agents.ts)
+   * are left out, as the console's lists leave them out. The GLOB patterns stay short: Durable Object SQLite refuses
+   * long ones ("LIKE or GLOB pattern too complex").
+   */
+  private readAgentStatusCounts(): { total: number; needsInput: number; latestFailed: number } {
+    const listed = (key: string) => `NOT (${key} GLOB 'ch_?*_console-test' OR (${key} GLOB 'ch_?*_console-test_??????????'
+      AND substr(${key}, -10) NOT GLOB '*[^0-9a-f]*'))`;
+    const row = this.ctx.storage.sql.exec<{ total: number; needs_input: number | null; failed: number | null; failed_running: number }>(
+      `SELECT COUNT(*) AS total,
+         SUM(last_run_status = 'input_required') AS needs_input,
+         SUM(last_run_status = 'failed') AS failed,
+         (SELECT COUNT(DISTINCT l.agent_id) FROM active_leases l JOIN agents_index a ON a.id = l.agent_id
+           WHERE l.expires_at > ?1 AND a.last_run_status = 'failed' AND ${listed("a.agent_key")}) AS failed_running
+       FROM agents_index
+       WHERE ${listed("agent_key")}`,
+      Date.now(),
+    ).one();
+    return {
+      total: Number(row.total),
+      needsInput: Number(row.needs_input ?? 0),
+      latestFailed: Number(row.failed ?? 0) - Number(row.failed_running),
     };
   }
 

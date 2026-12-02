@@ -551,6 +551,12 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     change, with no backfill: until then `latestRun` is `null`. Reports go through the agent's durable outbox, so
     `latestRun` can trail the run by a few seconds. While a release rolls out, the list can come without
     `failures24h` and the three new fields.
+  - The unpaged list also returns `counts: { total, needsInput, latestFailed }` over every agent in the account, not
+    only the 200 listed (V2-L26). `total` counts agents; `needsInput` those whose latest run waits for an answer;
+    `latestFailed` those whose latest run failed and that hold no concurrency slot (`running: false`). An agent that
+    needs the account's attention is in `needsInput + latestFailed`. The counts leave out channel test agents
+    (`ch_<channel>_console-test_<hash>`). Pages (`?limit=` or `?cursor=`) don't carry `counts`. A list without
+    `counts` comes from an account object that predates V2-L26: treat that as unknown, not 0.
 - `POST /v2/agents/:idOrKey/runs` (start or await a run):
   ```json
   {
