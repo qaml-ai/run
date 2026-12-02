@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ErrorAlert } from "@/components/common";
 import { api, type Channel } from "@/lib/api";
-import { revealFirstInvalid } from "@/lib/focus";
+import { revealFirstInvalid, revealRefusal } from "@/lib/focus";
 import {
   channelPath, ExternalButton, botFather, invalidProps, Field, credentialProblem, credentialRefusal, type CredentialRefusal,
   SecretInput,
@@ -58,9 +58,10 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
     } catch (caught) {
       const message = (caught as Error).message;
       const refusal = credentialRefusal(kind, message);
-      if (refusal?.field) setRefused(refusal);
-      else setError(refusal?.message ?? message);
-      revealFirstInvalid(form);
+      revealRefusal(form, () => {
+        if (refusal?.field) setRefused(refusal);
+        else setError(refusal?.message ?? message);
+      });
     } finally {
       setBusy(false);
     }
