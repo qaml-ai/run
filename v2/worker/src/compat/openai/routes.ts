@@ -12,6 +12,7 @@
 import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
+import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
@@ -25,6 +26,7 @@ import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelf
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
+import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
 import { registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import {
@@ -49,7 +51,8 @@ import {
   sumUsage,
   toolNameSets,
   turnAliases,
-  toolResultAnswer,
+  parseToolOutput,
+  toolOutputImagePath,
   turnFromHistory,
   turnFromRun,
   UPLOAD_PATH_PREFIX,
@@ -342,25 +345,114 @@ function environmentFilePuts(body: Json): EnvironmentFilePut[] {
   return parseEnvironmentFiles(env.files, "environment.files").puts;
 }
 
+/** At most this many bytes of uploaded files (`file_id`) are copied into one session's environment. */
+const MAX_ENVIRONMENT_FILE_ID_BYTES = 128 * 1024 * 1024;
+/** One workspace commit holds at most this much base64 (a file larger than it is a commit of its own). */
+const MAX_COMMIT_BASE64 = 8 * 1024 * 1024;
+
 /**
- * Writes a new session's inline environment files into its workspace (the root of its camelRun repository, which
- * the sandbox mounts at `/workspace`), as one commit on the workspace branch, before its first turn starts.
+ * Checks the `file_id` environment files of a new session before it exists (each file is the tenant's own, not
+ * expired, within the total) and fills in their `size_bytes`. A missing file is OpenAI's 404, naming the file.
+ */
+async function resolveEnvironmentFileIds(ctx: Ctx, environment: SessionDoc["environment"], puts: EnvironmentFilePut[]): Promise<void> {
+  const byPath = new Map(puts.map((p) => [p.path, p]));
+  const files = environment.type === "openai_hosted" ? ((environment as EnvironmentResource).files as Json[]) : [];
+  let total = 0;
+  for (const [i, f] of files.entries()) {
+    if (f.type !== "file_id") continue;
+    const put = byPath.get(String(f.path).slice("/workspace/".length));
+    if (!put || !("fileId" in put)) continue;
+    let doc: OpenAIFileDoc;
+    try {
+      doc = await loadFile(ctx.tenant, put.fileId);
+    } catch (err) {
+      if (err instanceof OpenAICompatError && err.status === 404) {
+        throw new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", `environment.files[${i}].file_id`);
+      }
+      throw err;
+    }
+    const size = Number(doc.file.bytes) || 0;
+    total += size;
+    if (total > MAX_ENVIRONMENT_FILE_ID_BYTES) {
+      throw invalid(`The environment's uploaded files exceed ${MAX_ENVIRONMENT_FILE_ID_BYTES} bytes in total.`, `environment.files[${i}].file_id`);
+    }
+    f.size_bytes = size;
+  }
+}
+
+/**
+ * Writes a new session's environment files into its workspace (the root of its camelRun repository, which the sandbox
+ * mounts at `/workspace`) on the workspace branch, before its first turn starts: inline files and uploaded files
+ * (`file_id`, read from the Files API storage), in commits of at most `MAX_COMMIT_BASE64`.
  */
 async function writeEnvironmentFiles(ctx: Ctx, doc: SessionDoc, puts: EnvironmentFilePut[]): Promise<void> {
   if (puts.length === 0) return;
   const stub = stubOf(ctx, doc);
   const repo = await stub.ensureAgentRepository();
-  const out = await new CamelFsClient(ctx.env, ctx.auth.tenantId).write(repo.lineage, {
-    ref: repo.branch,
-    holder: doc.camel.agentId,
-    author: "openai-compat",
-    message: `environment.files (${puts.length}) for session ${doc.id}`,
-    puts: puts.map((f) => ({ path: f.path, base64: f.base64 })),
-  });
-  await ctx.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+  const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
+  let batch: Array<{ path: string; base64: string }> = [];
+  let batchBytes = 0;
+  let commit: string | null = null;
+  const flush = async () => {
+    if (batch.length === 0) return;
+    const out = await cfs.write(repo.lineage, {
+      ref: repo.branch,
+      holder: doc.camel.agentId,
+      author: "openai-compat",
+      message: `environment.files (${batch.length}) for session ${doc.id}`,
+      puts: batch,
+    });
+    commit = out.commit;
+    batch = [];
+    batchBytes = 0;
+  };
+  for (const [i, put] of puts.entries()) {
+    let base64: string;
+    if ("fileId" in put) {
+      const { bytes } = await readFileBytes(ctx.env, ctx.tenant, ctx.auth.tenantId, put.fileId, `environment.files[${i}].file_id`);
+      base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+    } else {
+      base64 = put.base64;
+    }
+    if (batchBytes > 0 && batchBytes + base64.length > MAX_COMMIT_BASE64) await flush();
+    batch.push({ path: put.path, base64 });
+    batchBytes += base64.length;
+  }
+  await flush();
+  if (commit) await ctx.tenant.updateRepoCommit(repo.repoId, commit).catch(() => {});
 }
 
 // ---- Image input ----
+
+/**
+ * A function result → the answer camelRun gives the model. Text stays text. `input_image` parts (data: or https URL,
+ * or `file_id`) are read and checked as input images are; the answer is then `{ content }` with each image as a block
+ * the model sees (the shape the Managed Agents facade answers with), and the images are kept on the session lineage's
+ * upload ref so the `function_call_output` item shows them again.
+ */
+async function functionAnswer(ctx: Ctx, doc: SessionDoc, ev: Json, callId: string, param: string): Promise<unknown> {
+  const parsed = parseToolOutput(ev, param);
+  if ("answer" in parsed) return parsed.answer;
+  const images = await readInputImages(ctx, camelModel(doc.config.model), parsed.images, param);
+  const content: Json[] = [
+    ...(parsed.text ? [{ type: "text", text: parsed.text }] : []),
+    ...images.map((img) => ({ type: "image", data: Buffer.from(img.bytes.buffer, img.bytes.byteOffset, img.bytes.byteLength).toString("base64"), mimeType: img.mimeType })),
+  ];
+  const answer = { content, is_error: false };
+  const size = JSON.stringify(answer).length;
+  if (size > MAX_PARKED_RESULT_BYTES) {
+    throw invalid(`A tool output with images is at most ${MAX_PARKED_RESULT_BYTES} bytes once encoded (this one is ${size}); send smaller images.`, param);
+  }
+  const repo = await stubOf(ctx, doc).ensureAgentRepository();
+  await attachImages(
+    new CamelFsClient(ctx.env, ctx.auth.tenantId),
+    repo,
+    images.map((img, i) => ({ ...img, fileId: toolOutputImagePath(callId, i, img.mimeType).slice(UPLOAD_PATH_PREFIX.length).replace(/\.[a-z]+$/, "") })),
+    doc.id,
+    { ref: UPLOAD_REF, pathPrefix: UPLOAD_PATH_PREFIX, author: "openai-compat", message: `function_call_output images (${images.length}) for session ${doc.id}` },
+  );
+  return answer;
+}
 
 /** An `input_image` CompatError (Anthropic's image checks) → this facade's 400. */
 function imageError(err: unknown, param: string): never {
@@ -390,6 +482,9 @@ async function readInputImages(ctx: Ctx, model: string, images: InputImage[], pa
       if (img.type === "base64") {
         if ((img.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw invalid(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes.`, param);
         bytes = new Uint8Array(Buffer.from(img.data, "base64"));
+      } else if (img.type === "file") {
+        // An uploaded file (`POST /files`): the tenant's own, not expired; its bytes are checked as any image's.
+        bytes = (await readFileBytes(ctx.env, ctx.tenant, ctx.auth.tenantId, img.fileId, img.param)).bytes;
       } else {
         bytes = await fetchImageUrl(img.url, ctx.env);
       }
@@ -417,9 +512,22 @@ async function attachInputImages(ctx: Ctx, doc: SessionDoc, images: StoredImage[
  * Adds `content.imageUrls` to user messages that carried `input_image`s: each upload read back from the lineage at its
  * commit, as the data URL the items show (OpenAI's items return `image_url`, which may be a data URL).
  */
-async function withImageUrls(ctx: Ctx, messages: HistoryMessage[]): Promise<HistoryMessage[]> {
+async function withImageUrls(ctx: Ctx, doc: SessionDoc, messages: HistoryMessage[]): Promise<HistoryMessage[]> {
   const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
+  let lineage: string | null = null;
   for (const m of messages) {
+    if (m.role === "tool" && m.content.toolCallId && (m.content.toolImages?.length ?? 0) > 0 && !m.content.isError) {
+      // A function output's images, stored by `agent.session.input.tool_result` (`toolOutputImagePath`).
+      lineage ??= (await stubOf(ctx, doc).ensureAgentRepository()).lineage;
+      const urls: string[] = [];
+      for (const [i, img] of m.content.toolImages!.entries()) {
+        const type = img.contentType ?? "application/octet-stream";
+        const read = await cfs.read(lineage, { at: UPLOAD_REF, path: toolOutputImagePath(m.content.toolCallId, i, type) }).catch(() => null);
+        if (read?.base64) urls.push(`data:${type};base64,${read.base64}`);
+      }
+      if (urls.length > 0) m.content = { ...m.content, toolImageUrls: urls };
+      continue;
+    }
     if (m.role !== "user") continue;
     const files = (m.content.files ?? []) as Array<{ path?: string; commit?: string; contentType?: string; lineage?: string; size?: number }>;
     const uploads = files.filter((f) => typeof f.path === "string" && f.path.startsWith(UPLOAD_PATH_PREFIX) && f.lineage && f.commit);
@@ -564,7 +672,7 @@ function itemBuilder(doc: SessionDoc, aliases: Map<string, string> = new Map()):
 
 async function sessionItems(ctx: Ctx, doc: SessionDoc, known?: StreamState): Promise<{ items: Json[]; history: HistoryMessage[] }> {
   const [raw, state] = await Promise.all([readAllHistory(ctx, doc), known ? Promise.resolve(known) : readState(ctx, doc)]);
-  const history = await withImageUrls(ctx, raw);
+  const history = await withImageUrls(ctx, doc, raw);
   const builder = itemBuilder(doc, turnAliases(state.runs, doc.steered));
   for (const m of history) builder.add(m);
   return { items: builder.items.map((b) => b.item), history };
@@ -783,7 +891,7 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
     steered: doc.steered ?? {},
     readHistory: async (opts: { after?: number; before?: number; limit: number }) => {
       const res = await stub.getHistory(opts);
-      return { messages: await withImageUrls(ctx, res.messages as unknown as HistoryMessage[]) };
+      return { messages: await withImageUrls(ctx, doc, res.messages as unknown as HistoryMessage[]) };
     },
     renderSession: (state: StreamState) => renderSession(doc, state),
     settle: (state: StreamState) => settleCosts(ctx, doc, state),
@@ -1324,6 +1432,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     ...(envRef ? { environment: authorized.docs[agentRef ? 1 : 0] ?? null } : {}),
   });
   const envFiles = environmentFilePuts(body);
+  await resolveEnvironmentFileIds(ctx, doc.environment, envFiles);
   // Images are read and checked before the session exists: a bad image leaves nothing behind.
   const images = await readInputImages(ctx, camelModel(doc.config.model), input.value.images, "input");
   // Files and images go into the session's repository, which exists once its agent does: the first turn then starts
@@ -1409,9 +1518,14 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
   const { doc: draft } = await buildSessionDoc(ctx, body);
   const images = await readInputImages(ctx, camelModel(draft.config.model), parsed?.images ?? [], "input");
   const envFiles = environmentFilePuts(body);
+  await resolveEnvironmentFileIds(ctx, draft.environment, envFiles);
   const doc = await createSessionDoc(ctx, body);
   let files: RunFile[] = [];
   try {
+    if (envFiles.some((f) => "fileId" in f)) {
+      await resolveEnvironmentFileIds(ctx, doc.environment, envFiles);
+      await saveSession(ctx, doc);
+    }
     await writeEnvironmentFiles(ctx, doc, envFiles);
     files = await attachInputImages(ctx, doc, images);
   } catch (err) {
@@ -1750,7 +1864,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
           if (!input || (typeof ev.turn_id === "string" && ev.turn_id && ev.turn_id !== input.runId)) {
             throw invalid(`Unknown pending tool call: ${ev.call_id}`, `${param}.call_id`);
           }
-          const answer = toolResultAnswer(ev);
+          const answer = await functionAnswer(ctx, doc, ev, input.toolCallId, `${param}.output`);
           try {
             await v2(ctx, "POST", `/v2/agents/${doc.camel.agentId}/inputs/${encodeURIComponent(input.id)}`, { answer, wait: false });
           } catch (err) {
@@ -2057,6 +2171,54 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   app.all("/assistants/*", h(async () => {
     throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
   }));
+
+  // -- Files (`files.ts`): uploads that input_image, environment files and function outputs name by `file_id` --
+  app.post("/files", h(async (ctx, c) => {
+    const declared = Number(c.req.header("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_FILE_BYTES + 64 * 1024) throw tooLarge();
+    let form: FormData;
+    try {
+      form = await c.req.raw.formData();
+    } catch {
+      throw invalid("Send the file as multipart/form-data with `file` and `purpose` fields.", "file");
+    }
+    const purpose = parsePurpose(form.get("purpose"));
+    const expiresInS = parseExpiresAfter(form.get("expires_after[anchor]"), form.get("expires_after[seconds]"));
+    const part = form.get("file");
+    if (!part || typeof part === "string") throw invalid("`file` is required: the file's bytes as a multipart file part.", "file");
+    const blob = part as File;
+    if (blob.size > MAX_FILE_BYTES) throw tooLarge();
+    const { file } = await putFile(ctx.env, ctx.tenant, ctx.auth.tenantId, {
+      bytes: new Uint8Array(await blob.arrayBuffer()),
+      filename: parseFilename(blob.name),
+      purpose,
+      mimeType: blob.type || "application/octet-stream",
+      expiresInS,
+    });
+    return json(file);
+  }));
+  app.get("/files", h(async (ctx, c) => {
+    const rawLimit = c.req.query("limit");
+    const limit = rawLimit === undefined ? 10_000 : Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw invalid("`limit` must be an integer from 1 to 10000.", "limit");
+    const order = c.req.query("order") ?? "desc";
+    if (order !== "asc" && order !== "desc") throw invalid("`order` must be asc or desc.", "order");
+    const purpose = c.req.query("purpose");
+    if (purpose !== undefined && !USABLE_PURPOSES.has(purpose)) return json(listOf([], false));
+    // A page holds at most 1000 files (camelRun's document page); `has_more` and `after` page on, as the SDK does.
+    const page = await ctx.tenant.compatList(NS_FILE, {
+      parent: purpose ?? null,
+      afterId: c.req.query("after") || null,
+      limit: Math.min(limit, 1000),
+      order,
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const data = page.docs.map((d) => (d as OpenAIFileDoc).file).filter((f) => !(typeof f.expires_at === "number" && f.expires_at <= now));
+    return json(listOf(data, page.next !== null));
+  }));
+  app.get("/files/:id", h(async (ctx, c) => json((await loadFile(ctx.tenant, param(c, "id"))).file)));
+  app.get("/files/:id/content", h(async (ctx, c) => fileContent(ctx.env, ctx.tenant, ctx.auth.tenantId, param(c, "id"))));
+  app.delete("/files/:id", h(async (ctx, c) => json(await deleteFile(ctx.env, ctx.tenant, ctx.auth.tenantId, param(c, "id")))));
 
   // -- Import from OpenAI --
   app.post("/_camelrun/import", h(async (ctx, c) => json(await importFromOpenAI(ctx, await readBody(c)))));

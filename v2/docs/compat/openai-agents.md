@@ -15,7 +15,8 @@ The contract is the SDK's own types (`openai` 7.66.0, `resources/beta/agents/**`
 (`v2/tests/openai-agents-compat.test.ts`) drives that SDK against the worker. With `OPENAI_PYTHON` set to a Python
 that has `openai` 3.61.0 installed, it also runs `tests/fixtures/openai-agents-python-smoke.py`, which streams a turn
 with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/`
-(`routes.ts`, `mapping.ts`, `stream.ts`, `importer.ts`, `errors.ts`). The customer guide is
+(`routes.ts`, `mapping.ts`, `stream.ts`, `files.ts`, `importer.ts`, `errors.ts`). The Files API test is
+`v2/tests/openai-files-compat.test.ts`. The customer guide is
 `docs/guides/migrate-from-openai-agents.md`.
 
 ## Mapping
@@ -35,7 +36,8 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
 | `environment: none` | No sandbox tools |
 | `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox. Inline `files` are written into the workspace |
-| `input_image` | A run attachment (an image the model sees), stored on the session lineage's `refs/oai/uploads` |
+| `input_image` | A run attachment (an image the model sees), stored on the session lineage's `refs/oai/uploads`. `image_url` or `file_id` |
+| File (`file-…`) | The bytes in the media R2 bucket (`oai-files/<tenant>/<id>`), the `File` object a facade document (`oai.file`) |
 | `reasoning.effort` | `thinkingLevel` (none→off, max→xhigh) |
 | `text.format: json_schema` | The run's `outputSchema` |
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
@@ -72,11 +74,11 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | Endpoint | Status | Notes |
 | --- | --- | --- |
 | `POST/GET /agents`, `GET/POST/DELETE /agents/{id}` | Supported | Cursor pages (`after`, `limit` ≤ 100, `order`) |
-| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with inline `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded), `vault_ids` (see Vaults). `review: auto_review` is 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
+| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with `inline` and `file_id` `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded), `vault_ids` (see Vaults). `review: auto_review` is 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`, `vault_ids` (replaces them; `null` or `[]` clears). Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
-| `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
+| `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call (text, or `input_text` and `input_image` parts). `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
 | `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
@@ -85,20 +87,21 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now. Scheduled fires of `existing_session` automations are not listed as invocations |
+| `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`. See Files API |
 | `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` credentials only; `mcp_oauth` and `environment_variable` are 400 (see Vaults) |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
-| `POST /_camelrun/import` | camelRun only | Copies agents, sessions (with history), artifacts and automations from OpenAI. See below |
+| `POST /_camelrun/import` | camelRun only | Copies files, agents, sessions (with history), artifacts and automations from OpenAI. See below |
 
 ### Rejected with a 400 (code `unsupported_parameter`)
 
 - **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP
   `connection_origin: environment`, and `web_search.allowed_domains`.
 - **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
-  `environment_template_id`. `files` of type `file_id`, `files` on a stored environment (`POST /agents/environments`)
-  and `files` alongside `environment_id`. `packages.system` packages the image lacks (see Environments below).
+  `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
+  `environment_id`. `packages.system` packages the image lacks (see Environments below).
 - **Network denylists.** `network.blocked_domains`: camelRun's network policy is an allowlist. Use
   `access: restricted` with `allowed_domains`.
-- **Input:** `input_image` with `file_id` (OpenAI Files), and `input_image` in function tool outputs.
+- **Files:** uploads with purpose `batch`, `fine-tune` or `evals` (camelRun has no Batch, Fine-tuning or Evals API).
 
 ## Subagents and traces
 
@@ -171,34 +174,76 @@ Span attributes follow OpenTelemetry's GenAI conventions (`gen_ai.*`); OpenAI's 
 published. Times come from camelRun's records: generation spans start at the previous history message, not at the
 provider request. Turns older than camelRun's recent-run window (64 runs) and imported turns have no trace.
 
+## Files API
+
+`client.files` (`/files`) is OpenAI's Files API, as the Agents API uses it: a file uploaded once and named by its
+`file_id` in `input_image` parts and in `environment.files`. Its objects are OpenAI's `File`:
+
+```json
+{ "id": "file-…", "object": "file", "bytes": 1024, "created_at": 1790000000, "expires_at": null,
+  "filename": "orders.csv", "purpose": "user_data", "status": "processed", "status_details": null }
+```
+
+- **Upload** (`POST /files`, multipart `file` and `purpose`, optional `expires_after[anchor]=created_at` and
+  `expires_after[seconds]`, 3600 to 2592000). Purposes `user_data`, `vision` and `assistants`; `batch`, `fine-tune`
+  and `evals` are a 400 `unsupported_parameter`. At most 20 MiB per file (`413 file_too_large`; OpenAI takes 512 MB,
+  and copies at most 50 MiB per file into an environment; camelRun copies a file into a workspace in one write, whose
+  base64 must fit one Durable Object RPC message). `status` is always `processed`: nothing is processed later.
+- **Storage.** As the Managed Agents facade's Files API: the bytes in the media R2 bucket under
+  `oai-files/<tenant>/<file id>` (metered as every tenant upload), the `File` object a facade document (`oai.file`)
+  in the tenant's own TenantDO. Another tenant's key gets 404 for every route, and its `file_id`s are 404 in inputs.
+- **Retrieve, content, delete.** `GET /files/{id}`, `GET /files/{id}/content` (the bytes, with the type they were
+  uploaded with) and `DELETE /files/{id}` (`{ id, object: "file", deleted: true }`). An unknown or expired id is
+  OpenAI's `404 No such File object: <id>` (`param: "id"`). Deleting a file does not change sessions it was copied
+  into or turns that already read it.
+- **List.** `GET /files` with `after`, `limit` (1 to 10000; a page holds at most 1000, then `has_more` pages on),
+  `order` (default `desc`) and `purpose`. Expired files are not listed.
+
 ## Image input
 
 An `input_image` in `input` (session create, or `agent.session.input.message`) takes `image_url` as a data URL
-(`data:image/<png|jpeg|gif|webp>;base64,…`) or an https URL. `detail` is accepted and not used: camelRun fits each image
-to the model's limits itself. Up to 20 images per input.
+(`data:image/<png|jpeg|gif|webp>;base64,…`) or an https URL, or a `file_id` from the Files API (as the Responses API's
+`input_image` takes it; the Agents SDK types list `image_url` only), not both. `detail` is accepted and not used:
+camelRun fits each image to the model's limits itself. Up to 20 images per input.
 
-- **Checked first.** Before anything is stored, a data URL is decoded and a URL is fetched (https, the SSRF guard on
-  each of up to 3 redirects, 15 s, at most 5 MB read). The bytes must be a PNG, JPEG, GIF or WebP whose header matches
-  the declared type, structurally intact, at most 5 MB. The session's model must take images. Any failure is a 400,
-  and on `POST /agents/sessions` no session is created.
+- **Checked first.** Before anything is stored, a data URL is decoded, a URL is fetched (https, the SSRF guard on
+  each of up to 3 redirects, 15 s, at most 5 MB read) and a `file_id` is read (the tenant's own file, not expired; else
+  `404` naming the part's `file_id`). The bytes must be a PNG, JPEG, GIF or WebP whose header matches the declared
+  type, structurally intact, at most 5 MB. The session's model must take images. Any failure is a 400 (404 for a
+  missing file), and on `POST /agents/sessions` no session is created.
 - **Attached.** The images are written to the session lineage's `refs/oai/uploads` ref (the workspace branch is
   untouched) and the turn starts with them as `files`, the runtime's attachment path (the same one the Managed Agents
   facade uses).
 - **Items.** The user message item shows `input_text` and `input_image` parts again; `image_url` is a data URL of the
-  stored bytes (OpenAI's items also return data URLs).
-- `file_id` (OpenAI Files) is a 400 `unsupported_parameter`; so are images in function tool outputs.
+  stored bytes (OpenAI's items also return data URLs), also for an image sent by `file_id`.
+
+### Images in function tool outputs
+
+`agent.session.input.tool_result` takes `output` as a string or as `input_text` and `input_image` parts
+(`AgentFunctionCallOutputParam`). The images are read and checked as input images are, before anything is answered: a
+bad one is a 400 (404 for a missing `file_id`) and the call stays pending. The answer is the tool result camelRun gives
+the model: the text, then each image as an image block the model sees (the runtime adds a `[image <w>×<h>]` line to
+the text for each, as for any tool image). The answer is at most 1 MB once encoded (camelRun's parked tool result
+limit), so a tool output carries smaller images than a message does. The images are also written to the session
+lineage's `refs/oai/uploads` (`.oai-uploads/tool-output/<call>/<n>`), and the `function_call_output` item shows the
+`input_text` part (without the runtime's lines) and the `input_image` parts as data URLs. Text parts come first in
+the item, then the images, whatever order they were sent in.
 
 ## Environment files
 
-An inline `openai_hosted` environment of `POST /agents/sessions` takes `files: [{ type: "inline", path, data }]`
-(standard base64 `data`, `path` an absolute path inside `/workspace`). camelRun's sandbox mounts the session's
-repository at `/workspace`, so each file is written to that path in the repository, as one commit on the workspace
-branch, before the first turn starts. The session's `environment.files` lists them as `{ id, path, size_bytes,
-type: "inline" }`, without the data. Up to 100 files, within the 4 MiB request body.
+An inline `openai_hosted` environment of `POST /agents/sessions` takes `files`: `{ type: "inline", path, data }`
+(standard base64 `data`) and `{ type: "file_id", file_id, path }` (a file uploaded to `POST /files`), `path` an
+absolute path inside `/workspace`. camelRun's sandbox mounts the session's repository at `/workspace`, so each file
+is written to that path in the repository, on the workspace branch (commits of at most 8 MiB of base64; a larger file
+is a commit of its own), before the first turn starts. The session's `environment.files` lists them as `{ id, path,
+size_bytes, type: "inline" }` and `{ id, file_id, path, size_bytes, type: "file_id" }`, without the data. Up to 100
+files; inline ones within the 4 MiB request body, uploaded ones up to 128 MiB in total.
 
 - Paths outside `/workspace`, with `.`, `..`, empty segments or control characters, under `.git`, or given twice
   are 400s naming the file.
-- `type: "file_id"` is a 400 `unsupported_parameter` (camelRun has no OpenAI Files API).
+- A `file_id` that is not the tenant's, is expired or was deleted is OpenAI's 404, naming `environment.files[i].file_id`,
+  and no session is created. The copy is taken when the session is created: deleting the file later does not change
+  the workspace.
 - Files on a stored environment, or alongside `environment_id`, are a 400 `unsupported_parameter`: the facade writes
   files into one session's workspace, and a stored environment is shared by many sessions.
 - A write that fails leaves no session, as a first turn that cannot start.
@@ -249,8 +294,8 @@ bare image.
 - **`env`** is set for the build and every command. It is not secret (it is part of the environment's definition and
   snapshot): put secrets in camelRun provider keys or MCP headers. Refused names: `OPENAI_*`, `CAMELFS_*`, `PATH`,
   `HOME` and the variables the environment's layout sets (`VIRTUAL_ENV`, `NODE_PATH`, `GOPATH`, ...).
-- **`files`** (`type: inline`, on a session's inline environment) are written into the session's workspace before its
-  first turn; they are not part of the build (setup commands run in an empty scratch `/workspace`).
+- **`files`** (`inline` or `file_id`, on a session's inline environment) are written into the session's workspace
+  before its first turn; they are not part of the build (setup commands run in an empty scratch `/workspace`).
 - **Network:** the build runs under the environment's network. With `access: restricted`, packages are refused (the
   install could reach only `allowed_domains`); setup commands still run.
 - **`container_size`** is accepted and recorded; every session runs on the deployment's instance type
@@ -375,7 +420,7 @@ errors (from the `/v2` routes the facade calls) keep their code, for example `in
   localhost, internal suffixes, private, loopback, link-local or metadata addresses. camelRun's MCP client checks
   again at connect.
 - **Size limits.**
-  - Request bodies: 4 MiB.
+  - Request bodies: 4 MiB (Files API uploads: 20 MiB).
   - Events per POST: 16.
   - Input text and tool output: 1 MB each.
   - Instructions: 256,000 characters.
@@ -389,12 +434,16 @@ errors (from the `/v2` routes the facade calls) keep their code, for example `in
 
 ```json
 { "openai_api_key": "sk-…", "project": "proj_…", "session_ids": ["sess_…"], "max_sessions": 100,
-  "include": { "agents": true, "sessions": true, "artifacts": true, "automations": true, "vaults": true },
+  "include": { "files": true, "agents": true, "sessions": true, "artifacts": true, "automations": true, "vaults": true },
   "dry_run": false }
 ```
 
 It reads the customer's data through the real API (`OpenAI-Beta: agents=v1`), with the same ids:
 
+- **Files** (`include.files`) are copied first, with their original ids, `created_at`, `filename` and `expires_at`,
+  so `file_id`s in your code keep working: purposes `user_data`, `vision` and `assistants`, at most 20 MiB each and
+  256 MiB per import. Others (`batch`, `fine-tune`, …), expired files, and ids that already exist are listed in
+  `files.skipped` with the reason.
 - **Agents** are recreated with their original ids. An id that already exists is skipped.
 - **Sessions** become camelRun agents. Their items become history through `import-history`:
   - user and assistant messages carry over;
@@ -452,7 +501,8 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 ## Gaps
 
 - **No network denylist:** `blocked_domains` is a 400 (see Network policy).
-- **Images in tool outputs** are rejected; `input_image` with `file_id` too (no OpenAI Files API).
+- **Files API limits.** Uploads are at most 20 MiB (OpenAI: 512 MB); only the `user_data`, `vision` and `assistants`
+  purposes. Environment-level file routes (`/agents/environments/{id}/files`) are still 400.
 - **No MCP approvals.** OpenAI's MCP tools have no approval setting in this API version, and camelRun never issues
   `mcp_approval_request`, so the approval results are 400.
 - **Long sessions are expensive to read.**
@@ -465,7 +515,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
-- **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins,
+- **Not implemented:** files on stored environments, skills, plugins,
   `container_size` (recorded only); `mcp_oauth` and `environment_variable` vault credentials; environment templates; network denylists;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session** fire as camelRun schedules on the session's agent, so their scheduled
