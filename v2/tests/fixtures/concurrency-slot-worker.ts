@@ -9,6 +9,9 @@ export class TenantDO extends RuntimeTenantDO {
         return this.acquireSlot(body.runId!, body.agentId!, body.ttlMs);
       case "renew":
         return this.renewSlot(body.runId!, body.agentId!, body.ttlMs);
+      case "report":
+        await this.reportRunStates(body.agentId!, [{ runId: body.runId!, seq: 1, at: Date.now(), status: "running" }]);
+        return null;
       case "release":
         await this.releaseSlot(body.runId!);
         return null;

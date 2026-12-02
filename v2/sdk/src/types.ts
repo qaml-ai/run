@@ -228,6 +228,13 @@ export interface ListSkillsOptions {
   tag?: string;
 }
 
+export interface LatestRun {
+  id: string;
+  status: Exclude<RunStatus, "queued">;
+  at: number;
+  error?: { code: string; providerError?: string };
+}
+
 export interface AgentSummary {
   id: string;
   key: string;
@@ -251,6 +258,9 @@ export interface AgentSummary {
   activeRunId?: string | null;
   messageCount?: number;
   lastRun?: RunRecord | null;
+  latestRun?: LatestRun | null;
+  needsInput?: boolean;
+  failedRuns24h?: number;
   forkedFrom?: { agentId: string; atSeq: number; atCommit?: string };
   created?: boolean;
   createdAt?: number;

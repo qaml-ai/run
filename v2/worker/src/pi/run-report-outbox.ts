@@ -1,0 +1,152 @@
+import { recordCamelRunAnalytics } from "../analytics.ts";
+import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
+import type { Env, RunStatus } from "../types.ts";
+
+// V2-L14. The primary key is the table's storage key, so an insert or delete writes one row.
+export const RUN_REPORT_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS run_reports (
+    run_id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    error_code TEXT,
+    provider_error TEXT,
+    created_at INTEGER NOT NULL,
+    next_attempt_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+  ) WITHOUT ROWID
+`;
+
+export interface RunReport {
+  runId: string;
+  seq: number;
+  status: Exclude<RunStatus, "queued">;
+  at: number;
+  errorCode?: string;
+  providerError?: string;
+}
+
+const lifecycle = new Map<string, RunReport["status"]>([
+  ["run_started", "running"], ["run_resumed", "running"], ["input_required", "input_required"],
+  ["run_completed", "completed"], ["run_failed", "failed"], ["run_cancelled", "cancelled"],
+]);
+const statuses = new Set(lifecycle.values());
+const CLAIM_MS = 60_000;
+const MAX_AGE_MS = 7 * 24 * 3_600_000;
+const BATCH = 20;
+
+export function isRunReport(value: unknown): value is RunReport {
+  if (!value || typeof value !== "object") return false;
+  const r = value as Partial<RunReport>;
+  return typeof r.runId === "string" && typeof r.seq === "number" && Number.isSafeInteger(r.seq) && r.seq >= 1 &&
+    !!r.status && statuses.has(r.status) && Number.isSafeInteger(r.at) &&
+    (r.errorCode === undefined || typeof r.errorCode === "string") &&
+    (r.providerError === undefined || typeof r.providerError === "string");
+}
+
+export function enqueueRunReport(
+  sql: SqlStorage, runId: string, seq: number, event: string, at: number, error: unknown,
+): boolean {
+  const status = lifecycle.get(event);
+  if (!status) return false;
+  const detail = error as { code?: unknown; providerError?: unknown } | null;
+  const code = (status === "failed" || status === "cancelled") && typeof detail?.code === "string"
+    ? detail.code.slice(0, 64) : null;
+  const provider = status === "failed" && code === "model_error" && typeof detail?.providerError === "string"
+    ? detail.providerError.slice(0, 64) : null;
+  // Claim the first attempt in the event's own write. Only this isolate can send it immediately.
+  // A cancel event carries no error; its code ("cancelled", "superseded") is on the run row, written first.
+  return sql.exec(
+    `INSERT INTO run_reports (run_id, seq, status, at, error_code, provider_error, created_at, next_attempt_at)
+     SELECT ?1, ?2, ?3, ?4,
+       CASE WHEN ?3 IN ('failed', 'cancelled') THEN COALESCE(?5,
+         CASE WHEN json_valid(error_json) AND json_type(error_json, '$.code') = 'text'
+           THEN substr(json_extract(error_json, '$.code'), 1, 64) END) END,
+       ?6, ?4, ?7
+     FROM runs WHERE id = ?1 AND batched_into IS NULL
+     ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
+       error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
+       next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
+    runId, seq, status, at, code, provider, at + CLAIM_MS,
+  ).rowsWritten > 0;
+}
+
+export function runReportDueAt(sql: SqlStorage): number | null {
+  return sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM run_reports").one().due;
+}
+
+type Row = {
+  run_id: string; seq: number; status: RunReport["status"]; at: number;
+  error_code: string | null; provider_error: string | null; next_attempt_at: number; attempts: number;
+};
+
+/** Single-flight caller. firstNewSeq identifies the first claim made by this isolate (seq survives resets). */
+export async function deliverRunReports(
+  env: Env, sql: SqlStorage, cfg: { id: string; tenantId: string }, firstNewSeq: number | null,
+  stopping: () => boolean, now = Date.now(),
+): Promise<{ full: boolean; retry: boolean }> {
+  const cutoff = now - MAX_AGE_MS;
+  const dropped = sql.exec<{ run_id: string; status: string }>(
+    `DELETE FROM run_reports WHERE run_id IN (SELECT run_id FROM run_reports WHERE created_at < ? LIMIT ${BATCH})
+     RETURNING run_id, status`, cutoff,
+  ).toArray();
+  for (const row of dropped) {
+    console.warn({ event: "run_report_dropped", agentId: cfg.id, runId: row.run_id, status: row.status });
+  }
+  const rows = sql.exec<Row>(
+    `SELECT * FROM run_reports WHERE created_at >= ?1
+       AND (next_attempt_at <= ?2 OR (attempts = 0 AND seq >= ?3)) ORDER BY seq LIMIT ${BATCH}`,
+    cutoff, now, firstNewSeq,
+  ).toArray();
+  let full = rows.length === BATCH || dropped.length === BATCH;
+  if (!rows.length) return { full, retry: false };
+  for (const row of rows) {
+    if (row.next_attempt_at <= now) {
+      sql.exec("UPDATE run_reports SET next_attempt_at = ? WHERE run_id = ?", now + CLAIM_MS, row.run_id);
+    }
+  }
+  const reports = rows.map(row => ({
+    runId: row.run_id, seq: row.seq, status: row.status, at: row.at,
+    ...(row.error_code ? { errorCode: row.error_code } : {}),
+    ...(row.provider_error ? { providerError: row.provider_error } : {}),
+  }));
+
+  const start = Date.now();
+  let failed = false;
+  let errorCode: string | undefined;
+  try {
+    await getTenantStub(env, cfg.tenantId).reportRunStates(cfg.id, reports);
+  } catch (error) {
+    failed = true;
+    const code = (error as { code?: unknown } | null)?.code;
+    errorCode = isMissingRpcMethod(error, "reportRunStates") ? "missing_method" : typeof code === "string" ? code : undefined;
+  }
+  recordCamelRunAnalytics(env.ANALYTICS, {
+    event: "run_report_flush", tenantId: cfg.tenantId, agentId: cfg.id,
+    status: failed ? "error" : "completed", errorCode, durationMs: Date.now() - start, itemCount: rows.length,
+  });
+  if (!stopping()) {
+    const finished = Date.now();
+    if (failed) {
+      // One retry time for everything waiting, so a long outage (an old TenantDO) is one wake per retry, not one
+      // per run: a failure joins the latest retry already waiting among the rows not sent now.
+      const waiting = sql.exec<{ next: number | null }>(
+        `SELECT MAX(next_attempt_at) AS next FROM run_reports
+         WHERE attempts > 0 AND run_id NOT IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(rows.map(row => row.run_id)),
+      ).one().next ?? 0;
+      const next = Math.max(waiting, finished + Math.min(3_600_000, 1000 * 2 ** Math.max(...rows.map(row => row.attempts))));
+      for (const row of rows) {
+        sql.exec("UPDATE run_reports SET attempts = attempts + 1, next_attempt_at = ? WHERE run_id = ? AND seq = ?",
+          next, row.run_id, row.seq);
+      }
+      sql.exec("UPDATE run_reports SET next_attempt_at = ?1 WHERE attempts > 0 AND next_attempt_at < ?1", next);
+    } else {
+      for (const row of rows) sql.exec("DELETE FROM run_reports WHERE run_id = ? AND seq = ?", row.run_id, row.seq);
+      // The TenantDO answers again: whatever waits on a backoff goes now, so the caller re-arms the alarm.
+      const backlog = sql.exec("UPDATE run_reports SET next_attempt_at = ?1 WHERE attempts > 0 AND next_attempt_at > ?1", finished);
+      if (backlog.rowsWritten > 0) full = true;
+    }
+  }
+  return { full, retry: failed };
+}

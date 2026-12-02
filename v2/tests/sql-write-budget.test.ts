@@ -133,7 +133,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   t.after(() => camel.close());
   await camel.providers.set("openrouter", { apiKey: "fixture-provider-key", baseUrl: `${providerUrl}/v1` });
 
-  const agent = await camel.agents.upsert("sql-budget", {
+  const makeAgent = (key: string) => camel.agents.upsert(key, {
     model: "openrouter/openai/gpt-4o-mini",
     builtins: [],
     tools: [{
@@ -143,22 +143,23 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
       url: `${providerUrl}/tool`,
     }],
   });
+  const agent = await makeAgent("sql-budget");
   const call = async <T>(kind: "agent" | "tenant", id: string, action: string, params = ""): Promise<T> => {
     const res = await fetch(`${baseUrl}/test-sql/${kind}/${id}/${action}${params}`);
     assert.ok(res.ok, `${action}: ${res.status}`);
     return res.status === 204 ? (undefined as T) : (res.json() as Promise<T>);
   };
-  const resetMeters = async () => {
-    await call("agent", agent.id, "reset");
+  const resetMeters = async (agentId: string) => {
+    await call("agent", agentId, "reset");
     await call("tenant", tenantId, "reset");
   };
-  const measure = async (prompt: string) => {
-    await resetMeters();
-    const run = await agent.run(prompt);
+  const measure = async (prompt: string, target = agent) => {
+    await resetMeters(target.id);
+    const run = await target.run(prompt);
     assert.equal(run.status, "completed");
     await new Promise((r) => setTimeout(r, 1_500)); // end-of-run alarm work (settlement) lands first
     return {
-      agent: sum(await call<Stat[]>("agent", agent.id, "snapshot")),
+      agent: sum(await call<Stat[]>("agent", target.id, "snapshot")),
       tenant: sum(await call<Stat[]>("tenant", tenantId, "snapshot")),
     };
   };
@@ -174,9 +175,19 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   };
 
   // Warm: schema creation, pi root conversation, extension install, first-run indexes.
-  assert.equal((await agent.run("warm up")).status, "completed");
-  await agent.history({ limit: 5 }); // builds camelRun's partial pi_entries history indexes, as any console or API read does
-  await new Promise((r) => setTimeout(r, 1_500));
+  const warm = async (target: typeof agent) => {
+    assert.equal((await target.run("warm up")).status, "completed");
+    await target.history({ limit: 5 });
+    await new Promise((r) => setTimeout(r, 1_500));
+  };
+  const baseline = await makeAgent("sql-budget-before");
+  await call("agent", baseline.id, "disable-reports");
+  await warm(baseline);
+  const textBefore = await measure("one plain text turn", baseline);
+  report("text-1turn-before-reports", 1, textBefore);
+  const toolsBefore = await measure("use tools:5 please", baseline);
+  report("tools-5-before-reports", 6, toolsBefore);
+  await warm(agent);
 
   const text = await measure("one plain text turn");
   report("text-1turn", 1, text);
@@ -233,6 +244,14 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // 5 tools 571 / 1082. With the agents package's PiHarness and Lifecycle the same runs were
   // 92 / 414 and 577 / 1286 (cf_agents_jobs 10 written / 72 read, sqlite_master 120 read).
   const BUDGET = { text: 95, tools: 630, textRead: 240, toolsRead: 1200 };
+  for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
+    const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
+      .reduce((sum, s) => sum + s.rowsWritten, 0);
+    assert.ok(reportWrites > 0 && reportWrites <= 4, `AgentDO run_reports rows written: ${reportWrites}`);
+    // Two directory updates per healthy run. One row of slack for an API-key last-used timestamp.
+    assert.ok(after.tenant.written <= before.tenant.written + 3, `TenantDO rows before/after reports: ${before.tenant.written}/${after.tenant.written}`);
+    assert.ok(after.tenant.written <= 32, `TenantDO rows per run: ${after.tenant.written}`);
+  }
   assert.ok(text.agent.written <= BUDGET.text, `text turn agent rows written: ${text.agent.written}`);
   assert.ok(tools.agent.written <= BUDGET.tools, `5-tool run agent rows written: ${tools.agent.written}`);
   assert.ok(text.agent.read <= BUDGET.textRead, `text turn agent rows read: ${text.agent.read}`);

@@ -308,6 +308,45 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
   await state.drain();
 });
 
+test("a warmed REST run updates the directory without a second usage charge", async t => {
+  // SQLite total_changes counts logical rows. The workerd budgets also count index writes.
+  class BeforeReports extends AgentDO {
+    protected override queueRunReport() {}
+  }
+  for (const reporting of [false, true]) {
+    const { tenant, db, env } = await setup(t, 1);
+    const state = objectState(t);
+    const agent = reporting ? new AgentDO(state.ctx, env) : new BeforeReports(state.ctx, env);
+    env.AGENT_DO = { idFromName: (id: string) => id, get: () => agent } as unknown as Env["AGENT_DO"];
+    const key = await mintTenantApiKey("test");
+    await tenant.createApiKey({ id: key.id, name: "test", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    const model = "mock/default";
+    await tenant.upsertAgentIndex({ id: "agent", key: "agent", model, tokenHash: "test", sealedToken: "test", repoId: null, branch: "main", definitionSlug: null });
+    await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model, builtins: [] });
+    const run = async () => {
+      const response = await app.fetch(new Request("https://test/v2/agents/agent/runs", {
+        method: "POST", headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "[COST:0.001] hello", wait: true }),
+      }), env, state.ctx as unknown as ExecutionContext);
+      assert.equal(response.status, 200);
+      const result = await response.json() as { id: string; status: string };
+      assert.equal(result.status, "completed");
+      await state.drain();
+      return result.id;
+    };
+    await run();
+    const changes = (db: DatabaseSync) => Number(db.prepare("SELECT total_changes() AS n").get()!.n);
+    const agentBefore = changes(state.db);
+    const tenantBefore = changes(db);
+    const id = await run();
+    t.diagnostic(`reports=${reporting} agentRows=${changes(state.db) - agentBefore} tenantRows=${changes(db) - tenantBefore}`);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM credit_ledger WHERE ref_id = ?").get("run:" + id)!.n, 1);
+    const view = await tenant.listAgentsView();
+    assert.equal(view.agents[0]!.latestRun?.id ?? null, reporting ? id : null);
+    assert.deepEqual(view.failures24h, { runs: 0, agents: 0 });
+  }
+});
+
 test("platform runs and decisions refuse a reached cap and admit default Luna when the cap is disabled", async t => {
   const { tenant, env, settle } = await setup(t, 0, 0.25);
   const terra = "azure/gpt-6.1-terra";

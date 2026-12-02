@@ -193,6 +193,14 @@ export interface McpServerSpec {
   allowTools?: string[];
 }
 
+/** An agent's latest run as the list reports it: its state, when it got there, and for a failure the error's code. */
+export interface AgentLatestRun {
+  id: string;
+  status: "running" | "input_required" | "completed" | "failed" | "cancelled";
+  at: number;
+  error?: { code: string; providerError?: string };
+}
+
 export interface AgentSummary {
   id: string;
   key: string;
@@ -203,6 +211,17 @@ export interface AgentSummary {
   running?: boolean;
   createdAt: number;
   updatedAt: number;
+  /** Null until the agent reports a run (its next run after the update that added this); missing from older servers. */
+  latestRun?: AgentLatestRun | null;
+  needsInput?: boolean;
+  /** Its failed runs in the last 24 hours. */
+  failedRuns24h?: number;
+}
+
+/** `GET /v2/agents`. `failures24h` counts every agent, not only the 200 listed; missing from older servers. */
+export interface AgentList {
+  agents: AgentSummary[];
+  failures24h?: { runs: number; agents: number };
 }
 
 export type RunStatus = "queued" | "running" | "input_required" | "completed" | "failed" | "cancelled";

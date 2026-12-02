@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
+import { agentsView } from "./helpers/run-report.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
 /**
@@ -49,6 +50,18 @@ test("concurrency lease is renewable past its TTL and renewal never re-checks th
     return { status: res.status, json: (await res.json()) as T };
   };
   const busy = async () => (await slot<{ active: number; limit: number }>("busy")).json.active;
+
+  const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });
+  t.after(() => camel.close());
+  const agent = await camel.agents.upsert("reported", { model: "mock/default" });
+  const listed = async () => (await agentsView(origin, owner.apiKey, fetcher)).agents.find(a => a.id === agent.id)!;
+  assert.equal((await slot("report", { runId: "reported", agentId: agent.id })).status, 200);
+  assert.equal((await listed()).latestRun?.status, "running");
+  assert.equal((await listed()).running, false);
+  await slot("acquire", { runId: "reported", agentId: agent.id });
+  assert.equal((await listed()).running, true);
+  await slot("release", { runId: "reported" });
+  assert.equal((await listed()).running, false);
 
   await slot("limit", { limit: 1 });
 

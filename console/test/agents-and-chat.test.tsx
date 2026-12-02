@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSummary } from "../web/lib/api";
 import { AgentsPage } from "../web/pages/agents";
 import { ConsoleAgentChat } from "../web/pages/agent-chat";
 
@@ -88,7 +89,8 @@ describe("v2 agents & streaming chat", () => {
     render(<AgentsPage />);
 
     const recent = within(await screen.findByRole("row", { name: /digest-writer/ }));
-    expect(recent.getByText("Not running")).toBeTruthy();
+    // Once in the Status column, once by the name for phones.
+    expect(recent.getAllByText("Not running")).toHaveLength(2);
     expect(recent.getByRole("link", { name: "digest" }).getAttribute("href")).toBe("/console/definitions?edit=digest");
     // No definition: a muted dash, read as "None".
     expect(within(screen.getByRole("row", { name: /queue-reviewer/ })).getByText("None")).toBeTruthy();
@@ -291,5 +293,108 @@ describe("v2 agents & streaming chat", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() => expect(sent).toStrictEqual([{ prompt: "Focus on urgent tickets", whileRunning: "steer", wait: false }]));
+  });
+});
+
+describe("agents list: each agent's latest run", () => {
+  const base = {
+    model: "azure/gpt-6.2-sol", repoId: null, branch: "refs/heads/main", definition: null, running: false, createdAt: 1, updatedAt: 2,
+  };
+  const at = Date.now() - 2 * 3_600_000;
+  const agents: AgentSummary[] = [
+    { ...base, id: "agt_done", key: "digest-writer", updatedAt: 9, latestRun: { id: "run_d", status: "completed", at } },
+    { ...base, id: "agt_new", key: "fresh-agent", updatedAt: 8, latestRun: null },
+    { ...base, id: "agt_failed", key: "invoice-bot", updatedAt: 3, failedRuns24h: 2,
+      latestRun: { id: "run_f", status: "failed", at, error: { code: "model_error", providerError: "rate_limited" } } },
+    { ...base, id: "agt_wait", key: "pr-reviewer", updatedAt: 1, needsInput: true, latestRun: { id: "run_w", status: "input_required", at } },
+    { ...base, id: "agt_run", key: "queue-worker", updatedAt: 4, running: true, latestRun: { id: "run_r", status: "running", at } },
+    { ...base, id: "agt_recovered", key: "support-triage", updatedAt: 7, failedRuns24h: 1, latestRun: { id: "run_ok", status: "completed", at } },
+  ];
+  function stubRuns(list: unknown[] = agents, failures24h: unknown = { runs: 3, agents: 2 }) {
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path === "/console/v2/agents") return json(failures24h ? { agents: list, failures24h } : { agents: list });
+      if (path.includes("/history")) return json({ messages: [] });
+      return json({});
+    }));
+  }
+  const names = () => [...document.querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
+  const statusCell = (key: string) => within(screen.getByRole("row", { name: new RegExp(key) })).getAllByRole("cell")[1];
+
+  it("reads each agent's latest run: badges for what needs you or runs, Idle when done, Not running before any report", async () => {
+    stubRuns();
+    render(<AgentsPage />);
+    await screen.findByRole("row", { name: /digest-writer/ });
+
+    // Needs input, Running, Failed first, then the most recently active.
+    expect(names()).toEqual(["pr-reviewer", "queue-worker", "invoice-bot", "digest-writer", "fresh-agent", "support-triage"]);
+    expect(within(statusCell("pr-reviewer")).getByText("Needs input").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("attention");
+    expect(statusCell("pr-reviewer").textContent).toContain("Waiting · 2h ago");
+    expect(within(statusCell("queue-worker")).getByText("Running").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("live");
+    expect(within(statusCell("invoice-bot")).getByText("Failed").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("destructive");
+    expect(within(statusCell("invoice-bot")).getByText(/^Model error ·/)).toBeTruthy();
+    expect(within(statusCell("digest-writer")).getByText("Idle").getAttribute("data-slot")).toBe("status-text");
+    expect(within(statusCell("fresh-agent")).getByText("Not running")).toBeTruthy();
+    expect(within(statusCell("support-triage")).getByText("Idle")).toBeTruthy();
+  });
+
+  it("says in one line what needs you, and its link shows only those agents", async () => {
+    stubRuns();
+    render(<AgentsPage />);
+
+    const strip = await screen.findByRole("status");
+    expect(strip.textContent).toBe("2 agents need you: 1 waiting for an answer, 1 whose latest run failed.Show them");
+    fireEvent.click(within(strip).getByRole("button", { name: "Show them" }));
+    expect(names()).toEqual(["pr-reviewer", "invoice-bot"]);
+    expect(new URLSearchParams(location.search).get("show")).toBe("needs-you");
+    expect(screen.queryByRole("status")).toBeNull();
+    const filter = within(screen.getByRole("group", { name: "Show" }));
+    expect(filter.getByRole("button", { name: /^Needs you/ }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("opens on Failed · 24h from Overview's link: every agent with a failed run in a day, recovered ones too", async () => {
+    history.replaceState(null, "", "/console/agents?show=failed");
+    stubRuns();
+    render(<AgentsPage />);
+
+    await screen.findByRole("row", { name: /invoice-bot/ });
+    expect(names()).toEqual(["invoice-bot", "support-triage"]);
+    const filter = within(screen.getByRole("group", { name: "Show" }));
+    expect(filter.getByRole("button", { name: /^Failed · 24h/ }).getAttribute("aria-pressed")).toBe("true");
+    // Each row says why it is here: the one that recovered still shows its failure.
+    expect(statusCell("support-triage").textContent).toBe("Idle1 failed run in 24h");
+    expect(statusCell("invoice-bot").textContent).toMatch(/^FailedModel error · 2h ago/);
+    // The line above the list belongs to the full list only.
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("stays quiet when nothing needs you: no line, and no empty Needs you or Failed · 24h filter", async () => {
+    stubRuns(agents.filter(agent => ["agt_done", "agt_new"].includes(agent.id)), { runs: 0, agents: 0 });
+    render(<AgentsPage />);
+
+    await screen.findByRole("row", { name: /digest-writer/ });
+    expect(screen.queryByRole("status")).toBeNull();
+    const filter = within(screen.getByRole("group", { name: "Show" }));
+    expect(filter.getAllByRole("button").map(button => button.textContent)).toEqual(["All", "Running0"]);
+  });
+
+  it("says Nothing needs you when that filter is chosen and nothing is left", async () => {
+    history.replaceState(null, "", "/console/agents?show=needs-you");
+    stubRuns(agents.filter(agent => agent.id === "agt_done"), { runs: 0, agents: 0 });
+    render(<AgentsPage />);
+
+    expect(await screen.findByText("Nothing needs you")).toBeTruthy();
+  });
+
+  it("keeps Not running for every agent while the server can't report runs yet", async () => {
+    stubRuns(agents.map(({ latestRun: _latest, failedRuns24h: _failed, needsInput: _needs, ...rest }) => rest), undefined);
+    render(<AgentsPage />);
+
+    await screen.findByRole("row", { name: /digest-writer/ });
+    // The phone line repeats the state, so each row says it twice in the DOM.
+    expect(within(statusCell("digest-writer")).getByText("Not running")).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+    // It can't know what needs you, so it doesn't offer to show it.
+    const filter = within(screen.getByRole("group", { name: "Show" }));
+    expect(filter.queryByRole("button", { name: /^Needs you/ })).toBeNull();
   });
 });

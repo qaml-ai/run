@@ -27,13 +27,31 @@ export const STATUS = {
 } as const satisfies Record<string, StatusDisplay>;
 
 /**
- * An agent is Running while a run is active. Otherwise the agent's own page (which knows its status) says "Idle",
- * while lists say "Not running": `GET /v2/agents` doesn't tell a failed or waiting agent from an idle one yet, and
- * "Idle" would claim all is well.
+ * An agent's state, what needs the reader first: Needs input, then Running, then Failed (its latest run failed), then
+ * Idle (its latest run finished or was stopped). On its own page the agent knows its status. In lists, an agent that
+ * hasn't reported a run yet (it reports from its next run on) says "Not running": "Idle" would claim all is well.
  */
-export function agentStatus(agent: Pick<AgentSummary, "running"> | Pick<AgentDetail, "status">): StatusDisplay {
+export function agentStatus(
+  agent: Pick<AgentSummary, "running" | "latestRun"> | Pick<AgentDetail, "status">,
+): StatusDisplay {
   if ("status" in agent) return agent.status === "running" ? STATUS.running : STATUS.idle;
-  return agent.running ? STATUS.running : STATUS.notRunning;
+  const latest = agent.latestRun?.status;
+  if (latest === "input_required") return STATUS.needsInput;
+  if (agent.running || latest === "running") return STATUS.running;
+  if (latest === "failed") return STATUS.failed;
+  return latest ? STATUS.idle : STATUS.notRunning;
+}
+
+/** Waiting on a person, or its latest run failed: what the Agents list's "Needs you" shows. */
+export const needsYou = (agent: Pick<AgentSummary, "running" | "latestRun">) => {
+  const label = agentStatus(agent).label;
+  return label === STATUS.needsInput.label || label === STATUS.failed.label;
+};
+
+/** Needs input, Running, Failed first, then the most recently active. */
+export function byAttention(a: AgentSummary, b: AgentSummary) {
+  const rank = (agent: AgentSummary) => ({ [STATUS.needsInput.label]: 0, [STATUS.running.label]: 1, [STATUS.failed.label]: 2 } as Record<string, number>)[agentStatus(agent).label] ?? 3;
+  return rank(a) - rank(b) || b.updatedAt - a.updatedAt;
 }
 
 /** A run's state. Completed ("Done") and cancelled runs get no badge; a cancelled run reads "Stopped", as "Stop run" does. */

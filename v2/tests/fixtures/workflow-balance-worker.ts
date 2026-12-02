@@ -82,6 +82,12 @@ export default {
         if (parts[0] === "agent" && parts[1]) {
           const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(parts[1]));
           const body = request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
+          if (parts[2] === "queued-run") {
+            // The admission snapshot predates the charge that exhausted this tenant's balance.
+            return Response.json(await stub.startRun({ prompt: "queued before balance ran out", wait: true }, {
+              prefetchedBilling: { balanceUsd: 1, starterCreditUsd: 0, monthlyCapUsd: 0, monthSpendUsd: 0 },
+            }));
+          }
           if (parts[2] === "tool") {
             return Response.json({
               result: await stub.invokeRegisteredTool(

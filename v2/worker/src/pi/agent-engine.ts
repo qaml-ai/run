@@ -2439,13 +2439,14 @@ export class PiAgentEngine {
       `UPDATE runs SET status = 'input_required' WHERE id = ?1`,
       runId,
     );
+    let release: Promise<void> | undefined;
     if (tracker) {
       tracker.pausedForInput = true;
       this.persistTrackerProgress(tracker);
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
         const cfg = this.host.getConfig();
-        await getTenantStub(this.host.env, cfg.tenantId)
+        release = getTenantStub(this.host.env, cfg.tenantId)
           .releaseSlot(runId)
           .catch((err: unknown) => {
             console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
@@ -2469,6 +2470,7 @@ export class PiAgentEngine {
         expiresAt: ev.expiresAt,
       },
     });
+    if (release) await release;
     this.host.setActiveRunId(null);
     this.host.notifyRunWaiters(runId);
   }

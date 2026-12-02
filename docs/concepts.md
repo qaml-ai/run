@@ -47,6 +47,9 @@ curl $BASE/v2/agents/user-123/runs -H "$AUTH" -H "Content-Type: application/json
   with `GET /v2/agents/:key/runs/:runId`.
 - **Status** is one of `queued`, `running`, `input_required`, `completed`,
   `failed` or `cancelled`.
+- **The agent list shows each agent's latest run** (`latestRun`, `needsInput`
+  and `failedRuns24h` on `GET /v2/agents`), so you can find the agents that
+  failed or are waiting for an answer without reading each one.
 - **A prompt sent while a run is active** is queued (`whileRunning: "queue"`)
   or steers the active run (`"steer"`).
 - **The agent's `queue`** setting (`{ mode: "each" | "batch", windowMs }`)
