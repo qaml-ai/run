@@ -341,14 +341,18 @@ const EFFORT_TO_THINKING: Record<string, AgentUpsertInput["thinkingLevel"]> = {
 };
 
 /**
- * Anthropic's default effort for a model whose default is not `high`, which is what an agent with no `effort` runs at
- * on Managed Agents (and on the Messages API with `output_config.effort` left out). camelRun without a level sends
- * `high`, every other current model's default, so only these need one set.
+ * What an agent with no `effort` runs at on Managed Agents: thinking on (Managed Agents runs extended thinking by
+ * default) at the model's default effort, `high` except where Anthropic's default is lower. camelRun with no level
+ * would send thinking disabled to every model that accepts it (Claude Haiku 5.5, Claude Opus 5, Claude Sonnet 5, the
+ * 4.x models), so a Claude model always gets its level set. A model named through another provider
+ * (`openrouter/anthropic/...`) keeps camelRun's default for that provider.
  */
 const ANTHROPIC_DEFAULT_EFFORT: Record<string, string> = {
   "claude-opus-5-5": "medium",
   "claude-haiku-5-5": "medium",
 };
+const anthropicDefaultEffort = (id: string): string | undefined =>
+  id.includes("/") || !id.startsWith("claude-") ? undefined : (ANTHROPIC_DEFAULT_EFFORT[id] ?? "high");
 
 /** A stored Managed Agents agent (or session agent snapshot) → camelRun keyed-agent upsert body. */
 export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentUpsertInput {
@@ -426,7 +430,7 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
     skills: ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),
     queue: { mode: "each", windowMs: 0 },
   };
-  const level = effort ?? ANTHROPIC_DEFAULT_EFFORT[String(model.id)];
+  const level = effort ?? anthropicDefaultEffort(String(model.id));
   if (level !== undefined) {
     const thinking = EFFORT_TO_THINKING[level];
     if (!thinking) throw invalid(`model.effort: unknown level '${level}' (expected low, medium, high, xhigh or max)`);

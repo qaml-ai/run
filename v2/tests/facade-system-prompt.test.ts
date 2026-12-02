@@ -384,8 +384,8 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
 
   /**
    * The effort a Managed Agents agent runs at is the effort Anthropic runs it at: the level it names (xhigh and max
-   * included, never lowered to high), else the model's own default (Sonnet 5.5: high; Opus 5.5 and Haiku 5.5: medium).
-   * Thinking is adaptive in every case. The effort is the mid-conversation marker after the user message; the top-level
+   * included, never lowered to high), else the model's own default (Sonnet 5.5 and Opus 5: high; Opus 5.5 and Haiku 5.5:
+   * medium), with thinking on as Managed Agents runs it by default. Thinking is adaptive in every case. The effort is the mid-conversation marker after the user message; the top-level
    * `output_config.effort` stays `low` (pi-ai keeps it fixed in the cached prefix, and every marker overrides it).
    */
   const effortTurn = async (model: unknown) => {
@@ -402,7 +402,8 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     ["Sonnet 5.5, effort max", { id: "claude-sonnet-5-5", effort: "max" }, "max"],
     ["Sonnet 5.5, no effort (its default, high)", "claude-sonnet-5-5", "high"],
     ["Opus 5.5, no effort (its default, medium)", "claude-opus-5-5", "medium"],
-    ["Haiku 5.5, no effort (its default, medium)", { id: "claude-haiku-5-5" }, "medium"],
+    ["Haiku 5.5, no effort (its default, medium; thinking on, not disabled)", { id: "claude-haiku-5-5" }, "medium"],
+    ["Opus 5, no effort (its default, high; thinking on, not disabled)", "claude-opus-5", "high"],
     ["Opus 5.5, effort high", { id: "claude-opus-5-5", effort: { type: "high" } }, "high"],
   ] as const) {
     await t.test(`Managed Agents effort: ${label} runs at ${effort}, adaptive thinking`, async () => {

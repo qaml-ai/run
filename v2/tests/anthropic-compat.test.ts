@@ -1127,7 +1127,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     // nothing else of the facade's: a session without resources has no mount paths to explain.
     const system = (call.body.system as Array<{ type: string; text: string }>).map((b) => b.text);
     assert.deepEqual(system, ["Be brief."]);
-    assert.deepEqual((call.body.messages as Array<{ role: string; content: Array<{ text: string }> }>).map((m) => [m.role, m.content.map((c) => c.text)]), [["user", ["hi"]]]);
+    // An agent with no effort runs as on Managed Agents: adaptive thinking at the model's default effort (Haiku 5.5:
+    // medium), set by the mid-conversation effort marker after the user's text.
+    assert.deepEqual((call.body.messages as Array<{ role: string; content: Array<{ text: string }> }>).map((m) => [m.role, m.content.map((c) => c.text)]), [["user", ["hi"]], ["system", []]]);
+    assert.deepEqual((call.body.messages as Array<{ output_config?: unknown }>)[1]!.output_config, { effort: "medium" });
+    assert.equal((call.body.thinking as { type?: string } | undefined)?.type, "adaptive");
 
     // Session usage: Anthropic's input_tokens is the uncached input; cache reads and writes are reported apart.
     const after = await ownClient.beta.sessions.retrieve(session.id);
