@@ -36,6 +36,7 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { randomId } from "../../crypto.ts";
 import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
+import { isSealedHeaderValue } from "../../lib/tool-header-seal.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
@@ -78,6 +79,8 @@ import {
   sumUsage,
   toolResultAnswer,
   type HistoryMessage,
+  type ToolRevision,
+  appendToolRevision,
   type HistoryTail,
   isFacadeNote,
   type Json,
@@ -192,6 +195,11 @@ interface SessionDoc extends Json {
   roster?: SessionRosterEntry[];
   /** The session's vaults and what its MCP servers are bound to (no secret): `compat/anthropic/vaults.ts`. */
   vaults?: SessionVaults;
+  /**
+   * The tools earlier messages ran under, one per agent update that replaced them (`mapping.ts` `ToolRevision`).
+   * Absent: the agent was never updated, or only before its first message.
+   */
+  toolRevisions?: ToolRevision[];
 }
 
 const SESSION_POLICY = 2;
@@ -233,6 +241,8 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
       "The session is waiting for a custom tool result or a tool confirmation: answer it (or send user.interrupt) before updating the agent",
     );
   }
+  // Read while the session is idle: every message so far ran under the current tools.
+  const lastSeq = await historyLastSeq(cma, doc);
   const merged = buildAgent(cma.env, patch, current);
   const next = sessionAgentSnapshot({ ...current, mcp_servers: merged.mcp_servers, tools: merged.tools });
   // The coordinator's copies (`self`, inline agents) run its tools: they get the new ones, under the same rule.
@@ -270,8 +280,10 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     cfg.builtins = [...new Set([...(cfg.builtins ?? []), "delegate" as const])];
     cfg.builtinTools = [...new Set([...(cfg.builtinTools ?? []), ...DELEGATE_BUILTIN_TOOLS])];
   }
-  // A server kept with the same name and URL keeps what was added to it through /v2 (headers, runtime auth).
-  const kept = new Map((before.mcpServers ?? []).map((m) => [`${m.name}\n${m.url}`, m]));
+  // A server kept with the same name and URL keeps what was added to it through /v2 (headers, runtime auth) and its
+  // vault header. The values come from the agent's object (`getState` opens sealed headers for the caller), never from
+  // the public read above, which masks each value as "***" (#1447).
+  const kept = new Map((await keptMcpServers(cma, doc)).map((m) => [`${m.name}\n${m.url}`, m]));
   let mcpServers = (cfg.mcpServers ?? []).map((m) => {
     const prev = kept.get(`${m.name}\n${m.url}`);
     return prev ? { ...m, ...(prev.headers ? { headers: prev.headers } : {}), ...(prev.auth ? { auth: prev.auth } : {}), ...(prev.audience ? { audience: prev.audience } : {}) } : m;
@@ -310,7 +322,37 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     sandboxPolicyKeys(after.network, after.workspace),
   );
   doc.policy = SESSION_POLICY;
+  // Events already in the transcript keep the tools they ran under (`mapping.ts` `ToolRevision`).
+  doc.toolRevisions = appendToolRevision(doc.toolRevisions, current, lastSeq);
   return next;
+}
+
+/** The seq of the newest message in the session agent's history (0 when it has none). */
+async function historyLastSeq(cma: Cma, doc: SessionDoc): Promise<number> {
+  const res = await getAgentStub(cma.env, doc.camelAgentId).getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 1 });
+  return (res.messages as HistoryMessage[]).reduce((max, m) => Math.max(max, m.seq), 0);
+}
+
+/**
+ * The session agent's MCP servers with their stored header values, for a tools update to carry over. A value the
+ * agent's object could not open (`tool_header_unsealable`, `tool_header_key_unknown`) comes back sealed: the update
+ * is refused by name rather than writing it back or dropping it.
+ */
+async function keptMcpServers(cma: Cma, doc: SessionDoc): Promise<McpServerSpec[]> {
+  const current = await getAgentStub(cma.env, doc.camelAgentId).getState();
+  if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
+  for (const m of current.mcpServers ?? []) {
+    for (const [name, value] of Object.entries(m.headers ?? {})) {
+      if (isSealedHeaderValue(value)) {
+        throw new CompatError(
+          500,
+          typeForStatus(500),
+          `MCP server '${m.name}' header '${name}' can't be decrypted, so the update can't keep it; nothing was changed. Set the header again through PUT /v2/agents/${doc.camelKey}`,
+        );
+      }
+    }
+  }
+  return current.mcpServers ?? [];
 }
 
 /** Whether a session created before `SESSION_POLICY` 2 runs looser MCP rules than its toolsets say. */
@@ -1436,6 +1478,7 @@ async function allSessionEvents(cma: Cma, doc: SessionDoc): Promise<Json[]> {
     pending: state.pending,
     logged: doc.logged,
     agent: doc.session.agent as Json,
+    toolRevisions: doc.toolRevisions,
     sessionId: doc.session.id as string,
     messageIds: messageIdsOf(doc),
     ...(await rosterView(cma, doc)),
@@ -2013,7 +2056,7 @@ async function streamSession(
       const fresh = (await cma.tenant.compatGet(NS_SESSION, sessionId)) as SessionDoc | null;
       if (!fresh) return null;
       if (opts.child) return { logged: [], agent: opts.child.agent, childView: opts.child.view };
-      return { logged: fresh.logged, agent: fresh.session.agent as Json, ...(await rosterView(cma, fresh)) };
+      return { logged: fresh.logged, agent: fresh.session.agent as Json, toolRevisions: fresh.toolRevisions, ...(await rosterView(cma, fresh)) };
     },
     readState: () => readSessionState(cma, doc),
     readHistory: (after) => readHistory(cma, doc, after),
@@ -2027,7 +2070,7 @@ async function streamSession(
       sinceMs,
       doc: opts.child
         ? { logged: [], agent: opts.child.agent, childView: opts.child.view }
-        : { logged: doc.logged, agent: doc.session.agent as Json, ...(await rosterView(cma, doc)) },
+        : { logged: doc.logged, agent: doc.session.agent as Json, toolRevisions: doc.toolRevisions, ...(await rosterView(cma, doc)) },
       seen,
     }),
   ]);
@@ -2573,20 +2616,21 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const before = fieldsOf(doc.session);
     // Create-only at Anthropic too (the SDK: "Not yet supported; requests setting this field are rejected").
     if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw notSupported("vault_ids on a session update (set them when the session is created)");
-    if (body.agent !== undefined) {
-      if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
-      doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
+    // The whole patch is validated before anything is written: the agent update changes the native agent, so a field
+    // refused after it would leave the native agent changed under a 400 (#1447).
+    if (body.agent !== undefined && doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
+    if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
+      throw invalid("title must be a string of at most 1000 characters");
     }
-    if (body.title !== undefined) {
-      if (body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) throw invalid("title must be a string of at most 1000 characters");
-      doc.session.title = body.title ?? null;
-    }
-    if (body.metadata !== undefined) doc.session.metadata = normalizeMetadata(body.metadata, doc.session.metadata as Record<string, string>);
+    const metadata = body.metadata !== undefined ? normalizeMetadata(body.metadata, doc.session.metadata as Record<string, string>) : undefined;
     if (body.budget !== undefined) {
       if (body.budget !== null && !doc.session.budget) throw invalid("A budget cannot be added to a session created without one");
       budgetToUsd(body.budget); // validates; applied to each later run
-      doc.session.budget = body.budget;
     }
+    if (body.agent !== undefined) doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
+    if (body.title !== undefined) doc.session.title = body.title ?? null;
+    if (metadata !== undefined) doc.session.metadata = metadata;
+    if (body.budget !== undefined) doc.session.budget = body.budget;
     doc.session.updated_at = new Date().toISOString();
     // Managed Agents logs a `session.updated` event when the update changed at least one field.
     const updated = sessionUpdatedEvent(newId("sesn").replace(/^sesn_/, "sevt_g"), doc.session.updated_at as string, before, fieldsOf(doc.session));

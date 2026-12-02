@@ -21,6 +21,7 @@
 import type { Context, Hono } from "hono";
 import { parseSkillFrontmatter, SKILL_MAX_BYTES, SKILL_MAX_FILES, utf8ByteLength, validateSkillFilePath } from "../../skills.ts";
 import type { Env } from "../../types.ts";
+import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
 
@@ -46,6 +47,17 @@ type Tenant = {
     opts?: { parent?: string | null; limit?: number; after?: string; order?: "asc" | "desc" },
   ): Promise<{ docs: Array<Record<string, unknown>>; next: string | null }>;
   compatDelete(namespace: string, id: string): Promise<boolean>;
+  compatDeleteSkillVersion(params: {
+    skillNamespace: string;
+    versionNamespace: string;
+    skillId: string;
+    versionId: string;
+    now: string;
+  }): Promise<
+    | { status: "deleted"; version: Record<string, unknown>; skill: Record<string, unknown> }
+    | { status: "not_found" }
+    | { status: "last_version" }
+  >;
 };
 
 /** What the skill routes need from a facade request. */
@@ -445,15 +457,42 @@ export function mountSkillRoutes<X>(
     const raw = c.req.param("version") ?? "";
     if (raw === "latest") throw notFound("Skill version", raw);
     const version = await loadVersion(d, skill, raw);
-    const newest = await newestVersion(d, String(skill.skill.id), 2);
-    if (newest.length < 2) {
+    // The minimum count, the delete and moving `latest` are one TenantDO transaction: two concurrent deletes of a
+    // skill's two versions are one success and one refusal, never a skill with no version (#1447).
+    let result: Awaited<ReturnType<Tenant["compatDeleteSkillVersion"]>>;
+    try {
+      result = await d.tenant.compatDeleteSkillVersion({
+        skillNamespace: NS_SKILL,
+        versionNamespace: NS_SKILL_VERSION,
+        skillId: String(skill.skill.id),
+        versionId: String(version.version.id),
+        now: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (isMissingRpcMethod(err, "compatDeleteSkillVersion")) {
+        // The account's object still runs code from before this method (deferred updates, up to a day). The old
+        // two-step delete is the race this method closes, so it is not used: nothing was changed.
+        throw new CompatError(503, "overloaded_error", "Deleting a skill version isn't available on this account for a short while (an update is rolling out); nothing was changed. Retry shortly");
+      }
+      throw err;
+    }
+    if (result.status === "not_found") throw notFound("Skill version", raw);
+    if (result.status === "last_version") {
       throw invalid("A skill must keep at least one version: upload a replacement version first, or delete the skill");
     }
-    await deleteVersionDoc(d, version);
-    if (skill.skill.latest_version_id === version.version.id) {
-      const [next] = await newestVersion(d, String(skill.skill.id), 1);
-      skill.skill = { ...skill.skill, latest_version_id: next!.version.id, updated_at: new Date().toISOString() };
-      await d.tenant.compatPut(NS_SKILL, String(skill.skill.id), skill);
+    // The version is gone from the facade; its files are removed now. A failure is reported, not ignored: the version
+    // stays deleted and its camelRun skill can be removed with DELETE /v2/skills/<slug>.
+    const slug = String((result.version as VersionDoc).slug);
+    try {
+      await d.v2("DELETE", `/v2/skills/${slug}`);
+    } catch (err) {
+      if (!(err instanceof CompatError && err.status === 404)) {
+        throw new CompatError(
+          500,
+          "api_error",
+          `Skill version '${String(version.version.id)}' was deleted, but its files (camelRun skill '${slug}') could not be removed: ${err instanceof Error ? err.message : String(err)}. Remove them with DELETE /v2/skills/${slug}`,
+        );
+      }
     }
     return c.json({ id: version.version.id, type: "skill_version_deleted" });
   }));

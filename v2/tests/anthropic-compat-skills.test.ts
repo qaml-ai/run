@@ -298,6 +298,31 @@ describe("Managed Agents compatibility: Skills API", () => {
     await assert.rejects(client.beta.sessions.create({ agent: latest.id, environment_id: envId }), isStatus(Anthropic.NotFoundError, /Skill/));
   });
 
+  it("deleting every version of a skill at once leaves exactly one, readable through latest (#1447)", async () => {
+    for (let round = 0; round < 2; round++) {
+      const name = `race-${round}`;
+      const skill = await client.skills.create({ files: [await file(skillMd(name, "Race", "V0"), "SKILL.md")] });
+      const ids = [skill.latest_version_id];
+      for (let i = 1; i < 8; i++) {
+        ids.push((await client.skills.versions.create(skill.id, { files: [await file(skillMd(name, "Race", `V${i}`), "SKILL.md")] })).id);
+      }
+      const results = await Promise.allSettled(ids.map((id) => client.skills.versions.delete(id, { skill_id: skill.id })));
+      const summary = JSON.stringify(results.map((r) => (r.status === "rejected" ? String(r.reason) : r.value.id)));
+      const refused = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      // Every delete but one succeeds; the one left is refused as the skill's last version.
+      assert.equal(refused.length, 1, summary);
+      assert.ok(refused[0]!.reason instanceof Anthropic.BadRequestError && /at least one version/.test(refused[0]!.reason.message), summary);
+      const survivor = ids[results.indexOf(refused[0]!)]!;
+      assert.equal((await client.skills.retrieve(skill.id)).latest_version_id, survivor);
+      assert.equal((await client.skills.versions.retrieve("latest", { skill_id: skill.id })).id, survivor);
+      assert.deepEqual((await client.skills.versions.list(skill.id)).data.map((v) => v.id), [survivor]);
+      assert.equal((await v2("GET", `/v2/skills/cma/${name}/${survivor}`)).status, 200);
+      for (const id of ids.filter((v) => v !== survivor)) {
+        assert.equal((await v2("GET", `/v2/skills/cma/${name}/${id}`)).status, 404, "a deleted version's files are removed");
+      }
+    }
+  });
+
   it("keeps agents that reference a camelRun skill slug working, unpinned only", async () => {
     assert.equal((await v2("PUT", "/v2/skills/team/style", { description: "Team style", markdown: "# Team style" })).status, 200);
     const agent = await client.beta.agents.create({ name: "raw", model: "mock/echo", skills: [{ type: "custom", skill_id: "team/style" }] });

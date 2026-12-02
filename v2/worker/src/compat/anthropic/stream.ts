@@ -37,7 +37,8 @@ import {
   type LoggedEvent,
   type MessageIdScheme,
   type PendingInput,
-  toolClassifier,
+  revisionClassifier,
+  type ToolRevision,
 } from "./mapping.ts";
 import { attributeOutcomeRun } from "./outcomes.ts";
 
@@ -51,6 +52,8 @@ export interface StreamSessionState {
 export interface StreamSessionDoc {
   logged: LoggedEvent[];
   agent: Json;
+  /** The tools earlier messages ran under (`ToolRevision`). */
+  toolRevisions?: ToolRevision[];
   /** A multiagent session's roster and its agent's `children` rows (`buildSessionEvents`). */
   roster?: SessionRosterEntry[];
   children?: ChildRow[];
@@ -122,6 +125,7 @@ export class SessionEventCursor {
       pending: state.pending,
       logged: opts.doc.logged,
       agent: opts.doc.agent,
+      toolRevisions: opts.doc.toolRevisions,
       sessionId: opts.sessionId,
       sinceMs: 0,
       tail,
@@ -155,6 +159,7 @@ export class SessionEventCursor {
       pending: state.pending,
       logged: doc.logged,
       agent: doc.agent,
+      toolRevisions: doc.toolRevisions,
       sessionId: this.opts.sessionId,
       sinceMs: this.opts.sinceMs,
       tail: this.tail,
@@ -167,9 +172,10 @@ export class SessionEventCursor {
     const unconfirmed = new Set<string>();
     const tools = history.messages.filter((m) => m.role === "tool");
     if (tools.length > 0) {
-      const cls = toolClassifier(doc.agent);
+      const clsAt = revisionClassifier(doc.agent, doc.toolRevisions);
       const confirmed = new Set(doc.logged.filter((e) => e.type === "user.tool_confirmation").map((e) => e.tool_use_id));
       for (const m of tools) {
+        const cls = clsAt(m.seq);
         const name = String(m.content.toolName ?? "");
         const call = encodeCallId(String(m.content.toolCallId ?? ""));
         if (cls.customTools.has(name) || !cls.askTools(name) || confirmed.has(`sevt_t${call}`)) continue;

@@ -453,7 +453,11 @@ scoped to the session, as at Anthropic: `GET /v1/files?scope_id=<session id>` li
   **list versions** (newest first, same paging), **retrieve a version** (`latest` resolves to the newest).
 - **Delete** a skill deletes all its versions (and their camelRun skills). Deleting a skill's only version is a 400
   (upload a replacement first, or delete the skill); deleting the latest one moves `latest_version_id` to the newest
-  remaining version.
+  remaining version. The count check, the delete and the move of `latest_version_id` are one TenantDO transaction, so
+  two concurrent deletes of a skill's last two versions are one success and one 400, never a skill without a version.
+  The version's camelRun skill is removed after that commits; if that fails the response is a 500 that names the slug
+  to remove (the version stays deleted). For up to a day after a deploy, an account whose TenantDO still runs older
+  code answers a version delete with `503 overloaded_error` and changes nothing.
 
 camelRun's choices where Anthropic documents nothing, or its store differs:
 
@@ -976,5 +980,14 @@ field).
   session's network and workspace policy are sent again unchanged, and the agent must echo the same policy
   (`lib/sandbox-policy.ts`); a different echo is `503 sandbox_policy_unconfirmed`. MCP URLs pass the same SSRF guard as
   on agent create.
-- An MCP server kept with the same name and URL keeps the `headers` or `auth` added to it through `/v2`.
+- An MCP server kept with the same name and URL keeps the `headers` or `auth` added to it through `/v2`, and its vault
+  binding. The facade reads the stored values from the agent's object (sealed headers are opened for the write and
+  sealed again), never the masked `***` of a `/v2` read. A stored header that can no longer be decrypted refuses the
+  update by name, and nothing is changed.
+- **All or nothing.** The whole update (`title`, `metadata`, `budget` and `agent`) is validated before anything is
+  written, so a refused update (`400`) leaves the native agent and the session as they were.
+- **Earlier events do not change.** Events already in the transcript keep the type, shape and permission they had:
+  a `lookup` custom tool removed by an update still shows its past calls as `agent.custom_tool_use` and
+  `user.custom_tool_result`, with the same ids. The session document keeps, per update, what rendering needs of the
+  replaced tools (custom tool names, MCP server names, approval rules) and the history position they ran up to.
 - The update emits `session.updated` (Events and their ids above).
