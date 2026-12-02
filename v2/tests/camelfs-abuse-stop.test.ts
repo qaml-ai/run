@@ -17,6 +17,7 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
   let dirty = true;
   let snapshots = 0;
   let resumes = 0;
+  let fixtureVmResumes = 0;
   let pauseStatus=200;
   let statsStatus=200;
   let snapshotLost=false;
@@ -36,7 +37,18 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
       const status=req.headers["x-camel-vm-id"]==="live-vm"?200:statsStatus;
       res.statusCode=status; res.end(status===200?JSON.stringify({egressBytes:0}):JSON.stringify({error:{code:status===410?"vm_lost":"not_found",message:"Missing VM"}}));
     }
-    else if (req.url === "/resume") { resumes++; if(holdResume && req.headers["x-camel-vm-id"]==="fixture-vm") { heldResume=res; resumeBlocked?.(); return; } res.end("{}"); }
+    else if (req.url === "/resume") {
+      resumes++;
+      if (req.headers["x-camel-vm-id"] === "fixture-vm") {
+        fixtureVmResumes++;
+        if (holdResume) {
+          heldResume = res;
+          resumeBlocked?.();
+          return;
+        }
+      }
+      res.end("{}");
+    }
     else if (req.url === "/collect_delta" && snapshotLost) {
       res.statusCode=410;
       res.end(JSON.stringify({error:{code:"vm_lost",message:"Checkpoint session is gone"}}));
@@ -227,12 +239,13 @@ test("abuse stop caps retries, preserves data and resumes through operator recov
     await call("reset-vm");
     await call("suspend");
     await call("abuse-stop",503);
-    const beforeExemptResume:number=resumes;
+    // A tenant alarm during suspension can also pause live-vm for recovery.
+    const beforeExemptResume = fixtureVmResumes;
     await call(exemption);
     const exempt=await call<{eligible:boolean}>("tenant-alarm");
     assert.equal(exempt.eligible,false);
     assert.equal((await call<State>("state")).abuse_stop_requested,0,`${exemption} must clear the existing pause before dropping accounting`);
-    assert.equal(resumes,beforeExemptResume+1);
+    assert.equal(fixtureVmResumes, beforeExemptResume + 1, `${exemption} must resume fixture-vm exactly once`);
   }
   const inventory=await call<{done:boolean;skipped:number;objects:Array<{key:string;bytes:number}>}>("pruned-inventory");
   assert.equal(inventory.done,true);
