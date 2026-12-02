@@ -9,7 +9,8 @@
  *
  * - every item is cut to a fixed size with a visible marker before it is summarized;
  * - the items are summarized in chunks that fit the window, each chunk folded into the summary so far;
- * - a chunk the provider still calls too large is retried smaller, on the same model (never another model).
+ * - a chunk the provider still calls too large is retried smaller, on the same model (never another model); an item
+ *   larger than the chunk (one assistant message's tool calls together) is cut to the chunk, so a retry shrinks it too.
  *
  * `capOversizedToolResults` keeps one giant tool output from overflowing the live request (`beforeRequest` hook).
  */
@@ -219,6 +220,8 @@ export interface BoundedSummaryOptions {
   now?: () => number;
   /** Every provider response, for billing and usage (called once per request). */
   onResponse?: (message: AssistantMessage) => void | Promise<void>;
+  /** Before every request, retries included: throws to stop (the run's spend limit). */
+  beforeRequest?: () => void | Promise<void>;
   /** Waits between transient-error retries (tests pass a no-op). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -263,9 +266,12 @@ export async function summarizeBounded(options: BoundedSummaryOptions): Promise<
     for (let i = position; i < items.length; i++) {
       const size = items[i]!.length + 2;
       if (chunk.length > 0 && used + size > room) break;
-      chunk.push(items[i]!);
-      used += size;
+      // An item alone larger than the room is cut to it, so a refused chunk retried at half the size is smaller.
+      const item = size > room ? truncateMiddle(items[i]!, Math.max(1_000, room - 400)) : items[i]!;
+      chunk.push(item);
+      used += item.length + 2;
     }
+    await options.beforeRequest?.();
     const message = await models.completeSimple(
       model,
       {

@@ -1273,6 +1273,49 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   assert.equal(Number((after.starterCreditUsd - later.starterCreditUsd).toFixed(8)), 0.12);
 });
 
+test("a standalone compaction's paid responses each settle once, replays included (#1440)", async t => {
+  const { env, tenant } = await setup(t, 5);
+  const state = objectState(t);
+  const agent = new AgentDO(state.ctx, env);
+  await agent.initAgent({ tenantId: "test", id: "agent", key: "agent", model: STARTER_CREDIT_MODEL });
+  const engine = (agent as unknown as { ensurePiEngine(): { handleBillingUsage(ev: import("../worker/src/pi/extensions.ts").BillingUsageEvent): Promise<void> } }).ensurePiEngine();
+  const [provider, ...rest] = STARTER_CREDIT_MODEL.split("/");
+  // Three chunks of one compaction task: a prefix attempt and two bounded chunks, say.
+  const chunk = (responseIndex: number, costUsd: number, extra: Partial<import("../worker/src/pi/extensions.ts").BillingUsageEvent> = {}) => ({
+    conversationId: 1, taskId: 7, provider: provider!, model: rest.join("/"), inputTokens: 1_000 * (responseIndex + 1),
+    outputTokens: 10 * (responseIndex + 1), cacheReadTokens: 0, costUsd, stopReason: "stop", kind: "compaction" as const,
+    standaloneCompaction: { isByok: false }, responseIndex, ...extra,
+  });
+  const settled: string[] = [];
+  const settleUsage = tenant.settleUsage.bind(tenant);
+  t.mock.method(tenant, "settleUsage", async (input: Parameters<typeof settleUsage>[0]) => {
+    settled.push(input.refId);
+    return settleUsage(input);
+  });
+  const pending = t.mock.method(tenant, "owePendingCost", async () => ({ ok: true }));
+  const before = await tenant.getBillingSummary();
+  const events = [chunk(0, 0.01), chunk(1, 0.02), chunk(2, 0.04)];
+  for (const ev of events) await engine.handleBillingUsage(ev);
+  await state.drain();
+  // Delivery and the hook replayed: nothing more is charged or counted.
+  for (const ev of events) await engine.handleBillingUsage(ev);
+  await state.drain();
+  const after = await tenant.getBillingSummary();
+  assert.equal(Number((after.monthSpendUsd - before.monthSpendUsd).toFixed(8)), 0.07);
+  const usage = (await tenant.getUsageDays(1)).filter((row) => row.model === STARTER_CREDIT_MODEL);
+  assert.equal(usage.reduce((n, row) => n + row.input, 0), 6_000);
+  assert.equal(usage.reduce((n, row) => n + row.output, 0), 60);
+  assert.equal(Number(usage.reduce((n, row) => n + row.cost, 0).toFixed(8)), 0.07);
+  assert.deepEqual([...new Set(settled)].sort(), ["compaction:agent:7", "compaction:agent:7:1", "compaction:agent:7:2"], "the first keeps the id a task's only response always had");
+
+  // Costs OpenRouter reports later: each response is owed on its own.
+  for (const i of [0, 1, 2]) await engine.handleBillingUsage(chunk(i, 0, { taskId: 8, costPending: { generationId: `gen-${i}` } }));
+  await state.drain();
+  assert.deepEqual(pending.mock.calls.map((call) => [call.arguments[0]!.refId, call.arguments[0]!.generationId]).sort(), [
+    ["cost:agent:compaction:8", "gen-0"], ["cost:agent:compaction:8:1", "gen-1"], ["cost:agent:compaction:8:2", "gen-2"],
+  ]);
+});
+
 test("standalone compaction settles the Terra request and its original key after a model PATCH", async t => {
   for (const byok of [false, true]) {
     await t.test(byok ? "scoped Terra" : "platform Terra", async t => {

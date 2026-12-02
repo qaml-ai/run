@@ -36,7 +36,7 @@ import {
   summarizeBounded,
   toolResultCharCap,
 } from "../worker/src/pi/bounded-compaction.ts";
-import { createCamelRunBillingExtension } from "../worker/src/pi/extensions.ts";
+import { createCamelRunBillingExtension, type CamelRunBillingExtensionOptions } from "../worker/src/pi/extensions.ts";
 import { importLegacyTranscriptToPi } from "../worker/src/pi/migrate.ts";
 import { compactReserveTokens } from "../worker/src/pi/models.ts";
 import type { StoredMessage } from "../worker/src/types.ts";
@@ -97,7 +97,7 @@ function stream(msg: AssistantMessage) {
 
 interface Call { kind: "summary" | "prefix" | "generation"; tokens: number; overflow: boolean; context: TranscriptContext }
 
-function fixture() {
+function fixture(opts: { summaryStop?: "length"; billing?: CamelRunBillingExtensionOptions } = {}) {
   const calls: Call[] = [];
   const respond = (context: TranscriptContext): AssistantMessage => {
     const msgs = context.messages as Message[];
@@ -112,6 +112,7 @@ function fixture() {
     const overflow = tokens > WINDOW;
     calls.push({ kind, tokens, overflow, context });
     if (overflow) return reply([], "error", 0, OVERFLOW);
+    if (kind === "summary" && opts.summaryStop) return reply([{ type: "text", text: "## Goal\nCut off" }], opts.summaryStop, tokens);
     if (kind !== "generation") return reply([{ type: "text", text: `## Goal\nSummary #${calls.length} keeps ORDER-7731.` }], "stop", tokens);
     if (last?.role === "user" && text(last.content).includes("DUMP-PLEASE")) {
       return reply([{ type: "toolCall", id: "call_dump", name: "dump", arguments: { table: "orders" } }], "toolUse", tokens);
@@ -142,7 +143,7 @@ function fixture() {
   }) as unknown as ToolRegistration;
   const registry = createRegistry();
   registry.install(defineExtension({ name: "test-tools", tools: [dump] }));
-  registry.install(createCamelRunBillingExtension({}));
+  registry.install(createCamelRunBillingExtension(opts.billing ?? {}));
   return { calls, models, registry, dump };
 }
 
@@ -262,4 +263,95 @@ test("summarizeBounded halves a refused chunk on the same model and never change
   assert.ok(out.chunks > 1);
   assert.ok(refusals > 0);
   assert.deepEqual([...new Set(seen)], ["testprov/gpt-window-test"]);
+});
+
+async function importLongThread(fx: ReturnType<typeof fixture>, t: { after(fn: () => unknown): void }) {
+  const harness = await openHarness(fx);
+  t.after(() => harness.close(BG));
+  const conv = await harness.root(BG, {
+    agent: { model: { provider: "testprov", modelId: MODEL.id }, instructions: "Be precise." },
+    init: async (tx, id) => {
+      await importLegacyTranscriptToPi(tx, id, null, longThread(), { provider: "testprov", modelId: MODEL.id });
+    },
+  });
+  return conv;
+}
+
+/** A request of the bounded summarizer (one chunk), not pi's own single request over the whole history. */
+const isChunk = (c: Call) => text((c.context.messages as Message[]).at(-1)?.content).includes("<conversation part=");
+
+test("one tool-call group larger than a chunk is cut, so an overflow retry shrinks the request (#1440)", async () => {
+  const sizes: number[] = [];
+  const models = {
+    async completeSimple(_model: Model<Api>, context: TranscriptContext) {
+      const chars = JSON.stringify(context.messages).length;
+      sizes.push(chars);
+      if (chars / 1.2 > WINDOW) return reply([], "error", 0, OVERFLOW); // very dense text
+      return reply([{ type: "text", text: "## Goal\nok" }], "stop", Math.ceil(chars / 1.2));
+    },
+  };
+  // One assistant message with 400 tool calls: one summary item of ~800,000 characters, over twice the first chunk.
+  const calls = Array.from({ length: 400 }, (_, i) => ({ type: "toolCall" as const, id: `c${i}`, name: "write", arguments: { body: "ç".repeat(1_900) } }));
+  const messages: Message[] = [reply(calls, "toolUse", 0)];
+  const out = await summarizeBounded({ models: models as never, model: MODEL, messages, sleep: async () => {} });
+  assert.equal(out.chunks, 1);
+  assert.ok(sizes.length >= 2, "refused at least once");
+  for (let i = 1; i < sizes.length; i++) assert.ok(sizes[i]! < sizes[i - 1]!, `each retry is smaller: ${sizes.join(", ")}`);
+  assert.ok(sizes.at(-1)! / 1.2 <= WINDOW);
+});
+
+test("summarizeBounded checks before every request, retries included, and stops when told to", async () => {
+  let requests = 0;
+  let checks = 0;
+  const models = {
+    async completeSimple() {
+      requests++;
+      return reply([], "error", 0, OVERFLOW);
+    },
+  };
+  const messages: Message[] = Array.from({ length: 20 }, (_, i) => ({ role: "user", content: `${i} ${"x".repeat(10_000)}`, timestamp: i }));
+  await assert.rejects(
+    summarizeBounded({
+      models: models as never, model: MODEL, messages, sleep: async () => {},
+      beforeRequest: () => {
+        checks++;
+        if (requests > 0) throw new Error("limit reached");
+      },
+    }),
+    /limit reached/,
+  );
+  assert.equal(requests, 1, "the refused chunk is not retried once the check fails");
+  assert.equal(checks, 2);
+});
+
+test("a bounded summary that hits the output limit declines and never sends pi's whole-history request (#1440)", async (t) => {
+  const failures: Array<{ reason: string; message: string }> = [];
+  const fx = fixture({ summaryStop: "length", billing: { onCompactionFailed: (ev) => failures.push(ev) } });
+  const conv = await importLongThread(fx, t);
+  await (await conv.submit({ type: "input", content: "What should we do next about ORDER-7731?" }, BG)).wait(BG).catch(() => {});
+  const summaries = fx.calls.filter((c) => c.kind === "summary");
+  assert.ok(summaries.length > 0);
+  assert.deepEqual(summaries.filter((c) => !isChunk(c)).map((c) => c.tokens), [], "pi's own summarizer never ran");
+  assert.ok(failures.length > 0);
+  assert.ok(failures.every((f) => f.reason === "summary_failed" && /token limit/.test(f.message)), JSON.stringify(failures));
+});
+
+test("a compaction stops at the run's spend limit before its next request, a retry included (#1440)", async (t) => {
+  const failures: Array<{ reason: string }> = [];
+  let fx!: ReturnType<typeof fixture>;
+  // $0.01 of headroom; every summary request is metered at $0.02.
+  fx = fixture({
+    billing: {
+      getSpendLimitUsd: () => 0.01,
+      getSpentUsd: () => fx.calls.filter((c) => c.kind === "summary").length * 0.02,
+      onCompactionFailed: (ev) => failures.push(ev),
+    },
+  });
+  const conv = await importLongThread(fx, t);
+  await (await conv.submit({ type: "input", content: "What should we do next about ORDER-7731?" }, BG)).wait(BG).catch(() => {});
+  const summaries = fx.calls.filter((c) => c.kind === "summary");
+  // The first chunk is refused as too large, which would retry at half the size: the limit stops it first.
+  assert.equal(summaries.length, 1, `one summary request: ${JSON.stringify(summaries.map((c) => [c.tokens, c.overflow]))}`);
+  assert.equal(summaries[0]!.overflow, true);
+  assert.deepEqual(failures.map((f) => f.reason), ["spend_limit_exceeded"]);
 });
