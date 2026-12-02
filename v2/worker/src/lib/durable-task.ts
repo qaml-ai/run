@@ -33,6 +33,7 @@ export const DURABLE_TASKS = {
   camelfs_base: "CAMELFS_BASE_WORKFLOW",
   /** A sandbox environment's build on the base snapshot (CAMELFS_BASE=snapshot only). */
   camelfs_environment: "CAMELFS_ENV_WORKFLOW",
+  openai_automation: "OPENAI_AUTOMATION_WORKFLOW",
 } as const;
 export type DurableTaskName = keyof typeof DURABLE_TASKS;
 

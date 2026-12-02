@@ -20,6 +20,7 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-do.ts";
+import { durableTask, durableTaskEngine, durableTaskId } from "../../lib/durable-task.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
 import { CompatError } from "../anthropic/errors.ts";
@@ -1263,6 +1264,8 @@ async function deliverNewSession(
   internal: InternalFetch,
   d: AutomationDoc,
   invocationId: string,
+  /** Throw `AutomationDeliveryRetry` on a 429 or 5xx instead of answering it as the outcome (the Workflow retries). */
+  retryable = false,
 ): Promise<{ status: "completed" | "failed"; session_id: string | null; error: Json | null }> {
   const { keySealed, requestSealed, origin } = d.camel;
   if (!keySealed || !requestSealed || !origin) {
@@ -1287,6 +1290,9 @@ async function deliverNewSession(
     parsed = null;
   }
   if (res.ok && typeof parsed?.id === "string") return { status: "completed", session_id: parsed.id, error: null };
+  if (retryable && (res.status === 429 || res.status >= 500)) {
+    throw new AutomationDeliveryRetry(`Session creation returned HTTP ${res.status}; retrying`);
+  }
   if (res.status === 401) {
     return {
       status: "failed",
@@ -1302,54 +1308,93 @@ async function deliverNewSession(
   };
 }
 
+/** The params of one occurrence's `OpenAIAutomationWorkflow` (`automation-workflow.ts`). */
+export interface AutomationOccurrence {
+  v: 1;
+  tenantId: string;
+  automationId: string;
+  dueAt: number;
+}
+
+/** A session-creation answer worth retrying (the Workflow step retries it; anything else is the invocation's outcome). */
+export class AutomationDeliveryRetry extends Error {}
+
 /**
- * The facade timer of a `new_session` automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts): record the
- * occurrence's invocation, create its session, and say when the automation fires next.
+ * The facade timer of a `new_session` automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts). The
+ * alarm does no delivery itself: it starts the occurrence's Workflow, `auto-<tenant>-<automation>-<dueAt>`, whose
+ * instance id makes the occurrence run exactly once (a retried alarm finds `instance.already_exists`), and says when
+ * the automation fires next. Without a Workflow binding this throws `503 workflows_not_configured`, and the alarm
+ * retries; nothing is delivered inline.
  */
-export async function fireOpenAIAutomation(
-  env: Env,
-  exec: ExecutionContext,
-  internal: InternalFetch,
-  tenantId: string,
-  id: string,
-  dueAt: number,
-): Promise<number | null> {
-  const tenant = getTenantStub(env, tenantId);
-  const load = async () => (await tenant.compatGet(NS_AUTOMATION, id)) as AutomationDoc | null;
-  const d = await load();
+export async function fireOpenAIAutomation(env: Env, tenantId: string, id: string, dueAt: number): Promise<number | null> {
+  const task = durableTask<AutomationOccurrence>(env, "openai_automation");
+  const d = (await getTenantStub(env, tenantId).compatGet(NS_AUTOMATION, id)) as AutomationDoc | null;
   if (!d || d.automation.status !== "active" || (d.automation.target as Json).type !== "new_session") return null;
   const next = nextOccurrence(d.automation, Math.max(Date.now(), dueAt));
-  const invId = await scheduledInvocationId(id, dueAt);
-  if (d.invocations.some((i) => i.id === invId)) return next;
-  const snapshot = structuredClone(d.automation);
+  await task.start(await automationOccurrenceId(tenantId, id, dueAt), { v: 1, tenantId, automationId: id, dueAt });
+  // A one-time automation's single occurrence is the Workflow's now: it marks the automation completed.
+  return d.automation.type === "once" ? null : next;
+}
+
+export const automationOccurrenceId = (tenantId: string, automationId: string, dueAt: number) =>
+  durableTaskId("auto", tenantId, automationId, dueAt);
+
+/** Workflow step 1: the occurrence's invocation, recorded `queued` once. Null: nothing to deliver (gone or paused). */
+export async function recordAutomationQueued(env: Env, o: AutomationOccurrence): Promise<{ v: 1; invocationId: string | null }> {
+  const tenant = getTenantStub(env, o.tenantId);
+  const d = (await tenant.compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
+  if (!d || d.automation.status !== "active" || (d.automation.target as Json).type !== "new_session") return { v: 1, invocationId: null };
+  const invId = await scheduledInvocationId(o.automationId, o.dueAt);
+  if (d.invocations.some((i) => i.id === invId)) return { v: 1, invocationId: invId };
   const inv: Json = {
     id: invId,
     object: "agent.automation.invocation",
-    automation_id: id,
+    automation_id: o.automationId,
     created_at: nowSec(),
     error: null,
-    scheduled_at: Math.floor(dueAt / 1000),
+    scheduled_at: Math.floor(o.dueAt / 1000),
     session_id: null,
     skip_reason: null,
-    source: { type: "automation", automation: snapshot },
+    source: { type: "automation", automation: structuredClone(d.automation) },
     status: "queued",
   };
   d.invocations = [...d.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
-  await tenant.compatPut(NS_AUTOMATION, id, d, null);
-  let outcome: Awaited<ReturnType<typeof deliverNewSession>>;
-  try {
-    outcome = await deliverNewSession(env, exec, internal, d, invId);
-  } catch (err) {
-    outcome = { status: "failed", session_id: null, error: { code: "delivery_failed", message: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500) } };
-  }
+  await tenant.compatPut(NS_AUTOMATION, o.automationId, d, null);
+  return { v: 1, invocationId: invId };
+}
+
+/**
+ * Workflow step 2: creates the session from the saved request and starts its run (`POST /agents/sessions` with the
+ * request's input), idempotent by the invocation id. Throws `AutomationDeliveryRetry` on a 429 or 5xx, for the step to
+ * retry; any other answer is the outcome.
+ */
+export async function deliverAutomationSession(
+  env: Env,
+  exec: ExecutionContext,
+  internal: InternalFetch,
+  o: AutomationOccurrence,
+  invocationId: string,
+): Promise<{ v: 1; status: "completed" | "failed"; session_id: string | null; error: Json | null }> {
+  const d = (await getTenantStub(env, o.tenantId).compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
+  if (!d) return { v: 1, status: "failed", session_id: null, error: { code: "automation_deleted", message: "The automation was deleted before it ran." } };
+  return { v: 1, ...(await deliverNewSession(env, exec, internal, d, invocationId, true)) };
+}
+
+/** Workflow step 3: the invocation's outcome, and a one-time automation completed. */
+export async function recordAutomationOutcome(
+  env: Env,
+  o: AutomationOccurrence,
+  invocationId: string,
+  outcome: { status: "completed" | "failed"; session_id: string | null; error: Json | null },
+): Promise<{ v: 1; recorded: boolean }> {
+  const tenant = getTenantStub(env, o.tenantId);
   // Read again: an update, pause or manual invocation may have landed while the session was being created.
-  const latest = (await load()) ?? null;
-  if (!latest) return null;
-  latest.invocations = latest.invocations.some((i) => i.id === invId) ? latest.invocations : [...latest.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
-  latest.invocations = latest.invocations.map((i) => (i.id === invId ? { ...i, ...outcome } : i));
-  if (latest.automation.type === "once" && Number(latest.automation.run_at) * 1000 === dueAt) latest.automation.status = "completed";
-  await tenant.compatPut(NS_AUTOMATION, id, latest, null);
-  return latest.automation.status === "completed" ? null : next;
+  const latest = (await tenant.compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
+  if (!latest) return { v: 1, recorded: false };
+  latest.invocations = latest.invocations.map((i) => (i.id === invocationId ? { ...i, ...outcome } : i));
+  if (latest.automation.type === "once" && Number(latest.automation.run_at) * 1000 === o.dueAt) latest.automation.status = "completed";
+  await tenant.compatPut(NS_AUTOMATION, o.automationId, latest, null);
+  return { v: 1, recorded: true };
 }
 
 // ---- Session creation, the hot path ----
@@ -2090,6 +2135,10 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   const arm = async (ctx: Ctx, d: AutomationDoc) => {
     const active = d.automation.status === "active";
     if (isNewSession(d)) {
+      // Each occurrence runs as a Workflow; a deployment without one refuses the automation rather than never firing it.
+      if (active && durableTaskEngine(ctx.env, "openai_automation") === "not_configured") {
+        throw new OpenAICompatError(503, "server_error", "new_session automations need Workflows, which this deployment does not have (OPENAI_AUTOMATION_WORKFLOW).", "workflows_not_configured");
+      }
       await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
       return;
     }

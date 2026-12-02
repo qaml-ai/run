@@ -91,6 +91,8 @@ export interface Env {
   AGENT_DO: DurableObjectNamespace<AgentDO>;
   /** Agent deletion (agent-deletion.ts), a Cloudflare Workflow. Absent: deletion is refused with 503 workflows_not_configured. */
   AGENT_DELETION_WORKFLOW?: Workflow<import("./agent-deletion.ts").AgentDeletionParams>;
+  /** One occurrence of an OpenAI Agents new_session automation (compat/openai/automation-workflow.ts), a Cloudflare Workflow. */
+  OPENAI_AUTOMATION_WORKFLOW?: Workflow<import("./compat/openai/routes.ts").AutomationOccurrence>;
   /**
    * Which engine runs durable tasks (lib/durable-task.ts): `cloudflare_workflows` (the *_WORKFLOW bindings) or
    * `durable_object` (DURABLE_TASK_DO). Required: unset or unknown, every durable task answers a named 503.

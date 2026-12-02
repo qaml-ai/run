@@ -71,6 +71,9 @@ export { DurableTaskDO } from "../worker/src/lib/durable-task-do.ts";
 export class AgentDeletionWorkflow extends runtime.AgentDeletionWorkflow {
   constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+export class OpenAIAutomationWorkflow extends runtime.OpenAIAutomationWorkflow {
+  constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
 export { BrowserShimSessionDO } from "./browser-sessions.ts";

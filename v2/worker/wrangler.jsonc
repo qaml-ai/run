@@ -38,7 +38,9 @@
   "workflows": [
     { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-worker-v2-ops-rollup", "class_name": "OpsRollupWorkflow" },
     // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
-    { "name": "camelrun-worker-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }
+    { "name": "camelrun-worker-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" },
+    // One occurrence of an OpenAI Agents new_session automation (worker/src/compat/openai/automation-workflow.ts).
+    { "name": "camelrun-worker-v2-openai-automation", "binding": "OPENAI_AUTOMATION_WORKFLOW", "class_name": "OpenAIAutomationWorkflow" }
   ],
   "r2_buckets": [
     {
