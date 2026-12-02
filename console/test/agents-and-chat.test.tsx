@@ -84,13 +84,13 @@ describe("v2 agents & streaming chat", () => {
     expect(names).toEqual(["queue-worker", "digest-writer", "queue-reviewer"]);
   });
 
-  it("says Not running for an agent that isn't running and links a definition to its edit sheet", async () => {
+  it("says Idle for an agent that isn't running and links a definition to its edit sheet", async () => {
     stubAgentList();
     render(<AgentsPage />);
 
     const recent = within(await screen.findByRole("row", { name: /digest-writer/ }));
     // Once in the Status column, once by the name for phones.
-    expect(recent.getAllByText("Not running")).toHaveLength(2);
+    expect(recent.getAllByText("Idle")).toHaveLength(2);
     expect(recent.getByRole("link", { name: "digest" }).getAttribute("href")).toBe("/console/definitions?edit=digest");
     // No definition: a muted dash, read as "None".
     expect(within(screen.getByRole("row", { name: /queue-reviewer/ })).getByText("None")).toBeTruthy();
@@ -320,7 +320,7 @@ describe("agents list: each agent's latest run", () => {
   const names = () => [...document.querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
   const statusCell = (key: string) => within(screen.getByRole("row", { name: new RegExp(key) })).getAllByRole("cell")[1];
 
-  it("reads each agent's latest run: badges for what needs you or runs, Idle when done, Not running before any report", async () => {
+  it("reads each agent's latest run: badges for what needs you or runs, Idle when done or before any report", async () => {
     stubRuns();
     render(<AgentsPage />);
     await screen.findByRole("row", { name: /digest-writer/ });
@@ -333,7 +333,7 @@ describe("agents list: each agent's latest run", () => {
     expect(within(statusCell("invoice-bot")).getByText("Failed").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("destructive");
     expect(within(statusCell("invoice-bot")).getByText(/^Model error ·/)).toBeTruthy();
     expect(within(statusCell("digest-writer")).getByText("Idle").getAttribute("data-slot")).toBe("status-text");
-    expect(within(statusCell("fresh-agent")).getByText("Not running")).toBeTruthy();
+    expect(within(statusCell("fresh-agent")).getByText("Idle")).toBeTruthy();
     expect(within(statusCell("support-triage")).getByText("Idle")).toBeTruthy();
   });
 
@@ -385,13 +385,13 @@ describe("agents list: each agent's latest run", () => {
     expect(await screen.findByText("Nothing needs you")).toBeTruthy();
   });
 
-  it("keeps Not running for every agent while the server can't report runs yet", async () => {
+  it("says Idle for every agent that isn't running while the server can't report runs yet", async () => {
     stubRuns(agents.map(({ latestRun: _latest, failedRuns24h: _failed, needsInput: _needs, ...rest }) => rest), undefined);
     render(<AgentsPage />);
 
     await screen.findByRole("row", { name: /digest-writer/ });
     // The phone line repeats the state, so each row says it twice in the DOM.
-    expect(within(statusCell("digest-writer")).getByText("Not running")).toBeTruthy();
+    expect(within(statusCell("digest-writer")).getByText("Idle")).toBeTruthy();
     expect(screen.queryByRole("status")).toBeNull();
     // It can't know what needs you, so it doesn't offer to show it.
     const filter = within(screen.getByRole("group", { name: "Show" }));

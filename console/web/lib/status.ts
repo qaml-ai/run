@@ -3,7 +3,7 @@ import type { AgentDetail, AgentSummary, RunStatus } from "@/lib/api";
 /**
  * The console's one status vocabulary (console/DESIGN.md). A badge appears only for a state that is live or needs
  * the reader: Running, Needs input, Failed, Queued, and plan names. Normal states are muted plain text, never a badge
- * and never a blank cell: an agent is "Idle" (in lists, "Not running"), a finished run "Done", a cancelled one "Stopped" (`Status` draws both
+ * and never a blank cell: an agent is "Idle", a finished run "Done", a cancelled one "Stopped" (`Status` draws both
  * kinds). One word per state: "Running", never "Working" or "busy".
  */
 export type StatusTone = "live" | "attention" | "destructive" | "outline";
@@ -21,15 +21,15 @@ export const STATUS = {
   failed: { tone: "destructive", label: "Failed" },
   queued: { tone: "outline", label: "Queued" },
   idle: { tone: null, label: "Idle" },
-  notRunning: { tone: null, label: "Not running" },
   completed: { tone: null, label: "Done" },
   stopped: { tone: null, label: "Stopped" },
 } as const satisfies Record<string, StatusDisplay>;
 
 /**
- * An agent's state, what needs the reader first: Needs input, then Running, then Failed (its latest run failed), then
- * Idle (its latest run finished or was stopped). On its own page the agent knows its status. In lists, an agent that
- * hasn't reported a run yet (it reports from its next run on) says "Not running": "Idle" would claim all is well.
+ * An agent's state, what needs the reader first: Needs input, then Running, then Failed (its latest run failed), else
+ * Idle: its latest run finished or was stopped, or it has no run to report (never run, or not since the update that
+ * added reports). Idle claims nothing about a run; lists' "Last run" says "–" when there's none. One word, as on the
+ * agent's own page.
  */
 export function agentStatus(
   agent: Pick<AgentSummary, "running" | "latestRun"> | Pick<AgentDetail, "status">,
@@ -39,7 +39,7 @@ export function agentStatus(
   if (latest === "input_required") return STATUS.needsInput;
   if (agent.running || latest === "running") return STATUS.running;
   if (latest === "failed") return STATUS.failed;
-  return latest ? STATUS.idle : STATUS.notRunning;
+  return STATUS.idle;
 }
 
 /** Waiting on a person, or its latest run failed: what the Agents list's "Needs you" shows. */
