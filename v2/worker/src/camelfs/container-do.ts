@@ -646,9 +646,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
             await res.body?.cancel().catch(() => {});
             return;
           }
-          lastErr = res.ok ? "daemon authentication protocol is missing" : `HTTP ${res.status}`;
           await res.body?.cancel().catch(() => {});
+          if (res.ok) {
+            // The daemon is up but speaks another protocol (an image older or newer than this Worker): waiting cannot
+            // fix that, so the start fails now, naming both versions.
+            throw new ApiError(
+              502,
+              "daemon_protocol_mismatch",
+              `camelfs-cf-containerd answered protocol ${res.headers.get("X-Camelfs-Daemon-Protocol") ?? "none"}; this Worker needs ${DAEMON_PROTOCOL}`,
+            );
+          }
+          lastErr = `HTTP ${res.status}`;
         } catch (err) {
+          if (err instanceof ApiError && err.code === "daemon_protocol_mismatch") throw err;
           lastErr = err instanceof Error ? err.message : String(err);
         }
         await new Promise((r) => setTimeout(r, 50));

@@ -345,6 +345,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   private readonly resuming = new Set<string>();
+  /** VMs whose image predates the delta in /exec, logged once each (camelfs_exec_collect_fallback). */
+  private readonly collectFallbackLogged = new Set<string>();
   /**
    * A VM boot leases the ref at its head and mounts that commit. A write (or restore) that committed while the mount
    * was in flight saw no running VM to sync into, so the new VM lacked its file (a file tool racing the run-start
@@ -2382,6 +2384,12 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const collectAt = Date.now();
     if (!req.commit?.skip) {
       try {
+        if (collect && !execOut.delta && !this.collectFallbackLogged.has(vmId)) {
+          // Rollout only: an image from before /exec returned the delta. Remove with the /collect_delta first chunk once
+          // production runs the new image.
+          this.collectFallbackLogged.add(vmId);
+          console.warn(JSON.stringify({ event: "camelfs_exec_collect_fallback", vmId }));
+        }
         staged = await this.collectWorkspaceDelta(vmId, false, execOut.delta);
         if (staged.updates.length > 0) {
           const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
