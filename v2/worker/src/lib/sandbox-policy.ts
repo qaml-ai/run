@@ -10,17 +10,21 @@
  */
 import { ApiError } from "../types.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
-import { workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
+import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 /**
- * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`, 2 = `sandbox` (environments), 3 = `workspace.sessionDir`. The Worker asks the agent's object
- * (`sandboxPolicySupport`) before writing a config that carries a policy, so an object still on older code (which has
- * no such method) is refused before anything is stored, rather than storing a weaker config that could run.
+ * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`, 2 = `sandbox` (environments),
+ * 3 = `workspace.sessionDir`, 4 = a read-only `workspace` is also the agent's holder policy in its lineage
+ * (`setHolderAccess`), so writes as the agent outside its VM are refused there too. The Worker asks the agent's object
+ * (`sandboxPolicySupport`) before writing a config that carries a policy, on a direct create or update and on a
+ * delegated child's, so an object still on older code (with no such method, or a lower version) is refused before
+ * anything is stored, rather than storing a weaker config that could run.
  */
-export const SANDBOX_POLICY_VERSION = 3;
+export const SANDBOX_POLICY_VERSION = 4;
 
 /** The oldest AgentDO policy version that stores a config with this workspace policy and environment. */
 export function requiredSandboxPolicyVersion(access: WorkspaceAccess | null | undefined, sandbox?: unknown): number {
+  if (isRestricted(access ?? undefined)) return 4;
   if (access?.sessionDir) return 3;
   return sandbox ? 2 : 1;
 }
