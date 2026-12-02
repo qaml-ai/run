@@ -11,6 +11,7 @@ import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
+import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "./lib/compat-timers.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
@@ -584,7 +585,9 @@ function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConf
  */
 export const TENANT_ABUSE_JOB = "tenant:abuse";
 export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
-export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB] as const;
+/** The facade timers (`compat_timers`, `lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations. */
+export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
+export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB] as const;
 export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number];
 /** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
 const TENANT_JOB_RETRY_MS = 60_000;
@@ -693,6 +696,13 @@ export class TenantDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS compat_docs_by_created ON compat_docs (namespace, created_at, id);
       CREATE INDEX IF NOT EXISTS compat_docs_by_parent ON compat_docs (namespace, parent, created_at, id);
+      CREATE TABLE IF NOT EXISTS compat_timers (
+        namespace TEXT NOT NULL,
+        id TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        PRIMARY KEY (namespace, id)
+      );
+      CREATE INDEX IF NOT EXISTS compat_timers_by_due ON compat_timers (due_at);
       CREATE TABLE IF NOT EXISTS skills (
         slug TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -1625,6 +1635,7 @@ export class TenantDO extends DurableObject<Env> {
     try {
       if(id===TENANT_ABUSE_JOB) next=await this.abuseAlarm();
       else if(id===TENANT_PENDING_COSTS_JOB) next=await this.resolvePendingCosts();
+      else if(id===TENANT_COMPAT_TIMERS_JOB) next=await this.fireCompatTimers();
       else {
         console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
         next=null;
@@ -1638,6 +1649,88 @@ export class TenantDO extends DurableObject<Env> {
     this.runningJobs.delete(id);
     const at=next===null?asked:asked===null?next:Math.min(next,asked);
     return at===null?undefined:{rescheduleAt:at};
+  }
+
+  // ---- Facade timers (`lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations ----
+
+  /** Sets (or, with null, removes) a facade timer, and schedules the timers' job for it. */
+  async compatTimerSet(namespace: string, id: string, dueAt: number | null): Promise<void> {
+    this.requireProfile();
+    const sql = this.ctx.storage.sql;
+    if (dueAt === null) {
+      sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
+      return;
+    }
+    if (!Number.isFinite(dueAt)) throw new ApiError(400, "invalid_request", "A timer's due time must be a number");
+    sql.exec(
+      `INSERT INTO compat_timers (namespace, id, due_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(namespace, id) DO UPDATE SET due_at = excluded.due_at`,
+      namespace,
+      id,
+      Math.floor(dueAt),
+    );
+    await this.scheduleJob(TENANT_COMPAT_TIMERS_JOB, Math.max(Math.floor(dueAt), Date.now() + 250));
+  }
+
+  /** When a facade timer is due next, or null (for tests and ops). */
+  async compatTimerGet(namespace: string, id: string): Promise<number | null> {
+    if (!this.readProfileOrNull()) return null;
+    return this.ctx.storage.sql
+      .exec<{ due_at: number }>(`SELECT due_at FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id)
+      .toArray()[0]?.due_at ?? null;
+  }
+
+  /**
+   * Fires the facade timers that are due, oldest first, each through the handler its facade registered. A timer
+   * moves to the time its handler returns only if nothing changed it meanwhile (an update, pause or delete during the
+   * fire wins), so a fire never undoes a change made while it ran. Returns when the next timer is due, or null.
+   */
+  private async fireCompatTimers(): Promise<number | null> {
+    if (!this.readProfileOrNull()) return null;
+    const sql = this.ctx.storage.sql;
+    const due = sql
+      .exec<{ namespace: string; id: string; due_at: number }>(
+        `SELECT namespace, id, due_at FROM compat_timers WHERE due_at <= ?1 ORDER BY due_at LIMIT ?2`,
+        Date.now(),
+        COMPAT_TIMERS_PER_ALARM,
+      )
+      .toArray();
+    const tenantId = this.requireProfile().id;
+    const exec = { waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
+    for (const row of due) {
+      const handler = compatTimerHandler(row.namespace);
+      let next: number | null;
+      if (!handler) {
+        console.error(JSON.stringify({ event: "compat_timer_no_handler", namespace: row.namespace, id: row.id }));
+        next = Date.now() + COMPAT_TIMER_RETRY_MS;
+      } else {
+        try {
+          next = await handler(this.env, exec, tenantId, row.id, row.due_at);
+        } catch (error) {
+          console.error(JSON.stringify({
+            event: "compat_timer_failed",
+            namespace: row.namespace,
+            id: row.id,
+            error: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+          }));
+          next = Date.now() + COMPAT_TIMER_RETRY_MS;
+        }
+      }
+      if (next === null) {
+        sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`, row.namespace, row.id, row.due_at);
+      } else {
+        sql.exec(
+          `UPDATE compat_timers SET due_at = ?4 WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
+          row.namespace,
+          row.id,
+          row.due_at,
+          Math.floor(next),
+        );
+      }
+    }
+    const next = sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM compat_timers`).one().due;
+    // Timers past the per-alarm batch are already due: the next alarm takes them a second later.
+    return next === null ? null : Math.max(next, Date.now() + 1_000);
   }
 
   // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----
@@ -3331,6 +3424,8 @@ export class TenantDO extends DurableObject<Env> {
 
   async compatDelete(namespace: string, id: string): Promise<boolean> {
     this.requireProfile();
+    // A document's timer goes with it.
+    this.ctx.storage.sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
     return this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
   }
 

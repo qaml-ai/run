@@ -168,7 +168,7 @@ export function applyConfig(
       throw invalid("`multi_agent.enabled` must be a boolean.", p("multi_agent"));
     }
     const max = body.multi_agent.max_concurrent_subagents;
-    if (max !== undefined && (!Number.isInteger(max) || (max as number) < 1 || (max as number) > 16)) {
+    if (max !== undefined && max !== null && (!Number.isInteger(max) || (max as number) < 1 || (max as number) > 16)) {
       throw invalid("`multi_agent.max_concurrent_subagents` must be 1..16.", p("multi_agent.max_concurrent_subagents"));
     }
     cfg.multi_agent = { enabled: body.multi_agent.enabled, max_concurrent_subagents: (max as number | undefined) ?? null };

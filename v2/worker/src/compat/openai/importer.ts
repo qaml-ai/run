@@ -5,7 +5,8 @@
  *   agents       → facade agents with their original ids (an id that already exists here is skipped)
  *   sessions     → camelRun keyed agents + facade sessions; items become history through `import-history`
  *   artifacts    → files in the session agent's repository (at most 5 MiB each, 50 MiB per import)
- *   automations  → camelRun schedules, for automations that target an imported session
+ *   automations  → `existing_session` ones that target an imported session (camelRun schedules), and `new_session`
+ *                  ones (facade timers); see `newSessionTargetFor` for what OpenAI does not export
  *   vaults       → reported only: secrets cannot be exported, so each credential needs re-entry
  *   assistants   → not importable: the Assistants API was shut down on 2026-08-26
  *
@@ -315,6 +316,43 @@ function environmentFor(env: Json | undefined, what: string, warnings: string[])
   return { type: "none" };
 }
 
+/**
+ * A `new_session` automation target as OpenAI returns it (`AutomationTarget`), as a create body. OpenAI does not return
+ * confidential values (MCP credentials, setup commands, environment variables, inline file contents), so an automation
+ * whose environment needs file contents, a stored environment or a template is skipped, and what may be missing is
+ * listed in `warnings` and `needs_reentry`.
+ */
+function newSessionTargetFor(target: Json, what: string, warnings: string[], reentry: Json[]): { target: Json } | { skip: string } {
+  const env = (target.environment ?? { type: "none" }) as Json;
+  let environment: Json;
+  if (env.type === "none") {
+    environment = { type: "none" };
+  } else if (env.type === "openai_hosted") {
+    if (typeof env.environment_id === "string") return { skip: "its environment is a stored OpenAI environment (environment_id), which is not imported" };
+    if (typeof env.environment_template_id === "string") return { skip: "environment templates are not supported" };
+    if (Array.isArray(env.files) && env.files.length > 0) return { skip: "OpenAI does not export inline environment file contents" };
+    if ((Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) return { skip: "environment skills and plugins are not supported" };
+    environment = environmentFor({ type: "openai_hosted", network: env.network ?? undefined }, what, warnings);
+    if (env.packages) environment.packages = env.packages;
+    if (env.container_size) environment.container_size = env.container_size;
+    warnings.push(`${what}: OpenAI does not export environment setup commands or variables; add them again with an update if it had any`);
+  } else {
+    return { skip: `${String(env.type)} environments are not supported` };
+  }
+  if (Array.isArray(target.vault_ids) && target.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vaults are not supported)`);
+  const agent = target.agent && typeof target.agent === "object" ? importableConfig(target.agent as Json, what, warnings, reentry) : null;
+  if (!agent && typeof target.agent_id !== "string") return { skip: "its target names no agent" };
+  return {
+    target: {
+      type: "new_session",
+      ...(agent ? { agent } : { agent_id: target.agent_id }),
+      environment,
+      input: target.input,
+      metadata: target.metadata ?? {},
+    },
+  };
+}
+
 function artifactPath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const p = raw.replace(/^\/+/, "").replace(/^workspace\//, "");
@@ -523,7 +561,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
     }
   }
 
-  // -- Automations that target an imported session --
+  // -- Automations: those that target an imported session, and those that create a new session on each run --
   if (want("automations")) {
     const list = await listAll(api, "/agents/automations", "&order=asc").catch((err) => {
       warnings.push(`automations: ${upstreamFailure(err)}`);
@@ -532,34 +570,68 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
     for (const a of list) {
       const target = (a.target ?? {}) as Json;
       const id = safeId(a.id);
-      if (target.type !== "existing_session" || !importedSessions.has(String(target.session_id))) {
-        automations.skipped.push({ id: a.id ?? null, reason: "only automations that target an imported existing session are imported" });
+      const what = `automation ${String(id ?? a.id)}`;
+      if (a.status === "completed") {
+        automations.skipped.push({ id: a.id ?? null, reason: "a completed one-time automation has nothing left to run" });
+        continue;
+      }
+      let importedTarget: Json;
+      if (target.type === "existing_session") {
+        if (!importedSessions.has(String(target.session_id))) {
+          automations.skipped.push({ id: a.id ?? null, reason: "its target session was not imported" });
+          continue;
+        }
+        importedTarget = { type: "existing_session", session_id: target.session_id, instructions: target.instructions };
+      } else if (target.type === "new_session") {
+        const built = newSessionTargetFor(target, what, warnings, reentry);
+        if ("skip" in built) {
+          automations.skipped.push({ id: a.id ?? null, reason: built.skip });
+          continue;
+        }
+        importedTarget = built.target;
+      } else {
+        automations.skipped.push({ id: a.id ?? null, reason: `unknown target type ${String(target.type)}` });
         continue;
       }
       if (dryRun) {
         automations.imported.push(String(id));
         continue;
       }
-      const res = await Promise.resolve(ctx
-        .internal(
-          new Request(`${ctx.origin}/openai/v1/agents/automations`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${ctx.bearer}`, "content-type": "application/json" },
-            body: JSON.stringify({
-              name: a.name,
-              type: a.type,
-              ...(a.type === "periodic" ? { expression: a.expression, timezone: a.timezone } : { run_at: a.run_at }),
-              target: { type: "existing_session", session_id: target.session_id, instructions: target.instructions },
-              metadata: a.metadata ?? {},
+      const call = (path: string, body: Json) =>
+        Promise.resolve(
+          ctx.internal(
+            new Request(`${ctx.origin}/openai/v1${path}`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${ctx.bearer}`, "content-type": "application/json" },
+              body: JSON.stringify(body),
             }),
-          }),
-          ctx.env,
-          ctx.exec,
-        ))
-        .catch(() => null);
+            ctx.env,
+            ctx.exec,
+          ),
+        ).catch(() => null);
+      const res = await call("/agents/automations", {
+        name: a.name,
+        type: a.type,
+        ...(a.type === "periodic" ? { expression: a.expression, timezone: a.timezone } : { run_at: a.run_at }),
+        target: importedTarget,
+        metadata: a.metadata ?? {},
+      });
       const created = res && res.ok ? ((await res.json()) as Json) : null;
-      if (created?.id) automations.imported.push(String(created.id));
-      else automations.skipped.push({ id: a.id ?? null, reason: `could not be created (HTTP ${res?.status ?? 0})` });
+      if (!created?.id) {
+        let reason = `could not be created (HTTP ${res?.status ?? 0})`;
+        if (res && !res.ok) {
+          const err = ((await res.json().catch(() => null)) as { error?: { message?: string } } | null)?.error;
+          if (err?.message) reason = `could not be created: ${err.message.slice(0, 300)}`;
+        }
+        automations.skipped.push({ id: a.id ?? null, reason });
+        continue;
+      }
+      // A paused automation stays paused.
+      if (a.status === "paused") {
+        const paused = await call(`/agents/automations/${String(created.id)}/pause`, {});
+        if (!paused?.ok) warnings.push(`${what}: was paused in OpenAI but could not be paused here (HTTP ${paused?.status ?? 0}); it is active`);
+      }
+      automations.imported.push(String(created.id));
     }
   }
 

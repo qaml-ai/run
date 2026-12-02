@@ -15,7 +15,8 @@ import { getAgentStub } from "../../agent-do.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { modelImageInput } from "../../pi/models.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
-import { openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
+import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
+import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
@@ -854,13 +855,39 @@ async function listArtifacts(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
   return out;
 }
 
-// ---- Automations (camelRun schedules on the session's agent) ----
+// ---- Automations ----
+//
+// An `existing_session` automation is a camelRun schedule on the target session's agent: each occurrence starts a turn
+// there. A `new_session` automation creates a session on each occurrence, which is the facade's work, not one agent's:
+// its timer is a TenantDO facade timer (`lib/compat-timers.ts`), and each fire calls `POST /agents/sessions` through the
+// worker's own routes with the saved request, so a fired session is created exactly as one a client creates (agent
+// config copied, environment, network policy, files, admission and billing). The fire authenticates with a tenant API
+// key the automation owns (`openai-automation:<id>`, sealed in its document, deleted with it).
+
+interface AutomationCamel {
+  /** `existing_session`: the target session's camelRun agent and the schedule on it. */
+  agentId: string | null;
+  scheduleId: string | null;
+  /** `new_session`: the automation's own tenant key (sealed), the saved session request (sealed), and the origin. */
+  keyId?: string;
+  keySealed?: string;
+  requestSealed?: string;
+  origin?: string;
+}
 
 interface AutomationDoc extends Json {
   automation: Json;
-  camel: { agentId: string; scheduleId: string | null };
+  camel: AutomationCamel;
   invocations: Json[];
 }
+
+const NS_AUTOMATION = ns(KIND_AUTOMATION);
+/** The parameters `POST /agents/automations/{id}` takes (the SDK's `AutomationUpdateParams`). */
+const AUTOMATION_UPDATE_PARAMS = new Set(["expression", "metadata", "name", "run_at", "target", "timezone"]);
+const NEW_SESSION_TARGET_PARAMS = new Set(["type", "agent", "agent_id", "environment", "input", "metadata", "vault_ids"]);
+/** The saved session request of a `new_session` target (inline files and images count), so its document fits. */
+const MAX_NEW_SESSION_REQUEST_BYTES = 300_000;
+const MAX_INVOCATIONS_KEPT = 50;
 
 async function scheduleFor(ctx: Ctx, auto: Json, agentId: string): Promise<string> {
   const target = auto.target as Json;
@@ -875,42 +902,277 @@ async function scheduleFor(ctx: Ctx, auto: Json, agentId: string): Promise<strin
   return rec.id;
 }
 
-async function normalizeAutomation(ctx: Ctx, body: Json, base: Json | null): Promise<{ automation: Json; session: SessionDoc }> {
-  const merged: Json = { ...(base ?? {}) };
-  const type = base ? base.type : body.type;
+/** When a `new_session` automation fires next after `from` (Unix ms), or null for a one-time one already past. */
+function nextOccurrence(auto: Json, from: number): number | null {
+  if (auto.type === "periodic") return computeNextScheduleDue(null, String(auto.expression), from, String(auto.timezone));
+  const at = Number(auto.run_at) * 1000;
+  return at > from ? at : null;
+}
+
+/** An error of the session request, named as the target's field it came from. */
+function asTargetError(err: unknown): unknown {
+  if (err instanceof OpenAICompatError && err.param && !err.param.startsWith("target.")) {
+    return new OpenAICompatError(err.status, err.type, err.message.replace(/`(?=agent|environment|input|metadata|vault_ids)/g, "`target."), err.code, `target.${err.param}`);
+  }
+  return err;
+}
+
+/** The saved environment as OpenAI returns it: what was given, without setup commands, variables or file contents. */
+function renderAutomationEnvironment(raw: Json, resolved: EnvironmentResource | { type: "none" }): Json {
+  if (resolved.type === "none") return { type: "none" };
+  const res = resolved as EnvironmentResource;
+  const ref = typeof raw.environment_id === "string";
+  const given = (k: string) => !ref && raw[k] !== undefined && raw[k] !== null;
+  const pk = (res.packages ?? {}) as Json;
+  const net = (res.network ?? {}) as Json;
+  return {
+    type: "openai_hosted",
+    capability_directories: null,
+    container_size: given("container_size") ? (res.container_size ?? null) : null,
+    desktop: null,
+    environment_id: ref ? raw.environment_id : null,
+    environment_template_id: null,
+    files: given("files") ? (res.files as Json[]).map((f) => ({ path: f.path, size_bytes: f.size_bytes, type: "inline" })) : null,
+    network: given("network") ? { access: net.access, allowed_domains: net.allowed_domains ?? [] } : null,
+    packages: given("packages") ? { npm: pk.npm ?? [], python: pk.python ?? [], system: pk.system ?? [] } : null,
+    plugins: null,
+    skills: null,
+  };
+}
+
+/**
+ * A `new_session` target: checked now as `POST /agents/sessions` would check it (a session a fire cannot create is a
+ * 400 here, not a failed invocation later), then saved two ways: the public target (OpenAI's `AutomationTarget`, with
+ * no credentials, setup commands, variables or file contents) and the session request each fire sends.
+ */
+async function normalizeNewSessionTarget(ctx: Ctx, t: Json): Promise<{ target: Json; request: Json }> {
+  rejectUnknownParams(t, NEW_SESSION_TARGET_PARAMS, "target.");
+  const hasAgent = t.agent !== undefined && t.agent !== null;
+  const hasId = t.agent_id !== undefined && t.agent_id !== null;
+  if (hasAgent === hasId) throw invalid("Provide exactly one of `target.agent` and `target.agent_id`.", hasAgent ? "target.agent_id" : "target.agent");
+  if (t.environment === undefined || t.environment === null) throw invalid("`target.environment` is required.", "target.environment");
+  if (!Array.isArray(t.input) || t.input.length === 0) throw invalid("`target.input` must be a non-empty array of user messages.", "target.input");
+  parseInput(t.input, "target.input");
+  const request: Json = {
+    ...(hasId ? { agent_id: t.agent_id } : { agent: t.agent }),
+    environment: t.environment,
+    input: t.input,
+    ...(t.metadata !== undefined && t.metadata !== null ? { metadata: t.metadata } : {}),
+    ...(t.vault_ids !== undefined ? { vault_ids: t.vault_ids } : {}),
+  };
+  let stored: Record<string, unknown> | null | undefined;
+  if (hasId) {
+    if (typeof t.agent_id !== "string") throw invalid("`target.agent_id` must be a string.", "target.agent_id");
+    stored = await docGet(ctx, KIND_AGENT, t.agent_id);
+    if (!stored) throw invalid(`No agent found with id '${t.agent_id}'.`, "target.agent_id");
+  }
+  let built: Awaited<ReturnType<typeof buildSessionDoc>>;
+  try {
+    built = await buildSessionDoc(ctx, request, undefined, hasId ? { agent: stored } : {});
+    environmentFilePuts(request);
+  } catch (err) {
+    // The one lookup left is a stored environment (`environment_id`): a bad reference in a body is a 400, as above.
+    if (err instanceof OpenAICompatError && err.status === 404) throw invalid(err.message, "target.environment.environment_id");
+    throw asTargetError(err);
+  }
+  if (JSON.stringify(request).length > MAX_NEW_SESSION_REQUEST_BYTES) {
+    throw invalid(`A new_session target is at most ${MAX_NEW_SESSION_REQUEST_BYTES} bytes of JSON (inline files and images count).`, "target");
+  }
+  const target: Json = {
+    type: "new_session",
+    agent: hasId ? null : structuredClone(built.doc.config),
+    agent_id: hasId ? t.agent_id : null,
+    environment: renderAutomationEnvironment(t.environment as Json, built.doc.environment),
+    input: (t.input as Json[]).map((m) => ({ type: "message", role: "user", content: m.content })),
+    metadata: built.doc.metadata,
+    vault_ids: [],
+  };
+  return { target, request };
+}
+
+/**
+ * Validates a create (`base` null) or an update of an automation onto `base`. OpenAI's rules: `periodic` takes a
+ * five-field cron `expression` and an IANA `timezone` and no `run_at`; `once` takes a future `run_at` (Unix seconds),
+ * no `expression` or `timezone`, and its `run_at` changes only before its scheduled invocation exists; a `target`
+ * replaces the whole target and keeps its type.
+ */
+async function normalizeAutomation(
+  ctx: Ctx,
+  body: Json,
+  base: AutomationDoc | null,
+): Promise<{ automation: Json; session: SessionDoc | null; request: Json | null }> {
+  const prev = base?.automation ?? null;
+  const merged: Json = { ...(prev ?? {}) };
+  const type = prev ? prev.type : body.type;
   if (type !== "periodic" && type !== "once") throw invalid("`type` must be periodic or once.", "type");
-  if (!base || body.name !== undefined) {
+  if (!prev || body.name !== undefined) {
     if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 256) throw invalid("`name` is required.", "name");
     merged.name = body.name;
   }
+  const scheduleError = (err: unknown, param: string): never => {
+    throw invalid(err instanceof Error ? err.message : String(err), param);
+  };
   if (type === "periodic") {
-    if (!base || body.expression !== undefined) {
+    if (body.run_at !== undefined) throw invalid("`run_at` is only accepted for once automations.", "run_at");
+    if (!prev || body.expression !== undefined) {
       if (typeof body.expression !== "string" || !body.expression.trim()) throw invalid("`expression` (cron) is required.", "expression");
-      merged.expression = body.expression;
+      try {
+        merged.expression = validateCronExpression(body.expression);
+      } catch (err) {
+        scheduleError(err, "expression");
+      }
     }
-    if (!base || body.timezone !== undefined) {
+    if (!prev || body.timezone !== undefined) {
       if (typeof body.timezone !== "string" || !body.timezone.trim()) throw invalid("`timezone` is required.", "timezone");
+      try {
+        validateScheduleTimeZone(body.timezone);
+      } catch {
+        throw invalid("`timezone` must be a valid IANA timezone.", "timezone");
+      }
       merged.timezone = body.timezone;
     }
-  } else if (!base || body.run_at !== undefined) {
-    if (typeof body.run_at !== "number" || !Number.isFinite(body.run_at)) throw invalid("`run_at` (Unix seconds) is required.", "run_at");
-    merged.run_at = Math.floor(body.run_at);
-  }
-  if (!base || body.target !== undefined) {
-    const t = body.target as Json | undefined;
-    if (!t || typeof t !== "object") throw invalid("`target` is required.", "target");
-    if (t.type === "new_session") throw unsupported("Automation target 'new_session' (create the session first and target it with 'existing_session')", "target.type");
-    if (t.type !== "existing_session") throw invalid("`target.type` must be existing_session.", "target.type");
-    if (typeof t.session_id !== "string") throw invalid("`target.session_id` is required.", "target.session_id");
-    if (typeof t.instructions !== "string" || !t.instructions.trim() || t.instructions.length > 100_000) {
-      throw invalid("`target.instructions` is required.", "target.instructions");
+  } else {
+    if (body.expression !== undefined) throw invalid("`expression` is only accepted for periodic automations.", "expression");
+    if (body.timezone !== undefined) throw invalid("`timezone` is only accepted for periodic automations.", "timezone");
+    if (!prev || body.run_at !== undefined) {
+      if (typeof body.run_at !== "number" || !Number.isInteger(body.run_at)) throw invalid("`run_at` (Unix seconds) is required.", "run_at");
+      if (body.run_at * 1000 <= Date.now()) throw invalid("`run_at` must be in the future.", "run_at");
+      if (base && (prev!.status === "completed" || base.invocations.some((i) => (i.source as Json | undefined)?.type === "automation"))) {
+        throw invalid("`run_at` cannot change once the one-time automation's scheduled invocation exists.", "run_at");
+      }
+      merged.run_at = body.run_at;
     }
-    merged.target = { type: "existing_session", session_id: t.session_id, instructions: t.instructions };
   }
-  if (body.metadata !== undefined || !base) merged.metadata = normalizeMetadata(body.metadata);
+  let request: Json | null = null;
+  if (!prev || body.target !== undefined) {
+    const t = body.target as Json | undefined;
+    if (!t || typeof t !== "object" || Array.isArray(t)) throw invalid("`target` is required.", "target");
+    const prevType = prev ? (prev.target as Json).type : null;
+    if (prevType && t.type !== prevType) throw invalid(`\`target.type\` must stay ${String(prevType)}: an update keeps the target's type.`, "target.type");
+    if (t.type === "new_session") {
+      const out = await normalizeNewSessionTarget(ctx, t);
+      merged.target = out.target;
+      request = out.request;
+    } else if (t.type === "existing_session") {
+      if (typeof t.session_id !== "string") throw invalid("`target.session_id` is required.", "target.session_id");
+      if (typeof t.instructions !== "string" || !t.instructions.trim() || t.instructions.length > 100_000) {
+        throw invalid("`target.instructions` is required.", "target.instructions");
+      }
+      merged.target = { type: "existing_session", session_id: t.session_id, instructions: t.instructions };
+    } else {
+      throw invalid("`target.type` must be new_session or existing_session.", "target.type");
+    }
+  }
+  if (body.metadata !== undefined || !prev) merged.metadata = normalizeMetadata(body.metadata);
   merged.type = type;
-  const session = await loadSession(ctx, String((merged.target as Json).session_id));
-  return { automation: merged, session };
+  const target = merged.target as Json;
+  const session = target.type === "existing_session" ? await loadSession(ctx, String(target.session_id)) : null;
+  return { automation: merged, session, request };
+}
+
+/** The id of the scheduled invocation of `dueAt`: a fire retried for the same occurrence finds it and does not repeat. */
+async function scheduledInvocationId(automationId: string, dueAt: number): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${automationId}:${dueAt}`)));
+  return `inv_${[...digest.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * Creates one session from a `new_session` automation's saved request, through the worker's own
+ * `POST /openai/v1/agents/sessions` as the automation's key, and says how that went (OpenAI's invocation fields).
+ */
+async function deliverNewSession(
+  env: Env,
+  exec: ExecutionContext,
+  internal: InternalFetch,
+  d: AutomationDoc,
+  invocationId: string,
+): Promise<{ status: "completed" | "failed"; session_id: string | null; error: Json | null }> {
+  const { keySealed, requestSealed, origin } = d.camel;
+  if (!keySealed || !requestSealed || !origin) {
+    return { status: "failed", session_id: null, error: { code: "automation_incomplete", message: "The automation's saved session request is missing; update its target." } };
+  }
+  const secret = vaultSecret(env);
+  const [token, request] = await Promise.all([openSecret(keySealed, secret), openSecret(requestSealed, secret)]);
+  const res = await internal(
+    new Request(`${origin}/openai/v1/agents/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": invocationId },
+      body: request,
+    }),
+    env,
+    exec,
+  );
+  const text = await res.text();
+  let parsed: Json | null = null;
+  try {
+    parsed = text ? (JSON.parse(text) as Json) : null;
+  } catch {
+    parsed = null;
+  }
+  if (res.ok && typeof parsed?.id === "string") return { status: "completed", session_id: parsed.id, error: null };
+  if (res.status === 401) {
+    return {
+      status: "failed",
+      session_id: null,
+      error: { code: "automation_key_revoked", message: `The automation's camelRun API key (openai-automation:${String(d.automation.id)}) was deleted or the account is suspended; recreate the automation.` },
+    };
+  }
+  const err = (parsed?.error ?? null) as Json | null;
+  return {
+    status: "failed",
+    session_id: null,
+    error: { code: typeof err?.code === "string" ? err.code : `http_${res.status}`, message: typeof err?.message === "string" ? err.message : `Session creation returned HTTP ${res.status}.` },
+  };
+}
+
+/**
+ * The facade timer of a `new_session` automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts): record the
+ * occurrence's invocation, create its session, and say when the automation fires next.
+ */
+export async function fireOpenAIAutomation(
+  env: Env,
+  exec: ExecutionContext,
+  internal: InternalFetch,
+  tenantId: string,
+  id: string,
+  dueAt: number,
+): Promise<number | null> {
+  const tenant = getTenantStub(env, tenantId);
+  const load = async () => (await tenant.compatGet(NS_AUTOMATION, id)) as AutomationDoc | null;
+  const d = await load();
+  if (!d || d.automation.status !== "active" || (d.automation.target as Json).type !== "new_session") return null;
+  const next = nextOccurrence(d.automation, Math.max(Date.now(), dueAt));
+  const invId = await scheduledInvocationId(id, dueAt);
+  if (d.invocations.some((i) => i.id === invId)) return next;
+  const snapshot = structuredClone(d.automation);
+  const inv: Json = {
+    id: invId,
+    object: "agent.automation.invocation",
+    automation_id: id,
+    created_at: nowSec(),
+    error: null,
+    scheduled_at: Math.floor(dueAt / 1000),
+    session_id: null,
+    skip_reason: null,
+    source: { type: "automation", automation: snapshot },
+    status: "queued",
+  };
+  d.invocations = [...d.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
+  await tenant.compatPut(NS_AUTOMATION, id, d, null);
+  let outcome: Awaited<ReturnType<typeof deliverNewSession>>;
+  try {
+    outcome = await deliverNewSession(env, exec, internal, d, invId);
+  } catch (err) {
+    outcome = { status: "failed", session_id: null, error: { code: "delivery_failed", message: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500) } };
+  }
+  // Read again: an update, pause or manual invocation may have landed while the session was being created.
+  const latest = (await load()) ?? null;
+  if (!latest) return null;
+  latest.invocations = latest.invocations.some((i) => i.id === invId) ? latest.invocations : [...latest.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
+  latest.invocations = latest.invocations.map((i) => (i.id === invId ? { ...i, ...outcome } : i));
+  if (latest.automation.type === "once" && Number(latest.automation.run_at) * 1000 === dueAt) latest.automation.status = "completed";
+  await tenant.compatPut(NS_AUTOMATION, id, latest, null);
+  return latest.automation.status === "completed" ? null : next;
 }
 
 // ---- Session creation, the hot path ----
@@ -1604,22 +1866,55 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     if (!d) throw notFound("automation", id);
     return d;
   };
-  const saveAutomation = (ctx: Ctx, d: AutomationDoc) =>
-    docPut(ctx, KIND_AUTOMATION, String(d.automation.id), d, {
-      parent: String((d.automation.target as Json).session_id),
+  const isNewSession = (d: AutomationDoc) => (d.automation.target as Json).type === "new_session";
+  const saveAutomation = (ctx: Ctx, d: AutomationDoc) => {
+    const target = d.automation.target as Json;
+    return docPut(ctx, KIND_AUTOMATION, String(d.automation.id), d, {
+      parent: target.type === "existing_session" ? String(target.session_id) : null,
       createdAt: Number(d.automation.created_at) * 1000,
     });
+  };
+  /** Starts (or stops) what fires an automation: its facade timer, or the schedule on its session's agent. */
+  const arm = async (ctx: Ctx, d: AutomationDoc) => {
+    const active = d.automation.status === "active";
+    if (isNewSession(d)) {
+      await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
+      return;
+    }
+    if (d.camel.scheduleId && d.camel.agentId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    d.camel.scheduleId = active && d.camel.agentId ? await scheduleFor(ctx, d.automation, d.camel.agentId) : null;
+  };
+  const sealRequest = async (ctx: Ctx, d: AutomationDoc, request: Json) => {
+    d.camel.requestSealed = await sealSecret(JSON.stringify(request), vaultSecret(ctx.env));
+    d.camel.origin = ctx.origin;
+  };
   app.post("/agents/automations", h(async (ctx, c) => {
-    const { automation, session } = await normalizeAutomation(ctx, await readBody(c), null);
+    const { automation, session, request } = await normalizeAutomation(ctx, await readBody(c), null);
     const id = randomId("auto", 12);
     automation.id = id;
     automation.object = "agent.automation";
     automation.created_at = nowSec();
     automation.created_by = { type: "developer" };
     automation.status = "active";
-    const scheduleId = await scheduleFor(ctx, automation, session.camel.agentId);
-    const d: AutomationDoc = { automation, camel: { agentId: session.camel.agentId, scheduleId }, invocations: [] };
-    await saveAutomation(ctx, d);
+    automation.pause_reason = null;
+    const d: AutomationDoc = { automation, camel: { agentId: session?.camel.agentId ?? null, scheduleId: null }, invocations: [] };
+    if (request) {
+      // The automation's own key: each fire creates its session as a request would, after this request's key is gone.
+      const key = await mintTenantApiKey(ctx.auth.tenantId);
+      await ctx.tenant.createApiKey({ id: key.id, name: `openai-automation:${id}`, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      d.camel.keyId = key.id;
+      d.camel.keySealed = await sealSecret(key.token, vaultSecret(ctx.env));
+      await sealRequest(ctx, d, request);
+    }
+    try {
+      await saveAutomation(ctx, d);
+      await arm(ctx, d);
+      await saveAutomation(ctx, d);
+    } catch (err) {
+      if (d.camel.keyId) await ctx.tenant.deleteApiKey(d.camel.keyId).catch(() => false);
+      await docDelete(ctx, KIND_AUTOMATION, id).catch(() => false);
+      throw err;
+    }
     return json(renderAutomation(d));
   }));
   app.get("/agents/automations", h(async (ctx, c) => {
@@ -1629,59 +1924,83 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   app.get("/agents/automations/:id", h(async (ctx, c) => json(renderAutomation(await loadAutomation(ctx, param(c, "id"))))));
   app.post("/agents/automations/:id", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    const { automation, session } = await normalizeAutomation(ctx, await readBody(c), d.automation);
-    if (d.camel.scheduleId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    const body = await readBody(c);
+    rejectUnknownParams(body, AUTOMATION_UPDATE_PARAMS);
+    const { automation, session, request } = await normalizeAutomation(ctx, body, d);
     d.automation = automation;
-    d.camel = { agentId: session.camel.agentId, scheduleId: automation.status === "active" ? await scheduleFor(ctx, automation, session.camel.agentId) : null };
+    if (session && session.camel.agentId !== d.camel.agentId) {
+      // Another target session: the schedule on the previous one's agent goes first.
+      if (d.camel.scheduleId && d.camel.agentId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+      d.camel = { ...d.camel, agentId: session.camel.agentId, scheduleId: null };
+    }
+    if (request) await sealRequest(ctx, d, request);
+    // A one-time automation that already fired is finished: nothing to arm.
+    if (automation.status !== "completed") await arm(ctx, d);
     await saveAutomation(ctx, d);
     return json(renderAutomation(d));
   }));
   app.post("/agents/automations/:id/pause", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    if (d.camel.scheduleId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
-    d.camel.scheduleId = null;
+    if (d.automation.status === "completed") throw invalid("A completed one-time automation cannot be paused.", null, "automation_completed");
     d.automation.status = "paused";
+    await arm(ctx, d);
     await saveAutomation(ctx, d);
     return json(renderAutomation(d));
   }));
   app.post("/agents/automations/:id/resume", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    if (!d.camel.scheduleId) d.camel.scheduleId = await scheduleFor(ctx, d.automation, d.camel.agentId);
+    if (d.automation.status === "completed") throw invalid("A completed one-time automation cannot be resumed.", null, "automation_completed");
+    if (d.automation.type === "once" && Number(d.automation.run_at) * 1000 <= Date.now()) {
+      throw invalid("This one-time automation's `run_at` has passed: update it to a future `run_at` before resuming.", "run_at");
+    }
     d.automation.status = "active";
-    delete d.automation.pause_reason;
+    d.automation.pause_reason = null;
+    await arm(ctx, d);
     await saveAutomation(ctx, d);
     return json(renderAutomation(d));
   }));
   app.delete("/agents/automations/:id", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    if (d.camel.scheduleId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    d.automation.status = "paused";
+    await arm(ctx, d);
+    if (d.camel.keyId) await ctx.tenant.deleteApiKey(d.camel.keyId).catch(() => false);
     await docDelete(ctx, KIND_AUTOMATION, String(d.automation.id));
     return json({ id: d.automation.id, deleted: true, object: "agent.automation.deleted" });
   }));
   app.post("/agents/automations/:id/invocations", h(async (ctx, c) => {
     const d = await loadAutomation(ctx, param(c, "id"));
-    const session = await loadSession(ctx, String((d.automation.target as Json).session_id));
     const inv: Json = {
       id: randomId("inv", 12),
       object: "agent.automation.invocation",
       automation_id: d.automation.id,
       created_at: nowSec(),
+      error: null,
       scheduled_at: null,
-      session_id: session.id,
+      session_id: null,
       skip_reason: null,
       source: { type: "manual" },
       status: "queued",
-      error: null,
     };
-    try {
-      await startTurn(ctx, session, await readState(ctx, session), String((d.automation.target as Json).instructions), undefined);
-      await saveSession(ctx, session);
-    } catch (err) {
-      inv.status = "failed";
-      inv.error = { code: err instanceof OpenAICompatError ? (err.code ?? "failed") : "failed", message: err instanceof Error ? err.message : String(err) };
+    if (isNewSession(d)) {
+      // As a scheduled fire, now: a manual invocation leaves the schedule (and a one-time run) as it is.
+      Object.assign(inv, await deliverNewSession(ctx.env, ctx.exec, ctx.internal, d, String(inv.id)));
+    } else {
+      const session = await loadSession(ctx, String((d.automation.target as Json).session_id));
+      inv.session_id = session.id;
+      try {
+        await startTurn(ctx, session, await readState(ctx, session), String((d.automation.target as Json).instructions), undefined);
+        await saveSession(ctx, session);
+        inv.status = "completed";
+      } catch (err) {
+        inv.status = "failed";
+        inv.error = { code: err instanceof OpenAICompatError ? (err.code ?? "failed") : "failed", message: err instanceof Error ? err.message : String(err) };
+      }
     }
-    d.invocations = [...d.invocations, inv].slice(-50);
-    await saveAutomation(ctx, d);
+    const latest = (await docGet(ctx, KIND_AUTOMATION, String(d.automation.id))) as AutomationDoc | null;
+    if (latest) {
+      latest.invocations = [...latest.invocations, inv].slice(-MAX_INVOCATIONS_KEPT);
+      await saveAutomation(ctx, latest);
+    }
     return json(inv);
   }));
   app.get("/agents/automations/:id/invocations", h(async (ctx, c) => {
