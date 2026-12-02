@@ -597,6 +597,13 @@ export class CamelFsClient {
         "This camelfs backend cannot mount a read-only workspace; read-only workspaces need the Cloudflare Containers backend",
       );
     }
+    if (req.access?.sessionDir && !this.nativeCloudflare) {
+      throw new ApiError(
+        501,
+        "workspace_session_dir_unsupported",
+        "This camelfs backend cannot link /mnt/session (workspace.sessionDir); it needs the Cloudflare Containers backend",
+      );
+    }
     if (this.nativeCloudflare) {
       return this.lineageStub(req.lineage).bootOrReuseVm({
         vcpus: 2,

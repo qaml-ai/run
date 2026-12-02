@@ -11,9 +11,12 @@
  *
  * Tool flags never imply it: an agent's toolset is tool selection only, as in Managed Agents.
  *
+ * `/mnt/session/outputs/` is in the workspace, so a read-only workspace makes it read-only too (Managed Agents has no
+ * read-only workspace to compare with). `camelrun.read_only_paths` leaves it writable unless it lists it.
+ *
  * Metadata, not a new `config` field, so the official SDKs send it without casts.
  */
-import { isRestricted, normalizeWorkspaceAccess, type WorkspaceAccess } from "../../lib/workspace-access.ts";
+import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { invalid } from "./errors.ts";
 
 type Json = Record<string, unknown>;
@@ -40,8 +43,16 @@ export function environmentWorkspace(metadata: unknown): WorkspaceAccess {
   return {};
 }
 
-/** The camelRun `workspace` for a session in `environment` (undefined: writable). */
-export function sessionWorkspace(environment: Json): WorkspaceAccess | undefined {
-  const fromEnv = environmentWorkspace(environment.metadata);
-  return isRestricted(fromEnv) ? fromEnv : undefined;
+/**
+ * The camelRun `workspace` for a session in `environment` (undefined: writable, no session directory).
+ *
+ * `sessionDir` gives the sandbox Managed Agents' `/mnt/session` (uploads and outputs, see `outputs.ts`). It needs the
+ * Cloudflare Containers camelfs backend, so `sessionDirSupported` is false on any other (an HTTP camelfs server
+ * refuses it); there the paths stay below `/workspace` and the docs say so.
+ */
+export function sessionWorkspace(environment: Json | null, sessionDirSupported: boolean): WorkspaceAccess | undefined {
+  const fromEnv = environment ? environmentWorkspace(environment.metadata) : {};
+  const access: WorkspaceAccess = isRestricted(fromEnv) ? { ...fromEnv } : {};
+  if (sessionDirSupported) access.sessionDir = true;
+  return hasWorkspacePolicy(access) ? access : undefined;
 }

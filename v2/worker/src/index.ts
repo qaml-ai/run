@@ -32,7 +32,7 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
-import { assertSandboxPolicyConfirmed, SANDBOX_POLICY_VERSION, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -88,7 +88,7 @@ import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
-import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
+import { hasWorkspacePolicy, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -1518,7 +1518,7 @@ export async function upsertKeyedAgent(
   // runnable: the agent's object is asked first, before any config is written, and anything this upsert created is
   // removed again if the stored config does not confirm the policy.
   const wantNetwork = input.network !== undefined ? input.network : defCfg?.network !== undefined ? normalizeNetworkPolicy(defCfg.network) : undefined;
-  const wantWorkspace = input.workspace !== undefined && input.workspace !== null && isRestricted(input.workspace) ? input.workspace : undefined;
+  const wantWorkspace = input.workspace !== undefined && input.workspace !== null && hasWorkspacePolicy(input.workspace) ? input.workspace : undefined;
   const wantSandbox = input.sandbox ?? undefined;
   const agentStub = getAgentStub(env, prep.agentId);
   const undoUnconfirmed = async () => {
@@ -1530,8 +1530,8 @@ export async function upsertKeyedAgent(
   };
   if (wantNetwork || wantWorkspace || wantSandbox) {
     const support = await agentStub.sandboxPolicySupport().catch(() => null);
-    // Environments need version 2; network and workspace policies were version 1.
-    if (!support || !(support.version >= (wantSandbox ? SANDBOX_POLICY_VERSION : 1))) {
+    // Environments need version 2, workspace.sessionDir version 3; network and workspace policies were version 1.
+    if (!support || !(support.version >= requiredSandboxPolicyVersion(wantWorkspace, wantSandbox))) {
       await undoUnconfirmed();
       throw new ApiError(
         503,

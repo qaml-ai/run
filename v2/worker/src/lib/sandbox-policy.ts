@@ -13,11 +13,17 @@ import { sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 import { workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 /**
- * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`, 2 = `sandbox` (environments). The Worker asks the agent's object
+ * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`, 2 = `sandbox` (environments), 3 = `workspace.sessionDir`. The Worker asks the agent's object
  * (`sandboxPolicySupport`) before writing a config that carries a policy, so an object still on older code (which has
  * no such method) is refused before anything is stored, rather than storing a weaker config that could run.
  */
-export const SANDBOX_POLICY_VERSION = 2;
+export const SANDBOX_POLICY_VERSION = 3;
+
+/** The oldest AgentDO policy version that stores a config with this workspace policy and environment. */
+export function requiredSandboxPolicyVersion(access: WorkspaceAccess | null | undefined, sandbox?: unknown): number {
+  if (access?.sessionDir) return 3;
+  return sandbox ? 2 : 1;
+}
 
 export interface SandboxPolicyKeys {
   /** `sandboxNetworkKey` ("" unrestricted). */

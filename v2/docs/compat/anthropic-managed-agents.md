@@ -165,6 +165,10 @@ keeps that by default and adds an environment-level, sandbox-enforced mode (`v2/
   and `resources.add` is refused the same way. With `read_only_paths`, mounts outside those paths work.
 - `metadata["camelrun.workspace"] = "read_write"` (or neither key): writable, as in Managed Agents.
 
+`/mnt/session/outputs/` is part of the workspace, so `camelrun.workspace = read_only` makes it read-only too: an
+agent in such an environment cannot deliver output files (Managed Agents has no read-only workspace to compare
+with). `camelrun.read_only_paths` leaves it writable unless the list covers it.
+
 Tool flags never imply a read-only workspace: they select tools only (Tool selection below). An agent without `write`
 has no `delete_file`, `repo_checkpoint` or `repo_restore` either, but with `bash` it can still write, unless the
 environment asks for a read-only workspace.
@@ -403,8 +407,31 @@ below `/workspace`, on the session agent's workspace branch, as the agent (a run
 first file adds a sentence to the agent's instructions saying where those paths are. Deleting a resource deletes the
 file from the workspace. `memory_store` resources are attached when the session is created (Memory stores below);
 `POST …/resources` with one is a 400, as at Anthropic. `github_repository` resources are a 400, and token rotation
-(`POST …/resources/:id`) is a 400 (only GitHub resources have tokens). Files the agent writes to
-`/mnt/session/outputs/` are not listed in the Files API; read them with `/v2/repos/:repoId/files`.
+(`POST …/resources/:id`) is a 400 (only GitHub resources have tokens).
+
+### The session directory and output files
+
+Every session's sandbox has Managed Agents' `/mnt/session` (the agent's `workspace: { sessionDir: true }`): a link to
+the workspace's `mnt/session/`, so `/mnt/session/uploads/…` reads the mounted files and `/mnt/session/outputs/` is a
+writable directory, for `bash` and for the file tools alike. The same files are at `/workspace/mnt/session/…`.
+
+Files the agent writes under `/mnt/session/outputs/` (subdirectories included) are delivered through the Files API,
+scoped to the session, as at Anthropic: `GET /v1/files?scope_id=<session id>` lists them and
+`GET /v1/files/<id>/content` downloads them. The object is Anthropic's (`type: "file"`, `filename` the base name,
+`mime_type` from the extension, `size_bytes`, `created_at`, `downloadable: true`, `expires_at: null`,
+`scope: { id: <session id>, type: "session" }`).
+
+- **When.** A file is published by the first scoped listing after the command or file tool that wrote it committed
+  (bash and the file tools commit as they finish), which is before the session goes idle. Anthropic documents a lag
+  of up to a few seconds after idle; here there is none, but a write that has not committed is not listed yet.
+- **Immutable versions.** Each file is a snapshot of one committed version: its id comes from the session, the path
+  and the content hash, and its bytes are read from that commit. Writing the same path again (with other bytes)
+  publishes a second file next to the first; the first id keeps downloading the first bytes. Anthropic does not
+  document what an overwrite does; this follows its rule that files are never modified.
+- **Only the outputs directory.** Nothing else in the workspace is listed.
+- **Delete** (`DELETE /v1/files/<id>`) unpublishes that version for good; the file stays in the workspace.
+- **Limits:** 500 output files a session (a listing with more is a 413), downloads up to 32 MB a file.
+- Only scoped listings publish: an unscoped `GET /v1/files` shows the output files already published.
 
 ## Skills
 
@@ -878,7 +905,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
-| `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
+| `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; session outputs (`/mnt/session/outputs/`) download, up to 32 MB |
 | `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources; the list includes `memory_store` resources. Adding a `memory_store` is a 400 (create-only, as at Anthropic); `github_repository` and token rotation are a 400 |
 | `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
 | `POST/GET /v1/memory_stores`, `GET/POST/DELETE /v1/memory_stores/:id`, `…/archive` | Supported | A camelFS repo per store (Memory stores above) |
@@ -904,8 +931,10 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
   tools, and `permission_policy: auto`, are refused (Tool selection above).
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's
   base64 images reach the model; URL images and documents in a tool result reach it as JSON text.
-- **Files are uploads only.** Files the agent writes are not listed or downloadable through `/v1/files`; mounted files
-  are at `/workspace/mnt/session/uploads/…`, not `/mnt/session/uploads/…`.
+- **Output files.** Files the agent writes under `/mnt/session/outputs/` are listed and downloadable (see The session
+  directory and output files); downloads are at most 32 MB (Anthropic: 500 MB), and in a `camelrun.workspace =
+  read_only` environment the directory is read-only. `/mnt/session` needs the Cloudflare Containers camelfs backend:
+  on an external `CAMELFS_URL` backend the paths are only below `/workspace/mnt/session/`.
 - **Listing re-reads history.** `GET …/events` rebuilds the whole session (500 messages per read, at most 100,000
   messages) on every page. The stream reads only what is new.
 - **Usage covers recent runs.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).

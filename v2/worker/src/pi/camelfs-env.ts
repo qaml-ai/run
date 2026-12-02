@@ -39,7 +39,7 @@ import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
-import { deniesRemove, deniesWrite, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
+import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
 
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
@@ -1196,7 +1196,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         const access = opts.getWorkspaceAccess?.();
         const environment = (await opts.resolveEnvironment?.()) ?? null;
-        const vmAccess = { ...(isRestricted(access) ? { access } : {}), ...(environment ? { environment } : {}) };
+        const vmAccess = { ...(hasWorkspacePolicy(access) ? { access } : {}), ...(environment ? { environment } : {}) };
         // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
         const policy = sandboxPolicyKeys(network, access, environment?.envKey);

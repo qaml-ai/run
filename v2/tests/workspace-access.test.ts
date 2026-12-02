@@ -6,6 +6,8 @@ import {
   deniedWritePath,
   deniesRemove,
   deniesWrite,
+  hasWorkspacePolicy,
+  isRestricted,
   normalizeWorkspaceAccess,
   workspaceAccessKey,
 } from "../worker/src/lib/workspace-access.ts";
@@ -56,6 +58,24 @@ describe("read-only workspace policy (unit)", () => {
     assert.deepEqual(accessFromKey("ro"), { readOnly: true });
     assert.deepEqual(accessFromKey(""), {});
   });
+
+  it("carries sessionDir in the policy and its key, apart from any restriction", () => {
+    assert.deepEqual(normalizeWorkspaceAccess({ sessionDir: true }), { sessionDir: true });
+    assert.deepEqual(normalizeWorkspaceAccess({ sessionDir: false }), {});
+    assert.deepEqual(normalizeWorkspaceAccess({ readOnly: true, sessionDir: true }), { readOnly: true, sessionDir: true });
+    assert.deepEqual(normalizeWorkspaceAccess({ readOnlyPaths: ["/workspace/ref"], sessionDir: true }), { readOnlyPaths: ["ref"], sessionDir: true });
+    assert.throws(() => normalizeWorkspaceAccess({ sessionDir: "yes" }), (e: { status?: number }) => e.status === 400);
+    assert.equal(isRestricted({ sessionDir: true }), false);
+    assert.equal(hasWorkspacePolicy({ sessionDir: true }), true);
+    assert.equal(hasWorkspacePolicy({}), false);
+    assert.equal(deniesWrite({ sessionDir: true }, "mnt/session/outputs/a"), false);
+    for (const a of [{ sessionDir: true }, { readOnly: true, sessionDir: true }, { readOnlyPaths: ["a", "b/c"], sessionDir: true }]) {
+      assert.deepEqual(accessFromKey(workspaceAccessKey(a)), a);
+    }
+    assert.equal(workspaceAccessKey({ sessionDir: true }), "sd;");
+    assert.notEqual(workspaceAccessKey({ sessionDir: true }), workspaceAccessKey({}));
+    assert.notEqual(workspaceAccessKey({ readOnly: true, sessionDir: true }), workspaceAccessKey({ readOnly: true }));
+  });
 });
 
 describe("Managed Agents facade → read-only workspace (unit)", () => {
@@ -67,9 +87,15 @@ describe("Managed Agents facade → read-only workspace (unit)", () => {
     assert.throws(() => environmentWorkspace({ "camelrun.read_only_paths": "../x" }), /read_only_paths/);
   });
   it("enforces read-only only when the environment asks: tool flags are tool selection, never a sandbox mode", () => {
-    assert.equal(sessionWorkspace({ metadata: {} }), undefined);
-    assert.equal(sessionWorkspace({ metadata: { "camelrun.workspace": "read_write" } }), undefined);
-    assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.workspace": "read_only" } }), { readOnly: true });
-    assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.read_only_paths": "ref" } }), { readOnlyPaths: ["ref"] });
+    assert.equal(sessionWorkspace({ metadata: {} }, false), undefined);
+    assert.equal(sessionWorkspace({ metadata: { "camelrun.workspace": "read_write" } }, false), undefined);
+    assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.workspace": "read_only" } }, false), { readOnly: true });
+    assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.read_only_paths": "ref" } }, false), { readOnlyPaths: ["ref"] });
+  });
+  it("gives every session /mnt/session when the camelfs backend can link it", () => {
+    assert.deepEqual(sessionWorkspace({ metadata: {} }, true), { sessionDir: true });
+    assert.deepEqual(sessionWorkspace(null, true), { sessionDir: true });
+    assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.workspace": "read_only" } }, true), { readOnly: true, sessionDir: true });
+    assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.read_only_paths": "ref" } }, true), { readOnlyPaths: ["ref"], sessionDir: true });
   });
 });

@@ -18,6 +18,12 @@ export interface WorkspaceAccess {
   readOnly?: boolean;
   /** Workspace-relative subtrees that are read-only; the rest of the workspace stays writable. */
   readOnlyPaths?: string[];
+  /**
+   * Claude Managed Agents' session directory: in the sandbox `/mnt/session` is the workspace's `mnt/session/`, and
+   * `mnt/session/outputs/` exists (when the workspace is writable). Not a restriction; it is part of the VM's policy
+   * so a VM booted without it is never reused for an agent that needs it.
+   */
+  sessionDir?: boolean;
 }
 
 export const MAX_READ_ONLY_PATHS = 16;
@@ -26,9 +32,17 @@ export const MAX_READ_ONLY_PATHS = 16;
 export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths? }");
+    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir? }");
   }
-  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown };
+  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown; sessionDir?: unknown };
+  if (input.sessionDir !== undefined && input.sessionDir !== null && typeof input.sessionDir !== "boolean") {
+    throw new ApiError(400, "invalid_request", "workspace.sessionDir: expected a boolean");
+  }
+  const restriction = normalizeRestriction(input);
+  return input.sessionDir === true ? { ...restriction, sessionDir: true } : restriction;
+}
+
+function normalizeRestriction(input: { readOnly?: unknown; readOnlyPaths?: unknown }): WorkspaceAccess {
   if (input.readOnly !== undefined && typeof input.readOnly !== "boolean") {
     throw new ApiError(400, "invalid_request", "workspace.readOnly: expected a boolean");
   }
@@ -65,17 +79,23 @@ export function isRestricted(access: WorkspaceAccess | undefined): boolean {
   return Boolean(access?.readOnly || access?.readOnlyPaths?.length);
 }
 
-/** Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable. */
+/** Whether the policy asks anything of the VM (a restriction or the session directory): it must be sent and kept. */
+export function hasWorkspacePolicy(access: WorkspaceAccess | undefined): boolean {
+  return isRestricted(access) || access?.sessionDir === true;
+}
+
+/** Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable, plain. */
 export function workspaceAccessKey(access: WorkspaceAccess | undefined): string {
-  if (access?.readOnly) return "ro";
-  if (access?.readOnlyPaths?.length) return `rop:${access.readOnlyPaths.join("\n")}`;
-  return "";
+  const base = access?.readOnly ? "ro" : access?.readOnlyPaths?.length ? `rop:${access.readOnlyPaths.join("\n")}` : "";
+  return access?.sessionDir ? `sd;${base}` : base;
 }
 
 export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
-  if (key === "ro") return { readOnly: true };
-  if (key?.startsWith("rop:")) return { readOnlyPaths: key.slice(4).split("\n").filter(Boolean) };
-  return {};
+  const sessionDir = Boolean(key?.startsWith("sd;"));
+  const base = sessionDir ? key!.slice(3) : key;
+  const out: WorkspaceAccess =
+    base === "ro" ? { readOnly: true } : base?.startsWith("rop:") ? { readOnlyPaths: base.slice(4).split("\n").filter(Boolean) } : {};
+  return sessionDir ? { ...out, sessionDir: true } : out;
 }
 
 /** Same canonical form as normalizeRelPath (camelfs/objects.ts), so a check cannot be dodged by spelling. */

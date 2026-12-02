@@ -438,7 +438,8 @@ describe("Managed Agents compatibility: memory stores", () => {
 
     const key = `cma_${session.id}`;
     const state = (await v2(`/v2/agents/${key}`)).body;
-    assert.deepEqual(state.workspace, { readOnlyPaths: ["mnt/memory/reference-docs"] }, "a read_only store is a read-only workspace path");
+    // The stores' read-only paths add to the session's policy; the session directory (/mnt/session) stays.
+    assert.deepEqual(state.workspace, { readOnlyPaths: ["mnt/memory/reference-docs"], sessionDir: true }, "a read_only store is a read-only workspace path");
     assert.match(state.instructions as string, /\/workspace\/mnt\/memory\/team-notes\/ \(read_write\)/);
     assert.match(state.instructions as string, /Check before starting any task\./);
     const repoId = state.repoId as string;
@@ -508,7 +509,7 @@ describe("Managed Agents compatibility: memory stores", () => {
     const nextRepo = (await v2(`/v2/agents/cma_${next.id}`)).body.repoId as string;
     assert.equal((await readRepo(nextRepo, "mnt/memory/team-notes/later.md")).body.content, "For the next session.");
     assert.equal((await readRepo(nextRepo, "mnt/memory/team-notes/prefs.md")).body.content, "Use spaces now.");
-    assert.equal((await v2(`/v2/agents/cma_${next.id}`)).body.workspace ?? null, null, "only read_write stores: the workspace stays writable");
+    assert.deepEqual((await v2(`/v2/agents/cma_${next.id}`)).body.workspace, { sessionDir: true }, "only read_write stores: the workspace stays writable");
   });
 
   it("refuses what Managed Agents refuses, and what camelRun cannot do, at attach time", async () => {
@@ -554,7 +555,7 @@ describe("Managed Agents compatibility: memory stores", () => {
       environment_id: roEnv.id,
       resources: [{ type: "memory_store", memory_store_id: store.id, access: "read_only" }],
     });
-    assert.deepEqual((await v2(`/v2/agents/cma_${ro.id}`)).body.workspace, { readOnly: true });
+    assert.deepEqual((await v2(`/v2/agents/cma_${ro.id}`)).body.workspace, { readOnly: true, sessionDir: true });
   });
 
   it("the importer copies a Managed Agents memory store with its memories, keeping the store id", async () => {

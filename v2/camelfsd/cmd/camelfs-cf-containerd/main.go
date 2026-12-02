@@ -369,6 +369,9 @@ type vmSession struct {
 	mountDir string
 	fuse     *cfcontainer.MountSession
 	shell    *persistentShell
+	// sessionDir and sessionLink: what the mount made for SessionDir (see session_dir.go).
+	sessionDir  bool
+	sessionLink bool
 }
 
 type daemonServer struct {
@@ -381,6 +384,10 @@ type daemonServer struct {
 	mounting              map[string]struct{}
 	httpCli               *http.Client
 	env                   envBuilder
+	// sessionLinkPath is where a sessionDir mount links the workspace's mnt/session, and workspaceLinkPath where a
+	// dedicated container links the workspace root. main sets them; empty (tests) never links.
+	sessionLinkPath   string
+	workspaceLinkPath string
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
@@ -469,6 +476,8 @@ type mountRequest struct {
 	// ReadOnly makes the whole workspace read-only; ReadOnlyPaths only those subtrees.
 	ReadOnly      bool     `json:"readOnly"`
 	ReadOnlyPaths []string `json:"readOnlyPaths"`
+	// SessionDir: /mnt/session is the workspace's mnt/session/ (Claude Managed Agents' uploads and outputs paths).
+	SessionDir bool `json:"sessionDir"`
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
@@ -503,7 +512,7 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	occupied := len(d.sessions) != 0
 	if existing != nil {
 		d.mu.Unlock()
-		if !existing.fuse.Access().Equal(access) {
+		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir {
 			// A retry must not change what the session may write; the Worker boots a new VM instead.
 			writeErr(w, http.StatusConflict, "access_mismatch", "vm session is mounted with another read-only policy")
 			return
@@ -570,6 +579,30 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		fuse:     mnt,
 		shell:    shell,
 	}
+	if d.containerProcessScope && d.workspaceLinkPath != "" {
+		// One VM per container: /workspace is this VM's workspace root (see session_dir.go).
+		if err := replaceOwnSymlink(d.workspaceLinkPath, mountDir); err != nil {
+			_ = mnt.Close()
+			_ = os.RemoveAll(baseDir)
+			writeErr(w, http.StatusInternalServerError, "workspace_link_failed", err.Error())
+			return
+		}
+	}
+	if req.SessionDir {
+		// The link is container-global: only a dedicated container (one VM) may own it. A shared daemon (local
+		// development) makes the outputs directory and says it did not link.
+		link := d.containerProcessScope && d.sessionLinkPath != ""
+		if err := prepareSessionDir(mountDir, d.sessionLinkPath, tenantFileOwner(), access.Writable(), link); err != nil {
+			_ = mnt.Close()
+			_ = os.RemoveAll(baseDir)
+			writeErr(w, http.StatusInternalServerError, "session_dir_failed", err.Error())
+			return
+		}
+		if !link {
+			log.Printf("vm %s: sessionDir without a dedicated container; %s is not linked", req.VMID, d.sessionLinkPath)
+		}
+		sess.sessionDir, sess.sessionLink = true, link
+	}
 	d.mu.Lock()
 	delete(d.mounting, req.VMID)
 	d.sessions[req.VMID] = sess
@@ -593,7 +626,7 @@ func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 		"vmId":     sess.vmID,
 		"mountDir": sess.mountDir,
 		"fsMode":   sess.fuse.ModeName(),
-		"access":   sess.fuse.Access(),
+		"access":   mountedAccess{WorkspaceAccess: sess.fuse.Access(), SessionDir: sess.sessionDir, SessionLink: sess.sessionLink},
 		"envKey":   mountedEnvKey(),
 		"stats":    sess.fuse.Server.Stats(),
 	})
@@ -1019,6 +1052,7 @@ func main() {
 	}
 	srv := newDaemonServer(rootDir)
 	srv.containerProcessScope = useContainerProcessScope
+	srv.sessionLinkPath, srv.workspaceLinkPath = sessionLinkPath, workspaceLinkPath
 	if err := os.MkdirAll(rootDir, 0o711); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}

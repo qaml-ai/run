@@ -870,7 +870,8 @@ export function memoryWorkspace(base: WorkspaceAccess | undefined, mounts: Prepa
   const readOnlyPaths = [...(base?.readOnlyPaths ?? []), ...mounts.filter((m) => m.readOnly).map((m) => m.prefix)];
   if (readOnlyPaths.length === 0) return base;
   try {
-    return normalizeWorkspaceAccess({ readOnlyPaths });
+    // Keep the session directory (`sessionWorkspace`): the stores' paths add to the policy, never replace it.
+    return normalizeWorkspaceAccess({ readOnlyPaths, ...(base?.sessionDir ? { sessionDir: true } : {}) });
   } catch (err) {
     throw invalid(`The session's read-only paths (environment and read_only memory stores): ${err instanceof Error ? err.message : String(err)}`);
   }

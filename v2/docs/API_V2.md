@@ -216,6 +216,14 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
     (`501 environment_unsupported`). Limits: 500 packages per manager, 50 setup commands of up to 64 KiB, 100
     variables, 100 files (768 KiB of base64), 1 MiB as JSON in all, a 12-minute install.
+  - In the sandbox `/workspace` is the workspace root (a link to the VM's workspace mount), for `bash` as for the
+    file tools; a read-only policy holds through it.
+  - `workspace: { sessionDir: true }` (alone or with a read-only policy) gives the sandbox Claude Managed Agents'
+    session directory: `/mnt/session` is a link to the workspace's `mnt/session/`, and `mnt/session/outputs/` exists
+    when the workspace is writable. Files written there are workspace files, committed like any other (the Managed
+    Agents facade sets it for its sessions and publishes `mnt/session/outputs/` through its Files API). It is part of
+    the VM's policy (a VM is never reused across it) and is confirmed by the daemon. Only the Cloudflare Containers
+    backend links it; an external `CAMELFS_URL` backend fails the command with `501 workspace_session_dir_unsupported`.
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
     echo the `network`, `workspace` and `sandbox` environment they applied; a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
