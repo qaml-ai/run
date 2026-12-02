@@ -10,6 +10,7 @@ import {
   resolveRenderFiles,
 } from "./svg-render.ts";
 import { Hono } from "hono";
+import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
 import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
@@ -735,12 +736,9 @@ app.get("/v2/usage", async (c) => {
 app.get("/v2/billing", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, "billing:read", { disallowOAuth: true });
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const [summary, infra] = await Promise.all([tenant.getBillingSummary(), tenant.getInfraCredit()]);
-  return c.json({
-    ...summary,
-    ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}),
-  });
+  return c.json(await readBillingView(c.env, auth.tenantId, {
+    limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
+  }));
 });
 
 app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));

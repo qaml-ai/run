@@ -89,6 +89,32 @@ describe("@camelai/run against the v2 API stub", () => {
   });
 });
 
+it("requests only the supplied billing page options and preserves the activity fields", async () => {
+  const requests: string[] = [];
+  const entry = { id: "row", refId: "run", amountUsd: -1, kind: "usage", note: "Agent bot (agt_1)",
+    createdAt: 1, agentId: "agt_1", agentKey: "bot" };
+  const client = new CamelRun({
+    baseUrl: "https://sdk.test", apiKey: "fixture",
+    fetch: async (url, init) => {
+      requests.push(`${init?.method} ${url}`);
+      return Response.json({ balanceUsd: 1, monthlyCapUsd: null, usage: [], recent: [entry], nextCursor: "opaque" });
+    },
+  });
+  const first = await client.billing.get();
+  assert.deepEqual(first.recent, [entry]);
+  await client.billing.get({ limit: 2 });
+  await client.billing.get({ cursor: first.nextCursor! });
+  await client.billing.get({ limit: 2, cursor: "opaque+/=" });
+  await client.billing.get({ cursor: null });
+  assert.deepEqual(requests, [
+    "GET https://sdk.test/v2/billing",
+    "GET https://sdk.test/v2/billing?limit=2",
+    "GET https://sdk.test/v2/billing?cursor=opaque",
+    "GET https://sdk.test/v2/billing?limit=2&cursor=opaque%2B%2F%3D",
+    "GET https://sdk.test/v2/billing",
+  ]);
+});
+
 describe("constructor defaults", () => {
   it("reads CAMELRUN_API_KEY and CAMELRUN_URL, and refuses to start without a key", () => {
     const saved = { key: process.env.CAMELRUN_API_KEY, url: process.env.CAMELRUN_URL };

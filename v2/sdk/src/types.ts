@@ -96,7 +96,25 @@ export interface BillingUsageEntry {
   amountUsd?: number;
   [key: string]: unknown;
 }
+export interface BillingActivityEntry {
+  id: string;
+  refId: string;
+  amountUsd: number;
+  kind: string;
+  note: string | null;
+  createdAt: number;
+  /** The agent a usage entry was charged to. Absent when none is on record, or the account runs older code. */
+  agentId?: string;
+  /** The agent's current key; `null` once the agent is deleted. */
+  agentKey?: string | null;
+}
+/** `limit`: entries per page, 1-200 (default 50). `cursor`: the previous page's `nextCursor` (`null` reads page one). */
+export interface BillingOptions { limit?: number; cursor?: string | null; }
 export interface BillingInfo {
+  /** One page of the credit ledger, newest first. */
+  recent?: BillingActivityEntry[];
+  /** Pass as `cursor` for the next page; `null` when there is no more. Absent while the account runs older code. */
+  nextCursor?: string | null;
   balanceUsd: number;
   monthlyCapUsd: number | null;
   usage: BillingUsageEntry[];
