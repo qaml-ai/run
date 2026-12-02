@@ -47,6 +47,7 @@ import {
   encodeCommitBytes,
   encodeTreeBytes,
   encodeVmId,
+  encodeVmIdOnUniqueContainer,
   filterListEntries,
   getCommit,
   getObject,
@@ -550,6 +551,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (!owns()) return false;
     }
     return true;
+  }
+
+  /**
+   * The container blob gateway's read (`CamelfsContainerDO.readBlob`): whether this lineage owns the blob, and its bytes
+   * when this DO still holds them (not yet flushed to R2, or hot). A boot therefore mounts without waiting for its
+   * outbox to reach R2: the flush runs in the background, and the lazy FUSE fetcher reads unflushed blobs from here.
+   * No `data` means R2 has it.
+   */
+  async readOwnedBlob(hash: string): Promise<{ owned: boolean; data?: Uint8Array }> {
+    if (!(await this.ownsBlob(hash))) return { owned: false };
+    const pending = this.sql.exec(`SELECT data FROM r2_outbox WHERE hash = ? AND kind = 'blob'`, hash).toArray() as unknown as Array<{ data: unknown }>;
+    if (pending[0]) return { owned: true, data: toBytes(pending[0].data) };
+    const hot = this.getHotBlob(hash);
+    return hot ? { owned: true, data: hot } : { owned: true };
   }
 
   private countOutbox(): number {
@@ -2083,7 +2098,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     // Everything a boot needs before its mount runs at once, each timed on its own (the marks overlap; parallelMs is
     // the wall time of the whole step), after the ref lease (DO-local, so a conflicting holder costs no container):
-    //   - flush pending blobs to R2, so the container's lazy FUSE fetcher finds every object;
     //   - claim a warm-pool slot, or start a container of its own (`prestartContainer`) while the rest runs. A limited
     //     VM never claims one: pool containers start with open egress, so it starts its own with its internet off and
     //     its egress intercepts set before start ("limited" in the vm_boot point);
@@ -2094,23 +2108,20 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       const t = Date.now();
       return work().finally(() => { marks[name] = Date.now() - t; });
     };
-    const flushing = timed("outboxFlushMs", async () => { if (this.countOutbox() > 0) await this.flushOutboxToR2(); });
-    flushing.catch(() => {});
-    let lease: Awaited<ReturnType<CamelfsLineageDO["leaseRef"]>>;
-    let tree: TreeEntry[];
-    try {
-      lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
-      tree = await this.getTreeFast(lease.tree);
-    } catch (err) {
-      await flushing.catch(() => {});
-      throw err;
-    }
+    // Pending blobs go to R2 in the background: until they land, the container's blob gateway reads them from this DO
+    // (readOwnedBlob), so the mount does not wait for the flush.
+    if (this.countOutbox() > 0) this.triggerAsyncOutboxFlush();
+    const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
+    const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
     const warm = network ? ({ result: "limited" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
-    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
+    // A cold boot's container gets a unique-id Durable Object: no global existence check on its first call.
+    const vmId = warm.result === "hit"
+      ? encodeVmId(meta.lineage, warm.slot)
+      : encodeVmIdOnUniqueContainer(meta.lineage, this.env.CAMELFS_CONTAINER_DO) ?? encodeVmId(meta.lineage);
     const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
-    const [flushed, admitted, started] = await Promise.allSettled([flushing, admitting, starting]);
+    const [admitted, started] = await Promise.allSettled([admitting, starting]);
     marks.parallelMs = Date.now() - parallelAt;
     mark = Date.now();
     if (started.status === "fulfilled" && started.value?.coldStarted) {
@@ -2121,15 +2132,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       marks.containerHopMs = started.value.hopMs;
       marks.containerInitMs = started.value.initMs;
     }
-    if (flushed.status === "rejected" || admitted.status === "rejected" || started.status === "rejected") {
+    if (admitted.status === "rejected" || started.status === "rejected") {
       // A claimed slot never returns to the pool, and a started container is billed until destroyed: destroy either.
       await destroyContainerInstance(this.env, vmId).catch(() => {
         console.error("camelfs: failed boot container destruction pending", { vmId });
       });
       if (admitted.status === "fulfilled") await getTenantStub(this.env, meta.tenant_id).finishAbuseVm(vmId).catch(() => {});
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
-      // The admission's refusal says why a VM may not start; report it before a start or flush failure.
-      for (const r of [admitted, flushed, started]) if (r.status === "rejected") throw r.reason;
+      // The admission's refusal says why a VM may not start; report it before a start failure.
+      for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
     try {

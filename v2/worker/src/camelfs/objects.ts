@@ -432,10 +432,12 @@ export function grepTextLines(
 }
 
 /**
- * A VM id names its lineage and a random suffix. A VM booted on a warm-pool container (see container-do.ts) carries
- * that container's slot in the suffix (`p<16 hex>`), so every daemon call finds the container without a lookup.
+ * A VM id names its lineage and a suffix that says where its container is, so every daemon call finds it without a
+ * lookup: a warm-pool slot (`p<16 hex>`, see container-do.ts), a cold-booted container's own Durable Object id
+ * (`u<64 hex>`, from `newUniqueId()`), or 16 random hex (a container DO named after the VM id; older VMs, and lineages
+ * whose id would make the VM id longer than the daemon accepts).
  */
-export function encodeVmId(lineage: string, poolSlot?: string): string {
+export function encodeVmId(lineage: string, poolSlot?: string, containerId?: string): string {
   const bytes = encoder.encode(lineage);
   let b64 = "";
   for (const b of bytes) b64 += String.fromCharCode(b);
@@ -444,7 +446,38 @@ export function encodeVmId(lineage: string, poolSlot?: string): string {
     if (!POOL_SLOT_RE.test(poolSlot)) throw new Error("invalid warm pool slot");
     return `vm_${linB64}_p${poolSlot}`;
   }
+  if (containerId !== undefined) {
+    if (!CONTAINER_ID_RE.test(containerId)) throw new Error("invalid container id");
+    return `vm_${linB64}_u${containerId}`;
+  }
   return `vm_${linB64}_${randomHex16()}`;
+}
+
+/** The longest VM id camelfs-cf-containerd accepts (`isValidVMID`). */
+export const VM_ID_MAX_LENGTH = 128;
+const CONTAINER_ID_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * A cold boot's VM id on a container Durable Object made with `newUniqueId()`. The first call to an `idFromName` object
+ * waits for a global check that no such object exists (360-940 ms on the pilot, longer than the container start); a
+ * unique id needs none. Null when the VM id would be too long for the daemon; the boot then names its container DO.
+ */
+export function encodeVmIdOnUniqueContainer(lineage: string, ns: DurableObjectNamespace | undefined): string | null {
+  if (!ns) return null;
+  const vmId = encodeVmId(lineage, undefined, ns.newUniqueId().toString());
+  return vmId.length <= VM_ID_MAX_LENGTH ? vmId : null;
+}
+
+/** The Durable Object id of a VM's own container (`u<64 hex>` suffix), or null. */
+export function vmContainerObjectId(vmId: string): string | null {
+  const suffix = vmId.slice(vmId.lastIndexOf("_") + 1);
+  return suffix.length === 65 && suffix[0] === "u" && CONTAINER_ID_RE.test(suffix.slice(1)) ? suffix.slice(1) : null;
+}
+
+/** The CamelfsContainerDO that runs a VM: its own unique-id object, else the one named `containerKeyForVm`. */
+export function containerObjectIdForVm(ns: DurableObjectNamespace, vmId: string): DurableObjectId {
+  const id = vmContainerObjectId(vmId);
+  return id ? ns.idFromString(id) : ns.idFromName(containerKeyForVm(vmId));
 }
 
 const POOL_SLOT_RE = /^[0-9a-f]{16}$/;

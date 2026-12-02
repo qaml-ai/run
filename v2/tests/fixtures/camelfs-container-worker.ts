@@ -2,6 +2,7 @@ import app, { type CamelfsLineageDO, type CamelfsContainerDO } from "../../worke
 import type { Env } from "../../worker/src/types.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
+import { containerObjectIdForVm } from "../../worker/src/camelfs/objects.ts";
 
 export * from "../../worker/src/index.ts";
 
@@ -13,14 +14,15 @@ export default {
     const blob = /^\/_test\/container-blobs\/([^/]+)\/([a-f0-9]{64})$/.exec(url.pathname);
     if (blob) {
       const namespace = env.CAMELFS_CONTAINER_DO!;
-      const stub = namespace.get(namespace.idFromName(decodeURIComponent(blob[1]!)));
+      // The key is a container key (a VM id or a pool slot's); a cold VM's container is a unique-id object.
+      const stub = namespace.get(containerObjectIdForVm(namespace, decodeURIComponent(blob[1]!)));
       return (stub as unknown as CamelfsContainerDO).readBlob(blob[2]!);
     }
     // Binds a container (by its key) to a VM id, as a boot's /mount does: proves a container serves one VM only.
     const init = /^\/_test\/container-init\/([^/]+)$/.exec(url.pathname);
     if (init && request.method === "POST") {
       const namespace = env.CAMELFS_CONTAINER_DO!;
-      const stub = namespace.get(namespace.idFromName(decodeURIComponent(init[1]!)));
+      const stub = namespace.get(containerObjectIdForVm(namespace, decodeURIComponent(init[1]!)));
       const { vmId, network } = (await request.json()) as { vmId: string; network?: NetworkPolicy };
       try {
         await (stub as unknown as CamelfsContainerDO).initializeLineage(vmId, network ?? null);

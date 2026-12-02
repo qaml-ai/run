@@ -1,7 +1,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
+import { containerKeyForVm, containerObjectIdForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 
@@ -218,7 +218,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   async initializeLineage(vmId: string, network?: NetworkPolicy | null): Promise<{ egressKey: string }> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
-    if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
+    if (!lineage || !ns || !this.ctx.id.equals(containerObjectIdForVm(ns, vmId))) {
       throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
     }
     const bound = await this.ctx.storage.get<string>("bound-vm-v1");
@@ -470,7 +470,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!lineage) return missing();
     const lineages = this.env.CAMELFS_LINEAGE_DO;
     if (!lineages) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_LINEAGE_DO is not configured");
-    if (!await lineages.get(lineages.idFromName(lineage)).ownsBlob(hash)) return missing();
+    const owned = await lineages.get(lineages.idFromName(lineage)).readOwnedBlob(hash);
+    if (!owned.owned) return missing();
+    // Not yet flushed to R2 (a boot no longer waits for that), or hot in the lineage: its bytes came with the answer.
+    if (owned.data) {
+      return new Response(owned.data, {
+        headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", ETag: `"${hash}"` },
+      });
+    }
     if (!this.env.CAMELFS_BUCKET) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET is not configured");
     try {
       const { data } = await getObject(this.env.CAMELFS_BUCKET, hash, "blob");
@@ -755,7 +762,7 @@ export async function callContainerDaemon<T>(
   let text: string;
 
   const containerKey = containerKeyForVm(vmId);
-  const containerStub = env.CAMELFS_CONTAINER_DO?.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKey));
+  const containerStub = env.CAMELFS_CONTAINER_DO?.get(containerObjectIdForVm(env.CAMELFS_CONTAINER_DO, vmId));
   // Bind before the VM can start fetching. Later exec/collect/ack calls keep the immutable
   // binding and need no additional inter-DO RPC on their request path.
   if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
@@ -842,7 +849,7 @@ export async function prestartContainer(
   }
   if (!ns) return null;
   const calledAt = Date.now();
-  const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network);
+  const started = await ns.get(containerObjectIdForVm(ns, vmId)).prestart(vmId, network);
   assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "" }, {
     networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
     accessKey: "",
@@ -875,7 +882,7 @@ async function readDaemonResponseText(res: Response): Promise<string> {
 
 export async function destroyContainerInstance(env: Env, vmId: string): Promise<void> {
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
-    const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(containerKeyForVm(vmId)));
+    const stub = env.CAMELFS_CONTAINER_DO.get(containerObjectIdForVm(env.CAMELFS_CONTAINER_DO, vmId));
     await (stub as unknown as CamelfsContainerDO).destroyContainer();
   }
 }
