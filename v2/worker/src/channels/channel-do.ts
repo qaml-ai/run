@@ -715,12 +715,9 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
 
-    const convKey = this.conversationKey(cfg, event, target);
-    const agentKey = await adapterAgentKey(cfg.id, convKey);
-    const { agentId } = await ensureChannelAgent(this.env, {
-      id: cfg.id, tenantId: cfg.tenantId, name: cfg.name, kind: cfg.kind, definition: cfg.definition,
-      agentConfigJson: cfg.agentConfigJson, bindChannel: true,
-    }, agentKey);
+    const answering = cfg.agent ? await this.boundAgent(cfg, event, target) : await this.conversationAgent(cfg, event, target);
+    if (!answering) return;
+    const { key: agentKey, id: agentId } = answering;
     this.upsertThread(tkey, target, event.meta, { key: agentKey, id: agentId });
     const agentStub = getAgentStub(this.env, agentId);
 
@@ -1333,6 +1330,36 @@ export class ChannelDO extends DurableObject<Env> {
     await getTenantStub(this.env, cfg.tenantId).setChannelStatus(cfg.id, "disabled", reason).catch(error => {
       this.log("channel", "status_sync_failed", { detail: (error as Error).message });
     });
+  }
+
+  // ---- Which agent answers ----
+
+  /** #1388: this ChannelDO knows `agent`. The Worker asks before it gives a channel one; a missing method refuses. */
+  async channelAgentsSupported(): Promise<true> {
+    return true;
+  }
+
+  /** The conversation's own agent, made (or brought up to date) from the channel's definition and config. */
+  private async conversationAgent(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): Promise<{ key: string; id: string }> {
+    const key = await adapterAgentKey(cfg.id, this.conversationKey(cfg, event, target));
+    const { agentId } = await ensureChannelAgent(this.env, {
+      id: cfg.id, tenantId: cfg.tenantId, name: cfg.name, kind: cfg.kind, definition: cfg.definition,
+      agentConfigJson: cfg.agentConfigJson, bindChannel: true,
+    }, key);
+    return { key, id: agentId };
+  }
+
+  /**
+   * #1388: the existing agent the channel answers as. Its config is never re-applied. When it is gone the channel
+   * turns off with `statusReason: "agent_deleted"` (a reply now would only be held while it is off); nothing makes a
+   * stand-in agent.
+   */
+  private async boundAgent(cfg: ChannelRuntimeConfig, event: InboundEvent, target: Target): Promise<{ key: string; id: string } | null> {
+    const entry = await getTenantStub(this.env, cfg.tenantId).resolveAgent(cfg.agent!);
+    if (entry && entry.id === cfg.agent) return { key: entry.key, id: entry.id };
+    this.log("turn", "failed", { eventId: event.id, conversation: target.conversation, detail: "agent_deleted" });
+    await this.disable(cfg, "agent_deleted");
+    return null;
   }
 
   // ---- Proactive sends (the agent's send_channel_message tool) ----

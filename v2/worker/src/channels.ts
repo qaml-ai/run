@@ -8,14 +8,15 @@ import {
   type ChannelAdapterRecord,
   type ChannelView,
 } from "./tenant-do.ts";
-import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env } from "./types.ts";
+import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { ApiError, extractApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env } from "./types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";
 import { buildAdapterCtx } from "./channels/ctx.ts";
 import { isSendError, type AccessMode, type ChannelScope, type RawRequest } from "./channels/contract.ts";
 import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts";
 import { processHttpInbound } from "./channels/http-inbound.ts";
-import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits } from "./channels/types.ts";
+import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
 
 export type { ChannelView };
 
@@ -45,6 +46,8 @@ export interface ChannelCreateBody {
   access?: { mode?: AccessMode; allow?: unknown; approvers?: unknown; owner?: unknown; confirm?: unknown };
   limits?: Partial<ChannelLimits>;
   settings?: Record<string, unknown>;
+  /** #1388: an existing agent (id or key) to answer as, instead of `definition`. `null` on PATCH goes back. */
+  agent?: string | null;
 }
 
 export interface ChannelResponse extends ChannelView {
@@ -89,7 +92,7 @@ function resolveKind(body: ChannelCreateBody): Resolved {
   const kind = body.kind ?? "http";
   const legacyFields = body.secret !== undefined || body.outboundUrl !== undefined || body.webhookSettings !== undefined;
   const adapterFields = body.credentials !== undefined || body.scope !== undefined || body.access !== undefined ||
-    body.limits !== undefined || body.settings !== undefined || body.keyTemplate !== undefined;
+    body.limits !== undefined || body.settings !== undefined || body.keyTemplate !== undefined || body.agent !== undefined;
   switch (kind) {
     case "http":
       // An http channel is always on the core; adapter fields add scopes and end users on top.
@@ -339,6 +342,122 @@ async function finishResponse(
   return response;
 }
 
+// ---- #1388: a channel that answers as an existing agent ----
+
+/**
+ * Check `agent` for a channel and resolve it (an id or a key) to the tenant's agent. In this first version only an
+ * owner-only channel may answer as an existing agent: anyone else writing to it would share that one agent's memory
+ * and files. Both Durable Objects that keep the field are asked first, so one still on older code (up to a day after
+ * a deploy) refuses instead of dropping `agent` and leaving a channel that makes its own agents from no definition.
+ */
+async function channelAgentFor(
+  env: Env,
+  tenantId: string,
+  channelId: string,
+  adapter: AdapterId,
+  access: ChannelAccess,
+  input: Pick<ChannelCreateBody, "agent" | "definition" | "agentConfig">,
+): Promise<{ id: string; key: string }> {
+  const { agent } = input;
+  if (typeof agent !== "string" || !agent.trim() || agent.length > 200) {
+    throw new ApiError(400, "invalid_request", "agent must be an agent's id or key");
+  }
+  if (input.definition != null || input.agentConfig != null) {
+    throw new ApiError(400, "invalid_request", "A channel answers as an agent or with a definition (and agentConfig), not both");
+  }
+  if (adapter === "http") {
+    throw new ApiError(400, "invalid_request", "An http channel's end users would all share one agent: agent is for telegram, slack and email channels");
+  }
+  if (access.mode !== "owner" || access.allow.length || access.approvers.length) {
+    throw new ApiError(400, "agent_needs_owner_only", 'A channel that answers as an existing agent must be owner-only for now (access.mode "owner", no allow or approvers): anyone else writing to it would share the agent\'s memory and files');
+  }
+  const tenantStub = getTenantStub(env, tenantId);
+  const unavailable = () => new ApiError(503, "channel_agents_unavailable", "Channels can't answer as an existing agent on this account yet. Try again later today.");
+  await tenantStub.channelAgentsSupported().catch(error => {
+    throw isMissingRpcMethod(error, "channelAgentsSupported") ? unavailable() : error;
+  });
+  await getChannelStub(env, channelId).channelAgentsSupported().catch(error => {
+    throw isMissingRpcMethod(error, "channelAgentsSupported") ? unavailable() : error;
+  });
+  const entry = await tenantStub.resolveAgent(agent.trim());
+  if (!entry) throw new ApiError(404, "agent_not_found", `No agent '${agent.trim()}' on this account`);
+  return { id: entry.id, key: entry.key };
+}
+
+/** Give the agent its channel binding (send_channel_message), or take it back. Only that field of the agent changes. */
+async function bindAgentToChannel(env: Env, tenantId: string, agentId: string, channel: { id: string; kind: string }): Promise<void> {
+  await getAgentStub(env, agentId).bindChannel({ tenantId, channel }).catch(error => {
+    if (isMissingRpcMethod(error, "bindChannel")) {
+      throw new ApiError(503, "channel_agents_unavailable", "This agent can't answer on a channel until it next restarts on current code. Try again later today.");
+    }
+    throw error;
+  });
+}
+
+async function unbindAgentFromChannel(env: Env, tenantId: string, agentId: string, channelId: string): Promise<void> {
+  // The agent may be gone already (deleted, which is why the channel let it go): nothing to take back then.
+  await getAgentStub(env, agentId).bindChannel({ tenantId, channel: null, expectChannelId: channelId }).catch(error => {
+    const known = extractApiError(error);
+    if (known?.code === "agent_not_initialized" || isMissingRpcMethod(error, "bindChannel")) return;
+    throw error;
+  });
+}
+
+/**
+ * PATCH's `agent`, checked before anything is written: point the channel at an existing agent, at another one, or back
+ * at a definition (`agent: null`, with the new `definition` if any). Returns the change to apply, or null.
+ */
+async function checkChannelAgentChange(
+  env: Env,
+  tenantId: string,
+  runtime: ChannelRuntimeConfig,
+  input: ChannelCreateBody,
+): Promise<{ to: { id: string; key: string } | null } | null> {
+  if (input.agent === undefined) {
+    if (!runtime.agent) return null;
+    if (input.definition != null || input.agentConfig != null) {
+      throw new ApiError(400, "invalid_request", "This channel answers as an agent: send agent: null with the definition to answer with a definition again");
+    }
+    if (input.access !== undefined) {
+      const access = normalizeAccess(runtime.adapter as AdapterId, input.access, runtime.access);
+      if (access.mode !== "owner" || access.allow.length || access.approvers.length) {
+        throw new ApiError(400, "agent_needs_owner_only", 'A channel that answers as an existing agent must stay owner-only (access.mode "owner", no allow or approvers). Send agent: null first');
+      }
+    }
+    return null;
+  }
+  if (!runtime.adapter) throw new ApiError(400, "invalid_request", `agent is for adapter channels; this is a legacy ${runtime.kind} channel`);
+  if (input.agent === null) return runtime.agent ? { to: null } : null;
+  const access = normalizeAccess(runtime.adapter as AdapterId, input.access, runtime.access);
+  const next = await channelAgentFor(env, tenantId, runtime.id, runtime.adapter as AdapterId, access, input);
+  return next.id === runtime.agent ? null : { to: next };
+}
+
+/** Apply a checked `agent` change, right before the rest of the update is saved and pushed to the ChannelDO. */
+async function applyChannelAgentChange(
+  env: Env,
+  tenantId: string,
+  runtime: ChannelRuntimeConfig,
+  change: { to: { id: string; key: string } | null } | null,
+  definition: string | null | undefined,
+): Promise<void> {
+  if (!change) return;
+  const tenantStub = getTenantStub(env, tenantId);
+  if (change.to === null) {
+    await tenantStub.setChannelAgent(runtime.id, null, definition ?? null);
+    await unbindAgentFromChannel(env, tenantId, runtime.agent!, runtime.id);
+    return;
+  }
+  await bindAgentToChannel(env, tenantId, change.to.id, { id: runtime.id, kind: runtime.adapter! });
+  try {
+    await tenantStub.setChannelAgent(runtime.id, change.to.id);
+  } catch (error) {
+    await unbindAgentFromChannel(env, tenantId, change.to.id, runtime.id).catch(() => {});
+    throw error;
+  }
+  if (runtime.agent) await unbindAgentFromChannel(env, tenantId, runtime.agent, runtime.id);
+}
+
 export async function createChannelRecord(
   env: Env,
   tenantId: string,
@@ -370,6 +489,10 @@ export async function createChannelRecord(
   const limits = normalizeLimits(adapter, input.limits);
   const settings = normalizeSettings(adapter, env, input.settings);
   const channelId = mintChannelId(tenantId);
+  const answeringAs = input.agent != null ? await channelAgentFor(env, tenantId, channelId, adapter, access, input) : null;
+  // The agent learns its channel before anything else is set up (a webhook registered, an address taken): an agent
+  // already on another channel refuses here, and a channel row never names an agent that would refuse it.
+  if (answeringAs) await bindAgentToChannel(env, tenantId, answeringAs.id, { id: channelId, kind: adapter });
   const webhookUrl = channelWebhookUrl(origin, channelId);
   // Slack: the manifest link comes first, the credentials after the app exists. Everything else needs them now.
   const credentials = credentialInput(adapter, input.credentials, adapter !== "slack");
@@ -384,6 +507,7 @@ export async function createChannelRecord(
     else if (adapter !== "http") account = await connectAdapter(env, adapter, { channelId, credentials: credentials ?? {}, settings, webhookUrl, secret });
   } catch (error) {
     if (adapter === "email") await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).deleteChannelEmailRoutes(channelId, tenantId).catch(() => {});
+    if (answeringAs) await unbindAgentFromChannel(env, tenantId, answeringAs.id, channelId).catch(() => {});
     throw error;
   }
   const adapterRecord: ChannelAdapterRecord = {
@@ -400,7 +524,16 @@ export async function createChannelRecord(
     ...(adapter === "http" ? { outboundUrl: input.outboundUrl, secret: input.secret, webhookSettings: input.webhookSettings } : {}),
     adapterRecord,
     preassignedId: channelId,
+    ...(answeringAs ? { agentId: answeringAs.id } : {}),
+  }).catch(async error => {
+    if (answeringAs) await unbindAgentFromChannel(env, tenantId, answeringAs.id, channelId).catch(() => {});
+    throw error;
   });
+  if (answeringAs && view.agent !== answeringAs.id) {
+    // Never a channel that silently makes its own agents instead.
+    await deleteChannelRecord(env, tenantId, view.id).catch(() => {});
+    throw new ApiError(503, "channel_agents_unavailable", "Channels can't answer as an existing agent on this account yet. Try again later today.");
+  }
   const runtime = await tenantStub.getChannelRuntime(view.id);
   await getChannelStub(env, view.id).configure(runtime!);
   return finishResponse(env, view, origin, { pair: access.mode !== "anyone" });
@@ -432,6 +565,7 @@ export async function updateChannelRecord(
   if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
   const origin = channelPublicOrigin(env, request);
   if (input.kind !== undefined && input.kind !== runtime.kind) throw new ApiError(400, "invalid_request", "A channel's kind can't change");
+  const agentChange = await checkChannelAgentChange(env, tenantId, runtime, input);
   for (const field of ["id", "outboundUrl", "secret", "webhookSettings"] as const) {
     if (input[field] !== undefined) throw new ApiError(400, "invalid_request", `${field} can't be changed; create a new channel`);
   }
@@ -491,6 +625,7 @@ export async function updateChannelRecord(
     status = "disabled";
     statusReason = "disabled_by_owner";
   }
+  await applyChannelAgentChange(env, tenantId, runtime, agentChange, input.definition);
   const updated = await tenantStub.updateChannel(channelId, {
     ...(input.name !== undefined ? { name: input.name } : {}),
     ...(input.definition !== undefined ? { definition: input.definition } : {}),
@@ -521,6 +656,7 @@ export async function deleteChannelRecord(env: Env, tenantId: string, channelId:
   }
   if (runtime.adapter === "email") await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).deleteChannelEmailRoutes(channelId, tenantId);
   const deleted = await tenantStub.deleteRoutedChannel(channelId);
+  if (runtime.agent) await unbindAgentFromChannel(env, tenantId, runtime.agent, channelId).catch(() => {});
   return { deleted, ...(disconnected !== undefined ? { disconnected } : {}), ...(disconnectError ? { disconnectError } : {}) };
 }
 
@@ -544,15 +680,28 @@ export async function channelEvents(env: Env, tenantId: string, channelId: strin
  * The console's live test panel: run the channel's definition on a private test conversation and return the reply.
  * Nothing is posted to the platform, and the test agent can't post either.
  */
-export async function testChannel(env: Env, tenantId: string, channelId: string, text: unknown): Promise<Record<string, unknown>> {
-  if (typeof text !== "string" || !text.trim() || text.length > 8_000) throw new ApiError(400, "invalid_request", "text must be 1-8,000 characters");
-  const runtime = await getTenantStub(env, tenantId).getChannelRuntime(channelId);
-  if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
-  const agentKey = await adapterAgentKey(channelId, "console-test");
+/** The test conversation's own agent, made from the channel's definition (never bound to the platform). */
+async function testAgent(env: Env, tenantId: string, runtime: ChannelRuntimeConfig): Promise<{ agentKey: string; agentId: string }> {
+  const agentKey = await adapterAgentKey(runtime.id, "console-test");
   const { agentId } = await ensureChannelAgent(env, {
     id: runtime.id, tenantId, name: runtime.name, kind: runtime.kind, definition: runtime.definition,
     agentConfigJson: runtime.agentConfigJson, bindChannel: false,
   }, agentKey);
+  return { agentKey, agentId };
+}
+
+/** #1388: a channel that answers as an existing agent is tested on that agent; the test is in its history. */
+async function testBoundAgent(env: Env, tenantId: string, agent: string): Promise<{ agentKey: string; agentId: string }> {
+  const entry = await getTenantStub(env, tenantId).resolveAgent(agent);
+  if (!entry || entry.id !== agent) throw new ApiError(409, "agent_deleted", "The agent this channel answers as was deleted: point the channel at another agent");
+  return { agentKey: entry.key, agentId: entry.id };
+}
+
+export async function testChannel(env: Env, tenantId: string, channelId: string, text: unknown): Promise<Record<string, unknown>> {
+  if (typeof text !== "string" || !text.trim() || text.length > 8_000) throw new ApiError(400, "invalid_request", "text must be 1-8,000 characters");
+  const runtime = await getTenantStub(env, tenantId).getChannelRuntime(channelId);
+  if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
+  const { agentKey, agentId } = runtime.agent ? await testBoundAgent(env, tenantId, runtime.agent) : await testAgent(env, tenantId, runtime);
   const started = Date.now();
   const run = await getAgentStub(env, agentId).startRun({
     prompt: `[Channel test message from the console]\n\n${text}`, actor: "channel:console-test", wait: true,

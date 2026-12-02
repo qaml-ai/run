@@ -32,6 +32,11 @@ export interface ChannelCreateInput {
   type?: ChannelKind;
   name?: string;
   definition?: string;
+  /**
+   * An existing agent (id or key) every conversation goes to, instead of `definition`: owner-only channels, Telegram,
+   * Slack and email. `null` (update) goes back to a definition.
+   */
+  agent?: string | null;
   agentConfig?: AgentConfig;
   /** Telegram: `{ botToken }`; Slack: `{ botToken, signingSecret }` (or later, by update). */
   credentials?: Record<string, string>;
@@ -54,6 +59,8 @@ export interface Channel {
   kind: string;
   name: string;
   definition: string | null;
+  /** The id of the existing agent this channel answers as. Absent: agents made from `definition`. */
+  agent?: string;
   adapter?: string;
   scope?: ChannelScope;
   access?: { mode: ChannelAccessMode; allow: string[]; approvers: string[]; owner?: string };
