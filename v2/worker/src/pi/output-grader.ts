@@ -153,10 +153,10 @@ function userText(entry: EntryRecord): string | null {
 /**
  * Corrective retries already spent in the current run: the correction inputs between the newest entry (at or below
  * `maxEntryId`) and the user input that started the run. Any other user input (the prompt, a steer) ends the scan,
- * so a new user message restarts the budget. Pure function of the committed transcript, so a hook that runs again
+ * so a new user message restarts the budget. `marker` is the prefix counted (the outcome grader counts its own). Pure function of the committed transcript, so a hook that runs again
  * after a crash or reopen sees the same count: a retry is neither counted twice nor skipped.
  */
-export async function countCorrections(read: DescendingEntryReader, maxEntryId?: EntryId): Promise<number> {
+export async function countCorrections(read: DescendingEntryReader, maxEntryId?: EntryId, marker = CORRECTION_MARKER): Promise<number> {
   let count = 0;
   let cursor: Cursor | undefined;
   for (let pages = 0; pages < SCAN_MAX_PAGES; pages++) {
@@ -164,7 +164,7 @@ export async function countCorrections(read: DescendingEntryReader, maxEntryId?:
     for (const entry of page.items) {
       const text = userText(entry);
       if (text === null) continue;
-      if (!text.startsWith(CORRECTION_MARKER)) return count;
+      if (!text.startsWith(marker)) return count;
       count += 1;
     }
     if (!page.next) break;

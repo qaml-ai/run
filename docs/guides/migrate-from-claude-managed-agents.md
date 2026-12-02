@@ -56,6 +56,8 @@ key.
   Anthropic.
 - Events: `user.message` (text and images: base64, URL or a file id), `user.interrupt`, `user.custom_tool_result` (text and base64 images),
   `user.tool_confirmation` (including `deny_message`, which the model sees).
+- Outcomes: `user.define_outcome` (text or file rubric, `max_iterations`), graded by a separate request to the
+  session's model, with `span.outcome_evaluation_start` / `_end` and the session's `outcome_evaluations`.
 - Listing events with `types`, `order`, `created_at` bounds and paging, and the live event stream, with
   `event_deltas: ["agent.message"]` previews (`event_start`, `event_delta`).
 - Session threads: the primary thread, its events and its stream.
@@ -221,6 +223,12 @@ agent are refused until you replace it. Upload each skill's files with `client.s
 same `SKILL.md` and files), then update the agent's `skills` to the new `skill_id`. Skill files must be UTF-8 text,
 512 KiB in all.
 
+### Outcomes
+
+A session's `user.define_outcome` is imported as a user message with its description and inline rubric (a file
+rubric is named, not copied). The grader's evaluations are not imported, and an outcome in progress does not continue:
+send a new `user.define_outcome` to the imported session to keep grading.
+
 ### Networking
 
 `networking: limited` is enforced for every session on the environment: the sandbox, `web_fetch` and `web_search`
@@ -242,7 +250,7 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **No vaults, memory stores, prebuilt skills, deployments, outcomes or self-hosted
+- **No vaults, memory stores, prebuilt skills, deployments or self-hosted
   environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with
   Anthropic's thread events and child threads. Send `workflows: {"type": "disabled"}` (dynamic workflow runs and the

@@ -84,6 +84,20 @@ import {
   type PendingInput,
 } from "./mapping.ts";
 import { sessionUpdatedEvent, type SessionUpdateFields } from "./session-updated.ts";
+import {
+  checkInitialOutcomes,
+  DEFAULT_MAX_ITERATIONS,
+  deleteOutcomes,
+  fillDefineOutcomes,
+  loadOutcomes,
+  NS_OUTCOME,
+  outcomeEvaluationsField,
+  outcomePrompt,
+  parseDefineOutcome,
+  rubricText,
+  saveOutcome,
+  type OutcomeDoc,
+} from "./outcomes.ts";
 import { environmentWorkspace, sessionWorkspace } from "./workspace.ts";
 import { mountSkillRoutes, resolveSkillRefs, type SkillDeps } from "./skills.ts";
 import { getSkillStore } from "../../skills.ts";
@@ -902,7 +916,16 @@ function isActive(state: SessionState): boolean {
   return Boolean(state.activeRunId) || state.runs.some((r) => r.status === "running" || r.status === "queued");
 }
 
-function renderSession(doc: SessionDoc, state: SessionState): Json {
+/** The session's outcome documents, read only when its runs have outcomes. */
+async function sessionOutcomes(cma: Cma, doc: SessionDoc, runs: RunRecord[]): Promise<Map<string, OutcomeDoc>> {
+  return runs.some((r) => r.outcome) ? loadOutcomes(cma.tenant, doc.session.id as string) : new Map();
+}
+
+async function renderSessionFull(cma: Cma, doc: SessionDoc, state: SessionState): Promise<Json> {
+  return renderSession(doc, state, await sessionOutcomes(cma, doc, state.runs));
+}
+
+function renderSession(doc: SessionDoc, state: SessionState, outcomes: Map<string, OutcomeDoc> = new Map()): Json {
   const s = doc.session;
   const created = Date.parse(s.created_at as string);
   const active = sessionActiveSeconds(state.runs);
@@ -914,7 +937,7 @@ function renderSession(doc: SessionDoc, state: SessionState): Json {
     created_at: s.created_at,
     environment_id: s.environment_id,
     metadata: s.metadata ?? {},
-    outcome_evaluations: [],
+    outcome_evaluations: outcomeEvaluationsField(state.runs, outcomes),
     resources: (doc.resources ?? []).map((r) => r.resource),
     stats: { active_seconds: active, duration_seconds: Math.round((Date.now() - created) / 1000) },
     // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle.
@@ -1019,7 +1042,7 @@ function firstEventPrep(events: unknown): { prep: Omit<NonNullable<AuthorizePara
   const type = first && typeof first === "object" ? first.type : undefined;
   // The internal routes each event used to call, and their scope checks: POST runs (agent:run) for a message;
   // GET inputs (agent:read), then POST inputs/:id (agent:input) for a tool result or confirmation.
-  if (type === "user.message") {
+  if (type === "user.message" || type === "user.define_outcome") {
     return { kind: "run", prep: { operations: ["run"], includeProviderCredentials: true, preacquireRunId: randomId("run", 8) } };
   }
   if (type === "user.custom_tool_result" || type === "user.tool_confirmation") return { kind: "input", prep: { operations: ["read", "input"] } };
@@ -1208,8 +1231,58 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         }
         break;
       }
-      case "user.define_outcome":
-        throw notSupported("user.define_outcome (outcomes and graders; camelRun's outputSchema grader is the nearest feature)");
+      case "user.define_outcome": {
+        const def = parseDefineOutcome(ev);
+        // One outcome at a time, as at Anthropic; and none while a call waits on the caller.
+        const state = await readSessionState(cma, doc);
+        const open = state.runs.find((r) => r.outcome && (r.status === "queued" || r.status === "running" || r.status === "input_required"));
+        if (open) {
+          throw invalid(`Outcome '${open.outcome!.id}' is still in progress: send the next user.define_outcome after its terminal span.outcome_evaluation_end, or send user.interrupt`);
+        }
+        if (state.pending.length > 0) {
+          throw invalid("The session is waiting for a custom tool result or a tool confirmation: answer it (or send user.interrupt) before defining an outcome");
+        }
+        const rubric = await rubricText(cma.env, cma.tenant, cma.auth.tenantId, def.rubric);
+        const outcomeId = newId("outc");
+        const budgetUsd = budgetToUsd(doc.session.budget);
+        const body = {
+          prompt: outcomePrompt(def.description, rubric),
+          whileRunning: "queue" as const,
+          wait: false,
+          outcome: { id: outcomeId, description: def.description, rubric, maxIterations: def.maxIterations ?? DEFAULT_MAX_ITERATIONS },
+        };
+        // The document first: a stream that reads the run's echo finds its description and rubric.
+        await saveOutcome(cma.tenant, {
+          outcome_id: outcomeId,
+          session_id: doc.session.id as string,
+          description: def.description,
+          rubric: def.rubric,
+          max_iterations: def.maxIterations,
+          processed_at: now,
+        });
+        const p = await prepFor("run");
+        let run: RunRecord;
+        try {
+          run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
+            budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
+        } catch (err) {
+          await cma.tenant.compatDelete(NS_OUTCOME, outcomeId).catch(() => false);
+          throw err;
+        }
+        timing?.mark("run");
+        console.log({ message: "anthropic compat outcome", request_id: cma.requestId, session_id: doc.session.id, agent_id: doc.camelAgentId, run_id: run.id, outcome_id: outcomeId });
+        runIds.push(run.id);
+        out.push({
+          id: `sevt_u_${run.id}`,
+          description: def.description,
+          max_iterations: def.maxIterations,
+          outcome_id: outcomeId,
+          processed_at: now,
+          rubric: def.rubric,
+          type: "user.define_outcome",
+        });
+        break;
+      }
       case "user.tool_result":
         throw notSupported("user.tool_result (self-hosted tool execution)");
       case "system.message":
@@ -1256,7 +1329,7 @@ async function allSessionEvents(cma: Cma, doc: SessionDoc): Promise<Json[]> {
   // Runs first, then history: a run that reads as finished already has its messages persisted.
   const state = await readSessionState(cma, doc);
   const { messages } = await readHistory(cma, doc);
-  return buildSessionEvents({
+  const events = buildSessionEvents({
     history: messages,
     runs: state.runs,
     pending: state.pending,
@@ -1266,6 +1339,7 @@ async function allSessionEvents(cma: Cma, doc: SessionDoc): Promise<Json[]> {
     messageIds: messageIdsOf(doc),
     ...(await rosterView(cma, doc)),
   });
+  return fillDefineOutcomes(events, await sessionOutcomes(cma, doc, state.runs));
 }
 
 // ---- Session resources and threads ----
@@ -1512,6 +1586,7 @@ const STREAM_URGENT_TRIGGERS = new Set(["run_completed", "run_failed", "run_canc
 const LIVE_TRIGGERS = new Set([
   "run_queued", "run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled",
   "input_required", "input_resolved", "tool_call_start", "tool_call_end", "context_compacted", "output_graded",
+  "outcome_evaluation",
 ]);
 /** `event_deltas[]` values Anthropic accepts, and how many. */
 const DELTA_TYPES = new Set(["agent.message", "agent.thinking"]);
@@ -1811,6 +1886,9 @@ async function streamSession(
 
   const refresh = async (): Promise<boolean> => {
     const read = await events.read();
+    if (!read.deleted && read.events.some((e) => e.type === "user.define_outcome")) {
+      read.events = fillDefineOutcomes(read.events, await loadOutcomes(cma.tenant, sessionId));
+    }
     if (read.deleted) {
       const ev = { id: `sevt_d_${sessionId}`, processed_at: new Date().toISOString(), type: "session.deleted" };
       await frame("session.deleted", ev);
@@ -2109,6 +2187,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const resources = (Array.isArray(body.resources) ? body.resources : []) as unknown[];
       if (resources.length > MAX_SESSION_RESOURCES) throw invalid(`At most ${MAX_SESSION_RESOURCES} resources per session`);
       const resourceInputs = resources.map((r) => parseResourceInput(r));
+      checkInitialOutcomes(body.initial_events);
       if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) {
         throw notSupported("vaults; set MCP credentials with camelRun MCP headers or `auth: runtime` on /v2 agents");
       }
@@ -2281,7 +2360,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // The agent was created by this request; without initial events it has no runs and no inputs to read back.
     const state: SessionState = hasInitialEvents ? await readSessionState(cma, doc) : { runs: [], pending: [], activeRunId: null };
     if (hasInitialEvents) timing.mark("state");
-    return c.json(renderSession(doc, state), 200, timing.headers());
+    return c.json(await renderSessionFull(cma, doc, state), 200, timing.headers());
   }));
   app.get("/v1/sessions", route(READ, async (c, cma) => {
     const limit = limitParam(c, 20, 100);
@@ -2290,7 +2369,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const order = c.req.query("order") === "asc" ? "asc" : "desc";
     const page = await cma.tenant.compatList(NS_SESSION, { limit, after: pageParam(c), order, ...(agentId ? { parent: agentId } : {}) });
     const docs = (page.docs as SessionDoc[]).filter((d) => includeArchived || !d.session.archived_at);
-    const sessions = await Promise.all(docs.map(async (d) => renderSession(d, await readSessionState(cma, d))));
+    const sessions = await Promise.all(docs.map(async (d) => renderSessionFull(cma, d, await readSessionState(cma, d))));
     const url = new URL(c.req.url);
     const statuses = [...url.searchParams.getAll("statuses"), ...url.searchParams.getAll("statuses[]")].flatMap((s) => s.split(","));
     const data = statuses.length > 0 ? sessions.filter((s) => statuses.includes(s.status as string)) : sessions;
@@ -2302,7 +2381,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     timing.mark("authorize");
     const state = await readSessionState(cma, doc);
     timing.mark("state");
-    return c.json(renderSession(doc, state), 200, timing.headers());
+    return c.json(await renderSessionFull(cma, doc, state), 200, timing.headers());
   }));
   app.post("/v1/sessions/:id", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
@@ -2338,13 +2417,14 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // Open streams on the session read it now rather than at their next idle poll. Best effort: a stream that misses
     // the notice (an agent object still on older code during a deploy) sends the event at that poll.
     if (updated) cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
-    return c.json(renderSession(doc, await readSessionState(cma, doc)));
+    return c.json(await renderSessionFull(cma, doc, await readSessionState(cma, doc)));
   }));
   app.delete("/v1/sessions/:id", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
     await v2(cma, "DELETE", `/v2/agents/${encodeURIComponent(doc.camelKey)}`).catch((err: unknown) => {
       if ((err as CompatError).status !== 404) throw err;
     });
+    await deleteOutcomes(cma.tenant, doc.session.id as string);
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string);
     await deleteRosterDefinitions(cma, doc.roster);
     return c.json({ id: doc.session.id, type: "session_deleted" });
@@ -2356,7 +2436,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       doc.session.updated_at = doc.session.archived_at;
       await saveSession(cma, doc);
     }
-    return c.json(renderSession(doc, await readSessionState(cma, doc)));
+    return c.json(await renderSessionFull(cma, doc, await readSessionState(cma, doc)));
   }));
 
   // Session events

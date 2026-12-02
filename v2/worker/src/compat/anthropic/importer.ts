@@ -23,6 +23,7 @@ import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, UNSUPPORTED_TOOL_OPTIONS, type Json } from "./mapping.ts";
 import { importMultiagent } from "./multiagent.ts";
+import { outcomePrompt } from "./outcomes.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type { ImportReport } from "./import-report.ts";
@@ -341,6 +342,14 @@ export function eventsToMessages(events: Json[]): StoredMessage[] {
         assistant = null;
         drafts.push({ role: "user", content: { text: text(ev.content) }, createdAt: at(ev) });
         break;
+      case "user.define_outcome": {
+        // The outcome's task, as the agent got it; the grader's evaluations are not imported (import-report NOT_MOVED).
+        assistant = null;
+        const rubric = ev.rubric as Json | undefined;
+        const rubricText = rubric?.type === "text" && typeof rubric.content === "string" ? rubric.content : `[rubric file ${String(rubric?.file_id)} not imported]`;
+        drafts.push({ role: "user", content: { text: outcomePrompt(String(ev.description ?? ""), rubricText) }, createdAt: at(ev) });
+        break;
+      }
       case "agent.message": {
         const t = text(ev.content);
         if (!t) break;

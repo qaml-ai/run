@@ -8,6 +8,7 @@ import { BROWSER_REAP_JOB, browserLoopbackAllowed } from "./browser-session/engi
 import { mintAgentToken, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
+import { normalizeRunOutcome, runOutcomeView } from "./pi/run-outcome.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
 import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
 import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
@@ -465,6 +466,9 @@ export class AgentDO extends DurableObject<Env> {
     }
     if (!runColumns.some((column) => column.name === "output_grade_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
+    }
+    if (!runColumns.some((column) => column.name === "outcome_json")) {
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN outcome_json TEXT");
     }
     if (!runColumns.some((column) => column.name === "billing_model")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_model TEXT");
@@ -1423,6 +1427,7 @@ export class AgentDO extends DurableObject<Env> {
         text: string;
         output_json: string | null;
         output_grade_json: string | null;
+        outcome_json: string | null;
         tool_calls_json: string;
         files_changed_json: string;
         usage_json: string;
@@ -1560,6 +1565,7 @@ export class AgentDO extends DurableObject<Env> {
       text: liveOverlay ? liveOverlay.text : row.text,
       output: row.output_json ? JSON.parse(row.output_json) : null,
       ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
+      ...(row.outcome_json ? { outcome: runOutcomeView(row.outcome_json) } : {}),
       batchedInto: row.batched_into,
       inputs,
       toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
@@ -1734,6 +1740,10 @@ export class AgentDO extends DurableObject<Env> {
       );
     }
     const outputSchemaRetries = rawRetries ?? null;
+    const outcome = normalizeRunOutcome(body.outcome);
+    if (outcome && whileRunning === "steer") {
+      throw new ApiError(400, "invalid_outcome", "A run with an outcome must use whileRunning: queue");
+    }
     const idempotencyKey = body.idempotencyKey?.trim() || null;
 
     if (idempotencyKey) {
@@ -1844,7 +1854,7 @@ export class AgentDO extends DurableObject<Env> {
 
     if (hints) {
       // A turn waiting behind another one takes its default and credentials when it can actually start.
-      const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null;
+      const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome;
       const waiting = requestsDefaultModel(cfg.model) && (batchWindow || this.ctx.storage.sql.exec(
         "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
       ).toArray().length > 0);
@@ -1856,8 +1866,8 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
         runId,
         idempotencyKey,
         whileRunning,
@@ -1871,6 +1881,7 @@ export class AgentDO extends DurableObject<Env> {
         outputSchemaRetries,
         keyScope,
         body.origin ? JSON.stringify(body.origin) : null,
+        outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
       );
       if (body.channelWatch) {
         if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
@@ -1933,15 +1944,16 @@ export class AgentDO extends DurableObject<Env> {
               billing_key_scope: string | null;
               spend_limit_usd: number | null;
               actor: string | null;
+              has_outcome: number;
             }>(
-              `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
+              `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
             )
             .toArray();
         let queued = readQueued();
         if (queued.length === 0) break;
 
         const canBatch = (run: (typeof queued)[number]) =>
-          run.spend_limit_usd === null && run.actor === null;
+          run.spend_limit_usd === null && run.actor === null && !run.has_outcome;
         if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
           await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
           if (this.destroying || !this.sqlReady) break;

@@ -1,6 +1,7 @@
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
 import type { OutputGrade } from "./pi/output-grader.ts";
+import type { OutcomeEvaluation, OutcomeSpec } from "./pi/outcome-grader.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import type { ToolImageRef } from "./tool-images.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -542,6 +543,8 @@ export interface RunRecord {
   output: unknown;
   /** Present for runs with an `outputSchema`: how the final answer fared against it (see docs/API_V2.md). */
   outputGrade?: OutputGrade;
+  /** Present for runs started with an `outcome`: its id, iterations and the grader's evaluations so far. */
+  outcome?: RunOutcomeView;
   batchedInto: string | null;
   inputs: PendingInputView[];
   toolCalls: ToolCallSummary[];
@@ -562,8 +565,20 @@ export interface StoredRunFile extends RunFile {
   resized?: ToolImageRef;
 }
 
+/** A run's outcome as its run record shows it (`pi/run-outcome.ts`). */
+export interface RunOutcomeView {
+  id: string;
+  maxIterations: number;
+  evaluations: OutcomeEvaluation[];
+}
+
 export interface StartRunInput {
   prompt: string;
+  /**
+   * Grade the agent's answers against a rubric and send it back to revise until satisfied or out of iterations
+   * (`pi/outcome-grader.ts`). `maxIterations` defaults to 3, at most 20. Runs with an outcome are never batched.
+   */
+  outcome?: Partial<OutcomeSpec> | null;
   actor?: string;
   keyScope?: string | null;
   files?: RunFile[];

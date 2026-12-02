@@ -73,7 +73,7 @@ export interface ToolDifference {
 
 /** Something the importer never moves. Always present, whatever the account holds. */
 export interface NotMovedNote {
-  what: "workspace_files" | "environment_packages" | "vault_secrets" | "mcp_credentials" | "memory_stores" | "files" | "deployments_and_schedules" | "skills";
+  what: "workspace_files" | "environment_packages" | "vault_secrets" | "mcp_credentials" | "memory_stores" | "files" | "deployments_and_schedules" | "skills" | "outcome_evaluations";
   detail: string;
   next_step: string;
   docs: string;
@@ -118,6 +118,7 @@ export const DOCS = {
   files: `${GUIDE}#files-and-mounted-resources`,
   schedules: `${GUIDE}#deployments-and-scheduled-runs`,
   skills: `${GUIDE}#skills`,
+  outcomes: `${GUIDE}#outcomes`,
   models: `${GUIDE}#models`,
   tools: `${GUIDE}#tools-and-permissions`,
   networking: `${GUIDE}#networking`,
@@ -192,6 +193,15 @@ export const NOT_MOVED: NotMovedNote[] = [
     detail: "Anthropic prebuilt skills are dropped; custom skills are referenced by their Anthropic id and their content is not copied (sessions of such an agent are refused until the reference is replaced).",
     next_step: "Upload each skill's files with POST /anthropic/v1/skills (client.skills.create), then update the agent's skills to the new skill id.",
     docs: DOCS.skills,
+  },
+  {
+    what: "outcome_evaluations",
+    detail:
+      "A session's user.define_outcome is imported as a user message holding its description and an inline rubric (a " +
+      "file rubric is named, not copied); the grader's evaluations are not, and an outcome still in progress does not " +
+      "continue after the import.",
+    next_step: "To keep grading, send a new user.define_outcome to the imported session (upload a file rubric again first).",
+    docs: DOCS.outcomes,
   },
 ];
 

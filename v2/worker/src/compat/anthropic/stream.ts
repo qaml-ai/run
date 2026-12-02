@@ -39,6 +39,7 @@ import {
   type PendingInput,
   toolClassifier,
 } from "./mapping.ts";
+import { attributeOutcomeRun } from "./outcomes.ts";
 
 export interface StreamSessionState {
   runs: RunRecord[];
@@ -201,7 +202,7 @@ export class SessionEventCursor {
     }
     if (!held) {
       this.cursor = history.maxSeq;
-      this.tail = advanceTail(this.tail, history.messages);
+      this.tail = advanceTail(this.tail, history.messages.map((m) => attributeOutcomeRun(m, state.runs)));
     }
     return { deleted: false, state, events, held };
   }

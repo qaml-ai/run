@@ -11,6 +11,7 @@ import { invalid, notSupported } from "./errors.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
+import { attributeOutcomeRun, isOutcomeInput, outcomeEvents, outcomeInputIteration } from "./outcomes.ts";
 
 export type Json = Record<string, unknown>;
 
@@ -19,7 +20,7 @@ export type Json = Record<string, unknown>;
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghijkmnopqrstuvwxyz";
 
 /** Managed Agents style id: `<prefix>_01<22 base58-ish chars>`. */
-export function newId(prefix: "agent" | "env" | "sesn" | "file" | "sesrsc"): string {
+export function newId(prefix: "agent" | "env" | "sesn" | "file" | "sesrsc" | "outc"): string {
   const bytes = new Uint8Array(22);
   crypto.getRandomValues(bytes);
   let out = "";
@@ -109,7 +110,7 @@ function str(v: unknown, field: string, opts?: { optional?: boolean; nullable?: 
   return v;
 }
 
-function isObj(v: unknown): v is Json {
+export function isObj(v: unknown): v is Json {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
@@ -698,6 +699,8 @@ export function buildSessionEvents(input: {
   let currentRun: string | null = null;
   const seenRuns = new Set<string>();
   const userMessageRuns = new Set<string>();
+  /** Outcome evaluation events already placed (`outcomes.ts`). */
+  const emittedOutcome = new Set<string>();
   let tail: HistoryTail | null = input.tail ?? null;
   const thread = {
     agent_name: typeof input.agent.name === "string" ? input.agent.name : "agent",
@@ -741,6 +744,8 @@ export function buildSessionEvents(input: {
         events.push({ ...intr });
       }
     }
+    // The outcome's evaluations not placed yet (the last one, or `interrupted`), before the turn's idle.
+    if (run) events.push(...outcomeEvents(run, emittedOutcome));
     if (status === "input_required") {
       // A call already confirmed is not waiting: the facade logs a confirmation just before the agent takes it.
       const waiting = input.pending.filter((p) => p.runId === runId && !confirmations.has(`sevt_t${encodeCallId(p.toolCallId)}`));
@@ -859,11 +864,21 @@ export function buildSessionEvents(input: {
     childStatus(key, tid, agentName, at, { type: status === "completed" ? "end_turn" : "retries_exhausted" });
   };
 
-  for (const msg of input.history) {
+  const hasOutcomes = input.runs.some((r) => r.outcome);
+  for (const raw of input.history) {
+    const msg = hasOutcomes ? attributeOutcomeRun(raw, input.runs) : raw;
     const at = msg.createdAt;
     if (msg.role === "system" || isFacadeNote(msg)) continue;
     const prev = tail;
     tail = advanceTail(tail, [msg]);
+    if (msg.role === "user" && msg.runId && isOutcomeInput(msg.content.text)) {
+      // The outcome grader's feedback to the agent: not the caller's message. The evaluation it follows goes here.
+      enterRun(msg.runId, at, false);
+      const run = runsById.get(msg.runId);
+      const upTo = outcomeInputIteration(String(msg.content.text));
+      if (run && upTo !== null) events.push(...outcomeEvents(run, emittedOutcome, upTo));
+      continue;
+    }
     if (msg.role === "user") {
       const firstOfRun = msg.runId !== null && !userMessageRuns.has(msg.runId);
       if (msg.runId) userMessageRuns.add(msg.runId);
@@ -888,6 +903,13 @@ export function buildSessionEvents(input: {
           processed_at: iso(at),
           type: "agent.thread_message_received",
         });
+        continue;
+      }
+      const outcome = firstOfRun && msg.runId ? runsById.get(msg.runId)?.outcome : undefined;
+      if (outcome) {
+        // An outcome's run starts with the `user.define_outcome` echo; its description and rubric are filled in from
+        // the outcome document (`fillDefineOutcomes`).
+        events.push({ id, outcome_id: outcome.id, processed_at: iso(at), type: "user.define_outcome" });
         continue;
       }
       events.push({ id, content: userContent(msg.content), processed_at: iso(at), type: "user.message" });
@@ -997,6 +1019,12 @@ export function buildSessionEvents(input: {
     }
   }
   // A running run whose newest message is its prompt or the last tool result is waiting on the model.
+  // A running outcome's evaluations so far (the grader may be working now), once the answer it grades is in history:
+  // the grader runs before the answer is read back, and its events follow the answer.
+  for (const run of input.runs) {
+    if (run.status !== "running" || !run.outcome) continue;
+    if (tail?.runId === run.id && tail.role === "assistant" && tail.openCalls.length === 0) events.push(...outcomeEvents(run, emittedOutcome));
+  }
   const tailRun = tail?.runId ? runsById.get(tail.runId) : undefined;
   if (tailRun?.status === "running" && !input.pending.some((p) => p.runId === tailRun.id) && awaitingModel(tail, tailRun.id)) {
     events.push(spanStart(tail!));

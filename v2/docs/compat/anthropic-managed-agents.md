@@ -688,6 +688,40 @@ nothing runs on the bare image instead.
 - Imported environments with packages camelRun cannot install are stored and reported `needs_action`, and refuse new
   sessions until they change; the imported sessions' transcripts are still copied.
 
+## Outcomes
+
+`user.define_outcome` (`description`, `rubric` as `{type: "text", content}` or `{type: "file", file_id}`,
+`max_iterations` 1 to 20, default 3) starts the work at once, as at Anthropic; no `user.message` is needed. It is
+echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRun's outcome grader
+(`worker/src/pi/outcome-grader.ts`, native `outcome` on runs in `API_V2.md`):
+
+- **The agent** gets the description and the rubric as its prompt (camelRun's choice: Anthropic does not say what its
+  agent sees of the rubric).
+- **The grader** is a separate request to the session's model, with its own context: a fixed system prompt and one
+  message with the description, the rubric, the run's work log (the agent's messages, tool calls and tool results
+  since the outcome started, newest kept up to 120,000 characters) and the final answer. It does not read the
+  workspace: a criterion about a file is judged from what the work log shows of it. Its requests are billed to the
+  session like the agent's, count toward the session's `budget` and `usage`, and are not `span.model_request_*`.
+- **Each final answer is one iteration.** `span.outcome_evaluation_start` (`iteration`, 0-based) and
+  `span.outcome_evaluation_end` (`result`, `explanation`, `usage` of the grader request) follow the answer. On
+  `needs_revision` the explanation goes back to the agent and it works again; on the last iteration the result is
+  `max_iterations_reached` and the agent gets one ungraded turn to wrap up; `satisfied` and `failed` end the turn.
+  `span.outcome_evaluation_ongoing` is not sent (the grader is one request; there is no heartbeat to report).
+- **`user.interrupt`** ends the outcome with `result: "interrupted"` (`outcome_evaluation_start_id` empty when no
+  evaluation had started).
+- **One outcome at a time.** A `user.define_outcome` while one is in progress, or while a call waits on a custom
+  tool result or confirmation, is a `400`. A `user.message` sent during an outcome waits for it to end (camelRun
+  queues it as the next turn) instead of steering it.
+- **`outcome_evaluations`** on the session: one entry per outcome in camelRun's recent-run window (64 runs), with
+  `result` `pending`, `running` or `evaluating` while it runs.
+- **No verdict is invented.** A grader request that fails twice, or answers without a valid verdict, ends the
+  evaluation with `result: "failed"` and an explanation starting `The grader could not evaluate this iteration`, and
+  the turn with `session.error` (camelRun code `outcome_grader_failed`).
+- `initial_events` may hold one `user.define_outcome`; two, or an invalid one, reject the create before the session
+  exists. The echo's `max_iterations` is what was sent (`null` when left out; the default 3 applies).
+- Refused with `400`: any other rubric `type`, a file rubric that is not UTF-8 text, unknown fields, a description
+  over 20,000 or a rubric over 100,000 characters (camelRun's limits; Anthropic documents none).
+
 ## Coverage
 
 | Endpoint | Status | Notes |
@@ -704,7 +738,7 @@ nothing runs on the bare image instead.
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
-| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
+| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below). Not supported: `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
@@ -716,7 +750,7 @@ nothing runs on the bare image instead.
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
-| Outcomes, deployments, deployment runs | Not supported | 400. camelRun has its own workflows, schedules and webhooks |
+| Deployments, deployment runs | Not supported | 400. camelRun has its own workflows, schedules and webhooks |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
 
 ### Known gaps
@@ -742,6 +776,8 @@ nothing runs on the bare image instead.
   reads them with `read_skill`/`search_skills` rather than from `/skills/<name>/` in the sandbox. No prebuilt
   (`anthropic`) skills.
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.
+- **Outcomes are graded from the transcript.** The grader reads the run's work log, not the workspace files, and
+  `outcome_evaluations` covers camelRun's recent-run window (Outcomes above).
 
 ## Follow-ons (design only)
 
