@@ -523,6 +523,35 @@ export interface UsageResponse {
   days: UsageDay[];
 }
 
+/** Spend and calls summed over a range (`GET /v2/usage?by=agent`). */
+export interface UsageTotals {
+  cost: number;
+  responses: number;
+  input: number;
+  output: number;
+  vmMs: number;
+  agentMs: number;
+}
+
+export interface AgentUsage extends UsageTotals {
+  agentId: string;
+  /** Null for an agent that was deleted. */
+  agentKey: string | null;
+  deleted: boolean;
+  models: Array<UsageTotals & { model: string; kind: string }>;
+}
+
+export interface UsageByAgentResponse extends UsageResponse {
+  /** The agents that spent most, up to `limit`. */
+  agents: AgentUsage[];
+  /** Every agent past `limit`, summed; null when there are none. */
+  otherAgents: (UsageTotals & { count: number }) | null;
+  /** Spend with no agent: one-off runs, decisions, images, calls without an agent, and anything before the split. */
+  unattributed: UsageTotals;
+  /** The UTC day spend started being split by agent (`YYYY-MM-DD`). */
+  attributedSince: string | null;
+}
+
 export interface LedgerEntry {
   id: string;
   refId: string;

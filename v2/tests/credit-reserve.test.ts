@@ -13,6 +13,7 @@ interface BillingState {
     recent: Array<{ refId: string; amountUsd: number; kind: string }>;
   };
   ledger: Array<{ amount_usd: number; kind: string }>;
+  agentDays: Array<{ responses: number; cost: number }>;
 }
 
 test("platform reserves preserve metered usage, deduplicate charges and rolls back failed grants", async t => {
@@ -56,9 +57,10 @@ test("platform reserves preserve metered usage, deduplicate charges and rolls ba
     send("settle", botCanary, 30, "run:first"),
     send("settle", "other", 30, "run:first"),
   ]);
-  const { billing, ledger } = await send<BillingState>("read", builder);
+  const { billing, ledger, agentDays } = await send<BillingState>("read", builder);
   assert.ok(billing.balanceUsd >= 23 && billing.balanceUsd <= 25);
   assert.deepEqual(billing.usage.map(({ runsCount, costUsd }) => [runsCount, costUsd]), [[2, 32]]);
+  assert.deepEqual(agentDays.map(({ responses, cost }) => [responses, cost]), [[2, 32]]);
   assert.equal(ledger.filter(({ kind }) => kind === "usage").length, 2);
   assert.equal(ledger.reduce((total, { amount_usd }) => total + amount_usd, 0), billing.balanceUsd);
   assert.equal((await send<BillingState>("read", "other")).billing.balanceUsd, -29);

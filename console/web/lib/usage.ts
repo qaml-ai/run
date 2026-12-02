@@ -1,4 +1,4 @@
-import type { UsageDay, UsageResponse } from "@/lib/api";
+import type { UsageByAgentResponse, UsageDay, UsageResponse } from "@/lib/api";
 import { formatUsd } from "@/lib/format";
 
 /** A UTC day (YYYY-MM-DD), `back` days before `now`'s: usage is kept by UTC day. */
@@ -152,7 +152,8 @@ export function percentChange(current: number, prior: number): number | undefine
 }
 
 function csvCell(value: string | number): string {
-  const cell = String(value);
+  // Names are free-form: one that starts like a formula is kept as text, so a spreadsheet never runs it.
+  const cell = typeof value === "string" && /^[=+\-@\t\r]/.test(value) ? `'${value}` : String(value);
   return /[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, "\"\"")}"` : cell;
 }
 
@@ -169,6 +170,28 @@ export function usageCsv(summary: UsageSummary, by: "model" | "day"): string {
         row.day, row.model, row.kind ?? "", row.responses, row.input, row.output, row.cost.toFixed(6),
       ]),
     ];
+  return rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n";
+}
+
+/** A `?by=agent` read that carries the split (an account whose data runs older code answers without it). */
+export function hasAgentSplit(data: UsageByAgentResponse | undefined): data is UsageByAgentResponse {
+  return !!data && Array.isArray(data.agents) && !!data.unattributed;
+}
+
+/** By agent as CSV: one line per agent (a model line each), the agents past the list summed, then spend with no agent. */
+export function agentUsageCsv(data: UsageByAgentResponse): string {
+  const rows: Array<Array<string | number>> = [["agent", "agent_id", "model", "responses", "input", "output", "cost_usd"]];
+  for (const agent of data.agents) {
+    for (const model of agent.models) {
+      rows.push([agent.agentKey ?? "(deleted)", agent.agentId, model.model, model.responses, model.input, model.output, model.cost.toFixed(6)]);
+    }
+  }
+  if (data.otherAgents) {
+    const other = data.otherAgents;
+    rows.push([`(${other.count} more agents)`, "", "", other.responses, other.input, other.output, other.cost.toFixed(6)]);
+  }
+  const none = data.unattributed;
+  rows.push(["(not tied to an agent)", "", "", none.responses, none.input, none.output, none.cost.toFixed(6)]);
   return rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n";
 }
 

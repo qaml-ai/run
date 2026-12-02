@@ -49,7 +49,7 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
     <>
       <PageHeader
         title="Overview"
-        info={`Figures cover all your agents: what's running this minute, and spend over the last ${RANGE} days, by UTC day. For more, Usage breaks spend down by model and by day, and each agent's page lists its runs.`}
+        info={`Figures cover all your agents: what's running this minute, and spend over the last ${RANGE} days, by UTC day. For more, Usage breaks spend down by agent, by model and by day, and each agent's page lists its runs.`}
         docs="pricing"
         docsLabel="Pricing docs"
         description={`What's running now, and what your agents cost over the last ${RANGE} days.`}

@@ -6,14 +6,16 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useApi, type UsageResponse } from "@/lib/api";
+import { useApi, type AgentUsage, type ApiError, type UsageByAgentResponse, type UsageResponse, type UsageTotals } from "@/lib/api";
 import { formatDay, formatTokens, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
-import { changeWords, shortChange, summarizeUsage, usageCsv, type UsageDayTotals, type UsageLine, type UsageSummary } from "@/lib/usage";
+import {
+  agentUsageCsv, changeWords, hasAgentSplit, shortChange, summarizeUsage, usageCsv, type UsageDayTotals, type UsageLine, type UsageSummary,
+} from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 /** Four short choices, so a segmented toggle rather than a menu. Days are UTC days, as the chart caption says. */
@@ -23,11 +25,14 @@ export const RANGES = [
   { days: 30, label: "30 days" },
   { days: 90, label: "90 days" },
 ];
-// Next: "By agent" goes first here once /v2/usage reports spend per agent (the question operators ask most).
-const TABS = { model: "By model", day: "By day" } as const;
+/** By agent comes first: which agent spends is the question people ask most. */
+const TABS = { agent: "By agent", model: "By model", day: "By day" } as const;
 type Tab = keyof typeof TABS;
 /** Days per page in By day. */
 export const DAY_PAGE = 30;
+/** By agent shows the top few; "Show all" opens the rest of what one read returns, and anything past it is one summed row. */
+export const TOP_AGENTS = 5;
+export const AGENT_LIMIT = 100;
 
 const count = new Intl.NumberFormat("en-US");
 /** A token count, or a muted dash for none. */
@@ -46,9 +51,9 @@ function useUsageQuery() {
   };
   return {
     days,
-    tab: (chosen && chosen in TABS ? chosen : "model") as Tab,
+    tab: (chosen && chosen in TABS ? chosen : "agent") as Tab,
     setDays: (value: number) => set("days", value === 30 ? undefined : String(value)),
-    setTab: (value: Tab) => set("tab", value === "model" ? undefined : value),
+    setTab: (value: Tab) => set("tab", value === "agent" ? undefined : value),
   };
 }
 
@@ -63,10 +68,12 @@ function downloadCsv(name: string, text: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** What the account spends, by model and by day, over a range the URL keeps (`?days=`, `?tab=`). */
+/** What the account spends, by agent, by model and by day, over a range the URL keeps (`?days=`, `?tab=`). */
 export function UsagePage() {
   const { days, tab, setDays, setTab } = useUsageQuery();
   const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * days}`);
+  // Read only while By agent is open: it's one more pass over the range.
+  const byAgent = useApi<UsageByAgentResponse>(tab === "agent" ? `/v2/usage?days=${days}&by=agent&limit=${AGENT_LIMIT}` : undefined);
   const setupClosed = useSetupClosed();
   const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, days) : undefined), [usage.data, days]);
   const empty = summary && summary.lines.length === 0;
@@ -85,7 +92,7 @@ export function UsagePage() {
         info="Spend is what your agents used from your credit: model calls on included models, running time and tools. Calls on your own model key are billed by the provider."
         docs="pricing"
         docsLabel="Pricing docs"
-        description="What your agents spend, by model and by day."
+        description="What your agents spend, by agent, model and day."
         actions={!fresh && (
           <>
             {/* On phones the range takes the row's full width and Export CSV goes under it. */}
@@ -96,8 +103,11 @@ export function UsagePage() {
             </ToggleGroup>
             <Button
               variant="outline"
-              disabled={!summary || empty}
-              onClick={() => summary && downloadCsv(`camelrun-usage-${days}d-by-${tab}.csv`, usageCsv(summary, tab))}
+              disabled={!summary || empty || (tab === "agent" && !hasAgentSplit(byAgent.data))}
+              onClick={() => {
+                const text = tab === "agent" ? hasAgentSplit(byAgent.data) && agentUsageCsv(byAgent.data) : summary && usageCsv(summary, tab);
+                if (text) downloadCsv(`camelrun-usage-${days}d-by-${tab}.csv`, text);
+              }}
             >
               <Download data-icon="inline-start" />Export CSV
             </Button>
@@ -179,6 +189,7 @@ export function UsagePage() {
                 <TabsTrigger key={key} value={key} className="flex-none px-0 text-sm after:bottom-[-1px]">{TABS[key]}</TabsTrigger>
               ))}
             </TabsList>
+            <TabsContent value="agent"><ByAgent result={byAgent} days={days} today={summary.today} /></TabsContent>
             <TabsContent value="model"><ByModel summary={summary} /></TabsContent>
             <TabsContent value="day"><ByDay key={days} summary={summary} /></TabsContent>
           </Tabs>
@@ -336,6 +347,158 @@ function ByDay({ summary }: { summary: UsageSummary }) {
         </nav>
       )}
     </TableFrame>
+  );
+}
+
+// ---- By agent
+
+/** A part of the range's spend: "34%", "<1%", or a dash when nothing was spent. */
+function share(value: number, total: number) {
+  if (!(total > 0) || !(value > 0)) return "–";
+  const percent = (value / total) * 100;
+  return percent < 1 ? "<1%" : `${Math.round(percent)}%`;
+}
+
+/** The models an agent used, its biggest first: "openai/gpt-5 + 2 more". */
+function modelsText(agent: AgentUsage) {
+  const [first, ...rest] = agent.models.filter(model => model.cost > 0 || model.responses > 0);
+  if (!first) return "";
+  return rest.length ? `${first.model} + ${rest.length} more` : first.model;
+}
+
+/** The first UTC day of a range ending today. */
+const rangeStart = (today: string, days: number) => new Date(Date.parse(`${today}T00:00:00Z`) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
+
+/**
+ * Which agents spent, most first: the top few, then "Show all", then one row for what had no agent. Spend is split by
+ * agent only from the day the account's data started recording it, and the note under the table says so, so an agent
+ * never reads as $0 for days before that.
+ */
+function ByAgent({ result, days, today }: { result: { data?: UsageByAgentResponse; error?: ApiError }; days: number; today: string }) {
+  const [all, setAll] = useState(false);
+  const data = result.data;
+  // While an update rolls out (up to a day), the account's data can run code from before the split: not an error.
+  const unavailable = result.error?.code === "usage_by_agent_unavailable" || (!!data && !hasAgentSplit(data));
+  if (unavailable) {
+    return (
+      <TableFrame className="text-muted-foreground px-3 py-6 text-center text-[13px]/5">
+        Spend by agent isn't available on this account yet. Try again later today.
+      </TableFrame>
+    );
+  }
+  if (result.error) return <ErrorAlert error={result.error} className="mb-0" />;
+  if (!data || !hasAgentSplit(data)) return <Skeleton className="h-48 w-full" />;
+
+  const { agents, otherAgents, unattributed, attributedSince } = data;
+  const total = agents.reduce((sum, agent) => sum + agent.cost, 0) + (otherAgents?.cost ?? 0) + unattributed.cost;
+  const shown = all ? agents : agents.slice(0, TOP_AGENTS);
+  const more = agents.length > TOP_AGENTS;
+  const start = rangeStart(today, days);
+  // The split began inside this range, its first day included (that day's spend before the split isn't an agent's).
+  const partial = !!attributedSince && attributedSince >= start;
+  const unattributedShown = unattributed.cost > 0 || unattributed.responses > 0;
+
+  return (
+    <>
+      <TableFrame>
+        <Table>
+          <TableHeader className="hidden sm:table-header-group">
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Agent</TableHead>
+              <TableHead numeric className="w-32">Model calls</TableHead>
+              <TableHead numeric className="hidden w-28 md:table-cell">Tokens</TableHead>
+              <TableHead numeric className="w-24">Share</TableHead>
+              <TableHead numeric className="w-28">Spend</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {agents.length === 0 && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={5} className="text-muted-foreground">
+                  {partial ? `No agent has spent since ${formatDay(attributedSince!)}.` : "No agent spent in this range."}
+                </TableCell>
+              </TableRow>
+            )}
+            {shown.map(agent => (
+              <AgentRow key={agent.agentId} agent={agent} total={total} />
+            ))}
+            {(all || !more) && otherAgents && otherAgents.count > 0 && (
+              <TotalsRow label={`${count.format(otherAgents.count)} more ${otherAgents.count === 1 ? "agent" : "agents"}`} totals={otherAgents} total={total} />
+            )}
+            {more && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={5} className="py-1.5">
+                  <Button variant="ghost" size="sm" className="-ml-2.5" aria-expanded={all} onClick={() => setAll(value => !value)}>
+                    {/* Past the list's length the rest are one summed row, so "all" would overpromise. */}
+                    {all ? `Show the top ${TOP_AGENTS}` : otherAgents ? `Show the top ${agents.length}` : `Show all ${agents.length} agents`}
+                  </Button>
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+          {unattributedShown && (
+            <TableBody className={cn((agents.length > 0 || otherAgents) && RUNNING_RULE)}>
+              <TotalsRow label="Not tied to an agent" totals={unattributed} total={total} />
+            </TableBody>
+          )}
+        </Table>
+      </TableFrame>
+      <p className="text-muted-foreground mt-3 max-w-2xl text-[13px]/[18px]">
+        {!attributedSince
+          ? "Spend isn't split by agent yet: it starts with your agents' next runs."
+          : partial
+            ? `Spend is split by agent from ${formatDay(attributedSince)}. Spend before that is under Not tied to an agent, with one-off runs, decisions, images and transcriptions.`
+            : "Not tied to an agent: one-off runs, decisions, images and transcriptions."}
+      </p>
+    </>
+  );
+}
+
+function AgentRow({ agent, total }: { agent: AgentUsage; total: number }) {
+  const models = modelsText(agent);
+  return (
+    <TableRow lines={models || agent.deleted ? 2 : 1} className="hover:bg-transparent">
+      <TableCell className="max-w-0">
+        {agent.deleted
+          ? <span className="text-muted-foreground block truncate font-mono text-xs">{agent.agentId}</span>
+          : <TableName to={`agents/${encodeURIComponent(agent.agentId)}`}>{agent.agentKey ?? agent.agentId}</TableName>}
+        {/* Wide screens name the models it used; phones, which have no calls column, say how many calls. */}
+        <TableMeta className="truncate">
+          {agent.deleted
+            ? "Deleted agent"
+            : <span className="font-mono text-xs max-sm:hidden">{models}</span>}
+          <span className="sm:hidden">
+            {agent.deleted && " · "}{count.format(agent.responses)} {agent.responses === 1 ? "call" : "calls"}
+          </span>
+        </TableMeta>
+      </TableCell>
+      <Figures totals={agent} total={total} />
+    </TableRow>
+  );
+}
+
+/** A summed row (the agents past the list, or what had no agent): a muted name, the same figures. */
+function TotalsRow({ label, totals, total }: { label: string; totals: UsageTotals; total: number }) {
+  return (
+    <TableRow className="hover:bg-transparent">
+      <TableCell className="text-muted-foreground max-w-0 truncate">{label}</TableCell>
+      <Figures totals={totals} total={total} />
+    </TableRow>
+  );
+}
+
+function Figures({ totals, total }: { totals: UsageTotals; total: number }) {
+  const portion = share(totals.cost, total);
+  return (
+    <>
+      <TableCell numeric className="hidden font-mono sm:table-cell">{totals.responses ? count.format(totals.responses) : <EmptyCell />}</TableCell>
+      <TableCell numeric className="hidden font-mono md:table-cell">{tokens(totals.input + totals.output)}</TableCell>
+      <TableCell numeric className="text-muted-foreground hidden font-mono sm:table-cell">{portion === "–" ? <EmptyCell /> : portion}</TableCell>
+      <TableCell numeric className="w-0 align-top sm:w-auto sm:align-middle">
+        <span className="font-mono">{formatUsd(totals.cost)}</span>
+        {portion !== "–" && <span className="text-muted-foreground block text-xs sm:hidden">{portion}</span>}
+      </TableCell>
+    </>
   );
 }
 

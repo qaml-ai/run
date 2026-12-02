@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { TenantDO } from "../worker/src/tenant-do.ts";
 import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
@@ -1789,6 +1790,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     });
     assert.equal(usageRes.status, 200);
     const usage = (await usageRes.json()) as { days: unknown[] };
+    assert.deepEqual(Object.keys(usage), ["days"]);
     assert.ok(Array.isArray(usage.days));
 
     const voicesRes = await fetch(`${workerUrl}/v2/voices/search?provider=openai&q=alloy`, {
@@ -1806,6 +1808,92 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     });
     assert.equal(speechRes.status, 200);
     assert.ok((await speechRes.arrayBuffer()).byteLength > 44);
+  });
+
+  it("reports spend by agent, including deleted agents, alongside stateless usage", async t => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "usage split", initialCreditsUsd: 5 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    t.after(() => camel.close());
+    const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
+    const get = (query = "") => fetch(`${workerUrl}/v2/usage${query}`, { headers });
+    type Days = { days: Awaited<ReturnType<TenantDO["getUsageDays"]>> };
+    type Breakdown = Awaited<ReturnType<TenantDO["getUsageByAgent"]>> & Days;
+    const read = async <T>(query: string) => {
+      const res = await get(query);
+      assert.equal(res.status, 200, await res.clone().text());
+      return await res.json() as T;
+    };
+    const model = "azure/gpt-6.2-sol";
+    const stateless = await fetch(`${workerUrl}/v2/runs`, {
+      method: "POST", headers, body: JSON.stringify({ model, input: "Funded" }),
+    });
+    assert.equal(stateless.status, 200, await stateless.clone().text());
+    const { usage } = await stateless.json() as { usage: { costUsd: number; inputTokens: number; outputTokens: number } };
+    assert.ok(usage.costUsd > 0);
+    const first = await camel.agents.upsert("usage-first", { model, builtins: [] });
+    const second = await camel.agents.upsert("usage-second", { model: "mock/echo", builtins: [] });
+    const run = await first.run("Funded");
+    assert.equal(run.status, "completed");
+    assert.equal((await second.run("hi")).status, "completed");
+
+    // A terminal run can reach the SDK while its charge is still draining from the outbox.
+    const deadline = Date.now() + 10_000;
+    let split = await read<Breakdown>("?by=agent");
+    while (split.agents.length < 2 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      split = await read<Breakdown>("?by=agent");
+    }
+    assert.match(split.attributedSince ?? "", /^\d{4}-\d{2}-\d{2}$/);
+    assert.deepEqual(split.agents.map(a => [a.agentId, a.agentKey, a.deleted]), [
+      [first.id, first.key, false], [second.id, second.key, false],
+    ]);
+    assert.equal(split.otherAgents, null);
+    assert.deepEqual(split.unattributed, {
+      cost: usage.costUsd, responses: 1, input: usage.inputTokens, output: usage.outputTokens, vmMs: 0, agentMs: 0,
+    });
+    const metrics = ["cost", "responses", "input", "output", "vmMs", "agentMs"] as const;
+    for (const field of metrics) {
+      const total = split.days.reduce((sum, d) => sum + d[field], 0);
+      const accounted = split.agents.reduce((sum, a) => sum + a[field], split.unattributed[field]);
+      assert.equal(accounted.toFixed(8), total.toFixed(8), field);
+    }
+    const expectedModel = {
+      model, kind: "turn", cost: run.usage.costUsd, responses: 1, input: run.usage.inputTokens,
+      output: run.usage.outputTokens, vmMs: run.usage.vmMs, agentMs: run.usage.agentMs ?? 0,
+    };
+    assert.deepEqual(split.agents[0].models, [expectedModel]);
+    const original = await get();
+    assert.equal(original.status, 200);
+    assert.equal(await original.text(), JSON.stringify({ days: split.days }));
+    assert.deepEqual(Object.keys(split.days[0]), ["day", "model", "kind", "cost", "platformCost", "responses", "input", "output", "vmMs", "agentMs"]);
+
+    const limited = await read<Breakdown>("?by=agent&limit=1");
+    assert.deepEqual(limited.agents, [split.agents[0]]);
+    const { cost, responses, input, output, vmMs, agentMs } = split.agents[1];
+    assert.deepEqual(limited.otherAgents, { count: 1, cost, responses, input, output, vmMs, agentMs });
+    assert.deepEqual(limited.unattributed, split.unattributed);
+
+    const filtered = await read<Days>(`?agent=${first.key}`);
+    assert.equal(filtered.days.length, 1);
+    assert.ok(split.days.some(d => d.day === filtered.days[0].day && d.model === model));
+    assert.deepEqual(filtered, { days: [{ day: filtered.days[0].day, ...expectedModel, platformCost: expectedModel.cost }] });
+    assert.deepEqual(await read<Days>(`?agent=${first.id}`), filtered);
+    await first.delete();
+    assert.deepEqual(await read<Days>(`?agent=${first.id}`), filtered);
+    const deleted = await read<Breakdown>("?by=agent");
+    assert.deepEqual(deleted.agents[0], { ...split.agents[0], agentKey: null, deleted: true });
+
+    for (const [query, status, code] of [
+      ["?agent=made-up-key", 404, "agent_not_found"], ["?by=day", 400, "invalid_request"],
+      ["?by=", 400, "invalid_request"], ["?by=agent&agent=", 400, "invalid_request"],
+      ...["", "0", "-1", "1.5", "1001", "abc"].map(limit => [`?by=agent&limit=${limit}`, 400, "invalid_request"] as const),
+    ] as const) {
+      const res = await get(query);
+      assert.equal(res.status, status, query);
+      assert.equal((await res.json() as { error: { code: string } }).error.code, code, query);
+    }
+    // Without by=agent, limit is not read: an old caller's request answers as before.
+    assert.equal((await get("?limit=0")).status, 200);
   });
 
   it("supports git-native refs, leases, restore CAS, repo diff, and bounded agent file tools", async (t) => {

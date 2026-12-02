@@ -27,6 +27,7 @@ export default {
           tenantId, name: tenantId, initialCreditsUsd: input.amount, keyId: "bare-test", keyPrefix: "test", keyHash: "hash",
         }));
         case "settle": return Response.json(await tenant.settleUsage({
+          agentId: "agt_fixture",
           refId: input.ref ?? "", costUsd: input.amount ?? 0, responseCount: input.responseCount, byok: input.byok, model: "fixture/model", inputTokens: 10, outputTokens: 20, vmMs: 0,
         }));
         case "free-image": return Response.json(await tenant.settleUsage({
@@ -34,7 +35,10 @@ export default {
         }));
         case "grant": return Response.json(await tenant.addCredits({ refId: input.ref ?? "", amountUsd: input.amount ?? 0 }));
         case "collision": await tenant.reserveCollision(input.ref ?? ""); return Response.json(null);
-        case "read": return Response.json({ billing: await tenant.getBillingSummary(), ledger: await tenant.ledger() });
+        case "read": return Response.json({
+          billing: await tenant.getBillingSummary(), ledger: await tenant.ledger(),
+          agentDays: await tenant.getAgentUsageDays("agt_fixture", 30),
+        });
         case "ops": return Response.json(await tenant.getOpsSnapshot(30));
         default: return new Response(null, { status: 404 });
       }

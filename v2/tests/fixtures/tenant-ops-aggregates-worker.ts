@@ -10,6 +10,32 @@ interface LegacyRow {
 }
 
 export class OpsAggregatesTestTenant extends TenantDO {
+  async usageState() {
+    const sql = this.ctx.storage.sql;
+    return {
+      daily: sql.exec("SELECT * FROM usage_daily ORDER BY day, model").toArray(),
+      agents: sql.exec("SELECT * FROM usage_agent_daily ORDER BY day, agent_id, model").toArray(),
+      since: sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k = 'usage_by_agent_since'").one().v,
+    };
+  }
+
+  async pruneRetentionBoundary() {
+    const today = Date.now();
+    for (const age of [400, 401]) {
+      const day = new Date(today - age * 86_400_000).toISOString().slice(0, 10);
+      this.ctx.storage.sql.exec("INSERT INTO usage_agent_daily (day, agent_id, model) VALUES (?, 'agt_old', ?)", day, `age-${age}`);
+    }
+    await this.getOpsSnapshot(30);
+  }
+
+  async schemaWakeWrites() {
+    const changes = () => this.ctx.storage.sql.exec<{ n: number }>("SELECT total_changes() AS n").one().n;
+    const before = changes();
+    (this as unknown as { schemaReady: boolean }).schemaReady = false;
+    await this.getUsageDays(1);
+    return changes() - before;
+  }
+
   async ledgerRows() {
     return this.ctx.storage.sql
       .exec<{ ref_id: string; amount_usd: number; kind: string; note: string | null; created_at: number }>(
@@ -32,6 +58,9 @@ export class OpsAggregatesTestTenant extends TenantDO {
    */
   async injectLegacy(rows: LegacyRow[]) {
     const sql = this.ctx.storage.sql;
+    // Even INSERT OR IGNORE fires a BEFORE INSERT trigger. A second schema pass must skip the marker entirely.
+    sql.exec(`CREATE TRIGGER guard_usage_since BEFORE INSERT ON tenant_kv WHEN NEW.k = 'usage_by_agent_since'
+      BEGIN SELECT RAISE(ABORT, 'repeated usage_by_agent_since insert'); END`);
     sql.exec("DROP TRIGGER IF EXISTS credit_ledger_ops_aggregates_ai");
     sql.exec("DROP TABLE IF EXISTS ledger_totals");
     sql.exec("DROP TABLE IF EXISTS agent_usage_daily");
@@ -80,6 +109,8 @@ export default {
       note?: string;
       agentId?: string;
       actor?: string;
+      model?: string;
+      skipLedger?: boolean;
       rows?: LegacyRow[];
       lookbackDays?: number;
     }>();
@@ -101,10 +132,13 @@ export default {
             await tenant.settleUsage({
               refId: input.ref ?? "",
               costUsd: input.amount ?? 0,
-              model: "fixture/model",
+              model: input.model ?? "fixture/model",
               inputTokens: 10,
               outputTokens: 20,
-              vmMs: 0,
+              cacheReadTokens: 5,
+              vmMs: 11,
+              agentMs: 13,
+              skipLedger: input.skipLedger,
               note: input.note,
               agentId: input.agentId,
               actor: input.actor,
@@ -112,6 +146,13 @@ export default {
           );
         case "legacy":
           return Response.json(await tenant.injectLegacy(input.rows ?? []));
+        case "usage":
+          return Response.json(await tenant.usageState());
+        case "schema-wake":
+          return Response.json(await tenant.schemaWakeWrites());
+        case "prune-retention":
+          await tenant.pruneRetentionBoundary();
+          return Response.json(null);
         case "ops":
           return Response.json(await tenant.getOpsSnapshot(input.lookbackDays ?? 30));
         case "read":

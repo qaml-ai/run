@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
+import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
@@ -392,6 +393,7 @@ const LEDGER_USAGE_RETENTION_MS = 90 * 86_400_000;
 const LEDGER_PRUNE_BATCH_ROWS = 5_000;
 /** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
 const OPS_DAILY_RETENTION_DAYS = 730;
+const USAGE_AGENT_RETENTION_DAYS = 400;
 
 function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
@@ -809,6 +811,21 @@ export class TenantDO extends DurableObject<Env> {
     if (!agentColumns.some(({ name }) => name === "features_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE agents_index ADD COLUMN features_json TEXT");
     }
+    // V2-L13: start attributing new settlements at table creation. Old usage remains unattributed.
+    const sql = this.ctx.storage.sql;
+    if (!sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_agent_daily'").toArray().length) {
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(`CREATE TABLE IF NOT EXISTS usage_agent_daily (
+          day TEXT NOT NULL, agent_id TEXT NOT NULL, model TEXT NOT NULL,
+          runs_count INTEGER NOT NULL DEFAULT 0, own_key_runs INTEGER NOT NULL DEFAULT 0,
+          input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0, vm_ms INTEGER NOT NULL DEFAULT 0,
+          agent_ms INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+          PRIMARY KEY (day, agent_id, model)
+        )`);
+        sql.exec("INSERT OR IGNORE INTO tenant_kv (k, v) VALUES ('usage_by_agent_since', ?1)", String(Date.now()));
+      });
+    }
     const usageColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(usage_daily)").toArray();
     if (!usageColumns.some(({ name }) => name === "cache_read_tokens")) {
       this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
@@ -967,6 +984,8 @@ export class TenantDO extends DurableObject<Env> {
     const oldestDay = new Date(now - OPS_DAILY_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
     sql.exec(`DELETE FROM agent_actors_daily WHERE day < ?1`, oldestDay);
     sql.exec(`DELETE FROM agent_usage_daily WHERE day < ?1`, oldestDay);
+    const oldestUsageDay = new Date(now - USAGE_AGENT_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+    sql.exec(`DELETE FROM usage_agent_daily WHERE day < ?1`, oldestUsageDay);
   }
 
   /**
@@ -2214,47 +2233,21 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
-  async getUsageDays(days = 30): Promise<
-    Array<{
-      day: string;
-      model: string;
-      kind: string;
-      cost: number;
-      platformCost: number;
-      responses: number;
-      input: number;
-      output: number;
-      vmMs: number;
-      agentMs: number;
-    }>
-  > {
+  async getUsageDays(days = 30) {
     this.requireProfile();
-    const clamped = Math.min(365, Math.max(1, Math.floor(days)));
-    const since = new Date(Date.now() - (clamped - 1) * 86_400_000).toISOString().slice(0, 10);
-    const rows = this.ctx.storage.sql
-      .exec<{
-        day: string;
-        model: string;
-        runs_count: number;
-        input_tokens: number;
-        output_tokens: number;
-        vm_ms: number;
-        agent_ms: number;
-        cost_usd: number;
-      }>(`SELECT day, model, runs_count, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
-      .toArray();
-    return rows.map((u) => ({
-      day: u.day,
-      model: u.model,
-      kind: u.model.startsWith("image:") ? "image" : "turn",
-      cost: Number(u.cost_usd),
-      platformCost: Number(u.cost_usd),
-      responses: Number(u.runs_count),
-      input: Number(u.input_tokens),
-      output: Number(u.output_tokens),
-      vmMs: Number(u.vm_ms),
-      agentMs: Number(u.agent_ms ?? 0),
-    }));
+    return readUsageDays(this.ctx.storage.sql, days);
+  }
+
+  async getUsageByAgent(days: number, limit: number) {
+    this.requireProfile();
+    return readUsageByAgent(this.ctx.storage.sql, days, limit);
+  }
+
+  async getAgentUsageDays(idOrKey: string, days: number) {
+    const profile = this.requireProfile();
+    const agentId = this.resolveAgentSync(profile, idOrKey)?.id ?? (idOrKey.startsWith("agt_") ? idOrKey : null);
+    if (!agentId) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
+    return readUsageDays(this.ctx.storage.sql, days, agentId);
   }
 
   async prepareStripeCheckout(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string }): Promise<{ orderId: string; billingUrl: string }> {
@@ -2639,27 +2632,7 @@ export class TenantDO extends DurableObject<Env> {
     // credit_ledger / /v2/billing's last-50 money ledger with $0 entries.
     if (input.skipLedger && Math.abs(input.costUsd) === 0) {
       this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd)
-           VALUES (?1, ?2, ?8, ?3, ?4, ?5, ?6, ?7, ?9, 0)
-           ON CONFLICT(day, model) DO UPDATE SET
-             runs_count = usage_daily.runs_count + excluded.runs_count,
-             own_key_runs = usage_daily.own_key_runs + excluded.own_key_runs,
-             input_tokens = usage_daily.input_tokens + excluded.input_tokens,
-             output_tokens = usage_daily.output_tokens + excluded.output_tokens,
-             cache_read_tokens = usage_daily.cache_read_tokens + excluded.cache_read_tokens,
-             vm_ms = usage_daily.vm_ms + excluded.vm_ms,
-             agent_ms = usage_daily.agent_ms + excluded.agent_ms`,
-          day,
-          input.model,
-          isByok ? responseCount : 0,
-          input.inputTokens,
-          input.outputTokens,
-          input.cacheReadTokens ?? 0,
-          input.vmMs,
-          responseCount,
-          input.agentMs ?? 0,
-        );
+        recordDailyUsage(this.ctx.storage.sql, day, input, responseCount, 0);
       });
       return { settled: true };
     }
@@ -2736,31 +2709,8 @@ export class TenantDO extends DurableObject<Env> {
           input.note ?? null,
           now,
         );
-        this.ctx.storage.sql.exec(
-          `INSERT INTO usage_daily (day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd)
-           VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ?7, ?10, ?8)
-           ON CONFLICT(day, model) DO UPDATE SET
-             runs_count = usage_daily.runs_count + excluded.runs_count,
-             own_key_runs = usage_daily.own_key_runs + excluded.own_key_runs,
-             input_tokens = usage_daily.input_tokens + excluded.input_tokens,
-             output_tokens = usage_daily.output_tokens + excluded.output_tokens,
-             cache_read_tokens = usage_daily.cache_read_tokens + excluded.cache_read_tokens,
-             vm_ms = usage_daily.vm_ms + excluded.vm_ms,
-             agent_ms = usage_daily.agent_ms + excluded.agent_ms,
-             cost_usd = usage_daily.cost_usd + excluded.cost_usd`,
-          day,
-          input.model,
-          isByok ? responseCount : 0,
-          input.inputTokens,
-          input.outputTokens,
-          input.cacheReadTokens ?? 0,
-          input.vmMs,
-          // BYOK usage_daily records cash charge only ($0 when infra credit covers VM/agent time);
-          // platform runs meter full incurred cost including starter-covered and waived usage.
-          isByok ? charge : rawCharge,
-          responseCount,
-          input.agentMs ?? 0,
-        );
+        // BYOK meters the cash charge after infra credit and clamping. Platform usage includes starter-covered spend.
+        recordDailyUsage(this.ctx.storage.sql, day, input, responseCount, isByok ? charge : rawCharge);
         if (input.agentId && input.actor && input.actor.trim()) {
           this.ctx.storage.sql.exec(
             `INSERT OR IGNORE INTO agent_actors_daily (day, agent_id, actor) VALUES (?1, ?2, ?3)`,
