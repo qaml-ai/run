@@ -168,7 +168,7 @@ export const attentionRank = (channel: Channel) => ATTENTION[channelStatus(chann
  * channel answers it only when Who can use it lets that sender in.
  */
 export function emailReachHelp(channel: Channel, domain?: string) {
-  const forwarding = "Email it, or forward your own address to it. Forwarded mail keeps its original sender, and replies go to them from this address";
+  const forwarding = "Email it, or forward your own address to it. Gmail and Google Workspace forwarding can't be confirmed yet. Forwarded mail keeps its original sender, and replies go to them from this address";
   switch (channel.access?.mode) {
     case "anyone": return `${forwarding}: the agent answers your customers.`;
     case "allowlist": return `${forwarding}, but only senders on the allowlist get an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
