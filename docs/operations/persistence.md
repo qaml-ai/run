@@ -35,7 +35,7 @@ The session header (a row in `agents`) is rewritten only when
 configuration or metadata changes.
 
 If the runtime dies mid-turn, the next owner resumes the turn (see
-[Turn handoff](architecture.md#turn-handoff)): tool calls without results get an explicit
+[Turn handoff](architecture.md#a-run)): tool calls without results get an explicit
 "outcome unknown" result so the model neither assumes success nor repeats the
 effect blindly, and the model continues from there. A turn that cannot resume
 (a code execution, or one resumed twice already) is closed with a runtime notice

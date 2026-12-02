@@ -22,7 +22,7 @@ has two parts:
 | `task` subagents (`subagents=[...]`, general-purpose by default) | The `delegate` builtin. Each named subagent becomes a definition `lg-<assistant>--<name>`; the instructions list them, and the model passes the slug as `definition`. A child agent has its own repo unless it forks the parent's (`forkRepo`) |
 | `interrupt_on={"tool": True}` (human in the loop) | `approvalRequired` on the definition, set by the importer. Builtins map to the camelRun tools that do the work: `ls` and `glob` to `list_files`, `grep` to `grep_files`, `read_file` to `read`, `write_file` and `edit_file` to `write` or `edit` plus `delete_file`, `repo_restore` and `repo_checkpoint`, `delete` to `delete_file`, `execute` to `bash`, `task` to `delegate` and `spawn_agent`. Any other name is kept, so a replacement tool with the same name is gated (an MCP tool is named `server__tool`: rename the entry). The run stops `input_required`; answer with `POST /v2/agents/:key/inputs/:inputId` `{ "approved": true }`. Decisions are approve or decline: there is no `edit` or `respond`. `write_todos` is not mapped (todos are `TODOS.md`), and delegated subagent runs do not stop for approval |
 | `memory=["/AGENTS.md"]` | The file is copied into the repo and the instructions tell the model to read and update it |
-| `skills=["/skills/"]` (`SKILL.md` folders) | camelRun skills. Folders in the thread's files are copied to `.agents/skills/<name>/`, which the `skills` builtin reads. Shared skills go to `PUT /v2/skills/:slug` |
+| `skills=["/skills/"]` (`SKILL.md` folders) | camelRun skills, uploaded with `PUT /v2/skills/:slug`. Folders in the thread's files are copied to `.agents/skills/<name>/` as plain files; camelRun does not load repo-local skills, so upload each one to use it |
 | MCP tools (`langchain-mcp-adapters`) | `mcpServers` on the definition. Remote (https) servers only; stdio servers must be deployed behind a URL |
 | The store (`/store/items`, namespaces) | A `langgraph-store` repo with one JSON file per namespace (`store/<label>/<label>.json`). No vector search and no TTLs |
 | Crons (`/runs/crons`) | Agent schedules (`POST /v2/agents/:key/schedules`), with the cron expression and time zone. A stateless cron runs on one agent (`lg-cron-<cron_id>`) that keeps its history; `end_time` is not imported |
@@ -74,8 +74,9 @@ curl -X PUT https://run.camelai.com/v2/agents/lg-<thread_id> \
 ```
 
 Put the same `tools` on the definition (`PUT /v2/definitions/lg-<assistant_id>`) to give every imported thread the
-tool. Webhook URLs must be public https; camelRun does not follow redirects. See [tools](tools.md) for signed
-identity, async (`202`) tools and limits.
+tool. Webhook URLs must be public https; camelRun does not follow redirects. Webhook calls are not signed (only MCP
+servers with `auth: { type: "runtime" }` get the signed tool identity): put a secret in the tool's `headers`. See
+[tools](tools.md) for async (`202`) tools and limits.
 
 The other two options:
 

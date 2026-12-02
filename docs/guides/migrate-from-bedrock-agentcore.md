@@ -25,7 +25,7 @@ The API details and the full coverage matrix are in
 | Gateway Lambda / OpenAPI / Smithy targets | webhook tools (a custom tool with a `url`) or an MCP server you host |
 | Memory, short-term events | the agent's own history (automatic), or the AgentCore Memory API on camelRun |
 | Memory, long-term records | the AgentCore Memory API on camelRun; a skill for shared notes; [dreaming](dreaming.md) writes `/workspace/MEMORY.md` |
-| Identity (OAuth and API-key credential providers) | [provider keys](models-and-keys.md) for model keys, MCP `headers` or MCP OAuth for tool credentials, and camelRun's tool identity (signed JWTs, `GET /v2/.well-known/jwks.json`) for your own APIs |
+| Identity (OAuth and API-key credential providers) | [provider keys](models-and-keys.md) for model keys, MCP `headers` or MCP OAuth for tool credentials, and camelRun's tool identity (signed JWTs, `GET /v2/.well-known/jwks.json`) for your own MCP servers (`auth: { type: "runtime" }`; webhook tools are not signed: put a secret in their `headers`) |
 | Code Interpreter | the `bash`, `files` and `codemode` builtins (a workspace per agent) |
 | Browser | the `browser` builtin |
 | Observability (CloudWatch, OTEL) | run records, the events stream, `GET /v2/usage` and webhooks |

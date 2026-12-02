@@ -62,8 +62,8 @@ curl $BASE/v2/agents/user-123/runs -H "$AUTH" -H "Content-Type: application/json
   - `outputSchema`, for structured `output`;
   - `maxSteps`;
   - `spendLimitUsd`;
-  - `actor`, the application user the run is for. Signed tool calls carry it
-    as `act`.
+  - `actor`, the application user the run is for. Signed tool calls (MCP
+    servers with `auth: { type: "runtime" }`) carry it as `act`.
 - **Stopping:** `POST /v2/agents/:key/abort` stops the active run.
 - **One-off answers:** for stateless calls use `POST /v2/runs`. For
   classification, use `POST /v2/decisions`.
@@ -85,11 +85,14 @@ without gaps. `GET /v2/agents/:key/history` pages through the conversation.
 - **Local tools** run in your process. The SDK opens the agent's WebSocket,
   registers them, and answers `tool_call` messages with `tool_result`. A local
   tool works only while a process is connected to serve it.
-- **Webhook tools** have a `url`. The runtime calls them over HTTPS and signs
-  each call with a tool-identity JWT (keys at `/v2/.well-known/jwks.json`). The
-  JWT carries the agent subject (`sub`) and the authenticated actor (`act`).
-  Your server checks it before trusting the call.
-- **MCP servers** (`mcpServers: [{ name, url, … }]`) are reached over HTTP.
+- **Webhook tools** have a `url`. The runtime POSTs each call over HTTPS with
+  `X-CamelRun-Agent`, `X-CamelRun-Run` and the tool's own `headers`. The call
+  is not signed: authenticate it with a secret you put in `headers`.
+- **MCP servers** (`mcpServers: [{ name, url, … }]`) are reached over HTTP. With
+  `auth: { type: "runtime" }` each call carries a tool-identity JWT as
+  `Authorization: Bearer` (keys at `/v2/.well-known/jwks.json`), with the agent
+  subject (`sub`) and the authenticated actor (`act`). Your server checks it
+  before trusting the call. This is the only kind of tool call that is signed.
 - **Builtins** run in the platform. Enable them by category:
   - `files`, `bash` and `codemode`;
   - `browser`;

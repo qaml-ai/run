@@ -217,7 +217,8 @@ function fileContent(value: unknown): { content?: string; base64?: string } | nu
 
 /**
  * Deep Agents files become repo files. Files under a configured skills source (`/skills/<name>/SKILL.md`) are also
- * copied to `.agents/skills/<name>/...`, where camelRun finds repo-local skills.
+ * copied to `.agents/skills/<name>/...`. camelRun does not read repo-local skills: they are files there, and the
+ * import notes say to upload them with `PUT /v2/skills/:slug` to use them as skills.
  */
 export function translateFiles(
   threadId: string,
@@ -380,7 +381,7 @@ export function translateAssistant(
     }
   }
   if (skillSources.length) {
-    notes.push({ kind: "skill", id, reason: `skills under ${skillSources.join(", ")} are copied to .agents/skills/ in each imported thread's repo; skills stored outside thread state must be uploaded with PUT /v2/skills/:slug` });
+    notes.push({ kind: "skill", id, reason: `skills under ${skillSources.join(", ")} are copied to .agents/skills/ in each imported thread's repo as plain files; camelRun does not load repo-local skills, so upload each with PUT /v2/skills/:slug to use it as a skill` });
   }
 
   // Custom tools are Python code: they must come back as webhook, MCP or SDK tools.

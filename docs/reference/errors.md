@@ -54,7 +54,7 @@ retry.
 | 409 | `AGENT_BUSY` | A context reset while a run is active or queued; abort it or wait for it to end, then reset |
 | 409 | `context_too_large` | A context reset would leave a context still too large to load; keep fewer messages or give a shorter summary |
 | 409 | `FORK_POINT_RUNNING` | A fork's `atMessage` is in a turn that has not ended (running, or waiting on a person); fork at an earlier message, or once it ends |
-| 409 | `FORK_UNSUPPORTED` | A computer fork (`computer: "fork"`, `POST /v1/computers/{id}/fork`) on a provider that cannot copy a disk (`provider` names it); nothing was made. Ask for `"fresh"` instead. See [Forking a computer](../guides/computers.md#forking-a-computer) |
+| 409 | `FORK_UNSUPPORTED` | A computer fork (`computer: "fork"`, `POST /v1/computers/{id}/fork`) on a provider that cannot copy a disk (`provider` names it); nothing was made. Ask for `"fresh"` instead. See [Forking a computer](../guides/computers.md#sub-agents-and-forks) |
 | 409 | `NO_SESSION` | A computer fork of a computer with no running session, or of an agent with no computer: start it first, or ask for `"fresh"` |
 | 409 | `REPLAY_GAP` | The Last-Event-ID is behind the buffer; read `/state` (or ask for a snapshot) and continue from its cursor |
 | 409 | `CONFLICT` | Another conflict, named in the message |
@@ -207,9 +207,9 @@ result and carried on.
 | `code` | Meaning | `outcomeUnknown` |
 | --- | --- | --- |
 | `timeout` | No answer (or progress) within the tool's deadline | yes: it may have taken effect |
-| `connection_lost` | The connection the call went out on closed before its answer: the process serving the tools crashed, or was stopped without `close()`, or its call outlived `close()`'s drain. See [deploying a tool process](../guides/tools.md#deploying-a-tool-process) | yes |
+| `connection_lost` | The connection the call went out on closed before its answer: the process serving the tools crashed, or was stopped without `close()`, or its call outlived `close()`'s drain. See [deploying a tool process](../guides/tools.md#local-tools-over-the-websocket) | yes |
 | `not_connected` | No process served the agent's tools (no application attached), so the call did not run. Typical for REST, schedules and channels driving an agent whose tools live in a process that is not running: serve them over HTTP instead ([Tools](../guides/tools.md)) | no |
-| `source_unavailable` | Its MCP server could not be reached, listed or authenticated with, or its [credential exchange](../guides/tools.md#fetched-credentials-auth-exchange) gave no credential the server takes | no |
+| `source_unavailable` | Its MCP server could not be reached, listed or authenticated with, or its [credential exchange](../guides/tools.md#an-agents-own-mcp-servers) gave no credential the server takes | no |
 | `failed` | Anything else that kept it from running or answering | no |
 
 A tool that ran and reported its own failure (threw, or answered `isError`) is

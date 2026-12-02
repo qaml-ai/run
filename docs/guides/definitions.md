@@ -4,7 +4,7 @@
 
 A definition is a reusable agent configuration: name, model, system prompt,
 thinking level, tool sources (built-ins, remote MCP servers and OpenAPI specs),
-limits (`ttlSeconds`, or `idleTtlSeconds`: a lifetime from each agent's latest run), run limits (`runLimits`, see [Run limits](models-and-keys.md#run-limits)), its queue (`queue`, see [Batching](../concepts.md#batching)) and mounts. Manage them with the SDKs
+limits (`ttlSeconds`, or `idleTtlSeconds`: a lifetime from each agent's latest run), run limits (`runLimits`, see [Run limits](models-and-keys.md#run-limits)), its queue (`queue`, see [Batching](../concepts.md#runs)) and mounts. Manage them with the SDKs
 (`agents.runtime.upsertDefinition`, `createDefinition`, `updateDefinition`,
 `definition(s)`, `deleteDefinition`; `upsert_definition` and so on in Python),
 `/v1/definitions`, or the console's Definitions page, and make agents from one.
@@ -48,7 +48,7 @@ definitions not saved yet, so two can name each other. See
 [Multi-agent](multi-agent.md).
 
 A code mode script can coordinate these agents with `tools.delegate`. See
-[Workflows in code](multi-agent.md#workflows-in-code).
+[Workflows](workflows.md).
 
 The definition supplies the model, prompt, thinking level, `maxOutputTokens`,
 `temperature` and tool sources;

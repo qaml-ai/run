@@ -146,7 +146,7 @@ A server on your own machine or network needs a public `https` address in front
 of it, such as a tunnel. Keep it behind a key: anyone with the address can call
 it.
 
-A [self-hosted runtime](../operations/self-host.md#networking) can call servers
+A [self-hosted runtime](../operations/self-host.md) can call servers
 on its own network: its operator names each one's exact origin in
 `AGENT_OUTBOUND_ALLOW_ORIGINS` (e.g. `http://10.1.2.3:8000` for a vLLM or
 Ollama host), which allows that origin alone, over `http` too, and never to

@@ -109,7 +109,7 @@ your route gave it: the stream never passes through your server. With `proxy: tr
 passes those reads through as well (the event stream, its long-poll fallback, history, state and
 inputs), and file downloads (`link` answers a URL under your route), so the browser only ever talks
 to your origin: nothing to allow in a Content Security Policy, no runtime URL in the page, and the
-runtime itself may be private (see [Self-hosting](operations/self-host.md#networking)). The chat
+runtime itself may be private (see [Self-hosting](operations/self-host.md)). The chat
 needs no other change.
 
 ```ts

@@ -75,7 +75,7 @@ Checks are not runs: they do not count toward your runs per minute, do not keep 
 ## The fire
 
 When a check returns `fire: true`, the agent gets one message and runs a turn, like any prompt: its spend and run
-limits apply and the turn is billed as usual. With [`queue: {mode: "batch"}`](../concepts.md#batching) a burst of
+limits apply and the turn is billed as usual. With [`queue: {mode: "batch"}`](../concepts.md#runs) a burst of
 fires shares one turn (a fire with a `budget` runs as its own). The value arrives as data:
 
 ```

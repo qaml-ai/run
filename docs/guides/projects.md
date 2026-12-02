@@ -102,7 +102,7 @@ if (!result.ok) console.log(formatProblems(result.problems));
 ## The publish tool
 
 Give the model a tool that publishes, served by your application with
-[`serveTools`](tools.md#served-tools-over-http-for-serverless-and-many-users) and named in the agent's
+[`serveTools`](tools.md#custom-tools) and named in the agent's
 definition with `auth: { type: "runtime" }`:
 
 ```ts

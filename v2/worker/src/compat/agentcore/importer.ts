@@ -957,7 +957,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
     }
   }
 
-  report.cannotMove.push({ resource: "identity", what: "credential providers and workload identities", reason: "AgentCore Identity does not export OAuth client secrets or API keys (only Secrets Manager ARNs). Re-enter them as camelRun provider keys, MCP headers, or MCP OAuth; camelRun signs tool calls with its own tool identity (GET /v2/.well-known/jwks.json)" });
+  report.cannotMove.push({ resource: "identity", what: "credential providers and workload identities", reason: "AgentCore Identity does not export OAuth client secrets or API keys (only Secrets Manager ARNs). Re-enter them as camelRun provider keys, MCP headers, or MCP OAuth; camelRun signs calls to MCP servers configured with auth: { type: \"runtime\" } with its own tool identity (GET /v2/.well-known/jwks.json); webhook tools are not signed, so give them a secret in their headers" });
   report.cannotMove.push({ resource: "runtime sessions", what: "microVM state", reason: "AgentCore runtime sessions are ephemeral and have no history API; conversation history moves only from Memory" });
   report.cannotMove.push({ resource: "observability", what: "CloudWatch traces and logs", reason: "Not read by the importer; camelRun keeps run events and usage per agent" });
   return report;

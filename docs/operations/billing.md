@@ -209,7 +209,7 @@ A **prepaid tenant** pays for:
   search ($0.007, $0.005, $0.001) and $0.00083 per page `web_fetch` has Firecrawl
   render. The hour's usage entry counts them (`searches`, `renders`, and their
   cost as `web`) apart from model tokens: see `web_search` and `web_fetch` under
-  [Built-ins](../guides/tools.md#built-ins-a-definition-enables).
+  [Built-ins](../guides/tools.md#built-ins).
 - **Managed computers: not on yet.** `AGENT_MANAGED_COMPUTERS` is off, so no tenant is charged for one. The meter is in
   place: Boat's reported cost for each machine, at $0.018 per hour of a small machine (`AGENT_PRICE_COMPUTER_HOUR_USD`
   scales it: the default is at cost). A pass every 30 seconds lists this runtime's machines with what they have cost and
