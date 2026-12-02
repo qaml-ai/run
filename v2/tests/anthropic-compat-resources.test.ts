@@ -270,6 +270,29 @@ describe("Managed Agents compatibility: files, session resources and images", ()
     );
   });
 
+  it("a read-only environment refuses file mounts into its read-only part, at create and later", async () => {
+    const csv = await client.files.upload({ file: await toFile(Buffer.from("a,b\n"), "ro.csv", { type: "text/csv" }) });
+    const roEnv = (await client.beta.environments.create({ name: "ro", metadata: { "camelrun.workspace": "read_only" } })).id;
+    const before = (await client.beta.sessions.list()).data.length;
+    await assert.rejects(
+      client.beta.sessions.create({ agent: agentId, environment_id: roEnv, resources: [{ type: "file", file_id: csv.id }] }),
+      (e: unknown) => e instanceof Anthropic.PermissionDeniedError && /workspace_read_only/.test(e.message),
+    );
+    assert.equal((await client.beta.sessions.list()).data.length, before, "no session was made");
+    // Added later, the write as the session agent is refused by its lineage (no VM is running here).
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: roEnv });
+    await assert.rejects(
+      client.beta.sessions.resources.add(session.id, { type: "file", file_id: csv.id }),
+      (e: unknown) => e instanceof Anthropic.PermissionDeniedError && /workspace_read_only/.test(e.message),
+    );
+    assert.deepEqual((await client.beta.sessions.resources.list(session.id)).data, []);
+
+    // Read-only paths: a mount outside them is written.
+    const pathsEnv = (await client.beta.environments.create({ name: "ro-paths", metadata: { "camelrun.read_only_paths": "ref" } })).id;
+    const partial = await client.beta.sessions.create({ agent: agentId, environment_id: pathsEnv, resources: [{ type: "file", file_id: csv.id }] });
+    assert.equal(partial.resources.length, 1);
+  });
+
   it("takes base64, URL and file images in user.message and gives them to the model as image attachments", async () => {
     const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
     const stored = await client.files.upload({ file: await toFile(PNG, "blue.png", { type: "image/png" }) });

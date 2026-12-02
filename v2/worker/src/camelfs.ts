@@ -3,7 +3,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
-import { isRestricted, type WorkspaceAccess } from "./lib/workspace-access.ts";
+import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 
 export interface CamelFsLineageInfo {
   lineage: string;
@@ -423,6 +423,26 @@ export class CamelFsClient {
         ...(req.release !== undefined ? { release: req.release } : {}),
       },
     });
+  }
+
+  /**
+   * Records the read-only workspace policy `holder` (an agent id) writes under in its lineage, which then refuses its
+   * writes, restores and ref moves into read-only content (403 `workspace_read_only`) whether or not a VM is running.
+   * Absent or writable clears it. An external camelfsd cannot enforce it and fails with 501 instead of writing freely.
+   */
+  async setHolderAccess(lineage: string, holder: string, access: WorkspaceAccess | undefined): Promise<void> {
+    const accessKey = workspaceAccessKey(access);
+    if (!this.nativeCloudflare) {
+      if (accessKey) {
+        throw new ApiError(
+          501,
+          "workspace_read_only_unsupported",
+          "This camelfs backend cannot enforce a read-only workspace; read-only workspaces need the Cloudflare Containers backend",
+        );
+      }
+      return;
+    }
+    await this.lineageStub(lineage).setHolderAccess({ holder, accessKey });
   }
 
   async write(lineage: string, req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {

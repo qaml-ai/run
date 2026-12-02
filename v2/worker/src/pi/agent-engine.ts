@@ -54,7 +54,7 @@ import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath, vmPrewarmEnabled } from "../camelfs.ts";
-import { isRestricted } from "../lib/workspace-access.ts";
+import { assertWorkspaceWritable, isRestricted } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
@@ -5022,6 +5022,8 @@ export class PiAgentEngine {
     summary: string;
   }> {
     const cfg = await this.resolveDefaultConfig(this.host.getConfig());
+    // Before the model call: a read-only MEMORY.md would be refused by the lineage after it was paid for.
+    assertWorkspaceWritable(cfg.workspace, { puts: [{ path: "MEMORY.md" }] });
     const { isByok, prefetchedProvider } = await this.assertPlatformLlmCredits(cfg);
     const { repoId, lineage, branch } = await this.host.ensureAgentRepository();
     const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
