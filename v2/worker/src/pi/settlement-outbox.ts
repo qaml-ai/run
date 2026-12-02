@@ -1,7 +1,8 @@
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
-import { accrueAgentTime, calculateAgentTimeCostUsd, calculatePiCostUsd } from "./models.ts";
+import { accrueAgentTime, calculateAgentTimeCostUsd, calculatePiCostUsd, concreteModelId } from "./models.ts";
 
 /**
  * AgentDO settlement outbox.
@@ -134,7 +135,7 @@ export interface RunBillingContext {
   tenantId: string;
   agentId: string;
   agentKey: string;
-  model: string;
+  fallbackModel: () => Promise<string>;
 }
 
 /** Funding identity of the run that opened a browser, including after the run settles. */
@@ -160,12 +161,12 @@ type UnsettledRunRow = {
  * existed). Every terminal run with no `settlement_enqueued_at` gets one: a charge-owed row if it has billable usage,
  * a stamp either way. Returns the refIds enqueued. Batched follower runs carry their leader's text, never usage.
  */
-export function reconcileUnsettledRuns(
+export async function reconcileUnsettledRuns(
   sql: SqlStorage,
   billing: RunBillingContext,
   now = Date.now(),
   limit = SETTLEMENT_RECONCILE_BATCH,
-): string[] {
+): Promise<string[]> {
   const rows = sql
     .exec<UnsettledRunRow>(
       `SELECT id, status, usage_json, actor, ended_at, batched_into, billing_model FROM runs
@@ -175,6 +176,7 @@ export function reconcileUnsettledRuns(
     )
     .toArray();
   const enqueued: string[] = [];
+  let fallbackModel: string | undefined;
   for (const row of rows) {
     let usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; vmMs?: number; agentMs?: number; costUsd?: number; byok?: boolean } = {};
     try {
@@ -190,12 +192,14 @@ export function reconcileUnsettledRuns(
     const billable = row.batched_into === null && (inputTokens > 0 || outputTokens > 0 || vmMs > 0 || agentMs > 0 || costUsd > 0);
     const refId = `run:${row.id}`;
     if (billable) {
+      const needsDefault = requestsDefaultModel(row.billing_model);
+      if (needsDefault) fallbackModel ??= await billing.fallbackModel();
       enqueueSettlement(sql, {
         refId,
         tenantId: billing.tenantId,
         kind: "run",
         input: {
-          model: row.billing_model ?? billing.model,
+          model: concreteModelId(needsDefault ? fallbackModel : row.billing_model!),
           inputTokens,
           outputTokens,
           cacheReadTokens: Number(usage.cacheReadTokens ?? 0),
@@ -241,12 +245,25 @@ export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
  * settlement's `costUsd` with `byok: true`; TenantDO draws it from the tenant's infra credit and clamps the remainder
  * to the balance, all in the one transaction that writes the ledger row (no separate credit read, no balance read).
  */
-export async function deliverSettlement(env: Env, owed: OwedSettlement): Promise<void> {
+export async function deliverSettlement(env: Env, owed: OwedSettlement, sql?: SqlStorage, stopping?: () => boolean): Promise<void> {
   const tenantStub = getTenantStub(env, owed.tenantId);
+  // Older engines sometimes queued an alias. Recover the original run's snapshot where possible.
+  let model = owed.input.model;
+  if (requestsDefaultModel(model)) {
+    const snapshot = sql && owed.kind === "run" && owed.refId.startsWith("run:")
+      ? readRunBilling(sql, owed.refId.slice(4))?.model : null;
+    model = snapshot && !requestsDefaultModel(snapshot) ? snapshot : (await tenantStub.getMe()).defaultModel;
+    if (stopping?.()) return;
+  }
+  model = concreteModelId(model, env);
+  if (model !== owed.input.model && sql) {
+    // Persist the repair before delivery so a setting change between retries cannot change the charge.
+    sql.exec("UPDATE settlements SET input_json = ?1 WHERE ref_id = ?2", JSON.stringify({ ...owed.input, model }), owed.refId);
+  }
   if (owed.kind === "pending_cost") {
     await tenantStub.owePendingCost({
       refId: owed.refId,
-      model: owed.input.model,
+      model,
       generationId: owed.input.generationId ?? null,
       ...(owed.input.note ? { note: owed.input.note } : {}),
       ...(owed.input.agentId ? { agentId: owed.input.agentId } : {}),
@@ -258,7 +275,7 @@ export async function deliverSettlement(env: Env, owed: OwedSettlement): Promise
   if (owed.kind === "run" && owed.input.byok === true) {
     costUsd = Number((calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0) + calculateAgentTimeCostUsd(owed.input.agentMs ?? 0)).toFixed(8));
   }
-  await tenantStub.settleUsage({ ...owed.input, refId: owed.refId, costUsd });
+  await tenantStub.settleUsage({ ...owed.input, model, refId: owed.refId, costUsd });
 }
 
 function parseRow(row: SettlementRow): OwedSettlement {
@@ -290,7 +307,7 @@ async function deliverSettlementRows(
       const owed = parseRow(row);
       const attempt = row.attempts + 1;
       try {
-        await deliverSettlement(env, owed);
+        await deliverSettlement(env, owed, sql, stopping);
         if (!stopping()) sql.exec("DELETE FROM settlements WHERE ref_id = ?1", row.ref_id);
       } catch (error) {
         if (stopping()) return;

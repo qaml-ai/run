@@ -7,6 +7,7 @@ export interface PreparedRun {
   agentId: string;
   balanceUsd: number;
   billing?: StartRunHints["prefetchedBilling"];
+  defaultModel?: string;
   slotAcquired: boolean;
   prefetchedProvider: StartRunHints["prefetchedProvider"];
   runAdmitted?: boolean;
@@ -28,6 +29,7 @@ export async function startPreparedRun(
     return await start(getAgentStub(env, prep.agentId), {
       runId: preacquireRunId,
       preacquiredSlot: prep.slotAcquired,
+      defaultModel: prep.defaultModel,
       prefetchedProvider: prep.prefetchedProvider,
       prefetchedBilling: prep.billing,
       prefetchedBalanceUsd: prep.balanceUsd,

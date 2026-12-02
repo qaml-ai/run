@@ -31,6 +31,7 @@ import {
 } from "./skills.ts";
 import {
   ApiError,
+  accountSettingsPatch,
   extractApiError,
   normalizeCompactOnIdleConfig,
   type AgentUpsertInput,
@@ -43,6 +44,7 @@ import {
 } from "./types.ts";
 
 export interface TenantProfile {
+  defaultModel: string | null;
   id: string;
   name: string;
   tier: string;
@@ -105,6 +107,8 @@ export interface AgentIndexEntry {
 }
 
 interface AgentListEntry {
+  effectiveModel?: string;
+  keyScope?: string | null;
   id: string;
   key: string;
   model: string;
@@ -884,6 +888,9 @@ export class TenantDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN agent_ms INTEGER NOT NULL DEFAULT 0");
     }
     const profileColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(tenant_profile)").toArray();
+    if (!profileColumns.some(({ name }) => name === "default_model")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN default_model TEXT");
+    }
     // Internal billing (2026-12-01): existing tenants stay prepaid until an operator marks them.
     if (!profileColumns.some(({ name }) => name === "billing_mode")) {
       this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN billing_mode TEXT NOT NULL DEFAULT 'prepaid'");
@@ -1061,12 +1068,14 @@ export class TenantDO extends DurableObject<Env> {
         created_at: number;
         billing_mode: string | null;
         hard_monthly_cap: number | null;
+        default_model: string | null;
         browser_session_limit?: number | null;
       }>(`SELECT * FROM tenant_profile WHERE id = 1`)
       .toArray()[0];
     if (!row) return null;
     if (isScanLoginTenantId(row.tenant_id) && this.scanLoginAccountStatus() === "removed") return null;
     return {
+      defaultModel: row.default_model,
       id: row.tenant_id,
       name: row.name,
       tier: row.tier,
@@ -1213,15 +1222,38 @@ export class TenantDO extends DurableObject<Env> {
     const starter = this.readStarterCredit();
     const starterCreditUsd = starter?.remainingUsd ?? 0;
     const starterCreditModel = starter?.allowedModel ?? STARTER_CREDIT_MODEL;
-    const defaultModel = profile.balanceUsd <= 0 && starterCreditUsd > 0 && profile.billingMode !== "internal" && !platformCreditReserve(this.env, profile.id)
-      ? starterCreditModel : expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
-    return { starterCreditUsd, starterCreditModel, defaultModel };
+    const platformDefaultModel = expandModelAlias("camelrun/default", { DEFAULT_MODEL: workerDefault });
+    const starterOnly = profile.balanceUsd <= 0 && starterCreditUsd > 0 && profile.billingMode !== "internal" && !platformCreditReserve(this.env, profile.id);
+    const defaultModel = profile.defaultModel
+      ? expandModelAlias(profile.defaultModel, { DEFAULT_MODEL: workerDefault })
+      : starterOnly ? starterCreditModel : platformDefaultModel;
+    return { starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel: profile.defaultModel, platformDefaultModel };
+  }
+
+  async getSettings() {
+    const settings = this.starterModelSettings(this.requireProfile());
+    return {
+      defaultModel: settings.accountDefaultModel,
+      platformDefaultModel: settings.platformDefaultModel,
+      effectiveDefaultModel: settings.defaultModel,
+    };
+  }
+
+  async updateSettings(patch: { defaultModel?: string | null }) {
+    this.requireProfile();
+    const { defaultModel } = accountSettingsPatch(patch);
+    if (defaultModel !== undefined) {
+      this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
+    }
+    return this.getSettings();
   }
 
   async getMe(): Promise<{
     starterCreditUsd: number;
     starterCreditModel: string;
     defaultModel: string;
+    accountDefaultModel?: string | null;
+    platformDefaultModel?: string;
     tenantId: string;
     tenant: string;
     name: string;
@@ -1244,7 +1276,12 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
-  async getProfile() {
+  async getProfile(): Promise<(TenantProfile & PlatformBilling & {
+    defaultModel: string;
+    starterCreditModel: string;
+    accountDefaultModel?: string | null;
+    platformDefaultModel?: string;
+  }) | null> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     return profile && { ...profile, ...this.starterModelSettings(profile), monthSpendUsd: this.getMonthSpendUsd() };
@@ -2192,6 +2229,8 @@ export class TenantDO extends DurableObject<Env> {
     starterCreditUsd: number;
     starterCreditModel: string;
     defaultModel: string;
+    platformDefaultModel?: string;
+    accountDefaultModel?: string | null;
     monthSpendUsd: number;
     balanceUsd: number;
     monthlyCapUsd: number;
@@ -2843,7 +2882,11 @@ export class TenantDO extends DurableObject<Env> {
     runId: string,
     agentId: string,
     ttlMs = 600_000,
-  ): Promise<{ acquired: true; balanceUsd: number; active: number; limit: number }> {
+    prefetchDefaultFor?: { keyScope: string | null },
+  ): Promise<{
+    acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string;
+    prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
+  }> {
     try {
       (await this.ensureAbuseIdentity()).assertAdmission();
     } catch(error) {
@@ -2851,7 +2894,15 @@ export class TenantDO extends DurableObject<Env> {
       if(api && api.status>=400 && api.status<500) throw error;
       console.warn({event:"abuse_admission_fail_open",tenantId:this.readProfileOrNull()?.id,method:"acquireSlot"});
     }
-    return this.acquireSlotSync(this.readProfileOrNull(), runId, agentId, ttlMs);
+    const profile = this.readProfileOrNull();
+    const defaultModel = profile ? this.starterModelSettings(profile).defaultModel : concreteModelId("camelrun/default", this.env);
+    // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
+    const prefetchedProvider = prefetchDefaultFor && await this.prefetchProvider(defaultModel, prefetchDefaultFor.keyScope);
+    return {
+      ...this.acquireSlotSync(profile, runId, agentId, ttlMs),
+      defaultModel,
+      ...(prefetchedProvider && { prefetchedProvider }),
+    };
   }
 
   /**
@@ -3585,6 +3636,8 @@ export class TenantDO extends DurableObject<Env> {
     agentId: string;
     canReceiveAgentToken: boolean;
     sealedToken?: string;
+    effectiveModel?: string;
+    defaultModel?: string;
     model: string;
     keyScope: string | null;
     repoId: string | null;
@@ -3668,8 +3721,8 @@ export class TenantDO extends DurableObject<Env> {
       const sealedToken = existing?.sealedToken ?? params.candidateSealedToken;
 
       const requestedModel = params.input.model ?? defCfg?.model ?? existing?.model;
-      const model = requestsDefaultModel(requestedModel) ? settings.defaultModel : requestedModel!;
-      const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+      const model = requestsDefaultModel(requestedModel) ? "camelrun/default" : requestedModel!;
+      const concrete = model === "camelrun/default" ? settings.defaultModel : concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
       const keyScope =
         params.input.keyScope !== undefined
           ? (params.input.keyScope?.trim() || null)
@@ -3798,6 +3851,8 @@ export class TenantDO extends DurableObject<Env> {
       agentId: txResult.agentId,
       canReceiveAgentToken: allowAgentToken,
       ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
+      effectiveModel: txResult.concrete,
+      defaultModel: settings.defaultModel,
       model: txResult.model,
       keyScope: txResult.keyScope,
       repoId: txResult.repoId,
@@ -3835,6 +3890,7 @@ export class TenantDO extends DurableObject<Env> {
     modelIndexUpdates?: true;
     /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
     runAdmitted?: true;
+    defaultModel?: string;
   }> {
     const profile = this.neverInitialized() ? null : this.readProfileOrNull();
     if (!profile) {
@@ -3903,7 +3959,8 @@ export class TenantDO extends DurableObject<Env> {
       model = row.model;
       keyScope = row.keyScope ?? null;
     }
-    if (requestsDefaultModel(model)) model = this.starterModelSettings(profile, params.defaultModel).defaultModel;
+    const settings = this.starterModelSettings(profile, params.defaultModel);
+    if (requestsDefaultModel(model)) model = settings.defaultModel;
     if (params.keyScopeOverride !== undefined) {
       keyScope = params.keyScopeOverride?.trim() || null;
     }
@@ -3922,32 +3979,30 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
-    let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
-    if (wantProvider) {
-      const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
-      const lookup = getProviderLookupCandidates(this.env, concrete, keyScope);
-      const sealedRow = lookup.isMock ? null : this.findSealedProviderRow(lookup.candidates, keyScope);
-      prefetchedProvider = {
-        model: concrete,
-        keyScope,
-        credentials: sealedRow && await this.openProviderCredentials(sealedRow),
-      };
-    }
+    const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+    const prefetchedProvider = wantProvider ? await this.prefetchProvider(concrete, keyScope) : undefined;
 
     return {
       auth,
       agentId,
+      defaultModel: settings.defaultModel,
       balanceUsd: profile.balanceUsd,
       ...(params.operation === "run" ? { billing: {
         balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
         billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
-        starterCreditUsd: this.readStarterCredit()?.remainingUsd ?? 0, monthSpendUsd: this.getMonthSpendUsd(),
+        starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: this.getMonthSpendUsd(),
       } } : {}),
       slotAcquired,
       prefetchedProvider,
       ...(params.operation === "admin" ? { modelIndexUpdates: true } : {}),
       ...(runAdmitted ? { runAdmitted: true as const } : {}),
     };
+  }
+
+  private async prefetchProvider(model: string, keyScope: string | null) {
+    const lookup = getProviderLookupCandidates(this.env, model, keyScope);
+    const row = lookup.isMock ? null : this.findSealedProviderRow(lookup.candidates, keyScope);
+    return { model, keyScope, credentials: row && await this.openProviderCredentials(row) };
   }
 
   async upsertAgentIndex(entry: {
@@ -4054,7 +4109,7 @@ export class TenantDO extends DurableObject<Env> {
   async listAgents(): Promise<AgentListEntry[]>;
   async listAgents(opts: AgentListOptions): Promise<AgentListPage>;
   async listAgents(opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
-    this.requireProfile();
+    const { defaultModel } = this.starterModelSettings(this.requireProfile());
     const now = Date.now();
     this.pruneExpiredLeases(now);
     const activeRows = this.ctx.storage.sql
@@ -4066,6 +4121,7 @@ export class TenantDO extends DurableObject<Env> {
       id: string;
       agent_key: string;
       model: string;
+      key_scope: string | null;
       repo_id: string | null;
       branch: string;
       definition_slug: string | null;
@@ -4081,6 +4137,8 @@ export class TenantDO extends DurableObject<Env> {
       id: r.id,
       key: r.agent_key,
       model: r.model,
+      effectiveModel: requestsDefaultModel(r.model) ? defaultModel : concreteModelId(r.model, this.env),
+      keyScope: r.key_scope ?? null,
       repoId: r.repo_id,
       branch: r.branch,
       definition: r.definition_slug,

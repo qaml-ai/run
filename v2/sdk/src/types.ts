@@ -43,7 +43,17 @@ export interface CamelRunAdminOptions { baseUrl: string; adminKey: string; fetch
 export interface CreateTenantOptions extends CamelRunAdminOptions { name: string; initialCreditsUsd?: number; }
 export interface CreatedTenant { tenantId: string; name: string; apiKey: string; balanceUsd: number; }
 
+export interface AccountSettings {
+  defaultModel: string | null;
+  platformDefaultModel: string;
+  effectiveDefaultModel: string;
+  defaultModelAvailable?: boolean;
+  defaultModelUnavailableReason?: string;
+}
+
 export interface TenantInfo {
+  accountDefaultModel?: string | null;
+  platformDefaultModel?: string;
   tenantId: string;
   name: string;
   balanceUsd: number;
@@ -236,6 +246,10 @@ export interface LatestRun {
 }
 
 export interface AgentSummary {
+  /** The model the agent runs on now; `model` is `camelrun/default` for one that follows the account default. */
+  effectiveModel?: string;
+  /** Its model key set, if any. */
+  keyScope?: string | null;
   id: string;
   key: string;
   engine?: AgentEngine;

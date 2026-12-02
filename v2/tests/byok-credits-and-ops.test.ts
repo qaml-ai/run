@@ -446,9 +446,10 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
       method: "PUT", body: { model, prompt: "Say hello", wait: true, builtins: [] },
     });
     assert.equal(response.status, 201);
-    const agent = await response.json() as { id: string; model: string; run: { status: string; usage: { costUsd: number } } };
+    const agent = await response.json() as { id: string; model: string; effectiveModel: string; run: { status: string; usage: { costUsd: number } } };
     lunaAgentId = agent.id;
-    assert.equal(agent.model, "azure/gpt-6-luna");
+    assert.equal(agent.model, "camelrun/default");
+    assert.equal(agent.effectiveModel, "azure/gpt-6-luna");
     assert.equal(agent.run.status, "completed");
     assert.ok(agent.run.usage.costUsd > 0);
   }

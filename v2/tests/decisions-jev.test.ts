@@ -32,7 +32,7 @@ function mockEnv(opts: { starterOnly?: boolean; providers?: Record<string, Provi
   const settlements: Array<Record<string, unknown>> = [];
   const testTenant = {
     async getProfile() {
-      return opts.starterOnly ? { id: "t_test", balanceUsd: 0, starterCreditUsd: 1, defaultModel: "azure/gpt-6-luna" } : { id: "t_test", balanceUsd: 5 };
+      return opts.starterOnly ? { id: "t_test", balanceUsd: 0, starterCreditUsd: 1, defaultModel: "azure/gpt-6-luna" } : { id: "t_test", balanceUsd: 5, defaultModel: "mock/account", accountDefaultModel: "mock/account", platformDefaultModel: "azure/gpt-6.1-terra" };
     },
     async getProviderSecret(provider: string) {
       return opts.providers?.[provider] ?? null;

@@ -64,8 +64,23 @@ removed, at most 500 characters) and, when it is recognisable, `providerError`: 
 `rate_limit_exceeded`, `context_length` as `context_length_exceeded`), and the 502 body of `/v2/runs` and
 `/v2/decisions` (which said `provider_error` before).
 
-**The default model.** An agent, run or text run that names no model gets the runtime's `DEFAULT_MODEL`
-(`azure/gpt-6.1-terra` on run.camelai.com), and `camelrun/default` names that same model.
+**The default model.** An account can choose its default model (console: Settings › Models; API:
+`PATCH /v2/settings` with `{ "defaultModel": "<id>" }`, `null` to clear). Without one, it is the platform's
+`DEFAULT_MODEL` (`azure/gpt-6.1-terra` on run.camelai.com), or the starter credit's model while the account has only
+starter credit.
+
+- An agent made without a model stores `camelrun/default` and follows the default: it runs on the account default,
+  and on the platform default while there is none, so a change of either reaches it at its next run. A run under way
+  or paused for input keeps its model.
+- An agent made with a model, or from a definition that names one, keeps that model. So does every agent made before
+  the account default existed: each stored the default of its day. To have one follow the default, set its model to
+  `camelrun/default` (`PATCH /v2/agents/:id/model`, or "Use account default" in the console; Settings › Models
+  switches every agent with a model of its own at once).
+- `POST /v2/runs` and `POST /v2/runs/text` without a `model` use the account default. `/v2/decisions` keeps its own.
+- An agent with a model key set calls providers with that set's keys only, so the default it follows needs a key in
+  the set for its provider.
+- If the default stops working (its key removed, the model retired), runs on it fail with their usual code and
+  Settings › Models says why. Nothing falls back to another model.
 
 ## Your own keys and credit
 

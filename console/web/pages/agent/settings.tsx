@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, type AgentDetail, type BuiltinSuite } from "@/lib/api";
+import { FOLLOW_DEFAULT, useAccountDefault } from "@/lib/default-model";
 import { formatDate } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { unlistedTools } from "@/lib/tools";
@@ -81,6 +82,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const accountDefault = useAccountDefault();
   useEffect(() => {
     if (!saved) return;
     const timer = setTimeout(() => setSaved(false), 4_000);
@@ -161,12 +163,35 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 id="settings-model"
                 value={model}
                 onChange={value => set({ model: value })}
+                defaultOption={{ label: "Account default", model: accountDefault, value: FOLLOW_DEFAULT }}
                 placeholder="Pick a model"
                 clearable={false}
                 aria-invalid={problems.model ? true : undefined}
               />
             </div>
-            {problems.model && <p role="alert" className="text-destructive mt-2 text-xs/4">{problems.model}</p>}
+            {problems.model ? (
+              <p role="alert" className="text-destructive mt-2 text-xs/4">{problems.model}</p>
+            ) : model === FOLLOW_DEFAULT ? (
+              <p className="text-muted-foreground mt-2 text-xs/4">
+                Follows the account default. Change it in{" "}
+                <Link to="settings/models" className="text-foreground underline underline-offset-4">Models</Link>.
+              </p>
+            ) : (
+              // A quiet way back to the default for an agent with a model of its own.
+              <p className="text-muted-foreground mt-2 flex flex-wrap items-center gap-x-1.5 text-xs/4">
+                Has a model of its own.
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  className="text-foreground h-auto min-h-6 px-0 text-xs/4 underline"
+                  aria-label={accountDefault ? `Use account default (${accountDefault})` : "Use account default"}
+                  onClick={() => set({ model: FOLLOW_DEFAULT })}
+                >
+                  Use account default{accountDefault && <span className="text-muted-foreground font-mono">({accountDefault})</span>}
+                </Button>
+              </p>
+            )}
           </Section>
 
           <Section title="Tools" description="What the agent can do while it works.">

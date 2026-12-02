@@ -3,7 +3,7 @@ import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
-  CamelRunError, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentSummary,
+  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentSummary,
   type ApiToken, type BillingInfo, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
@@ -115,6 +115,11 @@ export class CamelRun {
     create: (input?: CreateTokenInput): Promise<ApiToken> => this.requestJson("POST", "/v2/tokens", input ?? {}),
     list: async (): Promise<ApiToken[]> => unwrapList<ApiToken>(await this.requestJson("GET", "/v2/tokens"), "tokens"),
     delete: (id: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/tokens/${encodeURIComponent(id)}`),
+  };
+
+  readonly settings = {
+    get: (): Promise<AccountSettings> => this.requestJson("GET", "/v2/settings"),
+    update: (patch: { defaultModel?: string | null }): Promise<AccountSettings> => this.requestJson("PATCH", "/v2/settings", patch),
   };
 
   readonly models = {

@@ -2,6 +2,8 @@ import { getAgentStub } from "../agent-do.ts";
 import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
 import { DEFAULT_MODEL_ID } from "../pi/models.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
+import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { AgentUpsertInput, Env } from "../types.ts";
 
@@ -55,7 +57,9 @@ export async function ensureChannelAgent(
     channelCfg = {};
   }
   const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
-  const mergedModel = config.model ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
+  const followsDefault = requestsDefaultModel(config.model);
+  const mergedModel = followsDefault ? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID : config.model!;
+  const indexedModel = followsDefault ? "camelrun/default" : mergedModel;
   const mergedInstructions = config.instructions ?? `Channel agent for ${channel.name}.`;
   const existing = await tenantStub.resolveAgent(agentKey);
   // Files tools provision a workspace lazily. Keep it on later deliveries unless the channel or definition
@@ -69,17 +73,18 @@ export async function ensureChannelAgent(
     const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
     const sealedToken = await sealSecret(token, vaultSecret(env));
     await tenantStub.upsertAgentIndex({
-      id: agentId, key: agentKey, tokenHash, sealedToken, model: mergedModel, repoId, branch, definitionSlug: channel.definition,
+      id: agentId, key: agentKey, tokenHash, sealedToken, model: indexedModel, repoId, branch, definitionSlug: channel.definition,
     });
   } else {
     await tenantStub.updateAgentRepo(agentId, repoId, branch);
   }
 
-  await getAgentStub(env, agentId).initAgent({
+  const result = await getAgentStub(env, agentId).initAgent({
     id: agentId,
     tenantId: channel.tenantId,
     key: agentKey,
     model: mergedModel,
+    followsDefault,
     thinkingLevel: config.thinkingLevel ?? null,
     keyScope: config.keyScope ?? null,
     instructions: mergedInstructions,
@@ -101,5 +106,6 @@ export async function ensureChannelAgent(
     dreaming: { enabled: config.dreaming?.enabled ?? false, idleSeconds: config.dreaming?.idleSeconds ?? 3600 },
     ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
   });
+  if (!existing) await correctDefaultModelSnapshot(tenantStub, indexedModel, result.config);
   return { agentId, created: !existing };
 }

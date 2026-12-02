@@ -3,6 +3,7 @@ import { Check, CircleStop, Copy, Eraser, Minimize2, Trash2 } from "lucide-react
 import { ConfirmDialog, DeleteAgentDialog, DuplicateAgentDialog } from "@/components/agent-dialogs";
 import { StatusPanel } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
+import { AgentModel } from "@/components/agent-model";
 import { DetailHeader, LinkTabs } from "@/components/page-header";
 import { RowMenu } from "@/components/row-menu";
 import { Status } from "@/components/status";
@@ -11,6 +12,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { RefLink } from "@/components/ui/table";
 import { api, useApi, type AgentDetail } from "@/lib/api";
+import { followsDefault, useAccountDefault } from "@/lib/default-model";
 import { routeFor } from "@/lib/nav";
 import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
 import { formatDuration, formatUsd } from "@/lib/format";
@@ -42,6 +44,7 @@ export function AgentPage({ id }: { id: string }) {
   // One agent, polled while you look at it: often while it runs, so the badge and Stop run go when it finishes.
   const agent = useApi<AgentDetail>(`/v2/agents/${encodeURIComponent(id)}`, running ? 5_000 : 20_000);
   const data = agent.data;
+  const accountDefault = useAccountDefault();
   useEffect(() => setRunning(data?.status === "running"), [data?.status]);
 
   const [dialog, setDialog] = useState<Dialog>();
@@ -136,7 +139,10 @@ export function AgentPage({ id }: { id: string }) {
           </>
         }
         meta={[
-          <RefLink key="model" to={`agents/${data.id}/settings`}>{data.model}</RefLink>,
+          // One that follows the account default shows the model it runs on, and says so.
+          <RefLink key="model" to={`agents/${data.id}/settings`}>
+            <AgentModel agent={{ model: data.model, effectiveModel: followsDefault(data.model) ? accountDefault : undefined }} />
+          </RefLink>,
           data.definition && (
             <span key="definition" className="flex min-w-0 items-baseline gap-1">
               from

@@ -48,7 +48,7 @@ async function eventually<T>(read: () => Promise<T>, check: (value: T) => boolea
   assert.fail(`${what}: ${JSON.stringify(last)}`);
 }
 
-interface OutboxRow { refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }
+interface OutboxRow { model: string; refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }
 interface LedgerRow { refId: string; amountUsd: number }
 
 test("AgentDO settlement outbox: charges are committed with the terminal state and retried until TenantDO acknowledges", { timeout: 90_000 }, async (t) => {
@@ -99,7 +99,8 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
   const owner = await CamelRun.createTenant({ baseUrl: origin, fetch: fetcher, adminKey, name: "settlement-owner", initialCreditsUsd: 5 });
   const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });
   t.after(() => camel.close());
-  const agent = await camel.agents.upsert("settled-agent", { model: "azure/gpt-6.2-sol", builtins: [] });
+  const agent = await camel.agents.upsert("settled-agent", { builtins: [] });
+  assert.equal(agent.model, "camelrun/default");
   const tenant = owner.tenantId;
   const ledger = () => fixture<LedgerRow[]>(`tenant/${tenant}/ledger`);
   const outbox = () => fixture<OutboxRow[]>(`agent/${agent.id}/outbox`);
@@ -121,6 +122,7 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
     const owed = (await outbox()).find((row) => row.refId === refId);
     assert.ok(owed, "charge-owed row must survive the failed delivery");
     assert.equal(owed.kind, "run");
+    assert.equal(owed.model, "azure/gpt-6.2-sol");
     assert.equal(owed.costUsd, run.usage.costUsd);
     assert.equal(owed.attempts, 1);
     assert.ok(owed.nextAttemptAt > Date.now() - 1_000, "a retry must be scheduled");

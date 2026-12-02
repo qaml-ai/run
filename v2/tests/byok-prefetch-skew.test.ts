@@ -82,6 +82,10 @@ test("old default label and OpenAI record are refused when the agent default is 
   await checkRun("camelrun/default", { model: "camelrun/default", credentials: records.openai }, "anthropic", false);
 });
 
+test("a prefetch for the previous concrete OpenAI default requires the new Anthropic default's own key", async () => {
+  await checkRun("camelrun/default", { model: openai, credentials: records.openai }, "anthropic", false);
+});
+
 test("old fast label and OpenAI record are refused when the agent routes fast to OpenRouter", async () => {
   await checkRun("camelrun/fast", { model: "camelrun/fast", credentials: records.openai }, "openrouter", false);
 });

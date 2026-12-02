@@ -58,7 +58,7 @@ it("omits cleared fields and keeps the migration marker when saving without a mo
   const requests = await editDefinition();
   fireEvent.click(screen.getByRole("button", { name: /^Advanced/ }));
   fireEvent.change(screen.getByLabelText(/^Spend limit/), { target: { value: "" } });
-  fireEvent.click(screen.getByRole("button", { name: "Use the default model" }));
+  fireEvent.click(screen.getByRole("button", { name: "Use the account default" }));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

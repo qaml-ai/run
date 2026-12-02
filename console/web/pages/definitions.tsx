@@ -27,6 +27,7 @@ import {
 } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
 import { useSearch } from "@/lib/router";
+import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn } from "@/lib/utils";
 
@@ -190,6 +191,7 @@ export function DefinitionSheet({
   // A definition with this name that the list didn't show, found by the check right before creating.
   const [taken, setTaken] = useState<Definition>();
   const [model, setModel] = useState(cfg.model ?? "");
+  const accountDefault = useAccountDefault();
   const [instructions, setInstructions] = useState(cfg.instructions ?? "");
   // A new definition starts with the same tools as a new agent.
   const [builtins, setBuiltins] = useState<BuiltinSuite[]>(mode === "new" ? DEFAULT_TOOLS : cfg.builtins ?? []);
@@ -387,11 +389,16 @@ export function DefinitionSheet({
             </div>
             <div className="grid gap-2">
               <Label htmlFor="definition-model">Model</Label>
-              <ModelCombobox id="definition-model" value={model} onChange={setModel} />
+              <ModelCombobox
+                id="definition-model"
+                value={model}
+                onChange={setModel}
+                defaultOption={{ label: "Account default", model: accountDefault, value: "" }}
+              />
               {cfg.modelNeedsChoosing && !model && (
                 <p className="text-foreground flex gap-1.5 text-xs/4">
                   <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
-                  <span>This came from camelRun v1 with <code className="font-mono">{cfg.modelNeedsChoosing}</code>, which isn't offered now. Pick a model, or keep the default.</span>
+                  <span>This came from camelRun v1 with <code className="font-mono">{cfg.modelNeedsChoosing}</code>, which isn't offered now. Pick a model, or keep the account default.</span>
                 </p>
               )}
             </div>
@@ -665,11 +672,11 @@ function ModelCell({ config }: { config: DefinitionConfig }) {
         <TooltipTrigger render={<span />} className="inline-flex cursor-default items-center gap-1">
           <AlertTriangle className="size-3.5" aria-hidden="true" />Pick a model
         </TooltipTrigger>
-        <TooltipContent side="top">Its camelRun v1 model, {config.modelNeedsChoosing}, isn't offered now. Until you pick one, agents use the default model.</TooltipContent>
+        <TooltipContent side="top">Its camelRun v1 model, {config.modelNeedsChoosing}, isn't offered now. Until you pick one, agents use the account default.</TooltipContent>
       </Tooltip>
     );
   }
-  return <span className="text-muted-foreground">Default model</span>;
+  return <span className="text-muted-foreground">Account default</span>;
 }
 
 function ToolsCell({ config }: { config: DefinitionConfig }) {
@@ -797,7 +804,7 @@ export function DefinitionsPage() {
                       </button>
                       <TableMeta className="sm:hidden">
                         {[
-                          definition.config.model ?? (definition.config.modelNeedsChoosing ? "Pick a model" : "Default model"),
+                          definition.config.model ?? (definition.config.modelNeedsChoosing ? "Pick a model" : "Account default"),
                           tools ? plural(tools, "tool") : undefined,
                         ].filter(Boolean).join(" · ")}
                       </TableMeta>

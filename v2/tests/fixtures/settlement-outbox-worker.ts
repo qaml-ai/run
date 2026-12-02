@@ -58,7 +58,7 @@ export class AgentDO extends RuntimeAgentDO {
     );
   }
 
-  outbox(): Array<{ refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }> {
+  outbox(): Array<{ model: string; refId: string; kind: string; attempts: number; nextAttemptAt: number; costUsd: number }> {
     return this.ctx.storage.sql
       .exec<{ ref_id: string; kind: string; attempts: number; next_attempt_at: number; input_json: string }>(
         "SELECT ref_id, kind, attempts, next_attempt_at, input_json FROM settlements ORDER BY created_at",
@@ -69,6 +69,7 @@ export class AgentDO extends RuntimeAgentDO {
         kind: row.kind,
         attempts: row.attempts,
         nextAttemptAt: row.next_attempt_at,
+        model: (JSON.parse(row.input_json) as { model: string }).model,
         costUsd: (JSON.parse(row.input_json) as { costUsd: number }).costUsd,
       }));
   }

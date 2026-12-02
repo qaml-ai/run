@@ -21,7 +21,25 @@ Standard error envelope:
 
 ### Tenants, Keys, Providers, Billing & Definitions
 - `POST /v2/tenants` (admin): `{ name, initialCreditsUsd?: number }` -> `{ tenantId, name, apiKey, balanceUsd }`
-- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel }`
+- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel }`.
+  `defaultModel` is what an agent that follows the default runs on now (V2-L15): the account default, else the
+  starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
+  is the account default as set (`null` when none), `platformDefaultModel` the platform's.
+- `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
+  `/v2/me`. Today one: the account default model (V2-L15).
+  ```json
+  { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6.1-terra",
+    "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true }
+  ```
+  `defaultModel: null` follows the platform default. `PATCH` takes `{ "defaultModel": "<model id>" | null }`; a field
+  left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
+  set does not count); `camelrun/fast` and `camelrun/strong` work, `camelrun/default` does not (use `null`). Errors:
+  `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
+  `GET /v2/models`), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
+  default stops working later (its key removed, the model retired), `GET` says so with `defaultModelAvailable: false`
+  and `defaultModelUnavailableReason`, and runs on it fail with their usual code; nothing falls back to another model.
+  The default applies to agents that follow it and to `POST /v2/runs` and `POST /v2/runs/text` without a `model`; not
+  to `/v2/decisions`, which keeps its own default.
 - `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }`. Provider secrets are sealed with AES-GCM using `VAULT_SECRET` and stored in TenantDO SQLite.
   - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
@@ -113,7 +131,13 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     "dreaming": { "enabled": false, "idleSeconds": 3600 }
   }
   ```
-  Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
+  Returns `{ id, key, agentToken, repoId, branch, model, effectiveModel, created: boolean }`.
+  - `model` names the agent's model. Without one (and without a definition that names one), or with
+    `camelrun/default`, the agent stores `camelrun/default` and follows the account default (`PATCH /v2/settings`),
+    then the platform default (V2-L15). `effectiveModel` is the concrete model it runs on now. A change of the default
+    applies from each following agent's next run; a run under way or paused for input keeps its model. An agent made
+    before the account default existed keeps the model it stored; `PATCH /v2/agents/:idOrKey/model` with
+    `{ "model": "camelrun/default", "expectedModel": "<its model>" }` makes it follow the default.
   - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
     effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
     its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
@@ -193,7 +217,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     `input_required`, `completed`, `failed` or `cancelled`, and `at` is when the run reached it. A failed or cancelled
     run has `error: { code, providerError? }`, the run's error code (`providerError` only with `model_error`).
     `failures24h` is `{ runs, agents }`: the account's failed runs in the last 24 hours and how many agents they came
-    from. `running` still means the agent holds a concurrency slot. An agent reports from its first run after this
+    from. `running` still means the agent holds a concurrency slot. Each agent also has `effectiveModel` (the concrete
+    model it runs on now; `model` is `camelrun/default` for one that follows the account default) and `keyScope`. An agent reports from its first run after this
     change, with no backfill: until then `latestRun` is `null`. Reports go through the agent's durable outbox, so
     `latestRun` can trail the run by a few seconds. While a release rolls out, the list can come without
     `failures24h` and the three new fields.

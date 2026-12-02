@@ -47,6 +47,8 @@ curl $BASE/v2/agents/user-123/runs -H "$AUTH" -H "Content-Type: application/json
   with `GET /v2/agents/:key/runs/:runId`.
 - **Status** is one of `queued`, `running`, `input_required`, `completed`,
   `failed` or `cancelled`.
+- **An agent made without a model follows the account default** (`camelrun/default`), and the platform default
+  while the account has none; an agent made with a model keeps it.
 - **The agent list shows each agent's latest run** (`latestRun`, `needsInput`
   and `failedRuns24h` on `GET /v2/agents`), so you can find the agents that
   failed or are waiting for an answer without reading each one.

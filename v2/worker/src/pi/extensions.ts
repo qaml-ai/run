@@ -84,6 +84,8 @@ import {
 } from "../skills.ts";
 import { awaitWithRenderDeadline, normalizeSvgRasterInput, recordSvgRenderUsage, renderSvg } from "../svg-render.ts";
 import type { TenantDO } from "../tenant-do.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
+import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
 import { ChildRunSettled } from "./park-signals.ts";
@@ -99,7 +101,7 @@ import type {
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { responseCost, wasReasoningRetried } from "./models.ts";
+import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
 
 function getTenantStub(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
@@ -2145,6 +2147,9 @@ async function upsertChildAgent(
   const tenantStub = getTenantStub(env, tenantId);
   const existingId = opts.existingId !== undefined ? opts.existingId : (await tenantStub.resolveAgent(key))?.id ?? null;
   const id = existingId ?? randomId("agt", 8);
+  const followsDefault = requestsDefaultModel(opts.model);
+  const model = followsDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : opts.model;
+  const indexedModel = followsDefault ? "camelrun/default" : model;
 
   if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
@@ -2154,22 +2159,24 @@ async function upsertChildAgent(
       key,
       tokenHash,
       sealedToken,
-      model: opts.model,
+      model: indexedModel,
       repoId: opts.repoId,
       branch: opts.branch,
       definitionSlug: opts.definitionSlug ?? null,
     });
     const normalizedKeyScope = opts.keyScope?.trim() || null;
     if (normalizedKeyScope && typeof tenantStub.updateAgentModel === "function") {
-      await tenantStub.updateAgentModel(id, opts.model, Date.now(), normalizedKeyScope);
+      await tenantStub.updateAgentModel(id, indexedModel, Date.now(), normalizedKeyScope);
     }
   }
 
-  await getAgentStub(env, id).initAgent({
+  const result = await getAgentStub(env, id).initAgent({
     id,
     tenantId,
     key,
-    model: opts.model,
+    model,
+    followsDefault,
+    defaultModel: followsDefault ? model : undefined,
     ...(opts.keyScope !== undefined ? { keyScope: opts.keyScope } : {}),
     instructions: opts.instructions,
     ...(opts.language !== undefined ? { language: opts.language } : {}),
@@ -2192,6 +2199,7 @@ async function upsertChildAgent(
     lineage: opts.lineage,
     branch: opts.branch,
   });
+  if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, indexedModel, result.config);
 
   return { id, key };
 }

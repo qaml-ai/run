@@ -1204,11 +1204,11 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
     t.after(() => camel.close());
     const agent = await camel.agents.upsert("model-switch", { model: "mock/default", builtins: ["human"] });
-    const patchModel = async (expectedModel: string, bearer = apiKey) => {
+    const patchModel = async (expectedModel: string, bearer = apiKey, model = "mock/sol") => {
       const response = await fetch(`${workerUrl}/v2/agents/${agent.id}/model`, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "mock/sol", expectedModel }),
+        body: JSON.stringify({ model, expectedModel }),
       });
       const body = await response.json() as { error?: { code: string }; model?: string; changed?: boolean };
       return { status: response.status, body };
@@ -1255,6 +1255,20 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(indexed.needsInput, false);
     assert.equal(indexed.failedRuns24h, 0);
     assert.deepEqual(failures24h, { runs: 0, agents: 0 });
+
+    await camel.settings.update({ defaultModel: "mock/first" });
+    assert.equal((await patchModel("mock/sol", apiKey, "camelrun/default")).body.model, "camelrun/default");
+    const first = await agent.run('Pause [CALL:ask_human {"question":"Continue?"}]');
+    assert.equal(first.status, "input_required");
+    const next = await agent.submit("next", { idempotencyKey: "new-default", supersedeInputs: false });
+    await camel.settings.update({ defaultModel: "mock/second" });
+    const resumed = await agent.answerInput(first.inputs[0]!.id, { answer: "Continue" });
+    assert.equal(resumed.status, "completed");
+    assert.match(resumed.text, /mock\/first/);
+    const second = await agent.run("next", { idempotencyKey: "new-default" });
+    assert.equal(second.id, next.id);
+    assert.match(second.text, /mock\/second/);
+
   });
 
   it("keeps an idle SSE follow open, streams the next run, and replays after Last-Event-ID", async () => {
