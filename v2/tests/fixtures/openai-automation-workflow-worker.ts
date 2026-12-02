@@ -1,10 +1,14 @@
 import app, { OpenAIAutomationWorkflow as RuntimeAutomationWorkflow, TenantDO as RuntimeTenantDO } from "../../worker/src/index.ts";
 import { registerAutomationInternalFetch } from "../../worker/src/compat/openai/automation-workflow.ts";
 import { automationOccurrenceId, fireOpenAIAutomation } from "../../worker/src/compat/openai/routes.ts";
-import { durableTask } from "../../worker/src/lib/durable-task.ts";
+import { durableTask, registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
+import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
 export { AgentDO, AgentDeletionWorkflow } from "../../worker/src/index.ts";
+
+/** The durable_object engine's object, when the test selects that engine (DURABLE_TASK_ENGINE=durable_object). */
+export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
 /** TenantDO that can answer as code from before the facade's documents (deferred updates) would. */
 export class TenantDO extends RuntimeTenantDO {
@@ -25,6 +29,7 @@ export class OpenAIAutomationWorkflow extends RuntimeAutomationWorkflow {
     deliver: { retries: { limit: 4, delay: "1 second" as const, backoff: "constant" as const } },
   };
 }
+registerDurableWorkflow("openai_automation", OpenAIAutomationWorkflow as never);
 
 /** Session creations answered 503 before the real route sees them, and every attempt counted. */
 let failSessions = 0;
@@ -64,6 +69,16 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
       case "status": {
         const id = await automationOccurrenceId(tenantId, q.get("id")!, Number(q.get("dueAt")));
         return Response.json(await durableTask(env, "openai_automation").status(id));
+      }
+      // The durable_object engine's instrumentation (tests/helpers/evictable-durable-task-do.ts).
+      case "evict": {
+        const id = await automationOccurrenceId(tenantId, q.get("id")!, Number(q.get("dueAt")));
+        evictBeforeStep("openai_automation", id, q.get("step") ?? "");
+        return Response.json({ ok: true });
+      }
+      case "attempts": {
+        const id = await automationOccurrenceId(tenantId, q.get("id")!, Number(q.get("dueAt")));
+        return Response.json({ attempts: stepAttempts("openai_automation", id), evictions: evictionCount("openai_automation", id) });
       }
     }
     return new Response(null, { status: 404 });

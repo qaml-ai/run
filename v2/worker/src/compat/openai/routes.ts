@@ -20,8 +20,8 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { durableTask, durableTaskEngine, durableTaskId } from "../../lib/durable-task.ts";
-import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
+import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
+import { ApiError, extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
 import { CompatError } from "../anthropic/errors.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
@@ -1323,8 +1323,8 @@ export class AutomationDeliveryRetry extends Error {}
  * The facade timer of a `new_session` automation fired (TenantDO's alarm, `registerCompatTimer` in index.ts). The
  * alarm does no delivery itself: it starts the occurrence's Workflow, `auto-<tenant>-<automation>-<dueAt>`, whose
  * instance id makes the occurrence run exactly once (a retried alarm finds `instance.already_exists`), and says when
- * the automation fires next. Without a Workflow binding this throws `503 workflows_not_configured`, and the alarm
- * retries; nothing is delivered inline.
+ * the automation fires next. Without an engine for it this throws the engine's 503 (`workflows_not_configured`,
+ * `durable_task_engine_not_selected`, ...), and the alarm retries; nothing is delivered inline.
  */
 export async function fireOpenAIAutomation(env: Env, tenantId: string, id: string, dueAt: number): Promise<number | null> {
   const task = durableTask<AutomationOccurrence>(env, "openai_automation");
@@ -2135,9 +2135,15 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   const arm = async (ctx: Ctx, d: AutomationDoc) => {
     const active = d.automation.status === "active";
     if (isNewSession(d)) {
-      // Each occurrence runs as a Workflow; a deployment without one refuses the automation rather than never firing it.
-      if (active && durableTaskEngine(ctx.env, "openai_automation") === "not_configured") {
-        throw new OpenAICompatError(503, "server_error", "new_session automations need Workflows, which this deployment does not have (OPENAI_AUTOMATION_WORKFLOW).", "workflows_not_configured");
+      // Each occurrence runs as a durable task; a deployment without an engine for it refuses the automation rather
+      // than never firing it (the engine's own 503: workflows_not_configured, durable_task_engine_not_selected, ...).
+      if (active) {
+        try {
+          durableTask(ctx.env, "openai_automation");
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          throw new OpenAICompatError(503, "server_error", `new_session automations cannot run here: ${error.message}`, error.code);
+        }
       }
       await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), active ? nextOccurrence(d.automation, Date.now()) : null);
       return;

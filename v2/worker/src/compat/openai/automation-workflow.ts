@@ -1,5 +1,5 @@
 /**
- * One occurrence of an OpenAI Agents `new_session` automation, as a durable task (`lib/durable-task.ts`). TenantDO's
+ * One occurrence of an OpenAI Agents `new_session` automation, as a durable task (`lib/durable-task.ts`, either engine). TenantDO's
  * alarm keeps the timer (`compat_timers`) and only starts this Workflow, `auto-<tenant>-<automation>-<dueAt>`
  * (`fireOpenAIAutomation`); the instance id makes each occurrence run once. The Workflow then, in retried steps:
  *
@@ -11,8 +11,9 @@
  * The steps call TenantDO's `compatGet`/`compatPut`, which a deferred object on code from before the facade lacks:
  * such a step refuses retryably until it updates.
  */
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep, type WorkflowStepConfig } from "cloudflare:workers";
+import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
+import { DurableWorkflow } from "../../lib/durable-workflow.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
 import {
@@ -42,7 +43,7 @@ async function capable<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-export class OpenAIAutomationWorkflow extends WorkflowEntrypoint<Env, AutomationOccurrence> {
+export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOccurrence> {
   protected readonly retries: Record<"record" | "deliver", WorkflowStepConfig> = {
     record: { retries: { limit: 10, delay: "5 seconds", backoff: "exponential" }, timeout: "1 minute" },
     deliver: { retries: { limit: 5, delay: "10 seconds", backoff: "exponential" }, timeout: "5 minutes" },
