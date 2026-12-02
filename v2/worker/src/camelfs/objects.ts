@@ -240,6 +240,29 @@ export function normalizeRelPath(raw: string, allowEmpty: boolean): string {
   return joined;
 }
 
+/**
+ * A workspace path reported by the daemon, kept exactly as the sandbox named it. normalizeRelPath respells user input
+ * (trims, turns `\` into `/`, drops empty and `.` segments); applied to a file the sandbox created, that would store it
+ * under another file's path. A name the repo cannot hold byte for byte is refused instead.
+ */
+export function exactWorkspacePath(raw: string): string {
+  let norm: string | null;
+  try {
+    norm = normalizeRelPath(raw, false);
+  } catch {
+    norm = null;
+  }
+  if (norm !== raw) {
+    throw new ApiError(
+      422,
+      "workspace_path_unrepresentable",
+      `the workspace path ${JSON.stringify(raw)} cannot be stored in the repository under that exact name ` +
+        `(leading or trailing spaces, a backslash, or an empty, "." or ".." segment); rename or remove it`,
+    );
+  }
+  return raw;
+}
+
 // Workspace deltas arrive from the daemon as base64 in JSON (tens of MB for a build output), so
 // the decode must be native: the per-character atob loop took seconds of DO CPU on a 50 MB delta.
 // `Buffer` is present under nodejs_compat; the loop is the fallback for runtimes without it.

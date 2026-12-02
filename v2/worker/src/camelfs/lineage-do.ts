@@ -49,6 +49,7 @@ import {
   encodeCommitBytes,
   encodeTreeBytes,
   encodeVmId,
+  exactWorkspacePath,
   filterListEntries,
   getCommit,
   getObject,
@@ -2803,7 +2804,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     preserve=false,
   ): Promise<number> {
     for (const delPath of chunk.deletes ?? []) {
-      const norm = normalizeRelPath(delPath, false);
+      const norm = exactWorkspacePath(delPath);
       if (seen.has(norm)) continue;
       seen.add(norm);
       updates.push({ path: norm, entry: null });
@@ -2813,7 +2814,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const blobs: Array<{ hash: string; size: number }> = [];
     let blobSubrequests = 0;
     for (const put of chunk.puts ?? []) {
-      const norm = normalizeRelPath(put.path, false);
+      const norm = exactWorkspacePath(put.path);
       if (seen.has(norm)) continue;
       seen.add(norm);
       if (put.linkTarget) {
@@ -3064,6 +3065,16 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           }
           if (curRef.commit_hash !== base || freshVm.head_commit !== base) {
             throw new ApiError(409, "cas_conflict", `ref "${freshVm.ref}" head changed during exec`);
+          }
+          // Each path this commit writes, exactly as stored, against the holder's policies as they stand now (the
+          // sandbox's mounts enforce the policy it booted with; the repo is what later boots and readers see).
+          const req = {
+            puts: updates.filter((u) => u.entry !== null).map((u) => ({ path: u.path })),
+            deletes: updates.filter((u) => u.entry === null).map((u) => u.path),
+          };
+          for (const access of this.holderPolicies(freshVm.holder, freshVm)) {
+            const denied = deniedWritePath(access, req);
+            if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
           }
           this.putMetaRow("tree", built.tree, JSON.stringify(built.treeEntries));
           this.rememberTree(built.tree, built.treeEntries);
