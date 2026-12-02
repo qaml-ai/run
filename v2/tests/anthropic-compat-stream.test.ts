@@ -12,7 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { advanceTail, buildSessionEvents, encodeCallId, type HistoryMessage, type Json, type PendingInput } from "../worker/src/compat/anthropic/mapping.ts";
+import { advanceTail, buildSessionEvents, encodeCallId, type HistoryMessage, type Json, type LoggedEvent, type PendingInput } from "../worker/src/compat/anthropic/mapping.ts";
 import { SessionEventCursor, type SessionEventSource, type StreamSessionState } from "../worker/src/compat/anthropic/stream.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 
@@ -33,6 +33,10 @@ class Agent {
     error: null, batchedInto: null,
   } as unknown as RunRecord;
   pending: PendingInput[] = [];
+  /** The session document's logged events (TenantDO's, not the agent's). */
+  logged: LoggedEvent[] = [];
+  /** The session's agent definition. */
+  def: Json = AGENT;
   private seq = 0;
   private at = 1_000;
 
@@ -44,7 +48,7 @@ class Agent {
   }
   /** What `GET /v1/sessions/:id/events` returns now. */
   list(): Json[] {
-    return buildSessionEvents({ history: this.history, runs: this.state().runs, pending: this.pending, logged: [], agent: AGENT, sessionId: SESSION, messageIds: "prev" });
+    return buildSessionEvents({ history: this.history, runs: this.state().runs, pending: this.pending, logged: this.logged, agent: this.def, sessionId: SESSION, messageIds: "prev" });
   }
 }
 
@@ -94,7 +98,8 @@ function source(agent: Agent, commits: Commit[], at: number[], opts: { staleHist
   };
   return {
     src: {
-      readDoc: async () => ({ logged: [], agent: AGENT }),
+      // Served before the state read it runs alongside: it never sees that read's commits.
+      readDoc: async () => ({ logged: structuredClone(agent.logged), agent: agent.def }),
       readState: async () => {
         serve();
         return agent.state();
@@ -121,7 +126,8 @@ const ids = (events: Json[]) => events.map((e) => `${String(e.type)} ${String(e.
 async function streamAgainstList(agent: Agent, commits: Commit[], at: number[], opts: { staleHistory?: boolean } = {}) {
   const before = new Set(agent.list().map((e) => e.id as string));
   const s = source(agent, commits, at, opts);
-  const { cursor } = await SessionEventCursor.open(s.src, { sessionId: SESSION, messageIds: "prev", sinceMs: 0, doc: { logged: [], agent: AGENT } });
+  const doc = { logged: structuredClone(agent.logged), agent: agent.def };
+  const { cursor } = await SessionEventCursor.open(s.src, { sessionId: SESSION, messageIds: "prev", sinceMs: 0, doc });
   const sent: Json[] = [];
   let holds = 0;
   let quiet = 0;
@@ -254,5 +260,68 @@ describe("Managed Agents stream: events in history order, every stop after the e
     assert.deepEqual(ids(sent), ids(added));
     assert.equal(sent.at(-1)?.type, "session.status_idle");
     assert.ok(existing.has(`sevt_t${encodeCallId(SECOND)}`));
+  });
+});
+
+/**
+ * The CI miss (2026-12-02, main at 7a4e7482e, anthropic-compat "runs a session: ... tool confirmation"): after a
+ * denied `user.tool_confirmation` the stream sent agent.tool_result, the next model request and agent.message, and
+ * only then the confirmation and its running pair, which the event list puts first. The confirmation is in TenantDO's
+ * session document; the facade wrote it after answering the tool call, and the resumed run committed the result in
+ * between.
+ */
+describe("Managed Agents stream: a tool confirmation before the tool result it allowed or denied", () => {
+  const ASK_AGENT: Json = {
+    name: "Order helper",
+    model: { id: "mock/echo" },
+    tools: [{ type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "web_fetch", enabled: true, permission_policy: { type: "always_ask" } }] }],
+    mcp_servers: [],
+  };
+  const CALL = "call_1819f51de898";
+  const waitingOnConfirmation = () => {
+    const a = new Agent();
+    a.def = ASK_AGENT;
+    userMessage(a);
+    a.append("assistant", { text: "", toolCalls: [{ id: CALL, name: "web_fetch", args: { url: "https://example.com" } }], usage: { input: 4, output: 9, cacheRead: 0, cacheWrite: 0 }, stopReason: "toolUse" });
+    a.pending = [{ id: `inp_${CALL}`, runId: RUN, toolCallId: CALL, kind: "approval", prompt: { tool: "web_fetch" } }];
+    a.run = { ...a.run, status: "input_required" } as RunRecord;
+    return a;
+  };
+  /** `sendEventsPrepared`: the confirmation written to the session document. */
+  const logConfirmation: Commit = (a) => {
+    a.logged.push({ id: `sevt_c${encodeCallId(CALL)}`, processed_at: new Date(5_000).toISOString(), result: "deny", deny_message: "not now", tool_use_id: `sevt_t${encodeCallId(CALL)}`, type: "user.tool_confirmation" });
+  };
+  /** `respondToToolCall`: the approval answered, the run resumed, the (denied) tool result committed. */
+  const deniedResult: Commit = (a) => {
+    a.pending = [];
+    a.run = { ...a.run, status: "running" } as RunRecord;
+    a.append("tool", { toolCallId: CALL, toolName: "web_fetch", text: "denied: not now", isError: true });
+  };
+
+  it("matches the event list for every interleaving when the confirmation is logged before the call is answered", async () => {
+    const commits: Commit[] = [logConfirmation, deniedResult, answer, runCompleted];
+    let held = 0;
+    for (const at of placements(commits.length, 11)) {
+      const agent = waitingOnConfirmation();
+      const existing = new Set(agent.list().map((e) => e.id as string));
+      const { sent, added, holds } = await streamAgainstList(agent, commits, at);
+      assert.deepEqual(ids(sent), ids(added), `commits before reads ${JSON.stringify(at)}`);
+      assertStopsFollowTheirEvents(sent, existing);
+      const types = sent.map((e) => e.type);
+      assert.ok(types.indexOf("user.tool_confirmation") < types.indexOf("agent.tool_result"), ids(sent).join(", "));
+      held += holds;
+    }
+    assert.ok(held > 0, "some interleavings held the tool result for its confirmation");
+  });
+
+  it("the old write order (answer first, then log) sends the result ahead of the confirmation", async () => {
+    let misordered = 0;
+    for (const at of placements(4, 11)) {
+      const agent = waitingOnConfirmation();
+      const { sent } = await streamAgainstList(agent, [deniedResult, answer, logConfirmation, runCompleted], at);
+      const types = sent.map((e) => e.type);
+      if (types.indexOf("agent.tool_result") < types.indexOf("user.tool_confirmation")) misordered++;
+    }
+    assert.ok(misordered > 0);
   });
 });

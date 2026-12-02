@@ -17,6 +17,13 @@
  *    the next rebuild (which the caller runs at once) reads the same history again. It is released on that next read
  *    whatever it finds: that history read started after a state read that already showed the stop, so by rule 1
  *    nothing more is coming.
+ * 3. A tool result for a tool that asks for confirmation is held, the same way, while the session document has no
+ *    `user.tool_confirmation` for it: the event list puts the confirmation (and the running pair after it) before
+ *    the result, and the confirmation lives in TenantDO's document, not in the agent's history. The facade writes the
+ *    confirmation to the document before it answers the tool call (`routes.ts`), so the document read of the next
+ *    rebuild, which starts after the history read that showed the result, holds it; that read releases the result
+ *    whatever it finds (a confirmation answered through `/v2`, not the facade, is never logged). Without this the
+ *    stream sent `agent.tool_result` and the next model request before the confirmation it followed.
  */
 import type { RunRecord } from "../../types.ts";
 import {
@@ -29,6 +36,7 @@ import {
   type LoggedEvent,
   type MessageIdScheme,
   type PendingInput,
+  toolClassifier,
 } from "./mapping.ts";
 
 export interface StreamSessionState {
@@ -142,6 +150,19 @@ export class SessionEventCursor {
       tail: this.tail,
       messageIds: this.opts.messageIds,
     });
+    // Rule 3: results of confirmation tools whose confirmation the document does not have yet.
+    const unconfirmed = new Set<string>();
+    const tools = history.messages.filter((m) => m.role === "tool");
+    if (tools.length > 0) {
+      const cls = toolClassifier(doc.agent);
+      const confirmed = new Set(doc.logged.filter((e) => e.type === "user.tool_confirmation").map((e) => e.tool_use_id));
+      for (const m of tools) {
+        const name = String(m.content.toolName ?? "");
+        const call = encodeCallId(String(m.content.toolCallId ?? ""));
+        if (cls.customTools.has(name) || !cls.askTools(name) || confirmed.has(`sevt_t${call}`)) continue;
+        unconfirmed.add(`sevt_r${call}`);
+      }
+    }
     const events: Json[] = [];
     const batch = new Set<string>();
     const sent = (id: string) => this.seen.has(id) || batch.has(id) || this.preexisting.has(id);
@@ -154,6 +175,12 @@ export class SessionEventCursor {
       if (missing.length > 0) {
         // Rule 2.
         for (const n of missing) this.waited.add(n);
+        held = true;
+        break;
+      }
+      if (unconfirmed.has(id) && !this.waited.has(id)) {
+        // Rule 3.
+        this.waited.add(id);
         held = true;
         break;
       }
