@@ -1639,6 +1639,7 @@ function stripMockDirectives(text: string): string {
   return text
     .replace(/\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)(?:\([\s\S]*?\)|\s+\{[\s\S]*?\})?\]/g, "")
     .replace(/\[COST:[^\]]+\]/g, "")
+    .replace(/\[DELAY:\d+\]/g, "")
     .trim();
 }
 
@@ -1929,12 +1930,25 @@ function buildMockAssistantMessage(
   };
 }
 
+/**
+ * `[DELAY:<ms>]` in the user message a mock call answers (not a tool result) holds that call's first event for up to
+ * 10 s: a model step that takes time, for timing tests on deployments without provider keys.
+ */
+function mockDelayMs(context: TranscriptContext | PiAiContext): number {
+  const last = context.messages[context.messages.length - 1];
+  if (!last || last.role !== "user") return 0;
+  const m = /\[DELAY:(\d+)\]/.exec(extractUserMessageText(last.content));
+  return m ? Math.min(Number(m[1]), 10_000) : 0;
+}
+
 function streamMockAssistantMessage(
   message: AssistantMessage,
   signal?: AbortSignal,
+  delayMs = 0,
 ) {
   const stream = createAssistantMessageEventStream();
-  queueMicrotask(() => {
+  const begin = (fn: () => void) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(fn));
+  begin(() => {
     const partial: AssistantMessage = {
       ...message,
       content: [],
@@ -2018,14 +2032,14 @@ export function createMockProvider(options?: {
         outputSchema: options?.getOutputSchema?.(),
         mockCostPerCallUsd: options?.mockCostPerCallUsd,
       });
-      return streamMockAssistantMessage(msg, streamOpts?.signal);
+      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context));
     },
     streamSimple: (model, context, streamOpts) => {
       const msg = buildMockAssistantMessage(model, context, {
         outputSchema: options?.getOutputSchema?.(),
         mockCostPerCallUsd: options?.mockCostPerCallUsd,
       });
-      return streamMockAssistantMessage(msg, streamOpts?.signal);
+      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context));
     },
   };
 
