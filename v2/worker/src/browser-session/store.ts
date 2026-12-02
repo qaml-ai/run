@@ -394,6 +394,28 @@ export class BrowserSessionStore {
     );
   }
 
+  getPendingBill(sessionId: string): { input: unknown; attempts: number } | null {
+    this.ensure();
+    const r = this.sql
+      .exec<{ input_json: string; attempts: number }>(`SELECT input_json, attempts FROM browser_pending_bills WHERE session_id = ?1`, sessionId)
+      .toArray()[0];
+    return r ? { input: JSON.parse(r.input_json), attempts: r.attempts } : null;
+  }
+
+  /**
+   * Moves a closed session's row and pending bill to `archivedId` (#1443), so its name can open a new session while the
+   * closed one keeps its history and bill for the rest of its retention. The bill's stored row moves with it, so its
+   * reconciliation (and code from before this change) settles it under the new key. Two writes, once per reopen.
+   */
+  archiveClosed(id: string, archivedId: string): void {
+    this.ensure();
+    this.sql.exec(`UPDATE browser_sessions SET id = ?1 WHERE id = ?2 AND status = 'closed'`, archivedId, id);
+    this.sql.exec(
+      `UPDATE browser_pending_bills SET session_id = ?1, input_json = json_set(input_json, '$.row.id', ?1) WHERE session_id = ?2`,
+      archivedId, id,
+    );
+  }
+
   duePendingBills(now: number): Array<{ sessionId: string; input: unknown; attempts: number }> {
     this.ensure();
     return this.sql

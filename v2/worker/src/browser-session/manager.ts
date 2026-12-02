@@ -168,6 +168,12 @@ interface PendingBillInput {
   runId?: string | null;
   closedBy?: SessionClosedBy;
   billedMs?: number;
+  /**
+   * 2026-12-02 (#1443): written when a Chromium session is marked closed, before its tenant lease and browser are
+   * released and its time is billed. Set, the close is not finished: recovery (`settlePending`) releases both and bills
+   * the session once. Code from before this field reads such a row as an unbilled one (no `billedMs`) and bills it.
+   */
+  releaseOwed?: boolean;
 }
 
 export interface ActionContext {
@@ -336,6 +342,8 @@ export class BrowserSessionManager {
   readonly store: BrowserSessionStore;
   private readonly live = new Map<string, Live>();
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** Sessions whose close is in progress in this object: recovery leaves their owed release to that close. */
+  private readonly closing = new Set<string>();
   private readonly now: () => number;
 
   private readonly host: SessionManagerHost;
@@ -389,9 +397,11 @@ export class BrowserSessionManager {
   }, ctx: ActionContext): Promise<ActionOutcome> {
     const s = this.settings();
     const id = this.sessionIdFrom(args.name);
-    if (this.store.get(id)?.status === "open") {
+    const previous = this.store.get(id);
+    if (previous?.status === "open") {
       throw new ApiError(409, "browser_session_exists", `browser_session_exists: a session named '${id}' is already open; use it, or browser_close it first`);
     }
+    if (previous) await this.freeClosedName(previous);
     const open = this.store.listOpen();
     const max = this.maxSessions();
     if (open.length >= max) {
@@ -453,6 +463,16 @@ export class BrowserSessionManager {
       throw err;
     }
     const now = this.now();
+    // From here a browser and a lease exist: a failure before the row holds them must not leave them behind.
+    const abandon = async (err: unknown): Promise<never> => {
+      try {
+        await driver.release(remoteId);
+      } catch (releaseErr) {
+        console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr) }));
+      }
+      if (capped) await this.releaseTenantLease(id);
+      throw err;
+    };
     const row: SessionRow = {
       id,
       provider: driver.provider,
@@ -485,7 +505,11 @@ export class BrowserSessionManager {
       connectedMs: 0,
       connectedSince: null,
     };
-    this.store.insert(row);
+    try {
+      this.store.insert(row);
+    } catch (err) {
+      return await abandon(err);
+    }
     await this.armReap();
     try {
       return await this.locked(id, async () => {
@@ -540,6 +564,25 @@ export class BrowserSessionManager {
       // The lease lapses by itself shortly after the session's maximum lifetime.
       console.warn(JSON.stringify({ event: "browser_tenant_lease_release_failed", sessionId: id, error: err instanceof Error ? err.message : String(err) }));
     }
+  }
+
+  /**
+   * Frees a reusable name a closed session still holds (closed rows are kept 24 hours), before a browser is asked for
+   * (#1443): a close left unfinished by a restart is finished first (its lease released, its time billed), then the
+   * closed row and its pending bill move to an id of their own (`<name>~<hex>`, which no name can be), so the earlier
+   * session keeps its history and its bill and the new one starts clean. A close still running here is waited out.
+   */
+  private async freeClosedName(previous: SessionRow): Promise<void> {
+    const id = previous.id;
+    if (this.closing.has(id)) {
+      throw new ApiError(409, "browser_session_closing", `browser_session_closing: session '${id}' is still closing; try browser_open again in a moment`);
+    }
+    const pending = this.store.getPendingBill(id);
+    if (pending && this.releaseStillOwed(id)) await this.settlePending(id, pending.input as PendingBillInput, pending.attempts);
+    if (this.releaseStillOwed(id)) {
+      throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: session '${id}' could not finish closing; try again`);
+    }
+    this.store.archiveClosed(id, `${id}~${randomId("", 4).slice(1)}`);
   }
 
   private sessionIdFrom(name: unknown): string {
@@ -664,22 +707,43 @@ export class BrowserSessionManager {
     // The connection span ends now (a dropped connection ended its own); one left open by an eviction ends as below.
     this.endOrphanSpan(id, closedAt);
     this.store.update(id, { status: "closed", closedAt, closeReason: reason, sealedState: null, snapshot: null });
-    if (countsAgainstTenantCap(row)) await this.releaseTenantLease(id);
+    const closedBy = sessionClosedBy(reason);
+    // MONEY (#1443): a Chromium session's release and bill are recorded as owed with the close, in the same write batch
+    // (no await between: SQLite commits them together), so a restart during the release below leaves work that
+    // recovery finishes (`settlePending`), never a closed session that is unbilled with its lease and browser up.
+    const owesRelease = countsAgainstTenantCap(row);
+    if (owesRelease) {
+      this.store.putPendingBill(
+        id,
+        { row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null }, closedAt, runId: opts.runId ?? null, closedBy, releaseOwed: true } satisfies PendingBillInput,
+        closedAt + SESSION_LIMITS.pendingBillRetryMs,
+        0,
+      );
+    }
+    this.closing.add(id);
     try {
-      await live?.driver.release(row.remoteId);
-    } catch (err) {
-      console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: err instanceof Error ? err.message : String(err) }));
-    }
-    if (!live) {
+      if (owesRelease) await this.releaseTenantLease(id);
       try {
-        const driver = await this.host.driver(row.provider, row.engine);
-        await driver.release(row.remoteId);
-      } catch {
-        // the browser closes itself after its keep-alive
+        await live?.driver.release(row.remoteId);
+      } catch (err) {
+        console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: err instanceof Error ? err.message : String(err) }));
       }
+      if (!live) {
+        try {
+          const driver = await this.host.driver(row.provider, row.engine);
+          await driver.release(row.remoteId);
+        } catch {
+          // the browser closes itself after its keep-alive
+        }
+      }
+      // The billed time ends once the browser was told to close, as Browser Run's record of the session does. The owed
+      // record is checked in the same synchronous step as the bill, which replaces it: one bill, whoever gets there.
+      if (!owesRelease || this.releaseStillOwed(id)) {
+        await this.bill(this.store.get(id) ?? row, closedAt, this.now(), opts.runId ?? null, closedBy);
+      }
+    } finally {
+      this.closing.delete(id);
     }
-    // The billed time ends once the browser was told to close, as Browser Run's record of the session does.
-    await this.bill(this.store.get(id) ?? row, closedAt, this.now(), opts.runId ?? null, sessionClosedBy(reason));
     await this.armReap();
     return { closed: true, ...(profileSaved !== undefined ? { profileSaved } : {}), ...(note ? { note } : {}) };
   }
@@ -746,6 +810,9 @@ export class BrowserSessionManager {
         releasedAt + SESSION_LIMITS.pendingBillRetryMs,
         1,
       );
+    } else if (countsAgainstTenantCap(row)) {
+      // Nothing to reconcile: the bill (just sent, in this synchronous step) ends the close's owed record.
+      this.store.deletePendingBill(row.id);
     }
   }
 
@@ -755,10 +822,26 @@ export class BrowserSessionManager {
    * charges nothing: the session was billed at its close. A pending row from before billing moved to the close (no
    * `billedMs`, never billed) is billed now, on its measured time, then reconciled.
    */
-  private async settlePending(input: PendingBillInput, attempts: number): Promise<void> {
+  private async settlePending(key: string, input: PendingBillInput, attempts: number): Promise<void> {
     const { row, closedAt } = input;
+    if (input.releaseOwed) {
+      // A close a restart interrupted (#1443). Its own close, still running in this object, finishes it instead.
+      if (this.closing.has(key)) return;
+      if (countsAgainstTenantCap(row)) await this.releaseTenantLease(row.id);
+      try {
+        const driver = await this.host.driver(row.provider, row.engine);
+        await driver.release(row.remoteId);
+      } catch {
+        // the browser closes itself after its keep-alive (at most `maxIdleMs` after its last command)
+      }
+      // MONEY: billed to now, when the browser was told to close, but never past the keep-alive that closed it by itself.
+      // The bill replaces the owed record in the same synchronous step that checks it, so recovery run twice bills once.
+      if (!this.releaseStillOwed(key)) return;
+      await this.bill(row, closedAt, Math.min(this.now(), closedAt + SESSION_LIMITS.maxIdleMs), input.runId ?? null, input.closedBy ?? "close");
+      return;
+    }
     if (input.billedMs === undefined) {
-      this.store.deletePendingBill(row.id);
+      this.store.deletePendingBill(key);
       await this.bill(row, closedAt, closedAt, input.runId ?? null, input.closedBy ?? "close");
       return;
     }
@@ -771,7 +854,7 @@ export class BrowserSessionManager {
       error = err instanceof Error ? err.message : String(err);
     }
     if (times?.startTime && times.endTime && times.endTime >= times.startTime) {
-      this.store.deletePendingBill(row.id);
+      this.store.deletePendingBill(key);
       const recordedMs = times.endTime - times.startTime;
       console.log(JSON.stringify({
         event: "browser_session_reconciled", sessionId: row.id, engine: row.engine,
@@ -780,14 +863,19 @@ export class BrowserSessionManager {
       return;
     }
     if (attempts < SESSION_LIMITS.pendingBillAttempts) {
-      this.store.putPendingBill(row.id, input, this.now() + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
+      this.store.putPendingBill(key, input, this.now() + SESSION_LIMITS.pendingBillRetryMs * (attempts + 1), attempts + 1);
       return;
     }
-    this.store.deletePendingBill(row.id);
+    this.store.deletePendingBill(key);
     console.warn(JSON.stringify({
       event: "browser_session_unreconciled", sessionId: row.id, engine: row.engine, billedMs: input.billedMs,
       reason: error ? `Browser Run's session record could not be read: ${error}` : "Browser Run did not report the session's end time",
     }));
+  }
+
+  /** A Chromium close's release and bill are still owed (see `PendingBillInput.releaseOwed`). */
+  private releaseStillOwed(key: string): boolean {
+    return (this.store.getPendingBill(key)?.input as PendingBillInput | undefined)?.releaseOwed === true;
   }
 
   /** Closes the ephemeral sessions of a run that ended, and takes its credentials out of the others. */
@@ -810,7 +898,7 @@ export class BrowserSessionManager {
   async closeAll(reason: string): Promise<void> {
     for (const row of this.store.listOpen()) await this.close(row.id, reason).catch(() => {});
     for (const bill of this.store.duePendingBills(Number.MAX_SAFE_INTEGER)) {
-      await this.settlePending(bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts).catch(() => {});
+      await this.settlePending(bill.sessionId, bill.input as PendingBillInput, SESSION_LIMITS.pendingBillAttempts).catch(() => {});
     }
   }
 
@@ -827,7 +915,7 @@ export class BrowserSessionManager {
       if (lastUsed + row.idleMs <= now) await this.close(row.id, "idle_timeout").catch(() => {});
     }
     for (const bill of this.store.duePendingBills(now)) {
-      await this.settlePending(bill.input as PendingBillInput, bill.attempts).catch(() => {});
+      await this.settlePending(bill.sessionId, bill.input as PendingBillInput, bill.attempts).catch(() => {});
     }
     this.store.deleteExpiredClosed(now);
     return this.store.nextDueAt(SESSION_LIMITS.maxLifetimeMs);
