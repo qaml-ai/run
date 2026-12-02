@@ -3,6 +3,7 @@ import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
+import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
@@ -101,6 +102,37 @@ export interface AgentIndexEntry {
   definition: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+interface AgentListEntry {
+  id: string;
+  key: string;
+  model: string;
+  repoId: string | null;
+  branch: string;
+  definition: string | null;
+  running: boolean;
+  createdAt: number;
+  updatedAt: number;
+  latestRun: {
+    id: string;
+    status: RunReport["status"];
+    at: number;
+    error?: { code: string; providerError?: string };
+  } | null;
+  needsInput: boolean;
+}
+
+interface AgentListOptions {
+  limit?: number;
+  cursor?: string;
+  prefix?: string;
+  definitionId?: string;
+}
+interface AgentListPage {
+  agents: AgentListEntry[];
+  nextCursor?: string;
+  total: number;
 }
 
 export interface RepoRecord {
@@ -665,6 +697,13 @@ export class TenantDO extends DurableObject<Env> {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS agent_run_failures (
+        run_id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        error_code TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_run_failures_at ON agent_run_failures(at);
       CREATE INDEX IF NOT EXISTS idx_agents_token ON agents_index(token_hash);
       CREATE TABLE IF NOT EXISTS repos (
         id TEXT PRIMARY KEY,
@@ -810,6 +849,14 @@ export class TenantDO extends DurableObject<Env> {
     }
     if (!agentColumns.some(({ name }) => name === "features_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE agents_index ADD COLUMN features_json TEXT");
+    }
+    for (const [column, type] of [
+      ["last_run_id", "TEXT"], ["last_run_status", "TEXT"], ["last_run_at", "INTEGER"],
+      ["last_run_error_code", "TEXT"], ["last_run_provider_error", "TEXT"], ["last_run_seq", "INTEGER NOT NULL DEFAULT 0"],
+    ]) {
+      if (!agentColumns.some(({ name }) => name === column)) {
+        this.ctx.storage.sql.exec(`ALTER TABLE agents_index ADD COLUMN ${column} ${type}`);
+      }
     }
     // V2-L13: start attributing new settlements at table creation. Old usage remains unattributed.
     const sql = this.ctx.storage.sql;
@@ -3957,72 +4004,46 @@ export class TenantDO extends DurableObject<Env> {
     );
   }
 
-  async listAgents(): Promise<
-    Array<{
-      id: string;
-      key: string;
-      model: string;
-      repoId: string | null;
-      branch: string;
-      definition: string | null;
-      running: boolean;
-      createdAt: number;
-      updatedAt: number;
-    }>
-  >;
-  async listAgents(opts: {
-    limit?: number;
-    cursor?: string;
-    prefix?: string;
-    definitionId?: string;
-  }): Promise<{
-    agents: Array<{
-      id: string;
-      key: string;
-      model: string;
-      repoId: string | null;
-      branch: string;
-      definition: string | null;
-      running: boolean;
-      createdAt: number;
-      updatedAt: number;
-    }>;
-    nextCursor?: string;
-    total: number;
-  }>;
-  async listAgents(opts?: {
-    limit?: number;
-    cursor?: string;
-    prefix?: string;
-    definitionId?: string;
-  }): Promise<
-    | Array<{
-        id: string;
-        key: string;
-        model: string;
-        repoId: string | null;
-        branch: string;
-        definition: string | null;
-        running: boolean;
-        createdAt: number;
-        updatedAt: number;
-      }>
-    | {
-        agents: Array<{
-          id: string;
-          key: string;
-          model: string;
-          repoId: string | null;
-          branch: string;
-          definition: string | null;
-          running: boolean;
-          createdAt: number;
-          updatedAt: number;
-        }>;
-        nextCursor?: string;
-        total: number;
+  /**
+   * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
+   * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
+   */
+  async reportRunStates(agentId: string, reports: RunReport[]): Promise<void> {
+    if (!Array.isArray(reports) || !reports.length || reports.length > 50 || this.neverInitialized() || !this.readProfileOrNull()) return;
+    const sql = this.ctx.storage.sql;
+    const cutoff = Date.now() - 48 * 3_600_000;
+    this.ctx.storage.transactionSync(() => {
+      for (const report of reports.filter(isRunReport).sort((a, b) => a.seq - b.seq)) {
+        const { runId, status, at, seq } = report;
+        const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
+        const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
+        if (status === "failed") {
+          const inserted = sql.exec(
+            `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
+            runId, agentId, at, code,
+          );
+          if (inserted.rowsWritten) {
+            sql.exec(
+              `DELETE FROM agent_run_failures WHERE rowid IN (
+                 SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
+               )`, cutoff,
+            );
+          }
+        }
+        sql.exec(
+          `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
+             last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
+           WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
+          runId, status, at, code, provider, seq, agentId,
+        );
       }
-  > {
+    });
+  }
+
+  async listAgents(): Promise<AgentListEntry[]>;
+  async listAgents(opts: AgentListOptions): Promise<AgentListPage>;
+  async listAgents(opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
     this.requireProfile();
     const now = Date.now();
     this.pruneExpiredLeases(now);
@@ -4040,8 +4061,13 @@ export class TenantDO extends DurableObject<Env> {
       definition_slug: string | null;
       created_at: number;
       updated_at: number;
+      last_run_id: string | null;
+      last_run_status: RunReport["status"] | null;
+      last_run_at: number | null;
+      last_run_error_code: string | null;
+      last_run_provider_error: string | null;
     };
-    const mapRow = (r: AgentIndexRow) => ({
+    const mapRow = (r: AgentIndexRow): AgentListEntry => ({
       id: r.id,
       key: r.agent_key,
       model: r.model,
@@ -4051,6 +4077,15 @@ export class TenantDO extends DurableObject<Env> {
       running: activeIds.has(r.id),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
+      latestRun: r.last_run_id !== null && r.last_run_status !== null && r.last_run_at !== null ? {
+        id: r.last_run_id,
+        status: r.last_run_status,
+        at: r.last_run_at,
+        ...((r.last_run_status === "failed" || r.last_run_status === "cancelled") && r.last_run_error_code ? {
+          error: { code: r.last_run_error_code, ...(r.last_run_provider_error ? { providerError: r.last_run_provider_error } : {}) },
+        } : {}),
+      } : null,
+      needsInput: r.last_run_status === "input_required",
     });
 
     if (opts === undefined) {
@@ -4105,11 +4140,28 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
+  async listAgentsView() {
+    const agents = await this.listAgents();
+    const rows = this.ctx.storage.sql.exec<{ agent_id: string; n: number }>(
+      "SELECT agent_id, COUNT(*) AS n FROM agent_run_failures WHERE at > ? GROUP BY agent_id",
+      Date.now() - 24 * 3_600_000,
+    ).toArray();
+    const counts = new Map(rows.map(row => [row.agent_id, row.n]));
+    return {
+      agents: agents.map(agent => ({ ...agent, failedRuns24h: counts.get(agent.id) ?? 0 })),
+      failures24h: { runs: rows.reduce((sum, row) => sum + row.n, 0), agents: rows.length },
+    };
+  }
+
   async deleteAgentIndex(agentId: string): Promise<void> {
     if (!this.readProfileOrNull()) return;
-    this.ctx.storage.sql.exec(`DELETE FROM agents_index WHERE id = ?1`, agentId);
-    // The agent's browser sessions were closed (each releasing its lease); drop any whose release never arrived.
-    this.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE agent_id = ?1`, agentId);
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
+      sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
+      // The agent's browser sessions were closed. Drop any lease whose release never arrived.
+      sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
+    });
   }
 
   // ---- 6. Repos Directory (`repos`) ----

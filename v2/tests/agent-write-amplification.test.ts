@@ -151,6 +151,8 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   // usage, end), never per streamed chunk; events hold run_started + run_completed, trimmed every
   // 32 inserts rather than on each; the periodic job row is not rewritten when its time is unchanged.
   assert.ok((counters.byTable.runs ?? 0) <= 16, `runs row writes: ${counters.byTable.runs}`);
+  const reportWrites = counters.byTable.run_reports ?? 0;
+  assert.ok(reportWrites > 0 && reportWrites <= 4, `run report rows written: ${reportWrites}`);
   assert.ok((counters.byTable.events ?? 0) <= 6, `events rows: ${counters.byTable.events}`);
   assert.ok((counters.byTable.camelrun_alarm_jobs ?? 0) <= 12, `job row writes: ${counters.byTable.camelrun_alarm_jobs}`);
   // Whole run including pi-durable's own tables (pi_tasks alone is ~84 of these: one status change

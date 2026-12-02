@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { TenantDO } from "../worker/src/tenant-do.ts";
+import { agentsView, until } from "./helpers/run-report.ts";
 import { calculateAgentTimeCostUsd } from "../worker/src/pi/models.ts";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
@@ -872,6 +873,17 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(failure.data.runId, capped.id);
     assert.equal(failure.data.actor, "sender");
     assert.deepEqual(failure.data.context, context);
+
+    const batcher = await camel.agents.upsert("report-batch", {
+      model: "mock/default", builtins: [], queue: { mode: "batch", windowMs: 500 },
+    });
+    const batch = await Promise.all([batcher.run("first"), batcher.run("second")]);
+    const follower = batch.find(run => run.batchedInto);
+    const leader = batch.find(run => run.id === follower?.batchedInto);
+    assert.ok(follower && leader, "the burst must have a leader and a follower");
+    const latest = await until(async () => (await camel.agents.list()).find(a => a.id === batcher.id)?.latestRun,
+      run => run?.status === "completed", "the batch completion");
+    assert.equal(latest?.id, leader.id);
     assert.equal(failure.data.error?.code, "spend_limit_exceeded");
   });
 
@@ -1109,6 +1121,13 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       WebSocket: globalThis.WebSocket as unknown as NonNullable<NonNullable<ConstructorParameters<typeof CamelRun>[0]>["WebSocket"]>,
     });
 
+    // Hold a real tool on either side of approval so both short-lived running states are observable.
+    const beforeApproval = Promise.withResolvers<void>();
+    const afterApproval = Promise.withResolvers<void>();
+    const prepare = defineTool({
+      name: "prepareRefund", description: "Prepare a refund", parameters: { type: "object", properties: {} },
+      execute: async () => { await beforeApproval.promise; return { ready: true }; },
+    });
     let refunded = false;
     const refundTool = defineTool({
       name: "issueRefund",
@@ -1116,6 +1135,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
       parameters: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
       requiresApproval: true,
       execute: async ({ amount }: { amount: number }) => {
+        await afterApproval.promise;
         refunded = true;
         return { refunded: amount };
       },
@@ -1123,11 +1143,19 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
 
     const billingAgent = await camel.agents.upsert("refund-agent", {
       model: "mock/default",
-      tools: [refundTool],
+      tools: [prepare, refundTool],
       builtins: ["human"],
     });
 
-    const paused = await billingAgent.run(`Refund user [CALL:issueRefund {"amount":45}]`, { actor: "sender" });
+    const read = async () => (await camel.agents.list()).find(a => a.id === billingAgent.id);
+    const waitStatus = (status: string) => until(read, a => a?.latestRun?.status === status, status);
+    const pausing = billingAgent.run('Refund user [CALL:prepareRefund {}] [CALL:issueRefund {"amount":45}]', { actor: "sender" });
+    const started = await waitStatus("running").finally(() => beforeApproval.resolve());
+    const paused = await pausing;
+    assert.equal(started?.latestRun?.id, paused.id);
+    const waiting = await waitStatus("input_required");
+    assert.equal(waiting?.latestRun?.id, paused.id);
+    assert.equal(waiting?.needsInput, true);
     assert.equal(paused.status, "input_required");
     assert.equal(refunded, false);
     assert.equal(paused.inputs.length, 1);
@@ -1146,7 +1174,12 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
         error instanceof CamelRunError && error.code === "input_actor_mismatch");
     }
     assert.equal(refunded, false);
-    const resumed = await billingAgent.answerInput(inputId, { approved: true, actor: "sender" });
+    const resuming = billingAgent.answerInput(inputId, { approved: true, actor: "sender" });
+    const active = await waitStatus("running").finally(() => afterApproval.resolve());
+    assert.equal(active?.latestRun?.id, paused.id);
+    assert.equal(active?.needsInput, false);
+    const resumed = await resuming;
+    assert.equal((await waitStatus("completed"))?.latestRun?.id, paused.id);
     assert.equal(resumed.status, "completed");
     assert.equal(refunded, true);
     assert.match(resumed.text, /45/);
@@ -1213,9 +1246,15 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     const state = await stateRes.json() as { model: string; messageCount: number };
     assert.equal(state.model, "mock/sol");
     assert.ok(state.messageCount >= 4);
-    const listRes = await fetch(`${workerUrl}/v2/agents`, { headers });
-    const { agents } = await listRes.json() as { agents: Array<{ id: string; model: string }> };
-    assert.equal(agents.find(row => row.id === agent.id)?.model, "mock/sol");
+    const { agents, failures24h } = await until(() => agentsView(workerUrl, apiKey),
+      view => view.agents.some(row => row.id === agent.id && row.latestRun?.id === drained.id && row.latestRun.status === "completed"), "queued run completion");
+    const indexed = agents.find(row => row.id === agent.id)!;
+    assert.equal(indexed.model, "mock/sol");
+    assert.deepEqual(indexed.latestRun, { id: drained.id, status: "completed", at: indexed.latestRun?.at });
+    assert.ok(Number.isSafeInteger(indexed.latestRun?.at));
+    assert.equal(indexed.needsInput, false);
+    assert.equal(indexed.failedRuns24h, 0);
+    assert.deepEqual(failures24h, { runs: 0, agents: 0 });
   });
 
   it("keeps an idle SSE follow open, streams the next run, and replays after Last-Event-ID", async () => {

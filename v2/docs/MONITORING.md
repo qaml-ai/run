@@ -259,3 +259,57 @@ GROUP BY tenant, code, surface ORDER BY n DESC LIMIT 100
 
 The alerts need `OPS_ABUSE_ALERT_TENANT_ID` (above) like every other ops alert; without it they are only the
 `ops_alert` log lines.
+
+## Run reports (V2-L14)
+
+Each agent reports its runs' status changes to its tenant's `TenantDO` (`reportRunStates`), so `GET /v2/agents` can
+show each agent's latest run. Before reports, a run made about four `TenantDO` calls: admission, `settleUsage`,
+`releaseSlot` and the webhook lookup for its terminal event. Reports add one or two per run (start and end; a short
+run's two often go together) and two per input pause. Every report call writes a `run_report_flush` point to
+`camelrun_runs_prod`: `blob3` = agent, `blob5` = `completed` or `error`, `blob7` = error code (`missing_method` while
+an old `TenantDO` is still running), `double1` = ms, `double12` = reports in the call. The pilot Worker has no
+Analytics Engine binding, so on the pilot read `TenantDO` requests from the dashboard's Durable Objects metrics for
+`camelrun-v2-pilot` instead, for the same hour of runs before and after the deploy.
+
+Report calls per ending run, by tenant, over the last day (calls per run = `flushes / runs`):
+
+```sql
+SELECT index1 AS tenant,
+  SUM(IF(blob1 = 'run_report_flush', _sample_interval, 0)) AS flushes,
+  SUM(IF(blob1 = 'run_report_flush', _sample_interval * double12, 0.0)) AS reports,
+  SUM(IF(blob1 IN ('run_completed', 'run_failed', 'run_cancelled'), _sample_interval, 0)) AS runs
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' DAY
+  AND blob1 IN ('run_report_flush', 'run_completed', 'run_failed', 'run_cancelled')
+GROUP BY tenant ORDER BY runs DESC LIMIT 20
+```
+
+Failed report calls, by code:
+
+```sql
+SELECT blob7 AS code, SUM(_sample_interval) AS n
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 = 'run_report_flush' AND blob5 = 'error'
+GROUP BY code ORDER BY n DESC LIMIT 20
+```
+
+Each tenant's busiest minute of ending runs over the last week:
+
+```sql
+SELECT index1 AS tenant, MAX(n) AS peak_runs_per_minute
+FROM (
+  SELECT index1, toStartOfInterval(timestamp, INTERVAL '1' MINUTE) AS minute, SUM(_sample_interval) AS n
+  FROM camelrun_runs_prod
+  WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 IN ('run_completed', 'run_failed', 'run_cancelled')
+  GROUP BY index1, minute
+)
+GROUP BY tenant ORDER BY peak_runs_per_minute DESC LIMIT 20
+```
+
+Pass the reports on the `releaseSlot` and `acquireSlot` calls the run already makes (the piggyback) if, on the Camel
+Bots tenant, any of these holds a day after the rollout:
+
+- more than 2.5 report calls per ending run (the design expects 1 to 2, more only with input pauses);
+- `peak_runs_per_minute × (4 + calls per run) / 60` above 100 `TenantDO` calls a second, a tenth of a Durable
+  Object's soft limit (on 2026-12-01 the busiest tenant peaked at 32 runs a minute, about 3 calls a second);
+- failed report calls other than `missing_method` above 1% of report calls.

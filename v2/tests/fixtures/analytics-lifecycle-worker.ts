@@ -43,6 +43,8 @@ export class AnalyticsLifecycleAgent extends AgentDO {
       ...env,
       ANALYTICS: {
         writeDataPoint(point) {
+          // This fixture counts lifecycle transitions. Delivery attempts have their own analytics tests.
+          if (point?.blobs?.[0] === "run_report_flush") return;
           sink.calls++;
           if (sink.throws) throw new Error("Analytics unavailable");
           if (point) sink.points.push(point);

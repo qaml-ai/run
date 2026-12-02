@@ -57,6 +57,11 @@ export class AgentDO extends RuntimeAgentDO {
     super(ctx, env);
     this.meter = new SqlMeter(ctx.storage.sql);
   }
+  private reportsEnabled = true;
+  disableReports() { this.reportsEnabled = false; }
+  protected override queueRunReport(...args: Parameters<RuntimeAgentDO["queueRunReport"]>) {
+    if (this.reportsEnabled) super.queueRunReport(...args);
+  }
   meterSnapshot() { return this.meter.snapshot(); }
   meterReset() { this.meter.reset(); }
   schemaIndexes() {
@@ -93,6 +98,9 @@ export default {
       ? env.AGENT_DO.getByName(match[2]!)
       : env.TENANT_DO.get(env.TENANT_DO.idFromName(match[2]!))) as unknown as AgentDO;
     switch (match[3]) {
+      case "disable-reports":
+        await stub.disableReports();
+        return new Response(null, { status: 204 });
       case "snapshot":
         return Response.json(await stub.meterSnapshot());
       case "reset":

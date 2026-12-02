@@ -35,6 +35,7 @@ import {
   SETTLEMENT_OUTBOX_SCHEMA,
   settlementDueAt,
 } from "./pi/settlement-outbox.ts";
+import { deliverRunReports, enqueueRunReport, RUN_REPORT_SCHEMA, runReportDueAt } from "./pi/run-report-outbox.ts";
 import { parseRunFiles } from "./run-files.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
@@ -148,6 +149,9 @@ export class AgentDO extends DurableObject<Env> {
   private cachedConfig: AgentConfig | null = null;
   private preRunHints = new Map<string, StartRunHints>();
   private activeRunId: string | null = null;
+  private firstRunReportSeq: number | null = null;
+  private runReportDrain: Promise<void> | null = null;
+  private runReportAgain = false;
   private queueDrain: Promise<void> | null = null;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
@@ -408,6 +412,7 @@ export class AgentDO extends DurableObject<Env> {
       );
     `);
     this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
+    this.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
     this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
     this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
     const vmSessionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
@@ -1077,6 +1082,7 @@ export class AgentDO extends DurableObject<Env> {
       dataJson,
       now,
     );
+    if (runId) this.queueRunReport(runId, seq, type, now, data.error);
     // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
     // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
     if (seq % EVENTS_TRIM_EVERY === 0) {
@@ -2075,6 +2081,40 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
+  protected queueRunReport(runId: string, seq: number, event: string, at: number, error: unknown): void {
+    if (!enqueueRunReport(this.ctx.storage.sql, runId, seq, event, at, error)) return;
+    this.firstRunReportSeq ??= seq;
+    // The event can be inside transactionSync. Read the committed outbox on the next tick.
+    this.ctx.waitUntil(Promise.resolve().then(() => this.flushRunReports()));
+  }
+
+  protected flushRunReports(): Promise<void> {
+    if (this.destroying || !this.sqlReady) return Promise.resolve();
+    if (this.runReportDrain) {
+      this.runReportAgain = true;
+      return this.runReportDrain;
+    }
+    const cfg = this.readConfigOrNull();
+    if (!cfg) return Promise.resolve();
+    const generation = this.storageGeneration;
+    const stopping = () => this.destroying || this.storageGeneration !== generation;
+    this.runReportDrain = (async () => {
+      try {
+        do {
+          this.runReportAgain = false;
+          const { full, retry } = await deliverRunReports(this.env, this.ctx.storage.sql, cfg, this.firstRunReportSeq, stopping);
+          if (stopping()) return;
+          // Leave a backlog to the alarm so one batch cannot hold up other periodic jobs. (After a healthy send the
+          // alarm may still wake once for the claim it no longer needs: cheaper than re-arming on every send.)
+          if (full || retry) await this.scheduleNextAlarm();
+        } while (this.runReportAgain && !stopping());
+      } finally {
+        this.runReportDrain = null;
+      }
+    })();
+    return this.runReportDrain;
+  }
+
   private async scheduleNextAlarm(): Promise<void> {
     if (this.destroying || !this.sqlReady) return;
     const cfg = this.readConfigOrNull();
@@ -2095,6 +2135,8 @@ export class AgentDO extends DurableObject<Env> {
     if (delivery.due !== null) candidates.push(delivery.due);
     if (this.hasReconcilablePendingChannelReplies()) candidates.push(now);
 
+    const reportDue = runReportDueAt(this.ctx.storage.sql);
+    if (reportDue !== null) candidates.push(reportDue);
     const settlementDue = settlementDueAt(this.ctx.storage.sql);
     if (settlementDue !== null) candidates.push(settlementDue);
     // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
@@ -2208,6 +2250,7 @@ export class AgentDO extends DurableObject<Env> {
       return true;
     }
     if (this.hasReconcilablePendingChannelReplies()) return true;
+    if (sql.exec("SELECT 1 FROM run_reports WHERE next_attempt_at <= ? LIMIT 1", now).toArray().length) return true;
     if (hasDueSettlement(sql, now)) return true;
     if (this.parentNotificationsExist() && hasDueParentNotification(sql, now)) return true;
     if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
@@ -2783,6 +2826,8 @@ export class AgentDO extends DurableObject<Env> {
       // retry charge-owed rows whose delivery to TenantDO failed.
       reconcileUnsettledRuns(this.ctx.storage.sql, { tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key, model: cfg.model }, now);
       await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
+      if (stopping()) return;
+      await this.flushRunReports();
       if (stopping()) return;
       await this.drainParentNotifications(now);
       if (stopping()) return;
@@ -4234,6 +4279,7 @@ export class AgentDO extends DurableObject<Env> {
       await this.ctx.storage.deleteAll();
       this.alarmJobs.forget();
       this.storageGeneration++;
+      this.firstRunReportSeq = null;
       this.cachedConfig = null;
       this.preRunHints.clear();
       this.lastDreamedSeq = 0;

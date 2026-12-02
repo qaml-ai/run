@@ -12,6 +12,13 @@ const abuseMethods = new Set([
 ]);
 const operatorAbuseMethods = new Set(["suspendAbuse", "unsuspendAbuse", "raiseAbuseQuota", "resetAbuseUsage", "inventoryAbuseStorage", "consoleIdentityInventory", "forceRetireAbuseVm", "markAbuseOperator"]);
 
+/** Workerd names the absent method when a deferred object is still on an older release. */
+export function isMissingRpcMethod(error: unknown, method: string): boolean {
+  const api = extractApiError(error);
+  if (api) return api.code === "method_not_found" || api.code === "rpc_method_not_found";
+  return error instanceof Error && new RegExp(`RPC receiver does not implement the method ["']${method}["']`, "i").test(error.message);
+}
+
 export function unavailableAbuseStatus(): AbuseStatus {
   return {
     verified: null, provider: null, eligible: false, exemption: "unavailable", anomalyEligible: false, suspended: false,

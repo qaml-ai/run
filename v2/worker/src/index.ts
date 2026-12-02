@@ -102,6 +102,7 @@ import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp } from "./compat/openai/routes.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
+import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { getTenantStub, isScanLoginTenantId, legacyGithubMissingEmail, TenantDO } from "./tenant-do.ts";
 import { assertSignupEmailAllowed, claimSignupTenant, consumeSignupInvite, enforceAuthRateLimit, signupMode, verifyTurnstile, warnAbuseConfiguration } from "./signup-guard.ts";
 import { VoiceCallDO } from "./voice-call-do.ts";
@@ -1650,8 +1651,13 @@ export async function upsertKeyedAgent(
 app.get("/v2/agents", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, "agent:read");
-  const agents = await getTenantStub(c.env, auth.tenantId).listAgents();
-  return c.json({ agents });
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  try {
+    return c.json(await tenant.listAgentsView());
+  } catch (error) {
+    if (!isMissingRpcMethod(error, "listAgentsView")) throw error;
+    return c.json({ agents: await tenant.listAgents() });
+  }
 });
 
 app.get("/v2/agents/:idOrKey", async (c) => {

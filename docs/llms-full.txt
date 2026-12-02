@@ -488,6 +488,16 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](https://github.com/qaml-ai/run/blob/main/v2/docs/compat/anthropic-managed-agents.md).
 - `GET /v2/agents` / `GET /v2/agents/:idOrKey` / `DELETE /v2/agents/:idOrKey`
+  - `GET /v2/agents` returns `{ agents, failures24h }` and reports each agent's latest run (V2-L14). Each agent gains
+    `latestRun` (`{ id, status, at, error? }`, or `null` until the agent reports a run), `needsInput` (its latest run is
+    waiting for an answer) and `failedRuns24h` (its runs that failed in the last 24 hours). `status` is `running`,
+    `input_required`, `completed`, `failed` or `cancelled`, and `at` is when the run reached it. A failed or cancelled
+    run has `error: { code, providerError? }`, the run's error code (`providerError` only with `model_error`).
+    `failures24h` is `{ runs, agents }`: the account's failed runs in the last 24 hours and how many agents they came
+    from. `running` still means the agent holds a concurrency slot. An agent reports from its first run after this
+    change, with no backfill: until then `latestRun` is `null`. Reports go through the agent's durable outbox, so
+    `latestRun` can trail the run by a few seconds. While a release rolls out, the list can come without
+    `failures24h` and the three new fields.
 - `POST /v2/agents/:idOrKey/runs` (start or await a run):
   ```json
   {

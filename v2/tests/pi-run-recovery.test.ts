@@ -320,6 +320,10 @@ test("AgentDO isolates runs from old entries across repeated recovery", { timeou
     await fixture.control("reset");
     await fixture.wake();
     const record = await fixture.waitForCompleted(runId);
+    await eventually(async () => {
+      const row = (await camel.agents.list()).find(a => a.id === fixture.agent.id);
+      return row?.latestRun?.id === runId && row.latestRun.status === "completed";
+    }, "the recovered terminal event did not reach the tenant index");
     const events = [...before.filter((event) => event.type !== "run_started"), ...await fixture.agent.events({ runId })];
     assertNoOldTurn(events);
     for (const type of ["tool_call_start", "tool_call_end"]) {

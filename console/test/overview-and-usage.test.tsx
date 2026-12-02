@@ -565,3 +565,61 @@ describe("usage by agent", () => {
     ].join("\n"));
   });
 });
+
+describe("overview: failed runs", () => {
+  const agent = (key: string, extra: Partial<AgentSummary> = {}): AgentSummary => ({
+    id: `agt_${key}`, key, model: "openai/gpt-5", repoId: null, branch: "main", definition: null,
+    running: false, createdAt: NOW - 86_400_000, updatedAt: NOW - 3_600_000, ...extra,
+  });
+  function stub(agents: AgentSummary[], failures24h?: { runs: number; agents: number }) {
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+      if (path.startsWith("/console/v2/usage?")) return json({ days: usageDays });
+      if (path === "/console/v2/agents") return json(failures24h ? { agents, failures24h } : { agents });
+      throw new Error(`Unexpected fetch: ${path}`);
+    }));
+  }
+
+  it("shows Failed · 24h in alert red, linking to the agents that failed", async () => {
+    stub([agent("a", { failedRuns24h: 3, latestRun: { id: "run_1", status: "failed", at: NOW } })], { runs: 3, agents: 1 });
+    render(<OverviewPage />);
+
+    await screen.findByText("Failed · 24h", { selector: "dt" });
+    const failed = figure("Failed · 24h");
+    expect(failed.getByText("1").className).toContain("text-destructive");
+    expect(failed.getByText("agent")).toBeTruthy();
+    expect(failed.getByText("3 runs failed ·")).toBeTruthy();
+    expect(failed.getByRole("link", { name: "Show them" }).getAttribute("href")).toBe("/console/agents?show=failed");
+    expect(screen.queryByText("Agents", { selector: "dt" })).toBeNull();
+  });
+
+  it("reads 0 and No failed runs, in plain ink, when nothing failed", async () => {
+    stub([agent("a")], { runs: 0, agents: 0 });
+    render(<OverviewPage />);
+
+    await screen.findByText("Failed · 24h", { selector: "dt" });
+    const failed = figure("Failed · 24h");
+    expect(await failed.findByText("No failed runs")).toBeTruthy();
+    expect(failed.queryByRole("link")).toBeNull();
+  });
+
+  it("keeps the Agents figure while the server can't report failures yet", async () => {
+    stub([agent("a")]);
+    render(<OverviewPage />);
+
+    expect(await screen.findByText("Agents", { selector: "dt" })).toBeTruthy();
+    expect(screen.queryByText("Failed · 24h")).toBeNull();
+  });
+
+  it("lists what needs you first in its agents panel", async () => {
+    stub([
+      agent("quiet", { updatedAt: NOW, latestRun: { id: "r1", status: "completed", at: NOW } }),
+      agent("broken", { updatedAt: NOW - 7_200_000, latestRun: { id: "r2", status: "failed", at: NOW - 7_200_000 } }),
+      agent("asking", { updatedAt: NOW - 9_000_000, latestRun: { id: "r3", status: "input_required", at: NOW - 9_000_000 } }),
+    ], { runs: 1, agents: 1 });
+    render(<OverviewPage />);
+
+    await screen.findByRole("link", { name: "quiet" });
+    const names = [...document.querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
+    expect(names).toEqual(["asking", "broken", "quiet"]);
+  });
+});

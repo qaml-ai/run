@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
+import { agentsView, until } from "./helpers/run-report.ts";
 import { CamelRun } from "../sdk/src/index.ts";
 
 const ADMIN_KEY = "fixture-wf-balance-admin";
@@ -127,6 +128,25 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
   });
   const brokeCamel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: brokeOwner.apiKey });
   t.after(() => brokeCamel.close());
+
+  await t.test("a queued run refused for insufficient credits is indexed and counted without a charge", async () => {
+    const agent = await brokeCamel.agents.upsert("queued-no-funds", { model: "azure/gpt-6.2-sol", builtins: [] });
+    const ledger = async () => (await rawFixture(`tenant/${brokeOwner.tenantId}/ledger`)).json();
+    const before = await ledger();
+    const response = await rawFixture(`agent/${agent.id}/queued-run`, {});
+    assert.equal(response.status, 200);
+    const run = await response.json() as { id: string; status: string; usage: { costUsd: number } };
+    assert.equal(run.status, "failed");
+    assert.equal(run.usage.costUsd, 0);
+    const view = await until(() => agentsView(origin, brokeOwner.apiKey, fetcher),
+      v => v.agents.some(a => a.latestRun?.id === run.id), "refused run in the index");
+    const row = view.agents.find(a => a.id === agent.id)!;
+    assert.equal(row.latestRun?.status, "failed");
+    assert.deepEqual(row.latestRun?.error, { code: "insufficient_credits" });
+    assert.equal(row.failedRuns24h, 1);
+    assert.deepEqual(view.failures24h, { runs: 1, agents: 1 });
+    assert.deepEqual(await ledger(), before);
+  });
 
   // Funded tenant
   const fundedOwner = await CamelRun.createTenant({

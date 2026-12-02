@@ -2,6 +2,7 @@ export type CamelRunAnalyticsEventName =
   | "run_completed"
   | "run_failed"
   | "run_cancelled"
+  | "run_report_flush"
   | "model_stream_error"
   | "poisoned_image_quarantined"
   | "model_reasoning_retry"
@@ -43,6 +44,8 @@ export interface CamelRunAnalyticsEvent {
   toolCallCount?: number;
   filesChangedCount?: number;
   imageCount?: number;
+  /** run_report_flush: the reports in the call, in double12. An event has this or phaseMs, not both. */
+  itemCount?: number;
   /** Extra doubles after double11, for events with their own phase split (vm_boot; see logVmBoot). At most 9. */
   phaseMs?: number[];
 }
@@ -51,6 +54,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   run_completed: "completed",
   run_failed: "failed",
   run_cancelled: "cancelled",
+  run_report_flush: "completed",
   model_stream_error: "error",
   poisoned_image_quarantined: "quarantined",
   model_reasoning_retry: "error",
@@ -106,10 +110,11 @@ function finite(value: number | undefined): number {
  * index1: tenantId (96 UTF-8 bytes).
  * blob1..10: event, tenantId, agentId, runId, status, model, errorCode,
  *            sanitized errorSummary, definitionSlug, billingMode.
- * double1..10: durationMs, inputTokens, outputTokens, cacheReadTokens,
+ * double1..11: durationMs, inputTokens, outputTokens, cacheReadTokens,
  *              cacheWriteTokens, costUsd, vmMs, toolCallCount,
  *              filesChangedCount, imageCount, agentMs.
- * double12..20: the event's phaseMs, when it has one (vm_boot: see logVmBoot).
+ * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
+ *               (see logVmBoot).
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
  * characters, at most 960 bytes). The full blob payload is under 1.8 KiB.
  */
@@ -146,7 +151,9 @@ export function recordCamelRunAnalytics(
         finite(input.filesChangedCount),
         finite(input.imageCount),
         finite(input.agentMs),
-        ...(input.phaseMs ?? []).slice(0, 9).map((v) => finite(v)),
+        ...(input.itemCount !== undefined
+          ? [finite(input.itemCount)]
+          : (input.phaseMs ?? []).slice(0, 9).map((v) => finite(v))),
       ],
     });
   } catch {

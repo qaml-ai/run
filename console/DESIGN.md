@@ -135,8 +135,9 @@ One standard, in `components/ui/table.tsx`, for every table:
 
 `web/lib/status.ts` and `Status` (`components/status.tsx`). A badge (Silkscreen, `StatusBadge`) only for a state that is
 live or needs you: Running (blue pixel), Needs input (ink), Failed (red), Queued, and plan names. Normal states are
-muted words, never a badge and never blank: an agent is "Idle" on its own page and "Not running" in lists (the list
-API doesn't yet tell a failed or waiting agent from an idle one), a finished run "Done", a cancelled one "Stopped", a
+muted words, never a badge and never blank: an agent reads its latest run (Needs input, Running and Failed are badges,
+in that order; a finished or stopped run is "Idle"), and in lists one that hasn't reported a run yet is "Not running"
+(agents report from their next run after the update that added it), a finished run "Done", a cancelled one "Stopped", a
 channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't reply are badges), a webhook "Ready" or
 "Off" (Failed when its latest delivery failed). One word per state: "Running", never "Working" or "busy". Failures
 show their class and time ("Model error · 2h ago", "Server error (500) · 2h ago"); the message is in the run sheet.

@@ -9,11 +9,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
-import { useApi, type AgentSummary, type Billing, type UsageResponse } from "@/lib/api";
+import { useApi, type AgentList, type AgentSummary, type Billing, type UsageResponse } from "@/lib/api";
 import { formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
-import { agentStatus } from "@/lib/status";
+import { agentStatus, byAttention } from "@/lib/status";
 import { changeWords, shortChange, summarizeUsage, type UsageLine } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
@@ -31,14 +31,11 @@ const count = new Intl.NumberFormat("en-US");
  */
 export function OverviewPage({ billing }: { billing?: Billing }) {
   const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * RANGE}`);
-  const agentsRes = useApi<{ agents: AgentSummary[] }>("/v2/agents", 10_000);
+  const agentsRes = useApi<AgentList>("/v2/agents", 10_000);
   const setupClosed = useSetupClosed();
   const agents = agentsRes.data?.agents;
   const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, RANGE) : undefined), [usage.data]);
-  const sorted = useMemo(
-    () => agents && [...agents].sort((a, b) => Number(!!b.running) - Number(!!a.running) || b.updatedAt - a.updatedAt),
-    [agents],
-  );
+  const sorted = useMemo(() => agents && [...agents].sort(byAttention), [agents]);
 
   // Figures wait for both reads, so spend never flashes $0.00 before the page knows the account is quiet.
   const ready = summary && (agents || agentsRes.error) ? summary : undefined;
@@ -49,7 +46,7 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
     <>
       <PageHeader
         title="Overview"
-        info={`Figures cover all your agents: what's running this minute, and spend over the last ${RANGE} days, by UTC day. For more, Usage breaks spend down by agent, by model and by day, and each agent's page lists its runs.`}
+        info={`Figures cover all your agents: what's running this minute, which failed in the last 24 hours, and spend over the last ${RANGE} days, by UTC day. For more, Usage breaks spend down by agent, by model and by day, and each agent's page lists its runs.`}
         docs="pricing"
         docsLabel="Pricing docs"
         description={`What's running now, and what your agents cost over the last ${RANGE} days.`}
@@ -60,7 +57,7 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
         <QuietAccount setupClosed={setupClosed} dormant={!!agents?.some(agent => Date.now() - agent.createdAt > 2 * RANGE * 86_400_000)} />
       ) : (
         <>
-          <Figures summary={ready} agents={agents} billing={billing} />
+          <Figures summary={ready} agents={agents} failures={agentsRes.data?.failures24h} billing={billing} />
           <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
             <SpendPanel summary={ready} />
             <TopModels summary={ready} />
@@ -75,7 +72,13 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
 
 type Summary = ReturnType<typeof summarizeUsage>;
 
-function Figures({ summary, agents, billing }: { summary?: Summary; agents?: AgentSummary[]; billing?: Billing }) {
+function Figures({ summary, agents, failures, billing }: {
+  summary?: Summary;
+  agents?: AgentSummary[];
+  failures?: AgentList["failures24h"];
+  billing?: Billing;
+}) {
+  // Holding a slot, which is what the plan's limit counts.
   const running = agents?.filter(agent => agent.running).length;
   const limit = billing?.busyAgents.limit;
   const active = agents?.filter(agent => Date.now() - agent.updatedAt < WEEK).length;
@@ -113,9 +116,24 @@ function Figures({ summary, agents, billing }: { summary?: Summary; agents?: Age
             </Meta>
           ),
         },
-        // Next: "Failed · 24h" goes here once GET /v2/agents reports each agent's last run (the figure in alert red
-        // above 0, linking to Agents filtered to Failed). It takes the Agents slot; the panel below already counts them.
-        {
+        // Agents with a failed run in the last day, in alert red above 0 and linking to them. A server from before run
+        // status reports no failures: the slot shows the agent count, as it did.
+        failures ? {
+          label: "Failed · 24h",
+          // "2 agents" in the figure (agents with a failed run), the runs and the way to them on the line under it.
+          value: (
+            <>
+              <span className={cn(failures.agents > 0 && "text-destructive")}>{count.format(failures.agents)}</span>
+              <span className="text-muted-foreground text-base font-normal"> {failures.agents === 1 ? "agent" : "agents"}</span>
+            </>
+          ),
+          extra: failures.agents > 0 ? (
+            <Meta className="flex flex-wrap items-center gap-x-1.5">
+              <span>{count.format(failures.runs)} {failures.runs === 1 ? "run" : "runs"} failed ·</span>
+              <MoreLink to="agents?show=failed">Show them</MoreLink>
+            </Meta>
+          ) : <Meta>No failed runs</Meta>,
+        } : {
           label: "Agents",
           value: agents ? (
             <Link to="agents" className="decoration-foreground/30 underline-offset-4 hover:underline">
@@ -237,7 +255,7 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
       <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
         <div className="grid gap-0.5">
           <h2 className="text-[15px]/[22px] font-semibold">Agents</h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">Running first, then by last activity.</p>
+          <p className="text-muted-foreground text-[13px]/[18px]">What needs you and what's running first, then by last activity.</p>
         </div>
         <MoreLink to="agents">All agents</MoreLink>
       </div>
@@ -268,8 +286,9 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
               <TableRow key={agent.id} className="cursor-pointer max-sm:h-13" onClick={event => open(event, agent)}>
                 <TableCell className="max-w-0 sm:w-[36%]">
                   <TableName to={`agents/${agent.id}`}>{agent.key}</TableName>
+                  {/* The Agents list's order: model, then when. */}
                   <TableMeta className="sm:hidden">
-                    <RelativeTime value={agent.updatedAt} /> · <span className="font-mono text-xs">{shortModel(agent.model)}</span>
+                    <span className="font-mono text-xs">{shortModel(agent.model)}</span> · <RelativeTime value={agent.updatedAt} />
                   </TableMeta>
                 </TableCell>
                 <TableCell className="w-0 text-right sm:w-auto sm:text-left">
