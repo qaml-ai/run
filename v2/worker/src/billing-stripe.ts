@@ -201,11 +201,16 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0 || item.amount > info.totalCents) {
         throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
       }
+      const refId = `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`;
       await tenant.reverseStripeCredit({
-        paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`,
+        paymentIntent: stripeId(intent.id, "pi"), refId,
         ...(protect && !dispute && intent.metadata.source === "auto_top_up" && { autoTopUpAttemptId: intent.metadata.order }),
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount,
       });
+      if (protect && kind === "refund" && intent.metadata.source === "auto_top_up") {
+        await tenant.recordAutoTopUpRefund(intent.id, refId, intent.metadata.order)
+          .catch(error => billingRpcError(error, "recordAutoTopUpRefund"));
+      }
     };
     if (event.type === "charge.refunded") {
       const charge = stripeId(object.id, "ch");
@@ -267,6 +272,11 @@ async function requireCardAccess(env: Env, request: Request, auth: AuthContext, 
 }
 
 async function disputedFingerprint(env: Env, intent: string | null, chargeId: string | null, chargeFirst = false) {
+  // Lost reversals written by the original billing code have only the PaymentIntent.
+  if (chargeFirst && intent && !chargeId) {
+    const pi = await paymentIntent(env, intent, false);
+    if (pi.latest_charge) chargeId = stripeId(pi.latest_charge, "ch");
+  }
   if (intent && !(chargeFirst && chargeId)) {
     const pi = await paymentIntent(env, intent, true).catch(() => undefined);
     const fingerprint = pi?.payment_method?.card?.fingerprint;

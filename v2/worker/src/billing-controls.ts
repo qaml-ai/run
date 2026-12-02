@@ -6,6 +6,7 @@ export const billingErrors = {
   console_required: [403, "Only a signed-in person can raise the monthly cap or auto top-up. Use Settings › Billing in the console."],
   cap_above_self_serve_max: [400, "Monthly caps above $10,000 are set by camelRun support: email support@camelai.com."],
   cap_managed_by_camelrun: [409, "camelRun manages this account's billing. To change the monthly cap, email support@camelai.com."],
+  card_action_required: [409, "Confirm this card or save a new one before turning auto top-up back on (Settings › Billing in the console)."],
   card_required: [409, "Save a card first: POST /v2/billing/card, or Settings › Billing in the console."],
   monthly_cap_required: [409, "Auto top-up needs a monthly cap. Set one first."],
   amount_above_monthly_cap: [409, "Auto top-up can't add more than your monthly cap in a month. Lower the amount or raise the cap."],

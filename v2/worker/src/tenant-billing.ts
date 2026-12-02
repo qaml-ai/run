@@ -12,6 +12,16 @@ const REVIEW_AGE = 23 * HOUR;
 const CREATE_QUIET_PERIOD = HOUR / 2;
 const POLL_INTERVAL = 5 * 60_000;
 const RETRY_DELAYS = [30_000, 120_000, 600_000, 1_800_000, HOUR];
+// Main's reversal rows have no Stripe mode. Include each until its dispute is identified.
+const unresolvedDisputesSql = `WITH lost AS (
+    SELECT substr(ref_id,length('stripe:dispute:')+1) AS id,payment_intent FROM stripe_credit_reversals
+    WHERE ref_id GLOB 'stripe:dispute:*'
+  ) SELECT u.id,COALESCE(p.payment_intent,r.payment_intent) AS intent,p.charge
+  FROM stripe_unidentified_disputes u LEFT JOIN stripe_dispute_purchases p USING(id)
+  LEFT JOIN stripe_credit_reversals r ON r.ref_id='stripe:dispute:' || u.id WHERE u.live=?
+  UNION ALL SELECT l.id,l.payment_intent,NULL FROM lost l
+  WHERE NOT EXISTS (SELECT 1 FROM stripe_unidentified_disputes u WHERE u.id=l.id)
+    AND NOT EXISTS (SELECT 1 FROM stripe_disputed_cards c WHERE c.dispute_id=l.id)`;
 const OPEN = "status IN ('pending','processing')";
 type Settings = { enabled: number; threshold_cents: number | null; amount_cents: number | null; paused_reason: BillingPause | null;
   paused_at: number | null; resume_on_receipt: number; off_reason: BillingOffReason | null; off_at: number | null; updated_at: number | null };
@@ -19,7 +29,7 @@ type Card = { customer_id: string; payment_method_id: string; email: string | nu
 type Attempt = { id: string; live: number; status: string; credit_micros: number; total_cents: number; tries: number;
   payment_intent: string | null; customer_id: string; payment_method_id: string; email: string | null;
   last_create_at: number | null; first_cap_usd: number | null; poll_review: number; network_failures: number; confirm_number: number; lookup_only: number; next_try_at: number; lease_until: number; created_at: number; updated_at: number };
-function releaseAt(a: Attempt) {
+function earliestOperatorRelease(a: Attempt) {
   return Math.max(a.created_at + REVIEW_AGE, (a.last_create_at ?? a.updated_at) + CREATE_QUIET_PERIOD);
 }
 type SetupSettings = { live: boolean; thresholdUsd?: number; amountUsd?: number; confirm?: boolean };
@@ -56,6 +66,7 @@ const belowThreshold = (balance: number, thresholdCents: number | null) =>
 const amountAboveCap = (amountUsd: number | null, capUsd: number) =>
   amountUsd !== null && capUsd > 0 && amountUsd > capUsd;
 const emptySettings: Settings = { enabled: 0, threshold_cents: null, amount_cents: null, paused_reason: null, paused_at: null, resume_on_receipt: 0, off_reason: null, off_at: null, updated_at: null };
+const requiresCardAction = (reason: BillingPause | null) => reason === "authentication_required" || reason === "card_expired" || reason === "card_missing";
 const cardPauses = new Set<BillingPause>(["card_declined", "insufficient_funds", "authentication_required", "card_expired", "card_missing"]);
 
 function declineReason(code: string | null, decline: string | null): BillingPause {
@@ -101,8 +112,8 @@ export class TenantBilling {
 
   private exists() {
     if (this.ready) return true;
-    const schema = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('auto_top_up','stripe_checkout_holds_ready')").toArray();
-    if (schema.some(row => row.name === "stripe_checkout_holds_ready")) this.onWake();
+    const schema = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('auto_top_up','stripe_pending_refunds_by_intent')").toArray();
+    if (schema.some(row => row.name === "stripe_pending_refunds_by_intent")) this.onWake();
     else if (schema.length) this.ensure();
     return this.ready;
   }
@@ -136,6 +147,8 @@ export class TenantBilling {
         expires_at INTEGER NOT NULL, next_check_at INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0,
         session_id TEXT, payment_intent TEXT);
       CREATE TABLE IF NOT EXISTS stripe_dispute_purchases (id TEXT PRIMARY KEY, payment_intent TEXT NOT NULL, charge TEXT);
+      CREATE TABLE IF NOT EXISTS stripe_pending_refunds (ref_id TEXT PRIMARY KEY, payment_intent TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS stripe_card_action_required (live INTEGER PRIMARY KEY, payment_method_id TEXT NOT NULL, fingerprint TEXT, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_auto_top_up_refund_stops (ref_id TEXT PRIMARY KEY);
     `);
     const settings = this.sql.exec<{ name: string }>("PRAGMA table_info(auto_top_up)").toArray();
@@ -158,6 +171,7 @@ export class TenantBilling {
         WHERE ${OPEN} AND (tries>0 OR last_create_at IS NOT NULL OR payment_intent IS NOT NULL)`);
     }
     if (!attempts.some(c => c.name === "poll_review")) this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN poll_review INTEGER NOT NULL DEFAULT 0");
+    if (!attempts.some(c => c.name === "stripe_request_id")) this.sql.exec("ALTER TABLE auto_top_up_attempts ADD COLUMN stripe_request_id TEXT");
     const cards = this.sql.exec<{ name: string }>("PRAGMA table_info(stripe_cards)").toArray();
     if (!cards.some(c => c.name === "order_id")) {
       this.sql.exec("ALTER TABLE stripe_cards ADD COLUMN order_id TEXT");
@@ -178,8 +192,18 @@ export class TenantBilling {
       WHERE rowid=(SELECT MAX(rowid) FROM stripe_card_setups WHERE live=s.live)`);
     // Preserve card protection even if an older saved card has no surviving setup order.
     this.sql.exec("INSERT OR IGNORE INTO stripe_latest_card_order(live,order_id) SELECT live,order_id FROM stripe_cards");
-    // Create last so a reopened object can recognize the migrated schema with one catalog read.
     this.sql.exec("CREATE INDEX IF NOT EXISTS stripe_checkout_holds_ready ON stripe_checkout_holds(live,next_check_at)");
+    // Older builds kept the card pause only in settings and the failed attempt. A later successful save closes that failure.
+    this.sql.exec(`INSERT OR IGNORE INTO stripe_card_action_required
+      SELECT c.live,c.payment_method_id,c.fingerprint,CASE
+        WHEN a.failure_code='expired_card' OR a.decline_code='expired_card' THEN 'card_expired'
+        WHEN a.failure_code='resource_missing' THEN 'card_missing' ELSE 'authentication_required' END
+      FROM stripe_cards c JOIN auto_top_up_attempts a ON a.rowid=(SELECT rowid FROM auto_top_up_attempts
+        WHERE live=c.live AND payment_method_id=c.payment_method_id ORDER BY updated_at DESC,rowid DESC LIMIT 1)
+      WHERE a.status='failed' AND a.updated_at>=c.saved_at AND (a.failure_code IN ('authentication_required','expired_card','resource_missing')
+        OR a.decline_code IN ('authentication_required','expired_card'))`);
+    // Create last so a reopened object recognizes the migrated schema with one catalog read.
+    this.sql.exec("CREATE INDEX IF NOT EXISTS stripe_pending_refunds_by_intent ON stripe_pending_refunds(payment_intent)");
     this.onWake();
   }
 
@@ -198,6 +222,7 @@ export class TenantBilling {
       this.sql.exec(`INSERT OR IGNORE INTO stripe_checkout_holds(order_id,live,expires_at,next_check_at,session_id,payment_intent)
         SELECT COALESCE(s.order_id,p.payment_intent),p.live,p.created_at+?,p.created_at+?,p.session_id,p.payment_intent
         FROM stripe_pending_purchases p LEFT JOIN stripe_card_setups s ON s.session_id=p.session_id`, HOUR, HOUR);
+      this.sql.exec("UPDATE auto_top_up_attempts SET poll_review=1 WHERE status='needs_review' AND poll_review=0");
       const released = this.releaseReceipts();
       this.ready = true;
       return released ? Date.now() : this.nextAlarm();
@@ -219,7 +244,7 @@ export class TenantBilling {
     if (s.enabled && !s.paused_reason && this.env.STRIPE_AUTO_TOP_UP === "on") {
       const p = this.account.profile();
       if (p.monthlyCapUsd && s.amount_cents &&
-          !remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit(), s.amount_cents / 100)) {
+          !remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit().total, s.amount_cents / 100)) {
         times.push(Date.parse(nextMonthStartUtc(Date.now())));
       }
     }
@@ -232,7 +257,7 @@ export class TenantBilling {
     this.sql.exec(`UPDATE auto_top_up_attempts SET next_try_at=held_retry_at,held_retry_at=NULL
       WHERE live=? AND held_retry_at IS NOT NULL AND ${OPEN}`, this.live);
     const s = this.settings();
-    if (s.resume_on_receipt && s.paused_reason && cardPauses.has(s.paused_reason) && this.card()) {
+    if (s.resume_on_receipt && !this.cardActionRequired() && s.paused_reason && cardPauses.has(s.paused_reason) && this.card()) {
       this.sql.exec("UPDATE auto_top_up SET paused_reason=NULL,paused_at=NULL,resume_on_receipt=0,updated_at=? WHERE id=1", Date.now());
       this.account.audit([{ action: "auto_top_up_resume", field: "paused_reason", oldValue: s.paused_reason, newValue: null }], "stripe", null);
     }
@@ -284,23 +309,30 @@ export class TenantBilling {
   }
   private settings() { return this.sql.exec<Settings>("SELECT * FROM auto_top_up WHERE id=1").toArray()[0] ?? emptySettings; }
   private card(): Card | undefined { return this.sql.exec<Card>("SELECT * FROM stripe_cards WHERE live=?", this.live).toArray()[0]; }
+  private cardActionRequired() {
+    return this.sql.exec<{ payment_method_id: string; fingerprint: string | null; reason: BillingPause }>(
+      "SELECT * FROM stripe_card_action_required WHERE live=?", this.live).toArray()[0];
+  }
   private open(): Attempt | undefined { return this.sql.exec<Attempt>(`SELECT * FROM auto_top_up_attempts WHERE live=? AND ${OPEN}`, this.live).toArray()[0]; }
 
   private monthAutoCredit(excludeAttempt = "") {
     const now = new Date();
     const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
     const end = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
-    // Automatic credit landing in a UTC month fits its cap, except for charges already sent when the cap was lowered.
-    // Outstanding attempts reserve against the current month until their receipt replaces the reservation.
-    return this.sql.exec<{ micros: number }>(`SELECT COALESCE(SUM(micros),0) AS micros FROM (
-        SELECT ROUND(l.amount_usd*1000000) AS micros FROM credit_ledger l
+    // Each create or reconfirm is sent only when the month's automatic credit, with this attempt and every outstanding one,
+    // fits the cap in force at that moment. So a month's automatic credit exceeds the current cap only by credit that had
+    // already landed, or a charge Stripe had already accepted, when the cap was lowered.
+    const totals = this.sql.exec<{ micros: number; outstanding: number }>(`SELECT COALESCE(SUM(micros),0) AS micros,
+      COALESCE(SUM(micros) FILTER (WHERE reserved),0) AS outstanding FROM (
+        SELECT ROUND(l.amount_usd*1000000) AS micros, 0 AS reserved FROM credit_ledger l
         JOIN auto_top_up_attempts a ON a.payment_intent=substr(l.ref_id,8) AND l.ref_id='stripe:' || a.payment_intent
         WHERE l.kind='topup' AND l.created_at>=? AND l.created_at<? AND a.live=?
         UNION ALL
-        SELECT credit_micros FROM auto_top_up_attempts a WHERE a.live=? AND a.id<>?
+        SELECT credit_micros, 1 FROM auto_top_up_attempts a WHERE a.live=? AND a.id<>?
           AND (${OPEN} OR status='needs_review') AND NOT EXISTS
           (SELECT 1 FROM credit_ledger WHERE kind='topup' AND ref_id='stripe:' || a.payment_intent)
-      )`, start, end, this.live, this.live, excludeAttempt).one().micros / 1e6;
+      )`, start, end, this.live, this.live, excludeAttempt).one();
+    return { total: totals.micros / 1e6, outstanding: totals.outstanding / 1e6 };
   }
 
   controls(): BillingControls {
@@ -312,8 +344,8 @@ export class TenantBilling {
     const apiKey = audit?.action === "self_serve" && audit.actor.startsWith("api_key:");
     const spend = this.account.spend();
     const amount = dollars(s.amount_cents), price = amount && creditPrice(amount).totalCents;
-    const monthCreditUsd = this.monthAutoCredit();
-    const topUps = s.enabled && amount ? remainingTopUps(profile.monthlyCapUsd, spend, profile.balanceUsd, monthCreditUsd, amount) : 0;
+    const { total: monthCreditUsd, outstanding } = this.monthAutoCredit();
+    const topUps = s.enabled && amount ? remainingTopUps(profile.monthlyCapUsd, spend, profile.balanceUsd + outstanding, monthCreditUsd, amount) : 0;
     const capReached = s.enabled && profile.monthlyCapUsd > 0 && spend >= profile.monthlyCapUsd;
     const status = s.paused_reason ? "paused" : capReached ? "capped" : open ? "charging" : s.enabled ? topUps > 0 ? "on" : "capped" : "off";
     return {
@@ -383,8 +415,9 @@ export class TenantBilling {
       const p = this.account.profile();
       if (requested && !p.monthlyCapUsd) throw billingError("monthly_cap_required");
       if (amountAboveCap(amount, p.monthlyCapUsd)) throw billingError("amount_above_monthly_cap");
-      const remaining = remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit(), amount);
-      if (!input.confirm && belowThreshold(p.balanceUsd, threshold * 100) && remaining > 0 && this.pendingUntil() === undefined && !this.unidentifiedDispute() &&
+      const month = this.monthAutoCredit();
+      const remaining = remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd + month.outstanding, month.total, amount);
+      if (!input.confirm && belowThreshold(p.balanceUsd, threshold * 100) && remaining > 0 && this.pendingUntil() === undefined && !this.unidentifiedDispute() && !this.awaitingRefundReceipt() &&
           (requested || (!this.open() && !this.unresolved() && !this.account.suspended()))) {
         return confirmation(immediateCharge(p.balanceUsd, threshold, amount, remaining));
       }
@@ -601,7 +634,13 @@ export class TenantBilling {
       if (!input.fingerprint && this.sql.exec("SELECT 1 FROM stripe_disputed_cards WHERE live=? LIMIT 1", order.live).toArray().length) {
         throw billingError("card_session_incomplete");
       }
-      const resume = !!s.paused_reason && cardPauses.has(s.paused_reason);
+      const guard = this.cardActionRequired();
+      const differentCard = guard && guard.payment_method_id !== input.paymentMethodId &&
+        (!guard.fingerprint || (!!input.fingerprint && guard.fingerprint !== input.fingerprint));
+      const recovered = differentCard || (input.source === "checkout" && guard?.reason === "authentication_required");
+      if (recovered) this.sql.exec("DELETE FROM stripe_card_action_required WHERE live=?", order.live);
+      const mayResume = !guard || recovered;
+      const resume = mayResume && !!s.paused_reason && cardPauses.has(s.paused_reason);
       const cap = this.account.profile().monthlyCapUsd;
       // The cap can change while the cardholder is on the Stripe setup page.
       if (input.source === "setup") {
@@ -613,14 +652,14 @@ export class TenantBilling {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, Number(input.live), input.customerId,
         input.paymentMethodId, input.brand, input.last4, input.expMonth, input.expYear, input.email, savedAt, input.source, input.fingerprint ?? null, order.created_at, order.order_id);
       this.sql.exec("UPDATE stripe_card_setups SET status='saved',session_id=? WHERE order_id=?", input.sessionId, input.order);
-      if (order.amount_cents && !this.unresolved() && cap > 0 && (!s.paused_reason || resume)) {
+      if (mayResume && order.amount_cents && !this.unresolved() && cap > 0 && (!s.paused_reason || resume)) {
         this.writeSettings(s, { enabled: true, threshold: order.threshold_cents, amount: order.amount_cents,
           keepPause: resume && pendingUntil !== undefined }, order.actor, "self_serve", null, true);
       } else if (resume && pendingUntil === undefined) {
         this.writeSettings(s, { enabled: true, threshold: s.threshold_cents, amount: s.amount_cents }, order.actor, "self_serve", null, true);
       }
       if (resume && pendingUntil !== undefined) this.sql.exec("UPDATE auto_top_up SET resume_on_receipt=1 WHERE id=1");
-      return { cancel: resume ? this.closeFailedAttempt() : undefined, alarm: pendingUntil ?? this.trigger(), detachPaymentMethodId: old && old.payment_method_id !== input.paymentMethodId ? old.payment_method_id : undefined };
+      return { cancel: resume || recovered ? this.closeFailedAttempt() : undefined, alarm: pendingUntil ?? this.trigger(), detachPaymentMethodId: old && old.payment_method_id !== input.paymentMethodId ? old.payment_method_id : undefined };
     });
     if (result.alarm !== undefined) await this.account.alarm(result.alarm);
     await this.cancelIntent(result.cancel);
@@ -647,12 +686,14 @@ export class TenantBilling {
   }
 
   private async cancelIntent(id: string | null | undefined) {
-    if (id) await stripeRequest(this.env, `payment_intents/${id}/cancel`, new URLSearchParams(), `camelrun:cancel:${id}`)
+    if (id) await stripeRequest(this.env, `payment_intents/${id}/cancel`, new URLSearchParams(), `camelrun:cancel:${id}`, false,
+      requestId => this.storage.transactionSync(() => this.sql.exec(
+        "UPDATE auto_top_up_attempts SET stripe_request_id=? WHERE payment_intent=? AND stripe_request_id IS NULL", requestId, id)))
       .catch(() => console.warn({ event: "auto_top_up_cancel_failed", paymentIntent: id }));
   }
 
-  private async cancelAndVerify(id: string) {
-    const pi = await stripeRequest(this.env, `payment_intents/${id}/cancel`, new URLSearchParams(), `camelrun:cancel:${id}`);
+  private async cancelAndVerify(a: Attempt, id: string) {
+    const pi = await this.attemptRequest(a, `payment_intents/${id}/cancel`, new URLSearchParams(), `camelrun:cancel:${id}`);
     if (pi.id !== id || pi.status !== "canceled") throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
   }
 
@@ -701,9 +742,7 @@ export class TenantBilling {
 
   unresolvedDisputes(live: boolean) {
     this.ensure();
-    return this.sql.exec<{ id: string; intent: string | null; charge: string | null }>(`SELECT u.id,COALESCE(p.payment_intent,r.payment_intent) AS intent,p.charge
-      FROM stripe_unidentified_disputes u LEFT JOIN stripe_dispute_purchases p USING(id)
-      LEFT JOIN stripe_credit_reversals r ON r.ref_id='stripe:dispute:' || u.id WHERE u.live=?`, Number(live)).toArray();
+    return this.sql.exec<{ id: string; intent: string | null; charge: string | null }>(unresolvedDisputesSql, Number(live)).toArray();
   }
 
   recordDispute(input: DisputeInput) {
@@ -746,30 +785,49 @@ export class TenantBilling {
   }
 
   refunded(intent: string, refId: string, attemptId?: string) {
-    if (!this.exists()) return;
+    if (attemptId) this.ensure();
+    else if (!this.exists()) return;
     if (!attemptId && !this.sql.exec("SELECT 1 FROM auto_top_up_attempts WHERE payment_intent=?", intent).toArray().length) return;
     this.applyRecordedReversal(refId, !!this.live);
   }
 
   private unidentifiedDispute() {
-    return this.sql.exec("SELECT 1 FROM stripe_unidentified_disputes WHERE live=? LIMIT 1", this.live).toArray().length > 0;
+    return this.sql.exec(`SELECT 1 FROM (${unresolvedDisputesSql}) LIMIT 1`, this.live).toArray().length > 0;
   }
 
-  pendingReversal(intent: string, kind: "refund" | "dispute") {
+  pendingReversal(intent: string, kind: "refund" | "dispute", refId: string) {
     this.ensure();
+    if (kind === "refund") this.sql.exec("INSERT OR IGNORE INTO stripe_pending_refunds VALUES(?,?)", refId, intent);
     this.sql.exec(`INSERT INTO stripe_pending_reversals(payment_intent,kind,at) VALUES(?,?,?)
       ON CONFLICT(payment_intent) DO UPDATE SET kind='dispute' WHERE excluded.kind='dispute'`, intent, kind, Date.now());
   }
 
   private stopForPendingReversal(intent: string) {
-    // Apply the stop once when the attempt learns its PI. Even an account that is off may have a pending opt-in.
     const pending = this.sql.exec<{ kind: "refund" | "dispute" }>(
-      "DELETE FROM stripe_pending_reversals WHERE payment_intent=? RETURNING kind", intent).toArray()[0];
-    if (pending) this.turnOff(pending.kind, "stripe");
+      "SELECT kind FROM stripe_pending_reversals WHERE payment_intent=?", intent).toArray()[0];
+    if (!pending) return;
+    let refunds = this.sql.exec<{ ref_id: string }>("DELETE FROM stripe_pending_refunds WHERE payment_intent=? RETURNING ref_id", intent).toArray();
+    if (pending.kind === "refund" && !refunds.length) {
+      // Older builds stored only the PI here. Use the durable refund receipt or wait for Stripe to redeliver it.
+      refunds = this.sql.exec<{ ref_id: string }>(
+        "SELECT ref_id FROM stripe_credit_reversals WHERE payment_intent=? AND ref_id GLOB 'stripe:refund:*'", intent).toArray();
+      if (!refunds.length) return;
+    }
+    this.sql.exec("DELETE FROM stripe_pending_reversals WHERE payment_intent=?", intent);
+    for (const r of refunds) this.applyRecordedReversal(r.ref_id, !!this.live);
+    if (pending.kind === "dispute") this.turnOff("dispute", "stripe");
+  }
+
+  private awaitingRefundReceipt() {
+    return this.sql.exec(`SELECT 1 FROM stripe_pending_reversals r JOIN auto_top_up_attempts a USING(payment_intent)
+      WHERE r.kind='refund' AND a.live=? LIMIT 1`, this.live).toArray().length > 0;
   }
 
   reversalRecorded(intent: string) {
-    if (this.exists()) this.sql.exec("DELETE FROM stripe_pending_reversals WHERE payment_intent=?", intent);
+    if (!this.exists()) return false;
+    const pending = this.sql.exec<{ kind: string }>("DELETE FROM stripe_pending_reversals WHERE payment_intent=? RETURNING kind", intent).toArray()[0];
+    const refunds = this.sql.exec("DELETE FROM stripe_pending_refunds WHERE payment_intent=?", intent).rowsWritten;
+    return pending?.kind === "refund" && !refunds;
   }
 
   private stopForRollbackReversal() {
@@ -801,9 +859,9 @@ export class TenantBilling {
     if (!p.monthlyCapUsd || !belowThreshold(p.balanceUsd, s.threshold_cents)) return;
     if (!this.available(p)) return;
     const now = Date.now();
-    if (!remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit(), s.amount_cents / 100)) return Date.parse(nextMonthStartUtc(now));
+    if (!remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit().total, s.amount_cents / 100)) return Date.parse(nextMonthStartUtc(now));
     const card = this.card();
-    if (!card || this.unresolved() || this.unidentifiedDispute() || this.account.suspended()) return;
+    if (!card || this.cardActionRequired() || this.unresolved() || this.unidentifiedDispute() || this.awaitingRefundReceipt() || this.account.suspended()) return;
     const { creditMicros, totalCents } = creditPrice(s.amount_cents / 100);
     this.sql.exec(`INSERT INTO auto_top_up_attempts(id,live,credit_micros,total_cents,status,next_try_at,created_at,updated_at,customer_id,payment_method_id,email)
       VALUES(?,?,?,?,'pending',?,?,?,?,?,?)`, crypto.randomUUID(), this.live, creditMicros, totalCents, now, now, now, card.customer_id, card.payment_method_id, card.email);
@@ -842,14 +900,19 @@ export class TenantBilling {
     if ((raise || turnOn || (threshold ?? 0) > (s.threshold_cents ?? 0) || (amount ?? 0) > (s.amount_cents ?? 0)) && input.actor.kind !== "console") return fail("console_required");
     if ((patch?.amountUsd !== undefined || patch?.thresholdUsd !== undefined || patch?.enabled === true) &&
         amountAboveCap(dollars(amount), cap)) return fail("amount_above_monthly_cap");
-    if (turnOn && !this.card()) return fail("card_required");
+    if (turnOn) {
+      if (!this.card()) return fail("card_required");
+      if (requiresCardAction(s.paused_reason) || this.cardActionRequired()) return fail("card_action_required");
+    }
     if (turnOn && !cap) return fail("monthly_cap_required");
     if (turnOn && this.unresolved()) return fail("auto_top_up_unavailable");
     if (enabled && (!amount || !threshold)) invalidBillingInput("Auto top-up needs `thresholdUsd` and `amountUsd`.");
 
     const open = this.open();
-    const spend = this.account.spend(), purchased = this.monthAutoCredit(cap < p.monthlyCapUsd && open && !sentToStripe(open) ? open.id : undefined);
-    const remaining = amount ? remainingTopUps(cap, spend, p.balanceUsd, purchased, amount / 100) : 0;
+    const spend = this.account.spend(), month = this.monthAutoCredit();
+    const cancelledCredit = cap < p.monthlyCapUsd && open && !sentToStripe(open) ? open.credit_micros / 1e6 : 0;
+    const projectedBalance = p.balanceUsd + month.outstanding - cancelledCredit;
+    const remaining = amount ? remainingTopUps(cap, spend, projectedBalance, month.total - cancelledCredit, amount / 100) : 0;
     const message: string[] = [], effect: BillingChangeEffect = { message: "" };
     const price = amount ? creditPrice(amount / 100).totalCents / 100 : 0;
     if (cap !== p.monthlyCapUsd) {
@@ -858,6 +921,7 @@ export class TenantBilling {
       const roomUsd = Math.max(0, cap - spend);
       effect.monthlyCap = { fromUsd: p.monthlyCapUsd, toUsd: cap, direction: raise ? "raise" : "lower", roomUsd, monthSpendUsd: spend,
         blocksNow, blocksInDays, trailingDailyUsd, resetsAt: new Date(date).toISOString() };
+      if (!raise) effect.monthCreditUsd = month.total;
       if (raise) {
         message.push(`A ${fmtUsd(cap)} monthly cap lets your agents spend ${fmtUsd(roomUsd)} more this month.`);
         if (enabled && amount) {
@@ -872,13 +936,13 @@ export class TenantBilling {
     const committed = open ?? this.sql.exec<Attempt>("SELECT * FROM auto_top_up_attempts WHERE live=? AND status='needs_review' LIMIT 1", this.live).toArray()[0];
     if (cap < p.monthlyCapUsd && committed && sentToStripe(committed)) {
       effect.inProgressTopUp = amounts(committed);
-      message.push(`A top-up already in progress will still add ${fmtUsd(effect.inProgressTopUp.amountUsd)} (a ${fmtUsd(effect.inProgressTopUp.chargeUsd)} charge).`);
+      message.push(`A ${fmtUsd(effect.inProgressTopUp.chargeUsd)} charge to add ${fmtUsd(effect.inProgressTopUp.amountUsd)} is already under way and can't be stopped.`);
     }
     const restoresCap = s.paused_reason === "no_cap" && p.monthlyCapUsd === 0 && cap > 0;
     const wouldChargeBefore = s.enabled && !s.paused_reason && p.monthlyCapUsd > 0 && belowThreshold(p.balanceUsd, s.threshold_cents) &&
-      s.amount_cents && remainingTopUps(p.monthlyCapUsd, spend, p.balanceUsd, purchased, s.amount_cents / 100) > 0;
+      s.amount_cents && remainingTopUps(p.monthlyCapUsd, spend, p.balanceUsd + month.outstanding, month.total, s.amount_cents / 100) > 0;
     if (!wouldChargeBefore && enabled && (!s.paused_reason || turnOn || restoresCap) && cap > 0 && amount && threshold &&
-        belowThreshold(p.balanceUsd, threshold) && remaining > 0 && this.pendingUntil() === undefined && !this.unidentifiedDispute() && !this.open() && this.available() && this.card() && !this.unresolved() && !this.account.suspended()) {
+        belowThreshold(p.balanceUsd, threshold) && remaining > 0 && this.pendingUntil() === undefined && !this.unidentifiedDispute() && !this.awaitingRefundReceipt() && !this.open() && this.available() && this.card() && !this.unresolved() && !this.account.suspended()) {
       const immediate = immediateCharge(p.balanceUsd, threshold / 100, amount / 100, remaining);
       Object.assign(effect, immediate);
       message.push(immediate.message);
@@ -926,7 +990,12 @@ export class TenantBilling {
   async notifyPaused(reason: BillingPause, attemptId: string | null) {
     const tenantId = this.account.profile().id;
     const alert = this.storage.transactionSync(() => this.account.claimAlert());
-    if (alert) await sendOpsAlert(this.env, "ops.auto_top_up_paused", `auto_top_up:${tenantId}:${attemptId ?? Date.now()}`, { tenantId, reason, attemptId });
+    if (alert) {
+      const requestId = attemptId && this.sql.exec<{ stripe_request_id: string | null }>(
+        "SELECT stripe_request_id FROM auto_top_up_attempts WHERE id=?", attemptId).one().stripe_request_id;
+      await sendOpsAlert(this.env, "ops.auto_top_up_paused", `auto_top_up:${tenantId}:${attemptId ?? Date.now()}`,
+        { tenantId, reason, attemptId, ...(requestId && { stripeRequestId: requestId }) });
+    }
   }
 
   capRestored() {
@@ -952,6 +1021,9 @@ export class TenantBilling {
         poll_review=?,next_try_at=?,lease_until=0,updated_at=? WHERE id=? AND tries=? AND (${OPEN} OR status='needs_review')`,
         status, code, decline, pi, Number(!!options.poll), next, now, a.id, a.tries);
       if (!row.rowsWritten) return false;
+      if (requiresCardAction(reason)) this.sql.exec(`INSERT OR REPLACE INTO stripe_card_action_required
+        SELECT live,payment_method_id,fingerprint,? FROM stripe_cards WHERE live=? AND payment_method_id=?`,
+        reason, a.live, a.payment_method_id);
       if (pi) this.stopForPendingReversal(pi);
       if (a.status === "needs_review" && status !== "needs_review") this.finishReview(a, status, options.resolution);
       if (reason === "needs_review" && a.status === "needs_review") return false;
@@ -967,7 +1039,7 @@ export class TenantBilling {
     { pi = a.payment_intent, confirm = a.confirm_number, networkFailures = 0, lookup = false }:
       { pi?: string | null; confirm?: number; networkFailures?: number; lookup?: boolean } = {}) {
     const now = Date.now();
-    const deadline = lookup ? releaseAt(a) : a.created_at + (pi ? REVIEW_AGE : CREATE_WINDOW);
+    const deadline = a.created_at + (lookup || (pi && !confirm) ? REVIEW_AGE : CREATE_WINDOW);
     const next = deadline > now ? Math.min(now + delay, deadline) : now + delay;
     const changed = this.storage.transactionSync(() => {
       const updated = this.sql.exec(`UPDATE auto_top_up_attempts SET status=?,payment_intent=?,confirm_number=?,
@@ -983,7 +1055,7 @@ export class TenantBilling {
     const query = new URLSearchParams({ customer: a.customer_id, "created[gte]": String(Math.floor(a.created_at / 1000) - 60), limit: "100" });
     const cursors = new Set<string>();
     for (;;) {
-      const page = await stripeRequest(this.env, `payment_intents?${query}`);
+      const page = await this.attemptRequest(a, `payment_intents?${query}`);
       if (!Array.isArray(page.data) || typeof page.has_more !== "boolean") throw new Error("Invalid payment intent list");
       const found = page.data.find((pi: StripeObject) => pi.metadata?.order === a.id);
       if (found) {
@@ -1009,15 +1081,23 @@ export class TenantBilling {
     if (resolution) this.account.audit([{ action: "auto_top_up_resolve", field: a.id, oldValue: "needs_review", newValue: status }], resolution.actor, resolution.reason);
   }
 
-  async resolve({ attemptId, actor, reason }: Resolution & { attemptId: string }) {
+  async resolve({ attemptId, actor, reason, outcome }: Resolution & { attemptId: string; outcome?: "not_created" }) {
     this.ensure();
     const read = () => this.sql.exec<Attempt>("SELECT * FROM auto_top_up_attempts WHERE id=? AND live=?", attemptId, this.live).toArray()[0];
     const a = read();
     if (!a) throw new ApiError(404, "attempt_not_found", "Auto top-up attempt not found.");
     if (a.status === "pending" || a.status === "processing") throw new ApiError(409, "attempt_open", "The auto top-up attempt is still open.");
+    let next: number | undefined;
     if (a.status === "needs_review") {
       const lookupAt = Date.now();
-      const pi = a.payment_intent ? await stripeRequest(this.env, `payment_intents/${a.payment_intent}`) : await this.lookup(a);
+      let pi = a.payment_intent ? await this.attemptRequest(a, `payment_intents/${a.payment_intent}`) : await this.lookup(a);
+      if (!pi) {
+        const current = read()!;
+        if (current.status !== "needs_review" || (!current.payment_intent && outcome !== "not_created")) {
+          return { attemptId, status: current.status, paymentIntent: current.payment_intent };
+        }
+        if (current.payment_intent) pi = await this.attemptRequest(a, `payment_intents/${current.payment_intent}`);
+      }
       if (pi) this.verifyIntent(a, pi);
       if (pi?.status === "succeeded") {
         if (pi.amount_received !== a.total_cents) throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
@@ -1027,12 +1107,12 @@ export class TenantBilling {
       } else if (pi?.status === "requires_payment_method" && pi.last_payment_error) {
         await this.reconciledDecline(a, pi, { actor, reason });
       } else {
-        const deadline = releaseAt(a);
+        const deadline = earliestOperatorRelease(a);
         if (!pi && lookupAt < deadline) {
           throw new ApiError(409, "auto_top_up_attempt_too_new", `Stripe may still finish this charge. Resolve it after ${new Date(deadline).toISOString()}.`);
         }
         if (pi && pi.status !== "canceled") {
-          if (!a.poll_review && Date.now() >= a.created_at + REVIEW_AGE && (pi.status === "processing" || pi.status === "requires_capture")) {
+          if (!a.payment_intent && Date.now() >= a.created_at + REVIEW_AGE && (pi.status === "processing" || pi.status === "requires_capture")) {
             // A review that started on a failed lookup can first learn the in-flight PI here.
             await this.pause(a, "needs_review", null, null, pi.id, { poll: true });
           }
@@ -1042,24 +1122,38 @@ export class TenantBilling {
           if (!["requires_payment_method", "requires_confirmation", "requires_action", "requires_capture"].includes(pi.status)) {
             throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
           }
-          await this.cancelAndVerify(pi.id);
+          await this.cancelAndVerify(a, pi.id);
         }
         const status = pi ? "failed" : "cancelled";
-        this.storage.transactionSync(() => {
+        next = this.storage.transactionSync(() => {
           const updated = this.sql.exec(`UPDATE auto_top_up_attempts SET status=?,payment_intent=?,failure_code=?,poll_review=0,lease_until=0,updated_at=?
             WHERE id=? AND status='needs_review'`, status, pi?.id ?? null, pi?.last_payment_error?.code ?? (pi ? null : "not_created"), Date.now(), a.id);
           if (updated.rowsWritten) {
             if (pi) this.stopForPendingReversal(pi.id);
             this.finishReview(a, status, { actor, reason });
+            return this.trigger();
           }
         });
       }
     } else if (this.settings().paused_reason === "needs_review" && !this.unresolved()) {
       // Older objects could record a successful webhook without clearing its review pause.
-      this.storage.transactionSync(() => this.finishReview(a, a.status, { actor, reason }));
+      next = this.storage.transactionSync(() => {
+        this.finishReview(a, a.status, { actor, reason });
+        return this.trigger();
+      });
     }
+    if (next !== undefined) await this.account.alarm(next);
     const result = read()!;
     return { attemptId, status: result.status, paymentIntent: result.payment_intent };
+  }
+
+  private attemptRequest(a: Attempt, path: string, body?: URLSearchParams, key?: string, cardErrors = false) {
+    return stripeRequest(this.env, path, body, key, cardErrors, requestId => {
+      // Keep the request that could have charged the card when later reads or cancellations also fail.
+      const charging = !!body && !path.endsWith("/cancel");
+      this.storage.transactionSync(() => this.sql.exec(`UPDATE auto_top_up_attempts SET stripe_request_id=?
+        WHERE id=? AND (? OR stripe_request_id IS NULL)`, requestId, a.id, Number(charging)));
+    });
   }
 
   private async stripeAttempt(a: Attempt, tenantId: string, canConfirm: boolean) {
@@ -1068,15 +1162,15 @@ export class TenantBilling {
       const path = `payment_intents/${a.payment_intent}`;
       if (a.confirm_number && canConfirm) {
         const body = new URLSearchParams({ payment_method: a.payment_method_id, off_session: "true", "expand[]": "payment_method" });
-        return stripeRequest(this.env, `${path}/confirm`, body, `${key}:confirm:${a.confirm_number}`, true);
+        return this.attemptRequest(a, `${path}/confirm`, body, `${key}:confirm:${a.confirm_number}`, true);
       }
-      return stripeRequest(this.env, `${path}?expand[]=payment_method`, undefined, undefined, true);
+      return this.attemptRequest(a, `${path}?expand[]=payment_method`, undefined, undefined, true);
     }
     const body = new URLSearchParams({ amount: String(a.total_cents), currency: "usd", customer: a.customer_id, payment_method: a.payment_method_id,
       off_session: "true", confirm: "true", "payment_method_types[0]": "card", description: "camelRun auto top-up",
       "metadata[purpose]": "agent-runtime-credit", "metadata[credit]": String(a.credit_micros), "metadata[order]": a.id, "metadata[tenant]": tenantId,
       "metadata[source]": "auto_top_up", "expand[]": "payment_method", ...(a.email && { receipt_email: a.email }) });
-    return stripeRequest(this.env, "payment_intents", body, key, true);
+    return this.attemptRequest(a, "payment_intents", body, key, true);
   }
 
   private async authenticationRequired(a: Attempt, pi: StripeObject, resolution?: Resolution) {
@@ -1110,6 +1204,13 @@ export class TenantBilling {
           await this.authenticationRequired(a, pi);
           return;
         }
+        if (a.confirm_number && (pi.status === "requires_confirmation" ||
+            (pi.status === "requires_payment_method" && (!error || (code === "processing_error" && !decline))))) {
+          if (Date.now() >= a.created_at + REVIEW_AGE || a.status === "needs_review") {
+            await this.pause(a, "needs_review", code, decline, id, { poll: true });
+          } else await this.retry(a, POLL_INTERVAL, "pending", { lookup: true });
+          return;
+        }
         if (pi.status === "requires_payment_method" && error) {
           await this.reconciledDecline(a, pi);
           return;
@@ -1117,11 +1218,11 @@ export class TenantBilling {
         if (pi.status !== "canceled") {
           // A read-only alarm can observe settlement but cannot cancel. Keep the attempt blocking.
           if (!this.available()) {
-            if (Date.now() >= a.created_at + REVIEW_AGE) await this.pause(a, "needs_review", code, decline, id);
+            if (Date.now() >= a.created_at + REVIEW_AGE) await this.pause(a, "needs_review", code, decline, id, { poll: true });
             else await this.retry(a, 5 * 60_000, "processing", { pi: id, confirm: 0 });
             return;
           }
-          await this.cancelAndVerify(pi.id);
+          await this.cancelAndVerify(a, pi.id);
         }
         this.storage.transactionSync(() => {
           const updated = this.sql.exec(`UPDATE auto_top_up_attempts SET status='cancelled',poll_review=0,lease_until=0,updated_at=?
@@ -1174,34 +1275,37 @@ export class TenantBilling {
       const due = Math.max(a.lease_until, a.next_try_at);
       const pending = this.pendingUntil();
       if (due > now) return { next: Math.min(due, pending ?? due) };
-      if (pending !== undefined && (!a.payment_intent || a.confirm_number)) {
+      if (pending !== undefined && (!a.payment_intent || a.confirm_number) && now < a.created_at + CREATE_WINDOW) {
         // Preserve the Stripe retry deadline. Releasing the last hold restores it in the same transaction.
-        this.sql.exec("UPDATE auto_top_up_attempts SET held_retry_at=COALESCE(held_retry_at,next_try_at),next_try_at=? WHERE id=?", pending, a.id);
-        return { next: pending };
+        const until = Math.min(pending, a.created_at + CREATE_WINDOW);
+        this.sql.exec("UPDATE auto_top_up_attempts SET held_retry_at=COALESCE(held_retry_at,next_try_at),next_try_at=? WHERE id=?", until, a.id);
+        return { next: until };
       }
       const p = this.account.profile(), s = this.settings();
       const stopCreates = now >= a.created_at + CREATE_WINDOW;
       const expired = now >= a.created_at + REVIEW_AGE;
-      const fitsCap = remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd, this.monthAutoCredit(a.id), a.credit_micros / 1e6) > 0;
+      const month = this.monthAutoCredit(a.id);
+      const fitsCap = remainingTopUps(p.monthlyCapUsd, this.account.spend(), p.balanceUsd + month.outstanding, month.total, a.credit_micros / 1e6) > 0;
       const eligible = this.available(p) && s.enabled && !s.paused_reason && p.monthlyCapUsd > 0 &&
         belowThreshold(p.balanceUsd, s.threshold_cents) && s.amount_cents! * 10000 === a.credit_micros &&
-        (fitsCap || (sentToStripe(a) && a.first_cap_usd !== null && p.monthlyCapUsd < a.first_cap_usd)) &&
-        this.card()?.payment_method_id === a.payment_method_id && !this.account.suspended() && !this.unidentifiedDispute();
+        fitsCap && !this.cardActionRequired() &&
+        this.card()?.payment_method_id === a.payment_method_id && !this.account.suspended() && !this.unidentifiedDispute() && !this.unresolved() && !this.awaitingRefundReceipt();
       if (!sentToStripe(a) && (!eligible || stopCreates)) {
         this.sql.exec("UPDATE auto_top_up_attempts SET status='cancelled',failure_code=?,updated_at=? WHERE id=?", fitsCap ? null : "cap_lowered", now, a.id);
         return { next: this.trigger() };
       }
       const lastCreate = a.last_create_at ?? a.updated_at;
-      const lookup = !a.payment_intent && sentToStripe(a) && (!!a.lookup_only || !eligible || stopCreates);
-      if (lookup && !a.lookup_only) this.sql.exec("UPDATE auto_top_up_attempts SET lookup_only=1 WHERE id=?", a.id);
+      const canConfirm = !!eligible && !stopCreates && a.status !== "needs_review";
+      const lookup = !a.payment_intent && !canConfirm;
       if (lookup && !expired && now - lastCreate < 120_000) {
-        this.sql.exec("UPDATE auto_top_up_attempts SET next_try_at=? WHERE id=?", lastCreate + 120_000, a.id);
-        return { next: lastCreate + 120_000 };
+        const due = Math.min(lastCreate + 120_000, a.created_at + REVIEW_AGE);
+        this.sql.exec("UPDATE auto_top_up_attempts SET lookup_only=1,next_try_at=? WHERE id=?", due, a.id);
+        return { next: due };
       }
       const createAt = !a.payment_intent && !lookup ? now : a.last_create_at;
-      this.sql.exec(`UPDATE auto_top_up_attempts SET status=?,tries=tries+1,lease_until=?,updated_at=?,last_create_at=?,first_cap_usd=COALESCE(first_cap_usd,?) WHERE id=?`,
-        a.poll_review ? "needs_review" : "processing", now + 60_000, now, createAt, p.monthlyCapUsd, a.id);
-      return { attempt: { ...a, tries: a.tries + 1, last_create_at: createAt }, tenantId: p.id, canConfirm: !!eligible && !expired && !a.lookup_only && !lookup, lookup };
+      this.sql.exec(`UPDATE auto_top_up_attempts SET status=?,tries=tries+1,lease_until=?,updated_at=?,last_create_at=?,first_cap_usd=COALESCE(first_cap_usd,?),lookup_only=? WHERE id=?`,
+        a.poll_review ? "needs_review" : "processing", now + 60_000, now, createAt, p.monthlyCapUsd, Number(!canConfirm), a.id);
+      return { attempt: { ...a, tries: a.tries + 1, last_create_at: createAt }, tenantId: p.id, canConfirm, lookup };
     });
     if (!claim.attempt) {
       if (claim.next !== undefined) await this.account.alarm(claim.next);
@@ -1214,20 +1318,15 @@ export class TenantBilling {
   private async runAttempt(a: Attempt, tenantId: string, canConfirm: boolean, lookup: boolean) {
     try {
       if (lookup) {
-        const lookupAt = Date.now();
         const pi = await this.lookup(a);
         if (!pi) {
-          if (lookupAt < releaseAt(a)) {
-            await this.backoff(a, true);
-          } else {
-            this.storage.transactionSync(() => this.sql.exec(`UPDATE auto_top_up_attempts SET status='cancelled',failure_code='not_created',lease_until=0,updated_at=?
-              WHERE id=? AND tries=? AND ${OPEN}`, Date.now(), a.id, a.tries));
-            await this.check();
-          }
+          if (Date.now() >= a.created_at + REVIEW_AGE || a.status === "needs_review") {
+            await this.pause(a, "needs_review", null, null, null, { poll: true });
+          } else await this.backoff(a, true);
           return;
         }
         const adopted = this.storage.transactionSync(() => {
-          const updated = this.sql.exec(`UPDATE auto_top_up_attempts SET payment_intent=? WHERE id=? AND tries=? AND ${OPEN}`, pi.id, a.id, a.tries);
+          const updated = this.sql.exec(`UPDATE auto_top_up_attempts SET payment_intent=? WHERE id=? AND tries=? AND (${OPEN} OR status='needs_review')`, pi.id, a.id, a.tries);
           if (updated.rowsWritten) this.stopForPendingReversal(pi.id);
           return updated.rowsWritten;
         });
@@ -1238,11 +1337,10 @@ export class TenantBilling {
         await this.handleResult(a, await this.stripeAttempt(a, tenantId, canConfirm), canConfirm);
       }
     } catch {
-      if (Date.now() >= a.created_at + REVIEW_AGE && (lookup || a.payment_intent)) {
-        const polling = !!a.poll_review || (a.status === "processing" && !!a.payment_intent && !a.confirm_number);
-        await this.pause(a, "needs_review", null, null, a.payment_intent, { poll: polling });
+      if (Date.now() >= a.created_at + REVIEW_AGE || a.status === "needs_review") {
+        await this.pause(a, "needs_review", null, null, a.payment_intent, { poll: true });
       } else {
-        await this.backoff(a, lookup);
+        await this.backoff(a, lookup || !canConfirm);
       }
     }
   }

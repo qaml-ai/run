@@ -118,6 +118,22 @@ describe("@camelai/run against the v2 API stub", () => {
   });
 });
 
+it("billing.update preserves the typed confirmation effect", async () => {
+  const effect = { message: "Confirm the change.", monthCreditUsd: 10,
+    monthlyCap: { fromUsd: 100, toUsd: 5, direction: "lower", monthSpendUsd: 4, trailingDailyUsd: 1,
+      roomUsd: 1, blocksNow: false, blocksInDays: 1, resetsAt: "2027-01-01T00:00:00Z" },
+    inProgressTopUp: { amountUsd: 10, chargeUsd: 10.55 } };
+  const client = new CamelRun({ apiKey: "fixture", fetch: async () =>
+    Response.json({ error: { code: "confirmation_required", message: effect.message }, effect }, { status: 409 }) });
+  await assert.rejects(client.billing.update({ monthlyCapUsd: 5 }), (err: unknown) => {
+    assert.ok(err instanceof CamelRunError);
+    assert.equal(err.status, 409);
+    assert.equal(err.code, "confirmation_required");
+    assert.deepEqual(err.effect, effect);
+    return true;
+  });
+});
+
 it("requests only the supplied billing page options and preserves the activity fields", async () => {
   const requests: string[] = [];
   const entry = { id: "row", refId: "run", amountUsd: -1, kind: "usage", note: "Agent bot (agt_1)",

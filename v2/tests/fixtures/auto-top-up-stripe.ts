@@ -6,9 +6,10 @@ import type { Env } from "../../worker/src/types.ts";
 
 type Json = Record<string, any>;
 const sessions = new Map<string, Json>(), intents = new Map<string, Json>();
+const lateIntents = new Map<string, Json>();
 const charges = new Map<string, Json>();
 const customers = new Set<string>();
-const cache = new Map<string, { signature: string; response: Promise<{ status: number; body: string }> }>();
+const cache = new Map<string, { signature: string; response: Promise<{ status: number; body: string; headers: Record<string, string> }> }>();
 const faults = new Map<string, Json[]>();
 const networkFailure = () => new Response(null, { headers: { "x-fixture-network-error": "1" } });
 const requests: { path: string; key: string | null; params: Record<string,string>; method: string }[] = [];
@@ -63,6 +64,13 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       if (fingerprint) (saved.setup_intent ?? saved.payment_intent).payment_method.card.fingerprint = fingerprint;
       return Response.json({});
     }
+    if (path === "/_lateIntent") {
+      const { order } = await request.json() as Json;
+      const pi = lateIntents.get(order)!;
+      intents.set(pi.id, pi);
+      lateIntents.delete(order);
+      return Response.json(pi);
+    }
     if (path === "/_intent") {
       const { intent, status, error } = await request.json() as Json;
       const pi = intents.get(intent)!;
@@ -74,6 +82,7 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       const pi = intents.get(intent)!;
       const charge = { id: id("ch"), payment_intent: pi.id, payment_method_details: { card: pi.payment_method.card } };
       charges.set(charge.id, charge);
+      pi.latest_charge = charge.id;
       pi.payment_method = null;
       return Response.json(charge);
     }
@@ -85,8 +94,8 @@ export class StripeServer extends WorkerEntrypoint<Env> {
     const cached = key && cache.get(key);
     if (cached) {
       if (cached.signature !== signature) return Response.json({ error: { type: "idempotency_error" } }, { status: 400 });
-      const { body, status } = await cached.response;
-      return new Response(body, { status });
+      const { body, status, headers } = await cached.response;
+      return new Response(body, { status, headers });
     }
     const outcome = faults.get(path + url.search)?.shift() ??
       ((path.startsWith("/v1/payment_intents")) ? outcomes.shift() : undefined) ?? {};
@@ -170,6 +179,11 @@ export class StripeServer extends WorkerEntrypoint<Env> {
             payment_method: { type: "card", id: params.payment_method, card: { ...card, exp_month: 10, exp_year: 2033 } } });
         }
         const pi = intents.get(piId)!;
+        if (create && outcome.late) {
+          lateIntents.set(metadata.order, pi);
+          intents.delete(pi.id);
+          return Response.json({}, { status: 500 });
+        }
 
         if (outcome.http) return Response.json({}, { status: outcome.http });
         if (request.method === "GET") return Response.json(url.search ? pi : { ...pi, payment_method: pi.payment_method?.id ?? null });
@@ -193,9 +207,13 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       }
       throw new Error("Unexpected fixture request");
     };
-    const response = execute().then(async r => ({ status: r.status, body: await r.text() }));
+    const response = execute().then(async r => {
+      const headers = new Headers(r.headers);
+      if (r.status >= 500) headers.set("Request-Id", outcome.requestId ?? id("req"));
+      return { status: r.status, body: await r.text(), headers: Object.fromEntries(headers) };
+    });
     if (key && request.method === "POST") cache.set(key, { signature, response });
     const result = await response;
-    return outcome.network ? networkFailure() : new Response(result.body, { status: result.status });
+    return outcome.network ? networkFailure() : new Response(result.body, { status: result.status, headers: result.headers });
   }
 }

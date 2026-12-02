@@ -86,7 +86,7 @@ Standard error envelope:
     `card` is null or `{ brand, last4, expMonth, expYear }`. `remainingThisMonth: { topUps, chargeUsd }`
     gives the maximum additional automatic purchases and their total price. `monthCreditUsd` counts credit, excluding fees,
     for receipts this UTC month and all outstanding attempts, including those awaiting review.
-    In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, plus the 5.5% fee on each top-up. A top-up counts in the month its credit lands, and one still in progress counts against the current month. It charges only while the cap leaves spend room that your credit doesn't cover. One exception: if you lower the cap while a charge is already with Stripe, that charge can't be recalled. It still lands and counts toward the month, even if that takes the month past the lower cap.
+    In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, plus the 5.5% fee on each top-up. A top-up counts in the month its credit lands, and one still in progress counts against the current month. It charges only while the cap leaves spend room that your credit doesn't cover. Lowering the cap never takes back what already happened: credit already added this month stays, and a charge Stripe has already accepted still lands. Either can leave the month above the lower cap; auto top-up then charges nothing more this month.
     Each additional purchase must fit in full.
   - While charging, `charging: { amountUsd, chargeUsd, since, sentToStripe }`. `sentToStripe` is true once the first request has been claimed for dispatch. After a charge,
     `lastCharge: { at, amountUsd, chargeUsd, status: "succeeded" | "failed" }`. While paused, `pausedAt` and
@@ -109,8 +109,9 @@ Standard error envelope:
     maximum remaining after a raise. When the change starts immediate purchases, `effect.chargesNow: { topUps, chargeUsd }`
     quotes the whole chain, including fees. `effect.chargesNowUsd` gives the same total. The amount must be at least the threshold, so one fall below the threshold makes one charge. Another follows only if credit is still below the threshold when the first lands, which means spending took credit more than (amount − threshold) below $0: in one settlement, or while the charge was in flight. The monthly cap bounds every charge. Enabling, resuming, raising the threshold above the
     balance or restoring cap headroom can start a chain. A positive cap clears a `no_cap` pause.
-    A lower while a charge is with Stripe needs confirmation. `effect.inProgressTopUp: { amountUsd, chargeUsd }` gives that attempt’s amounts.
+    On a lower, `effect.monthCreditUsd` gives the same monthly automatic credit as GET. A lower while a charge is with Stripe needs confirmation. `effect.inProgressTopUp: { amountUsd, chargeUsd }` gives that attempt’s amounts.
     Send the same patch with `confirm: true` to apply it against current spend.
+  - A card paused for authentication, expiry or a missing card requires cardholder action, including after disabling and re-enabling. PATCH returns `409 card_action_required`: "Confirm this card or save a new one before turning auto top-up back on (Settings › Billing in the console)."
   - Errors include `400 invalid_request`, `400 cap_above_self_serve_max`, `403 console_required`,
     `409 cap_managed_by_camelrun`, `409 card_required`, `409 monthly_cap_required` and `409 auto_top_up_unavailable`.
 - `POST /v2/billing/card` (console sign-in, billing:write) takes `{ autoTopUp?: { thresholdUsd?, amountUsd? }, confirm? }`
@@ -143,19 +144,20 @@ Standard error envelope:
 - An opened or lost dispute on any purchase forgets the saved card for that Stripe mode and turns auto top-up off
   with `offReason: "dispute"`. With the flag on, the webhook records the disputed purchase. If the account has ever started saving a card, fingerprint lookup failures return 502 after stopping charges. Other accounts resolve the fingerprint before their first card order. An unavailable lookup then returns `503 stripe_unavailable`.
   Redelivery removes an active card with the disputed fingerprint. A replacement must have a different fingerprint.
-- An ambiguous create blocks replacement attempts. While eligible, the alarm retries with the same idempotency key.
-  Once ineligible or 22 hours old, it lists the customer's PaymentIntents and matches `metadata.order` to the attempt.
-  An empty lookup releases the attempt as `not_created` only at least 23 hours after creation and 30 minutes after the last create request. A lookup failure at that point results in `needs_review`. An unsent attempt can be cancelled immediately.
-- `POST /v2/admin/ops/auto-top-up/resolve` (admin) takes `{ tenantId, attemptId, reason }` and the operator's
+- An ambiguous create or reconfirm blocks replacement attempts. Each retry must fit the current cap and use the same
+  card and idempotency key. While ineligible or after 22 hours, the alarm retrieves the known PaymentIntent or lists
+  the customer's PaymentIntents and matches `metadata.order`. Restoring eligibility before 22 hours permits same-key retries.
+  At 23 hours an unknown outcome enters `needs_review`. Empty or failed lookups keep the reservation, and polling continues. An unsent attempt can be cancelled immediately.
+- `POST /v2/admin/ops/auto-top-up/resolve` (admin) takes `{ tenantId, attemptId, reason, outcome?: "not_created" }` and the operator's
   `X-Ops-Viewer` header. It credits a succeeded match once. At 23 hours, a processing intent or one awaiting capture pauses for review
   and alerts ops once. Polling continues until settlement. Processing returns `409 auto_top_up_attempt_processing`.
   A recorded decline closes as failed with its card pause and a best-effort cancellation.
   A lookup returning `requires_action` records the authentication pause and cancels best effort.
   For `requires_capture`, `requires_payment_method` without a decline or `requires_confirmation`,
   it requests cancellation and closes the attempt as failed only after Stripe confirms `canceled`. An already canceled
-  intent closes immediately. A cancellation failure returns 502 and leaves the pause in place. An empty lookup before
+  intent closes immediately. A cancellation failure returns 502 and leaves the pause in place. For an explicit `not_created` outcome, an empty lookup before
   the later of creation + 23 hours and the last create request + 30 minutes returns `409 auto_top_up_attempt_too_new` with the ISO retry time. A later empty lookup cancels
-  the attempt. Resolution clears the review pause and
+  the attempt only with that explicit outcome. Otherwise the attempt stays in review. A matching PaymentIntent always wins. Resolution clears the review pause and
   audits `auto_top_up_resolve`. The response includes `result: { attemptId, status, paymentIntent }`. A terminal
   attempt returns its recorded outcome. An open attempt returns `409 attempt_open`. An unknown ID returns
   `404 attempt_not_found`.

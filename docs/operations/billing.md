@@ -77,8 +77,8 @@ confirmation too. An operator manages cap removal, higher caps, internal account
 A person can save a card in Stripe Checkout, either on its own or with a credit purchase. When enabled, auto top-up
 buys $5–$1,000 of credit if the balance falls below the $1–$1,000 threshold. The total includes the same 5.5% fee
 as a manual purchase. Stripe receives the cardholder's email for the receipt.
-In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, plus the 5.5% fee on each top-up. A top-up counts in the month its credit lands, and one still in progress counts against the current month. It charges only while the cap leaves spend room that your credit doesn't cover. One exception: if you lower the cap while a charge is already with Stripe, that charge can't be recalled. It still lands and counts toward the month, even if that takes the month past the lower cap.
-With `D = cap − month-to-date spend − balance`,
+In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, plus the 5.5% fee on each top-up. A top-up counts in the month its credit lands, and one still in progress counts against the current month. It charges only while the cap leaves spend room that your credit doesn't cover. Lowering the cap never takes back what already happened: credit already added this month stays, and a charge Stripe has already accepted still lands. Either can leave the month above the lower cap; auto top-up then charges nothing more this month.
+With `D = max(0, cap − month-to-date spend − balance − outstanding automatic credit without a receipt)`,
 the remaining count is the smaller of `ceil(D / amount)` and the number of whole top-ups that still fit in the monthly cap.
 It is zero once spend reaches the cap. A capped account under its threshold checks again at 00:00 UTC on the first of the month.
 An active run keeps its starting credit clamp (V2-L25).
@@ -95,7 +95,7 @@ A replacement clears a card pause after the last outstanding purchase is credite
 | --- | --- |
 | Paid | The alarm or signed webhook credits the account once by `stripe:<pi>`. |
 | Processing or awaiting capture | Poll the same PaymentIntent every five minutes. At 23 hours, pause for review and alert ops once. Polling continues and settlement clears the review pause. |
-| Network failure, 429 or 5xx | Back off at 30 seconds, 2, 10 and 30 minutes, then hourly. While still eligible and under 22 hours old, retry with the same key. After that, list the customer's PaymentIntents and adopt a matching order. An empty list keeps the attempt open until a lookup at least 23 hours after creation and 30 minutes after the last create request also finds nothing. Then close it as `not_created`. A failed lookup at that deadline pauses it for review. |
+| Network failure, 429 or 5xx | Back off at 30 seconds, 2, 10 and 30 minutes, then hourly. While still eligible and under 22 hours old, retry with the same key. When a retry would exceed the current cap, or after 22 hours, retrieve the known PaymentIntent or list the customer's intents and adopt a matching order. At 23 hours an unknown outcome pauses for review. Lookups continue while awaiting a definitive result. |
 | Processing error without a decline code | Confirm the same intent after 1 and 10 minutes. A further failure pauses automatic purchases. |
 | Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. The cardholder can resume or replace the card. |
 | Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
@@ -108,7 +108,9 @@ For `needs_review`, find the tenant and attempt in `auto_top_up_reconcile_requir
 Inspect the customer, order metadata and amount in Stripe. Send
 `POST /v2/admin/ops/auto-top-up/resolve` with admin credentials, your identity in `X-Ops-Viewer`, and
 `{ tenantId, attemptId, reason }`. The resolver retrieves a known PaymentIntent or lists the customer's intents
-and matches the order. Use the result to decide when to retry.
+and matches the order. Include `outcome: "not_created"` to authorize closing an empty lookup.
+
+An attempt whose outcome is unknown is never released automatically: after a Stripe server error, Stripe can still create the PaymentIntent later. Resolve it as `not_created` only once Stripe confirms no PaymentIntent exists for the order: search the Dashboard for its `metadata[order]`, and for a server error ask Stripe support about the request id in the alert. A PaymentIntent found by the lookup always wins.
 
 | Stripe result | Operator resolution |
 | --- | --- |
@@ -119,7 +121,7 @@ and matches the order. Use the result to decide when to retry.
 | Authentication required | Keep the authentication pause and cancel best effort. Confirm card recovers the account. |
 | Requires a payment method without a decline, or confirmation | Cancel in Stripe. Only a confirmed `canceled` result closes the attempt as failed. A cancellation error returns 502 and keeps the review open. |
 | Already canceled | Close the attempt as failed. |
-| Empty lookup | Until both deadlines pass (creation + 23 hours and last create request + 30 minutes), `409 auto_top_up_attempt_too_new` gives the UTC retry time. At or after that time, a complete empty lookup closes the attempt as cancelled with `not_created`. |
+| Empty lookup | For an explicit `not_created` outcome before both deadlines pass (creation + 23 hours and last create request + 30 minutes), `409 auto_top_up_attempt_too_new` gives the UTC retry time. After both deadlines, a fresh empty lookup with the explicit operator outcome closes the attempt as cancelled. Without that outcome, the attempt stays in review. |
 
 Resolution clears the review pause, applies any decline pause and records the outcome, actor and reason in `ops_audit` under
 `auto_top_up_resolve`. Retry after a Stripe error. Never insert a manual credit to resolve a review.

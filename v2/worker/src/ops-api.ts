@@ -2265,16 +2265,17 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   app.post("/v2/admin/ops/auto-top-up/resolve", async (c) => {
     if (c.env.STRIPE_AUTO_TOP_UP !== "on") return c.notFound();
     requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; attemptId?: unknown; reason?: unknown };
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; attemptId?: unknown; outcome?: unknown; reason?: unknown };
     const tenantId = operatorTenantId(body?.tenantId);
     if (typeof body.attemptId !== "string" || !body.attemptId.trim()) throw new ApiError(400, "invalid_request", "Give an auto top-up attempt ID.");
     if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
+    if (body.outcome !== undefined && body.outcome !== "not_created") throw new ApiError(400, "invalid_request", "The only supported outcome is not_created.");
     const actor = c.req.header("x-ops-viewer")?.trim();
     if (!actor) throw new ApiError(400, "invalid_request", "Supply X-Ops-Viewer.");
     const tenant = getTenantStub(c.env, tenantId);
     if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const result = await tenant.resolveAutoTopUpAttempt({ attemptId: body.attemptId.trim(), actor, reason: body.reason.trim() })
-      .catch(error => billingRpcError(error, "resolveAutoTopUpAttempt"));
+    const result = await tenant.reconcileAutoTopUpAttempt({ attemptId: body.attemptId.trim(), actor, reason: body.reason.trim(), outcome: body.outcome })
+      .catch(error => billingRpcError(error, "reconcileAutoTopUpAttempt"));
     return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
   });
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { BillingFixture } from "./auto-top-up-worker.ts";
+import { CamelRun, CamelRunError } from "../../sdk/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 function midnight() {
@@ -49,7 +50,7 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     assert.equal((await a.get()).autoTopUp.charging.sentToStripe, true);
     const effect = f.error(await a.patch({ monthlyCapUsd: 5 }), 409, "confirmation_required").effect;
     assert.deepEqual(effect.inProgressTopUp, { amountUsd: 50, chargeUsd: 52.75 });
-    assert.equal(effect.message, "A top-up already in progress will still add $50.00 (a $52.75 charge).");
+    assert.equal(effect.message, "A $52.75 charge to add $50.00 is already under way and can't be stopped.");
     f.ok(await a.patch({ monthlyCapUsd: 5, confirm: true }));
     assert.equal((await a.get()).monthlyCapUsd, 5);
     const [sent] = await a.stub.attempts();
@@ -62,18 +63,6 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     assert.equal(paid.autoTopUp.monthCreditUsd, 50);
     assert.equal(paid.autoTopUp.remainingThisMonth.topUps, 0);
     assert.equal((await creates(f, a.id)).length, 1);
-
-    // A confirmed retry stays on its original PI after lowering. A lost create keeps its original key.
-    for (const outcome of [{ code: "processing_error" }, { networkBefore: true }]) {
-      const sent = await f.charge(setup);
-      await f.fake("_outcomes", [outcome]);
-      await sent.stub.tick();
-      f.ok(await sent.patch({ monthlyCapUsd: 5, confirm: true }));
-      await sent.stub.makeDue();
-      await sent.stub.tick();
-      assert.equal((await sent.get()).balanceUsd, 50);
-      assert.equal((await sent.stub.attempts()).length, 1);
-    }
 
     for (const cap of [5, 60]) {
       const b = await f.charge(setup);
@@ -93,6 +82,268 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     await operator.stub.tick();
     assert.equal((await operator.stub.attempts())[0].failure_code, "cap_lowered");
     assert.equal((await creates(f, operator.id)).length, 0);
+  },
+
+  async "Every create and reconfirm retry fits the current cap"(f) {
+    for (const outcome of [{ networkBefore: true }, { http: 429 }, { code: "processing_error" }]) {
+      const a = await f.charge({ amountUsd: 50, thresholdUsd: 10 });
+      await f.fake("_outcomes", [outcome]);
+      await a.stub.tick();
+      const [original] = await a.stub.attempts();
+      const confirmPath = `/v1/payment_intents/${original.payment_intent}/confirm`;
+      if (original.payment_intent) {
+        await f.fake("_outcomes", [{ networkBefore: true }]);
+        await a.stub.makeDue();
+        await a.stub.tick();
+      }
+      f.ok(await a.patch({ monthlyCapUsd: 5, confirm: true }));
+      const before = (await f.state()).requests.length;
+      await a.stub.makeDue(120_000);
+      await a.stub.tick();
+      const reads = (await f.state()).requests.slice(before);
+      assert.equal(reads.length, 1);
+      assert.equal(reads[0].method, "GET");
+      assert.equal((await a.get()).balanceUsd, 0);
+      assert.equal((await a.stub.attempts())[0].status, "pending");
+      f.ok(await a.patch({ monthlyCapUsd: 100, confirm: true }));
+      await a.stub.makeDue();
+      await a.stub.tick();
+      assert.equal((await a.get()).balanceUsd, 50);
+      const retries = original.payment_intent ? await f.calls(confirmPath) : await creates(f, a.id);
+      assert.equal(retries.length, 2);
+      assert.equal(retries[0].key, retries[1].key);
+      assert.equal((await a.stub.attempts()).length, 1);
+    }
+  },
+
+  async "An unknown reconfirm observes both the cap and the 22-hour retry window"(f) {
+    const a = await f.charge();
+    await f.fake("_outcomes", [{ code: "processing_error" }, { http: 500, requestId: "req_confirm" }]);
+    await a.stub.tick();
+    await a.stub.makeDue();
+    await a.stub.tick();
+    const [attempt] = await a.stub.attempts();
+    const path = `/v1/payment_intents/${attempt.payment_intent}/confirm`;
+    assert.equal(attempt.stripe_request_id, "req_confirm");
+    f.ok(await a.patch({ monthlyCapUsd: 5, confirm: true }));
+    await a.stub.makeDue();
+    await a.stub.tick();
+    assert.equal((await f.calls(path)).length, 1);
+    f.ok(await a.patch({ monthlyCapUsd: 100, confirm: true }));
+    await a.stub.makeDue();
+    await a.stub.tick();
+    const confirms = await f.calls(path);
+    assert.equal(confirms.length, 2);
+    assert.equal(confirms[0].key, confirms[1].key);
+    await a.stub.makeDue(22 * hour);
+    await a.stub.tick();
+    assert.equal((await a.stub.attempts())[0].status, "pending");
+    await a.stub.makeDue(hour);
+    await a.stub.tick();
+    assert.equal((await a.get()).autoTopUp.pausedReason, "needs_review");
+    assert.equal((await f.calls(path)).length, 2);
+    await f.fake("_intent", { intent: attempt.payment_intent, status: "succeeded" });
+    await a.stub.makeDue();
+    await a.stub.tick();
+    assert.equal((await a.get()).balanceUsd, 10);
+    assert.equal((await a.stub.attempts()).length, 1);
+  },
+
+  async "Cached Stripe 500 stays in review until late settlement"(f) {
+    for (const via of ["lookup", "webhook", "operator"]) {
+      const a = await f.charge();
+      const [attempt] = await a.stub.attempts();
+      const requestId = "req_fixture_" + via;
+      await f.fake("_outcomes", [{ late: true, requestId }]);
+      for (const age of [0, 60_000, 22 * hour, hour, hour]) {
+        await a.stub.makeDue(age);
+        await a.stub.tick();
+      }
+      const review = await a.stub.attempts();
+      assert.equal(review.length, 1);
+      assert.equal(review[0].stripe_request_id, requestId);
+      assert.equal(review[0].status, "needs_review");
+      assert.equal(review[0].poll_review, 1);
+      const page = await a.get();
+      assert.equal(page.autoTopUp.pausedReason, "needs_review");
+      assert.ok(!JSON.stringify(page).includes(requestId));
+      const alerts = (await f.state()).events.filter((e: { payload: { tenantId: string } }) => e.payload.tenantId === a.id);
+      assert.equal(alerts.length, 1);
+      assert.equal(alerts[0].payload.stripeRequestId, requestId);
+      const body = { tenantId: a.id, attemptId: attempt.id, reason: "Stripe incident follow-up" };
+      const empty = f.ok(await f.admin("ops/auto-top-up/resolve", "POST", body));
+      assert.equal(empty.result.status, "needs_review");
+      assert.equal((await a.stub.listOpsAudit()).filter(r => r.action === "auto_top_up_resolve").length, 0);
+      const pi = await f.fake("_lateIntent", { order: attempt.id });
+      if (via === "lookup") { await a.stub.makeDue(); await a.stub.tick(); }
+      if (via === "webhook") await f.post("payment_intent.succeeded", pi);
+      if (via === "operator") {
+        const found = f.ok(await f.admin("ops/auto-top-up/resolve", "POST", { ...body, outcome: "not_created" }));
+        assert.equal(found.result.status, "succeeded");
+      }
+      await f.post("payment_intent.succeeded", pi);
+      assert.equal((await a.get()).balanceUsd, 10);
+      assert.equal((await a.get()).autoTopUp.pausedReason, undefined);
+      assert.deepEqual((await a.stub.attempts()).map(row => row.status), ["succeeded"]);
+      const sent = await creates(f, a.id);
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0].key, sent[1].key);
+      assert.equal((await f.state()).intents.filter((p: {metadata: {tenant: string}}) => p.metadata.tenant === a.id).length, 1);
+    }
+  },
+
+  async "Operator resolution re-arms an eligible zero-balance account"(f) {
+    for (const found of [false, true]) {
+      const a = await f.charge();
+      await f.fake("_outcomes", [found ? { status: "processing" } : { notCreated: true }]);
+      await a.stub.tick();
+      await a.stub.makeDue(23 * hour);
+      await a.stub.tick();
+      const [attempt] = await a.stub.attempts();
+      if (found) await f.fake("_intent", { intent: attempt.payment_intent, status: "canceled" });
+      const body = { tenantId: a.id, attemptId: attempt.id, reason: "Stripe confirmed the outcome", outcome: "not_created" };
+      f.error(await f.admin("ops/auto-top-up/resolve", "POST", { ...body, outcome: "unknown" }), 400, "invalid_request");
+      const result = f.ok(await f.admin("ops/auto-top-up/resolve", "POST", body));
+      assert.equal(result.result.status, found ? "failed" : "cancelled");
+      const [resolved, next] = await a.stub.attempts();
+      if (!found) assert.equal(resolved.failure_code, "not_created");
+      assert.equal(next.status, "pending");
+      assert.ok(Number(await a.stub.job()) <= Date.now());
+      assert.equal((await a.get()).balanceUsd, 0);
+      assert.deepEqual((await a.stub.listOpsAudit()).filter(r => r.action === "auto_top_up_resolve").map(r => r.reason), [body.reason]);
+      await a.stub.tick();
+      assert.equal((await a.get()).balanceUsd, 10);
+    }
+  },
+
+  async "Automatic refund needs a refund-aware TenantDO"(f) {
+    const a = await f.charge();
+    await a.stub.tick();
+    const pi = (await f.state()).intents.at(-1);
+    const refund = { id: "re_legacy", currency: "usd", status: "succeeded", amount: 1055, payment_intent: pi.id };
+    const old = { ...f.env, TENANT_DO: f.env.LEGACY } as unknown as Env;
+    assert.equal((await f.deliver("refund.updated", refund, old)).status, 503);
+    assert.equal((await f.deliver("refund.updated", refund, { ...old, STRIPE_AUTO_TOP_UP: undefined })).status, 200);
+    const legacy = f.env.LEGACY.getByName(a.id) as unknown as { lastReversal(): Promise<unknown> };
+    assert.deepEqual(await legacy.lastReversal(), { paymentIntent: pi.id, refId: "stripe:refund:re_legacy", creditMicros: 10e6, totalCents: 1055, amountCents: 1055 });
+    await f.post("refund.updated", refund);
+    await f.post("refund.updated", refund);
+    assert.equal((await a.get()).balanceUsd, 0);
+    assert.equal((await a.get()).autoTopUp.offReason, "refund");
+  },
+
+  async "A pre-upgrade lost dispute blocks saving its card"(f) {
+    const a = await f.account();
+    f.ok(await a.billing("/checkout", "POST", { amountUsd: 10 }));
+    const session = (await f.state()).sessions.at(-1);
+    await f.post("checkout.session.completed", session);
+    const pi = session.payment_intent.id;
+    const snapshot = await f.fake("_chargeSnapshot", { intent: pi });
+    await a.stub.gate(false);
+    await a.stub.reverseStripeCredit({ paymentIntent: pi, refId: "stripe:dispute:dp_preupgrade",
+      creditMicros: 10e6, totalCents: 1055, amountCents: 1055 });
+    await a.stub.gate(true);
+    await assert.rejects(a.stub.reserveStripePaymentCheckout({ requestId: crypto.randomUUID(), creditMicros: 10e6, live: false, billingUrl: "https://billing.test/" }));
+    await faults(f, "/v1/charges/" + snapshot.id, { http: 403 });
+    f.error(await a.billing("/card", "POST", {}), 503, "stripe_unavailable");
+    assert.equal((await f.state()).sessions.length, 1);
+    const setup = await a.setup(settings);
+    await f.fake("_session", { session: setup.id, fingerprint: snapshot.payment_method_details.card.fingerprint });
+    f.error(await a.sync(setup), 409, "card_disputed");
+    assert.equal((await a.get()).autoTopUp.card, null);
+    assert.equal((await a.stub.attempts()).length, 0);
+  },
+
+  async "Cardholder action survives PATCH off and on and same-card setup"(f) {
+    for (const code of ["authentication_required", "expired_card", "resource_missing"]) {
+      const a = await f.charge();
+      const original = (await f.state()).sessions.at(-1).setup_intent.payment_method.card.fingerprint;
+      await f.fake("_outcomes", [{ code }]);
+      await a.stub.tick();
+      const enable = () => a.patch({ autoTopUp: { enabled: true }, confirm: true });
+      assert.equal(f.error(await enable(), 409, "card_action_required").error.message,
+        "Confirm this card or save a new one before turning auto top-up back on (Settings › Billing in the console).");
+      f.ok(await a.patch({ autoTopUp: { enabled: false } }));
+      f.error(await enable(), 409, "card_action_required");
+      const same = await a.setup(settings);
+      await f.fake("_session", { session: same.id, fingerprint: original });
+      f.ok(await a.sync(same));
+      f.error(await enable(), 409, "card_action_required");
+      await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, 1);
+      f.ok(await a.sync(await a.setup(settings)));
+      await a.stub.tick();
+      assert.equal((await a.get()).balanceUsd, 10);
+    }
+  },
+
+  async "An early refund stops the account only once"(f) {
+    for (const legacy of [false, true]) {
+      const a = await f.charge();
+      await f.fake("_outcomes", [{ network: true }]);
+      await a.stub.tick();
+      const pi = (await f.state()).intents.at(-1);
+      const refund = { id: "re_beforecredit", currency: "usd", status: "succeeded", amount: 1055, payment_intent: pi.id };
+      assert.equal((await f.deliver("refund.updated", refund)).status, 503);
+      assert.equal((await a.get()).autoTopUp.enabled, false);
+      if (legacy) await a.stub.legacyPendingRefund(pi.id);
+      f.ok(await a.patch({ autoTopUp: { enabled: true }, confirm: true }));
+      await f.post("payment_intent.succeeded", pi);
+      assert.equal((await a.get()).autoTopUp.enabled, true);
+      await f.post("refund.updated", refund);
+      await f.post("payment_intent.succeeded", pi);
+      assert.equal((await a.get()).autoTopUp.enabled, true);
+      assert.equal((await a.get()).balanceUsd, 0);
+    }
+  },
+
+  async "Lowering the cap reports automatic credit already received"(f) {
+    const a = await f.charge();
+    await a.stub.tick();
+    await a.settle(5);
+    const effect = f.error(await a.patch({ monthlyCapUsd: 5 }), 409, "confirmation_required").effect;
+    assert.equal(effect.monthCreditUsd, (await a.get()).autoTopUp.monthCreditUsd);
+    assert.equal(effect.monthCreditUsd, 10);
+    assert.equal(effect.inProgressTopUp, undefined);
+    f.ok(await a.patch({ monthlyCapUsd: 5, confirm: true }));
+    await a.stub.tick();
+    assert.equal((await a.get()).autoTopUp.remainingThisMonth.topUps, 0);
+    assert.equal((await creates(f, a.id)).length, 1);
+  },
+
+  async "GET and cap previews count outstanding credit once"(f) {
+    const a = await f.account();
+    await a.stub.addCredits({ refId: "opening", kind: "grant", amountUsd: 81 });
+    f.ok(await a.patch({ monthlyCapUsd: 99 }));
+    f.ok(await a.sync(await a.setup(settings)));
+    await a.settle(80);
+    await f.fake("_outcomes", [{ status: "processing" }]);
+    await a.stub.tick();
+    const raise = f.error(await a.patch({ monthlyCapUsd: 100 }), 409, "confirmation_required").effect;
+    assert.deepEqual(raise.autoTopUp, { maxTopUps: 1, maxChargeUsd: 10.55 });
+    f.ok(await a.patch({ monthlyCapUsd: 100, confirm: true }));
+    const get = await a.get();
+    assert.equal(get.balanceUsd, 1);
+    assert.equal(get.monthSpendUsd, 80);
+    assert.equal(get.autoTopUp.monthCreditUsd, 10);
+    assert.deepEqual(get.autoTopUp.remainingThisMonth, { topUps: 1, chargeUsd: 10.55 });
+  },
+
+  async "The SDK exposes the billing confirmation effect"(f) {
+    const a = await f.charge();
+    await f.fake("_outcomes", [{ status: "processing" }]);
+    await a.stub.tick();
+    const sdk = new CamelRun({ apiKey: a.token, baseUrl: "https://billing.test", fetch: async (_url, init) => {
+      const r = await a.patch(JSON.parse(String(init?.body)));
+      return Response.json(r.body, { status: r.status });
+    } });
+    await assert.rejects(sdk.billing.update({ monthlyCapUsd: 5 }), (err: unknown) => {
+      assert.ok(err instanceof CamelRunError);
+      assert.equal(err.code, "confirmation_required");
+      assert.deepEqual(err.effect?.inProgressTopUp, { amountUsd: 10, chargeUsd: 10.55 });
+      assert.equal(err.effect?.monthCreditUsd, 10);
+      return true;
+    });
   },
 
   async "Chaining and effective partial settings"(f) {
@@ -308,6 +559,7 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
 
   async "Lost create requiring authentication waits for Confirm card"(f) {
     const a = await f.charge();
+    const fingerprint = (await f.state()).sessions.at(-1).setup_intent.payment_method.card.fingerprint;
     await f.fake("_outcomes", [{ network: true, status: "requires_action" }]);
     await a.stub.tick();
     await a.stub.makeDue(22 * hour);
@@ -321,6 +573,7 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     assert.equal((await creates(f, a.id)).length, 1);
     f.ok(await a.billing("/checkout", "POST", { amountUsd: 10, saveCard: true }));
     const confirmation = (await f.state()).sessions.at(-1);
+    await f.fake("_session", { session: confirmation.id, fingerprint });
     f.ok(await a.sync(confirmation));
     assert.equal((await a.get()).autoTopUp.pausedReason, "authentication_required");
     await f.post("checkout.session.completed", confirmation);

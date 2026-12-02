@@ -116,6 +116,9 @@ export class TenantDO extends BaseTenantDO {
       this.ctx.storage.sql.exec("UPDATE tenant_profile SET balance_usd=balance_usd+? WHERE id=1", usd);
     });
   }
+  legacyPendingRefund(pi: string) {
+    this.ctx.storage.sql.exec("DELETE FROM stripe_pending_refunds WHERE payment_intent=?", pi);
+  }
   legacyReversal(pi: string) {
     this.ctx.storage.sql.exec("INSERT INTO stripe_credit_reversals VALUES(?,?,?)", "stripe:refund:re_rollback", pi, 1055);
   }
@@ -129,10 +132,10 @@ export class TenantDO extends BaseTenantDO {
   }
   legacySettings() { this.ctx.storage.sql.exec("UPDATE auto_top_up SET threshold_cents=2500,amount_cents=1000"); }
   previousBillingSchema() {
-    this.ctx.storage.sql.exec(`DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
+    this.ctx.storage.sql.exec(`DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
       DROP TABLE stripe_pending_purchases; DROP TABLE stripe_pending_reversals; ALTER TABLE stripe_cards DROP COLUMN order_created_at;
       ALTER TABLE stripe_cards DROP COLUMN fingerprint; ALTER TABLE auto_top_up_attempts DROP COLUMN last_create_at;
-      ALTER TABLE auto_top_up_attempts DROP COLUMN held_retry_at; ALTER TABLE auto_top_up_attempts DROP COLUMN first_cap_usd;
+      ALTER TABLE auto_top_up_attempts DROP COLUMN stripe_request_id; ALTER TABLE auto_top_up_attempts DROP COLUMN held_retry_at; ALTER TABLE auto_top_up_attempts DROP COLUMN first_cap_usd;
       ALTER TABLE auto_top_up_attempts DROP COLUMN poll_review; ALTER TABLE auto_top_up DROP COLUMN resume_after_pi; ALTER TABLE auto_top_up_attempts DROP COLUMN lookup_only;`);
   }
   disputeCount() { return this.ctx.storage.sql.exec("SELECT 1 FROM stripe_disputes").toArray().length; }
@@ -198,7 +201,13 @@ function billingFixture(env: FixtureEnv, ctx: ExecutionContext) {
     return a;
   };
   const deliver = (type: string, data: Json, bindings: Env = env) => app.fetch(signedEvent(type, data), bindings, ctx);
-  return { stub, route, account, ok, error, post, deliver, state, calls, charge, fake, env };
+  const admin = async (path: string, method: string, body?: Json) => {
+    const res = await app.fetch(new Request("https://billing.test/v2/admin/" + path, { method,
+      headers: { "x-admin-key": env.ADMIN_SECRET!, "x-ops-viewer": "billing-operator", "content-type": "application/json" },
+      ...(body && { body: JSON.stringify(body) }) }), env, ctx);
+    return { status: res.status, body: await res.json() as Json };
+  };
+  return { stub, route, admin, account, ok, error, post, deliver, state, calls, charge, fake, env };
 }
 export type BillingFixture = ReturnType<typeof billingFixture>;
 
@@ -206,7 +215,7 @@ export default {
   async test(_controller: unknown, env: FixtureEnv, ctx: ExecutionContext) {
     const fixture = billingFixture(env, ctx);
     if (env.BILLING_CASE) return reviewCases[env.BILLING_CASE](fixture);
-    const { stub, route, account, ok, error, post, state, calls, charge } = fixture;
+    const { stub, route, admin, account, ok, error, post, state, calls, charge } = fixture;
     const customerAccount = await account();
     const firstKey = (await customerAccount.stub.prepareStripeCustomer({ live: false })).createKey!;
     assert.equal((await customerAccount.stub.prepareStripeCustomer({ live: false })).createKey, firstKey);
@@ -218,12 +227,6 @@ export default {
       assert.equal(await customerAccount.stub.recordStripeCustomer({ live: false, createKey: secondKey, customerId }), "cus_first");
     }
 
-    const admin = async (path: string, method: string, body?: Json) => {
-      const res = await app.fetch(new Request("https://billing.test/v2/admin/" + path, { method,
-        headers: { "x-admin-key": env.ADMIN_SECRET!, "x-ops-viewer": "billing-operator", "content-type": "application/json" },
-        ...(body && { body: JSON.stringify(body) }) }), env, ctx);
-      return { status: res.status, body: await res.json() as Json };
-    };
     // Some older sign-ins have only the directory copy of the sealed key.
     const login = ok(await admin("console/oauth-login", "POST", { provider: "github", externalId: "473", login: "captest",
       emailVerified: true, email: "captest@example.test" }));
@@ -877,7 +880,7 @@ export default {
 
     // Operator reconciliation uses the same list. All terminal outcomes are audited once.
     const resolve = (tenantId: string, attemptId: string, reason = "Stripe incident follow-up") =>
-      admin("ops/auto-top-up/resolve", "POST", { tenantId, attemptId, reason });
+      admin("ops/auto-top-up/resolve", "POST", { tenantId, attemptId, reason, outcome: "not_created" });
     const [review] = await ambiguous.stub.attempts();
     error(await resolve(ambiguous.id, String(review.id), " "), 400, "invalid_request");
     error(await resolve(ambiguous.id, "unknown"), 404, "attempt_not_found");
@@ -956,11 +959,11 @@ export default {
       if (operator) {
         const young = error(await resolve(subject.id, String(attempt.id)), 409, "auto_top_up_attempt_too_new");
         assert.ok(young.error.message.includes(new Date(lateRequest + 1800000).toISOString()));
-      } else assert.equal((await subject.stub.attempts())[0].status, "pending");
+      } else assert.equal((await subject.stub.attempts())[0].status, "needs_review");
       await subject.stub.reviewLastCreate(String(attempt.id), lateRequest - 1800000);
       if (operator) ok(await resolve(subject.id, String(attempt.id)));
       else { await subject.stub.makeDue(); await subject.stub.tick(); }
-      assert.equal((await subject.stub.attempts())[0].failure_code, "not_created");
+      assert.equal((await subject.stub.attempts())[0].failure_code, operator ? "not_created" : null);
       assert.equal((await calls("/v1/payment_intents")).length, before);
     }
 
@@ -1030,7 +1033,7 @@ export default {
     assert.equal(closed.status, "failed");
     assert.equal((await calls(`/v1/payment_intents/${closed.paymentIntent}/cancel`)).length, 0);
 
-    // A withdrawn create remains blocking on empty lookups until 23 hours, even if charging is re-enabled.
+    // Re-enabling may retry the same key. Empty lookups keep the original reservation.
     const missing = await charge();
     await fake("_outcomes", [{ notCreated: true }]);
     await missing.stub.tick();
@@ -1053,9 +1056,9 @@ export default {
     await missing.stub.makeDue(23 * 3600000 - 600_000);
     await missing.stub.tick();
     const [absent] = await missing.stub.attempts();
-    assert.equal(absent.status, "cancelled");
-    assert.equal(absent.failure_code, "not_created");
-    assert.equal((await calls("/v1/payment_intents")).filter((r: Json) => r.params["metadata[order]"] === absent.id).length, 1);
+    assert.equal(absent.status, "needs_review");
+    assert.equal(absent.failure_code, null);
+    assert.equal((await calls("/v1/payment_intents")).filter((r: Json) => r.params["metadata[order]"] === absent.id).length, 2);
 
     // After a stop, adopt an ambiguous create found on the second page without issuing another create.
     const paged = await charge();

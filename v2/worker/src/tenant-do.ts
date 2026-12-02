@@ -684,7 +684,14 @@ export class TenantDO extends DurableObject<Env> {
     await this.billing().check();
     return result;
   }
-  async resolveAutoTopUpAttempt(input: Parameters<TenantBilling["resolve"]>[0]) { return this.billing().resolve(input); }
+  async recordAutoTopUpRefund(paymentIntent: string, refId: string, attemptId: string) {
+    if (this.env.STRIPE_AUTO_TOP_UP !== "on") throw billingError("billing_settings_unavailable");
+    this.ctx.storage.transactionSync(() => this.billing().refunded(paymentIntent, refId, attemptId));
+  }
+  async resolveAutoTopUpAttempt({ attemptId, actor, reason }: { attemptId: string; actor: string; reason: string }) {
+    return this.billing().resolve({ attemptId, actor, reason });
+  }
+  async reconcileAutoTopUpAttempt(input: Parameters<TenantBilling["resolve"]>[0]) { return this.billing().resolve(input); }
   async saveStripeCard(input: SavedCardInput) { return this.billing().save(input); }
   async hasSavedStripeSession(session: string, rejectDisputed?: boolean) { return this.billing().recorded(session, rejectDisputed); }
   async removeStripeCard(input: { live: boolean; actor: BillingActor }) { return this.billing().remove(input.live, input.actor); }
@@ -2899,17 +2906,18 @@ export class TenantDO extends DurableObject<Env> {
     const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
     if (!paid) {
       if (protect) this.ctx.storage.transactionSync(() => {
-        this.billing().pendingReversal(input.paymentIntent, dispute ? "dispute" : "refund");
+        this.billing().pendingReversal(input.paymentIntent, dispute ? "dispute" : "refund", input.refId);
         if (!dispute) this.billing().refunded(input.paymentIntent, input.refId, input.autoTopUpAttemptId);
       });
       throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
     }
+    let releasedRefund = false;
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
     this.ctx.storage.transactionSync(() => {
       if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
       const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
       if (protect && !dispute) this.billing().refunded(input.paymentIntent, input.refId, input.autoTopUpAttemptId);
-      if (protect) this.billing().reversalRecorded(input.paymentIntent);
+      if (protect) releasedRefund = this.billing().reversalRecorded(input.paymentIntent);
       if (existing) {
         if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
         return;
@@ -2923,7 +2931,7 @@ export class TenantDO extends DurableObject<Env> {
         randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
       sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
     });
-    if (dispute && input.fingerprint) await this.billing().check();
+    if (releasedRefund || (dispute && input.fingerprint)) await this.billing().check();
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
 

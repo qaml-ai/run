@@ -123,6 +123,7 @@ export interface BillingChangeEffect {
   autoTopUp?: { maxChargeUsd: number; maxTopUps: number };
   chargesNow?: { topUps: number; chargeUsd: number };
   chargesNowUsd?: number;
+  monthCreditUsd?: number;
   inProgressTopUp?: { amountUsd: number; chargeUsd: number };
   message: string;
 }
@@ -623,12 +624,14 @@ export class CamelRunError extends Error {
   readonly code: string;
   readonly status?: number;
   readonly run?: RunRecord<unknown>;
+  readonly effect?: BillingChangeEffect;
 
-  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; cause?: unknown }) {
+  constructor(message: string, options?: { code?: string; status?: number; run?: RunRecord<unknown>; effect?: BillingChangeEffect; cause?: unknown }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "CamelRunError";
     this.code = options?.code ?? "camelrun_error";
     this.status = options?.status;
     this.run = options?.run;
+    this.effect = options?.effect;
   }
 }

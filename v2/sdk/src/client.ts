@@ -4,7 +4,7 @@ import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
   CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
-  type ApiToken, type BillingControls, type BillingInfo, type BillingOptions, type BillingPatch, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
+  type ApiToken, type BillingChangeEffect, type BillingControls, type BillingInfo, type BillingOptions, type BillingPatch, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
@@ -61,11 +61,13 @@ function base64ToBytes(b64: string): Uint8Array {
 
 async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<never> {
   const raw = await res.text().catch(() => "");
+  let effect: BillingChangeEffect | undefined;
   let code = `http_${res.status}`;
   let message = raw || `Request to ${fallbackPath} failed with status ${res.status}`;
   if (raw) {
     try {
-      const parsed = JSON.parse(raw) as { error?: { code?: string; message?: string } | string; message?: string };
+      const parsed = JSON.parse(raw) as { effect?: BillingChangeEffect; error?: { code?: string; message?: string } | string; message?: string };
+      effect = parsed.effect;
       if (parsed.error && typeof parsed.error === "object") {
         if (parsed.error.code) code = parsed.error.code;
         if (parsed.error.message) message = parsed.error.message;
@@ -73,7 +75,7 @@ async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<
       else if (typeof parsed.message === "string") message = parsed.message;
     } catch {}
   }
-  throw new CamelRunError(message, { code, status: res.status });
+  throw new CamelRunError(message, { code, status: res.status, effect });
 }
 
 export class CamelRunAdmin {

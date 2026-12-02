@@ -23,7 +23,8 @@ export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCe
   return { creditMicros: cents * 10_000, totalCents: cents + feeCents, feeCents };
 }
 
-export async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string, returnCardErrors = false): Promise<StripeObject> {
+export async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string, returnCardErrors = false,
+  onServerError?: (requestId: string) => void): Promise<StripeObject> {
   const { key } = configured(env);
   // Never include Stripe's response body in an error: it can contain customer/card data.
   try {
@@ -40,6 +41,8 @@ export async function stripeRequest(env: StripeEnv, path: string, body?: URLSear
       signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) {
+      const requestId = response.headers.get("Request-Id");
+      if (response.status >= 500 && requestId) onServerError?.(requestId);
       if (returnCardErrors && response.status >= 400 && response.status < 500 && response.status !== 429) {
         const { error } = await response.json() as StripeObject;
         const missingCard = error?.code === "resource_missing" && (path.startsWith("checkout/sessions/") || path.startsWith("customers/") ||
