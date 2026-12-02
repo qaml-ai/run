@@ -209,7 +209,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     JSON.stringify({
       name: "cost-caching-test",
       main: fileURLToPath(new URL("./fixtures/cost-caching-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: adminKey,

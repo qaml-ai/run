@@ -117,7 +117,7 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
   writeFileSync(config, JSON.stringify({
     name: "channels-e2e",
     main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: ADMIN,

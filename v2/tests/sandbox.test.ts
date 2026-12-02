@@ -15,7 +15,7 @@ test("RemoteCodemodeSandbox enforces the deadline when JavaScript or a host tool
     JSON.stringify({
       name: "sandbox-remote-test",
       main: fileURLToPath(new URL("./fixtures/sandbox-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat"],
       durable_objects: {
         bindings: [{ name: "CODEMODE_SANDBOX", class_name: "CodemodeSandbox" }],

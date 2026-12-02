@@ -54,7 +54,7 @@ test("without email config, Telegram, Slack and http work and email is refused e
   writeFileSync(config, JSON.stringify({
     name: "channels-no-email",
     main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: ADMIN, VAULT_SECRET: "channels-no-email-vault-secret-32b!!", DEFAULT_MODEL: "mock/echo",

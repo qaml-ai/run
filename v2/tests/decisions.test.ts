@@ -145,7 +145,7 @@ test("POST /v2/decisions supports legacy, structured single, structured batch, n
     JSON.stringify({
       name: "decisions-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-24",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: adminKey,

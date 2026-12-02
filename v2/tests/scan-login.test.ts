@@ -35,7 +35,7 @@ test("scan login isolates its dedicated tenant and atomically commits a real con
   writeFileSync(config, JSON.stringify({
     name: "scan-login-test",
     main: fileURLToPath(new URL("./fixtures/scan-login-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: adminSecret,

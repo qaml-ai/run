@@ -14,7 +14,7 @@ test("channel storage migrates old rows, isolates atomic delivery claims and pro
   writeFileSync(config, JSON.stringify({
     name: "channel-storage-test",
     main: fileURLToPath(new URL("./fixtures/channel-storage-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { VAULT_SECRET: "channel-storage-test-vault" },
     durable_objects: { bindings: [

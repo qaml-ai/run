@@ -14,7 +14,7 @@ test("tenant-admin spend-limit CAS only changes the expected idle configuration"
   writeFileSync(config, JSON.stringify({
     name: "native-spend-limit-test",
     main: fileURLToPath(new URL("./fixtures/spend-limit-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: admin, VAULT_SECRET: "fixture-spend-vault-32-bytes-minimum", DEFAULT_MODEL: "mock/default" },
     durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],

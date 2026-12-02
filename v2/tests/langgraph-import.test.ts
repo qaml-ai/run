@@ -214,7 +214,7 @@ describe("POST /v2/import/langgraph", () => {
       JSON.stringify({
         name: "camelrun-langgraph-import-test",
         main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-03-24",
+        compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
           ADMIN_SECRET,

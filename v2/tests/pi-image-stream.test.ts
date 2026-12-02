@@ -385,7 +385,7 @@ test("AgentDO persists R2 image references, streams Pi requests, and preserves p
   writeFileSync(config, JSON.stringify({
     name: "camelrun-pi-image-stream-test",
     main: fileURLToPath(new URL("./fixtures/pi-image-stream-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: adminKey,

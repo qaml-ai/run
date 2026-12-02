@@ -45,7 +45,7 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
     JSON.stringify({
       name: "ops-api-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: ADMIN_KEY,

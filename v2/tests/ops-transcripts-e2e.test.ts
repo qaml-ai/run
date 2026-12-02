@@ -38,7 +38,7 @@ test("ops transcript reads one run of a real agent, audits it, redacts it and st
     workers: [{
       config: {
         name: "camelrun-worker-v2",
-        compatibilityDate: "2026-03-24",
+        compatibilityDate: "2026-11-05",
         compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
         manifest: { mainModule: "index.js", modules: loadDirModules(workerOut) },
         exports: {

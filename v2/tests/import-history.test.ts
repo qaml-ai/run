@@ -54,7 +54,7 @@ test("POST /v2/agents/:idOrKey/import-history seeds v1 chunks, preserves meta.v1
       {
         config: {
           name: "camelrun-worker-v2",
-          compatibilityDate: "2026-03-24",
+          compatibilityDate: "2026-11-05",
           compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
           manifest: {
             mainModule: "index.js",

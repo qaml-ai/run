@@ -21,7 +21,7 @@ test("infra credit lives in TenantDO SQLite: atomic with the ledger, idempotent 
   writeFileSync(config, JSON.stringify({
     name: "infra-credit-test",
     main: fileURLToPath(new URL("./fixtures/infra-credit-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false", ADMIN_SECRET: ADMIN_KEY, VAULT_SECRET: "fixture-infra-credit-vault-32-bytes!" },
     r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "test-media-bucket" }],

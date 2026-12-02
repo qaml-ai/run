@@ -25,7 +25,7 @@ test("platform reserves preserve metered usage, deduplicate charges and rolls ba
   writeFileSync(config, JSON.stringify({
     name: "credit-reserve-test",
     main: fileURLToPath(new URL("./fixtures/credit-reserve-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { BUILDER_CUTOVER_CREDIT_TENANT_ID: builder, APP_RUNTIME_CREDIT_TENANT_IDS: [chiridion, botCanary].join(",") },
     durable_objects: { bindings: [{ name: "TEST_TENANT", class_name: "CreditReserveTestTenant" }] },

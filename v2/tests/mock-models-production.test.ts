@@ -48,7 +48,7 @@ test("production runtime: mock/default runs for an operator-made account only", 
     workers: [{
       config: {
         name: "camelrun-worker-v2",
-        compatibilityDate: "2026-03-24",
+        compatibilityDate: "2026-11-05",
         compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
         manifest: { mainModule: "index.js", modules: loadDirModules(out) },
         exports: {

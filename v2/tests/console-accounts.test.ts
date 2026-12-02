@@ -17,7 +17,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
     JSON.stringify({
       name: "console-accounts-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false", OPS_INTERNAL_DOMAINS: "camelai.com,qaml.ai",
         ADMIN_SECRET: ADMIN_KEY,

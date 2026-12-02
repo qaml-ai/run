@@ -99,7 +99,7 @@ export default {
   const config = join(dir, "wrangler.json");
   const adminKey = "stripe-fixture-admin";
   writeFileSync(config, JSON.stringify({
-    name: "stripe-billing-test", main: wrapperPath, compatibility_date: "2026-03-01",
+    name: "stripe-billing-test", main: wrapperPath, compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: adminKey, VAULT_SECRET: "stripe-fixture-vault-secret-32b!!", STRIPE_MODE: "test",
       STRIPE_SECRET_KEY: "sk_test_stripe_billing_fixture", STRIPE_WEBHOOK_SECRET: signingSecret,

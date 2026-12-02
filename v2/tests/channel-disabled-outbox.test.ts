@@ -44,7 +44,7 @@ async function disabledChannel(t: TestContext, { revokeFirstSend = false, onSend
   writeFileSync(config, JSON.stringify({
     name: "channel-disabled-outbox",
     main: fileURLToPath(new URL("./fixtures/webhook-events-and-channel-fixes-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault", CHANNEL_TELEGRAM_API_URL: `http://127.0.0.1:${port}` },
     durable_objects: { bindings: [

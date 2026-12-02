@@ -96,7 +96,7 @@ describe("human input lifecycle: supersede, abort, expiry, and multi-actor isola
       JSON.stringify({
         name: "camelrun-input-lifecycle-test",
         main: fileURLToPath(new URL("./fixtures/alarm-worker.ts", import.meta.url)),
-        compatibility_date: "2026-03-24",
+        compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
           ADMIN_SECRET,

@@ -165,7 +165,7 @@ test("v2 VoiceCallDO: OpenAI WebRTC sideband + ask_agent + hangup AND ElevenLabs
     JSON.stringify({
       name: "v2-voice-calls-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,
@@ -553,7 +553,7 @@ export default {
     JSON.stringify({
       name: "v2-voice-alarm-test",
       main: wrapperPath,
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,
@@ -883,7 +883,7 @@ test("ElevenLabs admin diagnostics, cache reset, and stale-agent 404 auto-reprov
     JSON.stringify({
       name: "v2-voice-eleven-diag-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,
@@ -1259,7 +1259,7 @@ test("VoiceCallDO Azure OpenAI Realtime GA via AZURE_OPENAI_REALTIME_* without O
     JSON.stringify({
       name: "v2-voice-azure-luna-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,
@@ -1523,7 +1523,7 @@ test("VoiceCallDO routing isolation: Azure platform gpt-realtime-2.1 vs direct O
     JSON.stringify({
       name: "v2-voice-routing-iso-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,

@@ -67,7 +67,7 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
   writeFileSync(config, JSON.stringify({
     name: "camelrun-pi-gate-fixes-test",
     main: fileURLToPath(new URL("./fixtures/pi-gate-fixes-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "mock/default", CAMELFS_URL: "http://127.0.0.1:9" },
     durable_objects: {

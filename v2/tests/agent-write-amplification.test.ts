@@ -86,7 +86,7 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   writeFileSync(config, JSON.stringify({
     name: "camelrun-write-amp-test",
     main: fileURLToPath(new URL("./fixtures/agent-write-amplification-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini" },
     durable_objects: {

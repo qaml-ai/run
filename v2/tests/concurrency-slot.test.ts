@@ -22,7 +22,7 @@ test("concurrency lease is renewable past its TTL and renewal never re-checks th
     JSON.stringify({
       name: "native-concurrency-slot-test",
       main: fileURLToPath(new URL("./fixtures/concurrency-slot-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { ADMIN_SECRET: admin, VAULT_SECRET: "fixture-slot-vault-32-bytes-minimum!", DEFAULT_MODEL: "mock/default" },
       durable_objects: {
@@ -103,7 +103,7 @@ test("renewSlot caps the TTL and a renew after release does not resurrect the le
     JSON.stringify({
       name: "native-concurrency-slot-cap-test",
       main: fileURLToPath(new URL("./fixtures/concurrency-slot-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { ADMIN_SECRET: admin, VAULT_SECRET: "fixture-slot-vault-32-bytes-minimum!", DEFAULT_MODEL: "mock/default" },
       durable_objects: {

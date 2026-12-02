@@ -90,7 +90,7 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
   writeFileSync(config, JSON.stringify({
     name: "wf-balance-test",
     main: fileURLToPath(new URL("./fixtures/workflow-balance-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: ADMIN_KEY,

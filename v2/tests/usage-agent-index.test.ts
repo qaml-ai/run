@@ -20,7 +20,7 @@ test("TenantDO agent usage index bounds reads, survives schema wake, and is main
   writeFileSync(config, JSON.stringify({
     name: "usage-agent-index-test",
     main: fileURLToPath(new URL("./fixtures/usage-agent-index-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     durable_objects: { bindings: [{ name: "TEST_TENANT", class_name: "UsageAgentIndexTestTenant" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["UsageAgentIndexTestTenant"] }],

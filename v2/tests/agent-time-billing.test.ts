@@ -96,7 +96,7 @@ describe("agent time billing through TenantDO", () => {
     writeFileSync(configPath, JSON.stringify({
       name: "camelrun-agent-time-test",
       main: fileURLToPath(new URL("./fixtures/alarm-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-24",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
       durable_objects: {

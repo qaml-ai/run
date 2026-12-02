@@ -38,7 +38,7 @@ async function startRuntime(t: import("node:test").TestContext, lineages: string
   writeFileSync(config, JSON.stringify({
     name: "camelfs-real-outbound-test",
     main: fileURLToPath(new URL("./fixtures/camelfs-outbound-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
   }));
   execFileSync(process.execPath, [
@@ -52,7 +52,7 @@ async function startRuntime(t: import("node:test").TestContext, lineages: string
     workers: [{
       config: {
         name: "camelfs-real-outbound-test",
-        compatibilityDate: "2026-03-24",
+        compatibilityDate: "2026-11-05",
         compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
         manifest: {
           mainModule: "camelfs-outbound-worker.js",

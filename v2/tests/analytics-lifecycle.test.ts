@@ -22,7 +22,7 @@ test("agent and terminal analytics follow committed lifecycle changes", async (t
   writeFileSync(config, JSON.stringify({
     name: "analytics-lifecycle-test",
     main: fileURLToPath(new URL("./fixtures/analytics-lifecycle-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     durable_objects: { bindings: [{ name: "TEST_AGENT", class_name: "AnalyticsLifecycleAgent" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["AnalyticsLifecycleAgent"] }],

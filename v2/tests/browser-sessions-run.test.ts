@@ -32,7 +32,7 @@ describe("browser sessions in a run (workerd, the account's cdp browser)", () =>
     writeFileSync(config, JSON.stringify({
       name,
       main: fileURLToPath(new URL("./fixtures/browser-billing-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-24",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { ADMIN_SECRET: admin, VAULT_SECRET: "browser-sessions-vault-secret-32-bytes", CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
       services: [{ binding: "BROWSER", service: name, entrypoint: "FakeBrowser" }],

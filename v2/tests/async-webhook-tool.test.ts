@@ -234,7 +234,7 @@ test("an async webhook tool answers 202, parks, and a signed callback finishes t
   writeFileSync(config, JSON.stringify({
     name: "camelrun-async-webhook-test",
     main: fileURLToPath(new URL("./fixtures/pi-signal-waits-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET,
