@@ -1021,7 +1021,14 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     const files = filesUnder(persist);
     assert.ok(files.length > 0, "Durable Object storage was persisted");
     for (const f of files) {
-      const bytes = readFileSync(f);
+      let bytes: Buffer;
+      try {
+        bytes = readFileSync(f);
+      } catch (err) {
+        // An object that closed meanwhile removes its SQLite -shm/-wal file: a file that is gone holds no key.
+        if ((err as NodeJS.ErrnoException).code === "ENOENT" && /\.sqlite-(shm|wal)$/.test(f)) continue;
+        throw err;
+      }
       assert.ok(!bytes.includes("IMPORTKEY"), `the key is not in ${f}`);
       assert.ok(!bytes.includes("WRONGKEY"), `the rejected key is not in ${f}`);
     }
