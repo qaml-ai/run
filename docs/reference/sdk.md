@@ -57,7 +57,7 @@ Its names are the TypeScript ones in snake_case (`throw_on_error`,
   their runs go on in the runtime. A process serving tools first finishes the
   calls it is running, up to `drainMs` (Python `drain=`, seconds; default 25 s),
   while new calls go to another process: call it on SIGTERM. See [deploying a
-  tool process](../guides/tools.md#deploying-a-tool-process).
+  tool process](../guides/tools.md#local-tools-over-the-websocket).
 - `connection` (Python `connection=`) says when agent handles hold their event
   stream. `"lazy"`, the default: only while `agent.stream()` reads a run, so a
   server holding many agents (50 keyed agents behind one page, say) holds no idle
@@ -91,7 +91,7 @@ brought to `config` if it differs. Returns a connected `Agent`. See
 | `subject`, `context` | `subject=`, `context=` | whom it acts for, and claims for its tools; fixed at creation |
 | `keyScope`, `spendLimit`, `runLimits`, `modelHeaders` | `key_scope=`, `spend_limit=`, `run_limits=`, `model_headers=` | see [Models and keys](../guides/models-and-keys.md) |
 | `mounts`, `fileTools` | `mounts=`, `file_tools=` | its volumes (fixed at creation), and whether it has file tools |
-| `codeMode` | `code_mode=` | `false`: no `codemode`; every tool is called directly, and an agent with no tools at all gets little more than its instructions as its system prompt. See [Tools](../guides/tools.md#without-code-codemode-false) |
+| `codeMode` | `code_mode=` | `false`: no `codemode`; every tool is called directly, and an agent with no tools at all gets little more than its instructions as its system prompt. See [Tools](../guides/tools.md#tools-from-code-codemode) |
 | `name` | `name=` | a label, shown in the console |
 | `builtins` | `builtins=` | tools the runtime answers itself, without a definition: `web_fetch`, `web_search`, `x_search`, `schedule`, `ask_user`, `delegate`, `agents` |
 | `delegate` | `delegate=` | sub-agents it may hand tasks to (`{ agents, instructions?, maxDepth?, maxParallel? }`); brings its builtin. See [Multi-agent](../guides/multi-agent.md) |
@@ -313,7 +313,7 @@ not expired, and returns what it grants: `tenant`, `agent`, `call`, `tool`,
 `volume`, `path`, `agentPath`, `kind` (`file`, `manifest` or `archive`),
 `version` or `snapshot`, and `exp`. It throws `RuntimeTokenError` otherwise. With several
 processes (web workers, task queues, serverless), serve tools over HTTP: see
-[Several processes, workers and deploys](../guides/tools.md#several-processes-workers-and-deploys).
+[Several processes, workers and deploys](../guides/tools.md#local-tools-over-the-websocket).
 
 ## The synchronous client (Python)
 
@@ -346,7 +346,7 @@ with Agents() as agents:  # CAMELAI_API_KEY
   not the run.
 - It never serves tools: that needs the agent's connection held, as the async
   SDK does. Serve them over HTTP with `camelai_run.sync.serve_tools` (a WSGI
-  app; see [Tools](../guides/tools.md#served-tools-over-http-for-serverless-and-many-users))
+  app; see [Tools](../guides/tools.md#webhook-tools))
   and a definition. `upsert(tools=[…])` declares tools for a process with the
   async SDK to serve; an upsert sets the agent's tools to those it is given, so
   `get` an agent whose tools another process serves.
