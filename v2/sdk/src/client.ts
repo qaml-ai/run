@@ -11,7 +11,7 @@ import {
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
   type SpeechResult, type StatelessRunOptions, type TenantInfo, type TranscribeInput,
-  type TranscriptionResult, type WebhookEndpoint, type WebSocketConstructorLike,
+  type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebSocketConstructorLike,
 } from "./types.ts";
 
 export const DEFAULT_BASE_URL = "https://run.camelai.com";
@@ -140,8 +140,9 @@ export class CamelRun {
   };
 
   readonly definitions = {
-    upsert: (slug: string, config: DefinitionConfig): Promise<AgentDefinition> =>
-      this.requestJson("PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config),
+    upsert: (slug: string, config: DefinitionConfig, options?: UpsertOptions): Promise<AgentDefinition> =>
+      this.requestJson("PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config,
+        options?.createOnly ? { headers: { "If-None-Match": "*" } } : undefined),
     list: async (): Promise<AgentDefinition[]> => unwrapList<AgentDefinition>(await this.requestJson("GET", "/v2/definitions"), "definitions"),
     delete: (slug: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/definitions/${encodeURIComponent(slug)}`),
   };
@@ -210,10 +211,13 @@ export class CamelRun {
   }
 
   readonly agents = {
-    upsert: async (key: string, config: AgentConfig): Promise<AgentHandle> => {
+    upsert: async (key: string, config: AgentConfig, options?: UpsertOptions): Promise<AgentHandle> => {
       const localTools = (config.tools ?? []).filter(isLocalTool);
       const wireTools = config.tools?.map(toWireToolDefinition);
-      const summary = await this.requestJson<AgentSummary>("PUT", `/v2/agents/${encodeURIComponent(key)}`, { ...config, ...(wireTools ? { tools: wireTools } : {}) });
+      const summary = await this.requestJson<AgentSummary>(
+        "PUT", `/v2/agents/${encodeURIComponent(key)}`, { ...config, ...(wireTools ? { tools: wireTools } : {}) },
+        options?.createOnly ? { headers: { "If-None-Match": "*" } } : undefined,
+      );
       const handle = this.registerHandle(summary, localTools);
       if (localTools.length > 0) {
         try { await handle.ensureToolSession(); }

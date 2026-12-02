@@ -16,6 +16,17 @@ def handle(api: FakeAPI, client: CamelRun) -> Any:
     return client.agents.upsert("support")
 
 
+def test_create_only_upsert(api: FakeAPI, client: CamelRun) -> None:
+    api.add("PUT", "/v2/agents/support", json_response(AGENT))
+    client.agents.upsert("support", instructions="first", create_only=True)
+    client.agents.upsert("support", instructions="second")
+    create, update = api.calls("PUT", "/v2/agents/support")
+    assert create.headers["if-none-match"] == "*"
+    assert "if-none-match" not in update.headers
+    assert api.body(create) == {"instructions": "first"}
+    assert api.body(update) == {"instructions": "second"}
+
+
 def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CAMELRUN_API_KEY", raising=False)
     with pytest.raises(CamelRunError) as info:

@@ -1017,6 +1017,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       const val = request.headers.get(name);
       if (val) forwardHeaders.set(name, val);
     }
+    const ifNoneMatch = request.headers.get("if-none-match");
+    if (!isRead && ifNoneMatch !== null) forwardHeaders.set("if-none-match", ifNoneMatch);
 
     const upstream = await env.V2.fetch(
       new Request(targetUrl, {

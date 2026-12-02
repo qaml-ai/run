@@ -29,6 +29,7 @@ async function readJson(req) {
 export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   const agents = new Map(); // key -> { summary, runs: Map, events: [], history: [] }
   const deletions = new Map(); // agent id -> AgentDeletion
+  const definitions = new Map();
   const tokens = new Map();
   const webhooks = new Map();
   let counter = 0;
@@ -68,7 +69,8 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     const url = new URL(req.url ?? "/", "http://stub");
     const path = url.pathname;
     const method = req.method ?? "GET";
-    requests.push({ method, path, search: url.search });
+    const ifNoneMatch = req.headers["if-none-match"];
+    requests.push({ method, path, search: url.search, ifNoneMatch });
     if (path === "/health") return json(res, 200, { ok: true });
     if (!path.startsWith("/v2/")) return error(res, 410, "V1_OPERATION_RETIRED", "The v1 API was retired");
     if (req.headers.authorization !== `Bearer ${STUB_KEY}`) return error(res, 401, "unauthorized", "Invalid API key");
@@ -118,6 +120,12 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
       return json(res, 200, { choice: body.choices[0], confidence: 0.9, scores, costUsd: 0, model: body.model ?? "openrouter/typesafe/jev-1.14" });
     }
 
+    if (parts[0] === "definitions" && method === "PUT" && parts.length === 2) {
+      const slug = parts[1];
+      if (ifNoneMatch === "*" && definitions.has(slug)) return error(res, 412, "definition_exists", `Definition '${slug}' already exists`);
+      definitions.set(slug, body);
+      return json(res, 200, { slug, config: body, updatedAt: Date.now() });
+    }
     if (parts[0] === "agents") {
       if (method === "GET" && parts.length === 1) return json(res, 200, { agents: [...agents.values()].map((a) => a.summary) });
       const key = parts[1];
@@ -132,6 +140,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         const existing = agents.get(key);
         const config = { ...body };
         if (existing) {
+          if (ifNoneMatch === "*") return error(res, 412, "agent_exists", `Agent '${key}' already exists`);
           existing.config = config;
           existing.summary = { ...existing.summary, model: config.model ?? existing.summary.model, created: false };
           return json(res, 200, existing.summary);
