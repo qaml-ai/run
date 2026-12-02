@@ -1,3 +1,4 @@
+import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -1137,14 +1138,14 @@ function createTenantMcpServer(
   register(
     "get_billing",
     "Get billing summary",
-    "Get the account's credit balance, monthly cap, active agent concurrency, and recent daily usage breakdown.",
-    {},
-    readAnn,
-    async () => {
-      const [summary, infra] = await Promise.all([tenantStub.getBillingSummary(), tenantStub.getInfraCredit()]);
-      return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+    "Get the account's credit balance, monthly cap, active agent concurrency, recent daily usage, and a page of ledger entries. Pass nextCursor to read the next page.",
+    {
+      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (default 50)"),
+      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
     },
-    { scope: "billing:read", disallowOAuth: true },
+    readAnn,
+    async ({ limit, cursor }) => readBillingView(env, tenantId, { limit: limit ?? DEFAULT_BILLING_LIMIT, cursor }),
+    { scope: "billing:read", disallowOAuth: true, skipCap: true },
   );
 
   register(

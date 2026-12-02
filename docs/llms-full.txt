@@ -394,7 +394,21 @@ Standard error envelope:
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...] }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...], recent: [...], nextCursor? }`
+  - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
+    refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
+    `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
+    `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
+    page, so a cursor never repeats or skips one. A bad `limit` is `400 invalid_request`; an empty or altered
+    `cursor` is `400 invalid_cursor`. Hosted MCP `get_billing` takes the same `limit` and `cursor` and returns the same body.
+  - A `usage` entry charged to an agent has `agentId` and `agentKey`, the agent's key now (`null` once it is deleted):
+    its model calls, workflow VMs, web searches, browser time, compaction, dreaming and voice calls, past entries
+    included. When the response has `nextCursor` (a string or `null`), an entry without `agentId` has no agent on
+    record: one-off runs, decisions, media, a charge an operator settled by hand, and every funding entry.
+  - For up to a day after a deploy, an account whose data still runs older code answers without `nextCursor` and
+    without agent fields: up to `limit` of its newest 50 entries, by `createdAt`. Treat a missing `nextCursor` as
+    "unknown", not as "no more", and the agent as unknown on every entry. A `cursor` on such an account is
+    `503 billing_paging_unavailable`; retry later.
 - `GET /v2/usage?days=30` (scope `billing:read`): `{ days: [{ day, model, kind, cost, platformCost, responses, input,
   output, vmMs, agentMs }] }`, one row per UTC day and model over 1–365 days.
   - `&by=agent` (with `&limit=`, 1–1000, default 100) also returns spend by agent (V2-L13): `agents`, the top `limit`

@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
+import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
@@ -418,8 +419,8 @@ function extractAgentFeatureKeys(input: {
 }
 
 /**
- * Pruning `usage` ledger rows is OFF by default: GET /v2/billing shows a tenant its newest 50
- * ledger rows regardless of age, so a quiet tenant could see old usage rows disappear. Turn it on
+ * Pruning `usage` ledger rows is OFF by default: GET /v2/billing pages a tenant's whole ledger
+ * regardless of age, so pruning would take old usage rows out of its history. Turn it on
  * once customer-visible history is served from the aggregates (or a retention is agreed); the
  * totals, per-agent counts and usage_daily never depend on a pruned row either way.
  */
@@ -2257,7 +2258,7 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- 3. Billing, Credits, Concurrency Slots & Rate Limits ----
 
-  async getBillingSummary(): Promise<{
+  private billingSummarySync(): {
     starterCreditUsd: number;
     starterCreditModel: string;
     defaultModel: string;
@@ -2280,15 +2281,7 @@ export class TenantDO extends DurableObject<Env> {
       agentMs: number;
       costUsd: number;
     }>;
-    recent: Array<{
-      id: string;
-      refId: string;
-      amountUsd: number;
-      kind: string;
-      note: string | null;
-      createdAt: number;
-    }>;
-  }> {
+  } {
     const p = this.requireProfile();
     const now = Date.now();
     this.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
@@ -2307,16 +2300,6 @@ export class TenantDO extends DurableObject<Env> {
         agent_ms: number;
         cost_usd: number;
       }>(`SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, new Date(now - 30 * 86_400_000).toISOString().slice(0, 10))
-      .toArray();
-    const ledgerRows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        ref_id: string;
-        amount_usd: number;
-        kind: string;
-        note: string | null;
-        created_at: number;
-      }>(`SELECT id, ref_id, amount_usd, kind, note, created_at FROM credit_ledger ORDER BY created_at DESC LIMIT 50`)
       .toArray();
     return {
       balanceUsd: p.balanceUsd,
@@ -2340,6 +2323,24 @@ export class TenantDO extends DurableObject<Env> {
         agentMs: Number(u.agent_ms ?? 0),
         costUsd: u.cost_usd,
       })),
+    };
+  }
+
+  /** For Workers from before getBillingPage (a rollout or a rollback); remove a release after V2-L18 ships. */
+  async getBillingSummary() {
+    const summary = this.billingSummarySync();
+    const ledgerRows = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        ref_id: string;
+        amount_usd: number;
+        kind: string;
+        note: string | null;
+        created_at: number;
+      }>(`SELECT id, ref_id, amount_usd, kind, note, created_at FROM credit_ledger ORDER BY created_at DESC LIMIT 50`)
+      .toArray();
+    return {
+      ...summary,
       recent: ledgerRows.map((l) => ({
         id: l.id,
         refId: l.ref_id,
@@ -2348,6 +2349,15 @@ export class TenantDO extends DurableObject<Env> {
         note: l.note,
         createdAt: Number(l.created_at),
       })),
+    };
+  }
+
+  async getBillingPage(input: { limit: number; cursor?: string }) {
+    const limit = validateBillingLimit(input.limit);
+    const before = decodeBillingCursor(input.cursor);
+    return {
+      ...this.billingSummarySync(),
+      ...readBillingActivity(this.ctx.storage.sql, { limit, before }, () => this.ensureVoiceTables()),
     };
   }
 
@@ -2747,7 +2757,7 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     // Free/zero-cost metered events (e.g. image:resvg renders) record usage_daily without polluting
-    // credit_ledger / /v2/billing's last-50 money ledger with $0 entries.
+    // credit_ledger / /v2/billing's money ledger with $0 entries.
     if (input.skipLedger && Math.abs(input.costUsd) === 0) {
       this.ctx.storage.transactionSync(() => {
         recordDailyUsage(this.ctx.storage.sql, day, input, responseCount, 0);
