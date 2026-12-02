@@ -4,7 +4,10 @@ export { creditPrice, stripeRequest } from "./stripe-client.ts";
 import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { billingError, billingPatch, billingRpcError, invalidBillingInput, objectInput, maskBillingControls, readBillingControls, validateConfirm, type BillingActor } from "./billing-controls.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, type TenantDO } from "./tenant-do.ts";
+import type { TenantDO } from "./tenant-do.ts";
+
+// Same value as tenant-do.ts; a local copy keeps this module loadable where tests stub the DO modules.
+const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
 function billingUrl(env: Env, request: Request) {
