@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `agent.stream()` no longer resolves `result` while the run is still active when the event stream closes cleanly
+  (a deploy or an evicted Durable Object ends it). It reads the run and, while it is `queued` or `running`, reconnects
+  from the last delivered event (`after=<seq>`) with backoff, skipping events it already yielded. `result` resolves
+  when the run finishes or needs input. If you abort with `signal`, it still resolves with the run as it is then
+  (#1449).
 - A tool's `deferred` flag is sent: `toWireToolDefinition` (and `agents.upsert`) dropped it, so the server never
   saw it.
 

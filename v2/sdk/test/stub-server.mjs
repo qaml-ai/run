@@ -2,7 +2,8 @@
 // A stub of the camelRun /v2 API for the SDK and CLI tests and the packed-package smoke test. It answers the
 // routes the clients call with the shapes v2/docs/API_V2.md and the Worker give (RunRecord, SSE frames
 // `id/event/data`, history pages, the error envelope), with no model behind it: a run's reply is
-// "echo: <prompt>". Plain JavaScript so it runs under any Node 22, with no build and no dependencies.
+// "echo: <prompt>". A prompt that starts with "[drop]" is a run whose first event stream closes cleanly while the run
+// is still running (as a deploy or an evicted Durable Object does); it fails on the next connection. Plain JavaScript so it runs under any Node 22, with no build and no dependencies.
 //
 //   node v2/sdk/test/stub-server.mjs        # prints STUB_URL=http://127.0.0.1:<port> and STUB_KEY=<key>
 //   import { startStub } from "./stub-server.mjs"; const stub = await startStub(); … await stub.close();
@@ -158,7 +159,8 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         if (body.idempotencyKey) for (const run of agent.runs.values()) if (run.idempotencyKey === body.idempotencyKey) return json(res, 200, run.record());
         const run = {
           id: id("run"), prompt: body.prompt, idempotencyKey: body.idempotencyKey, outputSchema: body.outputSchema, status: "queued", text: "", output: null, usage: null, polls: 0,
-          record() { return { id: this.id, agentId: agent.summary.id, status: this.status, text: this.text, output: this.output, batchedInto: null, inputs: [], toolCalls: [], filesChanged: [], usage: this.usage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 }, error: null }; },
+          drop: body.prompt.startsWith("[drop]"), connections: 0, error: null,
+          record() { return { id: this.id, agentId: agent.summary.id, status: this.status, text: this.text, output: this.output, batchedInto: null, inputs: [], toolCalls: [], filesChanged: [], usage: this.usage ?? { inputTokens: 0, outputTokens: 0, costUsd: 0, vmMs: 0, agentMs: 0 }, error: this.error }; },
         };
         agent.runs.set(run.id, run);
         pushEvent(agent, run.id, "run_queued", { runId: run.id });
@@ -169,7 +171,9 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         const run = agent.runs.get(parts[3]);
         if (!run) return error(res, 404, "run_not_found", `Run '${parts[3]}' not found`);
         run.polls++;
-        if (run.status !== "completed") {
+        if (run.drop) {
+          if (run.status === "queued") run.status = "running";
+        } else if (run.status !== "completed") {
           if (run.polls >= 2) settle(agent, run); else run.status = "running";
         }
         return json(res, 200, run.record());
@@ -177,7 +181,21 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
       if (sub === "events" && method === "GET") {
         const after = Number(url.searchParams.get("after") ?? 0);
         const runId = url.searchParams.get("runId");
-        if (runId) { const run = agent.runs.get(runId); if (run) settle(agent, run); }
+        const run = runId ? agent.runs.get(runId) : undefined;
+        if (run?.drop) {
+          // First connection: the run starts and the stream closes cleanly mid-run. Next one: the run fails.
+          run.connections++;
+          if (run.connections === 1) {
+            run.status = "running";
+            pushEvent(agent, run.id, "run_started", { runId: run.id });
+            pushEvent(agent, run.id, "text_delta", { delta: "partial" });
+          } else if (run.status === "running") {
+            pushEvent(agent, run.id, "text_delta", { delta: " more" });
+            run.status = "failed";
+            run.error = { code: "model_error", message: "boom" };
+            pushEvent(agent, run.id, "run_failed", { status: "failed", error: run.error });
+          }
+        } else if (run) settle(agent, run);
         const events = agent.events.filter((e) => e.seq > after && (!runId || e.runId === runId));
         if (!(req.headers.accept ?? "").includes("text/event-stream")) {
           return json(res, 200, { events, nextAfter: events.at(-1)?.seq ?? after });

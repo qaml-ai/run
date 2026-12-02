@@ -161,48 +161,73 @@ export class AgentHandle {
     async function* gen(): AsyncGenerator<AgentEvent, RunRecord<TOutput>, void> {
       try {
         const submitted = await self.submit<TOutput>(prompt, options);
-        const abortCtrl = new AbortController();
-        const onAbort = () => abortCtrl.abort();
-        options?.signal?.addEventListener("abort", onAbort, { once: true });
-
-        let doneByTerminalEvent = false;
+        const userSignal = options?.signal;
+        let connection: AbortController | null = null;
+        let settledByPoll = false;
+        const onAbort = () => { try { connection?.abort(); } catch {} };
+        userSignal?.addEventListener("abort", onAbort, { once: true });
+        // A settled run ends the open connection even when its terminal event never arrives.
         const pollTimer = setInterval(() => {
           void self.getRun<TOutput>(submitted.id).then((r) => {
             if (!ACTIVE_STATUSES.has(r.status)) {
-              doneByTerminalEvent = true;
-              try { abortCtrl.abort(); } catch {}
+              settledByPoll = true;
+              try { connection?.abort(); } catch {}
             }
           }).catch(() => {});
         }, 750);
 
+        // `cursor` is the last event seq delivered. The events stream can end cleanly while the run goes on (a deploy
+        // or an evicted Durable Object closes it): then reconnect from the cursor until the run settles (#1449).
+        let cursor = 0;
+        let quietReconnects = 0;
+        let finalRun: RunRecord<TOutput> | undefined;
         try {
-          const res = await self.transport.requestRaw("GET", `${self.basePath}/events${buildQuery({ after: 0, runId: submitted.id })}`, {
-            headers: { Accept: "text/event-stream" }, signal: abortCtrl.signal,
-          });
-          const ct = res.headers.get("content-type") ?? "";
-          const seen = new Set<number>();
-          if (ct.includes("text/event-stream") && res.body) {
-            for await (const ev of streamAgentEvents(res.body, abortCtrl.signal)) {
-              if (ev.runId && ev.runId !== submitted.id) continue;
-              if (ev.seq > 0) { if (seen.has(ev.seq)) continue; seen.add(ev.seq); }
-              yield ev;
-              if (isTerminalAgentEvent(ev)) { doneByTerminalEvent = true; break; }
+          for (;;) {
+            if (userSignal?.aborted) break;
+            const ctrl = new AbortController();
+            connection = ctrl;
+            if (userSignal?.aborted) ctrl.abort();
+            const before = cursor;
+            let terminal = false;
+            try {
+              const res = await self.transport.requestRaw("GET", `${self.basePath}/events${buildQuery({ after: cursor, runId: submitted.id })}`, {
+                headers: { Accept: "text/event-stream" }, signal: ctrl.signal,
+              });
+              const ct = res.headers.get("content-type") ?? "";
+              const events = ct.includes("text/event-stream") && res.body
+                ? streamAgentEvents(res.body, ctrl.signal)
+                : unwrapArray<unknown>(await res.json(), "events").map((raw) => normalizeAgentEvent(raw));
+              for await (const ev of events) {
+                if (ev.runId && ev.runId !== submitted.id) continue;
+                if (ev.seq > 0) { if (ev.seq <= cursor) continue; cursor = ev.seq; }
+                yield ev;
+                if (isTerminalAgentEvent(ev)) { terminal = true; break; }
+              }
+            } catch (err) {
+              // Aborts from the poll (the run settled) or the caller end the connection; anything else is an error.
+              if (!(ctrl.signal.aborted && (settledByPoll || userSignal?.aborted))) throw err;
+            } finally {
+              connection = null;
+              try { if (!ctrl.signal.aborted) ctrl.abort(); } catch {}
             }
-          } else {
-            for (const raw of unwrapArray<unknown>(await res.json(), "events")) {
-              const ev = normalizeAgentEvent(raw);
-              if (!ev.runId || ev.runId === submitted.id) yield ev;
+            // The caller stopped reading: report the run as it is now, which may still be active.
+            if (userSignal?.aborted) break;
+            const run = await self.getRun<TOutput>(submitted.id);
+            if (!ACTIVE_STATUSES.has(run.status)) { finalRun = run; break; }
+            if (terminal) {
+              // The terminal event can land just before the record settles: wait on the record, not the stream.
+              finalRun = await waitUntilSettled(self, submitted.id, userSignal);
+              break;
             }
+            quietReconnects = cursor > before ? 0 : quietReconnects + 1;
+            await sleep(Math.min(2_000, 250 * 2 ** Math.max(0, quietReconnects - 1)), userSignal);
           }
-        } catch (err) {
-          if (!doneByTerminalEvent && (!abortCtrl.signal.aborted || options?.signal?.aborted)) throw err;
         } finally {
           clearInterval(pollTimer);
-          options?.signal?.removeEventListener("abort", onAbort);
-          try { if (!abortCtrl.signal.aborted) abortCtrl.abort(); } catch {}
+          userSignal?.removeEventListener("abort", onAbort);
         }
 
-        const finalRun = await self.getRun<TOutput>(submitted.id);
+        finalRun ??= await self.getRun<TOutput>(submitted.id);
         if (finalRun.status === "failed" && options?.throwOnError === true) {
           const msg = typeof finalRun.error === "string" ? finalRun.error : finalRun.error?.message ?? `Run ${finalRun.id} failed`;
           throw new CamelRunError(msg, { code: "run_failed", run: finalRun });
@@ -284,6 +309,27 @@ export class AgentHandle {
     this.toolSession = null;
     this.listeners.clear();
   }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Polls a run until it leaves `queued`/`running`, or until `signal` aborts (then returns the run as it is). */
+async function waitUntilSettled<TOutput>(handle: AgentHandle, runId: string, signal?: AbortSignal): Promise<RunRecord<TOutput>> {
+  let delay = 40;
+  let run = await handle.getRun<TOutput>(runId);
+  while (ACTIVE_STATUSES.has(run.status) && !signal?.aborted) {
+    await sleep(delay, signal);
+    delay = Math.min(250, delay * 2);
+    run = await handle.getRun<TOutput>(runId);
+  }
+  return run;
 }
 
 /** Polls a deletion's `statusUrl` until it is no longer `deleting`; throws after `timeoutMs` (default 120 s). */

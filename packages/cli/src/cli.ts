@@ -133,6 +133,11 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<number> 
         if (wrote) io.write("\n");
         if (json) io.out(JSON.stringify({ type: "run", run }));
         else if (run.status !== "completed") io.err(`Run ${run.id}: ${run.status}${run.error ? `: ${errorText(run)}` : ""}`);
+        // The stream ended before the run did: it has not finished, so this is not a success (#1449).
+        if (run.status === "queued" || run.status === "running") {
+          io.err(`Run ${run.id} is still ${run.status}; the event stream ended before it finished.`);
+          return 1;
+        }
         return exitCode(run);
       }
       case "history": {
