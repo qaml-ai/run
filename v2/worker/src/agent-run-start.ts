@@ -9,6 +9,7 @@ export interface PreparedRun {
   billing?: StartRunHints["prefetchedBilling"];
   slotAcquired: boolean;
   prefetchedProvider: StartRunHints["prefetchedProvider"];
+  runAdmitted?: boolean;
 }
 
 /**
@@ -30,6 +31,7 @@ export async function startPreparedRun(
       prefetchedProvider: prep.prefetchedProvider,
       prefetchedBilling: prep.billing,
       prefetchedBalanceUsd: prep.balanceUsd,
+      ...(prep.runAdmitted && preacquireRunId ? { runAdmitted: true } : {}),
     });
   } catch (err) {
     if (prep.slotAcquired && preacquireRunId) {

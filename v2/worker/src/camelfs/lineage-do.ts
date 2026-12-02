@@ -46,7 +46,6 @@ import {
   DEFAULT_REF,
   encodeCommitBytes,
   encodeTreeBytes,
-  containerKeyForVm,
   encodeVmId,
   filterListEntries,
   getCommit,
@@ -157,6 +156,8 @@ interface ContainerExecResponse {
   stderrTruncated?: boolean;
   stdoutBytes?: number;
   stderrBytes?: number;
+  /** The first delta chunk after the command, when the exec asked for it (`collect`); absent from older images. */
+  delta?: ContainerDeltaResponse;
 }
 
 interface WorkspaceFileOp {
@@ -260,9 +261,6 @@ export interface CamelFsLineageStorageStats {
   errorBytes: number;
 }
 
-/** The VM id whose container object a lineage created ahead of its next cold boot (pretouchNextContainer). */
-const PRETOUCHED_VM_KEY = "pretouched-vm-v1";
-
 /**
  * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs, and one
  * Analytics Engine point (`vm_boot`: status hit | miss | off | limited | reused, double1 = totalMs) with the phases in
@@ -276,7 +274,7 @@ export const VM_BOOT_PHASES = [
   "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
   "execReadyMs", // double14: container.start to the first exec (the platform's own start)
   "mountMs", // double15: the daemon's mount (a pool hit also binds its slot here)
-  "containerHopMs", // double16: reaching the container DO (its creation, when not pretouched), inside containerStartMs
+  "containerHopMs", // double16: reaching the new container DO (the platform creates it), inside containerStartMs
   "poolClaimMs", // double17
   "admitVmMs", // double18
   "parallelMs", // double19: wall time of the lease, flush, claim/start and admission step
@@ -347,6 +345,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
   private readonly resuming = new Set<string>();
+  /** VMs whose image predates the delta in /exec, logged once each (camelfs_exec_collect_fallback). */
+  private readonly collectFallbackLogged = new Set<string>();
   /**
    * A VM boot leases the ref at its head and mounts that commit. A write (or restore) that committed while the mount
    * was in flight saw no running VM to sync into, so the new VM lacked its file (a file tool racing the run-start
@@ -568,35 +568,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (pending[0]) return { owned: true, data: toBytes(pending[0].data) };
     const hot = this.getHotBlob(hash);
     return hot ? { owned: true, data: hot } : { owned: true };
-  }
-
-  /**
-   * The first call into a container Durable Object that does not exist yet took 360-940 ms on the pilot, longer than the
-   * container start (a unique-id object took as long, so it is the object's creation, not the name lookup). A lineage
-   * therefore creates its next cold boot's container object ahead of time: after it is created and after each cold
-   * boot, it picks the next VM id and touches that object (`CamelfsContainerDO.pretouch`: nothing starts, nothing is
-   * bound, it holds no data and costs nothing while idle). The next cold boot takes the id once (`takePretouchedVmId`);
-   * the object is bound to that VM only when the boot's `prestart` binds it, as any container is.
-   */
-  private pretouchNextContainer(): void {
-    const ns = this.env.CAMELFS_CONTAINER_DO;
-    const meta = this.getLineageMeta();
-    if (!ns || !meta || this.env.CAMELFS_CONTAINER_URL) return;
-    const vmId = encodeVmId(meta.lineage);
-    this.ctx.storage.kv.put(PRETOUCHED_VM_KEY, vmId);
-    this.ctx.waitUntil(ns.get(ns.idFromName(containerKeyForVm(vmId))).pretouch(vmId).catch((err: unknown) => {
-      // Only latency: the next cold boot creates its object on its first call, as before.
-      console.warn(JSON.stringify({ event: "camelfs_container_pretouch_failed", error: String(err).slice(0, 200) }));
-    }));
-  }
-
-  /** The pretouched VM id for this cold boot, used once; null when there is none. */
-  private takePretouchedVmId(): string | null {
-    const vmId = this.ctx.storage.kv.get<string>(PRETOUCHED_VM_KEY);
-    if (!vmId) return null;
-    this.ctx.storage.kv.delete(PRETOUCHED_VM_KEY);
-    // A VM id is used once: never one a VM row already has.
-    return this.getVmRow(vmId) ? null : vmId;
   }
 
   private countOutbox(): number {
@@ -1086,7 +1057,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     initialTreeEntries?: TreeEntry[];
     defaultRef?: string;
     failIfExists?: boolean;
-  }): Promise<{ lineage: string; defaultRef: string; commit: string; tree: string }> {
+  }): Promise<{ lineage: string; defaultRef: string; commit: string; tree: string; serverMs?: number }> {
+    const calledAt = Date.now();
     const existing = this.getLineageMeta();
     if (existing) {
       if (req.failIfExists) {
@@ -1176,9 +1148,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (initTreeBytes && initCommitBytes) {
       this.triggerAsyncOutboxFlush();
     }
-    this.pretouchNextContainer();
 
-    return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash };
+    return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash, serverMs: Date.now() - calledAt };
   }
 
   /**
@@ -2043,7 +2014,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
     this.requireLineage();
     const requestedAt = Date.now();
-    return this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
+    const info = await this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
+    return { ...info, serverMs: Date.now() - requestedAt };
   }
 
   private async bootOrReuseVmOnRef(req: BootVmInput, requestedAt = Date.now()): Promise<CamelFsVmInfo> {
@@ -2148,10 +2120,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
     const warm = network ? ({ result: "limited" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
-    // A cold boot uses the container object this lineage touched ahead of time (see pretouchNextContainer), when it has one.
-    const pretouched = warm.result === "hit" ? null : this.takePretouchedVmId();
-    const vmId = warm.result === "hit" ? encodeVmId(meta.lineage, warm.slot) : pretouched ?? encodeVmId(meta.lineage);
-    marks.containerPretouched = pretouched ? 1 : 0;
+    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
     const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
     const [admitted, started] = await Promise.allSettled([admitting, starting]);
@@ -2234,7 +2203,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
-    if (warm.result !== "hit") this.pretouchNextContainer();
 
     return {
       vmId,
@@ -2319,6 +2287,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async execVm(vmId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
+    const calledAt = Date.now();
     this.requireLineage();
     const execId = (req.execId ?? "").trim() || randomId("exec");
 
@@ -2353,7 +2322,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     try {
       // Busy from here, so the reaper cannot pause it again while it resumes.
       if (vm.paused_at) await this.resumePausedVm(vm);
-      return await this.execVmLocked(vm, execId, req);
+      return { ...(await this.execVmLocked(vm, execId, req)), serverMs: Date.now() - calledAt };
     } finally {
       this.endExec(vmId);
       // Re-arm the reaper now that this VM counts as idle again (the alarm skips active execs).
@@ -2385,6 +2354,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       vm.lease_epoch,
     );
 
+    // The exec also returns the workspace's first delta chunk, so a command and its commit take one daemon round trip
+    // (a read-only workspace has nothing to collect). An image without it answers without `delta`: collected below.
+    const collect = !req.commit?.skip && !accessFromKey(vm.access_key).readOnly;
     const execOut = await this.vmDaemon<ContainerExecResponse>(vmId, "/exec", {
       vmId,
       execId,
@@ -2392,6 +2364,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       cwd: req.cwd ?? "",
       env: req.env ?? {},
       timeoutS,
+      ...(collect ? { collect: { maxBytes: DELTA_CHUNK_MAX_BYTES, maxPuts: DELTA_CHUNK_MAX_PUTS } } : {}),
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
     // Collecting and committing a large delta takes its own time; stay "active" through it.
@@ -2410,7 +2383,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     if (!req.commit?.skip) {
       try {
-        staged = await this.collectWorkspaceDelta(vmId);
+        if (collect && !execOut.delta && !this.collectFallbackLogged.has(vmId)) {
+          // Rollout only: an image from before /exec returned the delta. Remove with the /collect_delta first chunk once
+          // production runs the new image.
+          this.collectFallbackLogged.add(vmId);
+          console.warn(JSON.stringify({ event: "camelfs_exec_collect_fallback", vmId }));
+        }
+        staged = await this.collectWorkspaceDelta(vmId, false, execOut.delta);
         if (staged.updates.length > 0) {
           const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
           const message =
@@ -2503,7 +2482,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * arrive (small ones through the SQLite write-through + outbox, large ones straight to R2), so
    * only one chunk of file data is ever in memory and the subrequest count stays bounded.
    */
-  private async collectWorkspaceDelta(vmId: string, preserve=false): Promise<StagedWorkspaceDelta> {
+  /** `first`: the first chunk, when the exec already returned it (`/exec` with `collect`); later chunks are fetched. */
+  private async collectWorkspaceDelta(vmId: string, preserve=false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
     const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
@@ -2511,8 +2491,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const seen = new Set<string>();
     let directR2Puts = 0;
     let afterPath = "";
-    for (;;) {
-      const chunk = await this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
+    for (let pending = first?.deltaId ? first : undefined; ; pending = undefined) {
+      const chunk = pending ?? await this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
         vmId,
         twoPhase: true,
         afterPath,

@@ -22,8 +22,9 @@
     // Workspace prewarm at run start and at Managed Agents session creation: off, with the pool. Set "on" to hide the
     // cold boot behind the first model call again.
     "CAMELFS_PREWARM": "off",
-    // Keep-warm: an idle VM is paused (not stopped) for up to 540 s after its 60 s idle timeout.
-    "CAMELFS_VM_KEEPWARM_S": "540",
+    // Keep-warm (pausing an idle VM instead of stopping it): off. On the pilot a resumed turn took 1.1 s against 2.4 s
+    // for a cold one (2026-12-02), bought with a paused container held up to 540 s per idle period. Set "540" to restore.
+    "CAMELFS_VM_KEEPWARM_S": "0",
     // v1 account claims at console sign-in (docs/V1_MIGRATION.md). "claim" turns them on; the export is in MEDIA_BUCKET.
     "V1_MIGRATION": "claim",
     "NEW_TENANT_QUOTAS_ENABLED": "false",

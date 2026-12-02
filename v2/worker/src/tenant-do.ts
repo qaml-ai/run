@@ -3833,6 +3833,8 @@ export class TenantDO extends DurableObject<Env> {
     slotAcquired: boolean;
     prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
     modelIndexUpdates?: true;
+    /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
+    runAdmitted?: true;
   }> {
     const profile = this.neverInitialized() ? null : this.readProfileOrNull();
     if (!profile) {
@@ -3906,6 +3908,13 @@ export class TenantDO extends DurableObject<Env> {
       keyScope = params.keyScopeOverride?.trim() || null;
     }
 
+    // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
+    // the slot: a refused run must not hold one.
+    let runAdmitted = false;
+    if (params.operation === "run" && params.preacquireRunId) {
+      (await this.ensureAbuseIdentity()).admitRun(params.preacquireRunId);
+      runAdmitted = true;
+    }
     let slotAcquired = false;
     if (params.preacquireRunId) {
       this.acquireSlotSync(profile, params.preacquireRunId, agentId);
@@ -3937,6 +3946,7 @@ export class TenantDO extends DurableObject<Env> {
       slotAcquired,
       prefetchedProvider,
       ...(params.operation === "admin" ? { modelIndexUpdates: true } : {}),
+      ...(runAdmitted ? { runAdmitted: true as const } : {}),
     };
   }
 
@@ -4172,6 +4182,8 @@ export class TenantDO extends DurableObject<Env> {
     existingLineage?: string;
     defaultRef?: string;
     commit?: string;
+    /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
+    forAgent?: { agentId: string; branch?: string };
   }): Promise<RepoRecord> {
     const profile = this.requireProfile();
     const repoId = body?.repoId || randomId("repo", 8);
@@ -4184,7 +4196,17 @@ export class TenantDO extends DurableObject<Env> {
 
     if (!lineage) {
       const cfs = new CamelFsClient(this.env, profile.id);
+      const calledAt = Date.now();
       const created = await cfs.createLineage();
+      const lineageMs = Date.now() - calledAt;
+      const serverMs = (created as { serverMs?: number }).serverMs;
+      // A new repository's lineage: the call into its new Durable Object (lineageHopMs, its creation) and the lineage's
+      // own work (lineageServerMs).
+      console.log(JSON.stringify({
+        event: "camelfs_repo_create",
+        lineageMs,
+        ...(serverMs !== undefined ? { lineageServerMs: serverMs, lineageHopMs: Math.max(0, lineageMs - serverMs) } : {}),
+      }));
       lineage = created.lineage;
       defaultRef = created.defaultRef || "refs/heads/main";
       commit = created.commit;
@@ -4200,6 +4222,15 @@ export class TenantDO extends DurableObject<Env> {
       commit,
       createdAt,
     );
+    if (body?.forAgent) {
+      this.ctx.storage.sql.exec(
+        `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
+        repoId,
+        body.forAgent.branch || defaultRef,
+        Date.now(),
+        body.forAgent.agentId,
+      );
+    }
 
     return {
       repoId,

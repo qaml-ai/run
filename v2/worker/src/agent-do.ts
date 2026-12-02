@@ -971,10 +971,11 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     async function provision(stub: typeof tenantStub) {
-      const created = await stub.createRepo({ name: `${cfg.key}-repo` });
-      const branch = cfg.branch || created.defaultRef;
-      await stub.updateAgentRepo(cfg.id, created.repoId, branch);
-      return { repoId: created.repoId, lineage: created.lineage, branch };
+      const startedAt = Date.now();
+      // One call creates the repo and points the agent's index row at it.
+      const created = await stub.createRepo({ name: `${cfg.key}-repo`, forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) } });
+      console.log(JSON.stringify({ event: "agent_repo_provisioned", agentId: cfg.id, createRepoMs: Date.now() - startedAt }));
+      return { repoId: created.repoId, lineage: created.lineage, branch: cfg.branch || created.defaultRef };
     }
     this.repoProvisioning ??= provision(tenantStub);
     try {
@@ -1756,7 +1757,8 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     const runId = hints?.runId ?? randomId("run", 8);
-    await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(runId);
+    // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
+    if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(runId);
 
     // Supersede parked input_required runs unless explicitly suppressed
     if (body.supersedeInputs !== false) {

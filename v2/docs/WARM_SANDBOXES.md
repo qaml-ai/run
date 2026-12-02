@@ -72,12 +72,6 @@ a cold boot took 0.79 s at p50 and 1.14 s at p95 on 2026-12-02 (15 boots; limite
 - **The container starts first.** `prestartContainer` (`CamelfsContainerDO.prestart`) binds the container to its VM,
   under its network policy, and starts it, while the VM's admission runs. `/mount` then finds it running
   (`prestarted`, no second binding). A refused VM's container is destroyed: it was never mounted.
-- **The container object exists ahead of time.** The first call into a container Durable Object that does not exist
-  yet took 360-940 ms on the pilot, longer than the container start (a `newUniqueId()` object took as long, so it is
-  the object's creation, not the name lookup). A lineage creates its next cold boot's container object after it is
-  created and after each cold boot (`pretouchNextContainer` → `CamelfsContainerDO.pretouch`: nothing starts, nothing is
-  bound, it costs nothing idle), and the next cold boot takes that VM id once. A pretouched object minutes old still
-  takes about 300 ms on its first call (p50, pilot); `containerPretouched` in `camelfs_vm_boot` says which boots had one.
 - **No flush on the boot path.** The blob gateway asks the lineage for each blob (`readOwnedBlob`), and gets its bytes
   back when it is not in R2 yet (or is hot), so the outbox flush runs in the background.
 - **Limited networking.** The interception CA is installed by the container's readiness probe itself (`EGRESS_CA_PROBE`:
@@ -116,7 +110,8 @@ after it was paused is stopped as before (final sync, unmount, container destroy
 
 **Bound.** At most 540 s: a paused VM must stop before `CamelfsContainerDO`'s 10-minute orphan alarm. Its ref lease
 (600 s from its boot or last reuse) still applies, so a VM is never kept beyond its lease either. Unset or `0` keeps the
-old behaviour. Production sets 540: an idle VM lives at most about 10 minutes.
+old behaviour. Production sets 0 (off): with cold boots near 1 s, a resumed turn (1.1 s on the pilot) saved about
+1.3 s over a cold one (2.4 s), at the cost of a paused container for up to 540 s per idle period. 540 restores it.
 
 **Billing.** Unchanged for tenants: VM time is billed per command (each exec's `billableMs`), never for boots, pauses or
 idle time. Keep-warm costs the platform an idle container for up to `CAMELFS_VM_KEEPWARM_S` per idle period, about

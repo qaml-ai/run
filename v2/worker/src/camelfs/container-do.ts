@@ -128,6 +128,8 @@ export const LIMITED_EGRESS_SHELL_ENV: Readonly<Record<string, string>> = {
  */
 const CONTAINER_ORPHAN_IDLE_MS = 10 * 60_000;
 const CONTAINER_ORPHAN_DESTROY_RETRY_MS = 60_000;
+/** A call does not rewrite an armed orphan alarm that is at most this much earlier than it would set. */
+const CONTAINER_ORPHAN_REARM_SLACK_MS = 60_000;
 
 /**
  * Warm pool. Each CamelfsContainerDO runs at most one container for one VM, and a VM boot used to cold-start its
@@ -207,6 +209,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private readonly port = 8080;
   private starting?: Promise<Awaited<ReturnType<CamelfsContainerDO["startContainer"]>>>;
   private blobInterceptorRegistered = false;
+  /** The orphan alarm this instance last armed (null: unknown, e.g. after an eviction); see armOrphanAlarm. */
+  private orphanAlarmAt: number | null = null;
 
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
@@ -242,19 +246,6 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts });
     // The egress this container will start with, echoed so the caller can confirm it (lib/sandbox-policy.ts).
     return { egressKey: keyOf(await this.allowedHosts()) };
-  }
-
-  /**
-   * Creates this container's Durable Object ahead of its VM's cold boot (`CamelfsLineageDO.pretouchNextContainer`), so
-   * the boot's first call does not pay the object's creation. It starts nothing and binds nothing: the VM's `prestart`
-   * binds it later, exactly as it binds an object it meets for the first time. One small key makes the object exist.
-   */
-  async pretouch(vmId: string): Promise<void> {
-    const ns = this.env.CAMELFS_CONTAINER_DO;
-    if (!decodeVmLineage(vmId) || vmPoolSlot(vmId) || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
-      throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
-    }
-    if (!(await this.ctx.storage.get("pretouched-at-v1"))) await this.ctx.storage.put("pretouched-at-v1", Date.now());
   }
 
   /**
@@ -655,9 +646,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
             await res.body?.cancel().catch(() => {});
             return;
           }
-          lastErr = res.ok ? "daemon authentication protocol is missing" : `HTTP ${res.status}`;
           await res.body?.cancel().catch(() => {});
+          if (res.ok) {
+            // The daemon is up but speaks another protocol (an image older or newer than this Worker): waiting cannot
+            // fix that, so the start fails now, naming both versions.
+            throw new ApiError(
+              502,
+              "daemon_protocol_mismatch",
+              `camelfs-cf-containerd answered protocol ${res.headers.get("X-Camelfs-Daemon-Protocol") ?? "none"}; this Worker needs ${DAEMON_PROTOCOL}`,
+            );
+          }
+          lastErr = `HTTP ${res.status}`;
         } catch (err) {
+          if (err instanceof ApiError && err.code === "daemon_protocol_mismatch") throw err;
           lastErr = err instanceof Error ? err.message : String(err);
         }
         await new Promise((r) => setTimeout(r, 50));
@@ -679,8 +680,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return execReadyMs;
   }
 
+  /**
+   * Pushes the orphan watchdog to at least `minMs` from now. A daemon call used to rewrite the alarm twice, and the
+   * platform holds a Durable Object's response until its writes are durable, so every exec and collect paid for them.
+   * Now a call writes only when the armed time would move by more than CONTAINER_ORPHAN_REARM_SLACK_MS (an idle
+   * container is still destroyed 9-10 minutes after its last call), or when a long call needs a later alarm.
+   */
   private async armOrphanAlarm(minMs = CONTAINER_ORPHAN_IDLE_MS): Promise<void> {
-    await this.ctx.storage.setAlarm(Date.now() + Math.max(minMs, CONTAINER_ORPHAN_IDLE_MS));
+    const now = Date.now();
+    const at = now + Math.max(minMs, CONTAINER_ORPHAN_IDLE_MS);
+    const slack = minMs > CONTAINER_ORPHAN_IDLE_MS ? 0 : CONTAINER_ORPHAN_REARM_SLACK_MS;
+    if (this.orphanAlarmAt !== null && this.orphanAlarmAt >= at - slack) return;
+    await this.ctx.storage.setAlarm(at);
+    this.orphanAlarmAt = at;
   }
 
   /**
@@ -689,6 +701,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * the instance is not billed until the platform evicts it.
    */
   async alarm(): Promise<void> {
+    this.orphanAlarmAt = null;
     if ((await this.ctx.storage.get(ROLE_KEY)) === "pool") return this.poolAlarm();
     const container = this.ctx.container;
     if (!container?.running) return;
@@ -704,6 +717,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     } catch (err) {
       console.error("camelfs container: orphan destroy failed; retrying", err);
       await this.ctx.storage.setAlarm(Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS);
+      this.orphanAlarmAt = Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS;
     }
   }
 
@@ -744,6 +758,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.ctx.container.destroy();
     }
     this.blobInterceptorRegistered = false;
+    this.orphanAlarmAt = null;
     // The alarm on a stopped container is a no-op, so a failed delete here is harmless.
     await this.ctx.storage.deleteAlarm().catch(() => {});
   }

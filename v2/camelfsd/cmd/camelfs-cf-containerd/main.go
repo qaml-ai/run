@@ -595,6 +595,12 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		Cwd      string            `json:"cwd"`
 		Env      map[string]string `json:"env"`
 		TimeoutS int               `json:"timeoutS"`
+		// Collect: also return the first two-phase delta chunk after the command (what /collect_delta with
+		// twoPhase would answer), so the Worker commits without a second round trip.
+		Collect *struct {
+			MaxBytes int64 `json:"maxBytes"`
+			MaxPuts  int   `json:"maxPuts"`
+		} `json:"collect"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -614,7 +620,17 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "exec_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	if req.Collect == nil {
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	// A collect that fails here leaves "delta" out: the Worker then calls /collect_delta, which reports the error the
+	// usual way. The command's own result never depends on it.
+	delta, _, _, _ := collectWire(sess, cfcontainer.CollectOptions{MaxBytes: req.Collect.MaxBytes, MaxPuts: req.Collect.MaxPuts}, true)
+	writeJSON(w, http.StatusOK, struct {
+		*execResp
+		Delta map[string]any `json:"delta,omitempty"`
+	}{res, delta})
 }
 
 // handleCollectDelta reports the workspace changes since the committed baseline.
@@ -642,17 +658,28 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusGone, "vm_lost", "vm session not found")
 		return
 	}
+	out, status, code, err := collectWire(sess, cfcontainer.CollectOptions{
+		AfterPath: req.AfterPath,
+		MaxBytes:  req.MaxBytes,
+		MaxPuts:   req.MaxPuts,
+	}, req.TwoPhase)
+	if err != nil {
+		writeErr(w, status, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// collectWire is /collect_delta's answer: the workspace delta (two-phase: one bounded chunk with its deltaId; legacy:
+// all of it, the baseline moving now), as the wire map, or the HTTP status and code of its error.
+func collectWire(sess *vmSession, opts cfcontainer.CollectOptions, twoPhase bool) (map[string]any, int, string, error) {
 	var (
 		delta *cfcontainer.WorkspaceDelta
 		res   *cfcontainer.CollectResult
 		err   error
 	)
-	if req.TwoPhase {
-		res, err = sess.fuse.CollectDeltaChunk(cfcontainer.CollectOptions{
-			AfterPath: req.AfterPath,
-			MaxBytes:  req.MaxBytes,
-			MaxPuts:   req.MaxPuts,
-		})
+	if twoPhase {
+		res, err = sess.fuse.CollectDeltaChunk(opts)
 		if err == nil {
 			delta = res.Delta
 		}
@@ -661,15 +688,12 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 	}
 	if err != nil {
 		if errors.Is(err, cfcontainer.ErrReadOnly) {
-			writeErr(w, http.StatusConflict, "workspace_read_only", err.Error())
-			return
+			return nil, http.StatusConflict, "workspace_read_only", err
 		}
 		if errors.Is(err, safepath.ErrFileTooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "file_too_large", err.Error())
-			return
+			return nil, http.StatusRequestEntityTooLarge, "file_too_large", err
 		}
-		writeErr(w, http.StatusInternalServerError, "delta_failed", err.Error())
-		return
+		return nil, http.StatusInternalServerError, "delta_failed", err
 	}
 	type wirePut struct {
 		Path       string `json:"path"`
@@ -705,12 +729,9 @@ func (d *daemonServer) handleCollectDelta(w http.ResponseWriter, r *http.Request
 		out["hasMore"] = res.HasMore
 		out["nextAfterPath"] = res.NextAfterPath
 	}
-	writeJSON(w, http.StatusOK, out)
+	return out, http.StatusOK, "", nil
 }
 
-// handleAckDelta advances the baseline for deltas the Worker has committed. Unknown ids are
-// counted, not errors: the commit is durable either way, and an un-acked delta is only
-// re-reported by the next collect.
 func (d *daemonServer) handleAckDelta(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		VMID     string   `json:"vmId"`

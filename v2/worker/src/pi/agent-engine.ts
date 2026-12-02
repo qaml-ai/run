@@ -994,6 +994,28 @@ export class PiAgentEngine {
     this.host.ctx.waitUntil(work);
   }
 
+  /**
+   * A workspace agent's first run creates its repository (a new lineage: 0.4-1 s, most of it the platform creating the
+   * Durable Object) while the model thinks, instead of when the first workspace tool call needs it. Nothing waits for
+   * it here: every user of the repository still calls `ensureAgentRepository`, which joins this one in-flight creation
+   * or, if it failed, tries again and reports that error to the tool call. A failure here is logged, never hidden.
+   */
+  private provisionRepoEarly(cfg: AgentConfig): void {
+    const builtins = cfg.builtins ?? [];
+    if (!builtins.includes("bash") && !builtins.includes("files")) return;
+    if (cfg.repoId) return;
+    this.host.ctx.waitUntil(this.host.ensureAgentRepository().then(
+      () => {},
+      (err: unknown) => {
+        console.warn(JSON.stringify({
+          event: "agent_repo_early_provision_failed",
+          agentId: cfg.id,
+          error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+        }));
+      },
+    ));
+  }
+
   private recordFilesChanged(files: string[]): void {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) return;
@@ -3675,6 +3697,7 @@ export class PiAgentEngine {
       if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
       // The workspace VM boots while the model thinks about the prompt.
       this.prewarmVm(cfg);
+      this.provisionRepoEarly(cfg);
 
       if (this.host.hasEventSubscribers()) {
         await this.startWatchForTracker(tracker);
