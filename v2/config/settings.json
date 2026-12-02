@@ -576,6 +576,18 @@
       "note": "true: the admin route may point the base snapshot at a missing id to test the canary (pilot only; never in production)"
     },
     {
+      "name": "CAMELFS_TEST_HOOKS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "true: tests may hold a lineage's checkpoint at a named step or drop one delta ack (test configs only; never in a deployment)"
+    },
+    {
       "name": "CAMELFS_VM_IDLE_TIMEOUT_S",
       "kind": "var",
       "workers": [

@@ -356,6 +356,22 @@ function isVmUnavailableError(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 404 || err.status === 410);
 }
 
+/**
+ * A tree every mount can hold: no file or symlink has a descendant. The daemon refuses to mount anything else
+ * (`invalid_tree`), so a head that broke this would stop every later boot of the ref.
+ */
+function assertMountableTree(entries: TreeEntry[]): void {
+  const leaves = new Set(entries.filter((e) => e.type !== "dir").map((e) => e.path));
+  for (const e of entries) {
+    for (let i = e.path.indexOf("/"); i > 0; i = e.path.indexOf("/", i + 1)) {
+      const parent = e.path.slice(0, i);
+      if (leaves.has(parent)) {
+        throw new ApiError(422, "invalid_tree", `"${e.path}" would be inside "${parent}", which is a file; remove or rename one of them`);
+      }
+    }
+  }
+}
+
 function isNonRetryableSyncError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 413;
 }
@@ -391,6 +407,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   private readonly activeExecs = new Map<string, number>();
   /** vmIds whose stop is in progress; a concurrent exec waits for it and then reports vm_stopped. */
   private readonly stopping = new Map<string, Promise<unknown>>();
+  /** Per ref: a checkpoint's commit and a live file-tool write never interleave (withRefLock). */
+  private readonly refLocks = new Map<string, Promise<unknown>>();
+  /** CAMELFS_TEST_HOOKS only: one-shot holds (ms) at named steps, and "drop_ack". */
+  private readonly testHooks = new Map<string, number>();
   private readonly resuming = new Set<string>();
   /**
    * A VM boot leases the ref at its head and mounts that commit. A write (or restore) that committed while the mount
@@ -473,6 +493,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         text TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (vm_id, exec_id, stream, part)
+      );
+
+      -- Delta ids of a commit the daemon has not been told about yet. Written with the commit; the ack is retried
+      -- before the VM's next command or collect, so the daemon's baseline never lags a published head.
+      CREATE TABLE IF NOT EXISTS pending_acks (
+        vm_id TEXT NOT NULL,
+        delta_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (vm_id, delta_id)
       );
 
       CREATE TABLE IF NOT EXISTS meta_objects (
@@ -780,6 +809,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       now - EXEC_RECEIPTS_TTL_MS,
     ).rowsWritten;
     this.sql.exec(`DELETE FROM exec_receipt_outputs WHERE created_at < ?`, now - EXEC_RECEIPTS_TTL_MS);
+    // A VM that stopped or was lost has no daemon to tell.
+    this.sql.exec(`DELETE FROM pending_acks WHERE vm_id NOT IN (SELECT vm_id FROM vms WHERE state = 'running')`);
     deleted.vms = this.sql.exec(
       `DELETE FROM vms WHERE state != 'running' AND last_active_at < ?`,
       now - VM_ROWS_TTL_MS,
@@ -1309,6 +1340,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.sql.exec(`DELETE FROM exec_receipts`);
       this.sql.exec(`DELETE FROM exec_receipt_outputs`);
+      this.sql.exec(`DELETE FROM pending_acks`);
       this.sql.exec(`DELETE FROM vms`);
       this.sql.exec(`DELETE FROM refs`);
       this.sql.exec(`DELETE FROM lineage_meta`);
@@ -1679,6 +1711,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     });
 
     const newTreeEntries = [...treeMap.values()];
+    // Refused before anything is written: the ref keeps its head.
+    assertMountableTree(newTreeEntries);
     const newTreeBytes = encodeTreeBytes(newTreeEntries);
     const newTreeHash = await hashObject("tree", newTreeBytes);
     const newCommitObj: CommitObject = {
@@ -1742,62 +1776,71 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         );
       }
 
-      let liveVm = this.getRunningVmByRef(refName);
-      if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
-        try {
-          await this.vmDaemon(liveVm.vm_id, "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
-        } catch (err) {
-          if (!isVmLostError(err)) throw err;
-          liveVm = null; // the VM is gone and marked lost; the write still lands on the ref
-        }
-      }
-
-      this.ctx.storage.transactionSync(() => {
-        const current = this.getRefRow(refName);
-        if (!current || current.commit_hash !== latestRef.commit_hash) {
+      // The live write and its ref update hold the ref's lock: a checkpoint cannot publish between them, so a write
+      // that reached the VM always reaches the ref (and the checkpoint sees it as newer, see stalePaths).
+      await this.withRefLock(refName, async () => {
+        const before = this.getRefRow(refName);
+        if (!before || before.commit_hash !== latestRef.commit_hash) {
+          // Nothing reached the VM yet: the caller retries on the new head.
           throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
         }
-        this.sql.exec(
-          `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
-          newCommitHash,
-          newTreeHash,
-          now,
-          refName,
-        );
-        if (durability !== "serial_r2") {
-          this.putMetaRow("tree", newTreeHash, JSON.stringify(newTreeEntries));
-          this.rememberTree(newTreeHash, newTreeEntries);
-          this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
-          this.indexCommits([newCommitHash]);
-          preparedPuts.forEach((item, idx) => {
-            if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
-              this.sql.exec(
-                `INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`,
-                blobHashes[idx],
-                item.data,
-                item.data.byteLength,
-                now,
-              );
-            }
-          });
+        let liveVm = this.getRunningVmByRef(refName);
+        if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
+          try {
+            await this.vmDaemon(liveVm.vm_id, "/apply_ops", { vmId: liveVm.vm_id, ops: vmOps });
+          } catch (err) {
+            if (!isVmLostError(err)) throw err;
+            liveVm = null; // the VM is gone and marked lost; the write still lands on the ref
+          }
         }
-        for (const ob of outboxToEnqueue) {
+
+        this.ctx.storage.transactionSync(() => {
+          const current = this.getRefRow(refName);
+          if (!current || current.commit_hash !== latestRef.commit_hash) {
+            throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
+          }
           this.sql.exec(
-            `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`,
-            ob.hash,
-            ob.kind,
-            ob.data,
-            now,
-          );
-        }
-        if (liveVm && liveVm.holder === holder) {
-          this.sql.exec(
-            `UPDATE vms SET head_commit = ?, last_active_at = ? WHERE vm_id = ?`,
+            `UPDATE refs SET commit_hash = ?, tree_hash = ?, updated_at = ? WHERE name = ?`,
             newCommitHash,
+            newTreeHash,
             now,
-            liveVm.vm_id,
+            refName,
           );
-        }
+          if (durability !== "serial_r2") {
+            this.putMetaRow("tree", newTreeHash, JSON.stringify(newTreeEntries));
+            this.rememberTree(newTreeHash, newTreeEntries);
+            this.putMetaRow("commit", newCommitHash, JSON.stringify(newCommitObj));
+            this.indexCommits([newCommitHash]);
+            preparedPuts.forEach((item, idx) => {
+              if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
+                this.sql.exec(
+                  `INSERT OR IGNORE INTO hot_blobs (hash, data, size, updated_at) VALUES (?, ?, ?, ?)`,
+                  blobHashes[idx],
+                  item.data,
+                  item.data.byteLength,
+                  now,
+                );
+              }
+            });
+          }
+          for (const ob of outboxToEnqueue) {
+            this.sql.exec(
+              `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`,
+              ob.hash,
+              ob.kind,
+              ob.data,
+              now,
+            );
+          }
+          if (liveVm && liveVm.holder === holder) {
+            this.sql.exec(
+              `UPDATE vms SET head_commit = ?, last_active_at = ? WHERE vm_id = ?`,
+              newCommitHash,
+              now,
+              liveVm.vm_id,
+            );
+          }
+        });
       });
 
       committed = true;
@@ -2389,6 +2432,61 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     });
   }
 
+  /** Tests only (CAMELFS_TEST_HOOKS=true): hold the next checkpoint `ms` at step `at`, or drop the next delta ack. */
+  async setTestHook(at: "after_first_chunk" | "before_commit" | "drop_ack", ms = 0): Promise<void> {
+    if (this.env.CAMELFS_TEST_HOOKS !== "true") throw new ApiError(404, "not_found", "test hooks are off");
+    this.testHooks.set(at, ms);
+  }
+
+  private async testHold(at: string): Promise<void> {
+    const ms = this.testHooks.get(at);
+    if (ms === undefined) return;
+    this.testHooks.delete(at);
+    await new Promise((r) => setTimeout(r, ms));
+  }
+
+  /** Runs fn with the ref's lock held (one holder at a time, in arrival order). */
+  private async withRefLock<T>(ref: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.refLocks.get(ref) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((r) => (release = r));
+    const chained = prev.then(() => mine);
+    this.refLocks.set(ref, chained);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.refLocks.get(ref) === chained) this.refLocks.delete(ref);
+    }
+  }
+
+  /**
+   * Delivers the acks of commits whose ack did not reach the daemon. Before the VM runs or collects anything else:
+   * a file committed without its ack has no baseline entry, so deleting it would never reach the next checkpoint.
+   */
+  private async flushPendingAcks(vmId: string): Promise<void> {
+    const ids = this.sql
+      .exec<{ delta_id: string }>(`SELECT delta_id FROM pending_acks WHERE vm_id = ? ORDER BY created_at`, vmId)
+      .toArray()
+      .map((r) => r.delta_id);
+    if (ids.length === 0) return;
+    let res: { acked?: number; unknown?: number };
+    try {
+      res = await this.vmDaemon<{ acked?: number; unknown?: number }>(vmId, "/ack_delta", { vmId, deltaIds: ids });
+    } catch (err) {
+      if (isVmLostError(err)) throw err;
+      throw new ApiError(503, "workspace_ack_pending",
+        `the sandbox has not confirmed its last commit (${err instanceof Error ? err.message : String(err)}); retry the command`);
+    }
+    if (res.unknown) {
+      // The daemon dropped them (it keeps 64 un-acked chunks). Their paths are re-reported and match the tree; only a
+      // delete of a file created and committed in those chunks could be missed (v2/docs/CAMELFS_CONTRACT.md).
+      console.error("camelfs: pending acks unknown to the daemon", { vmId, unknown: res.unknown, acked: res.acked });
+    }
+    this.sql.exec(`DELETE FROM pending_acks WHERE vm_id = ? AND delta_id IN (${ids.map(() => "?").join(",")})`, vmId, ...ids);
+  }
+
   private beginExec(vmId: string): void {
     this.activeExecs.set(vmId, (this.activeExecs.get(vmId) ?? 0) + 1);
   }
@@ -2481,6 +2579,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // The exec also returns the workspace's first delta chunk, so a command and its commit take one daemon round trip
     // (a read-only workspace has nothing to collect); later chunks of a large delta come from /collect_delta.
     const collect = !req.commit?.skip && !accessFromKey(vm.access_key).readOnly;
+    // Before dispatch: a failure here has not run the command.
+    await this.flushPendingAcks(vmId);
     const execOut = await this.vmDaemon<ContainerExecResponse>(vmId, "/exec", {
       vmId,
       execId,
@@ -2560,11 +2660,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           commitRes = await this.commitStagedDelta(vmId, author, message, staged, false, recordExec);
         }
       } catch (err) {
-        if (isVmLostError(err)) throw err;
-        // The workspace still holds every change (nothing was acked): report it, keep the output,
-        // and let the next command's collect pick the files up again.
-        commitFailure =
-          err instanceof ApiError ? err : new ApiError(500, "commit_failed", err instanceof Error ? err.message : String(err));
+        // The command ran: its exit status, output and VM time are kept whatever the checkpoint met. A VM lost now
+        // (the daemon marked it lost) took its uncommitted changes with it; that is this command's commit error,
+        // never a reason to run the command again. Otherwise the workspace still holds every change (nothing was
+        // acked) and the next command's collect picks the files up again.
+        commitFailure = isVmLostError(err)
+          ? new ApiError(410, "vm_lost",
+            "the sandbox was lost after the command finished and before its file changes were committed; those changes are gone")
+          : err instanceof ApiError ? err : new ApiError(500, "commit_failed", err instanceof Error ? err.message : String(err));
         console.error("camelfs: exec commit failed; workspace changes stay uncommitted", {
           vmId,
           execId,
@@ -2665,6 +2768,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
     if (accessFromKey(this.getVmRow(vmId)?.access_key).readOnly) return staged;
+    if (!first) await this.flushPendingAcks(vmId);
     const seen = new Set<string>();
     let directR2Puts = 0;
     let afterPath = "";
@@ -2679,6 +2783,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
       else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
       directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, directR2Puts, preserve);
+      if (staged.chunks === 1) await this.testHold("after_first_chunk");
       if (!chunk.hasMore || !chunk.nextAfterPath) break;
       if (chunk.nextAfterPath <= afterPath) {
         throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
@@ -2870,6 +2975,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (changed.size === 0) return null;
     const treeEntries = [...treeMap.values()];
+    assertMountableTree(treeEntries);
     const treeBytes = encodeTreeBytes(treeEntries);
     const tree = await hashObject("tree", treeBytes);
     const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: Date.now() };
@@ -2894,14 +3000,53 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     /** Runs inside the transaction that moves the ref, with the commit it publishes (the exec's receipt). */
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
   ): Promise<CamelFsVmExecResult["commit"]> {
+    await this.testHold("before_commit");
+    const ref = this.getVmRow(vmId)?.ref;
+    if (!ref) throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
+    return this.withRefLock(ref, () => this.commitStagedDeltaLocked(vmId, author, message, staged, preserve, onCommitted));
+  }
+
+  /**
+   * Paths of the staged chunks that a file-tool write changed after they were collected: the live workspace and the
+   * daemon's baseline hold that newer write, which publishes itself, so the collected bytes must not. Empty for a
+   * daemon without /check_delta (an image from before it), which keeps the earlier behaviour until it is replaced.
+   */
+  private async stalePaths(vmId: string, staged: StagedWorkspaceDelta): Promise<Set<string>> {
+    if (!staged.twoPhase || staged.deltaIds.length === 0) return new Set();
+    try {
+      const res = await this.vmDaemon<{ stale?: string[]; unknown?: string[] }>(vmId, "/check_delta", { vmId, deltaIds: staged.deltaIds });
+      if (res.unknown?.length) {
+        throw new ApiError(409, "delta_unknown", "the sandbox no longer holds this checkpoint's collected changes; they are collected again next time");
+      }
+      return new Set(res.stale ?? []);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404 && err.code !== "delta_unknown") {
+        console.warn("camelfs: daemon has no /check_delta (older image); the checkpoint cannot see later file-tool writes", vmId);
+        return new Set();
+      }
+      throw err;
+    }
+  }
+
+  private async commitStagedDeltaLocked(
+    vmId: string,
+    author: string,
+    message: string,
+    staged: StagedWorkspaceDelta,
+    preserve: boolean,
+    onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
+  ): Promise<CamelFsVmExecResult["commit"]> {
     for (let attempt = 0; ; attempt++) {
       const vm = this.getVmRow(vmId);
       if (!vm || vm.state !== "running") {
         throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
       }
+      // The head first, then the daemon: a file-tool write after this read moves the head and fails the CAS below.
       const base = vm.head_commit;
+      const stale = await this.stalePaths(vmId, staged);
+      const updates = stale.size ? staged.updates.filter((u) => !stale.has(u.path)) : staged.updates;
       const baseObj = await this.getCommitFast(base);
-      const built = await this.buildCommitFromUpdates(base, baseObj.tree, author, message, staged.updates);
+      const built = await this.buildCommitFromUpdates(base, baseObj.tree, author, message, updates);
       if (!built) {
         return { changed: false, commit: base, tree: baseObj.tree, filesChanged: [] };
       }
@@ -2944,6 +3089,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             freshVm.ref,
           );
           this.sql.exec(`UPDATE vms SET head_commit = ? WHERE vm_id = ?`, built.commit, vmId);
+          if (staged.twoPhase) {
+            for (const id of staged.deltaIds) {
+              this.sql.exec(`INSERT OR IGNORE INTO pending_acks (vm_id, delta_id, created_at) VALUES (?, ?, ?)`, vmId, id, now);
+            }
+          }
           onCommitted?.({ changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged });
         });
       } catch (err) {
@@ -2958,10 +3108,17 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   /** Tells the daemon the staged chunks are committed so its baseline advances. Best effort. */
   private async ackWorkspaceDelta(vmId: string, staged: StagedWorkspaceDelta): Promise<void> {
     if (!staged.twoPhase || staged.deltaIds.length === 0) return;
+    if (this.testHooks.has("drop_ack")) {
+      this.testHooks.delete("drop_ack");
+      return;
+    }
     try {
       await callContainerDaemon(this.env, vmId, "/ack_delta", "POST", { vmId, deltaIds: staged.deltaIds });
+      const ids = staged.deltaIds;
+      this.sql.exec(`DELETE FROM pending_acks WHERE vm_id = ? AND delta_id IN (${ids.map(() => "?").join(",")})`, vmId, ...ids);
     } catch (err) {
-      // The commit is durable; an un-acked chunk is re-reported next time and matches the tree.
+      // The commit is durable and its ids stay in pending_acks: flushPendingAcks delivers them before the VM's next
+      // command or collect.
       console.warn("camelfs: ack_delta failed", vmId, err instanceof Error ? err.message : String(err));
     }
   }
