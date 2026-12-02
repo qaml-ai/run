@@ -23,6 +23,9 @@ test("new AgentDO retains reports until the old TenantDO upgrades", { timeout: 9
     ["id", "key", "model", "repoId", "branch", "definition", "running", "createdAt", "updatedAt"].sort());
   assert.equal(previous.id, f.agent.id);
   assert.equal(previous.running, false);
+  const oldPage = await f.page("limit=5");
+  assert.deepEqual(Object.keys(oldPage), ["agents", "total"]);
+  assert.deepEqual(Object.keys(oldPage.agents[0]!).sort(), Object.keys(previous).sort());
 
   await f.mode("healthy");
   // Only the list is polled. The periodic job must wake the agent and deliver its retained terminal event.
@@ -30,6 +33,10 @@ test("new AgentDO retains reports until the old TenantDO upgrades", { timeout: 9
   assert.equal(current.agents[0]?.latestRun?.status, "completed");
   assert.deepEqual(current.failures24h, { runs: 0, agents: 0 });
   await until(f.rows, rows => rows.length === 0, "acknowledgement after upgrade");
+  const page = await f.page("limit=5");
+  assert.deepEqual(page.failures24h, { runs: 0, agents: 0 });
+  assert.equal(page.agents[0]?.failedRuns24h, 0);
+  assert.deepEqual(page.agents, current.agents);
 
   const legacyRpc = await f.call<AgentListView["agents"]>("tenant", "list");
   const { failedRuns24h: _count, ...expected } = current.agents[0]!;

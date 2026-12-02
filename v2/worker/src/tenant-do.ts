@@ -136,9 +136,10 @@ interface AgentListOptions {
   definitionId?: string;
 }
 interface AgentListPage {
-  agents: AgentListEntry[];
+  agents: Array<AgentListEntry & { failedRuns24h: number }>;
   nextCursor?: string;
   total: number;
+  failures24h: { runs: number; agents: number };
 }
 
 export interface RepoRecord {
@@ -4250,24 +4251,35 @@ export class TenantDO extends DurableObject<Env> {
       )
       .toArray();
 
-    const agents = rows.map(mapRow);
+    // Include the account-wide failure counts even on filtered pages (V2-L19).
+    const { counts, failures24h } = this.readAgentFailures24h();
+    const agents = rows.map(row => ({ ...mapRow(row), failedRuns24h: counts.get(row.id) ?? 0 }));
     const nextOffset = offset + agents.length;
     return {
       agents,
       ...(nextOffset < total ? { nextCursor: String(nextOffset) } : {}),
       total,
+      failures24h,
     };
   }
 
   async listAgentsView() {
     const agents = await this.listAgents();
+    const { counts, failures24h } = this.readAgentFailures24h();
+    return {
+      agents: agents.map(agent => ({ ...agent, failedRuns24h: counts.get(agent.id) ?? 0 })),
+      failures24h,
+    };
+  }
+
+  private readAgentFailures24h() {
     const rows = this.ctx.storage.sql.exec<{ agent_id: string; n: number }>(
       "SELECT agent_id, COUNT(*) AS n FROM agent_run_failures WHERE at > ? GROUP BY agent_id",
       Date.now() - 24 * 3_600_000,
     ).toArray();
     const counts = new Map(rows.map(row => [row.agent_id, row.n]));
     return {
-      agents: agents.map(agent => ({ ...agent, failedRuns24h: counts.get(agent.id) ?? 0 })),
+      counts,
       failures24h: { runs: rows.reduce((sum, row) => sum + row.n, 0), agents: rows.length },
     };
   }
