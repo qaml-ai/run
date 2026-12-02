@@ -1354,6 +1354,8 @@ export interface UpsertKeyedAgentOptions {
   compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
   /** Called after the TenantDO step and after the AgentDO step (Server-Timing). */
   mark?: (step: "prepare" | "init") => void;
+  /** The initial run's own spend limit (`input.prompt`); the OpenAI Agents facade's session `spend_control`. */
+  initialRunSpendLimitUsd?: number;
 }
 
 /**
@@ -1573,6 +1575,7 @@ export async function upsertKeyedAgent(
               outputSchema: input.outputSchema,
               maxSteps: input.maxSteps,
               supersedeInputs: input.supersedeInputs,
+              ...(opts.initialRunSpendLimitUsd !== undefined ? { spendLimitUsd: opts.initialRunSpendLimitUsd } : {}),
             },
             hints: {
               runId: preacquireRunId,
@@ -2985,7 +2988,7 @@ registerOpsRoutes(app);
 // Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.
 app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 // OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
-app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx)));
+app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
