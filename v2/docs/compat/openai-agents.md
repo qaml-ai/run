@@ -72,10 +72,10 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | Endpoint | Status | Notes |
 | --- | --- | --- |
 | `POST/GET /agents`, `GET/POST/DELETE /agents/{id}` | Supported | Cursor pages (`after`, `limit` ≤ 100, `order`) |
-| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with inline `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded). `vault_ids` and `review: auto_review` are 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
+| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with inline `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded), `vault_ids` (see Vaults). `review: auto_review` is 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
-| `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`. Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
+| `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`, `vault_ids` (replaces them; `null` or `[]` clears). Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
 | `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
 | `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
@@ -85,13 +85,13 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now. Scheduled fires of `existing_session` automations are not listed as invocations |
-| `/vaults`, `/vaults/{id}/credentials` | Not supported | 400. Put MCP credentials in `transport.authorization` or `headers`, model keys in camelRun provider keys |
+| `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` credentials only; `mcp_oauth` and `environment_variable` are 400 (see Vaults) |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
 | `POST /_camelrun/import` | camelRun only | Copies agents, sessions (with history), artifacts and automations from OpenAI. See below |
 
 ### Rejected with a 400 (code `unsupported_parameter`)
 
-- **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP `credential_id` (vaults), MCP
+- **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP
   `connection_origin: environment`, and `web_search.allowed_domains`.
 - **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
   `environment_template_id`. `files` of type `file_id`, `files` on a stored environment (`POST /agents/environments`)
@@ -277,7 +277,7 @@ each occurrence starts a turn there (queued behind a running one). `session_id` 
 
 - **Checked at creation.** The target is checked as `POST /agents/sessions` checks a session: the agent exists, the
   model is known, the environment, network policy, packages and inline files are valid. A problem is a 400 naming
-  `target.<field>`, not a failed invocation later. `vault_ids` is a 400 `unsupported_parameter`, as on sessions.
+  `target.<field>`, not a failed invocation later. `vault_ids` must name this tenant's vaults (an unknown one is a 400 on `target.vault_ids`); each fired session uses them (see Vaults).
 - **What reads show.** `target` is OpenAI's `AutomationTarget`. An inline `agent` shows its config with MCP
   credentials as `"[redacted]"`. `environment` shows what was given (`null` for what was not), and leaves out setup
   commands, variables and file contents (inline files show `path`, `size_bytes` and `type`).
@@ -319,6 +319,40 @@ each occurrence starts a turn there (queued behind a running one). `session_id` 
 - **Not carried over from OpenAI:** `pause_reason: target_session_failed` (camelRun never pauses an automation by
   itself), agent-created automations (`created_by.type: agent`; the `automations` tool is a 400), and
   `skip_reason: pending_delivery` (a `new_session` fire never waits on another).
+
+## Vaults
+
+`client.beta.agents.vaults` and `vaults.credentials` (create, retrieve, update, list, delete) work for `static_bearer`
+credentials: a token bound to one HTTPS `mcp_server_url`. A session's `vault_ids` sends each credential to the MCP
+tool it binds as `Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the Claude facade)
+and `worker/src/compat/openai/vaults.ts`.
+
+- **Binding, as OpenAI documents it.** An MCP tool's `credential_id` names an attached credential, which must be bound
+  to the tool's `server_url` (else `400`). Without one, the tool uses the attached credential whose URL matches, when
+  exactly one does; several are a `400` asking for `credential_id`. URLs match after lowercasing scheme and host and
+  dropping a default port and trailing slashes. The vault credential replaces a `transport.authorization` the tool
+  also carries.
+- **Refused (400 `unsupported_parameter`, `param: "auth.type"`).** `mcp_oauth` (camelRun does not run the OAuth
+  refresh flow for vault credentials: store the current access token as `static_bearer` and rotate it) and
+  `environment_variable` (camelRun's sandbox has no egress proxy that substitutes a secret, and putting it in the
+  sandbox would expose it to the code the agent runs).
+- **Write-only secrets.** Reads show `auth: { type, mcp_server_url }`. An update rotates `auth.token` and replaces
+  `metadata`; the URL and type are fixed.
+- **Limits.** `mcp_server_url` is unique among a vault's credentials (`409`); 20 credentials per vault; 20 vaults per
+  session (camelRun's limit). An unknown vault in `vault_ids` is a `404` and nothing is created. Deleting a vault
+  deletes its credentials. `status` and `metadata[key]` list filters work; there is no archive in this API, so every
+  vault and credential is `active`.
+- **When credentials take effect (camelRun's choice).** At session creation and update, and again before each event
+  posted to the session: a rotated, new or deleted credential applies from the next turn (the session's agent is
+  re-configured only when the binding changed; a turn already running keeps its header). The re-check reads each vault
+  once per post, only for sessions with vaults.
+- **Where the token goes.** Into the session's camelRun agent as that MCP server's header, like `transport.authorization`:
+  redacted on every read, sent only to that URL (MCP calls refuse redirects), never into the sandbox, never logged.
+  The facade's session document keeps only the vault ids and which credential each tool uses. Tokens are sealed with
+  `VAULT_SECRET` (AES-GCM, bound to the tenant and the credential id) in the caller's TenantDO (`oai.vault`,
+  `oai.vault_credential`, `oai.vault_key`). Vaults made through `/anthropic/v1` are not visible here, nor these there.
+- **No new destinations.** A credential attaches only to an MCP tool the session already has (its `server_url`
+  passed the SSRF guard when the tool was written); a vault never adds a server or widens where a session connects.
 
 ## Errors
 
@@ -378,7 +412,9 @@ It reads the customer's data through the real API (`OpenAI-Beta: agents=v1`), wi
   inline files, a stored environment (`environment_id`) or a template is skipped, and the others are listed in
   `warnings` (re-enter setup commands and variables with an update). `vault_ids` are dropped with a warning.
 - **Vaults** are listed with their credentials' names, types and MCP server URLs, each `needs_reentry: true`.
-  Secrets cannot be exported. MCP servers that had credentials are listed in `needs_reentry` too.
+  Secrets cannot be exported. Each vault's `next_step` says to create it in camelRun (`POST /vaults`) and re-enter its
+  `static_bearer` credentials. Imported sessions lose `vault_ids` (set them again with a session update). MCP servers
+  that had credentials are listed in `needs_reentry` too.
 - **Assistants** are reported as not importable: the Assistants API was shut down on 2026-08-26.
 
 Dropped tools and environment settings are listed in `warnings`, and so is each network policy imported.
@@ -430,7 +466,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
 - **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins,
-  `container_size` (recorded only); vaults; environment templates; network denylists;
+  `container_size` (recorded only); `mcp_oauth` and `environment_variable` vault credentials; environment templates; network denylists;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session** fire as camelRun schedules on the session's agent, so their scheduled
   occurrences are not listed as invocations (manual ones are), and a once automation of this kind stays `active` after

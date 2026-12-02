@@ -162,14 +162,17 @@ export const NOT_MOVED: NotMovedNote[] = [
     what: "vault_secrets",
     detail: "Vault credentials are write-only at Anthropic, so no secret is copied. Imported sessions have no vault_ids.",
     next_step:
-      "Re-enter each secret where camelRun uses it: model keys with PUT /v2/providers/:provider, MCP tokens as " +
-      "mcpServers[].headers on PUT /v2/agents/cma_<session id>.",
+      "Recreate each vault in camelRun (POST /v1/vaults) and re-enter its static_bearer credentials " +
+      "(POST /v1/vaults/:id/credentials; mcp_oauth and environment_variable credentials are refused), then name the " +
+      "vaults in new sessions' vault_ids. Model keys go in PUT /v2/providers/:provider.",
     docs: DOCS.secrets,
   },
   {
     what: "mcp_credentials",
     detail: "MCP server URLs are copied; the credentials they used (from vaults) are not, so authenticated servers fail until re-entered.",
-    next_step: "PUT /v2/agents/cma_<session id> with mcpServers: [{ name, url, headers: { Authorization: \"Bearer …\" } }].",
+    next_step:
+      "Store the token in a camelRun vault (POST /v1/vaults/:id/credentials, static_bearer) and create a session with its vault_ids, " +
+      "or PUT /v2/agents/cma_<session id> with mcpServers: [{ name, url, headers: { Authorization: \"Bearer …\" } }].",
     docs: DOCS.secrets,
   },
   {

@@ -337,7 +337,13 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     // System packages the image already has need no build: the environment is ready at once.
     const sysOnly = await agents.environments.create({ environment: { type: "openai_hosted", packages: { system: ["git", "curl"] } } } as never);
     assert.equal((sysOnly as unknown as { status: string }).status, "ready");
-    await assert.rejects(agents.vaults.list(), (err: unknown) => err instanceof OpenAI.BadRequestError);
+    // Vaults are supported (openai-agents-compat-vaults.test.ts); OAuth credentials are not.
+    const vault = await agents.vaults.create({ name: "unsupported-auth" });
+    await assert.rejects(
+      agents.vaults.credentials.create(vault.id, { name: "oauth", auth: { type: "mcp_oauth", mcp_server_url: "https://mcp.example.com/mcp", access_token: "x" } }),
+      (err: unknown) => err instanceof OpenAI.BadRequestError && (err.error as { code?: string }).code === "unsupported_parameter",
+    );
+    await agents.vaults.delete(vault.id);
     await assert.rejects(agents.retrieve("agent_doesnotexist"), (err: unknown) => {
       assert.ok(err instanceof OpenAI.NotFoundError);
       assert.equal((err.error as { type?: string }).type, "not_found_error");
@@ -782,7 +788,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     await bad({ name: "x", type: "periodic", expression: "0 0 * * *", timezone: "UTC", run_at: runAt + 60, target }, "run_at");
     await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, agent: { model: "mock/default" } } }, "target.agent_id");
     await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, input: [] } }, "target.input");
-    await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, vault_ids: ["vault_1"] } }, "target.vault_ids", "unsupported_parameter");
+    await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, vault_ids: ["vault_1"] } }, "target.vault_ids"); // no such vault in this tenant
     await bad(
       { name: "x", type: "once", run_at: runAt + 60, target: { ...target, environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } } },
       "target.environment.network.blocked_domains",

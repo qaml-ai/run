@@ -119,6 +119,7 @@ import {
   type SessionRosterEntry,
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
+import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultCredentials, type SessionVaults } from "./vaults.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
@@ -180,6 +181,8 @@ interface SessionDoc extends Json {
   policy?: number;
   /** A multiagent session's roster: one camelRun definition per entry (`multiagent.ts`). */
   roster?: SessionRosterEntry[];
+  /** The session's vaults and what its MCP servers are bound to (no secret): `compat/anthropic/vaults.ts`. */
+  vaults?: SessionVaults;
 }
 
 const SESSION_POLICY = 2;
@@ -260,10 +263,16 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
   }
   // A server kept with the same name and URL keeps what was added to it through /v2 (headers, runtime auth).
   const kept = new Map((before.mcpServers ?? []).map((m) => [`${m.name}\n${m.url}`, m]));
-  const mcpServers = (cfg.mcpServers ?? []).map((m) => {
+  let mcpServers = (cfg.mcpServers ?? []).map((m) => {
     const prev = kept.get(`${m.name}\n${m.url}`);
     return prev ? { ...m, ...(prev.headers ? { headers: prev.headers } : {}), ...(prev.auth ? { auth: prev.auth } : {}), ...(prev.audience ? { audience: prev.audience } : {}) } : m;
   });
+  // The session's vault credentials follow the new server list: a new server whose URL a credential names gets it.
+  if (doc.vaults?.ids.length) {
+    const applied = await withVaultCredentials(cma, doc.vaults.ids, mcpServers, bindingOf(doc.vaults.bound, null));
+    mcpServers = applied.servers;
+    doc.vaults = { ids: doc.vaults.ids, bound: { ...rosterBindings(doc.vaults.bound), ...applied.bound } };
+  }
   await v2(cma, "PUT", `/v2/agents/${key}`, {
     builtins: cfg.builtins,
     builtinTools: cfg.builtinTools,
@@ -277,6 +286,8 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     const { queue: _queue, ...def } = camelConfigFor({ ...next, multiagent: null }, { model: { anthropicDirect: true } });
     // Keep the model and skill slugs the definition was made with (resolved when the session was created).
     const prevDef = await cma.tenant.getDefinition(e.slug);
+    // The copies' new servers get the session's vault credentials too.
+    if (doc.vaults?.ids.length && def.mcpServers?.length) def.mcpServers = await bindRosterDefinition(cma, doc, e.slug, def.mcpServers);
     await cma.tenant.upsertDefinition(e.slug, {
       ...def,
       ...(prevDef?.config.model ? { model: prevDef.config.model } : {}),
@@ -328,6 +339,52 @@ async function repairSessionPolicy(cma: Cma, doc: SessionDoc): Promise<void> {
   console.log({ message: "anthropic compat session policy repaired", request_id: cma.requestId, session_id: doc.session.id });
   doc.policy = SESSION_POLICY;
   await saveSession(cma, doc);
+}
+
+/**
+ * Before a session with vaults takes another event, re-resolve its vault credentials, as Anthropic re-resolves them
+ * during a session: a rotated token, an archived or deleted credential, or a new credential for one of its MCP servers
+ * takes effect at the next turn. Only when the binding changed is the agent's object updated (MCP headers only).
+ */
+async function syncSessionVaults(cma: Cma, doc: SessionDoc): Promise<void> {
+  const vaults = doc.vaults;
+  if (!vaults?.ids.length) return;
+  let changed = false;
+  const servers = (((doc.session.agent as Json).mcp_servers as Json[]) ?? []).map((m) => ({ name: String(m.name), url: String(m.url) }));
+  const own = bindingOf(vaults.bound, null);
+  if (await vaultBindingChanged(cma, { ids: vaults.ids, bound: own }, servers)) {
+    const stub = getAgentStub(cma.env, doc.camelAgentId);
+    const current = await stub.getState();
+    if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
+    const applied = await withVaultCredentials(cma, vaults.ids, current.mcpServers ?? [], own);
+    await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, mcpServers: applied.servers });
+    doc.vaults = { ids: vaults.ids, bound: { ...rosterBindings(doc.vaults!.bound), ...applied.bound } };
+    changed = true;
+  }
+  // Roster definitions: a thread started from now on gets the current credentials (one already running keeps its own).
+  for (const e of doc.roster ?? []) {
+    const def = await cma.tenant.getDefinition(e.slug);
+    const defServers = def?.config.mcpServers ?? [];
+    if (!def || defServers.length === 0) continue;
+    if (!(await vaultBindingChanged(cma, { ids: vaults.ids, bound: bindingOf(doc.vaults!.bound, e.slug) }, defServers))) continue;
+    await cma.tenant.upsertDefinition(e.slug, { ...def.config, mcpServers: await bindRosterDefinition(cma, doc, e.slug, defServers) });
+    changed = true;
+  }
+  if (changed) await saveSession(cma, doc);
+}
+
+/** A multiagent session's bindings of its roster definitions (the `<slug>/<server>` keys). */
+function rosterBindings(bound: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(bound).filter(([k]) => k.includes("/")));
+}
+
+/** A roster definition's MCP servers with the session's vault credentials, recorded under its slug. */
+async function bindRosterDefinition(cma: Cma, doc: SessionDoc, slug: string, servers: McpServerSpec[]): Promise<McpServerSpec[]> {
+  const vaults = doc.vaults!;
+  const applied = await withVaultCredentials(cma, vaults.ids, servers, bindingOf(vaults.bound, slug));
+  const others = Object.fromEntries(Object.entries(vaults.bound).filter(([k]) => !k.startsWith(`${slug}/`)));
+  doc.vaults = { ids: vaults.ids, bound: { ...others, ...prefixBinding(slug, applied.bound) } };
+  return applied.servers;
 }
 
 function messageIdsOf(doc: SessionDoc): MessageIdScheme {
@@ -1099,6 +1156,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
   if (!Array.isArray(events) || events.length === 0) throw invalid("events must be a non-empty array");
   if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`At most ${MAX_EVENTS_PER_SEND} events per request`);
   await repairSessionPolicy(cma, doc);
+  await syncSessionVaults(cma, doc);
   const out: Json[] = [];
   const key = encodeURIComponent(doc.camelKey);
   let logChanged = false;
@@ -2261,8 +2319,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const resourceInputs = parsed.filter((r): r is ResourceInput => "fileId" in r);
       const memoryInputs = parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r);
       checkInitialOutcomes(body.initial_events);
-      if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) {
-        throw notSupported("vaults; set MCP credentials with camelRun MCP headers or `auth: runtime` on /v2 agents");
+      if (body.vault_ids !== undefined && body.vault_ids !== null && (!Array.isArray(body.vault_ids) || body.vault_ids.some((v) => typeof v !== "string"))) {
+        throw invalid("vault_ids must be an array of vault ids");
       }
       if (body.deployment_id !== undefined && body.deployment_id !== null) throw notSupported("deployments");
       if (body.title !== undefined && body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) {
@@ -2339,6 +2397,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
     const skillSlugs = await resolveSkillRefs(skillRefDeps(cma), snapshot.skills);
     const route = await modelRoute(cma, authorized);
+    // Vaults: each must be an active vault of this tenant; their credentials become the MCP servers' headers, on the
+    // session agent and on each roster definition (vault credentials apply to every thread, as at Anthropic).
+    const vaultIds = await sessionVaultIds(cma, body.vault_ids);
+    const rosterBound: Record<string, string> = {};
     const config: AgentUpsertInput = {
       ...camelConfigFor(snapshot, { model: route, skills: skillSlugs }),
       ...(network ? { network } : {}),
@@ -2359,6 +2421,11 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         const source = e.kind === "agent" ? rostered.find((r) => r.id === e.agent.id && r.version === e.agent.version)! : snapshot;
         const skills = e.kind === "agent" ? await resolveSkillRefs(skillRefDeps(cma), source.skills) : skillSlugs;
         const { queue: _queue, ...def } = camelConfigFor({ ...source, multiagent: null }, { model: route, skills });
+        if (vaultIds.length > 0 && def.mcpServers?.length) {
+          const applied = await withVaultCredentials(cma, vaultIds, def.mcpServers);
+          def.mcpServers = applied.servers;
+          Object.assign(rosterBound, prefixBinding(e.slug, applied.bound));
+        }
         await cma.tenant.upsertDefinition(e.slug, def);
       }
       config.builtins = [...new Set([...(config.builtins ?? []), "delegate" as const])];
@@ -2366,6 +2433,13 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       config.delegateRoster = planned.roster;
       config.instructions = [config.instructions, rosterNote(planned.entries)].filter(Boolean).join("\n\n");
       snapshot.multiagent = sessionMultiagent(snapshot.multiagent as Json, planned.entries);
+    }
+    let vaults: SessionVaults | undefined;
+    if (vaultIds.length > 0) {
+      const applied = await withVaultCredentials(cma, vaultIds, config.mcpServers ?? []);
+      config.mcpServers = applied.servers;
+      vaults = { ids: vaultIds, bound: { ...applied.bound, ...rosterBound } };
+      timing.mark("vaults");
     }
     const now = new Date().toISOString();
     const doc: SessionDoc = {
@@ -2379,7 +2453,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         metadata: normalizeMetadata(body.metadata),
         title: (body.title as string | null | undefined) ?? null,
         updated_at: now,
-        vault_ids: [],
+        vault_ids: vaultIds,
       },
       camelKey,
       camelAgentId: "",
@@ -2388,6 +2462,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       resources: mounts.map((m) => ({ resource: m.resource, repoPath: m.prefix })),
       policy: SESSION_POLICY,
       ...(roster ? { roster } : {}),
+      ...(vaults ? { vaults } : {}),
     };
     if (mounts.length > 0) config.instructions = sessionInstructions(doc, false);
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
@@ -2468,9 +2543,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const doc = await loadSession(cma, pid(c, "Session"));
     const body = await readJson(c);
     rejectUnknownFields(body, SESSION_UPDATE_FIELDS);
-    if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw notSupported("vaults");
     const fieldsOf = (s: Json): SessionUpdateFields => structuredClone({ title: s.title ?? null, metadata: s.metadata ?? {}, budget: s.budget ?? null, agent: s.agent });
     const before = fieldsOf(doc.session);
+    // Create-only at Anthropic too (the SDK: "Not yet supported; requests setting this field are rejected").
+    if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw notSupported("vault_ids on a session update (set them when the session is created)");
     if (body.agent !== undefined) {
       if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
       doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
@@ -2743,8 +2819,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     return c.json(report);
   }));
 
-  app.all("/v1/vaults", unsupported("vaults"));
-  app.all("/v1/vaults/*", unsupported("vaults"));
+  registerVaultRoutes(app, { route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam });
   // Memory stores (`memory.ts`): camelFS repos with Managed Agents' store, memory and version objects.
   app.use("/v1/memory_stores", memoryBetaGuard);
   app.use("/v1/memory_stores/*", memoryBetaGuard);

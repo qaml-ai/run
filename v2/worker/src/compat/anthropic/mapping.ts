@@ -20,7 +20,7 @@ export type Json = Record<string, unknown>;
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghijkmnopqrstuvwxyz";
 
 /** Managed Agents style id: `<prefix>_01<22 base58-ish chars>`. */
-export function newId(prefix: "agent" | "env" | "sesn" | "file" | "sesrsc" | "outc"): string {
+export function newId(prefix: "agent" | "env" | "sesn" | "file" | "sesrsc" | "outc" | "vlt" | "vcrd"): string {
   const bytes = new Uint8Array(22);
   crypto.getRandomValues(bytes);
   let out = "";

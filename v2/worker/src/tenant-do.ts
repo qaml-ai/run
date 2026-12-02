@@ -3268,7 +3268,8 @@ export class TenantDO extends DurableObject<Env> {
   //
   // Each tenant's documents live in its own TenantDO, so one tenant can never name another's. A facade owns its
   // namespaces (`cma.*` for worker/src/compat/anthropic/, `oai.*` for worker/src/compat/openai/). The Anthropic facade
-  // drops credentials before it writes; the OpenAI facade seals MCP credentials with VAULT_SECRET (AES-GCM) first.
+  // drops credentials before it writes; the OpenAI facade seals MCP credentials with VAULT_SECRET (AES-GCM) first, and
+  // both facades' vault credentials are sealed the same way (worker/src/compat/vaults.ts).
 
   async compatPut(
     namespace: string,

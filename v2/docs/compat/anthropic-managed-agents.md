@@ -710,6 +710,59 @@ part of the report, `copy_files` and its limits.
   importer), 50 events per send, a custom tool result at
   most 1 MB, a facade document at most 512 KB, 100,000 documents per kind per account, `system` 200,000 characters.
 
+## Vaults
+
+`client.beta.vaults` and `client.beta.vaults.credentials` work as at Anthropic, for `static_bearer` credentials: a
+token bound to one `mcp_server_url`. A session created with `vault_ids` sends each credential to the MCP server whose
+URL it is bound to, as `Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the OpenAI
+facade) and `worker/src/compat/anthropic/vaults.ts`.
+
+| Anthropic | camelRun |
+|---|---|
+| `POST/GET /v1/vaults`, `GET/POST/DELETE /v1/vaults/:id`, `…/archive` | Supported. `display_name` (required, 1 to 255 characters), `metadata` (16 keys; `null` deletes a key on update). Lists are newest first, `include_archived` |
+| `POST/GET /v1/vaults/:id/credentials`, `GET/POST/DELETE …/credentials/:id`, `…/archive` | `static_bearer` supported. `token` and `display_name` and `metadata` can be updated; `mcp_server_url` is fixed (400) |
+| `auth.type: "mcp_oauth"` | `400`: camelRun does not run the OAuth refresh flow for vault credentials. Store the current access token as `static_bearer` and rotate it |
+| `auth.type: "environment_variable"` | `400`: camelRun's sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would expose it to the code the agent runs |
+| `…/credentials/:id/mcp_oauth_validate` | `400` (there are no `mcp_oauth` credentials) |
+| `vault_ids` on `POST /v1/sessions` | Supported. On session update it is a `400`, as at Anthropic (create-only) |
+
+As at Anthropic:
+
+- Secrets are write-only. A credential read has `auth: { type, mcp_server_url }` and nothing else of the token.
+- `mcp_server_url` is unique among a vault's active credentials (`409` for a second one), and a vault holds at most
+  20 active credentials (`400` for the 21st). Archiving a credential purges its token and frees its URL; archiving a
+  vault archives each of its credentials. Delete removes the record.
+- Matching is normalized: scheme and host lowercased, a default port and trailing slashes dropped; another path,
+  subdomain or port does not match. When several vaults of a session match a server, the first vault in `vault_ids`
+  wins. A server no credential matches connects without one. Credentials are not validated when stored: a wrong
+  token fails at the MCP server.
+- An unknown vault id in `vault_ids` is a `404`, an archived vault a `400`; the session is not created.
+
+camelRun's choices (Anthropic documents none):
+
+- **When credentials take effect.** At session creation, and again before each event the facade takes for the
+  session (`user.message`, a tool result or confirmation): a rotated token, an archived or deleted credential, or a
+  new credential for one of the session's servers applies from the next turn, without a restart (Anthropic
+  "re-resolves periodically"). A turn already running keeps the header it started with. A session update that
+  replaces `mcp_servers` binds the new servers too. The re-check costs two TenantDO reads per vault per send, only for
+  sessions with vaults (and one definition read per roster entry in a multiagent session).
+- **Multiagent threads.** As at Anthropic, vault credentials apply to every thread: each roster definition of a
+  multiagent session (`cma_<session id>_*`, one per session) gets the credentials for its own MCP servers, by the
+  same matching rule. A re-resolution updates the definitions, so a thread started afterwards uses the current
+  credential; a child thread already started keeps the header it was created with until the session ends.
+- **Where the token goes.** It becomes the MCP server's `Authorization` header on the session's camelRun agent
+  (replacing one set through `/v2`), exactly like an MCP header set through `/v2`: stored with the agent, redacted on
+  every read (`"***"`), sent only to that server's URL, never into the sandbox, never logged. MCP calls refuse
+  redirects, so the header never follows one to another host.
+- **Storage.** Vaults and credentials are facade documents in the caller's TenantDO (`cma.vault`,
+  `cma.vault_credential`, and `cma.vault_key`, one row per active (vault, URL) pair, written only if absent, which
+  makes the 409 exact). The token is sealed with `VAULT_SECRET` (AES-GCM) with the tenant and credential id as
+  additional data, so a sealed value copied to another record does not open. Ids are `vlt_01…` and `vcrd_01…`. At most
+  20 vaults per session.
+- **Network policy still applies.** A limited environment's MCP servers must be on its `allowed_hosts` (or
+  `allow_mcp_servers: true`) whether or not a vault supplies their credential; a vault never widens where a session
+  can connect. MCP URLs in credentials go through the same SSRF guard as agents' (https, no private hosts).
+
 ## Networking
 
 `networking: { type: "unrestricted" }` (the default) changes nothing. `networking: { type: "limited", allowed_hosts,
@@ -817,7 +870,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (pip, npm, cargo, go; apt only for image packages) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. GitHub resources, `vault_ids` and `deployment_id` are rejected |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
@@ -828,11 +881,11 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
 | `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources; the list includes `memory_store` resources. Adding a `memory_store` is a 400 (create-only, as at Anthropic); `github_repository` and token rotation are a 400 |
 | `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
-| `/v1/vaults` | Not supported | 400 `invalid_request_error`. No v2 vault: MCP credentials go in camelRun MCP headers or `auth: runtime` on `/v2` agents |
 | `POST/GET /v1/memory_stores`, `GET/POST/DELETE /v1/memory_stores/:id`, `…/archive` | Supported | A camelFS repo per store (Memory stores above) |
 | `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
 | `GET /v1/memory_stores/:id/memory_versions`, `GET …/memory_versions/:id` | Supported | Content read from the commit that wrote each version |
 | `POST …/memory_versions/:id/redact` | Not supported | 400: camelFS history cannot be rewritten |
+| `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` credentials, injected as the bound MCP server's `Authorization` header. `mcp_oauth` and `environment_variable` credentials and `mcp_oauth_validate` are a 400 (Vaults above) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
@@ -844,9 +897,9 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
   (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
 - **No system packages.** `apt` packages the image lacks and `gem` packages are refused (above).
-- **No vaults.** MCP servers that need credentials cannot get them from a vault. Today the route is camelRun's
-  native MCP headers or `auth: runtime`, which this API does not expose; a URL with a key in its query string works
-  and is masked on read.
+- **Vaults hold static bearer tokens only.** `mcp_oauth` credentials (no OAuth refresh flow in camelRun) and
+  `environment_variable` credentials (no secret-substituting egress proxy) are refused with a 400. A rotated or
+  archived credential reaches a session at its next event, not inside a turn already running.
 - **Per-tool web options.** `allowed_domains`, `blocked_domains`, `user_location` and `max_content_tokens` on the web
   tools, and `permission_policy: auto`, are refused (Tool selection above).
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's

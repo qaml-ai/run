@@ -797,7 +797,9 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           id,
           status: "needs_action",
           reason: `vault '${name}': its credentials are write-only at Anthropic, so none were copied`,
-          next_step: "Re-enter each secret where camelRun uses it: model keys with PUT /v2/providers/:provider, MCP tokens as mcpServers[].headers on PUT /v2/agents/cma_<session id>",
+          next_step:
+            "Create the vault in camelRun (POST /v1/vaults) and re-enter each static_bearer credential (POST /v1/vaults/:id/credentials); " +
+            "mcp_oauth and environment_variable credentials are refused (store an OAuth access token as static_bearer). Model keys go in PUT /v2/providers/:provider",
           docs: DOCS.secrets,
         });
       }
@@ -922,8 +924,8 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         id: vid,
         session_id: id,
         status: "needs_action",
-        reason: `the session used vault ${vid}; imported sessions have no vaults, so the MCP credentials it supplied are missing`,
-        next_step: `PUT /v2/agents/cma_${id} with mcpServers[].headers holding the credentials`,
+        reason: `the session used vault ${vid}; vault secrets cannot be exported, so the imported session has no vaults and the MCP credentials it supplied are missing`,
+        next_step: `Recreate the vault in camelRun (POST /v1/vaults) and start a new session with its vault_ids (vault_ids is create-only), or PUT /v2/agents/cma_${id} with mcpServers[].headers holding the credentials`,
         docs: DOCS.secrets,
       });
     }
@@ -1109,7 +1111,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         legacy.needs_reentry.push({ kind: "session_resources", id, detail: `${session.resources.length} mounted resource(s) not copied; use camelRun repos` });
       }
       const changes = transcriptChanges(events);
-      if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: camelRun sessions have no vaults");
+      if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: vault secrets cannot be exported, so its vaults are not in camelRun");
       if (!envId || !knownEnvs.has(envId)) changes.push(`its environment ${envId ?? "(none)"} is not in this import`);
       const files = await sessionFiles(session, id, events, false);
       const downloads: ImportFile[] = [];

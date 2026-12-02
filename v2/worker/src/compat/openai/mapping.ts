@@ -252,8 +252,9 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
         if (typeof label !== "string" || !NAME_RE.test(label)) throw invalid("`server_label` is 1-64 characters of [A-Za-z0-9_-].", `${at}.server_label`);
         if (names.has(`mcp:${label}`)) throw invalid(`Duplicate MCP server_label '${label}'.`, `${at}.server_label`);
         names.add(`mcp:${label}`);
-        if (t.credential_id !== undefined && t.credential_id !== null) {
-          throw unsupported("MCP credential_id (vaults); pass the credential as transport.authorization or headers", `${at}.credential_id`);
+        // A vault credential: checked against the session's vaults when a session uses this tool (`compat/openai/vaults.ts`).
+        if (t.credential_id !== undefined && t.credential_id !== null && (typeof t.credential_id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(t.credential_id))) {
+          throw invalid("`credential_id` must be a vault credential id.", `${at}.credential_id`);
         }
         if (t.connection_origin === "environment") throw unsupported("MCP connection_origin 'environment'", `${at}.connection_origin`);
         const tr = t.transport;
@@ -297,7 +298,7 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
           transport: { type: "http", server_url: url.toString(), headers: redactHeaders(headers) },
           allowed_tools: (allowed as string[] | null | undefined) ?? null,
           connection_origin: "service",
-          credential_id: null,
+          credential_id: (t.credential_id as string | null | undefined) ?? null,
           request_metadata: meta,
           required: t.required === true,
         });

@@ -122,7 +122,7 @@ A shortened example (synthetic data):
   "dry_run": true,
   "summary": "Claude Managed Agents import: dry run (nothing was written).\nAgents: 1 imported (1 with changes), 0 skipped, 0 need action. …\nReady to use: 0 of 1 session(s).\n- sesn_011Q3: 4 blocker(s): file /workspace/report.md: the transcript shows the agent writing it …",
   "items": [
-    { "kind": "session", "id": "sesn_011Q3", "status": "imported_with_changes", "reason": "transcript copied (4 message(s)); …", "changes": ["vault_ids cleared: camelRun sessions have no vaults"] },
+    { "kind": "session", "id": "sesn_011Q3", "status": "imported_with_changes", "reason": "transcript copied (4 message(s)); …", "changes": ["vault_ids cleared: vault secrets cannot be exported, so its vaults are not in camelRun"] },
     { "kind": "file", "id": "file_011CHART", "session_id": "sesn_011Q3", "source": "session_outputs", "path": "/mnt/session/outputs/chart.png", "size_bytes": 48211, "status": "needs_action", "reason": "listed in the session's files and not copied: copy_files was not set", "next_step": "Download /mnt/session/outputs/chart.png from the Anthropic session, then write it to the camelRun workspace: …" },
     { "kind": "file", "id": "/workspace/report.md", "session_id": "sesn_011Q3", "source": "transcript", "path": "/workspace/report.md", "status": "needs_action", "reason": "the transcript shows the agent writing it in the Anthropic container; Anthropic's API cannot read files outside /mnt/session/outputs/, so it was not copied" },
     { "kind": "vault_reference", "id": "vlt_011CRM", "session_id": "sesn_011Q3", "status": "needs_action", "reason": "the session used vault vlt_011CRM; …" }
@@ -188,7 +188,21 @@ add the install command to the agent's system prompt so each session installs wh
 ### Vault secrets and MCP credentials
 
 Vault credentials are write-only at Anthropic, so nothing is copied, and imported sessions have no `vault_ids`. MCP
-server URLs are copied without the credentials a vault supplied. Put each token on the server it belongs to:
+server URLs are copied without the credentials a vault supplied. Recreate the vault in camelRun with the same SDK
+calls and name it in new sessions (`vault_ids` is create-only, as at Anthropic):
+
+```ts
+const vault = await client.beta.vaults.create({ display_name: "Alice" });
+await client.beta.vaults.credentials.create(vault.id, {
+  auth: { type: "static_bearer", mcp_server_url: "https://mcp.example.com/mcp", token: process.env.CRM_TOKEN! },
+});
+const session = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id, vault_ids: [vault.id] });
+```
+
+camelRun stores `static_bearer` credentials only. `mcp_oauth` credentials are refused (camelRun does not run the OAuth
+refresh flow): store the current access token as `static_bearer` and rotate it. `environment_variable` credentials are
+refused too (no egress proxy substitutes secrets in camelRun's sandbox). For an imported session, you can instead put
+each token on the server it belongs to:
 
 ```sh
 curl -X PUT https://run.camelai.com/v2/agents/cma_$SESSION_ID -H "authorization: Bearer $CAMELRUN_API_KEY" \
@@ -257,8 +271,9 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **No vaults, prebuilt skills, deployments or self-hosted environments.** These answer with a clear `400`. Use
-  camelRun MCP headers, repos, skills and `delegate` instead.
+- **Vaults hold `static_bearer` credentials only.** `mcp_oauth` and `environment_variable` credentials are a `400`.
+- **No prebuilt skills, deployments or self-hosted
+  environments.** These answer with a clear `400`. Use camelRun repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with
   Anthropic's thread events and child threads. Send `workflows: {"type": "disabled"}` (dynamic workflow runs and the
   advisor are a `400`); roster agents with custom tools or `always_ask` tools are refused.
