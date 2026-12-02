@@ -1,0 +1,203 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, it, vi } from "vitest";
+import { NavigationPrompt } from "../web/components/navigation-prompt";
+import type { Channel } from "../web/lib/api";
+import { navigate } from "../web/lib/router";
+import { AgentsPage } from "../web/pages/agents";
+import { ChannelsPage } from "../web/pages/channels";
+import { DefinitionsPage } from "../web/pages/definitions";
+
+// O23, O24: Escape, a click outside and the close button ask before a sheet drops unsaved edits, with the prompt
+// leaving a page uses. Cancel closes without asking; leaving the page asks too.
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+const limits = { perSenderPerMinute: 10, perSenderPerDay: 200, perChannelPerDay: 1000, proactivePerDay: 100 };
+const telegram: Channel = {
+  id: "ch_aaaaaaaaaaaaaaaaaaaa", kind: "telegram", adapter: "telegram", name: "Support bot", definition: "support",
+  outboundUrl: null, createdAt: 1, scope: "thread", access: { mode: "owner", allow: [], approvers: [], owner: "42" },
+  limits, settings: {}, account: { username: "support_bot" }, status: "active", credentials: { botToken: "1234:…abcd" },
+  webhookUrl: "https://run.example.com/v2/channels/ch_aaaaaaaaaaaaaaaaaaaa/inbound",
+};
+const definition = { slug: "support", config: { instructions: "Original", builtins: ["files"] }, createdAt: 1, updatedAt: 2 };
+const agent = {
+  id: "agt_1", key: "support-bot", model: "openai/gpt-5", repoId: null, branch: "refs/heads/main",
+  definition: null, running: false, createdAt: 1, updatedAt: 2,
+};
+
+const writes: string[] = [];
+
+function stubApi() {
+  writes.length = 0;
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit = {}) => {
+    const method = init.method ?? "GET";
+    if (method !== "GET") writes.push(`${method} ${path}`);
+    if (path === "/console/v2/agents") return json({ agents: [agent] });
+    if (path === "/console/v2/channels") return json({ channels: [telegram] });
+    if (path === `/console/v2/channels/${telegram.id}`) return json(telegram);
+    if (path === "/console/v2/definitions") return json({ definitions: [definition] });
+    if (path === "/console/v2/definitions/support") return json(definition);
+    if (path === "/console/v2/models") return json([]);
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
+    if (path === "/console/v2/repos") return json({ repos: [] });
+    if (path.includes("/history?")) return json({ messages: [] });
+    throw new Error(`Unexpected ${method} ${path}`);
+  }));
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
+});
+
+const prompt = () => screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" });
+const escape = () => userEvent.keyboard("{Escape}");
+const clickOutside = () => userEvent.click(document.querySelector<HTMLElement>("[data-slot=sheet-overlay]")!);
+
+it("New agent: closes at once untouched, asks once a name is typed, and keeps it on Keep editing", async () => {
+  stubApi();
+  render(<AgentsPage />);
+  await screen.findByRole("link", { name: agent.key });
+
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  await screen.findByRole("dialog", { name: "New agent" });
+  await escape();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+  expect(prompt()).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "draft-bot" } });
+  await escape();
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("Your new agent hasn't been created.")).toBeTruthy();
+  fireEvent.click(asked.getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Name" }).value).toBe("draft-bot");
+
+  // A click outside asks too; Discard closes, and the next New agent starts empty.
+  await clickOutside();
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const again = within(await screen.findByRole("dialog", { name: "New agent" }));
+  expect(again.getByLabelText<HTMLInputElement>("Name").value).toBe("");
+});
+
+it("New agent: Cancel closes with edits without asking", async () => {
+  stubApi();
+  render(<AgentsPage />);
+  await screen.findByRole("link", { name: agent.key });
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText(/^Instructions/), { target: { value: "Be brief." } });
+  fireEvent.click(sheet.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+  expect(prompt()).toBeNull();
+});
+
+it("New agent: leaving the page with edits asks with the same words, and Keep editing stays", async () => {
+  stubApi();
+  history.replaceState(null, "", "/console/agents");
+  render(<><AgentsPage /><NavigationPrompt /></>);
+  await screen.findByRole("link", { name: agent.key });
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "draft-bot" } });
+
+  navigate("usage");
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("Your new agent hasn't been created.")).toBeTruthy();
+  fireEvent.click(asked.getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+  expect(location.pathname).toBe("/console/agents");
+  expect(screen.getByRole("dialog", { name: "New agent" })).toBeTruthy();
+});
+
+it("Edit definition: the close button asks once something changed, and Discard saves nothing", async () => {
+  stubApi();
+  render(<DefinitionsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: definition.slug }));
+  const sheet = within(await screen.findByRole("dialog", { name: definition.slug }));
+  fireEvent.change(sheet.getByLabelText("Instructions"), { target: { value: "Changed" } });
+  fireEvent.click(sheet.getByRole("button", { name: "Close" }));
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("Your edits to support haven't been saved.")).toBeTruthy();
+  fireEvent.click(asked.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: definition.slug })).toBeNull());
+  expect(writes).toEqual([]);
+});
+
+it("Edit definition: changed back to how it was, it closes without asking", async () => {
+  stubApi();
+  render(<DefinitionsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: definition.slug }));
+  const sheet = within(await screen.findByRole("dialog", { name: definition.slug }));
+  fireEvent.change(sheet.getByLabelText("Instructions"), { target: { value: "Changed" } });
+  fireEvent.change(sheet.getByLabelText("Instructions"), { target: { value: "Original" } });
+  await escape();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: definition.slug })).toBeNull());
+  expect(prompt()).toBeNull();
+});
+
+it("New definition: Escape asks once instructions are typed", async () => {
+  stubApi();
+  render(<DefinitionsPage />);
+  await screen.findByRole("button", { name: definition.slug });
+  fireEvent.click(screen.getAllByRole("button", { name: "New definition" })[0]);
+  const sheet = within(await screen.findByRole("dialog", { name: "New definition" }));
+  fireEvent.change(sheet.getByLabelText("Instructions"), { target: { value: "Be brief." } });
+  await escape();
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("Your new definition hasn't been saved.")).toBeTruthy();
+});
+
+it("Edit channel: a pasted token alone counts as an edit", async () => {
+  stubApi();
+  render(<ChannelsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Actions for Support bot" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  await screen.findByRole("dialog", { name: "Edit Support bot" });
+  await escape();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Support bot" })).toBeNull());
+  expect(prompt()).toBeNull();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Actions for Support bot" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  fireEvent.click(form.getByRole("button", { name: /^Advanced/ }));
+  fireEvent.change(form.getByLabelText(/^New bot token/), { target: { value: "123456789:AApasted" } });
+  await clickOutside();
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("Your edits to Support bot haven't been saved.")).toBeTruthy();
+  fireEvent.click(asked.getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+  expect(form.getByLabelText<HTMLInputElement>(/^New bot token/).value).toBe("123456789:AApasted");
+  expect(writes).toEqual([]);
+});
+
+it("Add channel: picking a kind alone isn't an edit; a pasted token is", async () => {
+  stubApi();
+  render(<ChannelsPage />);
+  await screen.findByText("Support bot");
+  fireEvent.click(screen.getByRole("button", { name: "Add channel" }));
+  let sheet = within(await screen.findByRole("dialog", { name: "Add channel" }));
+  fireEvent.click(sheet.getByRole("radio", { name: /^Telegram/ }));
+  await escape();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add channel" })).toBeNull());
+  expect(prompt()).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Add channel" }));
+  sheet = within(await screen.findByRole("dialog", { name: "Add channel" }));
+  fireEvent.click(sheet.getByRole("radio", { name: /^Telegram/ }));
+  fireEvent.change(sheet.getByLabelText("Bot token"), { target: { value: "123456789:AApasted" } });
+  await escape();
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("Your new channel hasn't been added.")).toBeTruthy();
+  fireEvent.click(asked.getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add channel" })).toBeNull());
+  expect(writes).toEqual([]);
+});

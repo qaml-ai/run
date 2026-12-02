@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Loader2 } from "lucide-react";
 import { Advanced } from "@/components/advanced";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
+import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,7 +18,7 @@ import {
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
 import { DEFAULT_TOOLS } from "@/lib/tools";
-import { cn } from "@/lib/utils";
+import { cn, sameItems } from "@/lib/utils";
 
 const NONE = "none";
 
@@ -33,24 +34,31 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
   /** The agents the page already loaded, to catch a taken name while typing. */
   agents?: AgentSummary[];
 }) {
+  // The form says whether it holds edits: Escape, a click outside and the close button then ask before dropping them.
+  const [dirty, setDirty] = useState(false);
+  const close = () => onOpenChange(false);
+  const guard = useSheetGuard(open && dirty, close, "Your new agent hasn't been created.");
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={(next, details) => (next ? onOpenChange(true) : guard.onOpenChange(next, details))}>
       <SheetContent>
         <SheetHeader>
           <SheetTitle>New agent</SheetTitle>
           <SheetDescription>An agent is a conversation that keeps its memory and files. You can change all of this later.</SheetDescription>
         </SheetHeader>
-        <NewAgentForm agents={agents} onCancel={() => onOpenChange(false)} onCreated={id => {
-          onOpenChange(false);
+        <NewAgentForm agents={agents} onDirtyChange={setDirty} onCancel={close} onCreated={id => {
+          guard.release();
+          close();
           navigate(`agents/${id}`);
         }} />
+        {guard.prompt}
       </SheetContent>
     </Sheet>
   );
 }
 
-function NewAgentForm({ agents, onCancel, onCreated }: {
+function NewAgentForm({ agents, onDirtyChange, onCancel, onCreated }: {
   agents?: AgentSummary[];
+  onDirtyChange: (dirty: boolean) => void;
   onCancel: () => void;
   onCreated: (id: string) => void;
 }) {
@@ -77,6 +85,12 @@ function NewAgentForm({ agents, onCancel, onCreated }: {
   const name = key.trim();
   const listed = name ? agents?.find(agent => agent.key === name || agent.id === name) : undefined;
   const conflict = listed ? { name, id: listed.id } : taken?.name === name ? taken : undefined;
+
+  // Anything typed or picked is an edit.
+  const dirty = !!name || definition !== NONE || !!model.trim() || !!instructions.trim() || !sameItems(builtins, DEFAULT_TOOLS)
+    || repoId !== NONE;
+  useEffect(() => onDirtyChange(dirty), [dirty]);
+  useEffect(() => () => onDirtyChange(false), []);
 
   const chosen = definition === NONE ? undefined : definitions.data?.definitions.find(def => def.slug === definition);
   // With a definition, the agent takes its model, instructions and tools unless you customize them here.
