@@ -343,6 +343,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - `GET /v2/agents/:idOrKey/events?after=0&runId=` (SSE when `Accept: text/event-stream`, JSON page otherwise)
 - `GET /v2/agents/:idOrKey/ws` (**Hibernatable WebSocket**; accepts `Authorization: Bearer ...` header OR `?token=<bearer>` query parameter for browser/standard `WebSocket` clients):
   - Streams live agent events (`{"type":"event","seq":...,"runId":...,"event":...}`).
+  - Internal only: the Claude Managed Agents stream opens the agent's socket inside the Worker with
+    `notices=compat` and also gets `{"type":"notice","notice":"compat_changed"}` when the facade records an event of
+    its own for the session (`session.updated`), so it reads it at once. This route does not pass the query on;
+    sockets opened here never get `notice` frames.
   - **Bidirectional SDK Attached Tool Protocol**:
     - SDK sends `{"type":"register_tools","tools":["lookupOrder"]}` on connect.
     - When `AgentDO` invokes an attached tool with no static `url`, `AgentDO` sends `{"type":"tool_call","callId":"...","name":"lookupOrder","args":{...}}` to the connected tool socket and awaits `{"type":"tool_result","callId":"...","result":{...},"error":null}`.
