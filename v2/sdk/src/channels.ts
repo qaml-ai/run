@@ -145,7 +145,7 @@ export function createChannelsApi(transport: ChannelsTransport) {
     events: (id: string, options?: { limit?: number; before?: number }): Promise<{ events: ChannelEvent[]; undelivered: Record<string, unknown>[] }> =>
       transport.requestJson("GET", path(id, `/events${options?.limit || options?.before ? `?${new URLSearchParams({ ...(options.limit ? { limit: String(options.limit) } : {}), ...(options.before ? { before: String(options.before) } : {}) })}` : ""}`)),
     /** Run the channel's definition on a private test conversation; nothing reaches the platform. */
-    test: (id: string, text: string): Promise<{ agentKey: string; runId: string; status: string; reply: string; ms: number }> =>
+    test: (id: string, text: string): Promise<{ agentKey: string; agentId?: string; runId: string; status: string; reply: string; ms: number; costUsd?: number }> =>
       transport.requestJson("POST", path(id, "/test"), { text }),
     /** The HTTP/SDK channel: send as your own end users and get the reply, or a stream. */
     http,

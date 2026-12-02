@@ -185,7 +185,8 @@ workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) 
 - **Event log**: `GET /v2/channels/:id/events` keeps 14 days of event ids and outcomes (`received`, `duplicate`,
   `access_denied`, `rate_limited`, `run_started`, `sent`, `retry`, `uncertain`, `failed`…), never message bodies.
 - **Test panel**: `POST /v2/channels/:id/test` with `{ "text" }` runs the channel's definition on a private test
-  conversation and returns the reply; nothing reaches the platform.
+  conversation and returns the reply and what the run cost (`costUsd`, from the run's own billing record); nothing
+  reaches the platform. Every real message on the channel starts a run like this one and is billed the same way.
 
 ## Security
 

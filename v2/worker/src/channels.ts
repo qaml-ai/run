@@ -558,7 +558,13 @@ export async function testChannel(env: Env, tenantId: string, channelId: string,
     prompt: `[Channel test message from the console]\n\n${text}`, actor: "channel:console-test", wait: true,
   });
   if (env.CHANNEL_DO) await getChannelStub(env, channelId).recordTest({ runId: run.id, status: run.status, ms: Date.now() - started }).catch(() => {});
-  return { agentKey, agentId, runId: run.id, status: run.status, reply: run.text, ms: Date.now() - started };
+  // The run record's own cost, written with its status and its charge: final at completed, failed or cancelled, the
+  // cost so far at input_required. Left out (unknown, never $0) if the record carries none.
+  const costUsd = run.usage?.costUsd;
+  return {
+    agentKey, agentId, runId: run.id, status: run.status, reply: run.text, ms: Date.now() - started,
+    ...(typeof costUsd === "number" && Number.isFinite(costUsd) ? { costUsd } : {}),
+  };
 }
 
 async function inboundTenant(env: Env, channelId: string, authenticatedTenantId?: string): Promise<string> {

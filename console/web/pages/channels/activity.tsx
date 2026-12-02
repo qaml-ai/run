@@ -18,7 +18,7 @@ import {
 } from "@/lib/api";
 import { activityRows, rowAgentKey, type ActivityRow } from "@/lib/channel-activity";
 import { revealSoon } from "@/lib/focus";
-import { formatDateTime, formatDuration } from "@/lib/format";
+import { formatDateTime, formatDuration, formatUsdPrecise } from "@/lib/format";
 import { Link } from "@/lib/router";
 import { runStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
@@ -73,6 +73,14 @@ export function TestPanel({ channel, onTested }: { channel: Channel; onTested: (
             <Status status={runStatus(result.status)} className="text-xs" />
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{formatDuration(result.ms)}</span>
+            {typeof result.costUsd === "number" && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums" title={result.status === "input_required" ? "Cost so far: the run goes on after the answer" : undefined}>
+                  {formatUsdPrecise(result.costUsd)}{result.status === "input_required" ? " so far" : ""}
+                </span>
+              </>
+            )}
             {result.agentId && (
               <>
                 <span aria-hidden="true">·</span>
