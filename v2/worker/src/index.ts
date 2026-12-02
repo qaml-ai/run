@@ -109,6 +109,7 @@ import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp, fireOpenAIAutomation } from "./compat/openai/routes.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
+import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { correctDefaultModelSnapshot, isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -171,17 +172,19 @@ export { CamelfsBaseArtifactGateway } from "./camelfs/base-snapshot.ts";
 export { CamelfsBaseWorkflow, CamelfsEnvironmentWorkflow } from "./camelfs/snapshot-workflows.ts";
 export { ChannelDO } from "./channels/channel-do.ts";
 export { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
+export { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
 // The durable_object engine of durable tasks (lib/durable-task.ts), and the class each task runs on it.
 export { DurableTaskDO } from "./lib/durable-task-do.ts";
 import { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 import { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
+import { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
 import { registerDurableWorkflows } from "./lib/durable-task.ts";
 import { CamelfsBaseWorkflow, CamelfsEnvironmentWorkflow } from "./camelfs/snapshot-workflows.ts";
 registerDurableWorkflows({
   agent_deletion: AgentDeletionWorkflow, ops_rollup: OpsRollupWorkflow,
-  camelfs_base: CamelfsBaseWorkflow, camelfs_environment: CamelfsEnvironmentWorkflow,
+  camelfs_base: CamelfsBaseWorkflow, camelfs_environment: CamelfsEnvironmentWorkflow, openai_automation: OpenAIAutomationWorkflow,
 });
 import { scheduleOpsRollup } from "./ops-rollup.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
@@ -3177,9 +3180,9 @@ app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetc
 // OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
 app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 // `new_session` automations fire from TenantDO's alarm and create their session through the routes above.
-registerCompatTimer("oai.automation", (env, exec, tenantId, id, dueAt) =>
-  fireOpenAIAutomation(env, exec, (request, e, x) => app.fetch(request, e, x), tenantId, id, dueAt),
-);
+registerCompatTimer("oai.automation", (env, _exec, tenantId, id, dueAt) => fireOpenAIAutomation(env, tenantId, id, dueAt));
+// ...each occurrence in its own Workflow (compat/openai/automation-workflow.ts), which creates the session through them.
+registerAutomationInternalFetch((request, env, ctx) => app.fetch(request, env, ctx));
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {

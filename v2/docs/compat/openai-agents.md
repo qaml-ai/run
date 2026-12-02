@@ -44,7 +44,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through. A model with no known price fails its turn with `model_price_unknown` |
 | Artifact | An immutable snapshot of a file under `/workspace/outputs` that a turn changed, at the commit the turn ended at (see Artifacts) |
 | Automation (`existing_session`) | A camelRun schedule on the target session's agent (cron with time zone, or a one-time `runAt`) |
-| Automation (`new_session`) | A facade timer in the tenant's TenantDO (`compat_timers`). Each fire creates a session through `POST /agents/sessions` (see Automations) |
+| Automation (`new_session`) | A facade timer in the tenant's TenantDO (`compat_timers`). Each occurrence runs once as a durable task (`auto-<tenant>-<automation>-<dueAt>`, Cloudflare Workflows or the self-host `durable_object` engine) that creates a session through `POST /agents/sessions` (see Automations) |
 
 ### Function tools
 
@@ -358,6 +358,15 @@ each occurrence starts a turn there (queued behind a running one). `session_id` 
 
   The request is stored sealed with `VAULT_SECRET` (AES-GCM), because it can carry MCP credentials, setup commands,
   variables and file data. At most 300,000 bytes of JSON.
+- **How an occurrence runs.** The tenant's TenantDO keeps the timer; when it is due, the alarm only starts the
+  occurrence's Workflow (`OpenAIAutomationWorkflow`, instance `auto-<tenant>-<automation>-<dueAt>`), so an alarm that
+  fires twice for one occurrence finds the instance already there and nothing runs twice. The Workflow records the
+  invocation `queued`, creates the session and starts its run (idempotent by the invocation id; a 429 or 5xx is
+  retried, four times with backoff), and records the outcome (`completed`, or `failed` with the last error). The
+  occurrence is a durable task, so it runs on the deployment's engine (`DURABLE_TASK_ENGINE`): Cloudflare Workflows,
+  or the `durable_object` engine of the self-host configs. A deployment with no engine for it refuses to create or
+  resume a `new_session` automation with that engine's `503` (`workflows_not_configured`,
+  `durable_task_engine_not_selected`, ...; `docs/operations/self-host.md#durable-tasks`).
 - **The automation's key.** A fire has no client request to authenticate with. Each `new_session` automation gets its
   own tenant API key, `openai-automation:<automation id>` (scope `*`), stored sealed in its document and deleted with
   it. It shows in the console's key list. Deleting that key makes later fires fail with `automation_key_revoked`, as

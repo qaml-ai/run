@@ -2093,6 +2093,19 @@
       "note": "DurableTaskDO: the durable_object engine of durable tasks, one object per instance (DURABLE_TASK_ENGINE=durable_object). Missing with that engine: 503 durable_task_do_not_configured"
     },
     {
+      "name": "OPENAI_AUTOMATION_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "compat-openai",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow (class OpenAIAutomationWorkflow): one occurrence of an OpenAI Agents new_session automation, started by TenantDO's timer; without it such automations answer 503 workflows_not_configured"
+    },
+    {
       "name": "CHANNEL_EMAIL",
       "kind": "binding",
       "binding": "send_email",

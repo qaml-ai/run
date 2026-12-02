@@ -71,13 +71,16 @@ export { DurableTaskDO } from "../worker/src/lib/durable-task-do.ts";
 export class AgentDeletionWorkflow extends runtime.AgentDeletionWorkflow {
   constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+export class OpenAIAutomationWorkflow extends runtime.OpenAIAutomationWorkflow {
+  constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export { R2ShimDO };
 export { AiShim, BrowserShim } from "./shims.ts";
 export { BrowserShimSessionDO } from "./browser-sessions.ts";
 // The ops rollup task, for a runtime with D1 (docs/operations/self-host.md#ops-reports).
 export { OpsRollupWorkflow } from "../worker/src/ops-rollup-workflow.ts";
 // The durable_object engine runs these classes (the runtime registered its own; these add the self-host env).
-registerDurableWorkflows({ agent_deletion: AgentDeletionWorkflow });
+registerDurableWorkflows({ agent_deletion: AgentDeletionWorkflow, openai_automation: OpenAIAutomationWorkflow });
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {
