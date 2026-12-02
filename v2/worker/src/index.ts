@@ -161,6 +161,7 @@ import {
   parseWebhookEvents,
   processEventsQueueBatch,
 } from "./webhooks.ts";
+import { isDeadLetterQueue, processDeadLetterBatch } from "./events-dlq.ts";
 
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway };
 export { ChannelDO } from "./channels/channel-do.ts";
@@ -3093,7 +3094,8 @@ export default {
     env: Env,
     _ctx: ExecutionContext,
   ): Promise<void> {
-    await processEventsQueueBatch(batch, env);
+    if (isDeadLetterQueue(batch.queue)) await processDeadLetterBatch(batch, env);
+    else await processEventsQueueBatch(batch, env);
   },
   // The canary and analytics alerts (`canary.ts`) and the ops rollup (`ops-rollup.ts`) every tick, and once an hour
   // (the tick in the first quarter of the hour) the new-customer failure alert (`customer-health.ts`); only the

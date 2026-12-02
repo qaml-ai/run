@@ -216,12 +216,26 @@ function managedAgentsCheck(api: Api): Promise<CanaryResult> {
   });
 }
 
-/** Sends one ops alert: a structured error line always, and the ops alert tenant's webhooks when it is configured. */
-export async function sendOpsAlert(env: Env, eventType: string, eventId: string, payload: Record<string, unknown>): Promise<void> {
+/**
+ * Sends one ops alert: a structured error line always, and the ops alert tenant's webhooks when it is configured.
+ * `inline` delivers to those webhooks now instead of through the events queue, and throws when that fails: the
+ * dead-letter consumer uses it so an alert about a lost message can never be lost into the same queue.
+ */
+export async function sendOpsAlert(
+  env: Env,
+  eventType: string,
+  eventId: string,
+  payload: Record<string, unknown>,
+  options: { inline?: boolean } = {},
+): Promise<void> {
   console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
   const tenantId = env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
   if (!tenantId) return;
   const message: Extract<QueueMessagePayload, { kind: "webhook" }> = { kind: "webhook", tenantId, eventType, eventId, createdAt: Date.now(), payload };
+  if (options.inline) {
+    await deliverWebhookMessage(env, message, true);
+    return;
+  }
   try {
     if (env.EVENTS_QUEUE) await env.EVENTS_QUEUE.send(message);
     else await deliverWebhookMessage(env, message, true);

@@ -64,10 +64,18 @@ The names match the example configs. If you change one, change it in the config 
 npx wrangler r2 bucket create camelrun-v2-media
 npx wrangler r2 bucket create camelrun-v2-camelfs
 npx wrangler queues create camelrun-v2-events
+npx wrangler queues create camelrun-v2-events-dlq
 npx wrangler d1 create camelrun-v2-ops   # put the printed database_id in the OPS_DB binding, then:
 npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.example.jsonc
 ```
 
+- **The dead-letter queue** (`camelrun-v2-events-dlq`) must exist before the first deploy: the API Worker's events
+  consumer names it as its `dead_letter_queue`, and the Worker consumes it too. A webhook or channel reply that fails
+  its six attempts (30 s backoff, doubling) lands there and raises `ops.event_dead_lettered`. A dead-letter queue is
+  named `<events queue>-dlq`; the Worker tells it apart by that suffix.
+- **Upgrading a deployment made before 2026-12-02**: create the dead-letter queue first, then deploy. For camelAI's own:
+  `npx wrangler queues create camelrun-v2-prod-events-dlq`, `npx wrangler queues create camelrun-v2-pilot-events-dlq`
+  and `npx wrangler queues create camelrun-v2-chiridion-staging-events-dlq`.
 - **Durable Objects** are created by the deploy, from each config's `migrations`.
 - **The container image** is built and pushed by the API Worker's deploy, from `camelfsd/Dockerfile.cf-container`.
 - **Workflows** (`ops-rollup`) are created by the deploy, from each config's `workflows`.
@@ -271,7 +279,7 @@ All in the example configs; you only change resource names.
 | `MEDIA_BUCKET` | R2 | API | Required | Media, tool images, skills. Missing: `media_bucket_unconfigured` |
 | `CAMELFS_BUCKET` | R2 | API | Required | camelFS blobs and checkpoints |
 | `FONT_BUCKET` | R2 | svg-renderer | Optional | On-demand font cache (`svg-fonts/`); the media bucket |
-| `EVENTS_QUEUE` | Queue (producer and consumer) | API | Optional | Webhook delivery. Without it, deliveries run inline |
+| `EVENTS_QUEUE` | Queue (producer and consumer) | API | Optional | Webhook delivery. Without it, deliveries run inline. The API Worker also consumes `<queue>-dlq`, its dead-letter queue |
 | `ANALYTICS` | Analytics Engine dataset | API | Optional | Run analytics (`camelrun_runs`) |
 | `ANALYTICS_PIPELINE` | Basin Pipelines stream (`pipelines`) | API | Optional | A long-term copy of every `ANALYTICS` point, with `ANALYTICS_PIPELINE_ENABLED=true` ([Long-term analytics](#long-term-analytics)). Not in the example config |
 | `OPS_DB` | D1 | API | Ops reports | The ops rollup ([Ops rollup (D1)](#ops-rollup-d1)). Missing with `OPS_REPORT_SOURCE=d1`: `ops_db_not_configured` |

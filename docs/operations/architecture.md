@@ -19,7 +19,7 @@ client (curl, v2 SDK, console, MCP client)
             VoiceCallDO              realtime voice calls
             SignupGuardDO            signup abuse controls
             R2  media bucket, camelFS bucket
-            Queue  camelrun-v2-prod-events (webhooks, channels)
+            Queue  camelrun-v2-prod-events (webhooks, channels), dead letters to camelrun-v2-prod-events-dlq
             Analytics Engine  camelrun_runs_prod
        SVG_RENDERER service -> svg-renderer Worker (v2/svg-renderer)
 ```

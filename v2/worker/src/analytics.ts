@@ -17,6 +17,8 @@ export type CamelRunAnalyticsEventName =
   | "canary_check"
   /** A 402 monthly_cap_exceeded or insufficient_credits: agentId is `funding:<surface>`, errorCode the code. */
   | "funding_blocked"
+  /** An events-queue message ran out of retries and reached the dead-letter queue: errorCode is its kind or event type. */
+  | "event_dead_lettered"
   /** A workspace VM boot (not a reuse): status cold, limited or environment; durationMs is the boot's total. */
   | "vm_boot"
   /** A Basin Pipelines send of the long-term copy failed (`ANALYTICS_PIPELINE`); errorSummary is the error. */
@@ -72,6 +74,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   funding_blocked: "blocked",
   vm_boot: "cold",
   analytics_pipeline_failed: "error",
+  event_dead_lettered: "error",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */

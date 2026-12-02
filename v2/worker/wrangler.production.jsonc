@@ -88,7 +88,18 @@
         "queue": "camelrun-v2-prod-events",
         "max_batch_size": 25,
         "max_batch_timeout": 1,
-        "max_retries": 3
+        // EVENTS_QUEUE_MAX_RETRIES (webhooks.ts); the consumer backs off 30 s doubling, then the message is dead-lettered.
+        "max_retries": 5,
+        "retry_delay": 30,
+        "dead_letter_queue": "camelrun-v2-prod-events-dlq"
+      },
+      {
+        // Dead-letter consumer (events-dlq.ts): logs, counts and raises ops.event_dead_lettered, delivered inline.
+        "queue": "camelrun-v2-prod-events-dlq",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "retry_delay": 60
       }
     ]
   },

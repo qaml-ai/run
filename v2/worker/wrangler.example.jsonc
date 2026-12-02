@@ -66,7 +66,8 @@
       { "binding": "EVENTS_QUEUE", "queue": "camelrun-v2-events" }
     ],
     "consumers": [
-      { "queue": "camelrun-v2-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 3 }
+      { "queue": "camelrun-v2-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 5, "retry_delay": 30, "dead_letter_queue": "camelrun-v2-events-dlq" },
+      { "queue": "camelrun-v2-events-dlq", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3, "retry_delay": 60 }
     ]
   },
   "durable_objects": {

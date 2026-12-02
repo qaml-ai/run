@@ -39,7 +39,7 @@
   ],
   "queues": {
     "producers": [{ "binding": "EVENTS_QUEUE", "queue": "camelrun-events" }],
-    "consumers": [{ "queue": "camelrun-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 3 }]
+    "consumers": [{ "queue": "camelrun-events", "max_batch_size": 25, "max_batch_timeout": 1, "max_retries": 5 }]
   },
   "durable_objects": {
     "bindings": [
