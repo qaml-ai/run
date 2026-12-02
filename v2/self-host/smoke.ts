@@ -1,8 +1,9 @@
 // Smoke test for a self-hosted camelRun v2 API Worker (plain workerd, wrangler dev or celld).
 //
 //   CAMELRUN_URL=http://127.0.0.1:8787 ADMIN_SECRET=... \
-//     node --experimental-strip-types self-host/smoke.ts [--skip=bash,ws,...]
+//     node --experimental-strip-types self-host/smoke.ts [--skip=bash,ws,...] [--browser-session]
 //
+// --browser-session adds a Chromium session check (BrowserShim sessions on BROWSER_CDP_URL); it needs a Chrome.
 // Runs on the deterministic mock model. Each check prints PASS or FAIL with the error; the exit
 // code is the number of failures.
 import { CamelRun } from "../sdk/src/index.ts";
@@ -12,6 +13,7 @@ const baseUrl = (process.env.CAMELRUN_URL ?? "http://127.0.0.1:8787").replace(/\
 const adminKey = process.env.ADMIN_SECRET;
 if (!adminKey) throw new Error("ADMIN_SECRET must be set");
 const skip = new Set((process.argv.find((a) => a.startsWith("--skip="))?.slice(7) ?? "").split(",").filter(Boolean));
+const browserSession = process.argv.includes("--browser-session");
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWP4z8Dwn4EBAAj+Af/KOtJRAAAAAElFTkSuQmCC";
 
 let failures = 0;
@@ -81,6 +83,31 @@ await check("ai-shim", async () => {
   const run = await agent.run('[CALL:web_search {"query":"self host"}]');
   assert(/search_provider_not_configured: Cloudflare Web Search provider 'linkup' is not mapped/.test(run.text),
     `web_search did not reach the AI shim: ${run.text.slice(0, 400)}`);
+});
+
+await check("ai-run", async () => {
+  // A Cloudflare-hosted decision model must reach AiShim.run: an answer when Workers AI REST is configured, else
+  // ai_run_not_configured by name. Either proves the binding; nothing else answers in its place.
+  const res = await fetch(`${baseUrl}/v2/decisions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ input: "I was charged twice", choices: ["billing", "technical"], model: "cloudflare/clef-flash" }),
+  });
+  const text = await res.text();
+  if (res.ok) return `answered: ${text.slice(0, 120)}`;
+  assert(/ai_run_not_configured/.test(text), `decision did not reach AiShim.run: ${res.status} ${text.slice(0, 400)}`);
+  return "ai_run_not_configured (no Workers AI REST configured)";
+});
+
+if (browserSession) await check("browser-session", async () => {
+  const agent = await camel.agents.upsert("smoke-browser", { model: "mock/default", builtins: ["browser"] });
+  const page = 'data:text/html,<title>Smoke</title><input aria-label=\\"Name\\">';
+  const first = await agent.run(`[CALL:browser_open({"url":"${page}","name":"smoke","engine":"chromium"})] [CALL:browser_type({"ref":"e1","text":"Ada"})]`);
+  assert(/Opened browser session 'smoke'/.test(first.text) && /Typed 3 character/.test(first.text), `open: ${first.text.slice(0, 600)}`);
+  const second = await agent.run('[CALL:browser_snapshot({"session":"smoke"})] [CALL:browser_close({"session":"smoke"})]');
+  assert(/: "Ada"/.test(second.text) && !/rebuilt/.test(second.text), `the session did not keep its page across runs: ${second.text.slice(0, 600)}`);
+  assert(/Closed browser session 'smoke'/.test(second.text), `close: ${second.text.slice(0, 400)}`);
+  return "opened, kept its page across runs, closed";
 });
 
 await check("ws+schedule", async () => {

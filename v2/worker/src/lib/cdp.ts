@@ -35,6 +35,11 @@ export interface CdpQuickActionOptions {
   signal?: AbortSignal;
   /** How to open the socket (tests); defaults to `openWorkersCdpSocket`. */
   openSocket?: CdpSocketOpener;
+  /**
+   * Run the action in a new browser context (`Target.createBrowserContext`), disposed afterwards: for a browser shared
+   * by several callers (the self-host shim's Chromium), so one action never sees another's cookies or storage.
+   */
+  isolatedContext?: boolean;
 }
 
 export const CDP_LIMITS = {
@@ -367,12 +372,18 @@ export async function cdpQuickAction(
   const deadline = navDeadline + CDP_LIMITS.actionTimeoutMs;
   let socket: CdpSocket | undefined;
   let targetId: string | undefined;
+  let browserContextId: string | undefined;
   let cdp: CdpClient | undefined;
   try {
     socket = await (opts.openSocket ?? openWorkersCdpSocket)(endpoint, opts.signal);
     cdp = new CdpClient(socket, opts.signal);
     const client = cdp;
-    const created = await client.send("Target.createTarget", { url: "about:blank" }, deadline);
+    if (opts.isolatedContext) {
+      const context = await client.send("Target.createBrowserContext", { disposeOnDetach: true }, deadline);
+      browserContextId = String(context.browserContextId ?? "");
+      if (!browserContextId) throw new CdpFailure("browser_cdp_failed", "the browser created no browser context");
+    }
+    const created = await client.send("Target.createTarget", { url: "about:blank", ...(browserContextId ? { browserContextId } : {}) }, deadline);
     targetId = String(created.targetId ?? "");
     const attached = await client.send("Target.attachToTarget", { targetId, flatten: true }, deadline);
     const sessionId = String(attached.sessionId ?? "");
@@ -480,7 +491,8 @@ export async function cdpQuickAction(
     if (err instanceof CdpFailure) return errorResponse(err.code, err.message, err.status, socket ? Date.now() - started : undefined);
     throw err;
   } finally {
-    if (cdp && targetId) await cdp.send("Target.closeTarget", { targetId }, Date.now() + 2_000).catch(() => {});
+    if (cdp && browserContextId) await cdp.send("Target.disposeBrowserContext", { browserContextId }, Date.now() + 2_000).catch(() => {});
+    else if (cdp && targetId) await cdp.send("Target.closeTarget", { targetId }, Date.now() + 2_000).catch(() => {});
     socket?.close();
   }
 }

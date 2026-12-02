@@ -151,6 +151,17 @@ describe("cdp quick actions against a real Chrome", { skip: !process.env.CDP_TES
       assert.ok((await shot.arrayBuffer()).byteLength > 100);
       const ax = (await (await cdpQuickAction(endpoint, "accessibilityTree", { url }, { openSocket: nodeOpener })).json()) as { result: { accessibilityTree: { role: string } } };
       assert.equal(ax.result.accessibilityTree.role, "RootWebArea");
+      // isolatedContext (the self-host shim's Chromium): the same action in a context of its own, disposed after.
+      const isolated = (await (await cdpQuickAction(endpoint, "markdown", { url }, { openSocket: nodeOpener, isolatedContext: true })).json()) as { success: boolean; result: string };
+      assert.equal(isolated.success, true, JSON.stringify(isolated));
+      assert.match(isolated.result, /^# Title/m);
+      const sock = await nodeOpener(endpoint);
+      const contexts = await new Promise<string[]>((resolve) => {
+        sock.onMessage((d) => resolve((JSON.parse(d) as { result: { browserContextIds: string[] } }).result.browserContextIds));
+        sock.send(JSON.stringify({ id: 1, method: "Target.getBrowserContexts", params: {} }));
+      });
+      sock.close();
+      assert.deepEqual(contexts, [], "the action's context was disposed");
     } finally {
       page.closeAllConnections();
       await new Promise<void>((resolve) => page.close(() => resolve()));

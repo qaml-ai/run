@@ -1,5 +1,6 @@
 /**
- * Every use of the `AI` binding (Workers AI) is here, and it is one method: Cloudflare Web Search,
+ * Every use of the `AI` binding's Cloudflare Web Search is here (the binding's other use is `run`, for
+ * Cloudflare-hosted decision models, in `runWorkersAi` in `decision-classifiers.ts`):
  * `env.AI.websearch({ gatewayId, query, provider, limit })`, answering a `Response` whose JSON body is
  * `{ items: [{ title, url, description?, lastModifiedDate? }], metadata: { query, requestId, latencyMs } }`.
  *
@@ -8,7 +9,7 @@
  * search runs through `default`, the gateway every Cloudflare account has (a documented default, not a fallback: a
  * failing gateway is an error, never another gateway).
  *
- * That is the whole contract a stand-in has to meet: the self-host shim (`v2/self-host/shims.ts`, `AiShim`) implements
+ * That is the search contract a stand-in has to meet: the self-host shim (`v2/self-host/shims.ts`, `AiShim`) implements
  * it with a direct provider the operator configured. A stand-in may add `metadata.answeredBy` to say what answered.
  */
 

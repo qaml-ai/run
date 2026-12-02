@@ -16,17 +16,28 @@ Every setting the Workers read, including the self-host ones below, is listed in
 
 ## Which features need which Cloudflare products
 
-The Worker uses two Cloudflare bindings, and only a small part of each. Every use
-of `AI` is in `v2/worker/src/bindings/ai-search.ts` (Web Search,
-`env.AI.websearch`), and every use of `BROWSER` is in
-`v2/worker/src/bindings/browser.ts` (Browser Run's `quickAction`). Anything that
-implements that part can be bound in their place.
+The Worker uses two Cloudflare bindings, and only a small part of each. Anything
+that implements that part can be bound in their place:
+
+| Binding | Method | Called from | Used for |
+| --- | --- | --- | --- |
+| `AI` | `websearch({gatewayId, query, provider, limit})` | `v2/worker/src/bindings/ai-search.ts` | `web_search` on `cloudflare-ceramic`, `cloudflare-exa`, `cloudflare-linkup` |
+| `AI` | `run(model, input)` | `runWorkersAi` in `v2/worker/src/decision-classifiers.ts` | `/v2/decisions` on `cloudflare/clef`, `cloudflare/clef-omni`, `cloudflare/clef-flash`, `cloudflare/typesafe/jev-1.14.0` |
+| `BROWSER` | `quickAction(action, payload)` | `v2/worker/src/bindings/browser.ts` | One-shot browser tools (`browser_markdown`, `browser_screenshot`, ...) |
+| `BROWSER` | `acquire`, `connectSession`, `closeSession`, `getSession` (and `history` when present) | `v2/worker/src/bindings/browser.ts`, `browser-session/drivers.ts` | Interactive Chromium sessions (`browser_open` and the rest) |
+
+Nothing else is called. Agent models never go through `AI`: they call their
+providers directly, so an OpenAI-compatible endpoint is a custom model
+(`docs/guides/custom-models.md`), not a binding.
 
 | Feature | On Cloudflare | Without it |
 | --- | --- | --- |
 | `web_search` on `cloudflare-ceramic` (the default), `cloudflare-exa`, `cloudflare-linkup` | Workers AI (`"ai": {"binding": "AI"}`), through the account's `default` AI Gateway (or the one `CF_AI_GATEWAY_ID` names), paid with AI Gateway credits | Set `WEB_SEARCH_DEFAULT_PROVIDER` to `exa`, `brave` or `parallel` with its key, or bind the AI shim |
+| Decisions on `cloudflare/*` models | Workers AI (`env.AI.run`) | Bind the AI shim with the Workers AI REST API, or use the default `openrouter/typesafe/jev-1.14` |
 | `web_search` on `exa`, `brave`, `parallel` | Nothing: a direct API call with `EXA_API_KEY`, `BRAVE_SEARCH_API_KEY` or `PARALLEL_API_KEY` (or a tenant's own key) | Works the same |
 | Browser tools, engines `kitesurf` (default) and `chromium` | Browser Run (`"browser": {"binding": "BROWSER"}`) | Bind the browser shim, with a Kitesurf or Chrome DevTools endpoint |
+| Browser sessions (`browser_open` and the rest), Chromium | Browser Run sessions through `BROWSER` | The browser shim with a Chrome DevTools endpoint and `BrowserShimSessionDO` |
+| Browser sessions on Kitesurf, Live View | Browser Run (Kitesurf through its CDP endpoint, `BROWSER_RUN_ACCOUNT_ID`) | Not available: `browser_engine_unsupported` |
 | Browser tools on a tenant's own browser (`browser: {provider: "cdp"}`) | Nothing: the Worker speaks CDP to the tenant's endpoint | Works the same |
 | `bash` and workspace files | Containers (`CamelfsContainerDO`) | workerd's own Containers on Docker, or a `v2/camelfsd` you run yourself with `CAMELFS_URL` pointing at it |
 | Agents, runs, history, billing | Durable Objects (SQLite) | workerd runs them locally (`durableObjectStorage`) |
@@ -55,36 +66,89 @@ one-shot schedule (an alarm) and the agent WebSocket.
 | Queues | not bound; webhooks deliver inline | bound, not exercised | bound, not exercised |
 | `bash` in the camelFS container (FUSE + overlayfs) | works | works with FUSE privileges | blocked |
 | `bash` through an external camelfsd (no container) | works | works | works |
-| Web search, browser | the AI and BROWSER shims | the shims | the shims |
+| Web search, browser, `cloudflare/*` decisions | the AI and BROWSER shims | the shims | the shims |
+| Browser sessions (Chromium) | the BROWSER shim and Chrome | the shim and Chrome | not tested |
 | Images, Analytics Engine | not bound | not bound | not available |
 
 ### The AI and BROWSER shims
 
 Two stand-ins from `v2/self-host/shims.ts` replace Workers AI and Browser Run.
-Each runtime binds them to the Worker's own entrypoints, as `AI` and `BROWSER`:
+Each runtime binds them to the Worker's own entrypoints, as `AI` and `BROWSER`.
+Each implements exactly the methods in the table above; anything it cannot
+serve fails with a named error, and nothing else answers in its place.
 
-- **`AiShim`** answers `websearch({provider, query, limit})` with the direct
-  provider you mapped that Cloudflare provider to in
-  `SELF_HOST_SEARCH_PROVIDERS` (for example `{"ceramic":"brave"}`), on that
-  provider's key. The result says what answered (`answeredBy`). A provider you
-  did not map fails with `search_provider_not_configured`; nothing else answers
-  in its place. Search quality is that provider's, not Ceramic's. Searches are
-  still priced as the Cloudflare provider the agent named; set
-  `WEB_SEARCH_DEFAULT_PROVIDER` to the direct provider for its own price. The
-  shim ignores the gateway id the Worker sends.
-- **`BrowserShim`** runs the Quick Actions camelRun uses (markdown, screenshot,
+**`AiShim`**
+
+- `websearch({provider, query, limit})` asks the direct provider you mapped
+  that Cloudflare provider to in `SELF_HOST_SEARCH_PROVIDERS` (for example
+  `{"ceramic":"brave"}`), on that provider's key. The result says what answered
+  (`answeredBy`). A provider you did not map fails with
+  `search_provider_not_configured`. Search quality is that provider's, not
+  Ceramic's. Searches are still priced as the Cloudflare provider the agent
+  named; set `WEB_SEARCH_DEFAULT_PROVIDER` to the direct provider for its own
+  price. The shim ignores the gateway id the Worker sends.
+- `run(model, input)` posts `{model, input}` to the Workers AI REST API
+  (`POST {base}/run`, the call pi-ai makes for these models) with the exact
+  model id, and answers the envelope's `result`, as the binding does. `base` is
+  `https://api.cloudflare.com/client/v4/accounts/<SELF_HOST_WORKERS_AI_ACCOUNT_ID>/ai`,
+  with the secret `SELF_HOST_WORKERS_AI_API_TOKEN` (a token with Workers AI
+  Read) as the bearer token, or `SELF_HOST_WORKERS_AI_URL` for another server
+  with the same API (the token is sent when set). Clef is Cloudflare's own model
+  family and Jev's `@cf` build runs only there, so this is the one upstream that
+  serves the same models; the model is never mapped to another one. Without
+  either setting, `cloudflare/*` decisions fail with `ai_run_not_configured`; a
+  failed call fails with `ai_run_failed` and the API's message. The default
+  decision model, `openrouter/typesafe/jev-1.14`, needs none of this.
+
+**`BrowserShim`**
+
+- `quickAction` runs the Quick Actions camelRun uses (markdown, screenshot,
   snapshot, and extract's scrape, links, content and accessibility tree) over
   the Chrome DevTools Protocol. Engine `kitesurf` goes to
   `BROWSER_KITESURF_CDP_URL` and `chromium` to `BROWSER_CDP_URL`, with
   `BROWSER_KITESURF_CDP_HEADERS` / `BROWSER_CDP_HEADERS` (JSON, as secrets) on
   the connection. An engine with no endpoint fails with
   `browser_not_configured`; the other engine is not used in its place.
-  Kitesurf is the default engine here as in production.
-  The shim has no session methods: interactive sessions (`browser_open` and the
-  rest) on the Cloudflare provider fail with `browser_sessions_unsupported`.
-  For sessions, give agents `browser: { provider: "cdp" }` and a `cdp` provider
-  record pointing at your Chrome or Kitesurf DevTools endpoint
+  Kitesurf is the default engine here as in production. On Chromium, each
+  action runs in a browser context of its own, disposed afterwards, so actions
+  share no cookies or storage.
+- `acquire`, `connectSession`, `closeSession` and `getSession` run interactive
+  Chromium sessions. Each session is a browser context on `BROWSER_CDP_URL`,
+  held by a `BrowserShimSessionDO` (bound as `BROWSER_SHIM_SESSIONS`). The
+  context outlives connections, so tabs, cookies and form state survive between
+  runs as on Browser Run, until `browser_close` or the session's keep-alive
+  passes with no connection open. `getSession` reports the start and end times
+  the Worker reconciles a session's bill against. Every connection goes through
+  a proxy that keeps the session inside its context: new tabs open there,
+  `Target.getTargets` and target events show only its targets, another
+  context's target or CDP session is "not found", and browser-level methods
+  other than the ones the session manager uses are refused
+  (`browser_cdp_unsupported`). Without `BROWSER_SHIM_SESSIONS`, `browser_open`
+  fails with `browser_sessions_not_configured`.
+- Not available: Live View and handoff (`browser_live_view` fails with
+  `browser_engine_unsupported`: the browser has no `Cloudflare.getLiveView`),
+  `connectSession` with a `targetId`, and Kitesurf sessions. Kitesurf sessions
+  go through Browser Run's own CDP endpoint, not the binding, so `browser_open`
+  on Kitesurf fails with `browser_engine_unsupported`. Open sessions with
+  `engine: "chromium"`, or set `BROWSER_DEFAULT_ENGINE=chromium`, which also
+  moves one-shot tools to Chromium. An agent can still use any DevTools
+  endpoint, Kitesurf included, through a `cdp` provider record
   (`docs/guides/browser.md`).
+
+`BROWSER_CDP_URL` takes a WebSocket URL (Browserless: `ws://host:3000`), or a
+plain Chrome's `http://host:9222/json/version`, which the shim resolves to the
+browser's current WebSocket URL on every connection (Chrome changes it on each
+start) while keeping the host you configured. For example:
+
+```sh
+chrome --headless --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --user-data-dir=/var/lib/camelrun-chrome
+# BROWSER_CDP_URL=http://127.0.0.1:9222/json/version
+```
+
+A browser context separates cookies, storage and cache, not processes: the
+sessions of every tenant run in the same Chrome. Run it as an unprivileged user,
+keep its DevTools port off public networks (it has no authentication), and give
+it a separate host or container if tenants must not share a renderer.
 
 Kitesurf is open source (Apache-2.0, `github.com/cloudflare/kitesurf`). It is
 not published as an npm package: it builds with Bazel and Rust and isolates
@@ -129,9 +193,38 @@ BRAVE_SEARCH_API_KEY=... \
 ```
 
 `v2/self-host/workerd/build.mjs` lists the options: the port, the storage
-directory, the image names, and the search and browser settings. The API
-listens on 8787, so the config expects Kitesurf on 9222
-(`docker run -p 127.0.0.1:9222:8787 ghcr.io/cloudflare/kitesurf`).
+directory, the image names, and the search, Workers AI and browser settings.
+The API listens on 8787, so the config expects Kitesurf on 9222
+(`docker run -p 127.0.0.1:9222:8787 ghcr.io/cloudflare/kitesurf`). With Chrome
+for sessions and Workers AI for `cloudflare/*` decisions:
+
+```sh
+BROWSER_CDP_URL=http://127.0.0.1:9333/json/version SELF_HOST_WORKERS_AI_ACCOUNT_ID=<account> \
+  npm run build:self-host:workerd
+cd dist/self-host-workerd && SELF_HOST_WORKERS_AI_API_TOKEN=... ADMIN_SECRET=... ... workerd serve camelrun.capnp --experimental
+```
+
+The shim part of the generated `camelrun.capnp` is service bindings back into
+the API Worker's own entrypoints, and one more SQLite Durable Object:
+
+```capnp
+const api :Workerd.Worker = (
+  bindings = [
+    (name = "AI", service = (name = "api", entrypoint = "AiShim")),
+    (name = "BROWSER", service = (name = "api", entrypoint = "BrowserShim")),
+    (name = "BROWSER_SHIM_SESSIONS", durableObjectNamespace = "BrowserShimSessionDO"),
+    (name = "SELF_HOST_SEARCH_PROVIDERS", text = "{\"ceramic\":\"brave\"}"),
+    (name = "BROWSER_CDP_URL", text = "http://127.0.0.1:9333/json/version"),
+    (name = "SELF_HOST_WORKERS_AI_ACCOUNT_ID", text = "<account>"),
+    (name = "SELF_HOST_WORKERS_AI_API_TOKEN", fromEnvironment = "SELF_HOST_WORKERS_AI_API_TOKEN"),
+    # ... the Worker's own settings, Durable Objects and R2 shim
+  ],
+  durableObjectNamespaces = [
+    (className = "BrowserShimSessionDO", uniqueKey = "camelrun-v2-BrowserShimSessionDO", enableSql = true),
+    # ...
+  ],
+);
+```
 
 The config grants the camelFS container `SYS_ADMIN`, `/dev/fuse` and
 `apparmor=unconfined`, which is what FUSE and overlayfs need, and which gives a
@@ -168,8 +261,16 @@ so a custom one must come from a registry (`MINIFLARE_CONTAINER_EGRESS_IMAGE`).
 
 ### celld
 
+celld (`github.com/denoland/celld`) is Deno's runtime for Workers code outside
+Cloudflare: it reads a wrangler config and runs the Worker, its Durable Objects,
+R2 and Queues itself. It is the containers option in the sense that it starts a
+Container class's containers on a local OCI runtime, as Cloudflare Containers
+would.
+
 `celld dev self-host/wrangler.celld.jsonc` runs everything except the camelFS
-container. celld rejects these keys of `worker/wrangler.production.jsonc`:
+container. The config binds the shims as in `wrangler.jsonc`, including
+`BrowserShimSessionDO`; that Durable Object was added after the 2026-12-01 celld
+run and has been tested on wrangler dev and plain workerd only. celld rejects these keys of `worker/wrangler.production.jsonc`:
 `account_id`, `analytics_engine_datasets`, `browser`, `images`, `keep_vars`,
 `minify`, `observability`, `preview_urls`, `routes`, `workers_dev`, and
 `containers[0].images`; `self-host/wrangler.celld.jsonc` leaves them out.
@@ -186,6 +287,23 @@ Until celld supports both, set `CAMELFS_BACKEND=http`, `CAMELFS_URL` and
 `CAMELFS_SIGNING_KEY` to an external `camelfsd --backend local --vm-driver local`,
 as the e2e tests do. Commands then run on that host with no isolation, and the
 repositories live in camelfsd's data directory rather than R2.
+
+### Tests
+
+- `v2/tests/self-host.test.ts` runs the Worker with both shims bound (wrangler,
+  Miniflare): `web_search` through `websearch`, `/v2/decisions` on
+  `cloudflare/clef-flash` through `run` against a stub Workers AI REST API (the
+  exact request body), browser tools through `quickAction`, and a Chromium
+  session through `acquire`/`connectSession`/`closeSession` on a stub browser,
+  plus every unconfigured case's error.
+- `v2/tests/self-host-cdp-scope.test.ts` drives camelRun's session manager
+  through the scoping proxy and checks that nothing outside the session's
+  context is reachable.
+- `v2/tests/self-host-chrome.test.ts` repeats the session run on a real headless
+  Chrome; it is skipped unless `CHROME_BIN` names one.
+- `v2/self-host/smoke.ts` checks a running deployment, now including `ai-run`
+  and, with `--browser-session`, a Chromium session across two runs. It passed
+  on plain workerd with headless Chrome 158 on 2026-12-02.
 
 ## Not covered
 

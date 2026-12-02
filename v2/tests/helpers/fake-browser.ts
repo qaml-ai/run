@@ -51,6 +51,8 @@ interface Doc {
 
 interface Tab {
   targetId: string;
+  /** The browser context the tab is in (`DEFAULT_CONTEXT` unless created in another). */
+  browserContextId: string;
   doc: Doc;
   history: string[];
   index: number;
@@ -64,7 +66,13 @@ export interface FakeBrowserOptions {
   unsupported?: string[];
 }
 
+/** The default browser context's id: tabs opened without a `browserContextId`. */
+export const DEFAULT_CONTEXT = "CTX-DEFAULT";
+
 export class FakeBrowser {
+  /** Contexts made by `Target.createBrowserContext` and not disposed; `disposedContexts` in order of disposal. */
+  readonly contexts = new Set<string>();
+  readonly disposedContexts: string[] = [];
   readonly commands: Array<{ method: string; params: Record<string, unknown>; sessionId?: string; conn: number }> = [];
   readonly continued: Array<{ url: string; headers: Record<string, string> | null }> = [];
   readonly failed: string[] = [];
@@ -96,9 +104,9 @@ export class FakeBrowser {
     return { url, page: this.page(url), values: new Map(), checked: new Map(), files: new Map(), refs: null, n: 0, focused: null, storage, generation: ++this.generation };
   }
 
-  private newTab(url = "about:blank"): Tab {
+  newTab(url = "about:blank", browserContextId = DEFAULT_CONTEXT): Tab {
     const targetId = `T${++this.seq}`;
-    const tab: Tab = { targetId, doc: this.newDoc(url), history: [url], index: 0 };
+    const tab: Tab = { targetId, browserContextId, doc: this.newDoc(url), history: [url], index: 0 };
     this.tabs.set(targetId, tab);
     return tab;
   }
@@ -155,6 +163,10 @@ export class FakeBrowser {
 
   /** Simulates the browser dropping the latest connection (an eviction, a network blip). */
   dropConnection: () => void = () => {};
+
+  private targetInfo(t: Tab): Record<string, unknown> {
+    return { targetId: t.targetId, type: "page", url: t.doc.url, title: t.doc.page.title, attached: false, browserContextId: t.browserContextId };
+  }
 
   private tabOf(sid?: string): Tab {
     const targetId = sid ? this.sessions.get(sid) : undefined;
@@ -257,9 +269,29 @@ export class FakeBrowser {
       case "Browser.getVersion":
         return { product: "FakeBrowser/1" };
       case "Target.getTargets":
-        return { targetInfos: [...this.tabs.values()].map((t) => ({ targetId: t.targetId, type: "page", url: t.doc.url, title: t.doc.page.title })) };
-      case "Target.createTarget":
-        return { targetId: this.newTab(String(p.url ?? "about:blank")).targetId };
+        return { targetInfos: [...this.tabs.values()].map((t) => this.targetInfo(t)) };
+      case "Target.getTargetInfo": {
+        const tab = this.tabs.get(String(p.targetId));
+        if (!tab) throw new Error("No target with given id found");
+        return { targetInfo: this.targetInfo(tab) };
+      }
+      case "Target.createBrowserContext": {
+        const id = `CTX${++this.seq}`;
+        this.contexts.add(id);
+        return { browserContextId: id };
+      }
+      case "Target.disposeBrowserContext": {
+        const id = String(p.browserContextId);
+        if (!this.contexts.delete(id)) throw new Error("Failed to find context with id " + id);
+        this.disposedContexts.push(id);
+        for (const [targetId, tab] of this.tabs) if (tab.browserContextId === id) this.tabs.delete(targetId);
+        return {};
+      }
+      case "Target.createTarget": {
+        const ctx = typeof p.browserContextId === "string" ? p.browserContextId : DEFAULT_CONTEXT;
+        if (ctx !== DEFAULT_CONTEXT && !this.contexts.has(ctx)) throw new Error("Failed to find browser context with id " + ctx);
+        return { targetId: this.newTab(String(p.url ?? "about:blank"), ctx).targetId };
+      }
       case "Target.attachToTarget": {
         const targetId = String(p.targetId);
         if (!this.tabs.has(targetId)) throw new Error("No target with given id found");
@@ -595,16 +627,31 @@ function readFrames(buf: Buffer): { texts: string[]; rest: Buffer; closed: boole
   return { texts, rest: buf, closed };
 }
 
-export async function serveFakeBrowser(browser: FakeBrowser): Promise<{ url: string; upgrades: IncomingHttpHeaders[]; close(): Promise<void> }> {
+/**
+ * Serves `browser` over WebSockets. `GET /json/version` answers as Chrome does, with a `webSocketDebuggerUrl` on
+ * `reportedHost` (Chrome reports the address it bound, which callers may reach under another name).
+ */
+export async function serveFakeBrowser(
+  browser: FakeBrowser,
+  opts: { reportedHost?: string } = {},
+): Promise<{ url: string; jsonVersionUrl: string; upgrades: IncomingHttpHeaders[]; paths: string[]; close(): Promise<void> }> {
   const upgrades: IncomingHttpHeaders[] = [];
+  const paths: string[] = [];
   const sockets = new Set<Duplex>();
-  const server: Server = createServer((_req, res) => {
+  let port = 0;
+  const server: Server = createServer((req, res) => {
+    if (req.url === "/json/version") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ Browser: "FakeBrowser/1", webSocketDebuggerUrl: `ws://${opts.reportedHost ?? `127.0.0.1:${port}`}/devtools/browser/fake-1234` }));
+      return;
+    }
     res.writeHead(426);
     res.end();
   });
   server.on("upgrade", (req, socket) => {
     sockets.add(socket);
     upgrades.push(req.headers);
+    paths.push(req.url ?? "");
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const cdp = browser.socket();
@@ -627,10 +674,12 @@ export async function serveFakeBrowser(browser: FakeBrowser): Promise<{ url: str
     socket.on("error", () => {});
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
+  port = (server.address() as { port: number }).port;
   return {
     url: `ws://127.0.0.1:${port}/devtools/browser`,
+    jsonVersionUrl: `http://127.0.0.1:${port}/json/version`,
     upgrades,
+    paths,
     close: async () => {
       for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));

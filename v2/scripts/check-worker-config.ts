@@ -63,6 +63,10 @@ function binding(config: Record<string, unknown>, key: string): string | undefin
   return raw && typeof raw.binding === "string" ? raw.binding : undefined;
 }
 
+function doBindingsOf(config: Record<string, unknown>): Array<{ name?: unknown }> {
+  return (config.durable_objects as { bindings?: Array<{ name?: unknown }> } | undefined)?.bindings ?? [];
+}
+
 /** A service binding named `name` (the self-host shims bind AI and BROWSER this way): its entrypoint, or undefined. */
 function serviceBinding(config: Record<string, unknown>, name: string): string | undefined {
   const services = Array.isArray(config.services) ? (config.services as Array<{ binding?: unknown; entrypoint?: unknown; service?: unknown }>) : [];
@@ -84,7 +88,7 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   if (!ai && gatewayVar) report.notes.push("CF_AI_GATEWAY_ID is set but there is no AI binding: it is unused");
   report.notes.push(
     aiShim
-      ? `Workers AI: AI is the service ${aiShim} (a stand-in; Cloudflare providers answer by SELF_HOST_SEARCH_PROVIDERS: ${str("SELF_HOST_SEARCH_PROVIDERS") || "none mapped"})`
+      ? `Workers AI: AI is the service ${aiShim} (a stand-in; Cloudflare providers answer by SELF_HOST_SEARCH_PROVIDERS: ${str("SELF_HOST_SEARCH_PROVIDERS") || "none mapped"}; cloudflare/* decision models run on ${str("SELF_HOST_WORKERS_AI_URL") || (str("SELF_HOST_WORKERS_AI_ACCOUNT_ID") ? `the Workers AI REST API of account ${str("SELF_HOST_WORKERS_AI_ACCOUNT_ID")} with secret SELF_HOST_WORKERS_AI_API_TOKEN` : "nothing: ai_run_not_configured until SELF_HOST_WORKERS_AI_ACCOUNT_ID or SELF_HOST_WORKERS_AI_URL is set")})`
       : ai
       ? `Workers AI: bound as AI, ${gatewayText}`
       : "Workers AI: not bound. The code assumes AI is bound: web_search on a cloudflare-* provider fails until it is (bind Workers AI, or the self-host search shim)",
@@ -148,11 +152,15 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
       `Browser sessions: Chromium through BROWSER; Kitesurf sessions require ${sessionAccount ? `BROWSER_RUN_ACCOUNT_ID ${sessionAccount} (var)` : "BROWSER_RUN_ACCOUNT_ID (a var or secret, which this check cannot see)"} and secret BROWSER_RUN_API_TOKEN (only the Browser Run Write permission), which this check cannot see; without them browser_open on Kitesurf fails with browser_engine_unsupported`,
     );
   } else if (browserShim) {
-    report.notes.push("Browser sessions: not available through the self-host BrowserShim (browser_open answers browser_sessions_unsupported); use a cdp provider record");
+    const sessionsDo = doBindingsOf(config).some((b) => b.name === "BROWSER_SHIM_SESSIONS");
+    if (!sessionsDo) report.errors.push("BROWSER is the self-host BrowserShim but BROWSER_SHIM_SESSIONS (BrowserShimSessionDO) is not bound: browser_open on Chromium would fail with browser_sessions_not_configured");
+    report.notes.push(
+      `Browser sessions: Chromium sessions are browser contexts on ${str("BROWSER_CDP_URL") || "BROWSER_CDP_URL (unset: browser_not_configured)"}, kept by BrowserShimSessionDO; no Live View; Kitesurf sessions need Browser Run (browser_engine_unsupported here)`,
+    );
   }
 
   // Channels (worker/src/channels): CHANNEL_DO for every adapter channel; email needs both halves of Email Service.
-  const doBindings = ((config.durable_objects as { bindings?: Array<{ name?: unknown }> } | undefined)?.bindings ?? []);
+  const doBindings = doBindingsOf(config);
   if (doBindings.some((b) => b.name === "CHANNEL_DO")) {
     report.notes.push("Channels: CHANNEL_DO bound: Telegram, Slack and http channels work");
   } else {

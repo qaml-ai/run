@@ -21,7 +21,10 @@
     "WEB_SEARCH_DEFAULT_PROVIDER": "brave",
     "SELF_HOST_SEARCH_PROVIDERS": "{\"ceramic\":\"brave\"}",
     "BROWSER_KITESURF_CDP_URL": "ws://127.0.0.1:8787/devtools/browser",
-    "BROWSER_CDP_URL": ""
+    "BROWSER_CDP_URL": "",
+    // Cloudflare-hosted decision models (cloudflare/clef*, cloudflare/typesafe/jev-*) through AI.run: the Workers AI
+    // REST API of this account, with the secret SELF_HOST_WORKERS_AI_API_TOKEN. Empty: ai_run_not_configured.
+    "SELF_HOST_WORKERS_AI_ACCOUNT_ID": ""
   },
   "services": [
     { "binding": "AI", "service": "camelrun-v2", "entrypoint": "AiShim" },
@@ -43,6 +46,7 @@
       { "name": "AGENT_DO", "class_name": "AgentDO" },
       { "name": "CHANNEL_DO", "class_name": "ChannelDO" },
       { "name": "VOICE_CALL_DO", "class_name": "VoiceCallDO" },
+      { "name": "BROWSER_SHIM_SESSIONS", "class_name": "BrowserShimSessionDO" },
       { "name": "CAMELFS_LINEAGE_DO", "class_name": "CamelfsLineageDO" },
       { "name": "CAMELFS_CONTAINER_DO", "class_name": "CamelfsContainerDO" }
     ]
@@ -63,6 +67,7 @@
         "SignupGuardDO", "AgentCoreDO"
       ]
     },
-    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
+    { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] },
+    { "tag": "self-host-browser-sessions-v1", "new_sqlite_classes": ["BrowserShimSessionDO"] }
   ]
 }
