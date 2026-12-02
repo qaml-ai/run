@@ -434,6 +434,29 @@ describe("POST /v2/import/langgraph", () => {
     assert.match(run.json.text, /Summarize/);
   });
 
+  it("a rerun keeps workspace edits made after the import and leaves the repo head alone (#1448)", async () => {
+    const agent = await call(`/v2/agents/lg-${T1}`, { key: keyA });
+    const repoId = agent.json.repoId;
+    const edit = await call(`/v2/repos/${repoId}/write`, {
+      method: "POST",
+      key: keyA,
+      body: JSON.stringify({ puts: [{ path: "draft.md", content: "# Draft\nEdited after the import" }], message: "edit draft" }),
+    });
+    assert.equal(edit.status, 200, edit.text);
+    const head = (await call(`/v2/repos/${repoId}/history?limit=1`, { key: keyA })).json.commits[0];
+    const before = fake.seen.length;
+
+    const again = await call("/v2/import/langgraph", { method: "POST", key: keyA, body: importBody({ include: { store: false, crons: false } }) });
+    assert.equal(again.status, 200, again.text);
+    assert.deepEqual(again.json.imported.agents.map((a: any) => [a.threadId, a.status, a.repoId]), [[T1, "already_imported", repoId]]);
+    assert.equal((await call(`/v2/repos/${repoId}/files?path=draft.md`, { key: keyA })).json.content, "# Draft\nEdited after the import");
+    assert.deepEqual((await call(`/v2/repos/${repoId}/history?limit=1`, { key: keyA })).json.commits[0], head);
+    // A finished thread is not read from the source again.
+    assert.ok(!fake.seen.slice(before).some((s: any) => s.path.includes(`/threads/${T1}/`)), "the finished thread's state was read again");
+    const hist = await call(`/v2/agents/lg-${T1}/history?after=0&limit=50`, { key: keyA });
+    assert.ok(hist.json.messages.length >= 5);
+  });
+
   it("pages threads with next", async () => {
     const res = await call("/v2/import/langgraph", { method: "POST", key: keyA, body: importBody({ dryRun: true, threads: { limit: 1 } }) });
     assert.equal(res.status, 200, res.text);
