@@ -73,8 +73,8 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment`, `input`, `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded). `vault_ids` and `review: auto_review` are 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`) |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
-| `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options` |
-| `POST /agents/sessions/{id}/events` | Partial | `input.message` (text) starts a turn, or steers the running one. `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
+| `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`. Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
+| `POST /agents/sessions/{id}/events` | Partial | `input.message` (text) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
 | `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, and session `in_progress`/`requires_action`/`idle`/`budget_reached`. Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
@@ -227,7 +227,11 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   and reasoning summaries are not produced.
 - **Not implemented:** environment files, packages, skills, plugins and setup commands; vaults; environment
   templates; `new_session` automations; the Responses API (`/openai/v1/responses`).
-- **Steering:** a message sent while a turn waits for function results is a 400 (`session_requires_action`). A
-  message sent while a turn runs steers it.
+- **Steering:** a message sent while a turn runs steers it, and so does one sent while the turn waits for function
+  results (OpenAI answers `202` there too). The message joins the parked turn (`whileRunning: "steer"` with
+  `supersedeInputs: false`): the function call stays pending, and pi places the message after the tool round, so the
+  model reads it after the tool result, in the same turn. A cancel instead withdraws it. The steering run is folded
+  into its turn: its items carry that turn's `turn_id`, and it never appears as a turn of its own. An agent object
+  still on code from before this (a rollout) gets `503 steer_unsupported`, and nothing is sent.
 - **`client: true`** (`CustomToolSpec.client`) is a small engine hook. The Managed Agents port on
   `claude/ma-compat-v2` adds one with the same name and contract: when both land, keep one.

@@ -609,6 +609,76 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     );
   });
 
+  it("replaces a session's tools and MCP servers session-locally, idle only, and refuses unknown update fields", async () => {
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    const update = (body: unknown) =>
+      fetch(`${workerUrl}/anthropic/v1/sessions/${session.id}`, {
+        method: "POST",
+        headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const camelState = async () =>
+      (await (await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as {
+        tools: Array<{ name: string }>;
+        approvalRequired: string[];
+        builtins: string[];
+        mcpServers: Array<{ name: string }>;
+      };
+
+    // As at Anthropic: an unknown field (top level or in agent) is a 400, and nothing changes.
+    for (const [body, field] of [[{ audit_unknown_field: true }, "audit_unknown_field"], [{ agent: { system: "x" } }, "agent.system"]] as const) {
+      const res = await update(body);
+      assert.equal(res.status, 400, field);
+      const err = (await res.json()) as { type: string; error: { type: string; message: string } };
+      assert.equal(err.type, "error");
+      assert.equal(err.error.type, "invalid_request_error");
+      assert.equal(err.error.message, `Failed to parse request body: unknown field "${field}"`);
+    }
+
+    // Replacing the tool list: the response, a later read and the camelRun agent all have only the new tool.
+    const fixture = { type: "custom", name: "lookup_fixture", description: "Look up a fixture.", input_schema: { type: "object", properties: {}, additionalProperties: false } };
+    const replaced = await update({ agent: { tools: [fixture] } });
+    assert.equal(replaced.status, 200, await replaced.clone().text());
+    const body = (await replaced.json()) as { agent: { tools: Array<{ name?: string; type: string }>; version: number } };
+    assert.deepEqual(body.agent.tools.map((t) => [t.type, t.name]), [["custom", "lookup_fixture"]]);
+    assert.deepEqual((await client.beta.sessions.retrieve(session.id)).agent.tools.map((t) => (t as { name?: string }).name), ["lookup_fixture"]);
+    let camel = await camelState();
+    assert.deepEqual(camel.tools.map((t) => t.name), ["lookup_fixture"]);
+    assert.deepEqual(camel.builtins, [], "the agent toolset is gone with the full replacement");
+    assert.deepEqual(camel.approvalRequired, []);
+    // Session-local: the agent object is unchanged.
+    assert.ok((await client.beta.agents.retrieve(agentId)).tools.some((t) => (t as { name?: string }).name === "lookup_order"));
+
+    // The next turn uses the new tool list.
+    let stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "go [CALL:lookup_fixture {}]" }] }] });
+    const waiting = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
+    const use = waiting.find((e) => e.type === "agent.custom_tool_use") as unknown as { id: string; name: string };
+    assert.equal(use.name, "lookup_fixture");
+    // A call is waiting on the client: camelRun refuses the update rather than continue the paused turn with new tools.
+    const busy = await update({ agent: { tools: [] } });
+    assert.equal(busy.status, 400);
+    assert.match(((await busy.json()) as { error: { message: string } }).error.message, /waiting for a custom tool result/);
+    stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, { events: [{ type: "user.custom_tool_result", custom_tool_use_id: use.id, content: [{ type: "text", text: "F-1" }] }] });
+    await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+
+    // MCP servers and their toolset, with the always_ask default re-derived for the session.
+    const withMcp = await update({
+      agent: {
+        mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example.net/sse" }],
+        tools: [fixture, { type: "mcp_toolset", mcp_server_name: "docs", configs: [{ name: "search", permission_policy: { type: "always_allow" } }] }],
+      },
+    });
+    assert.equal(withMcp.status, 200, await withMcp.clone().text());
+    camel = await camelState();
+    assert.deepEqual(camel.mcpServers.map((m) => m.name), ["docs"]);
+    assert.deepEqual(camel.approvalRequired, ["docs__*", "!docs__search"]);
+    // A toolset naming a server the update does not have is refused, as on agent create.
+    const orphan = await update({ agent: { mcp_servers: [] } });
+    assert.equal(orphan.status, 400);
+  });
+
   it("streams agent.message previews (event_start, event_delta) only when asked, and leaves the buffered message and history unchanged", async () => {
     const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
     // Two connections on the same session: one opts in, one does not.
@@ -912,6 +982,30 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_mcp_servers: true } },
     });
     assert.ok((await client.beta.sessions.create({ agent: withMcp.id, environment_id: mcpOk.id })).id);
+
+    // A session update re-checks MCP hosts against the session's networking and keeps its network policy.
+    const plainAgent = await client.beta.agents.create({ name: "net plain", model: "mock/echo" });
+    const limitedSession = await client.beta.sessions.create({ agent: plainAgent.id, environment_id: narrow.id });
+    const netOf = async () =>
+      ((await (await fetch(`${workerUrl}/v2/agents/cma_${limitedSession.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { network?: unknown }).network;
+    const netBefore = await netOf();
+    assert.ok(netBefore, "the limited session has a network policy");
+    const sneak = await fetch(`${workerUrl}/anthropic/v1/sessions/${limitedSession.id}`, {
+      method: "POST",
+      headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+      body: JSON.stringify({
+        agent: { mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example.net/sse" }], tools: [{ type: "mcp_toolset", mcp_server_name: "docs" }] },
+      }),
+    });
+    assert.equal(sneak.status, 400);
+    assert.match(await sneak.text(), /allow_mcp_servers/);
+    const toolsOnly = await fetch(`${workerUrl}/anthropic/v1/sessions/${limitedSession.id}`, {
+      method: "POST",
+      headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+      body: JSON.stringify({ agent: { tools: [{ type: "agent_toolset_20260401" }] } }),
+    });
+    assert.equal(toolsOnly.status, 200, await toolsOnly.clone().text());
+    assert.deepEqual(await netOf(), netBefore, "the update re-sends and confirms the same network policy");
 
     // A mixed MCP policy reaches the camelRun agent whole: the always_ask default covers every unlisted tool (and
     // tools the server reports later), only the always_allow tool is exempt, and a disabled tool is never registered.

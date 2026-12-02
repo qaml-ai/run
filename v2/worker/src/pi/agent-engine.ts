@@ -640,6 +640,13 @@ export class PiAgentEngine {
     return undefined;
   }
 
+  /** The run parked on a pending input (`input_required`), with its actor and key scope; null when there is none. */
+  pausedInputRun(): { runId: string; actor: string | undefined; keyScope: string | null } | null {
+    const tracker = this.getOrRehydrateActiveTracker();
+    if (!tracker || tracker.settled || !tracker.pausedForInput) return null;
+    return { runId: tracker.runId, actor: tracker.actor, keyScope: tracker.billingKeyScope ?? null };
+  }
+
   hasActiveRunningTurn(): boolean {
     return Boolean(
       this.activeTracker && !this.activeTracker.settled && !this.activeTracker.pausedForInput,

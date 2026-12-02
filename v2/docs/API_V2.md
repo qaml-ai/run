@@ -220,6 +220,13 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   `POST /v2/runs` (400).
   The optional `spendLimitUsd` stops a run when metered usage reaches the limit. Charges from a model response or VM command that crosses the limit still count. A limit of zero stops the run before calling the model. A request that supplies a limit must use `whileRunning: "queue"`. Steering an active run keeps its existing limit.
 
+  A new message normally supersedes a run parked on a pending input (`input_required`): the input is closed and the
+  new run starts. With `"whileRunning": "steer"` and `"supersedeInputs": false` it joins the parked run instead: the
+  input stays pending, and the message is placed after the current tool round, so the model reads it after the tool
+  result, in the same run. The returned `RunRecord` has `batchedInto` set to that run. Aborting the parked run
+  withdraws the message. An MCP server entry in `mcpServers` may carry `denyTools` (remote tool names never
+  registered, after `allowTools`).
+
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
   ```json
   "outputGrade": { "status": "valid | invalid | unchecked", "attempts": 2, "retries": 1, "maxRetries": 0, "errors": [] }

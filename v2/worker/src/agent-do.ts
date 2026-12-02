@@ -1705,16 +1705,25 @@ export class AgentDO extends DurableObject<Env> {
       throw error;
     }
 
-    // Mid-turn steer into an active running Pi turn
-    if (
+    // A steer with `supersedeInputs: false` while the turn is parked on a pending input (a client tool call or an
+    // approval) joins that turn instead of superseding it: pi places it after the current tool round, so the model
+    // reads it after the tool result, in the same run.
+    const parked =
+      whileRunning === "steer" && body.supersedeInputs === false && !engine.hasActiveRunningTurn() ? engine.pausedInputRun() : null;
+    const steerTarget =
       whileRunning === "steer" &&
       this.activeRunId &&
       engine.hasActiveRunningTurn() &&
       keyScope === engine.getActiveKeyScope() &&
       actor === engine.getActiveActor()
-    ) {
+        ? this.activeRunId
+        : parked && keyScope === parked.keyScope && actor === parked.actor
+          ? parked.runId
+          : null;
+    // Mid-turn steer into an active (or parked) Pi turn
+    if (steerTarget) {
       this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
-      const targetRunId = this.activeRunId;
+      const targetRunId = steerTarget;
       const steerRunId = randomId("run", 8);
       await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(steerRunId);
       const now = Date.now();
@@ -4217,6 +4226,14 @@ export class AgentDO extends DurableObject<Env> {
   /** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
   async sandboxPolicySupport(): Promise<{ version: number }> {
     return { version: SANDBOX_POLICY_VERSION };
+  }
+
+  /**
+   * 1: `whileRunning: "steer"` with `supersedeInputs: false` joins a turn parked on a pending input. Code from before
+   * has no such method, and would queue the message as a turn of its own: callers ask first.
+   */
+  async parkedSteerSupport(): Promise<{ version: number }> {
+    return { version: 1 };
   }
 
   async destroyAgent(): Promise<{ deleted: true }> {
