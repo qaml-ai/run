@@ -72,7 +72,15 @@ The following work as they do at OpenAI:
 - A model camelRun has no price for fails its turn with `model_price_unknown`.
 
 **Sandbox.** `environment: { type: "openai_hosted" }` gives the agent camelRun's sandbox, with files and a shell. Its
-files persist across the session's turns in the session's repository.
+files persist across the session's turns in the session's repository. Inline `files` (`{ type: "inline", path:
+"/workspace/…", data: "<base64>" }`) in the session's environment are written there before the first turn.
+
+**Images.** `input_image` parts with a data URL or an https URL reach the model, in a session's first input and in
+later messages.
+
+**Delegation.** With `multi_agent: { enabled: true }`, each child the agent delegates to is a subagent:
+`sessions.subagents.list`, its items and turns work, and the session's items show `create_subagent_call` and
+`agent_message`. `sessions.traces.list` returns an OTLP trace per finished turn.
 
 ## What is different
 
@@ -84,14 +92,15 @@ files persist across the session's turns in the session's repository.
   `transport: { type: "http", server_url, authorization: "<token>" }` or `headers`. camelRun encrypts it and never
   returns it: reads show `"[redacted]"`. Model keys belong in camelRun provider keys.
 - **Not supported (400):**
-  - environment files, packages, skills, plugins, setup commands and templates;
+  - `file_id` environment files and files on stored environments, packages, skills, plugins, setup commands and
+    templates;
   - self-hosted environments;
   - computer use;
   - stdio MCP servers;
-  - images in input;
+  - `input_image` with `file_id`, and images in function tool outputs;
   - `review: "auto_review"`;
   - automations that create a new session.
-- **Empty or absent:** traces and subagents are empty lists, and reasoning items are not produced.
+- **Absent:** reasoning items are not produced. Trace spans use OpenTelemetry's GenAI attributes, not OpenAI's.
 
 Every error has OpenAI's shape (`{ error: { message, type, code, param } }`), so the SDK's error classes work as
 before. The full list is in `v2/docs/compat/openai-agents.md`.

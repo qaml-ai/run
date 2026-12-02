@@ -32,9 +32,10 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `web_search` | The `web_search` and `web_fetch` builtins |
 | `tool_search` | The `tool_search` builtin |
 | `programmatic_tool_calling` | The `codemode` builtin |
-| `multi_agent.enabled` | The `delegate` builtin |
+| `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
 | `environment: none` | No sandbox tools |
-| `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox |
+| `environment: openai_hosted` | The `files` and `bash` builtins, in camelRun's sandbox. Inline `files` are written into the workspace |
+| `input_image` | A run attachment (an image the model sees), stored on the session lineage's `refs/oai/uploads` |
 | `reasoning.effort` | `thinkingLevel` (none→off, max→xhigh) |
 | `text.format: json_schema` | The run's `outputSchema` |
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
@@ -70,16 +71,17 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | Endpoint | Status | Notes |
 | --- | --- | --- |
 | `POST/GET /agents`, `GET/POST/DELETE /agents/{id}` | Supported | Cursor pages (`after`, `limit` ≤ 100, `order`) |
-| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment`, `input`, `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded). `vault_ids` and `review: auto_review` are 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`) |
+| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with inline `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded). `vault_ids` and `review: auto_review` are 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`. Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
-| `POST /agents/sessions/{id}/events` | Partial | `input.message` (text) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
+| `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
 | `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, and session `in_progress`/`requires_action`/`idle`/`budget_reached`. Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
-| `GET /agents/sessions/{id}/traces`, `/subagents` | Stub | Empty lists. camelRun keeps neither for a session |
-| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id` |
+| `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
+| `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
+| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` targets only (`new_session` is 400). A manual invocation starts a turn now |
 | `/vaults`, `/vaults/{id}/credentials` | Not supported | 400. Put MCP credentials in `transport.authorization` or `headers`, model keys in camelRun provider keys |
@@ -90,11 +92,86 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 
 - **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP `credential_id` (vaults), MCP
   `connection_origin: environment`, and `web_search.allowed_domains`.
-- **Environment fields:** `self_hosted`, `files`, `plugins`, `skills`, `setup_commands`, `packages`, `env`,
-  `capability_directories`, `desktop` and `environment_template_id`.
+- **Environment fields:** `self_hosted`, `plugins`, `skills`, `setup_commands`, `packages`, `env`,
+  `capability_directories`, `desktop` and `environment_template_id`. `files` of type `file_id`, `files` on a stored
+  environment (`POST /agents/environments`) and `files` alongside `environment_id`.
 - **Network denylists.** `network.blocked_domains`: camelRun's network policy is an allowlist. Use
   `access: restricted` with `allowed_domains`.
-- **Input:** `input_image` content (in messages and in tool outputs).
+- **Input:** `input_image` with `file_id` (OpenAI Files), and `input_image` in function tool outputs.
+
+## Subagents and traces
+
+With `multi_agent.enabled`, the session agent has camelRun's `delegate` builtin (`delegate`, `spawn_agent`,
+`send_message`, `wait_agent`). Each child it creates is recorded in its `children` table before the child's run starts
+(`AgentDO.listChildAgents`), and is a subagent:
+
+| OpenAI | camelRun |
+| --- | --- |
+| Subagent `id` | The delegate tool's child handle (`sub_…`), the id the model names the child by |
+| `instructions` | The child's first task (its first history message); `opened_at` is when it was written |
+| `status`, `closed_at` | Always `active`, `null`: a camelRun child lives as long as the session, as an OpenAI subagent stays `active` between turns |
+| `name` | The child agent's key |
+| `parent_agent_id` | The session's agent id |
+| Subagent items and turns | The child agent's own history and runs, built as the session's are. Turns have `subagent_id` |
+
+In the session's items, the delegate tools' calls become OpenAI's coordination items:
+
+| Tool call | Items |
+| --- | --- |
+| `delegate` | `create_subagent_call`, then `agent_message` (the task, session agent → subagent) and `agent_message` (the answer, subagent → session agent) when it returns |
+| `spawn_agent` | `create_subagent_call`, then `agent_message` (the task) |
+| `send_message` | `send_subagent_input_call`, then `agent_message` (the message) |
+| `wait_agent` | `wait_for_subagents_call`, then `agent_message` (the child's answer) |
+
+The stream emits these items as it emits any other (`turn.item.added`, `turn.item.done`). It does not emit
+`agent.session.subagent.created` or the subagent's own turn events.
+
+`GET …/traces` returns one `agent.session.trace` per root turn that ended (`id` is the turn id), ordered by turn
+creation (`order`, default `desc`), each with `otlp`, an OTLP JSON `ExportTraceServiceRequest`:
+
+- an `agent` span for the turn (`openai.agents.agent_type: root`, `gen_ai.request.model`, usage, error status when
+  the turn failed or was cancelled);
+- a `generation` span per model response, from the message before it to the response;
+- a `tool` span per tool call, from the call to its result (`gen_ai.tool.name`, `gen_ai.tool.type`: `function`,
+  `mcp` or `builtin`);
+- under a `delegate` or `wait_agent` call, an `agent` span for the child's run (`openai.agents.agent_type: subagent`,
+  `gen_ai.agent.id`: the subagent id).
+
+Span attributes follow OpenTelemetry's GenAI conventions (`gen_ai.*`); OpenAI's own span names and attributes are not
+published. Times come from camelRun's records: generation spans start at the previous history message, not at the
+provider request. Turns older than camelRun's recent-run window (64 runs) and imported turns have no trace.
+
+## Image input
+
+An `input_image` in `input` (session create, or `agent.session.input.message`) takes `image_url` as a data URL
+(`data:image/<png|jpeg|gif|webp>;base64,…`) or an https URL. `detail` is accepted and not used: camelRun fits each image
+to the model's limits itself. Up to 20 images per input.
+
+- **Checked first.** Before anything is stored, a data URL is decoded and a URL is fetched (https, the SSRF guard on
+  each of up to 3 redirects, 15 s, at most 5 MB read). The bytes must be a PNG, JPEG, GIF or WebP whose header matches
+  the declared type, structurally intact, at most 5 MB. The session's model must take images. Any failure is a 400,
+  and on `POST /agents/sessions` no session is created.
+- **Attached.** The images are written to the session lineage's `refs/oai/uploads` ref (the workspace branch is
+  untouched) and the turn starts with them as `files`, the runtime's attachment path (the same one the Managed Agents
+  facade uses).
+- **Items.** The user message item shows `input_text` and `input_image` parts again; `image_url` is a data URL of the
+  stored bytes (OpenAI's items also return data URLs).
+- `file_id` (OpenAI Files) is a 400 `unsupported_parameter`; so are images in function tool outputs.
+
+## Environment files
+
+An inline `openai_hosted` environment of `POST /agents/sessions` takes `files: [{ type: "inline", path, data }]`
+(standard base64 `data`, `path` an absolute path inside `/workspace`). camelRun's sandbox mounts the session's
+repository at `/workspace`, so each file is written to that path in the repository, as one commit on the workspace
+branch, before the first turn starts. The session's `environment.files` lists them as `{ id, path, size_bytes,
+type: "inline" }`, without the data. Up to 100 files, within the 4 MiB request body.
+
+- Paths outside `/workspace`, with `.`, `..`, empty segments or control characters, under `.git`, or given twice
+  are 400s naming the file.
+- `type: "file_id"` is a 400 `unsupported_parameter` (camelRun has no OpenAI Files API).
+- Files on a stored environment, or alongside `environment_id`, are a 400 `unsupported_parameter`: the facade writes
+  files into one session's workspace, and a stored environment is shared by many sessions.
+- A write that fails leaves no session, as a first turn that cannot start.
 
 ## Network policy
 
@@ -214,24 +291,28 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 ## Gaps
 
 - **No network denylist:** `blocked_domains` is a 400 (see Network policy).
-- **Text only:** images in input and tool output are rejected.
+- **Images in tool outputs** are rejected; `input_image` with `file_id` too (no OpenAI Files API).
 - **No MCP approvals.** OpenAI's MCP tools have no approval setting in this API version, and camelRun never issues
   `mcp_approval_request`, so the approval results are 400.
 - **Long sessions are expensive to read.**
-  - `items`, `turns` and the turn lookups read the whole history.
+  - `items`, `turns` and the turn lookups read the whole history, and the bytes of every `input_image` in it.
+  - `traces` reads the whole history and one run record per delegated child.
   - The stream reads history from where it opened, but polls every 2 s besides following the live WebSocket.
   - When a stream opens during a turn longer than 200 history messages, item positions in that turn can be off.
 - **Usage covers recent runs only.** `usage` and turn usage come from camelRun's last 64 runs. `spend_control.consumed`
   also adds the cost of turns the facade saw end.
-- **Not shown for now:** traces and subagents are empty; the console does not show facade objects; reasoning items
-  and reasoning summaries are not produced.
-- **Not implemented:** environment files, packages, skills, plugins and setup commands; vaults; environment
-  templates; `new_session` automations; the Responses API (`/openai/v1/responses`).
+- **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
+  produced; the stream has no `agent.session.subagent.created` or subagent turn events; traces use GenAI span
+  conventions, not OpenAI's.
+- **Not implemented:** `file_id` environment files and files on stored environments, packages, skills, plugins and
+  setup commands; vaults; environment templates; network denylists; `new_session` automations; `review: auto_review`;
+  self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Steering:** a message sent while a turn runs steers it, and so does one sent while the turn waits for function
   results (OpenAI answers `202` there too). The message joins the parked turn (`whileRunning: "steer"` with
   `supersedeInputs: false`): the function call stays pending, and pi places the message after the tool round, so the
   model reads it after the tool result, in the same turn. A cancel instead withdraws it. The steering run is folded
-  into its turn: its items carry that turn's `turn_id`, and it never appears as a turn of its own. An agent object
+  into its turn: its items carry that turn's `turn_id`, and it never appears as a turn of its own (nor as a trace: its
+  spans are in its turn's trace; a subagent's steered messages fold into its turn the same way). An agent object
   still on code from before this (a rollout) gets `503 steer_unsupported`, and nothing is sent.
 - **`client: true`** (`CustomToolSpec.client`) is a small engine hook. The Managed Agents port on
   `claude/ma-compat-v2` adds one with the same name and contract: when both land, keep one.

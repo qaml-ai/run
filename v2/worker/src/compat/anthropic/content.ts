@@ -166,29 +166,36 @@ export interface StoredImage {
 
 /**
  * Writes the images to the session lineage's upload ref and returns them as run attachments. The ref is created
- * from the workspace branch the first time.
+ * from the workspace branch the first time. Both facades use it.
  */
 export async function attachImages(
   cfs: CamelFsClient,
   repo: { lineage: string; branch: string },
   images: StoredImage[],
   eventLabel: string,
+  /** Where the images go (the OpenAI facade keeps its own ref and prefix); Managed Agents' by default. */
+  where: { ref: string; pathPrefix: string; author: string; message: string } = {
+    ref: UPLOAD_REF,
+    pathPrefix: UPLOAD_PATH_PREFIX,
+    author: "anthropic-compat",
+    message: `user.message images (${eventLabel})`,
+  },
 ): Promise<RunFile[]> {
   if (images.length === 0) return [];
-  const { refs } = await cfs.listRefs(repo.lineage, UPLOAD_REF);
-  if (!refs.some((r) => r.name === UPLOAD_REF)) {
+  const { refs } = await cfs.listRefs(repo.lineage, where.ref);
+  if (!refs.some((r) => r.name === where.ref)) {
     const branch = (await cfs.listRefs(repo.lineage, repo.branch)).refs.find((r) => r.name === repo.branch);
     if (!branch) throw new CompatError(500, "api_error", "The session's workspace has no branch to attach images to");
-    await cfs.updateRef(repo.lineage, { ref: UPLOAD_REF, commit: branch.commit });
+    await cfs.updateRef(repo.lineage, { ref: where.ref, commit: branch.commit });
   }
   const puts = images.map((img) => ({
-    path: `${UPLOAD_PATH_PREFIX}${img.fileId}.${EXT[img.mimeType] ?? "img"}`,
+    path: `${where.pathPrefix}${img.fileId}.${EXT[img.mimeType] ?? "img"}`,
     base64: Buffer.from(img.bytes.buffer, img.bytes.byteOffset, img.bytes.byteLength).toString("base64"),
   }));
   const out = await cfs.write(repo.lineage, {
-    ref: UPLOAD_REF,
-    author: "anthropic-compat",
-    message: `user.message images (${eventLabel})`,
+    ref: where.ref,
+    author: where.author,
+    message: where.message,
     puts,
   });
   return images.map((img, i) => ({ path: puts[i]!.path, commit: out.commit, contentType: img.mimeType }));

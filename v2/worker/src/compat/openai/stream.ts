@@ -31,8 +31,8 @@ export interface StreamState {
 export interface StreamDeps {
   sessionId: string;
   facadeAgentId: string;
-  functionNames: Set<string>;
-  mcpLabels: Set<string>;
+  /** The session's item builder (`ItemBuilder` with its tool names and delegation), folding runs with `turnOf`. */
+  newBuilder(turnOf: (runId: string) => string): ItemBuilder;
   /** Opens the AgentDO event WebSocket (null when it cannot). */
   connect(): Promise<WebSocket | null>;
   readState(): Promise<StreamState>;
@@ -78,7 +78,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   const learn = (state: StreamState) => {
     for (const r of state.runs) if (r.batchedInto) aliases.set(r.id, r.batchedInto);
   };
-  const builder = new ItemBuilder(deps.functionNames, deps.mcpLabels, (id) => aliases.get(id) ?? id);
+  const builder = deps.newBuilder((id) => aliases.get(id) ?? id);
   const turnStatus = new Map<string, string>();
   const announcedCalls = new Set<string>();
   const heldCalls = new Map<string, BuiltItem>();
@@ -212,7 +212,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         for (const b of added) {
           if (b.item.type === "function_call") {
             heldCalls.set(String(b.item.call_id), b);
-          } else if (b.item.role === "assistant" || b.item.role === "user" || b.item.type === "function_call_output") {
+          } else if (b.item.role === "assistant" || b.item.role === "user" || b.item.type === "function_call_output" || b.item.type === "agent_message") {
             if (b.item.role !== "assistant") itemAdded(b);
             itemDone(b);
           } else {

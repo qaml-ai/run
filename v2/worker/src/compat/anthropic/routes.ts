@@ -53,6 +53,7 @@ import { SessionEventCursor, type SessionEventSource } from "./stream.ts";
 import {
   advanceTail,
   agentMessageId,
+  agentThinkingId,
   buildSessionEvents,
   callIdFromEventId,
   camelConfigFor,
@@ -1297,8 +1298,8 @@ const LIVE_TRIGGERS = new Set([
 const DELTA_TYPES = new Set(["agent.message", "agent.thinking"]);
 const MAX_DELTA_VALUES = 100;
 
-/** `event_deltas[]` (or `event_deltas`, repeated or comma-separated) → whether `agent.message` previews are on. */
-function deltaParams(c: C): { messages: boolean } {
+/** `event_deltas[]` (or `event_deltas`, repeated or comma-separated) → which previews are on. */
+function deltaParams(c: C): { messages: boolean; thinking: boolean } {
   const url = new URL(c.req.url);
   const values = [...url.searchParams.getAll("event_deltas[]"), ...url.searchParams.getAll("event_deltas")]
     .flatMap((v) => v.split(","))
@@ -1306,8 +1307,7 @@ function deltaParams(c: C): { messages: boolean } {
   if (values.length > MAX_DELTA_VALUES) throw invalid(`event_deltas: at most ${MAX_DELTA_VALUES} values`);
   const bad = values.find((v) => !DELTA_TYPES.has(v));
   if (bad !== undefined) throw invalid(`event_deltas: '${bad.slice(0, 64)}' is not one of agent.message, agent.thinking`);
-  // agent.thinking previews are accepted and never sent: camelRun does not emit agent.thinking events.
-  return { messages: values.includes("agent.message") };
+  return { messages: values.includes("agent.message"), thinking: values.includes("agent.thinking") };
 }
 
 /** One previewed `agent.message` on this connection: the run it belongs to and the id it was announced as. */
@@ -1325,6 +1325,15 @@ interface Preview {
   closed?: boolean;
 }
 
+/** One `agent.thinking` this connection previews: Anthropic sends only its `event_start`, then the buffered event. */
+interface ThinkingPreview {
+  /** `agentThinkingId`: `sevt_kp<seq>` of the message the request answers. */
+  eventId: string;
+  /** That request's `span.model_request_start`: `event_start` waits for it. */
+  spanId: string;
+  started: boolean;
+}
+
 /**
  * Live `GET /v1/sessions/:id/events/stream`: new events only, as SSE (`event: <type>`).
  *
@@ -1340,8 +1349,14 @@ interface Preview {
  * With `event_deltas[]=agent.message` the socket's `text_delta` frames also become previews: an `event_start` naming
  * the `agent.message` that will follow, then one `event_delta` per frame. Previews are never stored and the buffered
  * `agent.message` is unchanged; see `openPreview` for when a model request is previewed and under which id.
+ *
+ * With `event_deltas[]=agent.thinking` a model request that thinks gets Anthropic's thinking progress marker: an
+ * `event_start` naming its `agent.thinking` (no deltas follow), then the buffered `agent.thinking`, both before the
+ * answer's own `event_start`. The marker comes from the agent's `thinking_start` frame (the first thinking block of a
+ * generation's live partial); a request whose frame was missed but that started after the socket was up gets its
+ * `event_start` just before the buffered event, so the order is the same.
  */
-async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: boolean }, timing?: ServerTiming): Promise<Response> {
+async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: boolean; thinking?: boolean }, timing?: ServerTiming): Promise<Response> {
   const sessionId = doc.session.id as string;
   const stub = getAgentStub(cma.env, doc.camelAgentId);
   const messageIds = messageIdsOf(doc);
@@ -1361,6 +1376,8 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   /** History seq at or before which a model request started before this socket was up: not previewed. */
   let previewFloor = Number.MAX_SAFE_INTEGER;
   let preview: Preview | null = null;
+  let thinking: ThinkingPreview | null = null;
+  const anyPreviews = opts.previews || opts.thinking === true;
   /** Preview work runs in frame order, one at a time. */
   let previewChain: Promise<void> = Promise.resolve();
   /** Event ids this connection sent, or that existed when it opened (the cursor's). */
@@ -1397,9 +1414,44 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   };
   const sendDelta = (id: string, text: string) =>
     frame("event_delta", { delta: { content: { text, type: "text" }, index: 0, type: "content_delta" }, event_id: id, type: "event_delta" });
+  /** The thinking marker's `event_start`: once its span start is out, at most once per id. */
+  const startThinking = (t: ThinkingPreview) => {
+    if (t.started || seen.has(t.eventId)) return;
+    t.started = true;
+    void frame("event_start", { event: { id: t.eventId, type: "agent.thinking" }, type: "event_start" });
+  };
+  /**
+   * The answer of a request that was thinking starts streaming: the thinking ended, so its buffered `agent.thinking`
+   * goes out now (Anthropic sends it before the answer's `event_start`). The rebuild that reads it skips it as seen.
+   */
+  const endThinking = (spanId: string | undefined) => {
+    const t = thinking;
+    if (!t || !t.started || t.spanId !== spanId || seen.has(t.eventId)) return;
+    seen.add(t.eventId);
+    void frame("agent.thinking", { id: t.eventId, processed_at: new Date().toISOString(), type: "agent.thinking" });
+  };
+  const onThinking = async (runId: string) => {
+    if (ended) return;
+    const res = await stub.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
+    const msgs = (res.messages as HistoryMessage[]).filter((m) => m.role !== "system" && !isFacadeNote(m));
+    const last = msgs.at(-1);
+    // The request answers the run's prompt or last tool result; one that started before the socket was up is not
+    // previewed (its earlier frames are gone), and one whose answer is already in history goes with the rebuild.
+    if (!last || last.runId !== runId || (last.role !== "user" && last.role !== "tool") || last.seq <= previewFloor) return;
+    const eventId = agentThinkingId({ seq: 0 }, last);
+    if (thinking?.eventId === eventId || seen.has(eventId)) return;
+    thinking = { eventId, spanId: `sevt_ps${last.seq}`, started: false };
+    if (seen.has(thinking.spanId)) startThinking(thinking);
+    else {
+      // The span start comes with a rebuild: ask for one now.
+      dirty = true;
+      wake?.();
+    }
+  };
   /** `event_start` and the text held for it. Called once the span start is out, or just before the message. */
   const startPreview = (p: Preview) => {
     if (p.started || !p.eventId || seen.has(p.eventId)) return;
+    endThinking(p.spanId);
     p.started = true;
     void frame("event_start", { event: { id: p.eventId, type: "agent.message" }, type: "event_start" });
     for (const text of p.buffer) void sendDelta(p.eventId, text);
@@ -1436,6 +1488,11 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
             if (opts.previews && runId) enqueuePreview(() => onDelta(runId, text));
             return;
           }
+          if (type === "thinking_start") {
+            const runId = f.runId;
+            if (opts.thinking && runId) enqueuePreview(() => onThinking(runId));
+            return;
+          }
           if (LIVE_TRIGGERS.has(type)) {
             // A tool, input or run event ends the generation that was writing: the next text is a new message.
             // It stays open for the rebuild that sends its span start and message.
@@ -1459,13 +1516,14 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
       });
       ws.accept();
       socket = ws;
-      if (resetFloor && opts.previews) {
+      if (resetFloor && anyPreviews) {
         // Deltas sent while the socket was down are gone: only requests answering newer messages are previewed.
         const t = await historyTail(cma, doc);
         previewFloor = t?.seq ?? 0;
         // A preview that was open lost its deltas with the socket: drop it (its message still arrives whole).
         enqueuePreview(() => {
           preview = null;
+          thinking = null;
         });
       }
     } catch {
@@ -1500,7 +1558,7 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
     readTail: () => historyTail(cma, doc),
   };
   const [, opened] = await Promise.all([
-    connect(opts.previews),
+    connect(anyPreviews),
     SessionEventCursor.open(source, { sessionId, messageIds, sinceMs, doc: { logged: doc.logged, agent: doc.session.agent as Json }, seen }),
   ]);
   const events = opened.cursor;
@@ -1519,9 +1577,17 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
     for (const ev of read.events) {
       const id = ev.id as string;
       const p = preview;
+      if (ev.type === "agent.thinking" && opts.thinking && !seen.has(id)) {
+        // Its `event_start` first: announced live, or now for a request that started after the socket was up.
+        const t = thinking?.eventId === id ? thinking : null;
+        const answered = Number(/^sevt_kp?(\d+)$/.exec(id)?.[1] ?? 0);
+        if (t) startThinking(t);
+        else if (socket && answered > previewFloor) startThinking({ eventId: id, spanId: "", started: false });
+      }
       if (p && id === p.eventId) startPreview(p);
       seen.add(id);
       await frame(String(ev.type), ev);
+      if (thinking && id === thinking.spanId) startThinking(thinking);
       if (p && id === p.spanId) startPreview(p);
     }
     // A stop waits for the events it names: read again at once, from the same history cursor.
@@ -2026,7 +2092,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const previews = await check(() => deltaParams(c));
     const { doc } = await authorizeSession(c, cma, READ);
     timing.mark("authorize");
-    return streamSession(c, cma, doc, { previews: unwrap(previews).messages }, timing);
+    return streamSession(c, cma, doc, { previews: unwrap(previews).messages, thinking: unwrap(previews).thinking }, timing);
   }));
   // Session resources: files only (`addFileResource`).
   app.post("/v1/sessions/:id/resources", route(WRITE, async (c, cma) => {
@@ -2107,7 +2173,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const { doc } = await authorizeSession(c, cma, READ);
     timing.mark("authorize");
     threadOf(doc, c.req.param("tid"));
-    return streamSession(c, cma, doc, { previews: unwrap(previews).messages }, timing);
+    return streamSession(c, cma, doc, { previews: unwrap(previews).messages, thinking: unwrap(previews).thinking }, timing);
   }));
 
   // camelRun extension: copy agents, environments and sessions from Anthropic into this tenant.

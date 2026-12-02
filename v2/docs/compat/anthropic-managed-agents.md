@@ -324,11 +324,30 @@ event: agent.message data: {"id":"sevt_mp41","content":[...],...}
   answers was written after the connection's socket came up (a connection opened mid-request gets no deltas for it,
   as at Anthropic); a socket that drops ends the open preview. `index` is always 0 (camelRun messages have one text
   block).
-- `agent.thinking` is accepted and sends nothing (camelRun does not emit `agent.thinking` events). Any other value,
-  or more than 100, is a 400. `event_deltas` and `event_deltas[]` are both read.
+- `agent.thinking` previews Anthropic's thinking progress marker: an `event_start` naming the request's
+  `agent.thinking`, and no deltas. It comes from the agent's `thinking_start` frame (the first thinking block in a
+  generation's live partial, committed every 250 ms), after the request's `span.model_request_start`. The buffered
+  `agent.thinking` follows when the answer starts streaming, or with the answer's rebuild, and always before the
+  answer's own `event_start`. A request that started after the socket came up but whose frame was missed gets its
+  `event_start` just before the buffered event. Any other value, or more than 100, is a 400. `event_deltas` and
+  `event_deltas[]` are both read.
 - Sessions created before previews name messages `sevt_m<seq>`, unknown until the message is persisted, so they get
   a preview only for text that arrives as the message is persisted.
 - The thread stream (`/v1/sessions/:id/threads/:thread_id/stream`) is the same stream and takes the same parameter.
+
+```text
+event: span.model_request_start data: {"id":"sevt_ps40",...}
+event: event_start    data: {"event":{"id":"sevt_kp40","type":"agent.thinking"},"type":"event_start"}
+event: agent.thinking data: {"id":"sevt_kp40","processed_at":"…","type":"agent.thinking"}
+event: event_start    data: {"event":{"id":"sevt_mp40","type":"agent.message"},"type":"event_start"}
+```
+
+**`agent.thinking`.** A model response with thinking blocks gets one buffered `agent.thinking` (`id`, `processed_at`,
+`type`; no thinking content, as at Anthropic) in the event list and the stream, between its
+`span.model_request_start` and its `agent.message`. Its id is `sevt_kp<seq>` of the message the request answers, so a
+live stream can name it before the response is written. camelRun counts the response's thinking blocks
+(`content.thinking` of the history read with usage); their text stays private. One event per response, also when a
+response has several thinking blocks.
 
 ## Images
 
@@ -523,7 +542,7 @@ reported, and refuses new sessions until they are removed). Install packages fro
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
 | `POST /v1/agents/:id/archive` | Supported | |
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
-| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only; `limited` networking enforced; non-empty `packages` refused |
+| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; non-empty `packages` refused |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
@@ -531,7 +550,7 @@ reported, and refuses new sessions until they are removed). Install packages fro
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
-| `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `session.usage`, and `event_start`/`event_delta` previews with `event_deltas[]=agent.message`. No `agent.thinking` events |
+| `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
 | `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources. `github_repository`, `memory_store` and token rotation are a 400 |

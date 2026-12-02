@@ -1640,6 +1640,7 @@ function stripMockDirectives(text: string): string {
     .replace(/\[(PARALLEL_CALL|CALL):([A-Za-z0-9_.:-]+)(?:\([\s\S]*?\)|\s+\{[\s\S]*?\})?\]/g, "")
     .replace(/\[COST:[^\]]+\]/g, "")
     .replace(/\[DELAY:\d+\]/g, "")
+    .replace(/\[THINK(?::\d+)?\]/g, "")
     .trim();
 }
 
@@ -1917,10 +1918,14 @@ function buildMockAssistantMessage(
     parts.push(`Tools: ${recentToolResults.join(" | ")}`);
   }
   const reply = parts.join(" — ");
+  // `[THINK]` (or `[THINK:<ms>]`): the answer starts with a thinking block, as a reasoning model's does.
+  const thinks = /\[THINK(?::\d+)?\]/.test(latestUserText);
 
   return {
     role: "assistant",
-    content: [{ type: "text", text: reply }],
+    content: thinks
+      ? [{ type: "thinking", thinking: "Mock reasoning." }, { type: "text", text: reply }]
+      : [{ type: "text", text: reply }],
     api: model.api,
     provider: model.provider,
     model: model.id,
@@ -1941,14 +1946,26 @@ function mockDelayMs(context: TranscriptContext | PiAiContext): number {
   return m ? Math.min(Number(m[1]), 10_000) : 0;
 }
 
+/**
+ * `[THINK:<ms>]` in the user message a mock call answers: the answer's thinking block streams, then the call holds
+ * for up to 5 s before its text, so a live observer sees the thinking partial before any answer text.
+ */
+function mockThinkMs(context: TranscriptContext | PiAiContext): number {
+  const last = context.messages[context.messages.length - 1];
+  if (!last || last.role !== "user") return 0;
+  const m = /\[THINK:(\d+)\]/.exec(extractUserMessageText(last.content));
+  return m ? Math.min(Number(m[1]), 5_000) : 0;
+}
+
 function streamMockAssistantMessage(
   message: AssistantMessage,
   signal?: AbortSignal,
   delayMs = 0,
+  thinkMs = 0,
 ) {
   const stream = createAssistantMessageEventStream();
-  const begin = (fn: () => void) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(fn));
-  begin(() => {
+  const begin = (fn: () => void | Promise<void>) => (delayMs > 0 ? setTimeout(fn, delayMs) : queueMicrotask(() => void fn()));
+  begin(async () => {
     const partial: AssistantMessage = {
       ...message,
       content: [],
@@ -1981,6 +1998,14 @@ function streamMockAssistantMessage(
           stream.push({ type: "text_delta", contentIndex: i, delta, partial: { ...partial } });
         }
         stream.push({ type: "text_end", contentIndex: i, content: block.text, partial: { ...partial } });
+      } else if (block.type === "thinking") {
+        const thinkingBlock = { type: "thinking" as const, thinking: "" };
+        partial.content = [...partial.content, thinkingBlock];
+        stream.push({ type: "thinking_start", contentIndex: i, partial: { ...partial } });
+        thinkingBlock.thinking = block.thinking;
+        stream.push({ type: "thinking_delta", contentIndex: i, delta: block.thinking, partial: { ...partial } });
+        stream.push({ type: "thinking_end", contentIndex: i, content: block.thinking, partial: { ...partial } });
+        if (thinkMs > 0) await new Promise((r) => setTimeout(r, thinkMs));
       } else if (block.type === "toolCall") {
         const callBlock: ToolCall = {
           type: "toolCall",
@@ -2032,14 +2057,14 @@ export function createMockProvider(options?: {
         outputSchema: options?.getOutputSchema?.(),
         mockCostPerCallUsd: options?.mockCostPerCallUsd,
       });
-      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context));
+      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context), mockThinkMs(context));
     },
     streamSimple: (model, context, streamOpts) => {
       const msg = buildMockAssistantMessage(model, context, {
         outputSchema: options?.getOutputSchema?.(),
         mockCostPerCallUsd: options?.mockCostPerCallUsd,
       });
-      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context));
+      return streamMockAssistantMessage(msg, streamOpts?.signal, mockDelayMs(context), mockThinkMs(context));
     },
   };
 

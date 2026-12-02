@@ -243,8 +243,9 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
   `system.message` events. Files the agent writes are not in the Files API; read them from its repo.
 - **No documents in messages.** Document blocks in `user.message` are refused; images work.
-- **No `agent.thinking` events.** Previews cover `agent.message`. Sessions created before December 2026 get
-  previews only for text that arrives as a message is persisted.
+- **Previews.** `agent.message` previews stream the answer's text; `agent.thinking` sends Anthropic's thinking marker
+  (`event_start`, then a buffered `agent.thinking` with no content). Sessions created before December 2026 get
+  message previews only for text that arrives as a message is persisted.
 - **Some per-tool options are refused**: `allowed_domains`, `blocked_domains`, `user_location` and
   `max_content_tokens` on the web tools, and `permission_policy: auto`. Each tool's `enabled` flag is honoured
   exactly: a disabled tool does not exist for the model. As on Anthropic, disabling `write` and `edit` does not make
