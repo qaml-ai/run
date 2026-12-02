@@ -128,6 +128,8 @@ export const LIMITED_EGRESS_SHELL_ENV: Readonly<Record<string, string>> = {
  */
 const CONTAINER_ORPHAN_IDLE_MS = 10 * 60_000;
 const CONTAINER_ORPHAN_DESTROY_RETRY_MS = 60_000;
+/** A call does not rewrite an armed orphan alarm that is at most this much earlier than it would set. */
+const CONTAINER_ORPHAN_REARM_SLACK_MS = 60_000;
 
 /**
  * Warm pool. Each CamelfsContainerDO runs at most one container for one VM, and a VM boot used to cold-start its
@@ -207,6 +209,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private readonly port = 8080;
   private starting?: Promise<Awaited<ReturnType<CamelfsContainerDO["startContainer"]>>>;
   private blobInterceptorRegistered = false;
+  /** The orphan alarm this instance last armed (null: unknown, e.g. after an eviction); see armOrphanAlarm. */
+  private orphanAlarmAt: number | null = null;
 
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
@@ -666,8 +670,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return execReadyMs;
   }
 
+  /**
+   * Pushes the orphan watchdog to at least `minMs` from now. A daemon call used to rewrite the alarm twice, and the
+   * platform holds a Durable Object's response until its writes are durable, so every exec and collect paid for them.
+   * Now a call writes only when the armed time would move by more than CONTAINER_ORPHAN_REARM_SLACK_MS (an idle
+   * container is still destroyed 9-10 minutes after its last call), or when a long call needs a later alarm.
+   */
   private async armOrphanAlarm(minMs = CONTAINER_ORPHAN_IDLE_MS): Promise<void> {
-    await this.ctx.storage.setAlarm(Date.now() + Math.max(minMs, CONTAINER_ORPHAN_IDLE_MS));
+    const now = Date.now();
+    const at = now + Math.max(minMs, CONTAINER_ORPHAN_IDLE_MS);
+    const slack = minMs > CONTAINER_ORPHAN_IDLE_MS ? 0 : CONTAINER_ORPHAN_REARM_SLACK_MS;
+    if (this.orphanAlarmAt !== null && this.orphanAlarmAt >= at - slack) return;
+    await this.ctx.storage.setAlarm(at);
+    this.orphanAlarmAt = at;
   }
 
   /**
@@ -676,6 +691,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * the instance is not billed until the platform evicts it.
    */
   async alarm(): Promise<void> {
+    this.orphanAlarmAt = null;
     if ((await this.ctx.storage.get(ROLE_KEY)) === "pool") return this.poolAlarm();
     const container = this.ctx.container;
     if (!container?.running) return;
@@ -691,6 +707,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     } catch (err) {
       console.error("camelfs container: orphan destroy failed; retrying", err);
       await this.ctx.storage.setAlarm(Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS);
+      this.orphanAlarmAt = Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS;
     }
   }
 
@@ -705,12 +722,15 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     coldStarted: boolean;
     bootMs: number;
     execReadyMs: number;
+    /** The daemon's own HTTP round trip inside this call. */
+    fetchMs?: number;
   }> {
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     await this.armOrphanAlarm(bound + 60_000);
     const { container, controlToken, coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
     const tcp = container.getTcpPort(this.port);
+    const fetchAt = Date.now();
     const res = await tcp.fetch(`http://container${path}`, {
       method,
       headers: {
@@ -721,8 +741,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       signal: AbortSignal.timeout(bound),
     });
     const text = await readDaemonResponseText(res);
+    const fetchMs = Date.now() - fetchAt;
     await this.armOrphanAlarm();
-    return { status: res.status, text, coldStarted, bootMs, execReadyMs };
+    return { status: res.status, text, coldStarted, bootMs, execReadyMs, fetchMs };
   }
 
   /** Owner-driven stop. The orphan alarm stays armed until the destroy succeeded. */
@@ -731,6 +752,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.ctx.container.destroy();
     }
     this.blobInterceptorRegistered = false;
+    this.orphanAlarmAt = null;
     // The alarm on a stopped container is a no-op, so a failed delete here is harmless.
     await this.ctx.storage.deleteAlarm().catch(() => {});
   }
@@ -797,9 +819,20 @@ export async function callContainerDaemon<T>(
     status = res.status;
     text = await readDaemonResponseText(res);
   } else if (containerStub) {
+    const calledAt = Date.now();
     const res = await containerStub.proxy(path, method, bodyStr, timeoutMs);
     status = res.status;
     text = res.text;
+    // A daemon call's cost outside the daemon: the hop into the container DO and that DO's own work.
+    if (path === "/exec" || path === "/mount" || path.startsWith("/collect")) {
+      const callMs = Date.now() - calledAt;
+      console.log(JSON.stringify({
+        event: "camelfs_daemon_call",
+        path: path.split("?")[0],
+        callMs,
+        ...(res.fetchMs !== undefined ? { fetchMs: res.fetchMs, overheadMs: Math.max(0, callMs - res.fetchMs) } : {}),
+      }));
+    }
   } else {
     throw new ApiError(
       503,
