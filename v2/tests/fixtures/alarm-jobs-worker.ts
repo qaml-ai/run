@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import app, { AgentDO as RuntimeAgentDO } from "../../worker/src/index.ts";
 export { TenantDO, VoiceCallDO } from "../../worker/src/index.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "../../worker/src/lib/alarm-jobs.ts";
-import { PiHarnessHost } from "../../worker/src/pi/harness-host.ts";
+import { PI_ACTIVE_JOB, PiHarnessHost } from "../../worker/src/pi/harness-host.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 /**
@@ -146,6 +146,16 @@ export class AgentDO extends RuntimeAgentDO {
     return this.ctx.storage.getAlarm();
   }
 
+  /**
+   * pi's recovery tick as the alarm sees it, read in one call with the armed alarm. Once `pi:active` has
+   * ticked, its next time lives in the scheduler's memory and its row keeps the first boundary, so the row
+   * alone cannot say when the next tick is due.
+   */
+  async recoveryTick(): Promise<{ dueAt: number | null; alarm: number | null }> {
+    const jobs = (this as unknown as { alarmJobs: AlarmJobs }).alarmJobs;
+    return { dueAt: jobs.dueAt(PI_ACTIVE_JOB) ?? null, alarm: await this.ctx.storage.getAlarm() };
+  }
+
   /** Run the alarm handler now, as the platform would. */
   async fireAlarm(): Promise<void> {
     await this.ctx.storage.deleteAlarm();
@@ -243,6 +253,8 @@ export default {
         return Response.json(await stub.piWake());
       case "alarm-at":
         return Response.json(await stub.alarmAt());
+      case "recovery-tick":
+        return Response.json(await stub.recoveryTick());
       case "fire":
         await stub.fireAlarm();
         return new Response(null, { status: 204 });

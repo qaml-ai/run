@@ -267,6 +267,8 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
       return res.json() as Promise<WakeState>;
     },
     alarmAt: async () => (await (await fetch(`${baseUrl}/test-wake/${agentId}/alarm-at`)).json()) as number | null,
+    recoveryTick: async () =>
+      (await (await fetch(`${baseUrl}/test-wake/${agentId}/recovery-tick`)).json()) as { dueAt: number | null; alarm: number | null },
     control: async (action: string, body?: unknown) => {
       const res = await fetch(`${baseUrl}/test-wake/${agentId}/${action}`, {
         method: body === undefined ? "GET" : "POST",
@@ -364,12 +366,13 @@ test("alarm jobs and pi wake", { timeout: 240_000 }, async (t) => {
     assert.ok(active, "pi:active is armed while the run is active");
     assert.equal(active.interval_ms, MINUTE / 2);
     assert.equal(active.time % (MINUTE / 2), 0, "on a 30 s boundary, which divides the run-watch minute");
-    // Read the tick and the armed alarm together, and allow for the alarm being re-armed or the tick rolling
-    // over between reads on a loaded machine.
+    // The alarm fires no later than the next recovery tick. Compare it with the tick's due time as the
+    // scheduler sees it, not the row: if the first 30 s boundary passes before this check, the tick runs and
+    // its next time is kept in memory while the row keeps the boundary that passed. While an alarm handler
+    // runs, the alarm sits at its deadman, so wait for it to settle.
     await eventually(async () => {
-      const tick = (await w.state(queued.id)).jobs.find((j) => j.id === "pi:active");
-      const alarm = await w.alarmAt();
-      return tick !== undefined && alarm !== null && alarm <= tick.time;
+      const { dueAt, alarm } = await w.recoveryTick();
+      return dueAt !== null && alarm !== null && alarm <= dueAt;
     }, "the alarm is armed for the recovery tick");
     // Kill the isolate with the recovery tick due; nothing but the alarm touches the object after.
     await w.control(variant);
