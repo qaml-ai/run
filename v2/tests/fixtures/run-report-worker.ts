@@ -58,6 +58,42 @@ export class TenantDO extends RuntimeTenantDO {
     this.ctx.storage.sql.exec(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 505)
       INSERT INTO agent_run_failures SELECT 'expired-'||n, 'seed-1', ?, NULL FROM ids`, at);
   }
+  // `n` agents whose latest runs cycle through the statuses, a live lease on one failed agent, and channel agents.
+  seedStatusAgents(n: number) {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    sql.exec(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < ?1)
+      INSERT INTO agents_index(id, agent_key, token_hash, sealed_token, model, created_at, updated_at, last_run_id, last_run_status, last_run_at)
+      SELECT 'bulk-'||n, 'bulk-'||n, 'bulk-hash-'||n, '', 'mock/default', 0, ?2, 'run-'||n,
+        CASE n % 10 WHEN 0 THEN 'input_required' WHEN 1 THEN 'failed' WHEN 2 THEN 'cancelled' WHEN 3 THEN 'running' ELSE 'completed' END, ?2
+      FROM ids`, n, now);
+    sql.exec("INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at) VALUES ('lease-1', 'bulk-1', ?1, ?2)", now, now + 60_000);
+    sql.exec("INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at) VALUES ('lease-11', 'bulk-11', ?1, ?2)", now - 120_000, now - 60_000);
+    for (const [key, status] of [
+      ["ch_ch_x_console-test_0123456789", "input_required"], ["ch_ch_x_console-test", "failed"],
+      ["ch_ch_x_C0FFEE_0123456789", "input_required"], ["ch_ch_x_console-test_ABCDEF0123", "failed"],
+    ]) {
+      sql.exec(`INSERT INTO agents_index(id, agent_key, token_hash, sealed_token, model, created_at, updated_at, last_run_id, last_run_status, last_run_at)
+        VALUES (?1, ?1, ?1, '', 'mock/default', 0, ?2, 'run-'||?1, ?3, ?2)`, key, now, status);
+    }
+  }
+  // listAgentsView with each statement's rows read, as Cloudflare bills them.
+  async meteredView() {
+    const sql = this.ctx.storage.sql;
+    const exec = sql.exec.bind(sql);
+    const cursors: Array<{ sql: string; cursor: { rowsRead: number } }> = [];
+    sql.exec = <T extends Record<string, SqlStorageValue>>(query: string, ...bindings: SqlStorageValue[]) => {
+      const cursor = exec<T>(query, ...bindings);
+      cursors.push({ sql: query.replace(/\s+/g, " ").trim(), cursor });
+      return cursor;
+    };
+    try {
+      const view = await this.listAgentsView();
+      return { view, reads: cursors.map(({ sql, cursor }) => ({ sql, rowsRead: cursor.rowsRead })) };
+    } finally {
+      sql.exec = exec;
+    }
+  }
   expiredCount() {
     return this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) AS n FROM agent_run_failures WHERE run_id LIKE 'expired-%'").one().n;
   }
@@ -108,7 +144,7 @@ export default {
     if (!match) return app.fetch(request, env, ctx);
     const [, kind, id, action] = match;
     const body = request.method === "POST" ? await request.json<{
-      mode: Mode; agentId: string; runId: string; reports: RunReport[]; attempts?: number; expired?: boolean;
+      mode: Mode; agentId: string; runId: string; reports: RunReport[]; attempts?: number; expired?: boolean; count?: number;
     }>() : undefined;
     if (kind === "tenant") {
       const t = env.TENANT_DO.getByName(id!) as unknown as TenantDO;
@@ -117,6 +153,8 @@ export default {
         case "report": await t.reportRunStates(body!.agentId, body!.reports); break;
         case "list": return Response.json(await t.listAgents());
         case "seed-agents": await t.seedOlderAgents(); break;
+        case "seed-status-agents": await t.seedStatusAgents(body!.count!); break;
+        case "metered-view": return Response.json(await t.meteredView());
         case "seed-expired": await t.seedExpiredFailures(Date.now() - 3 * 86_400_000); break;
         case "expired": return Response.json(await t.expiredCount());
         case "delete": await t.deleteAgentIndex(body!.agentId); break;
