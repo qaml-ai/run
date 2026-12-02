@@ -242,7 +242,9 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // Measured on pi-durable 1.7.0 with camelRun's own alarm scheduler: text 86 written / 213 read,
   // 5 tools 571 / 1082. With the agents package's PiHarness and Lifecycle the same runs were
   // 92 / 414 and 577 / 1286 (cf_agents_jobs 10 written / 72 read, sqlite_master 120 read).
-  const BUDGET = { text: 95, tools: 630, textRead: 240, toolsRead: 1200 };
+  // Re-measured 2026-12-02 after run reports, alarm jobs and the compat features: text 90 / 239 read, 5 tools
+  // 575 / 1112. Reads jitter by a few rows run to run (pi_submissions queue timing), so textRead had no slack left.
+  const BUDGET = { text: 95, tools: 630, textRead: 265, toolsRead: 1225 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);
